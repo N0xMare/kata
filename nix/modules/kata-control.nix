@@ -53,6 +53,30 @@ in
       description = "Host:port for the outbound-dialing `kata-node` WebSocket session listener.";
     };
 
+    contentPlaneListenAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional host:port for the Topology A local CAS Content Plane HTTP listener.";
+    };
+
+    effectsSocket = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Unix domain socket path of the isolated `kata-effects` worker.";
+    };
+
+    gatewayUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).";
+    };
+
+    configFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/etc/kata/kata.toml";
+      description = "Path to the control plane's `kata.toml` configuration file.";
+    };
+
     contentPlane = lib.mkOption {
       type = lib.types.enum [
         "local-cas"
@@ -145,13 +169,18 @@ in
           "KATA_NODE_SESSION_LISTEN=${cfg.nodeSessionListenAddress}"
           "KATA_CONTENT_PLANE=${cfg.contentPlane}"
         ]
+        ++ lib.optional (
+          cfg.contentPlaneListenAddress != null
+        ) "KATA_CONTENT_PLANE_LISTEN=${cfg.contentPlaneListenAddress}"
+        ++ lib.optional (cfg.effectsSocket != null) "KATA_EFFECTS_SOCKET=${cfg.effectsSocket}"
+        ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
         ++ lib.optionals (cfg.contentPlane == "r2") [
           "KATA_R2_ENDPOINT=${cfg.r2.endpoint}"
           "KATA_R2_BUCKET=${cfg.r2.bucket}"
           "KATA_R2_REGION=${cfg.r2.region}"
         ];
 
-        ExecStart = "${cfg.package}/bin/kata-control ${lib.escapeShellArgs cfg.extraArgs}";
+        ExecStart = "${cfg.package}/bin/kata-control serve --config ${lib.escapeShellArg cfg.configFile} ${lib.escapeShellArgs cfg.extraArgs}";
       };
     };
   };

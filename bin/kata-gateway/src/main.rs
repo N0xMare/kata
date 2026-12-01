@@ -123,8 +123,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&cli.listen)
         .await
         .with_context(|| format!("bind kata-gateway on {}", cli.listen))?;
+    let bound_addr = listener.local_addr().context("read bound gateway addr")?;
+    eprintln!("KATA_GATEWAY_LISTENING={bound_addr}");
     tracing::info!(
-        listen = %cli.listen,
+        listen = %bound_addr,
         gateway_generation = journal.gateway_generation(),
         "kata-gateway listening"
     );

@@ -148,6 +148,7 @@ impl GatewayServerState {
 /// Build the full Model Gateway `axum::Router`.
 pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
     Router::new()
+        .route("/healthz", get(handle_healthz))
         // Control plane endpoints
         .route("/control/v1/slices", post(handle_grant_slice))
         .route(
@@ -166,6 +167,16 @@ pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
         .route("/v1/messages", post(handle_proxy_messages))
         .route("/v1/chat/completions", post(handle_proxy_chat_completions))
         .with_state(state)
+}
+
+async fn handle_healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "ok": true,
+            "protocol_version": kata_gateway_contract::GATEWAY_PROTOCOL_VERSION,
+        })),
+    )
 }
 
 fn json_error_response(

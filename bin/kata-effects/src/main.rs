@@ -135,6 +135,7 @@ async fn main() -> anyhow::Result<()> {
             })?;
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
                 .with_context(|| format!("chmod 0660 {}", socket_path.display()))?;
+            eprintln!("KATA_EFFECTS_LISTENING={}", socket_path.display());
             tracing::info!(
                 socket = %socket_path.display(),
                 repo = %args.repo.display(),
@@ -147,8 +148,10 @@ async fn main() -> anyhow::Result<()> {
             let listener = TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("bind kata-effects tcp listener at {addr}"))?;
+            let bound = listener.local_addr().context("read bound tcp addr")?;
+            eprintln!("KATA_EFFECTS_LISTENING={bound}");
             tracing::info!(
-                listen = %addr,
+                listen = %bound,
                 repo = %args.repo.display(),
                 "kata-effects listening on tcp"
             );

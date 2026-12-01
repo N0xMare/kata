@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn the_production_vcs_doors_use_the_bounded_helper() {
         for source in [
-            include_str!("../../workflow/src/worktree_isolation.rs"),
+            include_str!("trunk.rs"),
             include_str!("jj/forge_export.rs"),
             include_str!("identity.rs"),
             include_str!("forge.rs"),

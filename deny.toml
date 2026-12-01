@@ -48,6 +48,7 @@ ignore = [
     { id = "RUSTSEC-2025-0057", reason = "fxhash (unmaintained) is pulled only by starlark_map 0.13 (via starlark); same starlark-bump gate as RUSTSEC-2024-0388." },
     { id = "RUSTSEC-2024-0384", reason = "instant (unmaintained) is pulled only by notify 7 (notify-types); notify 8/9 is a major/RC bump not worth taking for an unmaintained time shim. Re-evaluate when notify stabilizes past 7." },
     { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained) is pulled only by the git-pinned commonware-codec, which still depends on it at the v2026.9.0 pin; not removable without a commonware release that drops it. Re-evaluate at the next commonware pin bump." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained, no vulnerability) is used across workspace crates and transitively by jj-lib 0.39.0 (via interim 0.2.1); clearing requires a cross-workspace migration to jiff/time plus a jj-lib release that drops chrono. Re-evaluate during a dedicated timestamp-library migration." },
 ]
 
 [licenses]

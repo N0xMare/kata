@@ -189,6 +189,23 @@ impl GatewayControlClient {
         format!("Bearer {}", self.bearer_token)
     }
 
+    /// Probe the Model Gateway liveness endpoint (`GET /healthz`).
+    /// Works identically against Linux `bin/kata-gateway` and `cloudflare/gateway/`.
+    pub async fn healthz(&self) -> Result<(), GatewayContractError> {
+        let url = format!("{}/healthz", self.base_url);
+        let resp =
+            self.client.get(&url).send().await.map_err(|err| {
+                GatewayContractError::Unavailable(format!("gateway healthz: {err}"))
+            })?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        Err(GatewayContractError::Unavailable(format!(
+            "gateway healthz returned HTTP {}",
+            resp.status().as_u16()
+        )))
+    }
+
     /// Grant a new spend slice (`POST /control/v1/slices`).
     pub async fn grant_slice(
         &self,

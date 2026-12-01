@@ -149,6 +149,10 @@ export function createGatewayFetchHandler(
     const path = url.pathname;
 
     try {
+      if (request.method === "GET" && path === "/healthz") {
+        return Response.json({ ok: true, protocol_version: 1 }, { status: 200 });
+      }
+
       // ── Control plane routes (/control/v1/*) ─────────────────────────────
       if (path.startsWith("/control/v1/")) {
         const auth = request.headers.get("authorization") ?? "";

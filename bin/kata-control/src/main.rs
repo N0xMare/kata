@@ -1,32 +1,48 @@
 //! Dedicated Linux control-plane binary (`kata-control`,
-//! ADR 0003 §1 & S1, ADR 0005 Layer 1C).
+//! ADR 0003 §1 & S1, ADR 0005 Layers 1–5).
 //!
 //! Owns durable workflow authority (`operational.db`, `stage_cache.db`/CAS,
-//! `memory.db`, `ledger_events.db`), serves the REST/SSE API and
-//! `GET /api/v1/deployment/facts`, and compiles submitted [`SourceBundle`]s
-//! inside a re-executed, seccomp-confined `kata-eval-child`.
+//! `memory.db`, `ledger_events.db`, `node_registry.db`), serves the REST/SSE
+//! API and `GET /api/v1/deployment/facts`, compiles submitted [`SourceBundle`]s
+//! inside a re-executed, seccomp-confined `kata-eval-child`, and wires the
+//! backend-neutral protocol seams:
+//! - Isolated VCS & forge effects worker (`--effects-socket` / `--effects-addr`)
+//! - Model Gateway (`--gateway-url`, Linux `kata-gateway` or `cloudflare/gateway/`)
+//! - Outbound-dialing Remote Node Sessions (`--node-session-listen`)
+//! - Portable Content Plane (`--content-plane-listen` for Topology A Linux CAS)
 //!
-//! Links ZERO worker, agent, nanocode, Code Mode, or QuickJS crates (enforced
-//! by `tests/dependency_closure_guard.rs` via `cargo tree`).
+//! Links ZERO worker, agent, nanocode, Code Mode, QuickJS, or VCS (`kata-vcs`,
+//! `jj-lib`, `gix`, `gix-pack`) crates (enforced by
+//! `tests/dependency_closure_guard.rs` via `cargo tree`).
 
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kata_api::executor::WorkflowExecutor;
 use kata_api::server::ApiServer;
 use kata_api::state::AppState;
+use kata_content_contract::AttemptPolicyRegistry;
+use kata_content_plane::local::{
+    LocalCasContentPlane, LocalContentServerState, local_content_router,
+};
 use kata_core::ConfigManager;
 use kata_core::ledger::InFlightLedger;
 use kata_core::operational::OperationalDb;
 use kata_core::store::{SqliteNativeMemoryStore, SqliteWorkflowStore};
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
+use kata_crypto::SigningKey;
+use kata_effects_contract::{ExecutionWorkspaceProvider, Forge};
+use kata_effects_rpc::{EffectsEndpoint, RemoteEffectsClient};
 use kata_eval_child::EvalChildProgram;
+use kata_gateway::GatewayControlClient;
+use kata_node_session::{ControlSessionConfig, NodeRegistry, RemoteNodeSessionServer};
 use kata_program::library::WorkflowLibrary;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::supervisor::WorkerPoolSupervisor;
@@ -39,7 +55,7 @@ use kata_workflow::execution_lifecycle::ExecutionLifecycleFace;
 #[command(
     name = "kata-control",
     version,
-    about = "Kata control plane (durable authority + API + confined eval child)"
+    about = "Kata control plane (durable authority + API + confined eval child + protocol seams)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -53,6 +69,39 @@ enum Command {
         /// Node/control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
+
+        /// Optional path to the owner-only Ed25519 signing seed file (64 hex chars).
+        /// Defaults to `<node.data_dir>/control.ed25519.key` (created if absent).
+        #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
+        control_key_file: Option<PathBuf>,
+
+        /// Optional Unix domain socket of an isolated `kata-effects` worker.
+        #[arg(long, env = "KATA_EFFECTS_SOCKET")]
+        effects_socket: Option<PathBuf>,
+
+        /// Optional TCP address of an isolated `kata-effects` worker.
+        #[arg(long, env = "KATA_EFFECTS_ADDR")]
+        effects_addr: Option<SocketAddr>,
+
+        /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
+        #[arg(long, env = "KATA_GATEWAY_URL")]
+        gateway_url: Option<String>,
+
+        /// Control-plane bearer token for `--gateway-url`.
+        #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
+        gateway_control_token: String,
+
+        /// Optional listen address (`host:port`) for outbound-dialing `kata-node` WebSocket sessions.
+        #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
+        node_session_listen: Option<String>,
+
+        /// Optional listen address (`host:port`) for the Topology A local CAS Content Plane HTTP API.
+        #[arg(long, env = "KATA_CONTENT_PLANE_LISTEN")]
+        content_plane_listen: Option<String>,
+
+        /// Bearer token authenticating requests to `--content-plane-listen`.
+        #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
+        content_plane_token: String,
     },
     /// Emit the self-verifying DeploymentFactsDocument JSON derived from a
     /// `kata.toml` configuration without starting a server.
@@ -63,6 +112,13 @@ enum Command {
         /// Optional output path (writes to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Generate an owner-only Ed25519 control-plane identity keypair (`control.ed25519.key`
+    /// and `control.ed25519.pub`) in `out_dir` and print the lowercase hex verifying key.
+    Keygen {
+        /// Directory in which to create `control.ed25519.key` (0600) and `control.ed25519.pub`.
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -94,9 +150,93 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve { config } => serve(&config).await,
+        Command::Serve {
+            config,
+            control_key_file,
+            effects_socket,
+            effects_addr,
+            gateway_url,
+            gateway_control_token,
+            node_session_listen,
+            content_plane_listen,
+            content_plane_token,
+        } => {
+            serve(ServeOpts {
+                config_path: config,
+                control_key_file,
+                effects_socket,
+                effects_addr,
+                gateway_url,
+                gateway_control_token,
+                node_session_listen,
+                content_plane_listen,
+                content_plane_token,
+            })
+            .await
+        }
         Command::Facts { config, out } => emit_facts(&config, out.as_deref()),
+        Command::Keygen { out_dir } => {
+            let key_path = out_dir.join("control.ed25519.key");
+            let signing_key = load_or_create_control_key(&key_path)?;
+            println!("{}", hex::encode(signing_key.verifying_key().to_bytes()));
+            Ok(())
+        }
     }
+}
+
+struct ServeOpts {
+    config_path: PathBuf,
+    control_key_file: Option<PathBuf>,
+    effects_socket: Option<PathBuf>,
+    effects_addr: Option<SocketAddr>,
+    gateway_url: Option<String>,
+    gateway_control_token: String,
+    node_session_listen: Option<String>,
+    content_plane_listen: Option<String>,
+    content_plane_token: String,
+}
+
+fn load_or_create_control_key(key_path: &Path) -> Result<SigningKey> {
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create key directory {}", parent.display()))?;
+    }
+    let signing_key = if key_path.exists() {
+        let raw = std::fs::read_to_string(key_path)
+            .with_context(|| format!("read control key {}", key_path.display()))?;
+        let seed_bytes = hex::decode(raw.trim())
+            .with_context(|| format!("decode hex seed in {}", key_path.display()))?;
+        let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "control key {} must be 32 bytes (64 hex chars)",
+                key_path.display()
+            )
+        })?;
+        SigningKey::from_seed(seed)
+    } else {
+        let entropy = kata_crypto::generate_shared_secret();
+        let digest = kata_crypto::blake3_bytes(entropy.as_bytes());
+        let seed: [u8; 32] = digest
+            .as_bytes()
+            .try_into()
+            .expect("blake3 digest is 32 bytes");
+        let sk = SigningKey::from_seed(seed);
+        let seed_hex = format!("{}\n", hex::encode(sk.to_bytes()));
+        std::fs::write(key_path, seed_hex)
+            .with_context(|| format!("write control key {}", key_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", key_path.display()))?;
+        }
+        sk
+    };
+    let pub_path = key_path.with_extension("pub");
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    std::fs::write(&pub_path, format!("{pub_hex}\n"))
+        .with_context(|| format!("write control pubkey {}", pub_path.display()))?;
+    Ok(signing_key)
 }
 
 fn emit_facts(config_path: &Path, out: Option<&Path>) -> Result<()> {
@@ -113,9 +253,10 @@ fn emit_facts(config_path: &Path, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-async fn serve(config_path: &Path) -> Result<()> {
-    let manager = ConfigManager::load(config_path)
-        .with_context(|| format!("load config {}", config_path.display()))?;
+#[allow(clippy::too_many_lines)]
+async fn serve(opts: ServeOpts) -> Result<()> {
+    let manager = ConfigManager::load(&opts.config_path)
+        .with_context(|| format!("load config {}", opts.config_path.display()))?;
     let cfg = manager.get();
 
     std::fs::create_dir_all(&cfg.node.data_dir).with_context(|| {
@@ -124,6 +265,64 @@ async fn serve(config_path: &Path) -> Result<()> {
             cfg.node.data_dir.display()
         )
     })?;
+
+    let key_path = opts
+        .control_key_file
+        .unwrap_or_else(|| cfg.node.data_dir.join("control.ed25519.key"));
+    let control_signing_key = load_or_create_control_key(&key_path)?;
+    let control_pubkey_hex = hex::encode(control_signing_key.verifying_key().to_bytes());
+    eprintln!("KATA_CONTROL_PUBKEY={control_pubkey_hex}");
+
+    // 1. Optional isolated `kata-effects` worker (fail closed if unreachable/unauthorized).
+    let remote_effects: Option<Arc<RemoteEffectsClient>> =
+        match (opts.effects_socket, opts.effects_addr) {
+            (Some(sock), None) => {
+                let client = Arc::new(RemoteEffectsClient::new(
+                    EffectsEndpoint::Unix(sock.clone()),
+                    control_signing_key.clone(),
+                ));
+                let ping_client = Arc::clone(&client);
+                tokio::task::spawn_blocking(move || ping_client.ping())
+                    .await
+                    .context("join effects ping")?
+                    .with_context(|| {
+                        format!(
+                            "authenticate against kata-effects unix socket {}",
+                            sock.display()
+                        )
+                    })?;
+                tracing::info!(socket = %sock.display(), "connected to isolated kata-effects");
+                Some(client)
+            }
+            (None, Some(addr)) => {
+                let client = Arc::new(RemoteEffectsClient::new(
+                    EffectsEndpoint::Tcp(addr),
+                    control_signing_key.clone(),
+                ));
+                let ping_client = Arc::clone(&client);
+                tokio::task::spawn_blocking(move || ping_client.ping())
+                    .await
+                    .context("join effects ping")?
+                    .with_context(|| format!("authenticate against kata-effects tcp {addr}"))?;
+                tracing::info!(%addr, "connected to isolated kata-effects");
+                Some(client)
+            }
+            (Some(_), Some(_)) => {
+                bail!("specify either --effects-socket or --effects-addr, not both")
+            }
+            (None, None) => None,
+        };
+
+    // 2. Optional Model Gateway liveness check (works for Linux `kata-gateway` or `cloudflare/gateway/`).
+    if let Some(gateway_url) = opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        let gw_client = GatewayControlClient::new(gateway_url, opts.gateway_control_token)
+            .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?;
+        gw_client
+            .healthz()
+            .await
+            .map_err(|err| anyhow::anyhow!("verify model gateway at {gateway_url}: {err}"))?;
+        tracing::info!(gateway_url, "verified Model Gateway healthz");
+    }
 
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
@@ -158,6 +357,79 @@ async fn serve(config_path: &Path) -> Result<()> {
             .context("open memory.db")?,
     );
 
+    // 3. Optional Topology A local CAS Content Plane HTTP listener.
+    let content_plane_task = if let Some(listen) = opts.content_plane_listen.as_deref() {
+        let token = if opts.content_plane_token.is_empty() {
+            kata_crypto::generate_shared_secret()
+        } else {
+            opts.content_plane_token
+        };
+        let policies = Arc::new(AttemptPolicyRegistry::new());
+        let plane = Arc::new(LocalCasContentPlane::new(
+            stage_cache.shared_cas(),
+            policies,
+        ));
+        let cp_state = Arc::new(LocalContentServerState::new(plane, token));
+        let cp_listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("bind content-plane listener on {listen}"))?;
+        let cp_addr = cp_listener
+            .local_addr()
+            .context("read bound content-plane addr")?;
+        eprintln!("KATA_CONTENT_PLANE_LISTENING={cp_addr}");
+        tracing::info!(%cp_addr, "kata-control local content-plane listening");
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, local_content_router(cp_state)).await;
+        }))
+    } else {
+        None
+    };
+
+    // 4. Optional Remote Node Session WebSocket listener (outbound-dialing `kata-node`s).
+    let node_session_task = if let Some(listen) = opts.node_session_listen.as_deref() {
+        let registry = Arc::new(
+            NodeRegistry::open(cfg.node.data_dir.join("node_registry.db"))
+                .map_err(|err| anyhow::anyhow!("open node_registry.db: {err}"))?,
+        );
+        let session_cfg = ControlSessionConfig {
+            control_signing_key: control_signing_key.clone(),
+            control_incarnation: 1,
+            control_generation: 1,
+            expected_release: env!("CARGO_PKG_VERSION").to_owned(),
+            expected_executor_term_hex: None,
+            lease_ttl_ms: 20_000,
+            renew_interval_ms: 5_000,
+            kill_bound_ms: 2_000,
+            settlement_slack_ms: 3_000,
+        };
+        let node_server = Arc::new(
+            RemoteNodeSessionServer::bind(listen, registry, session_cfg)
+                .await
+                .map_err(|err| anyhow::anyhow!("bind node-session listener on {listen}: {err}"))?,
+        );
+        let ws_addr = node_server.local_addr();
+        eprintln!("KATA_NODE_SESSION_LISTENING={ws_addr}");
+        tracing::info!(%ws_addr, "kata-control node-session WebSocket listener active");
+        Some(tokio::spawn(async move {
+            loop {
+                match node_server.accept_one().await {
+                    Ok(connected) => {
+                        tracing::info!(
+                            node_id = %connected.node.node_id,
+                            node_name = %connected.node.node_name,
+                            "remote kata-node authenticated"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "remote kata-node handshake rejected");
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let dispatcher = Arc::new(
         Dispatcher::new(
             Arc::clone(&supervisor),
@@ -190,12 +462,18 @@ async fn serve(config_path: &Path) -> Result<()> {
     };
 
     let library = Arc::new(WorkflowLibrary::default_roots());
-    let workflow_executor = Arc::new(
-        WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor, library)
-            .with_execution_lifecycle(execution_lifecycle)
-            .with_cache_store(stage_cache)
-            .with_memory_store(Arc::clone(&memory_store)),
-    );
+    let mut executor_builder = WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor, library)
+        .with_execution_lifecycle(execution_lifecycle)
+        .with_cache_store(stage_cache)
+        .with_memory_store(Arc::clone(&memory_store));
+    if let Some(effects) = remote_effects {
+        let provider: Arc<dyn ExecutionWorkspaceProvider> = effects.clone();
+        let forge: Arc<dyn Forge> = effects;
+        executor_builder = executor_builder
+            .with_workspace_provider(provider)
+            .with_forge(Some(forge));
+    }
+    let workflow_executor = Arc::new(executor_builder);
 
     let deployment_facts =
         DeploymentFacts::from_config(&cfg, None).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -222,6 +500,12 @@ async fn serve(config_path: &Path) -> Result<()> {
     wait_for_shutdown_signal().await;
 
     let _ = server_task.finish_shutdown(Duration::from_secs(5)).await;
+    if let Some(task) = content_plane_task {
+        task.abort();
+    }
+    if let Some(task) = node_session_task {
+        task.abort();
+    }
     delivery_task.abort();
     bookkeeper_task.abort();
     Ok(())
