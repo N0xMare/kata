@@ -20,8 +20,12 @@ test-support = []
 
 [dependencies]
 kata-agent = { path = "../agent" }
+kata-crypto.workspace = true
+kata-gateway-contract.workspace = true
 kata-types.workspace = true
 kata-toolhost-protocol.workspace = true
+hex.workspace = true
+sha2.workspace = true
 # The direct backend crates and the host seam, never the `nanocode` facade (its
 # `Runtime` brings a session store kata does not use).
 nanocode-backend-codex.workspace = true

@@ -1,0 +1,621 @@
+//! Backend-neutral Model Gateway wire contract (ADR 0003 §5, ADR 0005 Layer 4).
+//!
+//! Single source of truth for BOTH:
+//! * **Topology A (All-Linux):** `crates/gateway` + `bin/kata-gateway` (pure Rust + SQLite)
+//! * **Topology B (Cloudflare edge):** `cloudflare/gateway/` (`GatewayDO` + streaming Worker)
+//!
+//! Every wire type derives `Serialize`, `Deserialize`, and `JsonSchema`
+//! (`schemars`), and [`export_gateway_schemas`] produces the deterministic
+//! JSON Schema bundle checked byte-for-byte against
+//! `cloudflare/generated/gateway-schemas.json` in L0/L1.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Wire version of the kata Model Gateway protocol.
+pub const GATEWAY_PROTOCOL_VERSION: u32 = 1;
+
+/// Domain prefix for Ed25519 node-to-gateway request signatures.
+pub const GATEWAY_NODE_AUTH_DOMAIN: &str = "kata.gateway.node.v1\0";
+
+/// Maximum clock skew accepted on signed node-to-gateway requests (30 seconds).
+pub const MAX_AUTH_SKEW_MS: u64 = 30_000;
+
+/// Default gateway settlement grace `G` (60 seconds, ADR 0003 §5).
+pub const DEFAULT_GATEWAY_SETTLEMENT_GRACE_MS: u64 = 60_000;
+
+/// Node authentication & attempt-fencing headers sent on every model proxy call.
+pub const HEADER_NODE_PUBKEY: &str = "x-kata-node-pubkey";
+pub const HEADER_NODE_SIG: &str = "x-kata-node-sig";
+pub const HEADER_NODE_TIMESTAMP: &str = "x-kata-node-ts";
+pub const HEADER_SLICE_ID: &str = "x-kata-slice-id";
+pub const HEADER_ATTEMPT_ID: &str = "x-kata-attempt-id";
+pub const HEADER_NODE_INCARNATION: &str = "x-kata-node-incarnation";
+pub const HEADER_LOGIN_MODE: &str = "x-kata-login-mode";
+
+/// Retry-suppression header stamped `false` on every `Unknown` gateway error so
+/// `nanocode` / `kata-agent-nanocode` sends at most one request per mark (ADR 0003 §5 M0 F3).
+pub const HEADER_SHOULD_RETRY: &str = "x-should-retry";
+
+/// Strict allowlist of client headers forwarded upstream by the gateway.
+/// Every credential header (`authorization`, `x-api-key`, `cookie`, etc.) is
+/// dropped before forwarding and replaced with the gateway's own credential.
+pub const ALLOWED_CLIENT_FORWARD_HEADERS: &[&str] = &[
+    "content-type",
+    "accept",
+    "anthropic-version",
+    "anthropic-beta",
+    "openai-beta",
+];
+
+/// Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProtocol {
+    /// OpenAI Responses API (`/v1/responses`).
+    OpenAiResponses,
+    /// Anthropic Messages API (`/v1/messages`).
+    AnthropicMessages,
+    /// OpenAI-compatible Chat Completions (`/v1/chat/completions`).
+    OpenAiChatCompletions,
+}
+
+impl ModelProtocol {
+    /// Canonical relative request path for this protocol.
+    #[must_use]
+    pub const fn canonical_path(self) -> &'static str {
+        match self {
+            Self::OpenAiResponses => "/v1/responses",
+            Self::AnthropicMessages => "/v1/messages",
+            Self::OpenAiChatCompletions => "/v1/chat/completions",
+        }
+    }
+
+    /// Resolve a protocol from its exact canonical request path.
+    #[must_use]
+    pub fn from_canonical_path(path: &str) -> Option<Self> {
+        match path {
+            "/v1/responses" => Some(Self::OpenAiResponses),
+            "/v1/messages" => Some(Self::AnthropicMessages),
+            "/v1/chat/completions" => Some(Self::OpenAiChatCompletions),
+            _ => None,
+        }
+    }
+
+    /// Stable snake_case identifier for SQLite / JSON storage.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiResponses => "open_ai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::OpenAiChatCompletions => "open_ai_chat_completions",
+        }
+    }
+
+    /// Parse from canonical snake_case identifier.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "open_ai_responses" => Some(Self::OpenAiResponses),
+            "anthropic_messages" => Some(Self::AnthropicMessages),
+            "open_ai_chat_completions" => Some(Self::OpenAiChatCompletions),
+            _ => None,
+        }
+    }
+}
+
+/// Upstream credential mode permitted by a slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginMode {
+    /// Provider API key held by the gateway.
+    ApiKey,
+    /// Rotating OAuth subscription credential managed by the gateway's single refresher.
+    ChatGptOAuth,
+}
+
+impl LoginMode {
+    /// Stable snake_case string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::ChatGptOAuth => "chat_gpt_oauth",
+        }
+    }
+
+    /// Parse from canonical snake_case string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "api_key" => Some(Self::ApiKey),
+            "chat_gpt_oauth" => Some(Self::ChatGptOAuth),
+            _ => None,
+        }
+    }
+}
+
+/// Exact refusal codes specified by ADR 0003 §5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayRefusalCode {
+    /// Slice missing, closed, wrong node key, wrong incarnation, or wrong attempt id.
+    AttemptFenced,
+    /// Node public key is present in the gateway's revocation mirror.
+    NodeRevoked,
+    /// Requested model is not listed in the slice's `allowed_models`.
+    ModelUndeclared,
+    /// Requested login mode does not match the slice's `login_mode`.
+    LoginModeMismatch,
+    /// Request path/endpoint does not match the slice's declared protocol.
+    EndpointOutsideProtocol,
+    /// Slice wall deadline has passed.
+    DeadlinePassed,
+    /// Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).
+    BoundExhausted,
+    /// An enclosing bounded scope holds an `Unknown` mark, making bounds unprovable.
+    BoundUnprovableAfterUnknownUsage,
+    /// Node Ed25519 signature missing, malformed, stale, or invalid.
+    InvalidSignature,
+    /// Request body or headers malformed.
+    InvalidRequest,
+}
+
+impl GatewayRefusalCode {
+    /// Canonical snake_case refusal label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AttemptFenced => "attempt_fenced",
+            Self::NodeRevoked => "node_revoked",
+            Self::ModelUndeclared => "model_undeclared",
+            Self::LoginModeMismatch => "login_mode_mismatch",
+            Self::EndpointOutsideProtocol => "endpoint_outside_protocol",
+            Self::DeadlinePassed => "deadline_passed",
+            Self::BoundExhausted => "bound_exhausted",
+            Self::BoundUnprovableAfterUnknownUsage => "bound_unprovable_after_unknown_usage",
+            Self::InvalidSignature => "invalid_signature",
+            Self::InvalidRequest => "invalid_request",
+        }
+    }
+}
+
+/// Structured refusal body returned by both Rust and Cloudflare gateway backends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayErrorBody {
+    /// Machine-readable refusal code.
+    pub code: GatewayRefusalCode,
+    /// Human-readable refusal detail.
+    pub message: String,
+    /// Whether the caller may retry (`false` for every `Unknown` outcome, M0 F3).
+    pub should_retry: bool,
+}
+
+/// Enclosing bounded scope attached to a spend slice (`token_bound` / `cost_bound`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScopeBound {
+    /// Unique enclosing scope identifier (e.g. `exec:<id>` or `loop:<id>`).
+    pub scope_id: String,
+    /// Optional total token ceiling summed across EVERY slice sharing `scope_id`.
+    pub max_tokens: Option<u64>,
+    /// Optional total cost ceiling in micro-USD ($1 = 1_000_000 micros) across EVERY slice.
+    pub max_cost_micros: Option<u64>,
+}
+
+/// Control-plane grant creating a slice before dispatching an embedded-harness attempt
+/// (`POST /control/v1/slices`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SliceGrantRequest {
+    /// Unique slice identifier.
+    pub slice_id: String,
+    /// Attempt identifier bound to this slice.
+    pub attempt_id: String,
+    /// Control-plane lease epoch of the attempt.
+    pub lease_epoch: u64,
+    /// Stable node ULID.
+    pub node_id: String,
+    /// Admitted node's Ed25519 verifying key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Active node incarnation bound to this slice.
+    pub node_incarnation: u64,
+    /// Node storage generation.
+    pub node_generation: u64,
+    /// Model wire protocol permitted on this slice.
+    pub protocol: ModelProtocol,
+    /// Credential mode permitted on this slice.
+    pub login_mode: LoginMode,
+    /// Exact model IDs permitted on this slice.
+    pub allowed_models: Vec<String>,
+    /// Unix epoch ms after which the gateway refuses new marks and cuts active streams.
+    pub deadline_unix_ms: u64,
+    /// Enclosing bounded scopes (token and/or cost). Empty means `time_bound` only.
+    pub scopes: Vec<ScopeBound>,
+    /// Optional token grant escrowed to this specific slice.
+    pub grant_tokens: Option<u64>,
+    /// Optional cost grant in micro-USD escrowed to this specific slice.
+    pub grant_cost_micros: Option<u64>,
+}
+
+/// Acknowledgement returned once the gateway has durably journaled a slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SliceGrantResponse {
+    /// Gateway durable generation that journaled this slice.
+    pub gateway_generation: u64,
+    /// Echoed slice ID.
+    pub slice_id: String,
+    /// Unix epoch ms when journaled.
+    pub journaled_at_unix_ms: u64,
+}
+
+/// Control-plane refill adding escrowed grant to an open slice (`POST /control/v1/slices/{id}/refill`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SliceRefillRequest {
+    /// Additional tokens escrowed.
+    pub add_tokens: u64,
+    /// Additional micro-USD escrowed.
+    pub add_cost_micros: u64,
+}
+
+/// Measured wire usage extracted from upstream provider responses (never harness-claimed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MarkUsage {
+    /// Input / prompt tokens reported by the upstream provider.
+    pub input_tokens: u64,
+    /// Output / completion tokens reported by the upstream provider.
+    pub output_tokens: u64,
+    /// Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).
+    pub cost_micros: Option<u64>,
+}
+
+impl MarkUsage {
+    /// Total tokens (`input_tokens + output_tokens`).
+    #[must_use]
+    pub const fn total_tokens(self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Terminal state of a durable gateway mark (ADR 0003 §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MarkTerminal {
+    /// Mark fsync'd before forwarding; upstream call still in flight.
+    Open,
+    /// Upstream call finished cleanly with wire-measured usage.
+    Completed {
+        /// Wire-measured usage.
+        usage: MarkUsage,
+        /// Whether any model output byte reached the node.
+        delivered: bool,
+    },
+    /// Upstream returned a pre-output not-billed rejection (e.g. 400/401/403/404/422).
+    Rejected {
+        /// Upstream HTTP status code.
+        status_code: u16,
+        /// Rejection reason.
+        reason: String,
+    },
+    /// Request never left the gateway after mark open (e.g. pre-send connection error).
+    NotForwarded {
+        /// Failure reason.
+        reason: String,
+    },
+    /// Ambiguous outcome (transient 5xx, mid-stream cut, gateway crash/restart, DO alarm).
+    Unknown {
+        /// Reason the outcome is unknown (`gateway_lost`, `upstream_5xx`, `slice_revoked_cut`, `alarm_orphan_timeout`, etc.).
+        reason: String,
+        /// Whether any output byte may have reached the node.
+        delivered: bool,
+    },
+}
+
+impl MarkTerminal {
+    /// Whether this mark counts as having possibly delivered model output to the node.
+    #[must_use]
+    pub const fn delivered(&self) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Completed { delivered, .. } | Self::Unknown { delivered, .. } => *delivered,
+            Self::Rejected { .. } | Self::NotForwarded { .. } => false,
+        }
+    }
+
+    /// Whether this mark poisons enclosing bounded scopes (`Unknown` or unsettled `Open`).
+    #[must_use]
+    pub const fn is_unknown_usage(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+/// Durable gateway mark row (`(gateway_generation, mark_seq)` is idempotent on adoption).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MarkRecord {
+    /// Monotonic gateway restart generation.
+    pub gateway_generation: u64,
+    /// Monotonic mark sequence within `gateway_generation`.
+    pub mark_seq: u64,
+    /// Owning slice ID.
+    pub slice_id: String,
+    /// Owning attempt ID.
+    pub attempt_id: String,
+    /// Declared model ID used for this request.
+    pub model: String,
+    /// Model wire protocol.
+    pub protocol: ModelProtocol,
+    /// Unix epoch ms when mark was fsync'd before forwarding.
+    pub opened_at_unix_ms: u64,
+    /// Unix epoch ms when terminal state was committed (`None` while `Open`).
+    pub closed_at_unix_ms: Option<u64>,
+    /// Current or final mark state.
+    pub terminal: MarkTerminal,
+}
+
+/// Control-plane slice revocation request (`POST /control/v1/slices/{id}/revoke`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SliceRevokeRequest {
+    /// Reason recorded on any active `Open` mark cut during revocation.
+    pub reason: String,
+}
+
+/// Response to `SliceRevoke` returning every mark of the now-closed slice (`SliceClosed`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SliceClosedResponse {
+    /// Gateway generation answering `SliceClosed`.
+    pub gateway_generation: u64,
+    /// Closed slice identifier.
+    pub slice_id: String,
+    /// Every mark ever opened on this slice, with its terminal state.
+    pub marks: Vec<MarkRecord>,
+    /// Total known tokens consumed on this slice.
+    pub total_tokens_used: u64,
+    /// Total known micro-USD consumed on this slice.
+    pub total_cost_micros_used: u64,
+    /// Unspent token grant returned to enclosing scopes.
+    pub unspent_tokens_returned: u64,
+    /// Unspent cost grant returned to enclosing scopes.
+    pub unspent_cost_micros_returned: u64,
+    /// Whether any mark in this slice ended `Unknown`.
+    pub has_unknown_usage: bool,
+}
+
+/// Control-plane node revocation mirror push (`POST /control/v1/revocations`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeRevocationSyncRequest {
+    /// Revoked node ULID.
+    pub node_id: String,
+    /// Revoked node's Ed25519 public key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Unix epoch ms when revocation committed on `kata-control`.
+    pub revoked_at_unix_ms: u64,
+}
+
+/// Receipt proving the gateway mirror now holds a node revocation (feeds M0 F4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeRevocationSyncResponse {
+    /// Echoed revoked node ULID.
+    pub node_id: String,
+    /// Echoed revoked public key hex.
+    pub node_public_key_hex: String,
+    /// Gateway generation holding the revocation.
+    pub gateway_generation: u64,
+    /// Unix epoch ms when durably mirrored.
+    pub mirrored_at_unix_ms: u64,
+}
+
+/// Single-refresher OAuth token refresh lease request (`POST /control/v1/oauth/lock`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OAuthRefreshLockRequest {
+    /// Provider key (e.g. `"openai_chatgpt"`).
+    pub provider: String,
+    /// Unique holder token attempting to refresh.
+    pub holder_id: String,
+    /// Lease duration in milliseconds.
+    pub ttl_ms: u64,
+}
+
+/// Single-refresher OAuth lock outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OAuthRefreshLockResponse {
+    /// `true` if `holder_id` now holds the exclusive refresh lease.
+    pub acquired: bool,
+    /// Current lease holder ID.
+    pub current_holder_id: String,
+    /// Unix epoch ms when the current lease expires.
+    pub expires_at_unix_ms: u64,
+}
+
+/// Effect verdict for a closed slice per ADR 0003 §5's settlement table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SliceEffectVerdict {
+    /// No model output reached the node: safe to re-run as a fresh attempt.
+    ProvenNotPerformed,
+    /// Model output reached the node AND the node reported a concrete outcome.
+    OutcomeReported,
+    /// Model output may have reached the node with no reported outcome: never auto-re-run.
+    ProvenAmbiguous,
+}
+
+/// Pure settlement function implementing ADR 0003 §5's closed-slice verdict table.
+#[must_use]
+pub fn evaluate_slice_effect_verdict(
+    marks: &[MarkRecord],
+    node_reported_outcome: bool,
+) -> SliceEffectVerdict {
+    let any_delivered = marks.iter().any(|m| m.terminal.delivered());
+    if !any_delivered {
+        SliceEffectVerdict::ProvenNotPerformed
+    } else if node_reported_outcome {
+        SliceEffectVerdict::OutcomeReported
+    } else {
+        SliceEffectVerdict::ProvenAmbiguous
+    }
+}
+
+/// Build the canonical Ed25519 signing preimage shared byte-for-byte between
+/// Rust nodes (`kata-crypto`) and Cloudflare Workers (`crypto.subtle`).
+#[must_use]
+pub fn node_request_signing_bytes(
+    method: &str,
+    canonical_path: &str,
+    slice_id: &str,
+    attempt_id: &str,
+    node_incarnation: u64,
+    timestamp_ms: u64,
+    body_sha256_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "{GATEWAY_NODE_AUTH_DOMAIN}{method}\n{canonical_path}\n{slice_id}\n{attempt_id}\n{node_incarnation}\n{timestamp_ms}\n{body_sha256_hex}"
+    )
+    .into_bytes()
+}
+
+/// Typed contract-level error.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum GatewayContractError {
+    /// Gateway refused the request with a typed ADR 0003 §5 code.
+    #[error("gateway refused ({code:?}): {message}")]
+    Refused {
+        /// Machine-readable refusal code.
+        code: GatewayRefusalCode,
+        /// Human-readable message.
+        message: String,
+        /// Whether retrying is allowed (`false` for `Unknown`).
+        should_retry: bool,
+    },
+    /// Storage or transport error.
+    #[error("gateway unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Export the deterministic `schemars` JSON Schema bundle for ALL gateway wire
+/// types (single source of truth verified against `cloudflare/generated/gateway-schemas.json`).
+#[must_use]
+pub fn export_gateway_schemas() -> serde_json::Value {
+    let mut schemas: BTreeMap<&'static str, serde_json::Value> = BTreeMap::new();
+    macro_rules! add_schema {
+        ($ty:ty) => {
+            schemas.insert(
+                stringify!($ty),
+                serde_json::to_value(schemars::schema_for!($ty))
+                    .expect("schemars RootSchema always serializes to JSON"),
+            );
+        };
+    }
+
+    add_schema!(GatewayErrorBody);
+    add_schema!(GatewayRefusalCode);
+    add_schema!(LoginMode);
+    add_schema!(MarkRecord);
+    add_schema!(MarkTerminal);
+    add_schema!(MarkUsage);
+    add_schema!(ModelProtocol);
+    add_schema!(NodeRevocationSyncRequest);
+    add_schema!(NodeRevocationSyncResponse);
+    add_schema!(OAuthRefreshLockRequest);
+    add_schema!(OAuthRefreshLockResponse);
+    add_schema!(ScopeBound);
+    add_schema!(SliceClosedResponse);
+    add_schema!(SliceEffectVerdict);
+    add_schema!(SliceGrantRequest);
+    add_schema!(SliceGrantResponse);
+    add_schema!(SliceRefillRequest);
+    add_schema!(SliceRevokeRequest);
+
+    serde_json::json!({
+        "protocol_version": GATEWAY_PROTOCOL_VERSION,
+        "schemas": schemas,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_effect_verdict_matches_adr_0003_section_5_table() {
+        let mk = |seq: u64, terminal: MarkTerminal| MarkRecord {
+            gateway_generation: 1,
+            mark_seq: seq,
+            slice_id: "sl-1".to_owned(),
+            attempt_id: "att-1".to_owned(),
+            model: "claude-sonnet".to_owned(),
+            protocol: ModelProtocol::AnthropicMessages,
+            opened_at_unix_ms: 1000,
+            closed_at_unix_ms: Some(1100),
+            terminal,
+        };
+
+        // Empty or pre-output only (Rejected / NotForwarded / Unknown{delivered: false}) -> ProvenNotPerformed.
+        assert_eq!(
+            evaluate_slice_effect_verdict(&[], false),
+            SliceEffectVerdict::ProvenNotPerformed
+        );
+        assert_eq!(
+            evaluate_slice_effect_verdict(
+                &[
+                    mk(
+                        1,
+                        MarkTerminal::Rejected {
+                            status_code: 400,
+                            reason: "bad request".to_owned()
+                        }
+                    ),
+                    mk(
+                        2,
+                        MarkTerminal::Unknown {
+                            reason: "upstream_502_pre_output".to_owned(),
+                            delivered: false
+                        }
+                    ),
+                ],
+                false
+            ),
+            SliceEffectVerdict::ProvenNotPerformed
+        );
+
+        // Delivered output without node outcome -> ProvenAmbiguous; with outcome -> OutcomeReported.
+        let delivered = vec![mk(
+            3,
+            MarkTerminal::Completed {
+                usage: MarkUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cost_micros: Some(500),
+                },
+                delivered: true,
+            },
+        )];
+        assert_eq!(
+            evaluate_slice_effect_verdict(&delivered, false),
+            SliceEffectVerdict::ProvenAmbiguous
+        );
+        assert_eq!(
+            evaluate_slice_effect_verdict(&delivered, true),
+            SliceEffectVerdict::OutcomeReported
+        );
+    }
+
+    #[test]
+    fn signing_preimage_and_schema_export_are_deterministic() {
+        let a =
+            node_request_signing_bytes("POST", "/v1/messages", "s1", "a1", 2, 12345, "deadbeef");
+        let b =
+            node_request_signing_bytes("POST", "/v1/messages", "s1", "a1", 2, 12345, "deadbeef");
+        assert_eq!(a, b);
+        assert!(a.starts_with(GATEWAY_NODE_AUTH_DOMAIN.as_bytes()));
+
+        let bundle = export_gateway_schemas();
+        assert_eq!(bundle["protocol_version"], GATEWAY_PROTOCOL_VERSION);
+        let schemas = bundle["schemas"].as_object().unwrap();
+        assert_eq!(schemas.len(), 18);
+        assert!(schemas.contains_key("SliceGrantRequest"));
+        assert!(schemas.contains_key("MarkRecord"));
+        assert!(schemas.contains_key("GatewayRefusalCode"));
+    }
+}

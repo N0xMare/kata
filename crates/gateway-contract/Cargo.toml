@@ -1,0 +1,17 @@
+[package]
+name = "kata-gateway-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Backend-neutral Model Gateway wire contract: spend slices, OPEN/CLOSED/UNKNOWN marks, node revocation mirror, OAuth refresh lock, and schemars JSON Schemas (ADR 0003 §5, ADR 0005 Layer 4)"
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

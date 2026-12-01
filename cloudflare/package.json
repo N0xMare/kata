@@ -1,0 +1,19 @@
+{
+  "name": "@kata/cloudflare",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Bounded TypeScript edge runtime for kata Model Gateway (GatewayDO + streaming Worker, ADR 0005 §3 & Layer 4). Zero runtime npm dependencies.",
+  "scripts": {
+    "test": "node --test gateway/src/gateway.test.ts",
+    "typecheck": "tsc --noEmit",
+    "deploy:gateway": "wrangler deploy --config gateway/wrangler.jsonc"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0",
+    "wrangler": "^4.10.0"
+  }
+}

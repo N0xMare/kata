@@ -15,15 +15,16 @@ ADR 0001 fixes `kata`'s trust boundaries and single rootless-OCI execution engin
 the control plane (`kata-control`), the model gateway (`kata-gateway`), the VCS/forge
 effects worker (`kata-effects`), and stateless execution nodes (`kata-node`).
 
-That separation naturally divides `kata` into two high-level systems:
+That separation naturally divides `kata` into two clean layers:
 
-1. **System 1 — Authoring and compiler toolchain** (`kata` CLI, `kata-program`,
+1. **kata toolchain & client** (`kata` CLI, `kata-program`,
    `kata-client`, `kata mcp`): pure, zero-runtime-dependency authoring, static checking,
    fixture testing, and canonical Source Bundle packaging that runs natively on macOS
    and Linux.
-2. **System 2 — Workflow engine and execution subsystems**: the durable control plane,
-   immutable content store (CAS), credential-holding model gateway, isolated VCS/forge
-   effects worker, and Linux capsule execution nodes.
+2. **control plane & node/worker subsystems**: the durable control plane (`kata-control`),
+   immutable content store (CAS), credential-holding model gateway (`kata-gateway` or
+   `cloudflare/gateway/`), isolated VCS/forge effects worker (`kata-effects`), and Linux
+   capsule execution nodes (`kata-node`).
 
 Two operational needs remain open in ADR 0003:
 
@@ -53,8 +54,11 @@ tests. Topologies vary only behind three narrow, versioned contracts:
 | **Model Gateway** | `kata-gateway-contract` (`SliceGrant`, `SliceRefill`, `SliceRevoke`, `SliceClosed`, revocation mirror, mark batching, node relay) | Rust `bin/kata-gateway` daemon + local SQLite `gateway.db` | **`cloudflare/gateway/`**: TypeScript Worker + SQLite-backed `GatewayDO` (+ optional Cloudflare AI Gateway / Workers AI) |
 | **Control ↔ Node / Effects** | `kata-transport` + `kata-effects-contract` (`AttemptFence`, leases, intake journal, `ExecutionWorkspaceProvider`, `Forge`) | mTLS over Unix socket / TCP (Ed25519 raw public keys, RFC 7250) | Outbound WSS / HTTPS + Ed25519 peer auth (Linux nodes require zero inbound ports); optional Layer-6 `ControlDO` speaks the same API and node protocols |
 
-Because the three seams are independent, operators compose cleanly along a single
-spectrum without changing workflows, CLI/MCP clients, or Linux binaries:
+Because the three seams are independent, operators mix and match per-seam backends freely
+without changing workflows, CLI/MCP clients, or Linux binaries (for example: All-Linux
+`kata-control` + `kata-node` paired with Cloudflare R2 for CAS, or Linux `kata-gateway`
+forwarding through Cloudflare AI Gateway, or `cloudflare/gateway/` paired with local Linux
+CAS):
 
 1. **All-Linux Native:** Linux `kata-control` + local h2 CAS + Linux `kata-gateway` +
    Linux `kata-node` + Linux `kata-effects`.
@@ -64,6 +68,14 @@ spectrum without changing workflows, CLI/MCP clients, or Linux binaries:
 3. **Cloudflare-Hybrid:** Adds `cloudflare/gateway/` (`GatewayDO` + Worker proxy) so
    Linux nodes hold zero LLM credentials and route OpenAI, Anthropic, OpenRouter, and
    Workers AI through Cloudflare's edge (with optional `ControlDO` later).
+
+Note that kata's **Model Gateway** (whether `bin/kata-gateway` on Linux or
+`cloudflare/gateway/` on Cloudflare Workers + Durable Objects) is kata's own stateful
+security and durability boundary (Ed25519 node auth, spend slices, pre-first-byte `OPEN`
+marks, immediate revocation mirror, and single-refresher OAuth lock). **Cloudflare AI
+Gateway** is an *optional upstream URL* that either `bin/kata-gateway` or
+`cloudflare/gateway/` can forward through for provider logging, caching, and fallback — it
+does not replace kata's Model Gateway invariants.
 
 Every backend implementation behind a seam MUST pass the same shared conformance test
 suite reading outcomes from external observers (R2/CAS bytes, mock LLM wire logs,
@@ -162,7 +174,7 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
 
 ## Implementation stages
 
-1. **Layer 1 (System 1 split — landed):**
+1. **Layer 1 (Toolchain & client split — landed):**
    - **1A (`DeploymentFacts`):** self-verifying `DeploymentFacts` / `DeploymentFactsDocument`
      (`crates/types/src/deployment_facts.rs`), pure `*_with_facts` compiler & preflight
      doors (`crates/program`), `GET /api/v1/deployment/facts`, `KataClient::deployment_facts()`,
@@ -172,9 +184,9 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      in-memory `SubworkflowBinder::with_bundle`, and `minijinja` fuel (`crates/program`);
      seccomp-confined one-shot `kata-eval-child` (`crates/eval-child`) wired into
      `POST /api/v1/executions` (`source_bundle`) and `KataClient::run_source_bundle*`.
-   - **1C (Binary split + `cargo tree` guards):** thin macOS/Linux System 1 CLI
-     (`bin/kata-cli`, guarded against all System 2 runtime/DB/VCS/worker/agent crates)
-     and dedicated Linux System 2 control plane (`bin/kata-control`, guarded against
+   - **1C (Binary split + `cargo tree` guards):** thin macOS/Linux toolchain & client CLI
+     (`bin/kata-cli`, guarded against all control-plane/runtime/DB/VCS/worker/agent crates)
+     and dedicated Linux control plane (`bin/kata-control`, guarded against
      worker/agent/nanocode/Code-Mode crates; ADR 0003 A2–A4, S1).
 2. **Layer 2 (Portable Content Plane — landed):**
    - **2A (`CasStore` standard SHA-256):** `CasDigestFunction::Sha256` (`code = 2`,
@@ -217,9 +229,32 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `Delegate=yes`, `KillMode=control-group`, `KillSignal=SIGKILL`, `WatchdogSec=10s`,
      `WatchdogSignal=SIGKILL`, `NotifyAccess=main`, subuid/subgid ranges, and signed
      Nix substituters (ADR 0003 S2).
-4. **Layer 4 (Model Gateway Seam):** `kata-gateway-contract`, All-Linux
-   `bin/kata-gateway`, `cloudflare/gateway/` (`GatewayDO` + Worker + AI Gateway /
-   Workers AI), and `nanocode` wired credential-free on `kata-node` (ADR 0003 S3).
+4. **Layer 4 (Model Gateway Seam — landed):**
+   - **4A (`kata-gateway-contract`):** pure `schemars`-backed wire contract
+     (`crates/gateway-contract/src/lib.rs`) defining `SliceGrant`, `SliceRefill`,
+     `SliceRevoke`, `SliceClosed`, `MarkRecord` (`Open`/`Closed`/`Unknown`), ADR 0003 §5
+     refusal codes, M0 F2 cross-slice bounded scope ceilings, immediate node revocation
+     mirror (`RevokeNodeRequest`), single-refresher OAuth lock (`OAuthRefreshClaim`),
+     canonical Ed25519 request-signing preimage, and `export_gateway_schemas()`.
+   - **4B (All-Linux `kata-gateway` + `bin/kata-gateway`):** 100%-Rust Model Gateway
+     (`crates/gateway/src/{journal,server,client}.rs`) with durable SQLite `gateway.db`
+     (`PRAGMA user_version = 1`, WAL, `SYNCHRONOUS = FULL`, crash-restart `gateway_lost`
+     settlement of orphaned `OPEN` marks), strict header allowlist stripping client
+     credentials, M0 F3 `x-should-retry: false`, direct upstream or Cloudflare AI Gateway
+     URL forwarding, `GatewayControlClient`, `--print-schemas` CLI flag, `cargo tree`
+     dependency closure guard (`bin/kata-gateway/tests/dependency_closure_guard.rs`),
+     live end-to-end conformance suite (`crates/gateway/tests/gateway_conformance.rs`),
+     and NixOS module `nix/modules/kata-gateway.nix` (`nixosModules.kata-gateway`).
+   - **4C (`cloudflare/gateway/`):** bounded zero-runtime-dependency TypeScript edge
+     Model Gateway (`cloudflare/gateway/src/{crypto,gateway-do,worker,gateway.test}.ts`,
+     `wrangler.jsonc`) with `cloudflare/generated/gateway-schemas.json` checked byte-for-byte
+     against Rust `schemars` export, SQLite `GatewayDO` + `alarm()` orphan settlement,
+     Web Crypto Ed25519 verification, and streaming relay tested natively via
+     `just cloudflare-gateway-test`.
+   - **4D (Credential-free `agent-nanocode`):** `GatewayAuthConfig` +
+     `HarnessAuth::Gateway` in `crates/agent-nanocode/src/adapter/{mod,session,wire}.rs`
+     stripping placeholder provider auth headers and attaching Ed25519 `x-kata-node-*`
+     headers so `kata-node` holds zero LLM provider credentials (ADR 0003 S3).
 5. **Layer 5 (Isolated `kata-effects` & Repo Nix Environments):** Standalone
    `bin/kata-effects` over RPC (removing `jj-lib`/`gix` from `kata-control` and
    `kata-api`), substitution-only on-demand Nix realization from R2/Cachix, and

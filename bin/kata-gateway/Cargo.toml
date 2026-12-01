@@ -1,0 +1,26 @@
+[package]
+name = "kata-gateway-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Standalone Linux Model Gateway binary for kata: holds model credentials, enforces spend slices, journals OPEN/CLOSED/UNKNOWN marks, and mirrors node revocations (ADR 0003 §5, ADR 0005 Layer 4)."
+
+[[bin]]
+name = "kata-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap = { workspace = true, features = ["env"] }
+dotenvy.workspace = true
+kata-gateway.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

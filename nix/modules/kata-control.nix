@@ -1,6 +1,6 @@
 # Declarative NixOS module for `kata-control` (ADR 0003 S1, ADR 0005 §5).
 #
-# Runs the dedicated Linux System 2 control plane under its own system UID
+# Runs the dedicated Linux control plane under its own system UID
 # with strict systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges`,
 # owner-only state directory) and declarative Content Plane selection
 # (`local-cas` for Topology A or `r2` for Topology B).
@@ -15,7 +15,7 @@ let
 in
 {
   options.services.kata.control = {
-    enable = lib.mkEnableOption "kata System 2 durable control plane (`kata-control`)";
+    enable = lib.mkEnableOption "kata durable control plane (`kata-control`)";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -115,7 +115,7 @@ in
     };
 
     systemd.services.kata-control = {
-      description = "kata System 2 control plane";
+      description = "kata control plane";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];

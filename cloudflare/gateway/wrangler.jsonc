@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kata-gateway",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-04-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GATEWAY_DO",
+        "class_name": "GatewayDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["GatewayDO"]
+    }
+  ],
+  "vars": {
+    // Point at direct provider APIs OR optional Cloudflare AI Gateway URLs
+    // (e.g. https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic).
+    "OPENAI_BASE_URL": "https://api.openai.com",
+    "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+    "ORPHAN_MARK_TIMEOUT_MS": "90000"
+  }
+  // Secrets (configured via `wrangler secret put`, NEVER committed):
+  // - KATA_GATEWAY_CONTROL_TOKEN
+  // - OPENAI_API_KEY
+  // - ANTHROPIC_API_KEY
+}

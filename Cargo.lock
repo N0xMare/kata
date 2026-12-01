@@ -3600,9 +3600,12 @@ dependencies = [
  "blake3",
  "chrono",
  "futures",
+ "hex",
  "kata-agent",
  "kata-agent-nanocode",
  "kata-code-mode-host",
+ "kata-crypto",
+ "kata-gateway-contract",
  "kata-toolhost-protocol",
  "kata-types",
  "nanocode-backend-claude",
@@ -3615,6 +3618,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "shlex",
  "smol_str",
  "tempfile",
@@ -3888,6 +3892,52 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tempfile",
+]
+
+[[package]]
+name = "kata-gateway"
+version = "0.0.1"
+dependencies = [
+ "axum 0.8.9",
+ "hex",
+ "kata-crypto",
+ "kata-gateway-contract",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kata-gateway-bin"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "axum 0.8.9",
+ "clap",
+ "dotenvy",
+ "kata-gateway",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "kata-gateway-contract"
+version = "0.0.1"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

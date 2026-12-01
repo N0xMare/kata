@@ -544,21 +544,50 @@ impl NanocodeSession {
             return refused(&format!("harness_build_failed: {error}"));
         }
         let text = prompt.text.as_str();
-        match auth {
-            HarnessAuth::OpenAi(auth) => {
-                self.run_openai(auth, prompt, text, instructions, seam, cancel)
+        match (self.kind, auth) {
+            (_, HarnessAuth::OpenAi(auth)) => {
+                self.run_openai(auth, None, prompt, text, instructions, seam, cancel)
                     .await
             }
-            HarnessAuth::AnthropicApiKey(key) => {
-                self.run_anthropic(key, prompt, text, instructions, seam, cancel)
+            (_, HarnessAuth::AnthropicApiKey(key)) => {
+                self.run_anthropic(key, None, prompt, text, instructions, seam, cancel)
                     .await
+            }
+            (AdapterKind::NanocodeOpenai, HarnessAuth::Gateway(gw)) => {
+                let placeholder = nanocode_backend_codex::client::OpenAiAuth::api_key(
+                    "kata-gateway-credential-free".to_owned(),
+                );
+                self.run_openai(
+                    placeholder,
+                    Some(*gw),
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
+            }
+            (AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(gw)) => {
+                self.run_anthropic(
+                    "kata-gateway-credential-free".to_owned(),
+                    Some(*gw),
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_openai(
         &mut self,
         auth: nanocode_backend_codex::client::OpenAiAuth,
+        gateway: Option<super::GatewayAuthConfig>,
         prompt: &Prompt,
         text: &str,
         instructions: Option<String>,
@@ -581,7 +610,15 @@ impl NanocodeSession {
             Some(Err(error)) => return refused(&format!("agent_effort_unsupported: {error}")),
         };
 
-        let mut client = configure(OpenAi::builder(auth), &self.endpoint).websocket_warmup(false);
+        let mut client = if let Some(gw) = gateway.as_ref() {
+            use nanocode_backend_codex::transport::ResponsesTransport;
+            OpenAi::builder(auth)
+                .api_base_url(format!("{}/v1", gw.base_url.trim_end_matches('/')))
+                .transport(ResponsesTransport::Https)
+                .websocket_warmup(false)
+        } else {
+            configure(OpenAi::builder(auth), &self.endpoint).websocket_warmup(false)
+        };
         // The stage's strict output schema, verbatim, as the Responses
         // `text.format` (nanocode's public `OpenAiBuilder::strict_json_schema`:
         // `{type: "json_schema", strict: true, name, schema}`). The client
@@ -646,9 +683,11 @@ impl NanocodeSession {
         self.drive(&agent, events, text, cancel, &seam).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_anthropic(
         &mut self,
         key: String,
+        gateway: Option<super::GatewayAuthConfig>,
         prompt: &Prompt,
         text: &str,
         instructions: Option<String>,
@@ -685,10 +724,14 @@ impl NanocodeSession {
                 ));
             }
         };
-        let url = messages_url(&self.endpoint);
+        let url = match gateway.as_ref() {
+            Some(gw) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
+            None => messages_url(&self.endpoint),
+        };
         let client = ClaudeClient::with_api_key(url, key).with_http_layer(MessagesMark {
             gate: Arc::clone(&self.gate),
             wire: Arc::clone(&self.wire),
+            gateway: gateway.map(Arc::new),
         });
         let mut environment = ClaudeEnvironment::new()
             .working_directory(WORKSPACE)
@@ -1422,7 +1465,10 @@ fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
     let auth = prompt.credential.as_ref()?.downcast_ref::<HarnessAuth>()?;
     match (kind, auth) {
         (AdapterKind::NanocodeOpenai, HarnessAuth::OpenAi(_))
-        | (AdapterKind::NanocodeAnthropic, HarnessAuth::AnthropicApiKey(_)) => Some(auth.clone()),
+        | (AdapterKind::NanocodeAnthropic, HarnessAuth::AnthropicApiKey(_))
+        | (AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(_)) => {
+            Some(auth.clone())
+        }
         _ => None,
     }
 }
@@ -1533,6 +1579,7 @@ fn session_uuid(scope: &AttemptScope) -> String {
 pub(super) struct MessagesMark {
     pub(super) gate: Arc<TurnGate>,
     pub(super) wire: Arc<Wire>,
+    pub(super) gateway: Option<Arc<super::GatewayAuthConfig>>,
 }
 
 impl nanocode_backend_claude::transport::Layer for MessagesMark {
@@ -1552,7 +1599,7 @@ impl nanocode_backend_claude::transport::Layer for MessagesMark {
                 Err(layer::Error::new(TurnStopped.to_string()).unsent(true))
             });
         }
-        super::wire::send_messages(&self.wire, request, next)
+        super::wire::send_messages(&self.wire, self.gateway.as_deref(), request, next)
     }
 }
 
@@ -2057,6 +2104,7 @@ mod tests {
                 mark: MessagesMark {
                     gate: Arc::new(TurnGate::new()),
                     wire: Arc::default(),
+                    gateway: None,
                 },
                 handed: handed.clone(),
                 sink: sink.clone(),
@@ -2238,6 +2286,7 @@ mod tests {
             mark: MessagesMark {
                 gate: Arc::new(TurnGate::new()),
                 wire: Arc::default(),
+                gateway: None,
             },
             transport: transport.clone(),
             returned: Arc::clone(&returned),
@@ -2368,6 +2417,7 @@ mod tests {
         let refusal = a_claude_turn_refused_by(MessagesMark {
             gate: Arc::clone(&gate),
             wire: Arc::default(),
+            gateway: None,
         })
         .await;
         assert_eq!(gate.crossed(), None, "a refused request marks nothing");

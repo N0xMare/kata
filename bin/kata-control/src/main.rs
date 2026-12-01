@@ -1,4 +1,4 @@
-//! Dedicated Linux System 2 control-plane binary (`kata-control`,
+//! Dedicated Linux control-plane binary (`kata-control`,
 //! ADR 0003 §1 & S1, ADR 0005 Layer 1C).
 //!
 //! Owns durable workflow authority (`operational.db`, `stage_cache.db`/CAS,
@@ -39,7 +39,7 @@ use kata_workflow::execution_lifecycle::ExecutionLifecycleFace;
 #[command(
     name = "kata-control",
     version,
-    about = "Kata System 2 control plane (durable authority + API + confined eval child)"
+    about = "Kata control plane (durable authority + API + confined eval child)"
 )]
 struct Cli {
     #[command(subcommand)]

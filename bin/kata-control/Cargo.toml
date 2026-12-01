@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Dedicated Linux System 2 control-plane binary for kata: durable authority, REST/SSE API, DeploymentFacts, and confined kata-eval-child."
+description = "Dedicated Linux control-plane binary for kata: durable authority, REST/SSE API, DeploymentFacts, and confined kata-eval-child."
 
 [[bin]]
 name = "kata-control"

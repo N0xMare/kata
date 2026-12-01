@@ -573,6 +573,7 @@ pub(crate) fn classified(
 /// [`Wire::wait_cap`].
 pub(crate) fn send_messages<'a>(
     wire: &Arc<Wire>,
+    gateway: Option<&super::GatewayAuthConfig>,
     request: layer::Request,
     next: layer::Next<'a>,
 ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
@@ -593,12 +594,30 @@ pub(crate) fn send_messages<'a>(
     if let Err(refusal) = wire.admit(&key) {
         return Box::pin(async move { Err(layer::Error::new(refusal.message()).unsent(true)) });
     }
-    let request = match super::session::without_claude_code_blocks(request) {
+    let mut request = match super::session::without_claude_code_blocks(request) {
         Ok(request) => request,
         Err(refusal) => {
             return Box::pin(async move { Err(layer::Error::new(refusal).unsent(true)) });
         }
     };
+    // Credential-free Model Gateway mode (ADR 0003 §5, ADR 0005 Layer 4):
+    // strip placeholder client auth headers and attach signed Ed25519 node headers.
+    if let Some(gw) = gateway {
+        request.headers.remove("x-api-key");
+        request.headers.remove(nanocode_http::header::AUTHORIZATION);
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        for (name, value) in gw.sign_request_headers(
+            kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
+            &request.body,
+            now_ms,
+        ) {
+            if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
+                request
+                    .headers
+                    .insert(nanocode_http::header::HeaderName::from_static(name), hval);
+            }
+        }
+    }
     let wire = Arc::clone(wire);
     let sent = next.send(request);
     Box::pin(async move {

@@ -1,15 +1,15 @@
-//! Manifest/dependency-closure guard for the thin System 1 `kata-cli` binary
-//! (ADR 0003 §1 & A4, ADR 0005 Layer 1C).
+//! Manifest/dependency-closure guard for the thin `kata-cli` toolchain & client
+//! binary (ADR 0003 §1 & A4, ADR 0005 Layer 1C).
 //!
 //! Asserts directly from `cargo tree` (outside the runtime it judges) that
-//! `kata-cli` links ZERO System 2 runtime, database, VCS, worker, agent,
-//! confinement, or Linux-only crates.
+//! `kata-cli` links ZERO control-plane, database, VCS, worker, agent,
+//! confinement, or Linux-only runtime crates.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 /// Crates that MUST NEVER appear in `kata-cli`'s normal dependency closure.
-const FORBIDDEN_SYSTEM_2_CRATES: &[&str] = &[
+const FORBIDDEN_RUNTIME_CRATES: &[&str] = &[
     "kata-core",
     "kata-worker",
     "kata-api",
@@ -34,7 +34,7 @@ const FORBIDDEN_SYSTEM_2_CRATES: &[&str] = &[
 ];
 
 #[test]
-fn kata_cli_dependency_closure_contains_no_system_2_or_runtime_crates() {
+fn kata_cli_dependency_closure_contains_no_runtime_or_control_plane_crates() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let output = Command::new(cargo)
         .args([
@@ -67,16 +67,16 @@ fn kata_cli_dependency_closure_contains_no_system_2_or_runtime_crates() {
             && present.contains("kata-program")
             && present.contains("kata-client")
             && present.contains("kata-types"),
-        "cargo tree output did not include expected System 1 crates: {stdout}"
+        "cargo tree output did not include expected toolchain & client crates: {stdout}"
     );
 
-    let violations: Vec<&str> = FORBIDDEN_SYSTEM_2_CRATES
+    let violations: Vec<&str> = FORBIDDEN_RUNTIME_CRATES
         .iter()
         .copied()
         .filter(|crate_name| present.contains(crate_name))
         .collect();
     assert!(
         violations.is_empty(),
-        "kata-cli pulled forbidden System 2 crate(s) into its normal dependency closure: {violations:?}"
+        "kata-cli pulled forbidden control-plane/runtime crate(s) into its normal dependency closure: {violations:?}"
     );
 }

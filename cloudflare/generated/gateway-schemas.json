@@ -1,0 +1,1425 @@
+{
+  "protocol_version": 1,
+  "schemas": {
+    "GatewayErrorBody": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "GatewayRefusalCode": {
+          "description": "Exact refusal codes specified by ADR 0003 §5.",
+          "oneOf": [
+            {
+              "description": "Slice missing, closed, wrong node key, wrong incarnation, or wrong attempt id.",
+              "enum": [
+                "attempt_fenced"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Node public key is present in the gateway's revocation mirror.",
+              "enum": [
+                "node_revoked"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Requested model is not listed in the slice's `allowed_models`.",
+              "enum": [
+                "model_undeclared"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Requested login mode does not match the slice's `login_mode`.",
+              "enum": [
+                "login_mode_mismatch"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Request path/endpoint does not match the slice's declared protocol.",
+              "enum": [
+                "endpoint_outside_protocol"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Slice wall deadline has passed.",
+              "enum": [
+                "deadline_passed"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).",
+              "enum": [
+                "bound_exhausted"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "An enclosing bounded scope holds an `Unknown` mark, making bounds unprovable.",
+              "enum": [
+                "bound_unprovable_after_unknown_usage"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Node Ed25519 signature missing, malformed, stale, or invalid.",
+              "enum": [
+                "invalid_signature"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Request body or headers malformed.",
+              "enum": [
+                "invalid_request"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Structured refusal body returned by both Rust and Cloudflare gateway backends.",
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GatewayRefusalCode"
+            }
+          ],
+          "description": "Machine-readable refusal code."
+        },
+        "message": {
+          "description": "Human-readable refusal detail.",
+          "type": "string"
+        },
+        "should_retry": {
+          "description": "Whether the caller may retry (`false` for every `Unknown` outcome, M0 F3).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "should_retry"
+      ],
+      "title": "GatewayErrorBody",
+      "type": "object"
+    },
+    "GatewayRefusalCode": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Exact refusal codes specified by ADR 0003 §5.",
+      "oneOf": [
+        {
+          "description": "Slice missing, closed, wrong node key, wrong incarnation, or wrong attempt id.",
+          "enum": [
+            "attempt_fenced"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Node public key is present in the gateway's revocation mirror.",
+          "enum": [
+            "node_revoked"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Requested model is not listed in the slice's `allowed_models`.",
+          "enum": [
+            "model_undeclared"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Requested login mode does not match the slice's `login_mode`.",
+          "enum": [
+            "login_mode_mismatch"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Request path/endpoint does not match the slice's declared protocol.",
+          "enum": [
+            "endpoint_outside_protocol"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Slice wall deadline has passed.",
+          "enum": [
+            "deadline_passed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).",
+          "enum": [
+            "bound_exhausted"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An enclosing bounded scope holds an `Unknown` mark, making bounds unprovable.",
+          "enum": [
+            "bound_unprovable_after_unknown_usage"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Node Ed25519 signature missing, malformed, stale, or invalid.",
+          "enum": [
+            "invalid_signature"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Request body or headers malformed.",
+          "enum": [
+            "invalid_request"
+          ],
+          "type": "string"
+        }
+      ],
+      "title": "GatewayRefusalCode"
+    },
+    "LoginMode": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Upstream credential mode permitted by a slice.",
+      "oneOf": [
+        {
+          "description": "Provider API key held by the gateway.",
+          "enum": [
+            "api_key"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rotating OAuth subscription credential managed by the gateway's single refresher.",
+          "enum": [
+            "chat_gpt_o_auth"
+          ],
+          "type": "string"
+        }
+      ],
+      "title": "LoginMode"
+    },
+    "MarkRecord": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "MarkTerminal": {
+          "description": "Terminal state of a durable gateway mark (ADR 0003 §5).",
+          "oneOf": [
+            {
+              "description": "Mark fsync'd before forwarding; upstream call still in flight.",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "open"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Upstream call finished cleanly with wire-measured usage.",
+              "properties": {
+                "delivered": {
+                  "description": "Whether any model output byte reached the node.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "completed"
+                  ],
+                  "type": "string"
+                },
+                "usage": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/MarkUsage"
+                    }
+                  ],
+                  "description": "Wire-measured usage."
+                }
+              },
+              "required": [
+                "delivered",
+                "kind",
+                "usage"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Upstream returned a pre-output not-billed rejection (e.g. 400/401/403/404/422).",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Rejection reason.",
+                  "type": "string"
+                },
+                "status_code": {
+                  "description": "Upstream HTTP status code.",
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "reason",
+                "status_code"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Request never left the gateway after mark open (e.g. pre-send connection error).",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "not_forwarded"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Failure reason.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Ambiguous outcome (transient 5xx, mid-stream cut, gateway crash/restart, DO alarm).",
+              "properties": {
+                "delivered": {
+                  "description": "Whether any output byte may have reached the node.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Reason the outcome is unknown (`gateway_lost`, `upstream_5xx`, `slice_revoked_cut`, `alarm_orphan_timeout`, etc.).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "delivered",
+                "kind",
+                "reason"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MarkUsage": {
+          "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
+          "properties": {
+            "cost_micros": {
+              "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input_tokens": {
+              "description": "Input / prompt tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "output_tokens": {
+              "description": "Output / completion tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "input_tokens",
+            "output_tokens"
+          ],
+          "type": "object"
+        },
+        "ModelProtocol": {
+          "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
+          "oneOf": [
+            {
+              "description": "OpenAI Responses API (`/v1/responses`).",
+              "enum": [
+                "open_ai_responses"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Anthropic Messages API (`/v1/messages`).",
+              "enum": [
+                "anthropic_messages"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
+              "enum": [
+                "open_ai_chat_completions"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Durable gateway mark row (`(gateway_generation, mark_seq)` is idempotent on adoption).",
+      "properties": {
+        "attempt_id": {
+          "description": "Owning attempt ID.",
+          "type": "string"
+        },
+        "closed_at_unix_ms": {
+          "description": "Unix epoch ms when terminal state was committed (`None` while `Open`).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gateway_generation": {
+          "description": "Monotonic gateway restart generation.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mark_seq": {
+          "description": "Monotonic mark sequence within `gateway_generation`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "description": "Declared model ID used for this request.",
+          "type": "string"
+        },
+        "opened_at_unix_ms": {
+          "description": "Unix epoch ms when mark was fsync'd before forwarding.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ModelProtocol"
+            }
+          ],
+          "description": "Model wire protocol."
+        },
+        "slice_id": {
+          "description": "Owning slice ID.",
+          "type": "string"
+        },
+        "terminal": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MarkTerminal"
+            }
+          ],
+          "description": "Current or final mark state."
+        }
+      },
+      "required": [
+        "attempt_id",
+        "gateway_generation",
+        "mark_seq",
+        "model",
+        "opened_at_unix_ms",
+        "protocol",
+        "slice_id",
+        "terminal"
+      ],
+      "title": "MarkRecord",
+      "type": "object"
+    },
+    "MarkTerminal": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "MarkUsage": {
+          "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
+          "properties": {
+            "cost_micros": {
+              "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input_tokens": {
+              "description": "Input / prompt tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "output_tokens": {
+              "description": "Output / completion tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "input_tokens",
+            "output_tokens"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Terminal state of a durable gateway mark (ADR 0003 §5).",
+      "oneOf": [
+        {
+          "description": "Mark fsync'd before forwarding; upstream call still in flight.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "open"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Upstream call finished cleanly with wire-measured usage.",
+          "properties": {
+            "delivered": {
+              "description": "Whether any model output byte reached the node.",
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "completed"
+              ],
+              "type": "string"
+            },
+            "usage": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/MarkUsage"
+                }
+              ],
+              "description": "Wire-measured usage."
+            }
+          },
+          "required": [
+            "delivered",
+            "kind",
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Upstream returned a pre-output not-billed rejection (e.g. 400/401/403/404/422).",
+          "properties": {
+            "kind": {
+              "enum": [
+                "rejected"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "description": "Rejection reason.",
+              "type": "string"
+            },
+            "status_code": {
+              "description": "Upstream HTTP status code.",
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "status_code"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Request never left the gateway after mark open (e.g. pre-send connection error).",
+          "properties": {
+            "kind": {
+              "enum": [
+                "not_forwarded"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "description": "Failure reason.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ambiguous outcome (transient 5xx, mid-stream cut, gateway crash/restart, DO alarm).",
+          "properties": {
+            "delivered": {
+              "description": "Whether any output byte may have reached the node.",
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "unknown"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "description": "Reason the outcome is unknown (`gateway_lost`, `upstream_5xx`, `slice_revoked_cut`, `alarm_orphan_timeout`, etc.).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "delivered",
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "MarkTerminal"
+    },
+    "MarkUsage": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
+      "properties": {
+        "cost_micros": {
+          "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "description": "Input / prompt tokens reported by the upstream provider.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "description": "Output / completion tokens reported by the upstream provider.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "title": "MarkUsage",
+      "type": "object"
+    },
+    "ModelProtocol": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
+      "oneOf": [
+        {
+          "description": "OpenAI Responses API (`/v1/responses`).",
+          "enum": [
+            "open_ai_responses"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Anthropic Messages API (`/v1/messages`).",
+          "enum": [
+            "anthropic_messages"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
+          "enum": [
+            "open_ai_chat_completions"
+          ],
+          "type": "string"
+        }
+      ],
+      "title": "ModelProtocol"
+    },
+    "NodeRevocationSyncRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Control-plane node revocation mirror push (`POST /control/v1/revocations`).",
+      "properties": {
+        "node_id": {
+          "description": "Revoked node ULID.",
+          "type": "string"
+        },
+        "node_public_key_hex": {
+          "description": "Revoked node's Ed25519 public key (64 lowercase hex chars).",
+          "type": "string"
+        },
+        "revoked_at_unix_ms": {
+          "description": "Unix epoch ms when revocation committed on `kata-control`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node_id",
+        "node_public_key_hex",
+        "revoked_at_unix_ms"
+      ],
+      "title": "NodeRevocationSyncRequest",
+      "type": "object"
+    },
+    "NodeRevocationSyncResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Receipt proving the gateway mirror now holds a node revocation (feeds M0 F4).",
+      "properties": {
+        "gateway_generation": {
+          "description": "Gateway generation holding the revocation.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mirrored_at_unix_ms": {
+          "description": "Unix epoch ms when durably mirrored.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Echoed revoked node ULID.",
+          "type": "string"
+        },
+        "node_public_key_hex": {
+          "description": "Echoed revoked public key hex.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "gateway_generation",
+        "mirrored_at_unix_ms",
+        "node_id",
+        "node_public_key_hex"
+      ],
+      "title": "NodeRevocationSyncResponse",
+      "type": "object"
+    },
+    "OAuthRefreshLockRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Single-refresher OAuth token refresh lease request (`POST /control/v1/oauth/lock`).",
+      "properties": {
+        "holder_id": {
+          "description": "Unique holder token attempting to refresh.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "Provider key (e.g. `\"openai_chatgpt\"`).",
+          "type": "string"
+        },
+        "ttl_ms": {
+          "description": "Lease duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "holder_id",
+        "provider",
+        "ttl_ms"
+      ],
+      "title": "OAuthRefreshLockRequest",
+      "type": "object"
+    },
+    "OAuthRefreshLockResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Single-refresher OAuth lock outcome.",
+      "properties": {
+        "acquired": {
+          "description": "`true` if `holder_id` now holds the exclusive refresh lease.",
+          "type": "boolean"
+        },
+        "current_holder_id": {
+          "description": "Current lease holder ID.",
+          "type": "string"
+        },
+        "expires_at_unix_ms": {
+          "description": "Unix epoch ms when the current lease expires.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "acquired",
+        "current_holder_id",
+        "expires_at_unix_ms"
+      ],
+      "title": "OAuthRefreshLockResponse",
+      "type": "object"
+    },
+    "ScopeBound": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Enclosing bounded scope attached to a spend slice (`token_bound` / `cost_bound`).",
+      "properties": {
+        "max_cost_micros": {
+          "description": "Optional total cost ceiling in micro-USD ($1 = 1_000_000 micros) across EVERY slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tokens": {
+          "description": "Optional total token ceiling summed across EVERY slice sharing `scope_id`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scope_id": {
+          "description": "Unique enclosing scope identifier (e.g. `exec:<id>` or `loop:<id>`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope_id"
+      ],
+      "title": "ScopeBound",
+      "type": "object"
+    },
+    "SliceClosedResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "MarkRecord": {
+          "description": "Durable gateway mark row (`(gateway_generation, mark_seq)` is idempotent on adoption).",
+          "properties": {
+            "attempt_id": {
+              "description": "Owning attempt ID.",
+              "type": "string"
+            },
+            "closed_at_unix_ms": {
+              "description": "Unix epoch ms when terminal state was committed (`None` while `Open`).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "gateway_generation": {
+              "description": "Monotonic gateway restart generation.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "mark_seq": {
+              "description": "Monotonic mark sequence within `gateway_generation`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "model": {
+              "description": "Declared model ID used for this request.",
+              "type": "string"
+            },
+            "opened_at_unix_ms": {
+              "description": "Unix epoch ms when mark was fsync'd before forwarding.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "protocol": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ModelProtocol"
+                }
+              ],
+              "description": "Model wire protocol."
+            },
+            "slice_id": {
+              "description": "Owning slice ID.",
+              "type": "string"
+            },
+            "terminal": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/MarkTerminal"
+                }
+              ],
+              "description": "Current or final mark state."
+            }
+          },
+          "required": [
+            "attempt_id",
+            "gateway_generation",
+            "mark_seq",
+            "model",
+            "opened_at_unix_ms",
+            "protocol",
+            "slice_id",
+            "terminal"
+          ],
+          "type": "object"
+        },
+        "MarkTerminal": {
+          "description": "Terminal state of a durable gateway mark (ADR 0003 §5).",
+          "oneOf": [
+            {
+              "description": "Mark fsync'd before forwarding; upstream call still in flight.",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "open"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Upstream call finished cleanly with wire-measured usage.",
+              "properties": {
+                "delivered": {
+                  "description": "Whether any model output byte reached the node.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "completed"
+                  ],
+                  "type": "string"
+                },
+                "usage": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/MarkUsage"
+                    }
+                  ],
+                  "description": "Wire-measured usage."
+                }
+              },
+              "required": [
+                "delivered",
+                "kind",
+                "usage"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Upstream returned a pre-output not-billed rejection (e.g. 400/401/403/404/422).",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Rejection reason.",
+                  "type": "string"
+                },
+                "status_code": {
+                  "description": "Upstream HTTP status code.",
+                  "format": "uint16",
+                  "minimum": 0.0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "reason",
+                "status_code"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Request never left the gateway after mark open (e.g. pre-send connection error).",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "not_forwarded"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Failure reason.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Ambiguous outcome (transient 5xx, mid-stream cut, gateway crash/restart, DO alarm).",
+              "properties": {
+                "delivered": {
+                  "description": "Whether any output byte may have reached the node.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "enum": [
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "description": "Reason the outcome is unknown (`gateway_lost`, `upstream_5xx`, `slice_revoked_cut`, `alarm_orphan_timeout`, etc.).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "delivered",
+                "kind",
+                "reason"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MarkUsage": {
+          "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
+          "properties": {
+            "cost_micros": {
+              "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input_tokens": {
+              "description": "Input / prompt tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "output_tokens": {
+              "description": "Output / completion tokens reported by the upstream provider.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "input_tokens",
+            "output_tokens"
+          ],
+          "type": "object"
+        },
+        "ModelProtocol": {
+          "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
+          "oneOf": [
+            {
+              "description": "OpenAI Responses API (`/v1/responses`).",
+              "enum": [
+                "open_ai_responses"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Anthropic Messages API (`/v1/messages`).",
+              "enum": [
+                "anthropic_messages"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
+              "enum": [
+                "open_ai_chat_completions"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Response to `SliceRevoke` returning every mark of the now-closed slice (`SliceClosed`).",
+      "properties": {
+        "gateway_generation": {
+          "description": "Gateway generation answering `SliceClosed`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "has_unknown_usage": {
+          "description": "Whether any mark in this slice ended `Unknown`.",
+          "type": "boolean"
+        },
+        "marks": {
+          "description": "Every mark ever opened on this slice, with its terminal state.",
+          "items": {
+            "$ref": "#/definitions/MarkRecord"
+          },
+          "type": "array"
+        },
+        "slice_id": {
+          "description": "Closed slice identifier.",
+          "type": "string"
+        },
+        "total_cost_micros_used": {
+          "description": "Total known micro-USD consumed on this slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "total_tokens_used": {
+          "description": "Total known tokens consumed on this slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unspent_cost_micros_returned": {
+          "description": "Unspent cost grant returned to enclosing scopes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unspent_tokens_returned": {
+          "description": "Unspent token grant returned to enclosing scopes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gateway_generation",
+        "has_unknown_usage",
+        "marks",
+        "slice_id",
+        "total_cost_micros_used",
+        "total_tokens_used",
+        "unspent_cost_micros_returned",
+        "unspent_tokens_returned"
+      ],
+      "title": "SliceClosedResponse",
+      "type": "object"
+    },
+    "SliceEffectVerdict": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Effect verdict for a closed slice per ADR 0003 §5's settlement table.",
+      "oneOf": [
+        {
+          "description": "No model output reached the node: safe to re-run as a fresh attempt.",
+          "enum": [
+            "proven_not_performed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Model output reached the node AND the node reported a concrete outcome.",
+          "enum": [
+            "outcome_reported"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Model output may have reached the node with no reported outcome: never auto-re-run.",
+          "enum": [
+            "proven_ambiguous"
+          ],
+          "type": "string"
+        }
+      ],
+      "title": "SliceEffectVerdict"
+    },
+    "SliceGrantRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "LoginMode": {
+          "description": "Upstream credential mode permitted by a slice.",
+          "oneOf": [
+            {
+              "description": "Provider API key held by the gateway.",
+              "enum": [
+                "api_key"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating OAuth subscription credential managed by the gateway's single refresher.",
+              "enum": [
+                "chat_gpt_o_auth"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ModelProtocol": {
+          "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
+          "oneOf": [
+            {
+              "description": "OpenAI Responses API (`/v1/responses`).",
+              "enum": [
+                "open_ai_responses"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Anthropic Messages API (`/v1/messages`).",
+              "enum": [
+                "anthropic_messages"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
+              "enum": [
+                "open_ai_chat_completions"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "ScopeBound": {
+          "description": "Enclosing bounded scope attached to a spend slice (`token_bound` / `cost_bound`).",
+          "properties": {
+            "max_cost_micros": {
+              "description": "Optional total cost ceiling in micro-USD ($1 = 1_000_000 micros) across EVERY slice.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "max_tokens": {
+              "description": "Optional total token ceiling summed across EVERY slice sharing `scope_id`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "scope_id": {
+              "description": "Unique enclosing scope identifier (e.g. `exec:<id>` or `loop:<id>`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope_id"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Control-plane grant creating a slice before dispatching an embedded-harness attempt (`POST /control/v1/slices`).",
+      "properties": {
+        "allowed_models": {
+          "description": "Exact model IDs permitted on this slice.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "attempt_id": {
+          "description": "Attempt identifier bound to this slice.",
+          "type": "string"
+        },
+        "deadline_unix_ms": {
+          "description": "Unix epoch ms after which the gateway refuses new marks and cuts active streams.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "grant_cost_micros": {
+          "description": "Optional cost grant in micro-USD escrowed to this specific slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "grant_tokens": {
+          "description": "Optional token grant escrowed to this specific slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lease_epoch": {
+          "description": "Control-plane lease epoch of the attempt.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "login_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LoginMode"
+            }
+          ],
+          "description": "Credential mode permitted on this slice."
+        },
+        "node_generation": {
+          "description": "Node storage generation.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Stable node ULID.",
+          "type": "string"
+        },
+        "node_incarnation": {
+          "description": "Active node incarnation bound to this slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_public_key_hex": {
+          "description": "Admitted node's Ed25519 verifying key (64 lowercase hex chars).",
+          "type": "string"
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ModelProtocol"
+            }
+          ],
+          "description": "Model wire protocol permitted on this slice."
+        },
+        "scopes": {
+          "description": "Enclosing bounded scopes (token and/or cost). Empty means `time_bound` only.",
+          "items": {
+            "$ref": "#/definitions/ScopeBound"
+          },
+          "type": "array"
+        },
+        "slice_id": {
+          "description": "Unique slice identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "allowed_models",
+        "attempt_id",
+        "deadline_unix_ms",
+        "lease_epoch",
+        "login_mode",
+        "node_generation",
+        "node_id",
+        "node_incarnation",
+        "node_public_key_hex",
+        "protocol",
+        "scopes",
+        "slice_id"
+      ],
+      "title": "SliceGrantRequest",
+      "type": "object"
+    },
+    "SliceGrantResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Acknowledgement returned once the gateway has durably journaled a slice.",
+      "properties": {
+        "gateway_generation": {
+          "description": "Gateway durable generation that journaled this slice.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "journaled_at_unix_ms": {
+          "description": "Unix epoch ms when journaled.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "slice_id": {
+          "description": "Echoed slice ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "gateway_generation",
+        "journaled_at_unix_ms",
+        "slice_id"
+      ],
+      "title": "SliceGrantResponse",
+      "type": "object"
+    },
+    "SliceRefillRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Control-plane refill adding escrowed grant to an open slice (`POST /control/v1/slices/{id}/refill`).",
+      "properties": {
+        "add_cost_micros": {
+          "description": "Additional micro-USD escrowed.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "add_tokens": {
+          "description": "Additional tokens escrowed.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "add_cost_micros",
+        "add_tokens"
+      ],
+      "title": "SliceRefillRequest",
+      "type": "object"
+    },
+    "SliceRevokeRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Control-plane slice revocation request (`POST /control/v1/slices/{id}/revoke`).",
+      "properties": {
+        "reason": {
+          "description": "Reason recorded on any active `Open` mark cut during revocation.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "SliceRevokeRequest",
+      "type": "object"
+    }
+  }
+}

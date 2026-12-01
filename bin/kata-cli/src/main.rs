@@ -1,4 +1,4 @@
-//! Thin, macOS/Linux-portable System 1 CLI for kata (ADR 0003 §1 & A4,
+//! Thin, macOS/Linux-portable kata toolchain & client CLI (ADR 0003 §1 & A4,
 //! ADR 0005 Layer 1C).
 //!
 //! Holds ZERO runtime, database, VCS, worker, agent, or Linux-only crates —
@@ -31,7 +31,7 @@ enum OutputFormat {
 #[command(
     name = "kata-cli",
     version,
-    about = "Thin, portable System 1 authoring and remote-control CLI for kata"
+    about = "Thin, portable kata toolchain & remote-control client CLI"
 )]
 struct Cli {
     /// Base URL of the remote kata-control API.

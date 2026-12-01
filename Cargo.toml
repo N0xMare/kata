@@ -2,14 +2,18 @@
 resolver = "2"
 members = [
     "bin/kata",
-    # Thin, macOS/Linux-portable System 1 authoring & remote-control CLI
+    # Thin, macOS/Linux-portable kata toolchain & client CLI
     # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
     # kata-op-contract, kata-program, and kata-client only.
     "bin/kata-cli",
-    # Dedicated Linux System 2 control-plane binary (ADR 0003 §1 & S1,
+    # Dedicated Linux control-plane binary (ADR 0003 §1 & S1,
     # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
     # zero worker/agent/nanocode/Code-Mode crates.
     "bin/kata-control",
+    # Standalone Linux Model Gateway binary (ADR 0003 §5 & S3,
+    # ADR 0005 Layer 4): holds model credentials, enforces spend slices,
+    # journals OPEN/CLOSED/UNKNOWN marks, and mirrors node revocations.
+    "bin/kata-gateway",
     "bin/kata-worker",
     # The OCI provider: it starts the rootless OCI container
     # `oci_bundle::spec_for` described, from the plan's `config.json` bytes, by
@@ -72,6 +76,12 @@ members = [
     # node enrollment & immediate revocation, durable intake journal,
     # CLOCK_BOOTTIME lease windows, and outbound WebSocket WorkerTransport.
     "crates/node-session",
+    # Backend-neutral Model Gateway wire contract (ADR 0003 §5 & S3,
+    # ADR 0005 Layer 4): slices, marks, revocation mirror, OAuth refresh lock,
+    # and schemars JSON Schemas shared with cloudflare/gateway/.
+    "crates/gateway-contract",
+    # All-Linux Rust Model Gateway implementation (ADR 0003 S3, ADR 0005 Layer 4).
+    "crates/gateway",
     "crates/vcs",
     "crates/api",
     "crates/client",
@@ -86,7 +96,7 @@ members = [
 # inside this directory, so cargo would otherwise make it a member: it is
 # nanocode's code, built under nanocode's own lints, and is never linted or
 # tested as kata's (`just fmt` leaves it alone too: it formats members only).
-exclude = ["vendor/nanocode-code-mode-engine"]
+exclude = ["vendor/nanocode-code-mode-engine", "cloudflare"]
 # What a bare `cargo build --release` in a checkout builds: exactly the shipped
 # binaries, which is the source install (README). `kata host setup`, run from
 # `target/release/kata`, provisions the two provider members from beside it,
@@ -98,14 +108,18 @@ exclude = ["vendor/nanocode-code-mode-engine"]
 # runtime under it) and kata-eval build only under `--workspace` or `-p`.
 default-members = [
     "bin/kata",
-    # Thin, macOS/Linux-portable System 1 authoring & remote-control CLI
+    # Thin, macOS/Linux-portable kata toolchain & client CLI
     # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
     # kata-op-contract, kata-program, and kata-client only.
     "bin/kata-cli",
-    # Dedicated Linux System 2 control-plane binary (ADR 0003 §1 & S1,
+    # Dedicated Linux control-plane binary (ADR 0003 §1 & S1,
     # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
     # zero worker/agent/nanocode/Code-Mode crates.
     "bin/kata-control",
+    # Standalone Linux Model Gateway binary (ADR 0003 §5 & S3,
+    # ADR 0005 Layer 4): holds model credentials, enforces spend slices,
+    # journals OPEN/CLOSED/UNKNOWN marks, and mirrors node revocations.
+    "bin/kata-gateway",
     "bin/kata-worker",
     "bin/kata-provider-youki",
     "bin/kata-oci-hook",
@@ -411,6 +425,8 @@ kata-effects-contract = { path = "crates/effects-contract" }
 kata-content-contract = { path = "crates/content-contract" }
 kata-content-plane = { path = "crates/content-plane" }
 kata-node-session = { path = "crates/node-session" }
+kata-gateway-contract = { path = "crates/gateway-contract" }
+kata-gateway = { path = "crates/gateway" }
 kata-vcs = { path = "crates/vcs" }
 kata-api = { path = "crates/api" }
 kata-client = { path = "crates/client" }

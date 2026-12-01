@@ -6565,6 +6565,12 @@ dev-loop-check:
     python3 scripts/dev-loop.py check --self-test
     python3 scripts/dev-loop.py check
 
+# Run the zero-dependency Node TypeScript test suite for the Cloudflare edge
+# Model Gateway (`cloudflare/gateway/`), covering Web Crypto Ed25519 signing,
+# SQLite GatewayDO slice/mark/revocation semantics, and orphan-mark alarms.
+cloudflare-gateway-test:
+    node --test cloudflare/gateway/src/gateway.test.ts
+
 # Refuse credentials, auth headers, bearer/OAuth tokens, cookie values, private session
 # data, email addresses and unsanitized provider payloads in the committed evidence and
 # the test fixtures (the `Evidence and fixtures` routing row in

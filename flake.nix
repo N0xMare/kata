@@ -107,6 +107,7 @@
         "kata"
         "kata-cli"
         "kata-control"
+        "kata-gateway"
         "kata-worker"
       ];
 
@@ -365,6 +366,9 @@
           kataControlModule = import ./nix/modules/kata-control.nix {
             kataDefaultPackage = self.packages.${system}.kata;
           };
+          kataGatewayModule = import ./nix/modules/kata-gateway.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+          };
           kataServerModule = import ./nix/modules/kata-server.nix {
             inherit kataControlModule kataNodeModule;
           };
@@ -372,6 +376,7 @@
         {
           kata-node = kataNodeModule;
           kata-control = kataControlModule;
+          kata-gateway = kataGatewayModule;
           kata-server = kataServerModule;
           default = kataServerModule;
         };

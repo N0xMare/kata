@@ -69,6 +69,97 @@ pub(crate) use session::{
     CAPSULE_SHELL, CAPSULE_STATEMENT, PLATFORM, TIMEZONE, removed_system_blocks,
 };
 
+/// Credential-free Model Gateway configuration for a remote `kata-node`
+/// (ADR 0003 §5, ADR 0005 Layer 4).
+///
+/// Holds ZERO provider API keys or OAuth tokens — only the gateway URL,
+/// slice/attempt fence, and the node's own Ed25519 signing key. The gateway
+/// authenticates the node signature, enforces spend slices and marks, strips
+/// any client auth header, and injects the provider credential server-side.
+#[derive(Clone)]
+pub struct GatewayAuthConfig {
+    /// Gateway base URL (e.g. `https://gw.example.com` or `http://127.0.0.1:8460`).
+    pub base_url: String,
+    /// Control-granted spend slice identifier.
+    pub slice_id: String,
+    /// Attempt identifier bound to `slice_id`.
+    pub attempt_id: String,
+    /// Active node incarnation bound to `slice_id`.
+    pub node_incarnation: u64,
+    /// Login mode declared on `slice_id`.
+    pub login_mode: kata_gateway_contract::LoginMode,
+    /// Node's Ed25519 signing key (redacted in `Debug`).
+    pub node_signing_key: kata_crypto::SigningKey,
+}
+
+impl std::fmt::Debug for GatewayAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayAuthConfig")
+            .field("base_url", &self.base_url)
+            .field("slice_id", &self.slice_id)
+            .field("attempt_id", &self.attempt_id)
+            .field("node_incarnation", &self.node_incarnation)
+            .field("login_mode", &self.login_mode)
+            .field("node_signing_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl GatewayAuthConfig {
+    /// Compute the signed Ed25519 gateway headers for a `POST` to `canonical_path`
+    /// carrying `body` at `now_unix_ms`.
+    #[must_use]
+    pub fn sign_request_headers(
+        &self,
+        canonical_path: &str,
+        body: &[u8],
+        now_unix_ms: u64,
+    ) -> Vec<(&'static str, String)> {
+        use sha2::Digest as _;
+        let body_sha = hex::encode(sha2::Sha256::digest(body));
+        let preimage = kata_gateway_contract::node_request_signing_bytes(
+            "POST",
+            canonical_path,
+            &self.slice_id,
+            &self.attempt_id,
+            self.node_incarnation,
+            now_unix_ms,
+            &body_sha,
+        );
+        let sig = self.node_signing_key.sign(&preimage);
+        vec![
+            (
+                kata_gateway_contract::HEADER_NODE_PUBKEY,
+                hex::encode(self.node_signing_key.verifying_key().to_bytes()),
+            ),
+            (
+                kata_gateway_contract::HEADER_NODE_SIG,
+                hex::encode(sig.to_bytes()),
+            ),
+            (
+                kata_gateway_contract::HEADER_NODE_TIMESTAMP,
+                now_unix_ms.to_string(),
+            ),
+            (
+                kata_gateway_contract::HEADER_SLICE_ID,
+                self.slice_id.clone(),
+            ),
+            (
+                kata_gateway_contract::HEADER_ATTEMPT_ID,
+                self.attempt_id.clone(),
+            ),
+            (
+                kata_gateway_contract::HEADER_NODE_INCARNATION,
+                self.node_incarnation.to_string(),
+            ),
+            (
+                kata_gateway_contract::HEADER_LOGIN_MODE,
+                self.login_mode.as_str().to_owned(),
+            ),
+        ]
+    }
+}
+
 /// The credential the worker loads for a harness turn, carried to the adapter
 /// in a [`kata_types::agent::HarnessCredential`]. The worker builds it before
 /// the container launches; the adapter refuses `credential_unavailable` when the
@@ -79,9 +170,17 @@ pub enum HarnessAuth {
     OpenAi(nanocode_backend_codex::client::OpenAiAuth),
     /// An Anthropic API key.
     AnthropicApiKey(String),
+    /// Credential-free remote Model Gateway (Linux `kata-gateway` or `cloudflare/gateway/`).
+    Gateway(Box<GatewayAuthConfig>),
 }
 
 impl HarnessAuth {
+    /// Construct a credential-free Model Gateway carrier.
+    #[must_use]
+    pub fn gateway(config: GatewayAuthConfig) -> Self {
+        Self::Gateway(Box::new(config))
+    }
+
     /// An API key for `kind`'s provider: the carrier of an `env:<VAR>`
     /// credential, which the worker builds before the container launches.
     #[must_use]
@@ -114,6 +213,7 @@ impl std::fmt::Debug for HarnessAuth {
         formatter.write_str(match self {
             Self::OpenAi(_) => "HarnessAuth::OpenAi(<redacted>)",
             Self::AnthropicApiKey(_) => "HarnessAuth::AnthropicApiKey(<redacted>)",
+            Self::Gateway(_) => "HarnessAuth::Gateway(<redacted>)",
         })
     }
 }
@@ -240,11 +340,60 @@ mod tests {
                 HarnessAuth::api_key(AdapterKind::NanocodeAnthropic, key.to_owned()),
                 "HarnessAuth::AnthropicApiKey(<redacted>)",
             ),
+            (
+                HarnessAuth::gateway(super::GatewayAuthConfig {
+                    base_url: "https://gw.example.test".to_owned(),
+                    slice_id: "sl-1".to_owned(),
+                    attempt_id: "att-1".to_owned(),
+                    node_incarnation: 1,
+                    login_mode: kata_gateway_contract::LoginMode::ApiKey,
+                    node_signing_key: kata_crypto::SigningKey::from_seed([7u8; 32]),
+                }),
+                "HarnessAuth::Gateway(<redacted>)",
+            ),
         ] {
             for rendered in [format!("{auth:?}"), format!("{auth:#?}")] {
                 assert_eq!(rendered, arm);
                 assert!(!rendered.contains(key), "{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn gateway_auth_config_signs_ed25519_headers_without_any_provider_key() {
+        let sk = kata_crypto::SigningKey::from_seed([9u8; 32]);
+        let cfg = super::GatewayAuthConfig {
+            base_url: "https://gw.example.test".to_owned(),
+            slice_id: "sl-42".to_owned(),
+            attempt_id: "att-42".to_owned(),
+            node_incarnation: 3,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: sk.clone(),
+        };
+        let body = br#"{"model":"claude-sonnet-4"}"#;
+        let headers = cfg.sign_request_headers("/v1/messages", body, 1_700_000_000_000);
+        let sig_hex = headers
+            .iter()
+            .find(|(k, _)| *k == kata_gateway_contract::HEADER_NODE_SIG)
+            .map(|(_, v)| v.as_str())
+            .expect("signature header present");
+        let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
+        let body_sha = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(body))
+        };
+        let preimage = kata_gateway_contract::node_request_signing_bytes(
+            "POST",
+            "/v1/messages",
+            "sl-42",
+            "att-42",
+            3,
+            1_700_000_000_000,
+            &body_sha,
+        );
+        sk.verifying_key()
+            .verify(&preimage, &kata_crypto::Signature::from_bytes(sig_bytes))
+            .expect("Ed25519 gateway header signature must verify");
+        assert!(format!("{cfg:?}").contains("<redacted>"));
     }
 }
