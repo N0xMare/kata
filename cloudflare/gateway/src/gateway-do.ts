@@ -672,6 +672,95 @@ export class GatewayDO {
     );
   }
 
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    try {
+      if (request.method === "POST" && path === "/_do/grant-slice") {
+        const body = (await request.json()) as {
+          req: SliceGrantRequest;
+          now_unix_ms: number;
+        };
+        return Response.json(this.engine.grantSlice(body.req, body.now_unix_ms), { status: 200 });
+      }
+      if (request.method === "POST" && path === "/_do/refill-slice") {
+        const body = (await request.json()) as {
+          slice_id: string;
+          req: SliceRefillRequest;
+        };
+        this.engine.refillSlice(body.slice_id, body.req);
+        return new Response(null, { status: 204 });
+      }
+      if (request.method === "POST" && path === "/_do/revoke-slice") {
+        const body = (await request.json()) as {
+          slice_id: string;
+          reason: string;
+          now_unix_ms: number;
+        };
+        return Response.json(
+          this.engine.revokeSlice(body.slice_id, body.reason, body.now_unix_ms),
+          { status: 200 },
+        );
+      }
+      if (request.method === "POST" && path === "/_do/record-node-revocation") {
+        const body = (await request.json()) as {
+          req: NodeRevocationSyncRequest;
+          now_unix_ms: number;
+        };
+        return Response.json(this.engine.recordNodeRevocation(body.req, body.now_unix_ms), {
+          status: 200,
+        });
+      }
+      if (request.method === "POST" && path === "/_do/list-marks") {
+        const body = (await request.json()) as { slice_id?: string };
+        return Response.json(this.engine.listMarks(body.slice_id), { status: 200 });
+      }
+      if (request.method === "POST" && path === "/_do/oauth-lock") {
+        const body = (await request.json()) as {
+          req: OAuthRefreshLockRequest;
+          now_unix_ms: number;
+        };
+        return Response.json(this.engine.acquireOAuthRefreshLock(body.req, body.now_unix_ms), {
+          status: 200,
+        });
+      }
+      if (request.method === "POST" && path === "/_do/admit-and-open-mark") {
+        const body = (await request.json()) as OpenMarkInput;
+        return Response.json(await this.engine.admitAndOpenMark(body), { status: 200 });
+      }
+      if (request.method === "POST" && path === "/_do/close-mark") {
+        const body = (await request.json()) as {
+          gateway_generation: number;
+          mark_seq: number;
+          terminal: MarkTerminal;
+          now_unix_ms: number;
+        };
+        this.engine.closeMark(
+          body.gateway_generation,
+          body.mark_seq,
+          body.terminal,
+          body.now_unix_ms,
+        );
+        return new Response(null, { status: 204 });
+      }
+      return Response.json(
+        { code: "invalid_request", message: `unknown DO route ${path}`, should_retry: false },
+        { status: 404 },
+      );
+    } catch (err) {
+      if (err instanceof GatewayRefusalError) {
+        return Response.json(
+          { code: err.code, message: err.message, should_retry: err.shouldRetry },
+          { status: 409 },
+        );
+      }
+      return Response.json(
+        { code: "invalid_request", message: String(err), should_retry: false },
+        { status: 500 },
+      );
+    }
+  }
+
   async alarm(): Promise<void> {
     await this.engine.settleOrphanedOpenMarks(Date.now());
   }

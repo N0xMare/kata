@@ -27,12 +27,18 @@ import {
 } from "../../generated/types.ts";
 import { bytesToHex, sha256Hex } from "./crypto.ts";
 import {
+  GatewayDO,
   GatewayDOEngine,
   type SqlRow,
   type SqlStorageAdapter,
   type SqlValue,
 } from "./gateway-do.ts";
-import { createGatewayFetchHandler, type FetchLike, type GatewayWorkerEnv } from "./worker.ts";
+import workerDefault, {
+  createGatewayFetchHandler,
+  extractWireUsage,
+  type FetchLike,
+  type GatewayWorkerEnv,
+} from "./worker.ts";
 
 function makeNodeSqliteAdapter(): { db: DatabaseSync; adapter: SqlStorageAdapter } {
   const db = new DatabaseSync(":memory:");
@@ -439,4 +445,108 @@ test("Cloudflare Worker + GatewayDO enforces Ed25519 auth, credential injection,
     reason: "alarm_orphan_timeout",
     delivered: true,
   });
+});
+
+test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => {
+  const sseBody = [
+    "event: message_start",
+    'data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":42,"output_tokens":1}}}',
+    "",
+    "event: content_block_delta",
+    'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}',
+    "",
+    "event: message_delta",
+    'data: {"type":"message_delta","usage":{"output_tokens":19}}',
+    "",
+    "event: message_stop",
+    'data: {"type":"message_stop"}',
+  ].join("\n");
+  assert.deepEqual(extractWireUsage(sseBody), {
+    input_tokens: 42,
+    output_tokens: 19,
+    cost_micros: null,
+  });
+});
+
+test("default Worker fetch routes through GatewayDO.fetch stub RPC cleanly", async () => {
+  const { adapter } = makeNodeSqliteAdapter();
+  const gatewayDo = new GatewayDO(
+    {
+      storage: {
+        sql: {
+          exec(query: string, ...bindings: SqlValue[]) {
+            return { toArray: () => adapter.exec(query, ...bindings) };
+          },
+        },
+        async setAlarm() {},
+      },
+    },
+    { ORPHAN_MARK_TIMEOUT_MS: "90000" },
+  );
+
+  const env: GatewayWorkerEnv = {
+    KATA_GATEWAY_CONTROL_TOKEN: "do-rpc-secret",
+    GATEWAY_DO: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          gatewayDo.fetch(input instanceof Request ? input : new Request(input, init)),
+      }),
+    },
+  };
+
+  const healthResp = await workerDefault.fetch(
+    new Request("https://kata-gateway.workers.dev/healthz"),
+    env,
+  );
+  assert.equal(healthResp.status, 200);
+  assert.deepEqual(await healthResp.json(), { ok: true, protocol_version: 1 });
+
+  const node = await generateEd25519NodeKeypair();
+  const grantResp = await workerDefault.fetch(
+    new Request("https://kata-gateway.workers.dev/control/v1/slices", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer do-rpc-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        slice_id: "sl-do-rpc",
+        attempt_id: "att-do-rpc",
+        lease_epoch: 1,
+        node_id: "node-do",
+        node_public_key_hex: node.publicKeyHex,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: "anthropic_messages",
+        login_mode: "api_key",
+        allowed_models: ["claude-haiku-4-5-20251001"],
+        deadline_unix_ms: Date.now() + 60_000,
+        scopes: [],
+        grant_tokens: 1000,
+        grant_cost_micros: null,
+      } satisfies SliceGrantRequest),
+    }),
+    env,
+  );
+  assert.equal(grantResp.status, 200);
+  const granted = (await grantResp.json()) as { slice_id: string; gateway_generation: number };
+  assert.equal(granted.slice_id, "sl-do-rpc");
+  assert.equal(granted.gateway_generation, 1);
+
+  const revokeResp = await workerDefault.fetch(
+    new Request("https://kata-gateway.workers.dev/control/v1/slices/sl-do-rpc/revoke", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer do-rpc-secret",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "test_done" }),
+    }),
+    env,
+  );
+  assert.equal(revokeResp.status, 200);
+  const closed = (await revokeResp.json()) as SliceClosedResponse;
+  assert.equal(closed.slice_id, "sl-do-rpc");
+  assert.equal(closed.unspent_tokens_returned, 1000);
 });
