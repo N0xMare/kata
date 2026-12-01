@@ -19,6 +19,7 @@ use kata_op_contract::responses::CheckResponse;
 use kata_program::execution_program::VerifierStatus;
 use kata_program::library::{WorkflowEntry, WorkflowLibrary};
 use kata_program::preflight::WorkflowCompiledArtifact;
+use kata_types::deployment_facts::DeploymentFacts;
 use std::path::Path;
 
 use super::output::{self, OutputFormat};
@@ -29,7 +30,8 @@ mod json;
 mod render;
 
 use check::{
-    anyhow_to_op_error, build_workflow_artifact_from_file, build_workflow_check_all_report,
+    anyhow_to_op_error, build_workflow_artifact_from_file,
+    build_workflow_artifact_from_file_with_facts, build_workflow_check_all_report,
     resolve_workflow_check_input, workflow_check_all_summary, workflow_check_summary,
 };
 use json::{
@@ -55,14 +57,16 @@ pub(crate) fn run_workflows_cmd(cmd: WorkflowsCmd, format: OutputFormat) -> Resu
             all,
             deny_warnings,
             config,
+            against,
         } => {
-            install_node_facts_from_config_flag(config.as_deref())?;
+            let facts = resolve_check_deployment_facts(against.as_deref(), config.as_deref())?;
             run_workflow_check(
                 &library,
                 "kata workflows check",
                 workflow.as_deref(),
                 all,
                 deny_warnings,
+                facts.as_ref(),
                 format,
                 CheckJson::Detail,
             )
@@ -154,6 +158,90 @@ fn install_node_facts_from_config_flag(config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Resolve explicit [`DeploymentFacts`] for `kata check` / `kata workflows check`
+/// without mutating process globals:
+///
+/// - `--against <url>` fetches and verifies `GET /api/v1/deployment/facts`
+///   (honoring `KATA_API_TOKEN` when present), judging all four node fact
+///   classes including `environment`;
+/// - `--against <file>` reads and verifies a local JSON `DeploymentFactsDocument`;
+/// - `--config <kata.toml>` builds facts from config (leaving `environment`
+///   absent/deferred, matching prior `--config` behavior);
+/// - passing both `--against` and `--config` is refused as `usage`;
+/// - passing neither falls back to [`DeploymentFacts::from_installed_process`]
+///   (`None` on a node-less CLI).
+fn resolve_check_deployment_facts(
+    against: Option<&str>,
+    config: Option<&Path>,
+) -> Result<Option<DeploymentFacts>> {
+    match (against, config) {
+        (Some(_), Some(_)) => {
+            Err(OpError::usage("cannot specify both `--against` and `--config`").into())
+        }
+        (Some(target), None) => Ok(Some(load_deployment_facts_from_target(target)?)),
+        (None, Some(config_path)) => {
+            let manager = kata_core::ConfigManager::load(config_path)
+                .with_context(|| format!("loading --config {}", config_path.display()))?;
+            let facts =
+                DeploymentFacts::from_config(&manager.snapshot(), None).with_context(|| {
+                    format!("building deployment facts from {}", config_path.display())
+                })?;
+            Ok(Some(facts))
+        }
+        (None, None) => Ok(DeploymentFacts::from_installed_process()),
+    }
+}
+
+fn load_deployment_facts_from_target(target: &str) -> Result<DeploymentFacts> {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let client = kata_client::KataClient::new_with_env_token(target).map_err(|err| {
+            anyhow::Error::new(OpError::usage(format!(
+                "invalid --against URL {target:?}: {err}"
+            )))
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("starting tokio runtime for --against fetch")?;
+        return runtime.block_on(client.deployment_facts()).map_err(|err| {
+            let op_err = match err.op_error_code() {
+                Some(code) => OpError::new(
+                    code,
+                    format!("fetching deployment facts from {target}: {err}"),
+                    matches!(
+                        code,
+                        kata_op_contract::OpErrorCode::Network
+                            | kata_op_contract::OpErrorCode::Capacity
+                    ),
+                ),
+                None => OpError::network(format!("fetching deployment facts from {target}: {err}")),
+            };
+            anyhow::Error::new(op_err)
+        });
+    }
+
+    let path = Path::new(target);
+    let bytes = std::fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::new(OpError::not_found(format!(
+                "deployment facts file {} was not found",
+                path.display()
+            )))
+        } else {
+            anyhow::Error::new(OpError::usage(format!(
+                "reading deployment facts file {}: {err}",
+                path.display()
+            )))
+        }
+    })?;
+    DeploymentFacts::from_json_bytes(&bytes).map_err(|err| {
+        anyhow::Error::new(OpError::usage(format!(
+            "invalid deployment facts in {}: {err}",
+            path.display()
+        )))
+    })
+}
+
 /// Product-facing `kata check` wrapper over the same checker used by
 /// `kata workflows check`.
 pub(crate) fn run_check_cmd(
@@ -161,9 +249,10 @@ pub(crate) fn run_check_cmd(
     check_all: bool,
     deny_warnings: bool,
     config: Option<&Path>,
+    against: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    install_node_facts_from_config_flag(config)?;
+    let facts = resolve_check_deployment_facts(against, config)?;
     let library = WorkflowLibrary::default_roots();
     run_workflow_check(
         &library,
@@ -171,6 +260,7 @@ pub(crate) fn run_check_cmd(
         workflow,
         check_all,
         deny_warnings,
+        facts.as_ref(),
         format,
         CheckJson::Contract,
     )
@@ -326,6 +416,7 @@ pub(crate) fn check_for_contract(req: &CheckRequest) -> Result<CheckResponse, Op
                     "no workflows found in the effective library set",
                 ));
             }
+            let installed = DeploymentFacts::from_installed_process();
             let reports: Vec<WorkflowCheckAllReport> = entries
                 .iter()
                 .map(|entry| {
@@ -334,6 +425,7 @@ pub(crate) fn check_for_contract(req: &CheckRequest) -> Result<CheckResponse, Op
                         &entry.path,
                         library.roots(),
                         req.deny_warnings,
+                        installed.as_ref(),
                     )
                 })
                 .collect();
@@ -405,6 +497,7 @@ fn run_workflow_check(
     workflow: Option<&str>,
     check_all: bool,
     deny_warnings: bool,
+    facts: Option<&DeploymentFacts>,
     format: OutputFormat,
     json: CheckJson,
 ) -> Result<()> {
@@ -418,9 +511,9 @@ fn run_workflow_check(
         ))
         .into()),
         (Some(workflow), false) => {
-            workflows_check_one(library, workflow, deny_warnings, format, json)
+            workflows_check_one(library, workflow, deny_warnings, facts, format, json)
         }
-        (None, true) => workflows_check_all(library, deny_warnings, format, json),
+        (None, true) => workflows_check_all(library, deny_warnings, facts, format, json),
     }
 }
 
@@ -470,6 +563,7 @@ fn workflows_check_one(
     library: &WorkflowLibrary,
     workflow: &str,
     deny_warnings: bool,
+    facts: Option<&DeploymentFacts>,
     format: OutputFormat,
     json: CheckJson,
 ) -> Result<()> {
@@ -478,7 +572,7 @@ fn workflows_check_one(
     // `usage`, as `check_for_contract` classifies it: a workflow that does not
     // compile is the caller's to fix, one class on every check face. A context,
     // so `main` still prints the compiler's report as the cause chain.
-    let artifact = build_workflow_artifact_from_file(&path, library.roots())
+    let artifact = build_workflow_artifact_from_file_with_facts(&path, library.roots(), facts)
         .map_err(|e| e.context(OpError::usage(format!("compiling {workflow}"))))?;
     let summary = workflow_check_summary(&artifact, deny_warnings);
 
@@ -508,6 +602,7 @@ fn workflows_check_one(
 fn workflows_check_all(
     library: &WorkflowLibrary,
     deny_warnings: bool,
+    facts: Option<&DeploymentFacts>,
     format: OutputFormat,
     json: CheckJson,
 ) -> Result<()> {
@@ -523,6 +618,7 @@ fn workflows_check_all(
             &entry.path,
             library.roots(),
             deny_warnings,
+            facts,
         ));
     }
     let summary = workflow_check_all_summary(&reports);

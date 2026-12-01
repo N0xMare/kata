@@ -216,6 +216,7 @@ auth = {{ type = "signed_token", verifying_key_env = "API_VERIFYING_KEY" }}
                 all: false,
                 deny_warnings: false,
                 config: Some(config.clone()),
+                against: None,
             },
         })
     };
@@ -311,6 +312,7 @@ credential = {credential}
                 all: false,
                 deny_warnings: false,
                 config: Some(config.clone()),
+                against: None,
             },
         })
     };
@@ -397,6 +399,7 @@ credential = {{ mode = "{mode}", source = "kata_login" }}
                 all: false,
                 deny_warnings: false,
                 config: Some(config.clone()),
+                against: None,
             },
         })
     };
@@ -487,6 +490,7 @@ auth = {{ type = "signed_token", verifying_key_env = "API_VERIFYING_KEY" }}
                 all: false,
                 deny_warnings: false,
                 config: Some(config.clone()),
+                against: None,
             },
         })
     };

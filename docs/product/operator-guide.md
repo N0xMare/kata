@@ -401,7 +401,11 @@ skipped is never silent. `--config <kata.toml>` installs that config's facts, so
 same check judges `agents`, `ceilings` and `egress` as that node would; the
 environment's programs are resolved from the node's store at boot, so a `--config`
 check still names `environment` when a stage `requires` a program — `note: not judged without a booted node: environment — a
-booted node judges them at admission`, with no pointer back at `--config`. The same pack on a
+booted node judges them at admission`, with no pointer back at `--config`. To judge all
+four classes (including `environment`) without a local booted node or local `kata.toml`,
+pass `--against <url|file>` (`kata check <pack> --against https://...` fetches and verifies
+the self-hashed `DeploymentFactsDocument` from `GET /api/v1/deployment/facts`; a local file
+path reads a saved snapshot; `--against` and `--config` are mutually exclusive). The same pack on a
 booted node is refused by name at CHECK/admission. Every other arm above judges the
 pack alone and still refuses — the installed `[containment]` policy among them: the
 only stage it refuses, a model stage with `sandbox = "host"`, every check refuses as

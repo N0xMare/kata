@@ -46,7 +46,7 @@ workflow("dispatch-policy-missing", root = [only])
         compile_execution_program(&checked).expect("execution program compiles"),
         &stage_id,
     );
-    let preflight = build_workflow_preflight(&checked, &invocation_plan, &program)
+    let preflight = build_workflow_preflight(&checked, &invocation_plan, &program, None)
         .expect("a preflight over a verifier-rejected program still builds");
 
     let dispatch_policy = preflight

@@ -51,6 +51,7 @@ fn cli_parses_top_level_workflow_check() {
         all,
         deny_warnings,
         config,
+        against,
     } = cli.command
     else {
         panic!("expected check command");
@@ -60,6 +61,7 @@ fn cli_parses_top_level_workflow_check() {
     assert!(!all);
     assert!(deny_warnings);
     assert!(config.is_none());
+    assert!(against.is_none());
 }
 
 #[test]

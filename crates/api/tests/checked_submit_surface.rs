@@ -40,7 +40,7 @@ fn public_inspect_helpers_compile_to_execution_program_artifacts() {
     );
     assert!(
         preflight.contains(
-            "let execution_program = compile_execution_program_with_library(checked, binder, &mut deferred)?;"
+            "compile_execution_program_with_library_and_facts(checked, binder, facts, &mut deferred)?;"
         ),
         "compiled artifacts must lower through the ExecutionProgram compiler, handed the deferred-node-facts collector"
     );
@@ -60,9 +60,11 @@ fn public_inspect_helpers_compile_to_execution_program_artifacts() {
         preflight_builders,
         owned_names(&[
             "build_workflow_compiled_artifact_from_file",
+            "build_workflow_compiled_artifact_from_file_with_facts",
             "build_starlark_workflow_compiled_artifact",
+            "build_starlark_workflow_compiled_artifact_with_facts",
         ]),
-        "inspect/preflight must expose exactly the file-backed and inline-Starlark checked artifact builders"
+        "inspect/preflight must expose exactly the file-backed and inline-Starlark checked artifact builders (with and without explicit DeploymentFacts)"
     );
 
     let workflow_lib =
@@ -118,7 +120,9 @@ fn public_inspect_helpers_compile_to_execution_program_artifacts() {
         public_compilers,
         owned_names(&[
             "compile_execution_program_from_file",
+            "compile_execution_program_from_file_with_facts",
             "compile_starlark_execution_program",
+            "compile_starlark_execution_program_with_facts",
             "compile_agent_run_execution_program",
             "compile_execution_program_from_parts_for_tests",
         ]),
@@ -966,10 +970,13 @@ const COMPILE_SURFACES: &[&str] = &[
     "compile_inline_starlark_execution_program",
     "compile_execution_program",
     "compile_execution_program_with_library",
+    "compile_execution_program_with_library_and_facts",
     "compile_execution_program_with_options",
     "compile_execution_program_from_parts",
     "compile_execution_program_from_file",
+    "compile_execution_program_from_file_with_facts",
     "compile_starlark_execution_program",
+    "compile_starlark_execution_program_with_facts",
     "compile_agent_run_execution_program",
 ];
 
@@ -1044,7 +1051,7 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
     // -- the compiler delegating to itself -----------------------------------
     (
         "crates/program/src/execution_program/compile.rs",
-        "compile_execution_program_with_library",
+        "compile_execution_program_with_library_and_facts",
         CompileSiteClass::CompilerInternal,
     ),
     // A subworkflow child is compiled at its PARENT's check, through the same
@@ -1062,7 +1069,17 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
     ),
     (
         "crates/program/src/execution_program/compile.rs",
+        "compile_execution_program_from_file_with_facts",
+        CompileSiteClass::CompilerInternal,
+    ),
+    (
+        "crates/program/src/execution_program/compile.rs",
         "compile_starlark_execution_program",
+        CompileSiteClass::CompilerInternal,
+    ),
+    (
+        "crates/program/src/execution_program/compile.rs",
+        "compile_starlark_execution_program_with_facts",
         CompileSiteClass::CompilerInternal,
     ),
     (

@@ -122,7 +122,8 @@ impl DeferredNodeFact {
 /// `work_delta_entries` against them by name, and every capsule stage's
 /// recorded memory and process bounds against the two `capsule_*` ceilings
 /// (`capsule_budget_over_node_ceiling`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeBudgetCeilings {
     /// `[node] output_bytes_ceiling` — the combined capture bound's ceiling.
     pub output_bytes: u64,
@@ -203,6 +204,14 @@ pub fn install_node_agents(
 #[must_use]
 pub fn installed_node_agent(label: &str) -> Option<crate::config::AgentBackendConfig> {
     NODE_AGENTS.read().unwrap().get(label).cloned()
+}
+
+/// All `[agents.<label>]` configs this node declared — cloned snapshot for
+/// constructing [`crate::deployment_facts::DeploymentFacts`].
+#[must_use]
+pub fn installed_node_agents()
+-> std::collections::BTreeMap<String, crate::config::AgentBackendConfig> {
+    NODE_AGENTS.read().unwrap().clone()
 }
 
 /// This node's `[node] egress_allow` — the EXACT `host:port` authorities an

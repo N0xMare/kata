@@ -232,6 +232,7 @@
       "has_own_json_flag": false,
       "is_leaf": true,
       "args": [
+        "against",
         "all",
         "config",
         "deny_warnings",
@@ -1115,6 +1116,7 @@
       "has_own_json_flag": false,
       "is_leaf": true,
       "args": [
+        "against",
         "all",
         "config",
         "deny_warnings",
@@ -1180,6 +1182,11 @@
       "method": "GET",
       "path": "/api/v1/approvals",
       "registered_by": "approvals::router"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/deployment/facts",
+      "registered_by": "deployment::router"
     },
     {
       "method": "GET",
@@ -1394,6 +1401,10 @@
     {
       "module": "client",
       "name": "current_execution"
+    },
+    {
+      "module": "client",
+      "name": "deployment_facts"
     },
     {
       "module": "client",
@@ -1953,11 +1964,11 @@
     "cli_commands_visible": 97,
     "cli_commands_leaf_visible": 81,
     "cli_commands_with_own_json_flag": 3,
-    "http_routes": 30,
-    "http_router_builders": 12,
+    "http_routes": 31,
+    "http_router_builders": 13,
     "mcp_tools": 5,
     "mcp_resources": 1,
-    "sdk_methods": 93,
+    "sdk_methods": 94,
     "sdk_projection_methods": 24,
     "starlark_builtins": 36,
     "skill_taught_operations": 5,

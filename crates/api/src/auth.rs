@@ -204,6 +204,7 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/memory"
             | "/api/v1/memory/{id}"
             | "/api/v1/version"
+            | "/api/v1/deployment/facts"
             | "/api/v1/workers"
             | "/api/v1/workspace",
         )

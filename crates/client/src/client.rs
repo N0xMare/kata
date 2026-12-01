@@ -470,6 +470,24 @@ impl KataClient {
         decode_json(resp).await
     }
 
+    /// `GET /api/v1/deployment/facts` — fetch and verify the deployment's
+    /// explicit [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts)
+    /// snapshot (schema version + digest checked before returning).
+    pub async fn deployment_facts(
+        &self,
+    ) -> Result<kata_types::deployment_facts::DeploymentFacts, KataClientError> {
+        let resp = self
+            .inner
+            .http
+            .get(self.url("/deployment/facts"))
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        let doc: kata_types::deployment_facts::DeploymentFactsDocument = decode_json(resp).await?;
+        kata_types::deployment_facts::DeploymentFacts::from_document(doc)
+            .map_err(|err| KataClientError::InvalidBody(err.to_string()))
+    }
+
     /// `GET /api/v1/workflows`.
     pub async fn list_workflows(&self) -> Result<Vec<WorkflowLibraryEntry>, KataClientError> {
         let resp = self.inner.http.get(self.url("/workflows")).send().await?;

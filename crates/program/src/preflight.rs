@@ -17,10 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution_program::SubworkflowBinder;
 use crate::execution_program::{
-    ExecutionExternalInputChannel, ExecutionHumanRequest, ExecutionMemorySelector,
+    CompileFacts, ExecutionExternalInputChannel, ExecutionHumanRequest, ExecutionMemorySelector,
     ExecutionMemoryWriteback, ExecutionProgram, ExecutionProgramStage,
     ExecutionValidationCriterion, VerifierDiagnostic, VerifierSeverity,
-    compile_execution_program_with_library,
+    compile_execution_program_with_library_and_facts,
 };
 use crate::invocation_plan::{WorkflowInvocationPlanPreview, build_invocation_plan_preview};
 use crate::parser::CheckedWorkflowDefinition;
@@ -72,16 +72,32 @@ impl WorkflowCompiledArtifact {
 fn build_workflow_compiled_artifact(
     checked: &CheckedWorkflowDefinition,
     binder: &mut SubworkflowBinder<'_>,
+    facts: CompileFacts<'_>,
 ) -> KataResult<WorkflowCompiledArtifact> {
     let definition = checked.definition();
     let invocation_plan = build_invocation_plan_preview(checked)?;
     let mut deferred = std::collections::BTreeSet::new();
-    let execution_program = compile_execution_program_with_library(checked, binder, &mut deferred)?;
+    let execution_program =
+        compile_execution_program_with_library_and_facts(checked, binder, facts, &mut deferred)?;
     let deferred_node_facts = deferred
         .iter()
         .map(|fact| fact.as_str().to_owned())
         .collect();
-    let preflight = build_workflow_preflight(checked, &invocation_plan, &execution_program)?;
+    let installed_snapshot;
+    let resolved_facts = match facts {
+        CompileFacts::Explicit(f) => f,
+        CompileFacts::InstalledProcess => {
+            installed_snapshot =
+                kata_types::deployment_facts::DeploymentFacts::from_installed_process();
+            installed_snapshot.as_ref()
+        }
+    };
+    let preflight = build_workflow_preflight(
+        checked,
+        &invocation_plan,
+        &execution_program,
+        resolved_facts,
+    )?;
     Ok(WorkflowCompiledArtifact {
         name: definition.name.to_string(),
         stage_count: definition.stages.len(),
@@ -122,6 +138,23 @@ pub fn build_workflow_compiled_artifact_from_file(
     build_workflow_compiled_artifact(
         &checked,
         &mut SubworkflowBinder::with_library(loader_roots, Some(path)),
+        CompileFacts::InstalledProcess,
+    )
+}
+
+/// Compile a workflow file into its checked preflight artifact against an
+/// explicit [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts)
+/// snapshot (`None` = node-less check).
+pub fn build_workflow_compiled_artifact_from_file_with_facts(
+    path: &Path,
+    loader_roots: &[PathBuf],
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<WorkflowCompiledArtifact> {
+    let checked = crate::parser::from_file_with_library_checked(path, loader_roots)?;
+    build_workflow_compiled_artifact(
+        &checked,
+        &mut SubworkflowBinder::with_library(loader_roots, Some(path)),
+        CompileFacts::Explicit(facts),
     )
 }
 
@@ -139,6 +172,28 @@ pub fn build_starlark_workflow_compiled_artifact(
     build_workflow_compiled_artifact(
         &checked,
         &mut SubworkflowBinder::with_library(loader_roots, None),
+        CompileFacts::InstalledProcess,
+    )
+}
+
+/// Compile inline Starlark workflow source into the public inspect artifact
+/// against an explicit [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts)
+/// snapshot (`None` = node-less check).
+pub fn build_starlark_workflow_compiled_artifact_with_facts(
+    contents: &str,
+    filename: &str,
+    loader_roots: &[PathBuf],
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<WorkflowCompiledArtifact> {
+    let checked = crate::starlark_eval::evaluate_starlark_with_loader_checked(
+        contents,
+        filename,
+        loader_roots,
+    )?;
+    build_workflow_compiled_artifact(
+        &checked,
+        &mut SubworkflowBinder::with_library(loader_roots, None),
+        CompileFacts::Explicit(facts),
     )
 }
 
@@ -298,6 +353,7 @@ fn build_workflow_preflight(
     checked: &CheckedWorkflowDefinition,
     invocation_plan: &WorkflowInvocationPlanPreview,
     execution_program: &ExecutionProgram,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
 ) -> KataResult<WorkflowPreflight> {
     let def = checked.definition();
     let warnings = execution_program
@@ -324,9 +380,10 @@ fn build_workflow_preflight(
                     StageExecutionClassPreflight::from_class(checked.execution_class)
                 });
                 let capsule_networks = match execution_program.stages.get(stage_id) {
-                    Some(checked) => crate::capsule_rules::checked_capsule_networks(
+                    Some(checked) => crate::capsule_rules::checked_capsule_networks_with_facts(
                         checked,
                         &execution_program.sandbox_profiles,
+                        facts,
                     )?,
                     None => Vec::new(),
                 };

@@ -30,6 +30,10 @@ pub struct AppState {
     /// fixtures that don't set it explicitly — the endpoint
     /// returns `503` in that case.
     pub version_info: Option<Arc<VersionInfo>>,
+    /// Explicit deployment facts governing admission on this main;
+    /// surfaced by `GET /api/v1/deployment/facts` with a self-verifying
+    /// digest for remote `kata check --against <url>`.
+    pub deployment_facts: Option<Arc<kata_types::deployment_facts::DeploymentFacts>>,
     /// Node identity and API-process start time surfaced by
     /// `GET /api/v1/system/status`.
     pub runtime: Arc<RuntimeStatus>,
@@ -162,6 +166,7 @@ impl AppState {
             workflow_executor: None,
             memory_store: None,
             version_info: None,
+            deployment_facts: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
         }
     }
@@ -178,6 +183,7 @@ impl AppState {
             workflow_executor: Some(workflow_executor),
             memory_store: None,
             version_info: None,
+            deployment_facts: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
         }
     }
@@ -195,6 +201,17 @@ impl AppState {
     #[must_use]
     pub fn with_version_info(mut self, info: VersionInfo) -> Self {
         self.version_info = Some(Arc::new(info));
+        self
+    }
+
+    /// Attach the node's explicit [`DeploymentFacts`] snapshot for
+    /// `GET /api/v1/deployment/facts`.
+    #[must_use]
+    pub fn with_deployment_facts(
+        mut self,
+        facts: kata_types::deployment_facts::DeploymentFacts,
+    ) -> Self {
+        self.deployment_facts = Some(Arc::new(facts));
         self
     }
 

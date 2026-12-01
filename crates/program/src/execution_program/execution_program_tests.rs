@@ -1198,9 +1198,11 @@ fn the_oci_check_admits_a_workspace_effect_only_under_isolation() {
     let program = compile_starlark_execution_program(isolated, "iso.star", &[])
         .expect("the isolated pack compiles");
     kata_types::node_profile::mark_node_installed();
+    let installed = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
     compile::refuse_program_under_capsule_profile(
         &program,
         compile::CoveringBounds::default(),
+        installed.as_ref(),
         &mut std::collections::HashSet::new(),
         &mut |_| {},
         &mut std::collections::BTreeSet::new(),
@@ -1253,9 +1255,11 @@ fn the_oci_check_admits_a_shell_stage_loop_and_still_judges_its_members() {
     let program = compile_starlark_execution_program(pack, "loop.star", &[])
         .expect("a shell-stage loop compiles under `oci`");
     assert_eq!(program.review_loops.len(), 1, "the pack carries one loop");
+    let installed = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
     compile::refuse_program_under_capsule_profile(
         &program,
         compile::CoveringBounds::default(),
+        installed.as_ref(),
         &mut std::collections::HashSet::new(),
         &mut |_| {},
         &mut std::collections::BTreeSet::new(),
@@ -1307,9 +1311,11 @@ fn each_distinct_bound_child_is_judged_once_under_oci() {
             .expect("the wide tree compiles");
 
     let mut judged = Vec::new();
+    let installed = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
     compile::refuse_program_under_capsule_profile(
         &program,
         compile::CoveringBounds::default(),
+        installed.as_ref(),
         &mut std::collections::HashSet::new(),
         &mut |hash| judged.push(hash),
         &mut std::collections::BTreeSet::new(),

@@ -167,17 +167,30 @@ pub fn checked_capsule_networks(
     stage: &ExecutionProgramStage,
     profiles: &std::collections::BTreeMap<String, kata_types::sandbox::SandboxProfile>,
 ) -> KataResult<Vec<crate::preflight::CheckedCapsuleNetwork>> {
+    let installed = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
+    checked_capsule_networks_with_facts(stage, profiles, installed.as_ref())
+}
+
+/// Pure form of [`checked_capsule_networks`] taking an explicit
+/// [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts) snapshot
+/// rather than reading process globals. `None` represents a node-less check and
+/// returns an empty list (those facts are deferred).
+pub fn checked_capsule_networks_with_facts(
+    stage: &ExecutionProgramStage,
+    profiles: &std::collections::BTreeMap<String, kata_types::sandbox::SandboxProfile>,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<Vec<crate::preflight::CheckedCapsuleNetwork>> {
     use kata_types::execution_contract::CapsuleNetworkPosture;
-    if !kata_types::node_profile::node_is_installed()
-        || stage.execution_class.containment != kata_types::execution_class::Containment::Contained
-    {
+    let Some(facts) = facts else {
+        return Ok(Vec::new());
+    };
+    if stage.execution_class.containment != kata_types::execution_class::Containment::Contained {
         return Ok(Vec::new());
     }
     let Some(net) = authored_net(stage, profiles) else {
         return Ok(Vec::new());
     };
-    let node_egress_allow = kata_types::node_profile::installed_node_egress_allow();
-    let network = capsule_network_for(&net, &node_egress_allow);
+    let network = capsule_network_for(&net, facts.egress_allow());
     if is_shell_class(stage) {
         return Ok(vec![crate::preflight::CheckedCapsuleNetwork {
             agent: None,
@@ -193,7 +206,7 @@ pub fn checked_capsule_networks(
     members
         .iter()
         .map(|member| {
-            checked_agent_block(member)?;
+            checked_agent_block(member, facts)?;
             Ok(crate::preflight::CheckedCapsuleNetwork {
                 agent: Some(stage_agent_label(member).to_owned()),
                 network: CapsuleNetworkPosture::of(&network),
@@ -202,12 +215,15 @@ pub fn checked_capsule_networks(
         .collect()
 }
 
-/// One agent member's installed `[agents.<label>]` block at CHECK: it names an
+/// One agent member's `[agents.<label>]` block at CHECK: it names an
 /// adapter this build carries, launches, and declares a credential that adapter
 /// can be served by.
-fn checked_agent_block(member: &ExecutionProgramStage) -> KataResult<()> {
+fn checked_agent_block(
+    member: &ExecutionProgramStage,
+    facts: &kata_types::deployment_facts::DeploymentFacts,
+) -> KataResult<()> {
     let label = stage_agent_label(member);
-    let config = kata_types::node_profile::installed_node_agent(label).ok_or_else(|| {
+    let config = facts.agent(label).ok_or_else(|| {
         refused(&format!(
             "adapter_undeclared: stage {} selects agent `{label}`, and this node declares no \
              `[agents.{label}]` block at all",
@@ -222,7 +238,7 @@ fn checked_agent_block(member: &ExecutionProgramStage) -> KataResult<()> {
             problem.describe(),
         ))
     })?;
-    capsule_credential(member, &config, adapter)?;
+    capsule_credential(member, config, adapter)?;
     Ok(())
 }
 

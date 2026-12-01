@@ -172,6 +172,7 @@ fn stdlib_check_all_reports(
                 &entry.path,
                 library.roots(),
                 deny_warnings,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -884,7 +885,7 @@ fn check_all_report_surfaces_collected_dsl_diagnostics() {
     )
     .unwrap();
 
-    let report = build_workflow_check_all_report("bad", &path, &[], false);
+    let report = build_workflow_check_all_report("bad", &path, &[], false, None);
     let error = match report.result {
         WorkflowCheckAllResult::LoadFailed { error } => error,
         WorkflowCheckAllResult::Checked { .. } => {

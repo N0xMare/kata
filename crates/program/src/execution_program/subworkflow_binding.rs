@@ -222,6 +222,7 @@ impl<'a> SubworkflowBinder<'a> {
                 &checked,
                 ExecutionProgramCompileOptions::empty(),
                 self,
+                super::compile::CompileFacts::Explicit(None),
                 // A bound child never runs the profile door here (`is_binding_child`
                 // skips it); the parent's admission recursion collects its deferred
                 // facts. The scratch set is therefore always empty on return.

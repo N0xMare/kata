@@ -891,6 +891,11 @@ pub enum WorkflowsCmd {
         /// installs — the same door `kata check --config` carries.
         #[arg(long, env = "KATA_CONFIG")]
         config: Option<PathBuf>,
+        /// Target deployment to judge against — either an API base URL
+        /// (`http://...` / `https://...`) or a local JSON deployment-facts file.
+        /// Mutually exclusive with `--config`.
+        #[arg(long)]
+        against: Option<String>,
     },
     /// Drive a workflow with RECORDED stage outputs and assert its routing
     /// (branch / loop / skip) + rendered prompts — deterministically, with no

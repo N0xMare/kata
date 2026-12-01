@@ -25,6 +25,7 @@ pub mod containment_claim;
 // `[containment]` policy, installed once at boot and read by the workflow compiler's model-stage
 // containment refusal.
 pub mod containment_policy;
+pub mod deployment_facts;
 pub mod error;
 pub mod git_policy;
 pub mod node_profile;

@@ -61,18 +61,51 @@ pub(crate) fn compile_execution_program(
     )
 }
 
+/// Source of deployment-level node facts consulted while compiling a program.
+///
+/// Explicit facts are pure and never read process globals: `Explicit(Some(f))`
+/// checks against `f` (including `f.containment()`), and `Explicit(None)` is a
+/// node-less compile. `InstalledProcess` preserves the legacy node-process doors
+/// that read installed containment policy and node facts directly from process
+/// globals (allowing callers/tests that install only containment policy without
+/// booting a full node).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CompileFacts<'a> {
+    Explicit(Option<&'a kata_types::deployment_facts::DeploymentFacts>),
+    InstalledProcess,
+}
+
 /// Compile a checked workflow definition through the calling door's own
 /// [`SubworkflowBinder`] — the one that holds (or refuses for want of) the library
-/// roots a subworkflow child resolves through.
+/// roots a subworkflow child resolves through — reading process-installed node
+/// facts when present.
+#[cfg(test)]
 pub(crate) fn compile_execution_program_with_library(
     checked: &CheckedWorkflowDefinition,
     binder: &mut SubworkflowBinder<'_>,
+    deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
+) -> KataResult<ExecutionProgram> {
+    compile_execution_program_with_library_and_facts(
+        checked,
+        binder,
+        CompileFacts::InstalledProcess,
+        deferred_node_facts,
+    )
+}
+
+/// Compile a checked workflow definition through the calling door's own
+/// [`SubworkflowBinder`] against the given [`CompileFacts`] source.
+pub(crate) fn compile_execution_program_with_library_and_facts(
+    checked: &CheckedWorkflowDefinition,
+    binder: &mut SubworkflowBinder<'_>,
+    facts: CompileFacts<'_>,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<ExecutionProgram> {
     compile_execution_program_with_options(
         checked,
         ExecutionProgramCompileOptions::empty(),
         binder,
+        facts,
         deferred_node_facts,
     )
 }
@@ -87,9 +120,28 @@ pub fn compile_execution_program_from_file(
     loader_roots: &[PathBuf],
 ) -> KataResult<ExecutionProgram> {
     let checked = crate::parser::from_file_with_library_checked(path, loader_roots)?;
-    compile_execution_program_with_library(
+    compile_execution_program_with_library_and_facts(
         &checked,
         &mut SubworkflowBinder::with_library(loader_roots, Some(path)),
+        CompileFacts::InstalledProcess,
+        &mut BTreeSet::new(),
+    )
+}
+
+/// Parse a supported workflow file and compile it directly into checked IR
+/// against an explicit
+/// [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts) snapshot
+/// (`None` = node-less check).
+pub fn compile_execution_program_from_file_with_facts(
+    path: &Path,
+    loader_roots: &[PathBuf],
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<ExecutionProgram> {
+    let checked = crate::parser::from_file_with_library_checked(path, loader_roots)?;
+    compile_execution_program_with_library_and_facts(
+        &checked,
+        &mut SubworkflowBinder::with_library(loader_roots, Some(path)),
+        CompileFacts::Explicit(facts),
         &mut BTreeSet::new(),
     )
 }
@@ -105,9 +157,32 @@ pub fn compile_starlark_execution_program(
         filename,
         loader_roots,
     )?;
-    compile_execution_program_with_library(
+    compile_execution_program_with_library_and_facts(
         &checked,
         &mut SubworkflowBinder::with_library(loader_roots, None),
+        CompileFacts::InstalledProcess,
+        &mut BTreeSet::new(),
+    )
+}
+
+/// Compile inline Starlark workflow source directly into checked IR against an
+/// explicit [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts)
+/// snapshot (`None` = node-less check).
+pub fn compile_starlark_execution_program_with_facts(
+    contents: &str,
+    filename: &str,
+    loader_roots: &[PathBuf],
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<ExecutionProgram> {
+    let checked = crate::starlark_eval::evaluate_starlark_with_loader_checked(
+        contents,
+        filename,
+        loader_roots,
+    )?;
+    compile_execution_program_with_library_and_facts(
+        &checked,
+        &mut SubworkflowBinder::with_library(loader_roots, None),
+        CompileFacts::Explicit(facts),
         &mut BTreeSet::new(),
     )
 }
@@ -121,6 +196,7 @@ pub(crate) fn compile_execution_program_with_options(
     checked: &CheckedWorkflowDefinition,
     options: ExecutionProgramCompileOptions<'_>,
     binder: &mut SubworkflowBinder<'_>,
+    facts: CompileFacts<'_>,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<ExecutionProgram> {
     let invocation_plan = build_invocation_plan_preview(checked)?;
@@ -192,7 +268,25 @@ pub(crate) fn compile_execution_program_with_options(
     // POLICY. A stage carrying an invalid tuple should hear that it is invalid,
     // not that a policy it could satisfy refused it — the first diagnosis is
     // always true, the second only under one node's configuration.
-    refuse_host_unconfined_model_stages_under_installed_policy(&program)?;
+    let installed_snapshot;
+    let (containment, resolved_facts) = match facts {
+        CompileFacts::Explicit(Some(f)) => (f.containment(), Some(f)),
+        CompileFacts::Explicit(None) => (
+            kata_types::config::ContainmentConfig {
+                require_contained_model_stages: false,
+            },
+            None,
+        ),
+        CompileFacts::InstalledProcess => {
+            installed_snapshot =
+                kata_types::deployment_facts::DeploymentFacts::from_installed_process();
+            (
+                kata_types::containment_policy::installed_node_containment_policy(),
+                installed_snapshot.as_ref(),
+            )
+        }
+    };
+    refuse_host_unconfined_model_stages_under_installed_policy(&program, containment)?;
     // The node-facts door — every class a stage runs under is the capsule one;
     // a node-less process (`kata check`) records what it deferred in
     // `deferred_node_facts`.
@@ -201,7 +295,11 @@ pub(crate) fn compile_execution_program_with_options(
     // a child is checked once, by the same recursion the recovery door runs, and its
     // refusal names the stage that invoked it.
     if !binder.is_binding_child() {
-        refuse_program_at_check_or_recovery(&program, deferred_node_facts)?;
+        refuse_program_at_check_or_recovery_with_facts(
+            &program,
+            resolved_facts,
+            deferred_node_facts,
+        )?;
     }
     // Determinism-boundary clause 4 enforcement (content-cache eligibility is
     // derived, never authored; see the `kata_types::effect` module docs).
@@ -665,10 +763,9 @@ fn refuse_validation_criteria_on_proof_ineligible_stages(
 /// program, a cache entry, or a resumable run. It can only refuse a NEW compile.
 fn refuse_host_unconfined_model_stages_under_installed_policy(
     program: &ExecutionProgram,
+    containment: kata_types::config::ContainmentConfig,
 ) -> KataResult<()> {
-    if !kata_types::containment_policy::installed_node_containment_policy()
-        .require_contained_model_stages
-    {
+    if !containment.require_contained_model_stages {
         return Ok(());
     }
     for (stage_id, stage) in &program.stages {
@@ -826,9 +923,22 @@ pub fn refuse_program_at_check_or_recovery(
     program: &ExecutionProgram,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<()> {
+    let installed = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
+    refuse_program_at_check_or_recovery_with_facts(program, installed.as_ref(), deferred_node_facts)
+}
+
+/// Pure form of [`refuse_program_at_check_or_recovery`] taking an explicit
+/// [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts) snapshot
+/// (`None` = node-less check).
+pub fn refuse_program_at_check_or_recovery_with_facts(
+    program: &ExecutionProgram,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+    deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
+) -> KataResult<()> {
     refuse_program_under_capsule_profile(
         program,
         CoveringBounds::default(),
+        facts,
         &mut HashSet::new(),
         &mut |_| {},
         deferred_node_facts,
@@ -859,9 +969,10 @@ pub const CAPSULE_BUDGET_OVER_NODE_CEILING: &str = "capsule_budget_over_node_cei
 fn refuse_authored_budgets_over_node_ceilings(
     stage_id: &StageId,
     policies: &super::types::ExecutionStagePolicies,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<()> {
-    if !kata_types::node_profile::node_is_installed() {
+    let Some(facts) = facts else {
         if policies.output_bytes.is_some()
             || policies.work_delta_bytes.is_some()
             || policies.work_delta_entries.is_some()
@@ -869,8 +980,8 @@ fn refuse_authored_budgets_over_node_ceilings(
             deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Ceilings);
         }
         return Ok(());
-    }
-    let ceilings = kata_types::node_profile::installed_node_budget_ceilings();
+    };
+    let ceilings = facts.budget_ceilings();
     for (field, authored, ceiling) in [
         ("output_bytes", policies.output_bytes, ceilings.output_bytes),
         (
@@ -968,6 +1079,7 @@ fn refuse_unhonoured_knobs_under_capsule_profile(
     stage_id: &StageId,
     stage: &super::types::ExecutionProgramStage,
     profiles: &BTreeMap<String, SandboxProfile>,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<()> {
     let refuse = |token: &str, what: &str| {
@@ -1026,7 +1138,7 @@ fn refuse_unhonoured_knobs_under_capsule_profile(
     if let Some(profile) = profile
         && !profile.requires.is_empty()
     {
-        let Some(programs) = kata_types::node_profile::installed_node_environment_programs() else {
+        let Some(programs) = facts.and_then(|f| f.environment_programs()) else {
             deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Environment);
             return Ok(());
         };
@@ -1141,13 +1253,14 @@ fn refuse_recorded_capsule_bounds_over_node_ceilings(
     stage_id: &StageId,
     stage: &super::types::ExecutionProgramStage,
     profiles: &BTreeMap<String, SandboxProfile>,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
 ) -> KataResult<()> {
-    if !kata_types::node_profile::node_is_installed() {
+    let Some(facts) = facts else {
         deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Ceilings);
         return Ok(());
-    }
-    let ceilings = kata_types::node_profile::installed_node_budget_ceilings();
+    };
+    let ceilings = facts.budget_ceilings();
     let authored = authored_memory_bytes(stage, profiles);
     let recorded_memory = authored.unwrap_or(crate::capsule_rules::CAPSULE_DEFAULT_MEMORY_BYTES);
     if let Some(ceiling) = ceilings.capsule_memory_bytes
@@ -1272,6 +1385,7 @@ fn refuse_agent_stage_under_capsule_profile(
     stage: &super::types::ExecutionProgramStage,
     profiles: &BTreeMap<String, SandboxProfile>,
     hard_dollar: bool,
+    facts: &kata_types::deployment_facts::DeploymentFacts,
 ) -> KataResult<()> {
     let label = stage
         .op
@@ -1279,10 +1393,10 @@ fn refuse_agent_stage_under_capsule_profile(
         .as_deref()
         .unwrap_or(stage.op.agent.as_str());
     let selects = format!("stage \"{}\" selects agent `{label}`", stage_id.0);
-    let Some(config) = kata_types::node_profile::installed_node_agent(label) else {
+    let Some(config) = facts.agent(label) else {
         return Err(adapter_undeclared_no_adapter(&selects, label));
     };
-    let kind = refuse_agent_block(&selects, label, &config)?;
+    let kind = refuse_agent_block(&selects, label, config)?;
     // THE HARD-DOLLAR DOOR: a `cost_bound` (its program's, an
     // invoking parent's, or its loop's) or a
     // `cost_budget("halt")` covering this stage is a promise
@@ -1324,7 +1438,7 @@ fn refuse_agent_stage_under_capsule_profile(
     // authored `host` whose allowlist nothing fills is a declaration failure,
     // not an absence.
     if matches!(checked_sandbox_net(stage, profiles), Some(NetPolicy::Host))
-        && kata_types::node_profile::installed_node_egress_allow().is_empty()
+        && facts.egress_allow().is_empty()
     {
         return Err(KataError::Validation(format!(
             "egress_undeclared: stage \"{stage}\" authors `net = \
@@ -1486,6 +1600,7 @@ fn adapter_labels() -> String {
 pub(super) fn refuse_program_under_capsule_profile(
     program: &ExecutionProgram,
     enclosing: CoveringBounds,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
     admitted: &mut HashSet<(ContentHash, CoveringBounds)>,
     on_child_judged: &mut dyn FnMut(ContentHash),
     deferred_node_facts: &mut BTreeSet<kata_types::node_profile::DeferredNodeFact>,
@@ -1543,6 +1658,7 @@ pub(super) fn refuse_program_under_capsule_profile(
             refuse_program_under_capsule_profile(
                 spec.bound.program(),
                 child_covering,
+                facts,
                 admitted,
                 on_child_judged,
                 deferred_node_facts,
@@ -1751,12 +1867,18 @@ pub(super) fn refuse_program_under_capsule_profile(
             stage_id,
             stage,
             &program.sandbox_profiles,
+            facts,
             deferred_node_facts,
         )?;
         // The authored capsule budgets against this node's `[node] *_ceiling`
         // triple — before class, so the refusal names the budget the pack over-
         // declared even on a stage the class arm would also stop.
-        refuse_authored_budgets_over_node_ceilings(stage_id, &stage.policies, deferred_node_facts)?;
+        refuse_authored_budgets_over_node_ceilings(
+            stage_id,
+            &stage.policies,
+            facts,
+            deferred_node_facts,
+        )?;
         // The RECORDED capsule bounds against the node's `capsule_*_ceiling`
         // pair — every stage that becomes a capsule (a `workspace_effect`
         // mutates the workspace at the main; a `memory_snapshot()` resolves
@@ -1772,6 +1894,7 @@ pub(super) fn refuse_program_under_capsule_profile(
                 stage_id,
                 stage,
                 &program.sandbox_profiles,
+                facts,
                 deferred_node_facts,
             )?;
         }
@@ -1788,11 +1911,11 @@ pub(super) fn refuse_program_under_capsule_profile(
                 Some(NetPolicy::Host)
             )
         {
-            if !kata_types::node_profile::node_is_installed() {
+            let Some(facts) = facts else {
                 deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Egress);
                 continue;
-            }
-            if !kata_types::node_profile::installed_node_egress_allow().is_empty() {
+            };
+            if !facts.egress_allow().is_empty() {
                 continue;
             }
             return Err(KataError::Validation(format!(
@@ -1826,16 +1949,17 @@ pub(super) fn refuse_program_under_capsule_profile(
         // none of which a process that installed no
         // node can know. Defer the whole door (primary and every panel
         // member); admission on a booted node judges the same arms by name.
-        if !kata_types::node_profile::node_is_installed() {
+        let Some(facts) = facts else {
             deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Agents);
             continue;
-        }
+        };
         let hard_dollar = workflow_hard_dollar || loop_cost_stages.contains(stage_id);
         refuse_agent_stage_under_capsule_profile(
             stage_id,
             stage,
             &program.sandbox_profiles,
             hard_dollar,
+            facts,
         )?;
         // A fallback panel's every member can run a failure retry, so each is
         // judged by the same door the primary is — a member
@@ -1848,6 +1972,7 @@ pub(super) fn refuse_program_under_capsule_profile(
                 &member,
                 &program.sandbox_profiles,
                 hard_dollar,
+                facts,
             )?;
         }
     }
@@ -2171,6 +2296,7 @@ pub(crate) fn compile_execution_program_from_parts(
         &checked,
         options,
         &mut SubworkflowBinder::without_library(),
+        CompileFacts::InstalledProcess,
         &mut BTreeSet::new(),
     )
 }

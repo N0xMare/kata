@@ -1225,9 +1225,15 @@ impl BootRig {
             .clone();
         let (recovery_state, next_action) = report.state();
         let control_endpoint = format!("http://{}", self.cfg.api.bind);
+        let deployment_facts = kata_types::deployment_facts::DeploymentFacts::from_config(
+            &self.cfg,
+            kata_types::node_profile::installed_node_environment_programs(),
+        )
+        .context("build deployment facts for API")?;
         let state = AppState::with_executor(health, workflow_executor)
             .with_memory_store(Arc::clone(&self.native_memory_store))
             .with_version_info(crate::build_info::version_info())
+            .with_deployment_facts(deployment_facts)
             .with_runtime_status(self.cfg.node.id.clone())
             .with_authority_status(AuthorityStatus {
                 process_mode: mode_label.to_string(),

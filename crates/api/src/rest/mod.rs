@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod approvals;
+pub mod deployment;
 pub mod events;
 pub mod memory;
 pub mod ops;
@@ -153,6 +154,7 @@ pub fn rest_router() -> Router<AppState> {
     Router::new()
         .merge(workflows::router())
         .merge(approvals::router())
+        .merge(deployment::router())
         .merge(ops::router())
         .merge(agents::router())
         .merge(events::router())

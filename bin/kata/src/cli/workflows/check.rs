@@ -11,7 +11,9 @@ use kata_program::execution_program::{VerifierSeverity, VerifierStatus};
 use kata_program::library::WorkflowLibrary;
 use kata_program::preflight::{
     WorkflowCompiledArtifact, build_workflow_compiled_artifact_from_file,
+    build_workflow_compiled_artifact_from_file_with_facts,
 };
+use kata_types::deployment_facts::DeploymentFacts;
 
 use crate::cli::looks_like_path;
 
@@ -98,24 +100,26 @@ pub(super) fn build_workflow_check_all_report(
     path: &Path,
     roots: &[std::path::PathBuf],
     deny_warnings: bool,
+    facts: Option<&DeploymentFacts>,
 ) -> WorkflowCheckAllReport {
-    let result = match build_workflow_artifact_from_file(path, roots).map(|artifact| {
-        let summary = workflow_check_summary(&artifact, deny_warnings);
-        WorkflowCheckAllResult::Checked {
-            artifact: Box::new(artifact),
-            summary,
-        }
-    }) {
-        Ok(result) => result,
-        Err(err) => WorkflowCheckAllResult::LoadFailed {
-            // Render the FULL anyhow chain (`{err:#}`), not just the
-            // outermost context. The collected "did you mean" DSL diagnostic
-            // report is carried as a `KataError::Validation` in the source chain;
-            // `err.to_string()` (outermost Display only) drops it, so the `--all`
-            // summary would surface only "failed to parse resolved workflow …".
-            error: format!("{err:#}"),
-        },
-    };
+    let result =
+        match build_workflow_artifact_from_file_with_facts(path, roots, facts).map(|artifact| {
+            let summary = workflow_check_summary(&artifact, deny_warnings);
+            WorkflowCheckAllResult::Checked {
+                artifact: Box::new(artifact),
+                summary,
+            }
+        }) {
+            Ok(result) => result,
+            Err(err) => WorkflowCheckAllResult::LoadFailed {
+                // Render the FULL anyhow chain (`{err:#}`), not just the
+                // outermost context. The collected "did you mean" DSL diagnostic
+                // report is carried as a `KataError::Validation` in the source chain;
+                // `err.to_string()` (outermost Display only) drops it, so the `--all`
+                // summary would surface only "failed to parse resolved workflow …".
+                error: format!("{err:#}"),
+            },
+        };
 
     WorkflowCheckAllReport {
         name: name.to_owned(),
@@ -164,5 +168,14 @@ pub(super) fn build_workflow_artifact_from_file(
     roots: &[std::path::PathBuf],
 ) -> Result<WorkflowCompiledArtifact> {
     build_workflow_compiled_artifact_from_file(path, roots)
+        .with_context(|| format!("failed to parse resolved workflow at {}", path.display()))
+}
+
+pub(super) fn build_workflow_artifact_from_file_with_facts(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+    facts: Option<&DeploymentFacts>,
+) -> Result<WorkflowCompiledArtifact> {
+    build_workflow_compiled_artifact_from_file_with_facts(path, roots, facts)
         .with_context(|| format!("failed to parse resolved workflow at {}", path.display()))
 }

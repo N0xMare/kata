@@ -414,6 +414,13 @@ pub enum Command {
         /// profile of the node its stage runs inside.
         #[arg(long, env = "KATA_CONFIG")]
         config: Option<PathBuf>,
+        /// Target deployment to judge against — either an API base URL
+        /// (`http://...` / `https://...`, fetching `GET /api/v1/deployment/facts`
+        /// with `KATA_API_TOKEN` when set) or a local JSON deployment-facts file.
+        /// Judges every node fact class including `environment`; mutually
+        /// exclusive with `--config`.
+        #[arg(long)]
+        against: Option<String>,
     },
     /// Inspect preserved workflow/factory evidence packets without booting Kata.
     Evidence {
@@ -921,11 +928,13 @@ pub fn run(cli: Cli) -> Result<()> {
             all,
             deny_warnings,
             config,
+            against,
         } => workflows::run_check_cmd(
             workflow.as_deref(),
             all,
             deny_warnings,
             config.as_deref(),
+            against.as_deref(),
             format,
         ),
         Command::Evidence { cmd } => evidence::run_evidence_cmd(cmd),
