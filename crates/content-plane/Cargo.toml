@@ -1,0 +1,33 @@
+[package]
+name = "kata-content-plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Portable Content Plane backends: Linux native CasStore HTTP/h2, 100%-Rust Cloudflare R2 SigV4, and bounded node NVMe cache (ADR 0005 Layer 2)"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+hex.workspace = true
+kata-content-contract.workspace = true
+kata-core.workspace = true
+kata-types.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

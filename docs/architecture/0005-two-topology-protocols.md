@@ -176,9 +176,23 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      (`bin/kata-cli`, guarded against all System 2 runtime/DB/VCS/worker/agent crates)
      and dedicated Linux System 2 control plane (`bin/kata-control`, guarded against
      worker/agent/nanocode/Code-Mode crates; ADR 0003 A2–A4, S1).
-2. **Layer 2 (Portable Content Plane):** `CasStore` migration to `sha2::Sha256`;
-   `kata-content-contract`; local h2 CAS server + 100%-Rust Cloudflare R2 presigned
-   PUT/GET backend + `kata-node` local NVMe cache (ADR 0003 C1).
+2. **Layer 2 (Portable Content Plane — landed):**
+   - **2A (`CasStore` standard SHA-256):** `CasDigestFunction::Sha256` (`code = 2`,
+     `label = "sha256"`, raw `sha2::Sha256(bytes)` matching R2 `x-amz-content-sha256`
+     and `sha256sum`) in `crates/types/src/cache.rs`, `CAS_SCHEMA_VERSION = 1` in
+     `crates/core/src/store/cas.rs` refusing retired v0 BLAKE3 stores with the
+     fresh-empty-data-directory recourse.
+   - **2B (`kata-content-contract` + `kata-content-plane`):** backend-neutral
+     `ContentPlane` trait, `ContentReceipt` (bytes-before-reference),
+     `AttemptContentBudget`, `AttemptReadSet`, `AttemptPolicyRegistry`, and
+     `PresignedTransfer` (`crates/content-contract`); Topology A
+     `LocalCasContentPlane` + authenticated HTTP server (`local_content_router`) +
+     `HttpLocalContentPlane` (`crates/content-plane/src/local.rs`); Topology B
+     100%-Rust `R2ContentPlane` + pure-Rust RFC 2104 / AWS S3 SigV4 presigner
+     (`crates/content-plane/src/r2_sigv4.rs`, `r2.rs`); bounded `NodeContentCache`
+     with SHA-256 verification, LRU eviction, and live-attempt pins
+     (`crates/content-plane/src/node_cache.rs`); and a shared conformance suite
+     (`crates/content-plane/tests/content_plane_conformance.rs`, ADR 0003 C1).
 3. **Layer 3 (Remote Node Session & NixOS Modules):** Ed25519 node enrollment and
    revocation, mTLS + outbound WSS transport, durable intake journal, `CLOCK_BOOTTIME`
    provider-side `cgroup.kill`, and `nixosModules.kata-node` (ADR 0003 S2).

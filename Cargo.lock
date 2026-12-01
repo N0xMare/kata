@@ -3731,6 +3731,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-content-contract"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "kata-types",
+ "parking_lot",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "kata-content-plane"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "chrono",
+ "hex",
+ "kata-content-contract",
+ "kata-core",
+ "kata-types",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kata-control"
 version = "0.0.1"
 dependencies = [
