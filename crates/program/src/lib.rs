@@ -22,6 +22,7 @@
 // used by `bin/kata`.
 #![deny(unsafe_code)]
 
+pub mod bundle;
 /// The capsule rules the CHECK and capsule assembly share — a stage's class, the
 /// budget defaults a capsule records, an agent block's credential, and a
 /// capsule's network — so the prediction and the mint cannot drift.

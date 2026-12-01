@@ -3548,6 +3548,7 @@ dependencies = [
  "kata-core",
  "kata-crypto",
  "kata-effects-contract",
+ "kata-eval-child",
  "kata-op-contract",
  "kata-program",
  "kata-test-utils",
@@ -3639,6 +3640,7 @@ dependencies = [
  "kata-core",
  "kata-crypto",
  "kata-effects-contract",
+ "kata-eval-child",
  "kata-op-contract",
  "kata-program",
  "kata-test-seeded",
@@ -3792,6 +3794,20 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "kata-eval-child"
+version = "0.0.1"
+dependencies = [
+ "kata-program",
+ "kata-types",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "tempfile",
 ]
 
 [[package]]

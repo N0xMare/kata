@@ -526,6 +526,10 @@ pub(crate) struct WhitelistedFileLoader {
     globals: Arc<Globals>,
     /// Authored load path -> exact loaded-source hash.
     import_hashes: Arc<Mutex<BTreeMap<String, ContentHash>>>,
+    /// Authored load path -> exact UTF-8 source bytes loaded during evaluation.
+    /// Used by the canonical [`SourceBundle`](kata_types::bundle::SourceBundle)
+    /// packer so every transitive `load()` target is recorded verbatim.
+    loaded_sources: Arc<Mutex<BTreeMap<String, String>>>,
     /// The importing evaluation's budget, installed on every loaded module's
     /// evaluator: a `load()`ed module spends the importer's statements and
     /// observes its cancel, at any load depth.
@@ -551,6 +555,7 @@ impl WhitelistedFileLoader {
             roots: canonical_roots,
             globals,
             import_hashes: Arc::new(Mutex::new(BTreeMap::new())),
+            loaded_sources: Arc::new(Mutex::new(BTreeMap::new())),
             budget,
         }
     }
@@ -561,6 +566,16 @@ impl WhitelistedFileLoader {
         self.import_hashes
             .lock()
             .map(|hashes| hashes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Deterministic snapshot of every transitively loaded Starlark source file
+    /// keyed by its authored `load(...)` path.
+    #[must_use]
+    pub(crate) fn loaded_sources(&self) -> BTreeMap<String, String> {
+        self.loaded_sources
+            .lock()
+            .map(|sources| sources.clone())
             .unwrap_or_default()
     }
 
@@ -627,6 +642,15 @@ impl FileLoader for WhitelistedFileLoader {
                 ))
             })?
             .insert(path.to_owned(), workflow_import_hash(source.as_bytes()));
+        self.loaded_sources
+            .lock()
+            .map_err(|_| {
+                starlark::Error::new_other(anyhow::anyhow!(
+                    "failed to record load target source for {}: source lock poisoned",
+                    resolved.display()
+                ))
+            })?
+            .insert(path.to_owned(), source.clone());
 
         let filename = resolved.display().to_string();
         let ast = AstModule::parse(&filename, source, &Dialect::Standard)?;
@@ -648,6 +672,86 @@ impl FileLoader for WhitelistedFileLoader {
             // schedule. `schedule()` gets the SAME loud load-time error as
             // `stage()`/`workflow()` — a schedule factored into a shared `.star`
             // and `load()`ed would otherwise arm nothing and warn nothing.
+            if crate::dsl::builder::workflow_builder_touched()
+                || crate::dsl::builder::schedule_registered()
+            {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "load(\"{path}\") target called stage()/workflow()/schedule() at module scope; \
+                     loaded libraries may define helpers but must not author a workflow graph \
+                     or declare a durable schedule"
+                )));
+            }
+        }
+        module.freeze().map_err(starlark::Error::from)
+    }
+}
+
+/// Pure in-memory Starlark `FileLoader` backed by a verified
+/// [`SourceBundle`](kata_types::bundle::SourceBundle)'s `files` map.
+///
+/// Performs ZERO filesystem calls: every `load()` path is validated via
+/// [`kata_types::bundle::validate_bundle_path`] and resolved strictly from the
+/// frozen in-memory map, sharing the importing evaluation's
+/// [`StarlarkEvalBudget`] and module-scope isolation guard.
+pub(crate) struct InMemoryFileLoader {
+    files: BTreeMap<String, String>,
+    globals: Arc<Globals>,
+    import_hashes: Arc<Mutex<BTreeMap<String, ContentHash>>>,
+    budget: Arc<StarlarkEvalBudget>,
+}
+
+impl InMemoryFileLoader {
+    #[must_use]
+    pub(crate) fn new(
+        files: BTreeMap<String, String>,
+        globals: Arc<Globals>,
+        budget: Arc<StarlarkEvalBudget>,
+    ) -> Self {
+        Self {
+            files,
+            globals,
+            import_hashes: Arc::new(Mutex::new(BTreeMap::new())),
+            budget,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn import_hashes(&self) -> BTreeMap<String, ContentHash> {
+        self.import_hashes
+            .lock()
+            .map(|hashes| hashes.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl FileLoader for InMemoryFileLoader {
+    fn load(&self, path: &str) -> starlark::Result<FrozenModule> {
+        let validated = kata_types::bundle::validate_bundle_path(path).map_err(|e| {
+            starlark::Error::new_other(anyhow::anyhow!("load(\"{path}\") rejected: {e}"))
+        })?;
+        let source = self.files.get(validated).ok_or_else(|| {
+            starlark::Error::new_other(anyhow::anyhow!(
+                "load(\"{path}\") rejected: target not present in source bundle"
+            ))
+        })?;
+
+        self.import_hashes
+            .lock()
+            .map_err(|_| {
+                starlark::Error::new_other(anyhow::anyhow!(
+                    "failed to record load target hash for {path}: import hash lock poisoned"
+                ))
+            })?
+            .insert(path.to_owned(), workflow_import_hash(source.as_bytes()));
+
+        let ast = AstModule::parse(validated, source.clone(), &Dialect::Standard)?;
+        let module = Module::new();
+        {
+            let _isolation = crate::dsl::builder::isolate_for_load();
+            let mut eval = Evaluator::new(&module);
+            self.budget.install(&mut eval);
+            eval.set_loader(self);
+            eval.eval_module(ast, &self.globals)?;
             if crate::dsl::builder::workflow_builder_touched()
                 || crate::dsl::builder::schedule_registered()
             {

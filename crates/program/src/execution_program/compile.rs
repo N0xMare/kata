@@ -187,6 +187,43 @@ pub fn compile_starlark_execution_program_with_facts(
     )
 }
 
+/// Compile a self-verifying [`SourceBundle`](kata_types::bundle::SourceBundle)
+/// strictly in memory (zero filesystem I/O) against an explicit
+/// [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts) snapshot
+/// (`None` = node-less check).
+///
+/// Refuses any invalid or tampered bundle before evaluation, and refuses
+/// `bundle_program_hash_mismatch` if `bundle.expected_program_hash` disagrees
+/// with the compiled [`ExecutionProgram::program_hash`].
+pub fn compile_source_bundle_with_facts(
+    bundle: &kata_types::bundle::SourceBundle,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<ExecutionProgram> {
+    bundle.verify()?;
+    let entry_source = bundle.entry_source()?;
+    let checked = crate::starlark_eval::evaluate_starlark_from_bundle_checked(
+        entry_source,
+        &bundle.entry,
+        &bundle.files,
+    )?;
+    let program = compile_execution_program_with_library_and_facts(
+        &checked,
+        &mut SubworkflowBinder::with_bundle(bundle),
+        CompileFacts::Explicit(facts),
+        &mut BTreeSet::new(),
+    )?;
+    if let Some(expected) = bundle.expected_program_hash
+        && expected != program.program_hash
+    {
+        return Err(KataError::Validation(format!(
+            "bundle_program_hash_mismatch: bundle expected program_hash {expected}, \
+             but recompilation produced {}",
+            program.program_hash
+        )));
+    }
+    Ok(program)
+}
+
 /// Compile a checked workflow definition with API-only stage refinements.
 ///
 /// The refinements are used for bounded API-shaped flows such as one-shot agent

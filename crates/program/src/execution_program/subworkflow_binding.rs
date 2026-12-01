@@ -46,6 +46,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use kata_types::bundle::SourceBundle;
 use kata_types::primitives::ContentHash;
 use kata_types::workflow::{StageId, WorkflowDefinition, workflow_source_hash};
 use kata_types::{KataError, KataResult};
@@ -88,12 +89,20 @@ struct Frame {
     deepest_child: Option<usize>,
 }
 
+/// Where subworkflow child packs resolve from during a compile.
+enum SubworkflowSource<'a> {
+    None,
+    Library(&'a [PathBuf]),
+    Bundle(&'a SourceBundle),
+}
+
 /// Resolves and compiles the children of the programs one compile produces.
 pub(crate) struct SubworkflowBinder<'a> {
-    /// The library roots child packs resolve through; `None` for a door that holds
-    /// no library.
-    roots: Option<&'a [PathBuf]>,
-    /// The root program's file, when the compile started from one.
+    /// Where child packs resolve from: library roots, a frozen in-memory
+    /// [`SourceBundle`], or `None` for a door that holds neither.
+    source: SubworkflowSource<'a>,
+    /// The root program's file (or canonical bundle entry path), when the
+    /// compile started from one.
     root_path: Option<PathBuf>,
     /// Root first. Empty until the root program's definition is seen.
     chain: Vec<ChainLink>,
@@ -109,8 +118,20 @@ impl<'a> SubworkflowBinder<'a> {
     /// one, so a child resolving back to it is a cycle by path as well as by bytes.
     pub(crate) fn with_library(roots: &'a [PathBuf], root_path: Option<&Path>) -> Self {
         Self {
-            roots: Some(roots),
+            source: SubworkflowSource::Library(roots),
             root_path: root_path.map(canonical),
+            chain: Vec::new(),
+            bound: BTreeMap::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// A compile that resolves children strictly from an in-memory
+    /// [`SourceBundle`], performing zero filesystem I/O.
+    pub(crate) fn with_bundle(bundle: &'a SourceBundle) -> Self {
+        Self {
+            source: SubworkflowSource::Bundle(bundle),
+            root_path: Some(PathBuf::from(&bundle.entry)),
             chain: Vec::new(),
             bound: BTreeMap::new(),
             frames: Vec::new(),
@@ -120,7 +141,7 @@ impl<'a> SubworkflowBinder<'a> {
     /// A compile door that holds no library: any subworkflow stage is refused.
     pub(crate) const fn without_library() -> Self {
         Self {
-            roots: None,
+            source: SubworkflowSource::None,
             root_path: None,
             chain: Vec::new(),
             bound: BTreeMap::new(),
@@ -158,24 +179,50 @@ impl<'a> SubworkflowBinder<'a> {
     }
 
     fn bind_child(&mut self, stage_id: &StageId, pack: &str) -> KataResult<BoundChildProgram> {
-        let Some(roots) = self.roots else {
-            return Err(KataError::Validation(format!(
-                "subworkflow_unresolvable_without_library: stage \"{stage}\" invokes subworkflow \
-                 pack \"{pack}\", and this compile holds no workflow library to resolve it \
-                 through. A child program is bound at the parent's check, so a subworkflow can \
-                 only be compiled from a library-bearing door (a pack file, or inline Starlark \
-                 with library roots)",
-                stage = stage_id.0,
-            )));
+        let (canonical_path, source, display_name) = match self.source {
+            SubworkflowSource::None => {
+                return Err(KataError::Validation(format!(
+                    "subworkflow_unresolvable_without_library: stage \"{stage}\" invokes subworkflow \
+                     pack \"{pack}\", and this compile holds no workflow library to resolve it \
+                     through. A child program is bound at the parent's check, so a subworkflow can \
+                     only be compiled from a library-bearing door (a pack file, inline Starlark \
+                     with library roots, or a SourceBundle)",
+                    stage = stage_id.0,
+                )));
+            }
+            SubworkflowSource::Library(roots) => {
+                let path = WorkflowLibrary::new(roots.to_vec())
+                    .resolve(pack)
+                    .map_err(|error| self.unresolved(stage_id, pack, &error.to_string()))?;
+                let source = std::fs::read_to_string(&path).map_err(|error| {
+                    self.unresolved(stage_id, pack, &format!("read {}: {error}", path.display()))
+                })?;
+                let display_name = path.display().to_string();
+                (canonical(&path), source, display_name)
+            }
+            SubworkflowSource::Bundle(bundle) => {
+                let target_path = bundle.subworkflows.get(pack).ok_or_else(|| {
+                    self.unresolved(
+                        stage_id,
+                        pack,
+                        "subworkflow pack not present in source bundle",
+                    )
+                })?;
+                let source = bundle.files.get(target_path).ok_or_else(|| {
+                    self.unresolved(
+                        stage_id,
+                        pack,
+                        &format!("subworkflow target {target_path:?} missing from source bundle"),
+                    )
+                })?;
+                (
+                    PathBuf::from(target_path),
+                    source.clone(),
+                    target_path.clone(),
+                )
+            }
         };
-        let path = WorkflowLibrary::new(roots.to_vec())
-            .resolve(pack)
-            .map_err(|error| self.unresolved(stage_id, pack, &error.to_string()))?;
-        let source = std::fs::read_to_string(&path).map_err(|error| {
-            self.unresolved(stage_id, pack, &format!("read {}: {error}", path.display()))
-        })?;
         let source_hash = workflow_source_hash(source.as_bytes());
-        let canonical_path = canonical(&path);
         if self.chain.iter().any(|link| {
             link.path.as_ref() == Some(&canonical_path) || link.source_hash == Some(source_hash)
         }) {
@@ -212,12 +259,24 @@ impl<'a> SubworkflowBinder<'a> {
             source_hash: Some(source_hash),
         });
         self.frames.push(Frame::default());
-        let compiled = crate::starlark_eval::evaluate_starlark_with_loader_checked(
-            &source,
-            &path.display().to_string(),
-            roots,
-        )
-        .and_then(|checked| {
+        let evaluated = match self.source {
+            SubworkflowSource::Library(roots) => {
+                crate::starlark_eval::evaluate_starlark_with_loader_checked(
+                    &source,
+                    &display_name,
+                    roots,
+                )
+            }
+            SubworkflowSource::Bundle(bundle) => {
+                crate::starlark_eval::evaluate_starlark_from_bundle_checked(
+                    &source,
+                    &display_name,
+                    &bundle.files,
+                )
+            }
+            SubworkflowSource::None => unreachable!("checked above"),
+        };
+        let compiled = evaluated.and_then(|checked| {
             super::compile::compile_execution_program_with_options(
                 &checked,
                 ExecutionProgramCompileOptions::empty(),

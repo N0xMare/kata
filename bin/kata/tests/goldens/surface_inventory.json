@@ -1532,6 +1532,14 @@
     },
     {
       "module": "client",
+      "name": "run_source_bundle"
+    },
+    {
+      "module": "client",
+      "name": "run_source_bundle_with_params"
+    },
+    {
+      "module": "client",
       "name": "run_starlark"
     },
     {
@@ -1968,7 +1976,7 @@
     "http_router_builders": 13,
     "mcp_tools": 5,
     "mcp_resources": 1,
-    "sdk_methods": 94,
+    "sdk_methods": 96,
     "sdk_projection_methods": 24,
     "starlark_builtins": 36,
     "skill_taught_operations": 5,

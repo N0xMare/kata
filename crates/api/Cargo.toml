@@ -19,6 +19,7 @@ kata-core.workspace = true
 kata-crypto.workspace = true
 kata-op-contract.workspace = true
 kata-program.workspace = true
+kata-eval-child.workspace = true
 kata-workflow = { path = "../workflow" }
 kata-effects-contract.workspace = true
 kata-vcs = { path = "../vcs" }

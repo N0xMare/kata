@@ -27,7 +27,7 @@ tracing.workspace = true
 # bump is a review of the walk. A bump that adds a statement or expression
 # variant fails to compile here (the walk matches both exhaustively); one that
 # changes what an existing variant means does not, which is why it is pinned.
-minijinja = { workspace = true, features = ["unstable_machinery"] }
+minijinja = { workspace = true, features = ["unstable_machinery", "fuel"] }
 dashmap.workspace = true
 smol_str.workspace = true
 indexmap.workspace = true

@@ -186,6 +186,10 @@ struct CreateExecutionBody {
     /// and import provenance.
     #[serde(default, rename = "workflow_filename")]
     filename: Option<String>,
+    /// Canonical self-verifying workflow source bundle compiled inside a
+    /// confined one-shot evaluation child (zero server-side filesystem reads).
+    #[serde(default)]
+    source_bundle: Option<kata_types::bundle::SourceBundle>,
     /// Checked external-input rows to append before the first stage can render.
     #[serde(default)]
     external_inputs: Vec<ExecutionExternalInputAppendRequest>,
@@ -219,17 +223,17 @@ async fn create_execution(
         body.starlark
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty()),
-    );
+    ) + usize::from(body.source_bundle.is_some());
     if source_count > 1 {
         return err_json(
             StatusCode::BAD_REQUEST,
-            "exactly one of workflow_ref or workflow_starlark must be set",
+            "exactly one of workflow_ref, workflow_starlark, or source_bundle must be set",
         );
     }
     if source_count == 0 {
         return err_json(
             StatusCode::BAD_REQUEST,
-            "body must include workflow_ref or workflow_starlark",
+            "body must include workflow_ref, workflow_starlark, or source_bundle",
         );
     }
     let target = match body.target.as_deref().map(TargetSpec::parse).transpose() {
@@ -270,6 +274,42 @@ async fn create_execution(
             Ok(execution_program) => execution_program,
             Err(e) => {
                 return err_json(StatusCode::BAD_REQUEST, e.to_string());
+            }
+        }
+    } else if let Some(bundle) = body.source_bundle {
+        if let Err(error) = bundle.verify() {
+            return err_json(StatusCode::BAD_REQUEST, error.to_string());
+        }
+        let Some(eval_child_program) = state.eval_child_program.clone() else {
+            return err_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "eval_child_not_wired: confined evaluation child is not configured on this node",
+            );
+        };
+        let facts = state.deployment_facts.clone();
+        let compiled = tokio::task::spawn_blocking(move || {
+            kata_eval_child::compile_source_bundle_confined(
+                &eval_child_program,
+                kata_eval_child::EvalChildLimits::default(),
+                &bundle,
+                facts.as_deref(),
+            )
+        })
+        .await;
+        match compiled {
+            Ok(Ok(program)) => program,
+            Ok(Err(kata_types::KataError::Validation(msg))) => {
+                return err_json(StatusCode::BAD_REQUEST, msg);
+            }
+            Ok(Err(error)) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, "source_bundle confined compile task failed");
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("source_bundle compile task failed: {join_err}"),
+                );
             }
         }
     } else {

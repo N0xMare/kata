@@ -126,6 +126,13 @@ pub fn render_prompt_with_review(
     )
 }
 
+/// Default minijinja instruction fuel limit for a single template render.
+///
+/// Generous for legitimate workflow prompts and loop bodies while bounding
+/// pathological templates (e.g. nested `range(...)` loops) before they can
+/// burn unbounded CPU inside a render call.
+pub const TEMPLATE_DEFAULT_FUEL: u64 = 100_000;
+
 /// Render a prompt template with standard stage outputs, optional review-loop
 /// state, optional human-request answer/default context, optional external
 /// side-channel input context, optional native-memory context, the optional
@@ -156,6 +163,7 @@ pub fn render_prompt_with_review(
 /// way, also as a live GLOBAL so `changed_files` / `diff` are read through the
 /// provider only when the template reads them. `None` (a run with no frozen
 /// target) leaves the namespace undefined.
+#[allow(clippy::too_many_arguments)]
 pub fn render_prompt_with_runtime_context(
     stage_name: &str,
     template: &str,
@@ -168,8 +176,40 @@ pub fn render_prompt_with_runtime_context(
     workspace: Option<Value>,
     target: Option<Value>,
 ) -> KataResult<String> {
+    render_prompt_with_runtime_context_and_fuel(
+        stage_name,
+        template,
+        prior_outputs,
+        review_ctx,
+        human_requests_ctx,
+        external_inputs_ctx,
+        memory_ctx,
+        params,
+        workspace,
+        target,
+        Some(TEMPLATE_DEFAULT_FUEL),
+    )
+}
+
+/// Same as [`render_prompt_with_runtime_context`], with an explicit minijinja
+/// fuel cap (`None` disables fuel metering).
+#[allow(clippy::too_many_arguments)]
+pub fn render_prompt_with_runtime_context_and_fuel(
+    stage_name: &str,
+    template: &str,
+    prior_outputs: &BTreeMap<SmolStr, serde_json::Value>,
+    review_ctx: Option<&serde_json::Value>,
+    human_requests_ctx: Option<&serde_json::Value>,
+    external_inputs_ctx: Option<&serde_json::Value>,
+    memory_ctx: Option<&serde_json::Value>,
+    params: Option<&serde_json::Value>,
+    workspace: Option<Value>,
+    target: Option<Value>,
+    fuel: Option<u64>,
+) -> KataResult<String> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_fuel(fuel);
     env.add_filter("shquote", shquote);
     env.add_filter("untrusted", untrusted);
 
@@ -303,6 +343,7 @@ pub fn render_validate_feedback_prompt(
     let env = {
         let mut env = minijinja::Environment::new();
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        env.set_fuel(Some(TEMPLATE_DEFAULT_FUEL));
         env
     };
     let rendered = env
@@ -517,6 +558,7 @@ pub(crate) fn check_prompt_template(
 ) -> KataResult<()> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Chainable);
+    env.set_fuel(Some(TEMPLATE_DEFAULT_FUEL));
     env.add_filter("shquote", shquote);
     env.add_filter("untrusted", untrusted);
     // add_template_owned parses the source: `{% for %}` typos and malformed

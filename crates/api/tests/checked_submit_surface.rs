@@ -123,6 +123,7 @@ fn public_inspect_helpers_compile_to_execution_program_artifacts() {
             "compile_execution_program_from_file_with_facts",
             "compile_starlark_execution_program",
             "compile_starlark_execution_program_with_facts",
+            "compile_source_bundle_with_facts",
             "compile_agent_run_execution_program",
             "compile_execution_program_from_parts_for_tests",
         ]),
@@ -172,11 +173,12 @@ fn production_submit_request_schemas_are_starlark_only() {
             "ref_name",
             "starlark",
             "filename",
+            "source_bundle",
             "external_inputs",
             "params",
             "target"
         ]),
-        "POST /executions request fields drifted; workflow sources must remain workflow_ref or workflow_starlark (params and target are not sources)"
+        "POST /executions request fields drifted; workflow sources must remain workflow_ref, workflow_starlark, or source_bundle (params and target are not sources)"
     );
     let body = named_struct_body(&rest, "CreateExecutionBody");
     assert!(
@@ -211,6 +213,7 @@ fn production_submit_request_schemas_are_starlark_only() {
             "ref_name",
             "starlark",
             "filename",
+            "source_bundle",
             "external_inputs",
             "params",
             "target"
@@ -977,6 +980,8 @@ const COMPILE_SURFACES: &[&str] = &[
     "compile_execution_program_from_file_with_facts",
     "compile_starlark_execution_program",
     "compile_starlark_execution_program_with_facts",
+    "compile_source_bundle_with_facts",
+    "compile_source_bundle_confined",
     "compile_agent_run_execution_program",
 ];
 
@@ -1036,6 +1041,11 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
         "create_execution",
         CompileSiteClass::SubmitFace,
     ),
+    (
+        "crates/eval-child/src/child.rs",
+        "execute_request",
+        CompileSiteClass::SubmitFace,
+    ),
     // -- install / migration: the compile produces a PIN ---------------------
     (
         "bin/kata/src/boot.rs",
@@ -1070,6 +1080,11 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
     (
         "crates/program/src/execution_program/compile.rs",
         "compile_execution_program_from_file_with_facts",
+        CompileSiteClass::CompilerInternal,
+    ),
+    (
+        "crates/program/src/execution_program/compile.rs",
+        "compile_source_bundle_with_facts",
         CompileSiteClass::CompilerInternal,
     ),
     (

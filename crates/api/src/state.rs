@@ -34,6 +34,11 @@ pub struct AppState {
     /// surfaced by `GET /api/v1/deployment/facts` with a self-verifying
     /// digest for remote `kata check --against <url>`.
     pub deployment_facts: Option<Arc<kata_types::deployment_facts::DeploymentFacts>>,
+    /// Executable descriptor used to spawn one-shot confined evaluation
+    /// children for submitted [`kata_types::bundle::SourceBundle`] payloads.
+    /// `None` only in test fixtures that do not wire confined evaluation —
+    /// `source_bundle` submissions fail closed with `503` when absent.
+    pub eval_child_program: Option<kata_eval_child::EvalChildProgram>,
     /// Node identity and API-process start time surfaced by
     /// `GET /api/v1/system/status`.
     pub runtime: Arc<RuntimeStatus>,
@@ -167,6 +172,7 @@ impl AppState {
             memory_store: None,
             version_info: None,
             deployment_facts: None,
+            eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
         }
     }
@@ -184,6 +190,7 @@ impl AppState {
             memory_store: None,
             version_info: None,
             deployment_facts: None,
+            eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
         }
     }
@@ -212,6 +219,14 @@ impl AppState {
         facts: kata_types::deployment_facts::DeploymentFacts,
     ) -> Self {
         self.deployment_facts = Some(Arc::new(facts));
+        self
+    }
+
+    /// Attach the confined evaluation child program used to compile submitted
+    /// [`kata_types::bundle::SourceBundle`] payloads.
+    #[must_use]
+    pub fn with_eval_child_program(mut self, program: kata_eval_child::EvalChildProgram) -> Self {
+        self.eval_child_program = Some(program);
         self
     }
 

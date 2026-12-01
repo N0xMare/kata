@@ -114,6 +114,8 @@ struct CreateExecutionBody<'a> {
     #[serde(rename = "workflow_filename", skip_serializing_if = "Option::is_none")]
     filename: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    source_bundle: Option<&'a kata_types::bundle::SourceBundle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     external_inputs: Option<&'a [ExecutionExternalInputAppendRequest]>,
     /// Typed invocation params (`{name: value}`), resolved + default-filled
     /// against the workflow's declared `workflow(params=..)` contract at admission.
@@ -746,6 +748,7 @@ impl KataClient {
             ref_name: Some(name),
             starlark: None,
             filename: None,
+            source_bundle: None,
             external_inputs: non_empty_external_inputs(external_inputs),
             params: None,
             target: None,
@@ -769,6 +772,7 @@ impl KataClient {
             ref_name: Some(name),
             starlark: None,
             filename: None,
+            source_bundle: None,
             external_inputs: non_empty_external_inputs(external_inputs),
             params: non_empty_params(params),
             target,
@@ -801,6 +805,7 @@ impl KataClient {
             ref_name: None,
             starlark: Some(starlark),
             filename,
+            source_bundle: None,
             external_inputs: non_empty_external_inputs(external_inputs),
             params: None,
             target: None,
@@ -821,6 +826,38 @@ impl KataClient {
             ref_name: None,
             starlark: Some(starlark),
             filename,
+            source_bundle: None,
+            external_inputs: non_empty_external_inputs(external_inputs),
+            params: non_empty_params(params),
+            target,
+        };
+        self.submit_inner(&body).await
+    }
+
+    /// `POST /api/v1/executions` with `{ source_bundle }` — a canonical
+    /// self-verifying [`SourceBundle`](kata_types::bundle::SourceBundle)
+    /// compiled inside the server's confined evaluation child.
+    pub async fn run_source_bundle(
+        &self,
+        bundle: &kata_types::bundle::SourceBundle,
+    ) -> Result<Execution, KataClientError> {
+        self.run_source_bundle_with_params(bundle, &[], &serde_json::Map::new(), None)
+            .await
+    }
+
+    /// `POST /api/v1/executions` with `{ source_bundle, external_inputs, params, target }`.
+    pub async fn run_source_bundle_with_params(
+        &self,
+        bundle: &kata_types::bundle::SourceBundle,
+        external_inputs: &[ExecutionExternalInputAppendRequest],
+        params: &serde_json::Map<String, serde_json::Value>,
+        target: Option<&str>,
+    ) -> Result<Execution, KataClientError> {
+        let body = CreateExecutionBody {
+            ref_name: None,
+            starlark: None,
+            filename: None,
+            source_bundle: Some(bundle),
             external_inputs: non_empty_external_inputs(external_inputs),
             params: non_empty_params(params),
             target,

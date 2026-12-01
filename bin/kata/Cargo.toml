@@ -39,6 +39,7 @@ kata-worker.workspace = true
 # module). Already in this binary's closure through kata-worker.
 kata-agent-nanocode.workspace = true
 kata-program.workspace = true
+kata-eval-child.workspace = true
 kata-workflow.workspace = true
 kata-api.workspace = true
 kata-client.workspace = true

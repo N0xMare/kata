@@ -41,6 +41,9 @@ members = [
     # Code Mode's interpreter in a confined child process of the process that
     # hosts the worker, behind the vendored engine's worker seam.
     "crates/code-mode-host",
+    # Confined one-shot evaluation child for submitted Starlark SourceBundles
+    # and minijinja templates (ADR 0003 §1 & A3, ADR 0005 Layer 1B).
+    "crates/eval-child",
     # The authoring toolchain: the Starlark frontend, the checked program and its
     # lowering, static analysis and the program hash. Depends on kata-types alone.
     "crates/program",
@@ -369,6 +372,7 @@ kata-op-contract = { path = "crates/op-contract" }
 kata-provider-protocol = { path = "crates/provider-protocol" }
 kata-toolhost-protocol = { path = "crates/toolhost-protocol" }
 kata-code-mode-host = { path = "crates/code-mode-host" }
+kata-eval-child = { path = "crates/eval-child" }
 kata-crypto = { path = "crates/crypto" }
 kata-core = { path = "crates/core" }
 kata-transport = { path = "crates/transport" }

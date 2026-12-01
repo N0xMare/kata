@@ -64,7 +64,7 @@ use starlark::environment::{GlobalsBuilder, Module};
 use starlark::eval::{BeforeStmtFuncDyn, Evaluator};
 use starlark::syntax::{AstModule, Dialect};
 
-use crate::library::WhitelistedFileLoader;
+use crate::library::{InMemoryFileLoader, WhitelistedFileLoader};
 use crate::parser::CheckedWorkflowDefinition;
 
 /// Maximum wall-clock duration a single `.star` workflow file is allowed
@@ -234,6 +234,12 @@ pub(crate) fn evaluate_starlark_checked(
     )
 }
 
+/// Source of `load(...)` targets during a Starlark evaluation.
+enum StarlarkLoaderSource {
+    Filesystem(Vec<PathBuf>),
+    InMemory(BTreeMap<String, String>),
+}
+
 /// Same as [`evaluate_starlark_checked`] but permits `load()` statements that
 /// resolve against a caller-supplied list of canonical roots. Paths
 /// outside the whitelist are rejected; see
@@ -248,12 +254,45 @@ pub(crate) fn evaluate_starlark_with_loader_checked(
     filename: &str,
     loader_roots: &[PathBuf],
 ) -> KataResult<CheckedWorkflowDefinition> {
-    evaluate_starlark_checked_with(
+    let (checked, _loaded) = evaluate_starlark_checked_with_source(
         source,
         filename,
         StarlarkEvalBounds::uniform(STARLARK_EVAL_BUDGET),
-        loader_roots,
+        StarlarkLoaderSource::Filesystem(loader_roots.to_vec()),
+    )?;
+    Ok(checked)
+}
+
+/// Same as [`evaluate_starlark_with_loader_checked`], also returning every
+/// transitively `load()`ed Starlark source file keyed by its authored load path.
+pub(crate) fn evaluate_starlark_with_loader_recording_checked(
+    source: &str,
+    filename: &str,
+    loader_roots: &[PathBuf],
+) -> KataResult<(CheckedWorkflowDefinition, BTreeMap<String, String>)> {
+    evaluate_starlark_checked_with_source(
+        source,
+        filename,
+        StarlarkEvalBounds::uniform(STARLARK_EVAL_BUDGET),
+        StarlarkLoaderSource::Filesystem(loader_roots.to_vec()),
     )
+}
+
+/// Evaluate a Starlark module strictly from an in-memory
+/// [`SourceBundle`](kata_types::bundle::SourceBundle) map, performing zero
+/// filesystem I/O.
+pub(crate) fn evaluate_starlark_from_bundle_checked(
+    source: &str,
+    entry_path: &str,
+    bundle_files: &BTreeMap<String, String>,
+) -> KataResult<CheckedWorkflowDefinition> {
+    let (checked, _loaded) = evaluate_starlark_checked_with_source(
+        source,
+        entry_path,
+        StarlarkEvalBounds::uniform(STARLARK_EVAL_BUDGET),
+        StarlarkLoaderSource::InMemory(bundle_files.clone()),
+    )?;
+    Ok(checked)
 }
 
 /// Internal entry point with caller-specified evaluation bounds. Runs the
@@ -267,17 +306,32 @@ fn evaluate_starlark_checked_with(
     bounds: StarlarkEvalBounds,
     loader_roots: &[PathBuf],
 ) -> KataResult<CheckedWorkflowDefinition> {
+    let (checked, _loaded) = evaluate_starlark_checked_with_source(
+        source,
+        filename,
+        bounds,
+        StarlarkLoaderSource::Filesystem(loader_roots.to_vec()),
+    )?;
+    Ok(checked)
+}
+
+fn evaluate_starlark_checked_with_source(
+    source: &str,
+    filename: &str,
+    bounds: StarlarkEvalBounds,
+    loader_source: StarlarkLoaderSource,
+) -> KataResult<(CheckedWorkflowDefinition, BTreeMap<String, String>)> {
     // Move owned copies into the worker thread so the closure is 'static.
     let source_owned = source.to_owned();
     let filename_owned = filename.to_owned();
-    let roots_owned: Vec<PathBuf> = loader_roots.to_vec();
 
     // Shared cancel flag: the coordinator sets it on the outer deadline; the
     // in-evaluator before-statement hook observes it and aborts.
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
 
-    let (tx, rx) = mpsc::channel::<KataResult<CheckedWorkflowDefinition>>();
+    let (tx, rx) =
+        mpsc::channel::<KataResult<(CheckedWorkflowDefinition, BTreeMap<String, String>)>>();
 
     // Give the thread a descriptive name so `thread_name` fields in panic
     // backtraces and ps output make the source obvious.
@@ -300,7 +354,7 @@ fn evaluate_starlark_checked_with(
                     &source_owned,
                     &filename_owned,
                     bounds,
-                    &roots_owned,
+                    loader_source,
                     &cancel_worker,
                 )
             })) {
@@ -456,9 +510,9 @@ fn evaluate_starlark_inner(
     source: &str,
     filename: &str,
     bounds: StarlarkEvalBounds,
-    loader_roots: &[PathBuf],
+    loader_source: StarlarkLoaderSource,
     cancel: &Arc<AtomicBool>,
-) -> KataResult<CheckedWorkflowDefinition> {
+) -> KataResult<(CheckedWorkflowDefinition, BTreeMap<String, String>)> {
     // Test-only fault injection on the WORKER thread's frontend path. No-op in
     // production (see `maybe_inject_worker_panic`). This runs INSIDE the worker's
     // `catch_unwind`, so the injected panic exercises the exact
@@ -501,28 +555,37 @@ fn evaluate_starlark_inner(
     // The loader must outlive the `Evaluator` because `set_loader`
     // borrows it. We declare it *before* the evaluator so Rust's drop
     // order (reverse declaration order) works in our favour.
+    enum ActiveLoader {
+        None,
+        Filesystem(WhitelistedFileLoader),
+        InMemory(InMemoryFileLoader),
+    }
+
     let budget = Arc::new(StarlarkEvalBudget::new(
         filename,
         bounds,
         Arc::clone(cancel),
     ));
-    let loader: Option<WhitelistedFileLoader> = if loader_roots.is_empty() {
-        None
-    } else {
-        Some(WhitelistedFileLoader::new(
-            loader_roots,
-            Arc::clone(&globals),
-            Arc::clone(&budget),
-        ))
-    };
+    let loader =
+        match loader_source {
+            StarlarkLoaderSource::Filesystem(roots) if roots.is_empty() => ActiveLoader::None,
+            StarlarkLoaderSource::Filesystem(roots) => ActiveLoader::Filesystem(
+                WhitelistedFileLoader::new(&roots, Arc::clone(&globals), Arc::clone(&budget)),
+            ),
+            StarlarkLoaderSource::InMemory(files) => ActiveLoader::InMemory(
+                InMemoryFileLoader::new(files, Arc::clone(&globals), Arc::clone(&budget)),
+            ),
+        };
 
     // 3. Evaluate the module.
     let module = Module::new();
     let mut eval = Evaluator::new(&module);
     budget.install(&mut eval);
 
-    if let Some(loader_ref) = loader.as_ref() {
-        eval.set_loader(loader_ref);
+    match &loader {
+        ActiveLoader::None => {}
+        ActiveLoader::Filesystem(loader_ref) => eval.set_loader(loader_ref),
+        ActiveLoader::InMemory(loader_ref) => eval.set_loader(loader_ref),
     }
 
     // Evaluating the module runs every top-level statement, including the
@@ -579,10 +642,11 @@ fn evaluate_starlark_inner(
     // `validate` + `validate_extensions` run ONCE, inside `from_parts` below —
     // the one chokepoint every construction path funnels through. Provenance
     // attaches first; on an invalid definition it is discarded with the refusal.
-    let import_hashes = loader
-        .as_ref()
-        .map(WhitelistedFileLoader::import_hashes)
-        .unwrap_or_default();
+    let (import_hashes, loaded_sources) = match &loader {
+        ActiveLoader::None => (BTreeMap::new(), BTreeMap::new()),
+        ActiveLoader::Filesystem(l) => (l.import_hashes(), l.loaded_sources()),
+        ActiveLoader::InMemory(l) => (l.import_hashes(), BTreeMap::new()),
+    };
     attach_starlark_provenance(&mut definition, source, import_hashes)?;
     // Drain the durable schedules declared by module-scope `schedule(...)`
     // calls in this evaluation, so boot can install them through `ScheduleFace`
@@ -594,9 +658,10 @@ fn evaluate_starlark_inner(
     // Attach the drained pack-discovery metadata (description /
     // version / tags / params) so `WorkflowLibrary` / `kata workflows list`
     // can surface it without a second evaluation pass.
-    CheckedWorkflowDefinition::from_parts(definition, extensions)
+    let checked = CheckedWorkflowDefinition::from_parts(definition, extensions)
         .map(|checked| checked.with_pack_metadata(pack_metadata))
-        .map(|checked| checked.with_schedules(schedules))
+        .map(|checked| checked.with_schedules(schedules))?;
+    Ok((checked, loaded_sources))
 }
 
 fn attach_starlark_provenance(

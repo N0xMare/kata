@@ -1234,6 +1234,7 @@ impl BootRig {
             .with_memory_store(Arc::clone(&self.native_memory_store))
             .with_version_info(crate::build_info::version_info())
             .with_deployment_facts(deployment_facts)
+            .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable())
             .with_runtime_status(self.cfg.node.id.clone())
             .with_authority_status(AuthorityStatus {
                 process_mode: mode_label.to_string(),

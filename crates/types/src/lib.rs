@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 // Core primitives, error taxonomy, identity, and configuration.
+pub mod bundle;
 pub mod config;
 pub mod recovery;
 // WHO kata commits as. Holds only the part that must be visible to crates

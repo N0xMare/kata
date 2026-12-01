@@ -10,6 +10,11 @@ use clap::Parser;
 use kata::cli;
 
 fn main() -> ExitCode {
+    // Dispatch into the confined one-shot evaluation child FIRST, before any
+    // dotenv load, CLI parse, or thread spawn. Never returns when re-exec'd
+    // with `kata_eval_child::EVAL_CHILD_ARGS`.
+    kata_eval_child::run_if_eval_child();
+
     // Load operator-local `.env` if present (in cwd or ancestors). No-op
     // when absent. Populates std::env before clap parses `#[arg(env = ...)]`
     // defaults and before any config file resolves env-var interpolations.
