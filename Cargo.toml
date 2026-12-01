@@ -2,6 +2,14 @@
 resolver = "2"
 members = [
     "bin/kata",
+    # Thin, macOS/Linux-portable System 1 authoring & remote-control CLI
+    # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
+    # kata-op-contract, kata-program, and kata-client only.
+    "bin/kata-cli",
+    # Dedicated Linux System 2 control-plane binary (ADR 0003 §1 & S1,
+    # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
+    # zero worker/agent/nanocode/Code-Mode crates.
+    "bin/kata-control",
     "bin/kata-worker",
     # The OCI provider: it starts the rootless OCI container
     # `oci_bundle::spec_for` described, from the plan's `config.json` bytes, by
@@ -78,6 +86,14 @@ exclude = ["vendor/nanocode-code-mode-engine"]
 # runtime under it) and kata-eval build only under `--workspace` or `-p`.
 default-members = [
     "bin/kata",
+    # Thin, macOS/Linux-portable System 1 authoring & remote-control CLI
+    # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
+    # kata-op-contract, kata-program, and kata-client only.
+    "bin/kata-cli",
+    # Dedicated Linux System 2 control-plane binary (ADR 0003 §1 & S1,
+    # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
+    # zero worker/agent/nanocode/Code-Mode crates.
+    "bin/kata-control",
     "bin/kata-worker",
     "bin/kata-provider-youki",
     "bin/kata-oci-hook",

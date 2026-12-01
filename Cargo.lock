@@ -3668,6 +3668,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-cli"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dotenvy",
+ "kata-client",
+ "kata-op-contract",
+ "kata-program",
+ "kata-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "kata-client"
 version = "0.0.1"
 dependencies = [
@@ -3709,6 +3727,29 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "kata-control"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kata-api",
+ "kata-client",
+ "kata-core",
+ "kata-crypto",
+ "kata-eval-child",
+ "kata-op-contract",
+ "kata-program",
+ "kata-transport",
+ "kata-types",
+ "kata-workflow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

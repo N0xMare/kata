@@ -162,10 +162,20 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
 
 ## Implementation stages
 
-1. **Layer 1 (System 1 split):** Thin macOS/Linux `bin/kata` CLI (`kata-program`,
-   `kata-client`, `kata mcp`, zero runtime/DB/VCS crates) separated from
-   `bin/kata-control`; `DeploymentFacts` + canonical `SourceBundle` + confined
-   evaluation child (ADR 0003 A2–A4, S1).
+1. **Layer 1 (System 1 split — landed):**
+   - **1A (`DeploymentFacts`):** self-verifying `DeploymentFacts` / `DeploymentFactsDocument`
+     (`crates/types/src/deployment_facts.rs`), pure `*_with_facts` compiler & preflight
+     doors (`crates/program`), `GET /api/v1/deployment/facts`, `KataClient::deployment_facts()`,
+     and `kata check --against <url|file>`.
+   - **1B (`SourceBundle` + confined evaluation child):** canonical self-verifying
+     `SourceBundle` (`crates/types/src/bundle.rs`), `InMemoryFileLoader`, bundler,
+     in-memory `SubworkflowBinder::with_bundle`, and `minijinja` fuel (`crates/program`);
+     seccomp-confined one-shot `kata-eval-child` (`crates/eval-child`) wired into
+     `POST /api/v1/executions` (`source_bundle`) and `KataClient::run_source_bundle*`.
+   - **1C (Binary split + `cargo tree` guards):** thin macOS/Linux System 1 CLI
+     (`bin/kata-cli`, guarded against all System 2 runtime/DB/VCS/worker/agent crates)
+     and dedicated Linux System 2 control plane (`bin/kata-control`, guarded against
+     worker/agent/nanocode/Code-Mode crates; ADR 0003 A2–A4, S1).
 2. **Layer 2 (Portable Content Plane):** `CasStore` migration to `sha2::Sha256`;
    `kata-content-contract`; local h2 CAS server + 100%-Rust Cloudflare R2 presigned
    PUT/GET backend + `kata-node` local NVMe cache (ADR 0003 C1).
