@@ -40,9 +40,25 @@ use crate::enrollment::{AdmittedNode, NodeRegistry, SessionError};
 use crate::intake::{IntakeEntry, settle_open_attempt};
 use crate::protocol::{
     ControlHandshakeResponse, ControlRefusalCode, ControlToNodeFrame, ControlWelcome,
-    ControlWelcomePayload, HelloMode, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeHelloPayload,
-    NodeToControlFrame, SettledAttempt,
+    ControlWelcomePayload, GatewaySliceGrant, HelloMode, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
+    NodeHelloPayload, NodeToControlFrame, SettledAttempt,
 };
+
+/// Optional control-plane hook that mints a per-attempt credential-free
+/// [`GatewaySliceGrant`] before a [`DispatchFrame`] is transmitted to a remote
+/// `kata-node` over WebSocket.
+#[async_trait]
+pub trait GatewaySliceMinter: Send + Sync {
+    /// Inspect `frame` (e.g. load the `Capsule` from CAS) and, if it is an
+    /// `Agent` stage, mint a spend slice against `kata-gateway` /
+    /// `cloudflare/gateway/` bound to `node`. Return `Ok(None)` for non-agent
+    /// (`Command`) stages.
+    async fn mint_for_dispatch(
+        &self,
+        node: &AdmittedNode,
+        frame: &DispatchFrame,
+    ) -> Result<Option<GatewaySliceGrant>, String>;
+}
 
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -106,22 +122,21 @@ pub struct ConnectedNodeSession {
 
 /// Main-side WebSocket transport for one authenticated remote `kata-node`.
 pub struct RemoteNodeTransport {
-    node_id: String,
-    node_name: String,
-    incarnation: u64,
+    admitted_node: AdmittedNode,
     outbound_tx: mpsc::Sender<ControlToNodeFrame>,
     inbound_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerMessage>>,
     alive: Arc<AtomicBool>,
     lease_tracker: Arc<Mutex<ControlLeaseTracker>>,
+    slice_minter: Mutex<Option<Arc<dyn GatewaySliceMinter>>>,
     io_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for RemoteNodeTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteNodeTransport")
-            .field("node_id", &self.node_id)
-            .field("node_name", &self.node_name)
-            .field("incarnation", &self.incarnation)
+            .field("node_id", &self.admitted_node.node_id)
+            .field("node_name", &self.admitted_node.node_name)
+            .field("incarnation", &self.admitted_node.current_incarnation)
             .field("alive", &self.alive.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
@@ -131,19 +146,26 @@ impl RemoteNodeTransport {
     /// Stable node ULID.
     #[must_use]
     pub fn node_id(&self) -> &str {
-        &self.node_id
+        &self.admitted_node.node_id
     }
 
     /// Operator-chosen node name.
     #[must_use]
     pub fn node_name(&self) -> &str {
-        &self.node_name
+        &self.admitted_node.node_name
     }
 
     /// Committed node incarnation bound to this session.
     #[must_use]
     pub const fn incarnation(&self) -> u64 {
-        self.incarnation
+        self.admitted_node.current_incarnation
+    }
+
+    /// Attach a [`GatewaySliceMinter`] so every dispatched `Agent` capsule
+    /// receives a fresh credential-free [`GatewaySliceGrant`] ahead of its
+    /// `Dispatch` frame on the ordered WebSocket stream.
+    pub fn set_slice_minter(&self, minter: Arc<dyn GatewaySliceMinter>) {
+        *self.slice_minter.lock() = Some(minter);
     }
 
     /// Snapshot of this session's `CLOCK_BOOTTIME` settlement tracker.
@@ -173,8 +195,28 @@ impl WorkerTransport for RemoteNodeTransport {
         if !self.is_alive() {
             return Err(KataError::Network("remote node session is closed".into()));
         }
+        let inner = frame.into_inner();
+        let minter = self.slice_minter.lock().clone();
+        if let Some(minter) = minter {
+            let grant = minter
+                .mint_for_dispatch(&self.admitted_node, &inner)
+                .await
+                .map_err(|err| {
+                    KataError::Network(format!(
+                        "mint Model Gateway slice for remote dispatch: {err}"
+                    ))
+                })?;
+            if let Some(grant) = grant {
+                self.outbound_tx
+                    .send(ControlToNodeFrame::GatewaySlice(grant))
+                    .await
+                    .map_err(|_| {
+                        KataError::Network("remote node outbound channel closed".into())
+                    })?;
+            }
+        }
         self.outbound_tx
-            .send(ControlToNodeFrame::Dispatch(frame.into_inner()))
+            .send(ControlToNodeFrame::Dispatch(inner))
             .await
             .map_err(|_| KataError::Network("remote node outbound channel closed".into()))
     }
@@ -401,13 +443,12 @@ impl RemoteNodeSessionServer {
                 });
 
                 let transport = Arc::new(RemoteNodeTransport {
-                    node_id: node.node_id.clone(),
-                    node_name: node.node_name.clone(),
-                    incarnation: node.current_incarnation,
+                    admitted_node: node.clone(),
                     outbound_tx,
                     inbound_rx: tokio::sync::Mutex::new(inbound_rx),
                     alive,
                     lease_tracker,
+                    slice_minter: Mutex::new(None),
                     io_task: Mutex::new(Some(io_task)),
                 });
 
@@ -658,6 +699,7 @@ pub struct RemoteNodeClient {
     outbound_tx: mpsc::Sender<NodeToControlFrame>,
     dispatch_rx: tokio::sync::Mutex<mpsc::Receiver<DispatchFrame>>,
     control_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerControl>>,
+    gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     lease_deadline_rx: watch::Receiver<u64>,
     alive: Arc<AtomicBool>,
     io_task: Mutex<Option<JoinHandle<()>>>,
@@ -767,12 +809,15 @@ impl RemoteNodeClient {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<NodeToControlFrame>(CHANNEL_CAPACITY);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<DispatchFrame>(CHANNEL_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel::<WorkerControl>(CHANNEL_CAPACITY);
+        let gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         // Background IO loop: pumps outbound frames and routes inbound Dispatch,
-        // Control, LeaseGranted, and Revoked frames.
+        // GatewaySlice, Control, LeaseGranted, and Revoked frames.
         let io_alive = Arc::clone(&alive);
         let io_lease = Arc::clone(&lease_window);
         let io_pending = Arc::clone(&pending_renewals);
+        let io_slices = Arc::clone(&gateway_slices);
         let io_task = tokio::spawn(async move {
             let (mut ws_sink, mut ws_stream) = ws.split();
             loop {
@@ -805,6 +850,11 @@ impl RemoteNodeClient {
                                                 .advance_from_grant(t_send_ns, lease_ttl_ms);
                                             let _ = lease_tx.send(new_deadline);
                                         }
+                                    }
+                                    ControlToNodeFrame::GatewaySlice(grant) => {
+                                        io_slices
+                                            .lock()
+                                            .insert(grant.attempt_id.clone(), grant);
                                     }
                                     ControlToNodeFrame::Dispatch(dispatch) => {
                                         if dispatch_tx.send(dispatch).await.is_err() {
@@ -869,6 +919,7 @@ impl RemoteNodeClient {
             outbound_tx,
             dispatch_rx: tokio::sync::Mutex::new(dispatch_rx),
             control_rx: tokio::sync::Mutex::new(control_rx),
+            gateway_slices,
             lease_deadline_rx,
             alive,
             io_task: Mutex::new(Some(io_task)),
@@ -880,6 +931,13 @@ impl RemoteNodeClient {
     #[must_use]
     pub const fn welcome(&self) -> &ControlWelcome {
         &self.welcome
+    }
+
+    /// Shared map of per-attempt credential-free Model Gateway slice grants
+    /// delivered by `kata-control` ahead of `Dispatch` frames.
+    #[must_use]
+    pub fn gateway_slices(&self) -> Arc<Mutex<HashMap<String, GatewaySliceGrant>>> {
+        Arc::clone(&self.gateway_slices)
     }
 
     /// Current `CLOCK_BOOTTIME` lease deadline `D` (ns).

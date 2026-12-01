@@ -334,6 +334,17 @@ impl DurableObject {
         self.size
     }
 
+    /// Construct a durability receipt from a verified remote Content Plane
+    /// upload (`PUT /content/v1/blobs/{sha256}` / R2 receipt).
+    ///
+    /// Callers MUST only invoke this after the remote Content Plane returned a
+    /// verified durability receipt confirming `object_id` and `size` are
+    /// durably stored.
+    #[must_use]
+    pub const fn from_remote_receipt(object_id: ObjectId, size: u64) -> Self {
+        Self { object_id, size }
+    }
+
     /// Forge a receipt WITHOUT writing bytes.
     ///
     /// Test-only, and named so a reviewer cannot mistake it for a production

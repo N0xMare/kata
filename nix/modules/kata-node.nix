@@ -74,9 +74,21 @@ in
     };
 
     mainDataDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional co-located data directory (leave null when using `contentPlaneUrl` for zero shared filesystem).";
+    };
+
+    contentPlaneUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Remote Content Plane HTTP/HTTPS URL (`kata-control --content-plane-listen` or R2) for zero-shared-filesystem execution.";
+    };
+
+    contentPlaneToken = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/kata-node/planes";
-      description = "Data directory whose CAS/operational planes the capsule route resolves inputs from.";
+      default = "";
+      description = "Bearer token authenticating requests to `contentPlaneUrl` (prefer passing via systemd EnvironmentFile in production).";
     };
 
     nodeName = lib.mkOption {
@@ -195,16 +207,21 @@ in
         RestartSec = "2s";
         LimitNOFILE = 65536;
 
-        Environment = [
-          "KATA_STATE_DIR=${cfg.stateDir}"
-          "KATA_CONTROL_URL=${cfg.controlUrl}"
-          "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
-          "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}"
-          "KATA_NODE_NAME=${cfg.nodeName}"
-          "KATA_NODE_SLOTS=${toString cfg.slots}"
-          "KATA_YOUKI_BIN=${cfg.youkiPackage}/bin/youki"
-          "KATA_NODE_ENV_CLOSURE=${cfg.nodeEnvPackage}"
-        ];
+        Environment =
+          [
+            "KATA_STATE_DIR=${cfg.stateDir}"
+            "KATA_CONTROL_URL=${cfg.controlUrl}"
+            "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
+            "KATA_NODE_NAME=${cfg.nodeName}"
+            "KATA_NODE_SLOTS=${toString cfg.slots}"
+            "KATA_YOUKI_BIN=${cfg.youkiPackage}/bin/youki"
+            "KATA_NODE_ENV_CLOSURE=${cfg.nodeEnvPackage}"
+          ]
+          ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
+          ++ lib.optionals (cfg.contentPlaneUrl != null) [
+            "KATA_CONTENT_PLANE_URL=${cfg.contentPlaneUrl}"
+            "KATA_CONTENT_PLANE_TOKEN=${cfg.contentPlaneToken}"
+          ];
 
         ExecStart = "${cfg.package}/bin/kata-worker connect ${lib.escapeShellArgs cfg.extraArgs}";
       };

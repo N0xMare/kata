@@ -109,6 +109,8 @@ pub mod provider_supervisor;
 mod recovery;
 /// Outbound-dialing Remote Node Session runner for `kata-worker connect`.
 pub mod remote_node;
+/// Zero-shared-filesystem remote Content Plane adapter for `kata-worker connect`.
+pub mod remote_planes;
 /// The RESULT half of the capsule plane: `/out` on
 /// disk becomes a content-addressed tree artifact the main can adopt.
 pub mod result_publication;

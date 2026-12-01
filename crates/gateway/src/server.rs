@@ -853,14 +853,55 @@ async fn proxy_model_request(
 }
 
 /// Extract wire-measured usage across OpenAI Responses, Anthropic Messages, and
-/// OpenAI-compatible Chat Completions JSON bodies.
+/// OpenAI-compatible Chat Completions bodies — both plain JSON and SSE
+/// (`text/event-stream`) streaming responses.
 #[must_use]
 pub fn extract_wire_usage(body: &[u8]) -> MarkUsage {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        return extract_usage_from_json(&val);
+    }
+    // Streaming SSE responses (`data: {...}` lines): aggregate input_tokens
+    // (e.g. Anthropic `message_start`) and output_tokens (e.g. `message_delta`,
+    // OpenAI `response.completed`).
+    let Ok(text) = std::str::from_utf8(body) else {
         return MarkUsage::default();
     };
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cost_micros: Option<u64> = None;
+    for line in text.lines() {
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let u = extract_usage_from_json(&val);
+        if u.input_tokens > 0 {
+            input_tokens = input_tokens.max(u.input_tokens);
+        }
+        if u.output_tokens > 0 {
+            output_tokens = output_tokens.max(u.output_tokens);
+        }
+        if let Some(c) = u.cost_micros {
+            cost_micros = Some(cost_micros.map_or(c, |prev| prev.max(c)));
+        }
+    }
+    MarkUsage {
+        input_tokens,
+        output_tokens,
+        cost_micros,
+    }
+}
+
+fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
     let usage = val
         .get("usage")
+        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
         .or_else(|| val.get("response").and_then(|r| r.get("usage")));
     let Some(u) = usage else {
         return MarkUsage::default();

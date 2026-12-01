@@ -42,14 +42,22 @@ use kata_effects_contract::{ExecutionWorkspaceProvider, Forge};
 use kata_effects_rpc::{EffectsEndpoint, RemoteEffectsClient};
 use kata_eval_child::EvalChildProgram;
 use kata_gateway::GatewayControlClient;
-use kata_node_session::{ControlSessionConfig, JoinToken, NodeRegistry, RemoteNodeSessionServer};
+use kata_gateway_contract::{LoginMode, ModelProtocol, SliceGrantRequest};
+use kata_node_session::{
+    AdmittedNode, ControlSessionConfig, GatewaySliceGrant, GatewaySliceMinter, JoinToken,
+    NodeRegistry, RemoteNodeSessionServer,
+};
 use kata_program::library::WorkflowLibrary;
 use kata_transport::WorkerTransport;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::supervisor::WorkerPoolSupervisor;
+use kata_transport::types::DispatchFrame;
+use kata_types::agent::AdapterKind;
 use kata_types::containment_claim::ClaimedContainment;
 use kata_types::deployment_facts::DeploymentFacts;
+use kata_types::execution_contract::{Capsule, CapsuleProcess};
 use kata_types::identity::{WorkerEffectDomain, WorkerMembraneId};
+use kata_types::metering::CredentialMode;
 use kata_types::primitives::ContentHash;
 use kata_workflow::delivery_service::DeliveryService;
 use kata_workflow::dispatcher::Dispatcher;
@@ -387,6 +395,82 @@ fn parse_or_hash_executor_term(term_hex: &str) -> ContentHash {
     ContentHash::new(*digest.as_bytes())
 }
 
+/// Control-plane Model Gateway slice minter invoked right before an `Agent`
+/// capsule dispatch is transmitted to a remote `kata-node` over WebSocket.
+struct ControlGatewaySliceMinter {
+    gateway_url: String,
+    client: Arc<GatewayControlClient>,
+    cas: Arc<kata_core::store::CasStore>,
+}
+
+#[async_trait::async_trait]
+impl GatewaySliceMinter for ControlGatewaySliceMinter {
+    async fn mint_for_dispatch(
+        &self,
+        node: &AdmittedNode,
+        frame: &DispatchFrame,
+    ) -> Result<Option<GatewaySliceGrant>, String> {
+        let DispatchFrame::Capsule(assignment) = frame;
+        let capsule_bytes = self
+            .cas
+            .get_verified_bounded(&assignment.capsule.object, assignment.capsule.size_bytes)
+            .map_err(|err| format!("read capsule {} from CAS: {err}", assignment.capsule.id.0))?;
+        let capsule: Capsule = serde_json::from_slice(&capsule_bytes)
+            .map_err(|err| format!("decode capsule {}: {err}", assignment.capsule.id.0))?;
+        let CapsuleProcess::Agent(turn) = capsule.process() else {
+            return Ok(None);
+        };
+        let protocol = match turn.adapter {
+            AdapterKind::NanocodeAnthropic => ModelProtocol::AnthropicMessages,
+            AdapterKind::NanocodeOpenai => ModelProtocol::OpenAiResponses,
+        };
+        let login_mode = match turn.credential.as_ref().map(|c| c.mode) {
+            Some(CredentialMode::Subscription) => LoginMode::ChatGptOAuth,
+            _ => LoginMode::ApiKey,
+        };
+        let allowed_models = turn
+            .model
+            .as_ref()
+            .map(|m| vec![m.to_string()])
+            .unwrap_or_default();
+        let attempt_id = assignment.attempt_id.to_string();
+        let slice_id = format!("slice-{attempt_id}");
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(0);
+        let wall_ms = capsule.budgets().wall_time_ms.max(60_000);
+        let req = SliceGrantRequest {
+            slice_id: slice_id.clone(),
+            attempt_id: attempt_id.clone(),
+            lease_epoch: u64::try_from(assignment.lease_epoch.max(0)).unwrap_or(0),
+            node_id: node.node_id.clone(),
+            node_public_key_hex: node.public_key_hex.clone(),
+            node_incarnation: node.current_incarnation,
+            node_generation: node.generation,
+            protocol,
+            login_mode,
+            allowed_models,
+            deadline_unix_ms: now_ms.saturating_add(wall_ms),
+            scopes: Vec::new(),
+            grant_tokens: Some(500_000),
+            grant_cost_micros: None,
+        };
+        self.client
+            .grant_slice(&req)
+            .await
+            .map_err(|err| format!("grant_slice({slice_id}): {err}"))?;
+        Ok(Some(GatewaySliceGrant {
+            attempt_id,
+            gateway_url: self.gateway_url.clone(),
+            slice_id,
+            login_mode: login_mode.as_str().to_owned(),
+        }))
+    }
+}
+
 struct ServeOpts {
     config_path: PathBuf,
     control_key_file: Option<PathBuf>,
@@ -462,6 +546,35 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         .with_context(|| format!("load config {}", opts.config_path.display()))?;
     let cfg = manager.get();
 
+    // Install node-scoped policy facts (agents, ceilings, containment, egress)
+    // so the check/authorization/capsule-assembly doors agree on what this
+    // control plane declares.
+    kata_types::containment_policy::install_node_containment_policy(cfg.containment);
+    kata_types::node_profile::mark_node_installed();
+    kata_types::node_profile::install_node_budget_ceilings(
+        kata_types::node_profile::NodeBudgetCeilings {
+            output_bytes: cfg.node.output_bytes_ceiling,
+            work_delta_bytes: cfg.node.work_delta_bytes_ceiling,
+            work_delta_entries: cfg.node.work_delta_entries_ceiling,
+            capsule_memory_bytes: cfg.node.capsule_memory_bytes_ceiling,
+            capsule_process_count: cfg.node.capsule_process_count_ceiling,
+        },
+    );
+    kata_types::node_profile::install_node_profile_ceilings(cfg.node.profile_ceilings.clone());
+    kata_types::node_profile::install_node_agents(cfg.agents.clone());
+    let egress_allow = cfg
+        .node
+        .egress_allow
+        .iter()
+        .map(|spelling| {
+            kata_types::execution_contract::EgressAuthority::from_authority_str(spelling)
+                .with_context(|| {
+                    format!("node.egress_allow entry `{spelling}` failed to parse at install")
+                })
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    kata_types::node_profile::install_node_egress_allow(egress_allow);
+
     std::fs::create_dir_all(&cfg.node.data_dir).with_context(|| {
         format!(
             "create control-plane data directory {}",
@@ -517,15 +630,22 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         };
 
     // 2. Optional Model Gateway liveness check (works for Linux `kata-gateway` or `cloudflare/gateway/`).
-    if let Some(gateway_url) = opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        let gw_client = GatewayControlClient::new(gateway_url, opts.gateway_control_token)
-            .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?;
+    let gateway_live: Option<(String, Arc<GatewayControlClient>)> = if let Some(gateway_url) =
+        opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty())
+    {
+        let gw_client = Arc::new(
+            GatewayControlClient::new(gateway_url, opts.gateway_control_token)
+                .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?,
+        );
         gw_client
             .healthz()
             .await
             .map_err(|err| anyhow::anyhow!("verify model gateway at {gateway_url}: {err}"))?;
         tracing::info!(gateway_url, "verified Model Gateway healthz");
-    }
+        Some((gateway_url.to_owned(), gw_client))
+    } else {
+        None
+    };
 
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
@@ -560,6 +680,39 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             .context("open memory.db")?,
     );
 
+    // Bind declared `[node] environment` (Nix store closure) so every capsule
+    // stage authorized by `kata-control` resolves its verified environment manifest
+    // and remote nodes can fetch it over the Content Plane.
+    let node_environment = match cfg.node.environment.as_ref() {
+        Some(declaration) => {
+            let bound = kata_core::environment::bind_node_environment(
+                execution_lifecycle.db(),
+                stage_cache.cas(),
+                &kata_core::environment::NixStore::Daemon,
+                &cfg.node.data_dir,
+                declaration,
+                kata_types::node_profile::node_platform().as_ref(),
+            )
+            .context("declare and promote control plane `[node] environment`")?;
+            kata_types::node_profile::install_node_environment_programs(Some(
+                kata_core::environment::environment_path_programs(
+                    execution_lifecycle.db(),
+                    stage_cache.cas(),
+                    bound.environment,
+                )
+                .context("list bound node environment PATH programs")?,
+            ));
+            tracing::info!(
+                environment_id = %bound.environment.0,
+                platform_id = %bound.platform.0,
+                label = %declaration.label,
+                "control-plane node environment bound and promoted"
+            );
+            Some(bound)
+        }
+        None => None,
+    };
+
     // 3. Optional Topology A local CAS Content Plane HTTP listener.
     let content_plane_task = if let Some(listen) = opts.content_plane_listen.as_deref() {
         let token = if opts.content_plane_token.is_empty() {
@@ -572,7 +725,9 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             stage_cache.shared_cas(),
             policies,
         ));
-        let cp_state = Arc::new(LocalContentServerState::new(plane, token));
+        let cp_state = Arc::new(
+            LocalContentServerState::new(plane, token).with_operational(Arc::clone(&operational)),
+        );
         let cp_listener = tokio::net::TcpListener::bind(listen)
             .await
             .with_context(|| format!("bind content-plane listener on {listen}"))?;
@@ -588,16 +743,19 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         None
     };
 
-    let dispatcher = Arc::new(
-        Dispatcher::new(
-            Arc::clone(&supervisor),
-            Arc::clone(&heartbeat),
-            Arc::clone(&ledger),
-        )
-        .with_execution_lifecycle(execution_lifecycle.clone())
-        .with_send_timeout(Duration::from_millis(cfg.workers.dispatch_deadline_ms))
-        .with_max_concurrent_dispatches(cfg.runtime.max_concurrent_dispatches),
-    );
+    let dispatcher_base = Dispatcher::new(
+        Arc::clone(&supervisor),
+        Arc::clone(&heartbeat),
+        Arc::clone(&ledger),
+    )
+    .with_execution_lifecycle(execution_lifecycle.clone())
+    .with_send_timeout(Duration::from_millis(cfg.workers.dispatch_deadline_ms))
+    .with_max_concurrent_dispatches(cfg.runtime.max_concurrent_dispatches);
+    let dispatcher_base = match node_environment {
+        Some(bound) => dispatcher_base.with_node_environment(bound),
+        None => dispatcher_base,
+    };
+    let dispatcher = Arc::new(dispatcher_base);
 
     // 4. Optional Remote Node Session WebSocket listener (outbound-dialing `kata-node`s).
     // Each authenticated node is registered into the live `WorkerPoolSupervisor` and
@@ -631,10 +789,21 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         let accept_dispatcher = Arc::clone(&dispatcher);
         let accept_heartbeat = Arc::clone(&heartbeat);
         let source_main_id = cfg.node.id.clone();
+        let slice_minter: Option<Arc<dyn GatewaySliceMinter>> =
+            gateway_live.as_ref().map(|(url, client)| {
+                Arc::new(ControlGatewaySliceMinter {
+                    gateway_url: url.clone(),
+                    client: Arc::clone(client),
+                    cas: stage_cache.shared_cas(),
+                }) as Arc<dyn GatewaySliceMinter>
+            });
         Some(tokio::spawn(async move {
             loop {
                 match node_server.accept_one().await {
                     Ok(connected) => {
+                        if let Some(minter) = &slice_minter {
+                            connected.transport.set_slice_minter(Arc::clone(minter));
+                        }
                         let node_id = connected.node.node_id.clone();
                         let node_name = connected.node.node_name.clone();
                         let worker_id = SmolStr::new(format!("remote:{node_name}:{node_id}"));
@@ -716,7 +885,17 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let mut executor_builder = WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor, library)
         .with_execution_lifecycle(execution_lifecycle)
         .with_cache_store(stage_cache)
-        .with_memory_store(Arc::clone(&memory_store));
+        .with_memory_store(Arc::clone(&memory_store))
+        .with_work_tree_input_bounds(kata_types::tree_artifact::WorkTreeInputBounds {
+            max_bytes: cfg.node.work_tree_max_bytes,
+            max_entries: cfg.node.work_tree_max_entries,
+        })
+        .with_git_view_config(cfg.git_view.clone())
+        .with_active_execution_budget(
+            cfg.runtime.max_active_executions,
+            cfg.runtime.max_active_execution_bytes,
+        )
+        .context("install active execution budget")?;
     if let Some(effects) = remote_effects {
         let provider: Arc<dyn ExecutionWorkspaceProvider> = effects.clone();
         let forge: Arc<dyn Forge> = effects;
@@ -725,9 +904,13 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             .with_forge(Some(forge));
     }
     let workflow_executor = Arc::new(executor_builder);
+    workflow_executor.install_child_spawning();
 
-    let deployment_facts =
-        DeploymentFacts::from_config(&cfg, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let deployment_facts = DeploymentFacts::from_config(
+        &cfg,
+        kata_types::node_profile::installed_node_environment_programs(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let state = AppState::with_executor(health, workflow_executor)
         .with_memory_store(memory_store)

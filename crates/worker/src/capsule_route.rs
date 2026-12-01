@@ -119,16 +119,18 @@ enum Backing {
     StandIn(std::sync::Arc<dyn StandInExecution>),
 }
 
+enum PlaneBacking {
+    Local {
+        planes: Box<LocalPlaneIndex>,
+        /// The READ-WRITE store the RESULT is published into.
+        store: kata_core::store::cas::CasStore,
+    },
+    Remote(std::sync::Arc<crate::remote_planes::RemotePlaneBackend>),
+}
+
 struct OciBacking {
     driver: OciStageDriver,
-    planes: LocalPlaneIndex,
-    /// The READ-WRITE store the RESULT is published into.
-    ///
-    /// A second handle on the same `cas.db` the planes read, and the split is deliberate:
-    /// every INPUT read goes through the read-only handle (the materializer's production
-    /// shape, which cannot write), and the one write a capsule attempt performs — the
-    /// result tree — goes through this one.
-    store: kata_core::store::cas::CasStore,
+    planes: PlaneBacking,
     /// The adapter registry an `Agent` turn's declared kind dispatches through —
     /// built once for the route's life, and generic so a kind gaining its tier
     /// lands an adapter here, not a dispatch shape there.
@@ -267,13 +269,60 @@ impl CapsuleRoute {
                     worker_state,
                     installation,
                 ),
-                planes,
-                store,
+                planes: PlaneBacking::Local {
+                    planes: Box::new(planes),
+                    store,
+                },
                 adapters: crate::adapter_registry::production(),
                 credentials,
                 data_dir: data_dir.to_path_buf(),
             })),
         })
+    }
+
+    /// ADMIT a zero-shared-filesystem capsule route for a remote `kata-node`,
+    /// resolving inputs and publishing outputs over `remote_planes` while still
+    /// certifying the local rootless-OCI provider on pinned `youki` fail-closed.
+    pub fn admit_remote(
+        state_dir: &Path,
+        remote_planes: std::sync::Arc<crate::remote_planes::RemotePlaneBackend>,
+        logins_dir: crate::owner_home::KataLoginsDir,
+    ) -> KataResult<std::sync::Arc<Self>> {
+        let credentials =
+            crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        let installation = declared_oci_provider()?;
+        let certification = crate::oci_runtime::certified_oci_route()
+            .map_err(|refusal| {
+                refused(&format!(
+                    "{OCI_ROUTE_UNCERTIFIED}: every stage runs as a capsule in a rootless \
+                     container of the pinned youki, kata's one execution engine, and this host \
+                     cannot deliver the rootless-OCI prerequisite ({token}): {refusal}",
+                    token = refusal.token(),
+                ))
+            })?
+            .clone();
+        let worker_state = capsule_worker_state(state_dir);
+        let swept = crate::attempt_root::sweep_attempt_roots(&worker_state);
+        if !swept.removed.is_empty() || !swept.retained.is_empty() {
+            tracing::warn!(
+                removed = ?swept.removed,
+                retained_with_live_container = ?swept.retained,
+                "capsule route (remote): swept stale attempt roots"
+            );
+        }
+        Ok(std::sync::Arc::new(Self {
+            backing: Backing::Oci(Box::new(OciBacking {
+                driver: OciStageDriver::new(
+                    OciRoute::new(certification),
+                    worker_state,
+                    installation,
+                ),
+                planes: PlaneBacking::Remote(remote_planes),
+                adapters: crate::adapter_registry::production(),
+                credentials,
+                data_dir: state_dir.to_path_buf(),
+            })),
+        }))
     }
 
     /// ADMIT the route over the planes of the main data directory `data_dir`
@@ -335,6 +384,16 @@ impl CapsuleRoute {
     pub fn stand_in_for_test(stand_in: std::sync::Arc<dyn StandInExecution>) -> Self {
         Self {
             backing: Backing::StandIn(stand_in),
+        }
+    }
+
+    /// Bind a credential-free Model Gateway context onto an admitted OCI route
+    /// once `kata-worker connect` completes its mutual Ed25519 handshake.
+    pub fn bind_remote_gateway(&self, ctx: crate::agent_credential::RemoteGatewayContext) {
+        match &self.backing {
+            Backing::Oci(oci) => oci.credentials.bind_remote_gateway(ctx),
+            #[cfg(any(test, feature = "test-support"))]
+            Backing::StandIn(_) => {}
         }
     }
 
@@ -403,23 +462,46 @@ impl OciBacking {
         cancel: tokio::sync::oneshot::Receiver<String>,
         progress: Option<&crate::capsule_progress::CapsuleProgress>,
     ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
-        let sink = crate::result_publication::CasBlobSink(&self.store);
-        execute_capsule_frame(
-            &CapsuleExecution {
-                driver: &self.driver,
-                environments: &self.planes,
-                trees: &self.planes,
-                source: &self.planes,
-                probe: &LocalStorePathProbe,
-                sink: &sink,
-                adapters: &self.adapters,
-                credentials: &self.credentials,
-            },
-            frame,
-            started,
-            cancel,
-            progress,
-        )
-        .await
+        match &self.planes {
+            PlaneBacking::Local { planes, store } => {
+                let sink = crate::result_publication::CasBlobSink(store);
+                execute_capsule_frame(
+                    &CapsuleExecution {
+                        driver: &self.driver,
+                        environments: planes.as_ref(),
+                        trees: planes.as_ref(),
+                        source: planes.as_ref(),
+                        probe: &LocalStorePathProbe,
+                        sink: &sink,
+                        adapters: &self.adapters,
+                        credentials: &self.credentials,
+                    },
+                    frame,
+                    started,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
+            PlaneBacking::Remote(remote) => {
+                execute_capsule_frame(
+                    &CapsuleExecution {
+                        driver: &self.driver,
+                        environments: remote.as_ref(),
+                        trees: remote.as_ref(),
+                        source: remote.as_ref(),
+                        probe: &LocalStorePathProbe,
+                        sink: remote.as_ref(),
+                        adapters: &self.adapters,
+                        credentials: &self.credentials,
+                    },
+                    frame,
+                    started,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
+        }
     }
 }

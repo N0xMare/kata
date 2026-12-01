@@ -26,6 +26,20 @@ use crate::capsule_route::CapsuleRoute;
 use crate::owner_home::KataLoginsDir;
 use crate::worker_loop::worker_loop;
 
+/// How this remote node resolves capsule inputs and publishes outputs.
+#[derive(Debug, Clone)]
+pub enum RemoteNodePlanesMode {
+    /// Co-located/shared local data directory (`cas.db` + `operational.db`).
+    LocalDataDir(PathBuf),
+    /// Zero-shared-filesystem remote HTTP Content Plane (`kata-control --content-plane-listen`).
+    RemoteHttp {
+        /// Base URL of the Content Plane server (e.g. `http://100.114.225.41:8450`).
+        url: String,
+        /// Bearer token authenticating node content requests.
+        bearer_token: String,
+    },
+}
+
 /// Configuration for `kata-worker connect` dialing `kata-control` outbound.
 #[derive(Debug, Clone)]
 pub struct RemoteNodeConnectConfig {
@@ -35,11 +49,10 @@ pub struct RemoteNodeConnectConfig {
     pub control_public_key: VerifyingKey,
     /// Owner-only Ed25519 signing seed file for this node (`node.ed25519.key`).
     pub node_key_file: PathBuf,
-    /// Owner-only state directory holding `intake_journal.db` and `incarnation`.
+    /// Owner-only state directory holding `intake_journal.db`, `incarnation.txt`, and cache.
     pub state_dir: PathBuf,
-    /// Control/shared data directory whose `cas.db`/`operational.db` planes the
-    /// capsule route resolves inputs from and publishes outputs into.
-    pub main_data_dir: PathBuf,
+    /// Content/index plane resolution mode (local data dir or remote HTTP Content Plane).
+    pub planes: RemoteNodePlanesMode,
     /// Concurrent stage execution slots advertised to `kata-control`.
     pub slots: u32,
     /// Heartbeat cadence emitted over the WebSocket session.
@@ -162,7 +175,20 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     }
 
     // Fail closed BEFORE dialing if this host cannot certify rootless OCI on pinned youki.
-    let capsule_route = CapsuleRoute::admit_for(&cfg.main_data_dir, cfg.logins_dir)?;
+    let capsule_route = match &cfg.planes {
+        RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
+            CapsuleRoute::admit_for(main_data_dir, cfg.logins_dir)?
+        }
+        RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
+            let cache_dir = cfg.state_dir.join("content-cache");
+            let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
+                url.clone(),
+                bearer_token.clone(),
+                &cache_dir,
+            )?);
+            CapsuleRoute::admit_remote(&cfg.state_dir, remote_planes, cfg.logins_dir)?
+        }
+    };
     info!(
         route = %capsule_route.describe(),
         "rootless OCI prerequisite certified; dialing kata-control outbound"
@@ -182,7 +208,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
 
     let session_cfg = NodeSessionClientConfig {
         control_ws_url: cfg.control_url.clone(),
-        node_signing_key,
+        node_signing_key: node_signing_key.clone(),
         pinned_control_key: cfg.control_public_key,
         generation,
         incarnation,
@@ -199,6 +225,11 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         .await
         .map_err(|err| anyhow::anyhow!("connect to kata-control {}: {err}", cfg.control_url))?;
     let welcome = client.welcome().payload.clone();
+    capsule_route.bind_remote_gateway(crate::agent_credential::RemoteGatewayContext {
+        node_signing_key,
+        node_incarnation: welcome.incarnation,
+        slices: client.gateway_slices(),
+    });
     eprintln!(
         "KATA_WORKER_CONNECTED={}:{}",
         welcome.node_id, welcome.node_name

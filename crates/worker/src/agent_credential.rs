@@ -41,12 +41,38 @@
 //! mid-turn refresh is not in it, so that token's absence from captures is not
 //! covered by the scrub.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::sync::{Arc, OnceLock};
 
+use kata_crypto::SigningKey;
+use kata_node_session::GatewaySliceGrant;
 use kata_types::error::KataError;
 use kata_types::execution_contract::{AgentTurnSpec, CredentialSource};
 use kata_types::metering::CredentialMode;
+use parking_lot::Mutex;
+
+/// Remote-node identity and control-granted spend-slice map used by
+/// `kata-worker connect` to authenticate model calls against `kata-gateway` /
+/// `cloudflare/gateway/` using ONLY the node's own Ed25519 key (zero vendor
+/// API keys or OAuth tokens on the worker host).
+#[derive(Clone)]
+pub struct RemoteGatewayContext {
+    /// Node's own Ed25519 signing key.
+    pub node_signing_key: SigningKey,
+    /// Committed session incarnation from `ControlWelcome`.
+    pub node_incarnation: u64,
+    /// Per-attempt slice grants delivered by `kata-control` ahead of `Dispatch`.
+    pub slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+}
+
+impl std::fmt::Debug for RemoteGatewayContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteGatewayContext")
+            .field("node_incarnation", &self.node_incarnation)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The worker environment the load reads: the process environment for
 /// `env:<VAR>`, and kata's own logins directory. A struct so the composition's
@@ -65,6 +91,9 @@ pub struct AgentCredentialSource {
     /// The token issuer a ChatGPT login refreshes against: nanocode's own in
     /// production; a loopback mock only through the `test-support` seam.
     login_issuer: kata_agent_nanocode::credential::Issuer,
+    /// Optional credential-free Model Gateway binding populated by
+    /// `kata-worker connect` after mutual Ed25519 handshake with `kata-control`.
+    remote_gateway: Arc<OnceLock<RemoteGatewayContext>>,
 }
 
 impl AgentCredentialSource {
@@ -83,6 +112,7 @@ impl AgentCredentialSource {
             env: std::env::vars_os().collect(),
             logins_dir: None,
             login_issuer: kata_agent_nanocode::credential::Issuer::default(),
+            remote_gateway: Arc::new(OnceLock::new()),
         }
     }
 
@@ -98,6 +128,37 @@ impl AgentCredentialSource {
         self
     }
 
+    /// Bind a remote Model Gateway context after `RemoteNodeClient::connect`
+    /// succeeds. Calling once attaches the node's Ed25519 signing identity and
+    /// live slice map without requiring any vendor credentials on the worker.
+    pub fn bind_remote_gateway(&self, ctx: RemoteGatewayContext) {
+        let _ = self.remote_gateway.set(ctx);
+    }
+
+    /// If `kata-control` delivered a credential-free Model Gateway slice grant
+    /// for `attempt_id`, resolve it into a signed [`kata_agent_nanocode::HarnessAuth::Gateway`]
+    /// carrier holding zero vendor credentials.
+    #[must_use]
+    pub fn resolve_remote_gateway(&self, attempt_id: &str) -> Option<ResolvedAgentCredential> {
+        let ctx = self.remote_gateway.get()?;
+        let grant = ctx.slices.lock().remove(attempt_id)?;
+        let login_mode = kata_gateway_contract::LoginMode::parse_str(&grant.login_mode)
+            .unwrap_or(kata_gateway_contract::LoginMode::ApiKey);
+        let auth =
+            kata_agent_nanocode::HarnessAuth::gateway(kata_agent_nanocode::GatewayAuthConfig {
+                base_url: grant.gateway_url,
+                slice_id: grant.slice_id,
+                attempt_id: grant.attempt_id,
+                node_incarnation: ctx.node_incarnation,
+                login_mode,
+                node_signing_key: ctx.node_signing_key.clone(),
+            });
+        Some(ResolvedAgentCredential {
+            turn_credential: Some(kata_types::agent::HarnessCredential::new(auth)),
+            lifted: Vec::new(),
+        })
+    }
+
     /// A source with `env` as its whole lookup table — the cell constructor; an
     /// ambient fallback would leak the host's real variables into a
     /// refusal-set proof.
@@ -111,6 +172,7 @@ impl AgentCredentialSource {
                 .collect(),
             logins_dir: None,
             login_issuer: kata_agent_nanocode::credential::Issuer::default(),
+            remote_gateway: Arc::new(OnceLock::new()),
         }
     }
 

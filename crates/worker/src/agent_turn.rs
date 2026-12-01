@@ -169,16 +169,23 @@ pub(super) async fn execute_agent_turn(
         )))
     })?;
 
-    // THE CREDENTIAL — the worker's lift, resolved BEFORE the launch so an
-    // unavailable or expired login refuses before a container exists. It
-    // rides the `Prompt` to the harness in-process and never reaches the
-    // capsule. Budget = the stage's own wall clock: a token that expires
-    // inside it refuses `credential_expired` here, never mid-turn.
-    let credential = resolve_agent_credential_off_runtime(turn, execution.credentials)
-        .await
-        .map_err(|error| {
-            CapsuleAttemptRefusal::before_the_container(KataError::Validation(format!("{error}")))
-        })?;
+    // THE CREDENTIAL — on a remote node with a control-granted Model Gateway
+    // slice, authenticate solely via the node's Ed25519 key (zero vendor keys
+    // on the worker). Otherwise perform the local worker's credential lift.
+    let credential = if let Some(gw_cred) = execution
+        .credentials
+        .resolve_remote_gateway(&frame.attempt_id.to_string())
+    {
+        gw_cred
+    } else {
+        resolve_agent_credential_off_runtime(turn, execution.credentials)
+            .await
+            .map_err(|error| {
+                CapsuleAttemptRefusal::before_the_container(KataError::Validation(format!(
+                    "{error}"
+                )))
+            })?
+    };
     // THE SCRUB LIST — every loaded VALUE the attempt carries. A provider
     // can echo a key into an error, and the refusal reason quoting that error
     // is the durable `worker_reason` row verbatim — so every

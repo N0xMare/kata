@@ -41,10 +41,11 @@ pub use intake::{
     SettlementVerdict, settle_open_attempt,
 };
 pub use protocol::{
-    ControlRefusalCode, ControlToNodeFrame, ControlWelcome, HelloMode, NODE_SESSION_DOMAIN,
-    NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeToControlFrame, SettledAttempt,
+    ControlRefusalCode, ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode,
+    NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeToControlFrame,
+    SettledAttempt,
 };
 pub use ws_transport::{
-    ConnectedNodeSession, ControlSessionConfig, NodeSessionClientConfig, RemoteNodeClient,
-    RemoteNodeSessionServer, RemoteNodeTransport,
+    ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, NodeSessionClientConfig,
+    RemoteNodeClient, RemoteNodeSessionServer, RemoteNodeTransport,
 };

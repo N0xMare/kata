@@ -112,8 +112,16 @@ enum Command {
         #[arg(long, env = "KATA_NODE_KEY_FILE")]
         node_key_file: Option<PathBuf>,
         /// Main/shared data directory whose `cas.db`/`operational.db` planes the capsule route uses.
+        /// Optional when `--content-plane-url` is provided (zero shared filesystem).
         #[arg(long, env = "KATA_MAIN_DATA_DIR")]
-        main_data_dir: PathBuf,
+        main_data_dir: Option<PathBuf>,
+        /// Remote Content Plane base URL (`kata-control --content-plane-listen`), enabling
+        /// zero-shared-filesystem execution across hosts.
+        #[arg(long, env = "KATA_CONTENT_PLANE_URL")]
+        content_plane_url: Option<String>,
+        /// Bearer token authenticating requests to `--content-plane-url`.
+        #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
+        content_plane_token: String,
         /// Concurrent stage execution slots advertised to `kata-control`.
         #[arg(long, env = "KATA_NODE_SLOTS", default_value_t = 2)]
         slots: u32,
@@ -159,18 +167,32 @@ fn main() -> Result<()> {
             state_dir,
             node_key_file,
             main_data_dir,
+            content_plane_url,
+            content_plane_token,
             slots,
             heartbeat_ms,
         } => {
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
             let key_path = node_key_file.unwrap_or_else(|| state_dir.join("node.ed25519.key"));
+            let planes = match (content_plane_url, main_data_dir) {
+                (Some(url), _) if !url.trim().is_empty() => {
+                    kata_worker::remote_node::RemoteNodePlanesMode::RemoteHttp {
+                        url,
+                        bearer_token: content_plane_token,
+                    }
+                }
+                (_, Some(dir)) => kata_worker::remote_node::RemoteNodePlanesMode::LocalDataDir(dir),
+                _ => anyhow::bail!(
+                    "specify either --content-plane-url (zero shared filesystem) or --main-data-dir"
+                ),
+            };
             let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
                 control_url,
                 control_public_key,
                 node_key_file: key_path,
                 state_dir,
-                main_data_dir,
+                planes,
                 slots,
                 heartbeat_period: std::time::Duration::from_millis(heartbeat_ms.max(100)),
                 logins_dir: kata_worker::owner_home::KataLoginsDir::resolve(),

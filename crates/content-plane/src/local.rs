@@ -20,13 +20,16 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{get, put};
 use kata_content_contract::{
     AttemptPolicyRegistry, CONTENT_PROTOCOL_VERSION, ContentError, ContentObjectMeta, ContentPlane,
     ContentReceipt, HEADER_CONTENT_SHA256, PresignedTransfer, TransferMethod, verify_object_bytes,
 };
+use kata_core::operational::OperationalDb;
 use kata_core::store::CasStore;
 use kata_types::cache::CasAddress;
+use kata_types::execution_contract::ArtifactPrivacy;
+use kata_types::primitives::ObjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::{ensure_rustls_provider, unix_now_secs};
@@ -322,6 +325,7 @@ impl ContentPlane for LocalCasContentPlane {
 pub struct LocalContentServerState {
     plane: Arc<LocalCasContentPlane>,
     bearer_token: String,
+    operational: Option<Arc<OperationalDb>>,
 }
 
 impl std::fmt::Debug for LocalContentServerState {
@@ -329,6 +333,7 @@ impl std::fmt::Debug for LocalContentServerState {
         f.debug_struct("LocalContentServerState")
             .field("plane", &self.plane)
             .field("bearer_token", &"<redacted>")
+            .field("has_operational", &self.operational.is_some())
             .finish()
     }
 }
@@ -340,7 +345,18 @@ impl LocalContentServerState {
         Self {
             plane,
             bearer_token: bearer_token.into(),
+            operational: None,
         }
+    }
+
+    /// Attach the control plane's `OperationalDb` so remote nodes with zero
+    /// shared filesystem can query read-only environment and artifact index
+    /// hints (which every node cryptographically re-verifies against its
+    /// capsule's `EnvironmentId` and `ArtifactId` hashes).
+    #[must_use]
+    pub fn with_operational(mut self, operational: Arc<OperationalDb>) -> Self {
+        self.operational = Some(operational);
+        self
     }
 
     /// Access the wrapped [`LocalCasContentPlane`].
@@ -348,6 +364,30 @@ impl LocalContentServerState {
     pub fn plane(&self) -> &Arc<LocalCasContentPlane> {
         &self.plane
     }
+}
+
+/// Wire DTO returned by `GET /content/v1/index/environments/{env_id_hex}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEnvironmentClaimDto {
+    /// Hex-encoded 32-byte CAS SHA-256 object ID of the manifest.
+    pub object_id_hex: String,
+    /// Recorded byte length of the manifest in CAS.
+    pub size_bytes: u64,
+    /// Whether the environment row has been released.
+    pub released: bool,
+    /// Whether the environment's Nix gc root has been promoted out of staging.
+    pub root_promoted: bool,
+}
+
+/// Wire DTO returned by `GET /content/v1/index/artifacts/{artifact_id_hex}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteArtifactClaimDto {
+    /// Hex-encoded 32-byte CAS SHA-256 object ID.
+    pub object_id_hex: String,
+    /// Recorded byte length of the artifact object.
+    pub size_bytes: u64,
+    /// Artifact privacy classification (`"public"` or `"private"`).
+    pub privacy: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -595,11 +635,259 @@ async fn handle_head_object(
     }
 }
 
+fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], HttpFailure> {
+    let bytes = hex::decode(raw.trim()).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_hex",
+            format!("invalid {label} hex {raw:?}: {err}"),
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_length",
+            format!("{label} must be 32 bytes (64 hex chars)"),
+        )
+    })
+}
+
+async fn handle_get_blob(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_sha256): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let arr = match parse_hex_32(&raw_sha256, "object_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let oid = ObjectId::new(arr);
+    let cas = state.plane.cas();
+    match cas.resolves(&oid) {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("blob {oid} not found"),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_unavailable",
+                err.to_string(),
+            );
+        }
+    }
+    match cas.get_verified_bounded(&oid, state.plane.max_object_bytes) {
+        Ok(bytes) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+            if let Ok(sha_val) = HeaderValue::from_str(&oid.to_string()) {
+                resp_headers.insert(
+                    header::HeaderName::from_static(HEADER_CONTENT_SHA256),
+                    sha_val,
+                );
+            }
+            (StatusCode::OK, resp_headers, bytes).into_response()
+        }
+        Err(err) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backend_unavailable",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_put_blob(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_sha256): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let arr = match parse_hex_32(&raw_sha256, "object_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let expected = CasAddress::sha256(ObjectId::new(arr));
+    if let Err(err) = verify_object_bytes(expected, Some(body.len() as u64), &body) {
+        return content_error_response(&err);
+    }
+    match state.plane.cas().put_durable(&body) {
+        Ok(durable) => {
+            let receipt = ContentReceipt::mint_verified(
+                CasAddress::sha256(durable.object_id()),
+                body.len() as u64,
+                LOCAL_CAS_BACKEND,
+            );
+            let encoded = serde_json::to_vec(&receipt).unwrap_or_default();
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                encoded,
+            )
+                .into_response()
+        }
+        Err(err) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backend_unavailable",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn handle_get_environment_claim(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_env_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let Some(operational) = state.operational.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "index_unavailable",
+            "content plane server has no operational index attached".to_owned(),
+        );
+    };
+    let env_id = match parse_hex_32(&raw_env_id, "environment_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let row = match operational.environment(env_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("environment {raw_env_id} not found"),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_unavailable",
+                err.to_string(),
+            );
+        }
+    };
+    let manifest_oid = ObjectId::new(row.manifest_object_id);
+    let size_bytes = match state.plane.cas().recorded_size(&manifest_oid) {
+        Ok(Some(sz)) => sz,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "manifest_missing",
+                format!("manifest blob {manifest_oid} missing in CAS"),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_unavailable",
+                err.to_string(),
+            );
+        }
+    };
+    let dto = RemoteEnvironmentClaimDto {
+        object_id_hex: hex::encode(row.manifest_object_id),
+        size_bytes,
+        released: row.released_at_ms.is_some(),
+        root_promoted: row.root_promoted_at_ms.is_some(),
+    };
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        serde_json::to_vec(&dto).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_get_artifact_claim(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_artifact_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let Some(operational) = state.operational.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "index_unavailable",
+            "content plane server has no operational index attached".to_owned(),
+        );
+    };
+    let artifact_id = match parse_hex_32(&raw_artifact_id, "artifact_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let row = match operational.artifact(artifact_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("artifact {raw_artifact_id} not found"),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_unavailable",
+                err.to_string(),
+            );
+        }
+    };
+    let privacy = match row.privacy {
+        ArtifactPrivacy::Public => "public",
+        ArtifactPrivacy::Private => "private",
+    };
+    let dto = RemoteArtifactClaimDto {
+        object_id_hex: hex::encode(row.object_id),
+        size_bytes: row.size_bytes,
+        privacy: privacy.to_owned(),
+    };
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        serde_json::to_vec(&dto).unwrap_or_default(),
+    )
+        .into_response()
+}
+
 /// Build the Topology A authenticated HTTP Content Protocol router:
 ///
 /// * `PUT  /content/v1/objects/{address}`
 /// * `GET  /content/v1/objects/{address}`
 /// * `HEAD /content/v1/objects/{address}`
+/// * `GET  /content/v1/blobs/{sha256}`
+/// * `PUT  /content/v1/blobs/{sha256}`
+/// * `GET  /content/v1/index/environments/{env_id_hex}`
+/// * `GET  /content/v1/index/artifacts/{artifact_id_hex}`
 pub fn local_content_router(state: Arc<LocalContentServerState>) -> Router {
     Router::new()
         .route(
@@ -607,6 +895,18 @@ pub fn local_content_router(state: Arc<LocalContentServerState>) -> Router {
             put(handle_put_object)
                 .get(handle_get_object)
                 .head(handle_head_object),
+        )
+        .route(
+            "/content/v1/blobs/{sha256}",
+            get(handle_get_blob).put(handle_put_blob),
+        )
+        .route(
+            "/content/v1/index/environments/{env_id}",
+            get(handle_get_environment_claim),
+        )
+        .route(
+            "/content/v1/index/artifacts/{artifact_id}",
+            get(handle_get_artifact_claim),
         )
         .with_state(state)
 }

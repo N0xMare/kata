@@ -255,6 +255,24 @@ pub enum NodeToControlFrame {
     WorkerMessage(Box<WorkerMessage>),
 }
 
+/// Credential-free Model Gateway slice assignment sent immediately ahead of a
+/// `Dispatch` frame for an `Agent` stage (ADR 0003 §5, ADR 0005 Layer 4).
+///
+/// Carries ZERO provider credentials — only the gateway URL, slice ID, and
+/// login mode. The remote node signs its model HTTP requests with its own
+/// Ed25519 key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewaySliceGrant {
+    /// Attempt ULID this slice is bound to.
+    pub attempt_id: String,
+    /// Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
+    pub gateway_url: String,
+    /// Control-granted spend slice identifier.
+    pub slice_id: String,
+    /// Login mode (`"api_key"` or `"kata_login"`).
+    pub login_mode: String,
+}
+
 /// Post-handshake frames sent from `kata-control` -> `kata-node`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -268,6 +286,9 @@ pub enum ControlToNodeFrame {
         /// Control plane's `CLOCK_BOOTTIME` ns when the renewal was received (`t_recv`).
         control_boottime_ns: u64,
     },
+    /// Credential-free Model Gateway slice reference bound to the next `Dispatch`
+    /// frame's `attempt_id`.
+    GatewaySlice(GatewaySliceGrant),
     /// Checked dispatch frame carrying a stage/capsule assignment.
     Dispatch(DispatchFrame),
     /// Fenced main-to-worker control frame (e.g. `Stop`).

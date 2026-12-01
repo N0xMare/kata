@@ -15,6 +15,9 @@ test-support = ["kata-agent-nanocode/test-support"]
 tempfile.workspace = true
 kata-types.workspace = true
 kata-crypto.workspace = true
+kata-content-contract.workspace = true
+kata-content-plane.workspace = true
+kata-gateway-contract.workspace = true
 kata-node-session.workspace = true
 kata-transport = { path = "../transport" }
 kata-agent = { path = "../agent" }
@@ -64,6 +67,9 @@ blake3.workspace = true
 # new to the workspace closure — `kata` (bin) already reads the pin with these.
 sha2.workspace = true
 hex.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 nix.workspace = true
 # `materialize.rs` writes every file through
 # `openat`-relative operations from a directory descriptor it proved once, with

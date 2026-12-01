@@ -27,7 +27,9 @@ kata-content-contract.workspace = true
 kata-content-plane.workspace = true
 kata-node-session.workspace = true
 kata-gateway.workspace = true
+kata-gateway-contract.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["env"] }
