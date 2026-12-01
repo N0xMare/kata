@@ -124,6 +124,19 @@ pub const YOUKI_SPEC_MIN_VERSION: (u64, u64) = (1, 0);
 /// what a tuple's derived `Ord` already is.
 pub type SemanticVersion = (u64, u64, u64);
 
+/// Where the kernel lists its active Linux Security Modules (comma-separated).
+///
+/// World-readable on Linux. Used strictly fail-closed by [`kernel_apparmor_active`]:
+/// only a positive, non-empty read that does NOT list `apparmor` (e.g. Arch Linux
+/// or standard NixOS) folds to [`ApparmorProfile::NotEnabled`]. Any unreadable,
+/// empty, or `apparmor`-bearing read keeps the full strict AppArmor check.
+pub const KERNEL_ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
+
+/// Sentinel digest recorded in [`YoukiCertification::installed_profile_sha256`]
+/// when the kernel positively proves AppArmor LSM is not enabled
+/// ([`ApparmorProfile::NotEnabled`]).
+pub const APPARMOR_NOT_ENABLED_SENTINEL: &str = "not_enabled";
+
 /// Where the kernel lists LOADED AppArmor profiles, by NAME.
 pub const APPARMOR_LOADED_PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
 
@@ -232,11 +245,14 @@ pub fn render_apparmor_profile(pin: &YoukiPin) -> String {
     )
 }
 
-/// Whether a profile with the pinned NAME is in the kernel's loaded list.
+/// Whether a profile with the pinned NAME is in the kernel's loaded list, or
+/// AppArmor LSM is positively not enabled in this kernel.
 ///
-/// Two variants, not three: `absent` is a refusal
+/// `absent` on an AppArmor-active kernel is a refusal
 /// ([`OciPrerequisiteRefusal::ProfileNotLoaded`]), so it never reaches a
-/// certification, and [`Self::Unknown`] is what an unreadable list folds to.
+/// certification; [`Self::Unknown`] is what an unreadable list folds to on an
+/// AppArmor-active kernel; [`Self::NotEnabled`] is ONLY produced when
+/// `/sys/kernel/security/lsm` is readable, non-empty, and does not list `apparmor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApparmorProfile {
     /// The list was readable and names the pinned profile.
@@ -244,6 +260,11 @@ pub enum ApparmorProfile {
     /// The list could not be read — `CAP_MAC_ADMIN` on a hardened host. NEVER
     /// treated as loaded, and never as absent: absent is a claim.
     Unknown,
+    /// `/sys/kernel/security/lsm` positively proves AppArmor is not active in
+    /// this kernel (e.g. Arch Linux, Fedora, or standard NixOS). No AppArmor
+    /// `userns` carve-out applies; container isolation is enforced by
+    /// namespaces, `libseccomp`, and delegated cgroup v2.
+    NotEnabled,
 }
 
 impl ApparmorProfile {
@@ -252,8 +273,27 @@ impl ApparmorProfile {
         match self {
             ApparmorProfile::Loaded => "loaded",
             ApparmorProfile::Unknown => "unknown",
+            ApparmorProfile::NotEnabled => "not_enabled",
         }
     }
+}
+
+/// Fail-closed check of whether AppArmor is an active LSM in this kernel.
+///
+/// Returns `false` ONLY when `lsm_list` is `Ok` with a non-empty comma-separated
+/// LSM list that does NOT contain `"apparmor"`. Any read error, empty string,
+/// or list containing `"apparmor"` returns `true` so Ubuntu / AppArmor-active
+/// hosts can never bypass profile verification.
+#[must_use]
+pub fn kernel_apparmor_active(lsm_list: Result<&str, String>) -> bool {
+    let Ok(text) = lsm_list else {
+        return true;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.split(',').any(|lsm| lsm.trim() == "apparmor")
 }
 
 /// `kernel.apparmor_restrict_unprivileged_userns`, as READ.
@@ -899,6 +939,27 @@ pub fn fold_apparmor_prerequisite(
     })
 }
 
+/// [`fold_apparmor_prerequisite`] gated by [`kernel_apparmor_active`]: when the
+/// kernel positively proves AppArmor LSM is not enabled in `/sys/kernel/security/lsm`,
+/// no AppArmor userns carve-out applies and this folds to
+/// [`ApparmorProfile::NotEnabled`]. Otherwise runs the full strict
+/// [`fold_apparmor_prerequisite`] unchanged (fail-closed on unreadable LSM lists).
+pub fn fold_apparmor_prerequisite_with_lsm(
+    pin: &YoukiPin,
+    lsm_list: Result<&str, String>,
+    loaded_list: Result<&str, String>,
+    installed_path: &str,
+    installed: InstalledProfileRead,
+) -> Result<ApparmorPrerequisite, OciPrerequisiteRefusal> {
+    if !kernel_apparmor_active(lsm_list) {
+        return Ok(ApparmorPrerequisite {
+            profile: ApparmorProfile::NotEnabled,
+            installed_profile_sha256: APPARMOR_NOT_ENABLED_SENTINEL.to_string(),
+        });
+    }
+    fold_apparmor_prerequisite(pin, loaded_list, installed_path, installed)
+}
+
 /// Fold a read of `apparmor_restrict_unprivileged_userns`. Total; never refuses.
 #[must_use]
 pub fn fold_userns_restriction(read: Result<&str, String>) -> UsernsRestriction {
@@ -950,28 +1011,57 @@ fn read_installed_profile(path: &Path) -> InstalledProfileRead {
     }
 }
 
-/// [`fold_apparmor_prerequisite`] over THIS host's two reads — the kernel's
-/// loaded-profile list and `/etc/apparmor.d/<profile_name>`. The one reader
-/// [`certify_youki`] and `kata doctor` share.
+/// [`fold_apparmor_prerequisite_with_lsm`] over THIS host's reads — the active
+/// LSM list, the loaded-profile list and `/etc/apparmor.d/<profile_name>`. The
+/// one reader [`certify_youki`] and `kata doctor` share.
 ///
 /// # Errors
-/// [`fold_apparmor_prerequisite`]'s refused set.
+/// [`fold_apparmor_prerequisite`]'s refused set when AppArmor is active (or
+/// `/sys/kernel/security/lsm` is unreadable).
 pub fn read_apparmor_prerequisite(
     pin: &YoukiPin,
 ) -> Result<ApparmorPrerequisite, OciPrerequisiteRefusal> {
-    read_apparmor_prerequisite_at(
+    read_apparmor_prerequisite_with_lsm(
         pin,
+        Path::new(KERNEL_ACTIVE_LSMS),
         Path::new(APPARMOR_LOADED_PROFILES),
         Path::new(APPARMOR_PROFILE_DIRECTORY),
     )
 }
 
-/// [`read_apparmor_prerequisite`] with the two read locations named — so a host-free
-/// cell can point `kata doctor`'s `containment_userns` row at a fixture and watch the
-/// row read the certification's fold off THOSE files.
+/// [`read_apparmor_prerequisite`] with all three host read locations named — so
+/// host-free cells can test both AppArmor-active and non-AppArmor kernels.
+///
+/// # Errors
+/// [`fold_apparmor_prerequisite`]'s refused set when AppArmor is active (or
+/// `kernel_lsm` is unreadable).
+pub(crate) fn read_apparmor_prerequisite_with_lsm(
+    pin: &YoukiPin,
+    kernel_lsm: &Path,
+    loaded_profiles: &Path,
+    profile_directory: &Path,
+) -> Result<ApparmorPrerequisite, OciPrerequisiteRefusal> {
+    let installed = profile_directory.join(pin.profile_name());
+    fold_apparmor_prerequisite_with_lsm(
+        pin,
+        std::fs::read_to_string(kernel_lsm)
+            .as_deref()
+            .map_err(std::string::ToString::to_string),
+        std::fs::read_to_string(loaded_profiles)
+            .as_deref()
+            .map_err(std::string::ToString::to_string),
+        &installed.display().to_string(),
+        read_installed_profile(&installed),
+    )
+}
+
+/// [`read_apparmor_prerequisite`] assuming an AppArmor-active kernel with the
+/// loaded-profile and profile-directory paths named — used by host-free
+/// Ubuntu-semantics cells.
 ///
 /// # Errors
 /// [`fold_apparmor_prerequisite`]'s refused set.
+#[cfg(test)]
 pub(crate) fn read_apparmor_prerequisite_at(
     pin: &YoukiPin,
     loaded_profiles: &Path,
@@ -1174,18 +1264,27 @@ pub(crate) fn youki_version_output(store_path: &Path) -> Result<String, OciPrere
 #[doc(hidden)]
 #[must_use]
 pub fn static_payload() -> Option<PathBuf> {
-    for candidate in [
-        "/bin/true",
-        "/usr/bin/busybox-static",
-        "/bin/busybox-static",
-        "/usr/bin/busybox",
-    ] {
-        let path = Path::new(candidate);
-        if path.is_file() && std::fs::read(path).is_ok_and(|bytes| is_static_elf(&bytes)) {
-            return Some(path.to_path_buf());
-        }
-    }
-    None
+    let fhs_candidates = [
+        PathBuf::from("/bin/true"),
+        PathBuf::from("/usr/bin/busybox-static"),
+        PathBuf::from("/bin/busybox-static"),
+        PathBuf::from("/usr/bin/busybox"),
+    ];
+    let path_candidates = std::env::var_os("PATH").into_iter().flat_map(|path_env| {
+        std::env::split_paths(&path_env)
+            .flat_map(|dir| {
+                [
+                    dir.join("busybox-static"),
+                    dir.join("busybox"),
+                    dir.join("true"),
+                ]
+            })
+            .collect::<Vec<_>>()
+    });
+    fhs_candidates
+        .into_iter()
+        .chain(path_candidates)
+        .find(|path| path.is_file() && std::fs::read(path).is_ok_and(|bytes| is_static_elf(&bytes)))
 }
 
 /// Is this a 64-bit little-endian ELF with no `PT_INTERP` program header?
@@ -2067,5 +2166,61 @@ mod tests {
                 .filter_map(|entry| entry.split('=').next())
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn non_apparmor_kernel_folds_to_not_enabled_while_apparmor_and_unreadable_stay_fail_closed() {
+        let pin = YoukiPin::embedded();
+
+        // Arch/Omarchy and standard NixOS kernels positively list active LSMs without apparmor.
+        assert!(!kernel_apparmor_active(Ok(
+            "lockdown,capability,landlock,yama,bpf,ima,evm\n"
+        )));
+        assert!(!kernel_apparmor_active(Ok(
+            "lockdown,capability,landlock,yama,bpf"
+        )));
+
+        // Ubuntu / AppArmor-active, empty, or unreadable LSM lists stay strictly fail-closed.
+        assert!(kernel_apparmor_active(Ok(
+            "lockdown,capability,landlock,yama,apparmor,ima,evm"
+        )));
+        assert!(kernel_apparmor_active(Ok("")));
+        assert!(kernel_apparmor_active(Err("EACCES".to_string())));
+
+        let not_enabled = fold_apparmor_prerequisite_with_lsm(
+            pin,
+            Ok("lockdown,capability,landlock,yama,bpf,ima,evm"),
+            Err("ENOENT".to_string()),
+            "/etc/apparmor.d/youki",
+            InstalledProfileRead::Absent,
+        )
+        .expect("non-AppArmor kernel must fold to ApparmorProfile::NotEnabled");
+        assert_eq!(not_enabled.profile, ApparmorProfile::NotEnabled);
+        assert_eq!(
+            not_enabled.installed_profile_sha256,
+            APPARMOR_NOT_ENABLED_SENTINEL
+        );
+
+        // AppArmor-active kernel with absent profile MUST still refuse profile_file_absent.
+        let ubuntu_refusal = fold_apparmor_prerequisite_with_lsm(
+            pin,
+            Ok("lockdown,capability,landlock,yama,apparmor,ima,evm"),
+            Err("EACCES".to_string()),
+            "/etc/apparmor.d/youki",
+            InstalledProfileRead::Absent,
+        )
+        .unwrap_err();
+        assert_eq!(ubuntu_refusal.token(), "profile_file_absent");
+
+        // Unreadable LSM file with absent profile MUST also fail closed.
+        let unreadable_refusal = fold_apparmor_prerequisite_with_lsm(
+            pin,
+            Err("EACCES".to_string()),
+            Err("EACCES".to_string()),
+            "/etc/apparmor.d/youki",
+            InstalledProfileRead::Absent,
+        )
+        .unwrap_err();
+        assert_eq!(unreadable_refusal.token(), "profile_file_absent");
     }
 }

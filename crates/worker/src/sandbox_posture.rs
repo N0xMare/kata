@@ -730,6 +730,13 @@ pub fn userns_fact(
             .with("remediation", "sudo kata host apparmor-install")
         }
         Ok(prerequisite) => match (restriction, prerequisite.profile) {
+            (_, ApparmorProfile::NotEnabled) => ContainmentFact::new(
+                "containment_userns",
+                ContainmentState::Available,
+                "AppArmor LSM is not enabled in this kernel (/sys/kernel/security/lsm does not \
+                 list apparmor), so no AppArmor userns profile carve-out applies; container \
+                 isolation is enforced by namespaces, seccomp-bpf, and delegated cgroup v2",
+            ),
             (_, ApparmorProfile::Loaded) => ContainmentFact::new(
                 "containment_userns",
                 ContainmentState::Available,
@@ -758,6 +765,9 @@ pub fn userns_fact(
         },
     };
     let apparmor_label = match apparmor {
+        Ok(prerequisite) if prerequisite.profile == ApparmorProfile::NotEnabled => {
+            "not applicable (AppArmor LSM disabled in kernel)".to_string()
+        }
         Ok(prerequisite) => format!(
             "installed, byte-identical to the render; loaded: {}",
             prerequisite.profile.label()
@@ -1005,9 +1015,10 @@ fn observe_pinned_runtime(pin: &YoukiPin) -> (ContainmentFact, ContainmentFact, 
     let digest = oci::pinned_binary_sha256(pin);
     let runtime = runtime_fact(pin, digest.as_deref());
 
-    let userns = observe_userns(
+    let userns = observe_userns_with_lsm(
         pin,
         std::path::Path::new(oci::USERNS_RESTRICTION_KNOB),
+        std::path::Path::new(oci::KERNEL_ACTIVE_LSMS),
         std::path::Path::new(oci::APPARMOR_LOADED_PROFILES),
         std::path::Path::new(oci::APPARMOR_PROFILE_DIRECTORY),
     );
@@ -1027,6 +1038,30 @@ fn observe_pinned_runtime(pin: &YoukiPin) -> (ContainmentFact, ContainmentFact, 
 /// named, so a host-free cell can point it at fixtures. The AppArmor half is the
 /// certification's own reader, so this row and `certify_youki` cannot disagree
 /// about the profile.
+fn observe_userns_with_lsm(
+    pin: &YoukiPin,
+    userns_knob: &std::path::Path,
+    kernel_lsm: &std::path::Path,
+    loaded_profiles: &std::path::Path,
+    profile_directory: &std::path::Path,
+) -> ContainmentFact {
+    use crate::oci_runtime as oci;
+
+    let restriction = oci::fold_userns_restriction(
+        std::fs::read_to_string(userns_knob)
+            .as_deref()
+            .map_err(std::string::ToString::to_string),
+    );
+    let apparmor = oci::read_apparmor_prerequisite_with_lsm(
+        pin,
+        kernel_lsm,
+        loaded_profiles,
+        profile_directory,
+    );
+    userns_fact(restriction, apparmor.as_ref())
+}
+
+#[cfg(test)]
 fn observe_userns(
     pin: &YoukiPin,
     userns_knob: &std::path::Path,

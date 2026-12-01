@@ -186,6 +186,10 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
+      path = [
+        cfg.nodeEnvPackage
+        pkgs.pkgsStatic.busybox
+      ];
 
       serviceConfig = {
         Type = "notify";

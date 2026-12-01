@@ -218,7 +218,7 @@ fn loaded_check(
     read: Result<&str, String>,
 ) -> Result<LoadedCheck, ApparmorInstallError> {
     match kata_worker::oci_runtime::fold_loaded_profile(pin, read) {
-        Ok(ApparmorProfile::Loaded) => Ok(LoadedCheck::Verified),
+        Ok(ApparmorProfile::Loaded | ApparmorProfile::NotEnabled) => Ok(LoadedCheck::Verified),
         Ok(ApparmorProfile::Unknown) => Ok(LoadedCheck::Unverifiable),
         Err(OciPrerequisiteRefusal::ProfileNotLoaded { .. }) => {
             Err(ApparmorInstallError::NotLoaded {
@@ -978,6 +978,8 @@ struct Probes {
     userns_clone_knob: PathBuf,
     /// `kernel.apparmor_restrict_unprivileged_userns` — recorded, never a refusal.
     userns_restriction_knob: PathBuf,
+    /// The kernel's active LSM list (`/sys/kernel/security/lsm`).
+    kernel_lsm: PathBuf,
     /// The kernel's loaded-profile list.
     apparmor_loaded: PathBuf,
     /// The installed-profile directory.
@@ -1004,6 +1006,7 @@ impl Probes {
             userns_restriction_knob: PathBuf::from(
                 kata_worker::oci_runtime::USERNS_RESTRICTION_KNOB,
             ),
+            kernel_lsm: PathBuf::from(kata_worker::oci_runtime::KERNEL_ACTIVE_LSMS),
             apparmor_loaded: PathBuf::from(kata_worker::oci_runtime::APPARMOR_LOADED_PROFILES),
             apparmor_dir: PathBuf::from(kata_worker::oci_runtime::APPARMOR_PROFILE_DIRECTORY),
             exe_dir,
@@ -1121,15 +1124,25 @@ fn apparmor_state(pin: &YoukiPin, probes: &Probes) -> ApparmorState {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => InstalledProfileRead::Absent,
         Err(error) => InstalledProfileRead::Unreadable(error.to_string()),
     };
-    match kata_worker::oci_runtime::fold_apparmor_prerequisite(
+    match kata_worker::oci_runtime::fold_apparmor_prerequisite_with_lsm(
         pin,
+        std::fs::read_to_string(&probes.kernel_lsm)
+            .as_deref()
+            .map_err(std::string::ToString::to_string),
         std::fs::read_to_string(&probes.apparmor_loaded)
             .as_deref()
             .map_err(std::string::ToString::to_string),
         &installed_path.display().to_string(),
         read,
     ) {
-        Ok(prerequisite) if prerequisite.profile == ApparmorProfile::Loaded => ApparmorState::Ready,
+        Ok(prerequisite)
+            if matches!(
+                prerequisite.profile,
+                ApparmorProfile::Loaded | ApparmorProfile::NotEnabled
+            ) =>
+        {
+            ApparmorState::Ready
+        }
         Ok(_) => ApparmorState::InstalledLoadUnread,
         Err(refusal) => ApparmorState::NeedsInstall(refusal.to_string()),
     }
@@ -2549,6 +2562,7 @@ integrity_policy = { verify = "nar_hash_only", sigs_needed = 0, required_signers
         Probes {
             userns_clone_knob: dir.join("unprivileged_userns_clone"),
             userns_restriction_knob: dir.join("apparmor_restrict_unprivileged_userns"),
+            kernel_lsm: dir.join("kernel-lsm"),
             apparmor_loaded: dir.join("apparmor-profiles"),
             apparmor_dir: dir.join("apparmor.d"),
             exe_dir: dir.join("prefix/bin"),
