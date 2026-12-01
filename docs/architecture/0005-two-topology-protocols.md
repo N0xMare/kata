@@ -255,10 +255,35 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `HarnessAuth::Gateway` in `crates/agent-nanocode/src/adapter/{mod,session,wire}.rs`
      stripping placeholder provider auth headers and attaching Ed25519 `x-kata-node-*`
      headers so `kata-node` holds zero LLM provider credentials (ADR 0003 S3).
-5. **Layer 5 (Isolated `kata-effects` & Repo Nix Environments):** Standalone
-   `bin/kata-effects` over RPC (removing `jj-lib`/`gix` from `kata-control` and
-   `kata-api`), substitution-only on-demand Nix realization from R2/Cachix, and
-   configurable per-profile resource ceilings (ADR 0003 X1).
+5. **Layer 5 (Isolated `kata-effects` & Repo Nix Environments — landed):**
+   - **5A (VCS decoupling of control plane):** pure VCS contract constants, bounded
+     revset types (`RevsetQueryResult`), and `.gitattributes` checkout-conversion
+     scanning moved into `crates/effects-contract/src/vcs_constants.rs`;
+     `ExecutionWorkspaceProvider::query_revset` added so `WorkspaceReads` calls
+     the provider trait instead of `kata-vcs`; `observe_trunk_at` moved to
+     `kata_vcs::trunk`; `kata-api` and shipped `kata-workflow` dropped `kata-vcs`
+     from `[dependencies]`; and `bin/kata-control/tests/dependency_closure_guard.rs`
+     enforces zero `kata-vcs`, `jj-lib`, `gix`, or `gix-pack` in `kata-control`.
+   - **5B (`kata-effects-rpc` + standalone `bin/kata-effects`):** Ed25519-authenticated
+     length-prefixed JSON RPC transport (`crates/effects-rpc/src/{protocol,server,client}.rs`)
+     serving 100% of `ExecutionWorkspaceProvider` and `Forge` (including bidirectional
+     callbacks for `committed_base_tree`, `committed_base_git_history`,
+     `apply_work_delta`, `reap_terminal_workspaces`, and `sweep_target_pins`) over
+     Unix domain sockets or TCP with optional idle-timeout exit; standalone
+     `bin/kata-effects` daemon with `cargo tree` guard forbidding authority/worker/
+     agent/gateway/SQLite crates; live Unix-socket conformance suite verified by an
+     independent `git` process (`crates/effects-rpc/tests/effects_rpc_e2e.rs`); and
+     declarative NixOS module `nix/modules/kata-effects.nix` (`nixosModules.kata-effects`).
+   - **5C (Substitution-only on-demand Nix realization & LRU cache):**
+     `realise_substitute_only` / `build_substitute_only_argv` in
+     `crates/core/src/environment/nix.rs` enforcing `nix-store --realise --max-jobs 0
+     --option fallback false --option builders ""`, paired with bounded LRU GC-root
+     cache `SubstitutionEnvCache` in `crates/core/src/environment/cache.rs` pinning
+     live attempts against eviction (`nix_env_cache_pinned_capacity_exceeded`).
+   - **5D (Configurable per-profile resource ceilings):** `ProfileResourceCeiling`
+     under `[node.profile_ceilings.<name>]` in `crates/types/src/{config,node_profile,
+     deployment_facts}.rs`, wired through `DeploymentFacts::effective_budget_ceilings`
+     and `crates/program/src/execution_program/compile.rs` admission checks (ADR 0003 X1).
 6. **Layer 6 (Post-v1):** In-kernel `overlayfs` CoW `/work` materialization and
    O(changes) `TreeDelta` capture on `kata-node`; in-capsule `kata-harness` (ADR 0003
    S4); optional Durable Object `ControlDO`; R2-backed `sccache` / REAPI remote build

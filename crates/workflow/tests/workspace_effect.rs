@@ -1735,6 +1735,15 @@ impl ExecutionWorkspaceProvider for Interposed {
     ) -> KataResult<Option<String>> {
         ExecutionWorkspaceProvider::forge_remote_head(self.inner.as_ref(), remote, branch, timeout)
     }
+
+    fn query_revset(
+        &self,
+        worktree: &Path,
+        revset: &str,
+        limit: usize,
+    ) -> KataResult<kata_effects_contract::RevsetQueryResult> {
+        ExecutionWorkspaceProvider::query_revset(self.inner.as_ref(), worktree, revset, limit)
+    }
 }
 
 /// An `OutcomeUnknown` (or any non-`Validation`) verb error leaves the

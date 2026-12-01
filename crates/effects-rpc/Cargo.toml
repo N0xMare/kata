@@ -1,0 +1,29 @@
+[package]
+name = "kata-effects-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Ed25519-authenticated RPC transport for ExecutionWorkspaceProvider and Forge between kata-control and isolated kata-effects (ADR 0003 X1, ADR 0005 Layer 5)."
+
+[dependencies]
+kata-types.workspace = true
+kata-effects-contract.workspace = true
+kata-crypto.workspace = true
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+kata-vcs = { path = "../vcs", features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

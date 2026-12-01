@@ -3854,6 +3854,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-effects-bin"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kata-effects-contract",
+ "kata-effects-rpc",
+ "kata-types",
+ "kata-vcs",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kata-effects-contract"
 version = "0.0.1"
 dependencies = [
@@ -3861,6 +3876,26 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
+ "ulid",
+]
+
+[[package]]
+name = "kata-effects-rpc"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "kata-crypto",
+ "kata-effects-contract",
+ "kata-types",
+ "kata-vcs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
  "ulid",
 ]
 

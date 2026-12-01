@@ -161,7 +161,7 @@ impl WorkflowRunner {
                 .unwrap_or_else(|| "<trunk>".to_owned()),
             WorkspaceEffectOp::ForgeExport => format!(
                 "{}{}",
-                kata_vcs::trunk::FORGE_BRANCH_PREFIX,
+                kata_effects_contract::FORGE_BRANCH_PREFIX,
                 self.execution_id
             ),
         };

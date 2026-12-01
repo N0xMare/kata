@@ -27,6 +27,7 @@ test-support = [
     "kata-core/test-support",
     "kata-transport/test-support",
     "kata-types/test-support",
+    "dep:kata-vcs",
     "kata-vcs/test-support",
     "dep:kata-test-utils",
     "dep:tempfile",
@@ -37,7 +38,7 @@ kata-types.workspace = true
 kata-program.workspace = true
 kata-core = { path = "../core" }
 kata-effects-contract.workspace = true
-kata-vcs = { path = "../vcs" }
+kata-vcs = { path = "../vcs", optional = true }
 kata-transport = { path = "../transport" }
 tokio.workspace = true
 serde.workspace = true

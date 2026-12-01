@@ -1,15 +1,15 @@
-//! Manifest/dependency-closure guard for `kata-control` (ADR 0003 §1 & S1,
-//! ADR 0005 Layer 1C).
+//! Manifest/dependency-closure guard for `kata-control` (ADR 0003 §1, S1 & X1,
+//! ADR 0005 Layers 1C & 5).
 //!
 //! Asserts directly from `cargo tree` (outside the runtime it judges) that
-//! `kata-control` links ZERO worker, agent, nanocode, Code Mode, or QuickJS
-//! crates.
+//! `kata-control` links ZERO worker, agent, nanocode, Code Mode, QuickJS, or
+//! VCS (`kata-vcs`, `jj-lib`, `gix`, `gix-pack`) crates.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 /// Crates that MUST NEVER appear in `kata-control`'s normal dependency closure.
-const FORBIDDEN_WORKER_AND_AGENT_CRATES: &[&str] = &[
+const FORBIDDEN_CONTROL_PLANE_CRATES: &[&str] = &[
     "kata-worker",
     "kata-agent",
     "kata-agent-nanocode",
@@ -19,10 +19,14 @@ const FORBIDDEN_WORKER_AND_AGENT_CRATES: &[&str] = &[
     "nanocode-backend-claude",
     "nanocode-tool-host",
     "rquickjs-sys",
+    "kata-vcs",
+    "jj-lib",
+    "gix",
+    "gix-pack",
 ];
 
 #[test]
-fn kata_control_dependency_closure_contains_no_worker_agent_or_code_mode_crates() {
+fn kata_control_dependency_closure_contains_no_worker_agent_code_mode_or_vcs_crates() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let output = Command::new(cargo)
         .args([
@@ -58,13 +62,13 @@ fn kata_control_dependency_closure_contains_no_worker_agent_or_code_mode_crates(
         "cargo tree output did not include expected control-plane crates: {stdout}"
     );
 
-    let violations: Vec<&str> = FORBIDDEN_WORKER_AND_AGENT_CRATES
+    let violations: Vec<&str> = FORBIDDEN_CONTROL_PLANE_CRATES
         .iter()
         .copied()
         .filter(|crate_name| present.contains(crate_name))
         .collect();
     assert!(
         violations.is_empty(),
-        "kata-control pulled forbidden worker/agent/code-mode crate(s) into its normal dependency closure: {violations:?}"
+        "kata-control pulled forbidden worker/agent/code-mode/vcs crate(s) into its normal dependency closure: {violations:?}"
     );
 }

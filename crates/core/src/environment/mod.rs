@@ -28,17 +28,22 @@
 //! convention: there is exactly one door, it takes the store as an argument, and
 //! the workload side of the code has no way to name one.
 
+pub mod cache;
 pub mod declare;
 pub mod nix;
 pub mod node;
 pub mod reconcile;
 pub mod roots;
 
+pub use cache::{
+    NIX_ENV_CACHE_CLOSURE_OVER_CEILING, NIX_ENV_CACHE_PINNED_CAPACITY_EXCEEDED,
+    SubstitutionCachePolicy, SubstitutionEnvCache,
+};
 pub use declare::{
     DeclarationInput, DeclarationSource, PreparedDeclaration, commit_declaration,
     declare_environment, prepare_declaration,
 };
-pub use nix::{NixError, NixStore, PathInfo};
+pub use nix::{NixError, NixStore, PathInfo, SubstitutionPolicy};
 pub use node::{
     NODE_ENVIRONMENT_NIX_UNAVAILABLE, NODE_ENVIRONMENT_PLATFORM_MISMATCH,
     NODE_ENVIRONMENT_SUPERSEDED, NODE_ENVIRONMENT_UNPROMOTED, NodeEnvironment,

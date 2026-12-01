@@ -30,7 +30,7 @@ use crate::cache::hash_field;
 use crate::config::{AgentBackendConfig, ContainmentConfig, KataConfig, deserialize_agents};
 use crate::error::{KataError, KataResult};
 use crate::execution_contract::EgressAuthority;
-use crate::node_profile::NodeBudgetCeilings;
+use crate::node_profile::{NodeBudgetCeilings, ProfileResourceCeiling};
 use crate::primitives::ContentHash;
 
 /// Schema version of [`DeploymentFactsDocument`] on the wire and in files.
@@ -55,6 +55,7 @@ const DEPLOYMENT_FACTS_DIGEST_DOMAIN: &str = "kata.deployment_facts.v1";
 pub struct DeploymentFacts {
     containment: ContainmentConfig,
     budget_ceilings: NodeBudgetCeilings,
+    profile_ceilings: BTreeMap<String, ProfileResourceCeiling>,
     agents: BTreeMap<String, AgentBackendConfig>,
     egress_allow: BTreeSet<EgressAuthority>,
     environment_programs: Option<BTreeSet<String>>,
@@ -73,10 +74,21 @@ impl DeploymentFacts {
         Self {
             containment,
             budget_ceilings,
+            profile_ceilings: BTreeMap::new(),
             agents,
             egress_allow,
             environment_programs,
         }
+    }
+
+    /// Attach per-sandbox-profile resource ceiling overrides (`[node.profile_ceilings.*]`).
+    #[must_use]
+    pub fn with_profile_ceilings(
+        mut self,
+        profile_ceilings: BTreeMap<String, ProfileResourceCeiling>,
+    ) -> Self {
+        self.profile_ceilings = profile_ceilings;
+        self
     }
 
     /// Derive deployment facts from a loaded [`KataConfig`] plus an optional
@@ -113,6 +125,7 @@ impl DeploymentFacts {
                 capsule_memory_bytes: cfg.node.capsule_memory_bytes_ceiling,
                 capsule_process_count: cfg.node.capsule_process_count_ceiling,
             },
+            profile_ceilings: cfg.node.profile_ceilings.clone(),
             agents: cfg.agents.clone(),
             egress_allow,
             environment_programs,
@@ -130,6 +143,7 @@ impl DeploymentFacts {
         Some(Self {
             containment: crate::containment_policy::installed_node_containment_policy(),
             budget_ceilings: crate::node_profile::installed_node_budget_ceilings(),
+            profile_ceilings: crate::node_profile::installed_node_profile_ceilings(),
             agents: crate::node_profile::installed_node_agents(),
             egress_allow: crate::node_profile::installed_node_egress_allow(),
             environment_programs: crate::node_profile::installed_node_environment_programs(),
@@ -146,6 +160,21 @@ impl DeploymentFacts {
     #[must_use]
     pub const fn budget_ceilings(&self) -> NodeBudgetCeilings {
         self.budget_ceilings
+    }
+
+    /// Optional per-sandbox-profile resource ceiling overrides (`[node.profile_ceilings.*]`).
+    #[must_use]
+    pub fn profile_ceilings(&self) -> &BTreeMap<String, ProfileResourceCeiling> {
+        &self.profile_ceilings
+    }
+
+    /// Effective capsule budget ceilings for a stage referencing `profile_name`
+    /// (`Some("build")`, etc.), merging any `[node.profile_ceilings.<name>]`
+    /// override onto the node-wide ceilings.
+    #[must_use]
+    pub fn effective_budget_ceilings(&self, profile_name: Option<&str>) -> NodeBudgetCeilings {
+        let override_cfg = profile_name.and_then(|name| self.profile_ceilings.get(name));
+        self.budget_ceilings.with_profile_override(override_cfg)
     }
 
     /// All declared `[agents.<label>]` blocks.
@@ -212,6 +241,41 @@ impl DeploymentFacts {
             "ceilings.capsule_process_count",
             self.budget_ceilings.capsule_process_count,
         );
+        if !self.profile_ceilings.is_empty() {
+            hash_field(
+                &mut h,
+                "profile_ceilings.len",
+                &(self.profile_ceilings.len() as u64).to_le_bytes(),
+            );
+            for (name, override_cfg) in &self.profile_ceilings {
+                hash_field(&mut h, "profile_ceilings.name", name.as_bytes());
+                hash_opt_u64(
+                    &mut h,
+                    "profile_ceilings.output_bytes",
+                    override_cfg.output_bytes,
+                );
+                hash_opt_u64(
+                    &mut h,
+                    "profile_ceilings.work_delta_bytes",
+                    override_cfg.work_delta_bytes,
+                );
+                hash_opt_u32(
+                    &mut h,
+                    "profile_ceilings.work_delta_entries",
+                    override_cfg.work_delta_entries,
+                );
+                hash_opt_u64(
+                    &mut h,
+                    "profile_ceilings.capsule_memory_bytes",
+                    override_cfg.capsule_memory_bytes,
+                );
+                hash_opt_u32(
+                    &mut h,
+                    "profile_ceilings.capsule_process_count",
+                    override_cfg.capsule_process_count,
+                );
+            }
+        }
         hash_field(
             &mut h,
             "agents.len",
@@ -292,6 +356,7 @@ impl DeploymentFacts {
             digest: self.digest(),
             containment: self.containment,
             budget_ceilings: self.budget_ceilings,
+            profile_ceilings: self.profile_ceilings.clone(),
             agents: self.agents.clone(),
             egress_allow: self.egress_allow.clone(),
             environment_programs: self.environment_programs.clone(),
@@ -318,6 +383,7 @@ impl DeploymentFacts {
         let facts = Self {
             containment: doc.containment,
             budget_ceilings: doc.budget_ceilings,
+            profile_ceilings: doc.profile_ceilings,
             agents: doc.agents,
             egress_allow: doc.egress_allow,
             environment_programs: doc.environment_programs,
@@ -358,6 +424,8 @@ pub struct DeploymentFactsDocument {
     pub digest: ContentHash,
     pub containment: ContainmentConfig,
     pub budget_ceilings: NodeBudgetCeilings,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_ceilings: BTreeMap<String, ProfileResourceCeiling>,
     #[serde(deserialize_with = "deserialize_agents")]
     pub agents: BTreeMap<String, AgentBackendConfig>,
     pub egress_allow: BTreeSet<EgressAuthority>,
@@ -507,5 +575,46 @@ mod tests {
             no_env.environment_programs,
         );
         assert_ne!(no_env_facts.digest(), base_digest);
+    }
+
+    #[test]
+    fn per_profile_ceilings_override_node_defaults_and_rotate_digest() {
+        let base = sample_facts();
+        let base_digest = base.digest();
+
+        let mut profile_ceilings = BTreeMap::new();
+        profile_ceilings.insert(
+            "build".to_owned(),
+            ProfileResourceCeiling {
+                capsule_memory_bytes: Some(4 * 1024 * 1024 * 1024),
+                capsule_process_count: Some(256),
+                ..ProfileResourceCeiling::default()
+            },
+        );
+        let with_profiles = base.clone().with_profile_ceilings(profile_ceilings);
+        assert_ne!(
+            with_profiles.digest(),
+            base_digest,
+            "adding per-profile ceilings must rotate the DeploymentFacts digest"
+        );
+
+        let build_ceilings = with_profiles.effective_budget_ceilings(Some("build"));
+        assert_eq!(
+            build_ceilings.capsule_memory_bytes,
+            Some(4 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(build_ceilings.capsule_process_count, Some(256));
+        assert_eq!(
+            build_ceilings.output_bytes,
+            base.budget_ceilings().output_bytes,
+            "unset override fields inherit the node-wide ceiling"
+        );
+
+        let other_ceilings = with_profiles.effective_budget_ceilings(Some("review"));
+        assert_eq!(other_ceilings, base.budget_ceilings());
+
+        let json = with_profiles.to_json_pretty().unwrap();
+        let decoded = DeploymentFacts::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(decoded, with_profiles);
     }
 }

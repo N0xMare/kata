@@ -200,6 +200,15 @@ pub struct NodeConfig {
     /// assembly (`CapsuleNetwork::Egress`) read it from there.
     #[serde(default)]
     pub egress_allow: Vec<String>,
+    /// `[node.profile_ceilings.<name>]` — optional per-sandbox-profile resource
+    /// ceiling overrides (ADR 0005 Layer 5). Any field present overrides the
+    /// node-wide `[node] *_ceiling` for stages referencing that named sandbox
+    /// profile; omitted fields inherit the node-wide ceiling.
+    ///
+    /// **Consumed:** `bin/kata` boot -> `node_profile::install_node_profile_ceilings`
+    /// -> `DeploymentFacts::effective_budget_ceilings` -> `kata-program` admission checks.
+    #[serde(default)]
+    pub profile_ceilings: BTreeMap<String, crate::node_profile::ProfileResourceCeiling>,
 }
 
 fn default_work_tree_max_bytes() -> u64 {
@@ -2159,6 +2168,14 @@ pub fn node_knob_registry() -> &'static [(&'static str, KnobStatus)] {
                  compile.rs egress_undeclared (a `net = \"host\"` stage's empty effective \
                  allowlist refused at CHECK) and capsule_assembly capsule_network (the \
                  CapsuleNetwork::Egress allowlist the worker's CONNECT proxy enforces)",
+            ),
+        ),
+        (
+            "profile_ceilings",
+            KnobStatus::Consumed(
+                "bin/kata boot -> node_profile::install_node_profile_ceilings -> \
+                 DeploymentFacts::effective_budget_ceilings -> kata-program compile.rs \
+                 authored and recorded capsule ceiling checks (capsule_budget_over_node_ceiling)",
             ),
         ),
     ]

@@ -3113,10 +3113,10 @@ impl WorkflowExecutor {
     fn named_closeout_park_refusal(error: &kata_types::error::KataError) -> Option<&'static str> {
         let text = error.to_string();
         [
-            kata_vcs::jj::OCI_CANDIDATE_DIVERGED,
-            kata_vcs::jj::OCI_CANDIDATE_DISK_DIVERGED,
-            kata_vcs::jj::PARKED_REF_OCCUPIED,
-            kata_vcs::jj::REPOSITORY_TORN,
+            kata_effects_contract::OCI_CANDIDATE_DIVERGED,
+            kata_effects_contract::OCI_CANDIDATE_DISK_DIVERGED,
+            kata_effects_contract::PARKED_REF_OCCUPIED,
+            kata_effects_contract::REPOSITORY_TORN,
         ]
         .into_iter()
         .find(|name| text.contains(name))
@@ -7602,7 +7602,7 @@ impl WorkflowExecutor {
                          parked-candidate evidence of this execution binds — the ref is not \
                          this execution's park and is never adopted as one; the workspace is \
                          gone, so nothing remains to park",
-                        kata_vcs::jj::PARKED_REF_OCCUPIED,
+                        kata_effects_contract::PARKED_REF_OCCUPIED,
                         refusal.refusal,
                         refusal.parked_ref,
                         candidate.ref_name,
@@ -9323,7 +9323,7 @@ fn parked_ref_name_for_label(execution_id: Ulid, label: Option<&str>) -> String 
     );
     format!(
         "{}{}",
-        kata_vcs::trunk::PARKED_REF_PREFIX,
+        kata_effects_contract::PARKED_REF_PREFIX,
         safe_parked_label(&raw, execution_id)
     )
 }

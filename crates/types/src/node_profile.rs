@@ -68,6 +68,7 @@ pub fn node_is_installed() -> bool {
 #[cfg(any(test, feature = "test-support"))]
 pub fn clear_node_installation() {
     NODE_INSTALLED.store(false, Ordering::Relaxed);
+    NODE_PROFILE_CEILINGS.write().unwrap().clear();
 }
 
 /// A node-dependent fact class a CHECK did not judge — the typed set the `oci`
@@ -141,6 +142,63 @@ pub struct NodeBudgetCeilings {
     /// `pids.max`, checked against the recorded bound: the assembly's 64,
     /// since nothing authors a process bound.
     pub capsule_process_count: Option<u32>,
+}
+
+/// Per-sandbox-profile resource ceiling override declared under
+/// `[node.profile_ceilings.<profile_name>]` (ADR 0005 Layer 5).
+///
+/// Any field set to `Some(v)` overrides the node-wide `[node] *_ceiling` for
+/// stages referencing that named sandbox profile; `None` inherits the node-wide
+/// ceiling. Kata never invents a ceiling when both are absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileResourceCeiling {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_delta_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_delta_entries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_process_count: Option<u32>,
+}
+
+impl NodeBudgetCeilings {
+    /// Merge an optional per-profile override onto these node-wide ceilings.
+    #[must_use]
+    pub fn with_profile_override(self, profile: Option<&ProfileResourceCeiling>) -> Self {
+        let Some(p) = profile else {
+            return self;
+        };
+        Self {
+            output_bytes: p.output_bytes.unwrap_or(self.output_bytes),
+            work_delta_bytes: p.work_delta_bytes.unwrap_or(self.work_delta_bytes),
+            work_delta_entries: p.work_delta_entries.unwrap_or(self.work_delta_entries),
+            capsule_memory_bytes: p.capsule_memory_bytes.or(self.capsule_memory_bytes),
+            capsule_process_count: p.capsule_process_count.or(self.capsule_process_count),
+        }
+    }
+}
+
+static NODE_PROFILE_CEILINGS: std::sync::RwLock<
+    std::collections::BTreeMap<String, ProfileResourceCeiling>,
+> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Install this node's `[node.profile_ceilings]` map — `BootRig::boot`'s call,
+/// beside [`install_node_budget_ceilings`].
+pub fn install_node_profile_ceilings(
+    ceilings: std::collections::BTreeMap<String, ProfileResourceCeiling>,
+) {
+    *NODE_PROFILE_CEILINGS.write().unwrap() = ceilings;
+}
+
+/// Snapshot of `[node.profile_ceilings.<name>]` installed in this process.
+#[must_use]
+pub fn installed_node_profile_ceilings()
+-> std::collections::BTreeMap<String, ProfileResourceCeiling> {
+    NODE_PROFILE_CEILINGS.read().unwrap().clone()
 }
 
 /// The `[node]` defaults verbatim, and the capsule ceilings ABSENT: a node

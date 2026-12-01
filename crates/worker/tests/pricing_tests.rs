@@ -54,6 +54,7 @@ fn config_with_pricing(model: &str, input_rate: f64) -> String {
             work_tree_max_bytes: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_BYTES,
             work_tree_max_entries: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_ENTRIES,
             egress_allow: Vec::new(),
+            profile_ceilings: std::collections::BTreeMap::new(),
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {

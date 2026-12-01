@@ -37,8 +37,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kata_effects_contract::{RecordedChangeKind, RecordedPathChange};
-use kata_vcs::revset::DEFAULT_REVSET_LIMIT;
+use kata_effects_contract::{
+    DEFAULT_REVSET_LIMIT, ExecutionWorkspaceProvider, RecordedChangeKind, RecordedPathChange,
+};
 use minijinja::value::{Enumerator, Object, from_args};
 use minijinja::{Error, ErrorKind, State, Value};
 use smol_str::SmolStr;
@@ -48,10 +49,12 @@ use kata_program::template::WORKSPACE_READ_KEYS;
 /// The typed READ-plane VCS facts for one execution worktree. Cloned into the
 /// prompt render environment as a live minijinja object so `query()` can be
 /// evaluated lazily against the arbitrary revset an author writes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WorkspaceReads {
     /// The worktree root on disk, used to evaluate `query()` at render time.
     worktree: PathBuf,
+    /// Effects provider that evaluates `query()` without linking `kata-vcs` into the control plane.
+    provider: Option<Arc<dyn ExecutionWorkspaceProvider>>,
     /// The recorded head commit id (jj commit hex).
     head: String,
     /// jj `MergedTree` root hash.
@@ -62,11 +65,25 @@ pub struct WorkspaceReads {
     changes: Vec<RecordedPathChange>,
 }
 
+impl std::fmt::Debug for WorkspaceReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceReads")
+            .field("worktree", &self.worktree)
+            .field("has_provider", &self.provider.is_some())
+            .field("head", &self.head)
+            .field("tree_id", &self.tree_id)
+            .field("changed_files", &self.changed_files)
+            .field("changes", &self.changes)
+            .finish()
+    }
+}
+
 impl WorkspaceReads {
     /// Build the read plane from the recorded head and its diff from the
     /// execution's base. `changed_files` is derived so the two never drift.
     pub fn new(
         worktree: PathBuf,
+        provider: Option<Arc<dyn ExecutionWorkspaceProvider>>,
         head: String,
         tree_id: String,
         changes: Vec<RecordedPathChange>,
@@ -74,6 +91,7 @@ impl WorkspaceReads {
         let changed_files = changes.iter().map(|change| change.path.clone()).collect();
         Self {
             worktree,
+            provider,
             head,
             tree_id,
             changed_files,
@@ -106,9 +124,16 @@ impl WorkspaceReads {
     }
 
     /// Evaluate `{{ workspace.query("<revset>") }}` against the workspace's
-    /// recorded `.jj` view, riding the full-language revset parser.
+    /// recorded `.jj` view via the effects provider.
     fn run_query(&self, revset: &str, limit: usize) -> Result<Value, Error> {
-        let result = kata_vcs::JjBackend::query_revset_at_path(&self.worktree, revset, limit)
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidOperation,
+                "workspace.query failed: no ExecutionWorkspaceProvider is attached",
+            )
+        })?;
+        let result = provider
+            .query_revset(&self.worktree, revset, limit)
             .map_err(|err| {
                 Error::new(
                     ErrorKind::InvalidOperation,
@@ -163,6 +188,7 @@ mod tests {
     fn render(template: &str) -> kata_types::KataResult<String> {
         let reads = WorkspaceReads::new(
             std::path::PathBuf::from("/nonexistent"),
+            None,
             "c0ffee".to_owned(),
             "7ree".to_owned(),
             Vec::new(),

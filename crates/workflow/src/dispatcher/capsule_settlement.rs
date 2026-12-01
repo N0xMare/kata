@@ -840,7 +840,7 @@ impl Dispatcher {
                 node.size_bytes(),
                 kata_types::tree_artifact::MAX_MEMBER_BYTES,
             )?;
-            let findings = kata_vcs::jj::checkout_conversion_findings(path, &bytes);
+            let findings = kata_effects_contract::checkout_conversion_findings(path, &bytes);
             if !findings.is_empty() {
                 let rendered = findings
                     .iter()

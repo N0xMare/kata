@@ -385,6 +385,140 @@ pub fn add_indirect_root(store: &NixStore, link: &Path, path: &StorePath) -> Nix
     run(store, NIX_STORE, &arguments).map(|_| ())
 }
 
+/// Signed binary-cache policy for substitution-only on-demand realization on
+/// `kata-node` (ADR 0005 §5 & Layer 5).
+///
+/// Empty `substituters` inherits the host Nix daemon's configured substituters;
+/// setting `substituters` (e.g. `https://cache.nixos.org`, team R2/Cachix URL)
+/// pins the exact binary-cache set passed to `nix-store --realise`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubstitutionPolicy {
+    /// Explicit binary-cache URLs (`--option substituters`). When `Some`,
+    /// replaces the daemon's default list (`Some(vec![])` disables substitution).
+    pub substituters: Option<Vec<String>>,
+    /// Explicit Nix signing public keys (`--option trusted-public-keys`).
+    pub trusted_public_keys: Option<Vec<String>>,
+}
+
+fn validate_nix_option_token(kind: &str, value: &str) -> NixResult<()> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err(NixError::Unusable {
+            program: NIX_STORE,
+            argv: format!("--option {kind}"),
+            reason: format!(
+                "invalid {kind} entry {value:?}: must be non-empty without whitespace or control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Build the exact argv for [`realise_substitute_only`].
+///
+/// Always passes `--realise --max-jobs 0 --option fallback false --option builders ""`
+/// so Nix can ONLY realize signed binary substitutes and can NEVER evaluate or
+/// build untrusted repository derivations locally on an execution node.
+pub fn build_substitute_only_argv(
+    store: &NixStore,
+    paths: &[StorePath],
+    policy: &SubstitutionPolicy,
+    root_link: Option<&Path>,
+) -> NixResult<Vec<OsString>> {
+    if paths.is_empty() {
+        return Err(NixError::Unusable {
+            program: NIX_STORE,
+            argv: "--realise --max-jobs 0".to_owned(),
+            reason: "substitution-only realization requires at least one store path".to_owned(),
+        });
+    }
+    let mut arguments = store.arguments();
+    arguments.push("--realise".into());
+    arguments.push("--max-jobs".into());
+    arguments.push("0".into());
+    arguments.push("--option".into());
+    arguments.push("fallback".into());
+    arguments.push("false".into());
+    arguments.push("--option".into());
+    arguments.push("builders".into());
+    arguments.push(OsString::new());
+    if let Some(subs) = &policy.substituters {
+        for entry in subs {
+            validate_nix_option_token("substituters", entry)?;
+        }
+        arguments.push("--option".into());
+        arguments.push("substituters".into());
+        arguments.push(subs.join(" ").into());
+    }
+    if let Some(keys) = &policy.trusted_public_keys {
+        for entry in keys {
+            validate_nix_option_token("trusted-public-keys", entry)?;
+        }
+        arguments.push("--option".into());
+        arguments.push("trusted-public-keys".into());
+        arguments.push(keys.join(" ").into());
+    }
+    if let Some(link) = root_link {
+        arguments.push("--add-root".into());
+        arguments.push(link.into());
+        arguments.push("--indirect".into());
+    }
+    arguments.push("--".into());
+    for path in paths {
+        arguments.push(path.as_str().into());
+    }
+    Ok(arguments)
+}
+
+/// Realize `paths` strictly by signed binary substitution (`nix-store --realise
+/// --max-jobs 0 --option fallback false --option builders ""`).
+///
+/// Never evaluates a flake and never builds locally; any uncached or unsigned
+/// store path fails closed.
+pub fn realise_substitute_only(
+    store: &NixStore,
+    paths: &[StorePath],
+    policy: &SubstitutionPolicy,
+    root_link: Option<&Path>,
+) -> NixResult<Vec<StorePath>> {
+    if let Some(link) = root_link {
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| NixError::Io {
+                operation: format!("create substitution gc-root directory {}", parent.display()),
+                source,
+            })?;
+        }
+        match std::fs::remove_file(link) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(NixError::Io {
+                    operation: format!("replace substitution gc root {}", link.display()),
+                    source,
+                });
+            }
+        }
+    }
+    let arguments = build_substitute_only_argv(store, paths, policy, root_link)?;
+    let output = run(store, NIX_STORE, &arguments)?;
+    let mut realised = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        realised.push(StorePath::new(trimmed).map_err(|error| NixError::Unusable {
+            program: NIX_STORE,
+            argv: render_argv(store, &arguments),
+            reason: format!("stdout line {trimmed:?} is not a store path: {error}"),
+        })?);
+    }
+    Ok(realised)
+}
+
 /// Whether `path` is a valid object in `store`.
 ///
 /// Reads format 2's `null` info entry rather than an exit status, because a

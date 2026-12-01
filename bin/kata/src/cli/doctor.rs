@@ -1496,9 +1496,9 @@ fn push_target_repo_ignore_check(checks: &mut Vec<DoctorCheck>, cfg: &kata_types
 /// `warn` instead, because an unobserved property must not be published as a
 /// verified one in either direction.
 ///
-/// [`observe_trunk_at`]: kata_workflow::worktree_isolation::observe_trunk_at
+/// [`observe_trunk_at`]: kata_vcs::trunk::observe_trunk_at
 fn push_trunk_resolution_check(checks: &mut Vec<DoctorCheck>, cfg: &kata_types::KataConfig) {
-    use kata_workflow::worktree_isolation::observe_trunk_at;
+    use kata_vcs::trunk::observe_trunk_at;
 
     let repo = cfg.vcs.jj_repo.as_path();
     let mut details = BTreeMap::new();

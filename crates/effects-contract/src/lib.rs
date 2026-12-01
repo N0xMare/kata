@@ -14,6 +14,7 @@
 
 mod execution_workspace;
 mod forge;
+mod vcs_constants;
 
 pub use execution_workspace::{
     AppliedCandidate, CommittedEffect, ExecutionLiveness, ExecutionWorkspaceBackend,
@@ -32,4 +33,12 @@ pub use execution_workspace::{
 pub use forge::{
     FORGE_COMMAND_TIMEOUT, Forge, ForgePullRequest, MarkedPullRequest, PullRequestReceipt,
     PullRequestSpec, RecordingForge,
+};
+pub use vcs_constants::{
+    AGENTS_DIR_NAME, DEFAULT_REVSET_LIMIT, EXECUTION_REF_PREFIX, FORGE_BRANCH_PREFIX,
+    FORGE_EXPORT_UNCOMMITTED_CANDIDATE, FORGE_REMOTE_UNRESOLVED, FORGE_REPOSITORY_UNRESOLVED,
+    JJ_METADATA_DIR_NAME, OCI_CANDIDATE_DISK_DIVERGED, OCI_CANDIDATE_DIVERGED,
+    OCI_DELIVERED_TREE_DIVERGED, PARKED_REF_OCCUPIED, PARKED_REF_PREFIX, REPOSITORY_TORN,
+    RevsetCommit, RevsetDiagnostic, RevsetQueryResult, checkout_conversion_findings,
+    emit_checkout_conversion_findings,
 };

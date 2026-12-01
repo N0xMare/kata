@@ -82,20 +82,14 @@
 //! working, not a gap in it — kata will not pick one of hundreds of branches to
 //! land an agent's work onto.
 
+use std::path::Path;
+
+use kata_types::git_policy::GIT_EXECUTION_OVERRIDES;
 use kata_types::{KataError, KataResult};
 
-/// Prefix of every ref kata parks a candidate under (`parked/<label>`).
-///
-/// Read by [`is_kata_owned_ref`] and by every site that MINTS a parked ref, so
-/// the resolver's exclusion set and the naming scheme cannot drift apart.
-pub const PARKED_REF_PREFIX: &str = "parked/";
+use crate::process::{LOCAL_COMMAND_TIMEOUT, VcsCommand};
 
-/// Prefix of every per-execution candidate ref (`exec-<ulid>`) — the jj bookmark
-/// `commit` workspace effect publishes.
-pub const EXECUTION_REF_PREFIX: &str = "exec-";
-
-/// Prefix of every branch `forge_export` pushes (`kata/<ulid>`).
-pub const FORGE_BRANCH_PREFIX: &str = "kata/";
+pub use kata_effects_contract::{EXECUTION_REF_PREFIX, FORGE_BRANCH_PREFIX, PARKED_REF_PREFIX};
 
 /// Every ref-name prefix kata itself mints inside the operator's repository.
 ///
@@ -140,6 +134,74 @@ impl TrunkSource {
             Self::SoleLocalBranch => "sole_local_branch",
         }
     }
+}
+
+/// Observe `repo_root`'s branches and its remotes' own default, for
+/// [`resolve_trunk`].
+///
+/// Reads git refs (not jj bookmarks) so `kata doctor` does not mutate or
+/// colocate a repository before first-run readiness.
+#[must_use]
+pub fn observe_trunk_at(repo_root: &Path, configured: Option<String>) -> TrunkObservation {
+    let local_branches = git_lines(
+        repo_root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    );
+    let mut answers: Vec<String> = Vec::new();
+    for line in git_lines(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)|%(symref)",
+            "refs/remotes/*/HEAD",
+        ],
+    ) {
+        let Some((name, symref)) = line.split_once('|') else {
+            continue;
+        };
+        let Some(remote) = name
+            .strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.strip_suffix("/HEAD"))
+        else {
+            continue;
+        };
+        if let Some(branch) = symref.strip_prefix(&format!("refs/remotes/{remote}/"))
+            && !branch.is_empty()
+        {
+            answers.push(branch.to_owned());
+        }
+    }
+    answers.sort_unstable();
+    answers.dedup();
+
+    TrunkObservation {
+        configured: configured.filter(|name| !name.trim().is_empty()),
+        local_branches,
+        remote_head: match answers.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        },
+    }
+}
+
+fn git_lines(repo_root: &Path, args: &[&str]) -> Vec<String> {
+    let Ok(out) = VcsCommand::new("git", GIT_EXECUTION_OVERRIDES, LOCAL_COMMAND_TIMEOUT)
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// What a repository answers when kata asks which branch is trunk.

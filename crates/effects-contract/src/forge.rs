@@ -45,7 +45,7 @@ pub const FORGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// A pull request as the forge reported it: UNVALIDATED. Every string is the
 /// forge's text, and `head_ref_name`, `title` and `body` are the pull-request
 /// author's; the caller validates each before using it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgePullRequest {
     pub number: u64,
@@ -63,7 +63,7 @@ pub struct ForgePullRequest {
 /// `repository` is the forge repository the branch was pushed to; `head` is
 /// the already-pushed branch (kata owns `kata/<exec>`); `base` is the target
 /// branch the PR merges into. `title`/`body` are literal strings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestSpec {
     /// The forge repository, `HOST/OWNER/REPO`, the pull request opens in —
     /// the push remote's (`ExecutionWorkspaceProvider::forge_export_repository`).
@@ -80,7 +80,7 @@ pub struct PullRequestSpec {
 }
 
 /// The receipt returned once a forge has opened a PR.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestReceipt {
     /// The PR web URL (`https://github.com/owner/repo/pull/123`).
     pub url: String,
@@ -106,7 +106,7 @@ impl PullRequestReceipt {
 
 /// What the marker observer ([`Forge::find_marked_pull_request`]) read: an
 /// ANSWER. A read the forge did not answer is the method's error instead.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MarkedPullRequest {
     /// A pull request on the head carries the marker, in some state.
     Found(PullRequestReceipt),

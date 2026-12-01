@@ -5,7 +5,7 @@
 //! implementation, so every method is required — there is no default a provider
 //! could inherit a refusal from.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution::{
@@ -14,11 +14,12 @@ use kata_types::execution::{
 use kata_types::primitives::ObjectId;
 use kata_types::target::{ExecutionTarget, TargetSpec};
 use kata_types::tree_artifact::{CommittedBaseGitView, CommittedBaseTree, WorkTreeInputBounds};
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ulid::Ulid;
 
 /// Stable key for a kata execution workspace.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExecutionWorkspaceKey {
     /// Owning execution id. The current runtime uses execution-scoped
     /// workspaces; jj-backed providers can also use invocation/stage metadata
@@ -51,7 +52,7 @@ impl ExecutionWorkspaceKey {
 }
 
 /// Backend implementation kind. Operator-facing metadata only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionWorkspaceBackend {
     Jj,
 }
@@ -66,7 +67,7 @@ impl ExecutionWorkspaceBackend {
 }
 
 /// A live execution workspace handle returned by a provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionWorkspaceHandle {
     pub key: ExecutionWorkspaceKey,
     pub path: PathBuf,
@@ -74,7 +75,7 @@ pub struct ExecutionWorkspaceHandle {
 }
 
 /// Provider-neutral status for an execution workspace.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionWorkspaceStatus {
     pub handle: ExecutionWorkspaceHandle,
     pub exists: bool,
@@ -98,7 +99,7 @@ impl ExecutionWorkspaceStatus {
 /// capsule's prompt. On a clean checkout the values are byte-identical to the
 /// disk reader's — and under `oci` the recorded apply is the checkout's only
 /// writer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedWorkspaceStatus {
     /// The workspace root — retained ONLY so `{{ workspace.query("<revset>") }}`
     /// keeps opening this workspace (its workspace-relative `exec-…@`/`@`
@@ -113,7 +114,7 @@ pub struct RecordedWorkspaceStatus {
 }
 
 /// How one path differs between two recorded commits' trees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedChangeKind {
     /// Absent in the base tree, present in the head tree.
     Added,
@@ -125,7 +126,7 @@ pub enum RecordedChangeKind {
 
 /// One path of [`ExecutionWorkspaceProvider::recorded_commit_diff`]: a file
 /// (or symlink) the head commit changes relative to the base commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedPathChange {
     /// Repository-relative path, `/`-separated.
     pub path: SmolStr,
@@ -135,7 +136,7 @@ pub struct RecordedPathChange {
 
 /// [`ExecutionWorkspaceProvider::recorded_commit_text_diff`]'s answer: a
 /// git-format text diff, cut at a whole line before it would pass its bound.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedTextDiff {
     /// The diff text, at most the caller's byte bound.
     pub text: String,
@@ -145,7 +146,7 @@ pub struct RecordedTextDiff {
 }
 
 /// Durable reference created by parking a workspace without integrating it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkedWorkspace {
     pub ref_name: String,
     pub commit_sha: String,
@@ -153,7 +154,7 @@ pub struct ParkedWorkspace {
 }
 
 /// Durable reference created by integrating a workspace into the trusted base.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotedWorkspace {
     pub ref_name: String,
     pub commit_sha: String,
@@ -161,7 +162,7 @@ pub struct PromotedWorkspace {
 }
 
 /// What [`ExecutionWorkspaceProvider::apply_work_delta`] committed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedCandidate {
     /// The rewritten `@` commit id (hex) — the candidate commit that now holds
     /// the delta's tree.
@@ -172,7 +173,7 @@ pub struct AppliedCandidate {
 
 /// [`ExecutionWorkspaceProvider::classify_work_apply`]'s answer: the recovery rule's three
 /// outcomes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkApplyState {
     /// No apply landed: the workspace's `@` is still the recorded head commit.
     NotApplied,
@@ -196,7 +197,7 @@ pub enum WorkApplyState {
 
 /// The `commit` op's durable answer: the finalized candidate commit and the
 /// fresh empty `@` the head row advances to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommittedEffect {
     /// The `exec-<id>` bookmark the commit writes — the envelope's `ref_name`
     /// and the only thing keeping the finalized commit reachable after the
@@ -212,7 +213,7 @@ pub struct CommittedEffect {
 }
 
 /// [`ExecutionWorkspaceProvider::classify_workspace_effect`]'s answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceEffectClass {
     /// Nothing the op would have written exists — perform it.
     NotPerformed,
@@ -294,7 +295,7 @@ pub fn execution_workspace_identity(
 /// `exec-<id>` workspace. The boot layer owns the lifecycle store and composes
 /// this; the jj provider's reaper consumes it. The variants are ordered by
 /// increasing reap-eagerness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionLiveness {
     /// Explicitly non-terminal lifecycle — a live or about-to-resume run.
     /// NEVER reaped, at any age.
@@ -312,7 +313,7 @@ pub enum ExecutionLiveness {
 /// The age/grace thresholds the terminal-workspace reaper enforces.
 /// Composed once at boot from `runtime.workspace_ttl_secs` /
 /// `runtime.ledger_ttl_secs`; passed through the provider trait to the reaper.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TerminalWorkspaceReapPolicy {
     /// Minimum workspace age (dir mtime) before a TERMINAL execution's
     /// workspace is reaped — the operator's promote/inspect window.
@@ -421,7 +422,7 @@ pub const TARGET_PIN_PREFIX: &str = "refs/kata/targets/";
 
 /// What the boot target-pin sweep ([`ExecutionWorkspaceProvider::sweep_target_pins`])
 /// is told about an execution that holds pins.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetPinClaim {
     /// No admitted, live execution owns the pins: they are deleted, intact or torn.
     Unowned,
@@ -432,7 +433,7 @@ pub enum TargetPinClaim {
 }
 
 /// What one boot target-pin sweep did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetPinSweep {
     /// How many executions' pins were deleted: no live admission owns them.
     pub deleted: usize,
@@ -508,7 +509,7 @@ pub const GIT_VIEW_MEMBER_TOO_LARGE: &str = "git_view_member_too_large";
 /// indirection — `ident`'s `$Id$` expansion, `working-tree-encoding`'s
 /// charset conversion, `eol=crlf`'s CRLF endings), or a clone whose object
 /// store is incomplete on purpose. That gap is refused at admission.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnsupportedRepositoryFeature {
     /// The base tree carries a committed `.gitmodules` at its root — the
     /// repository declares submodules.
@@ -1370,6 +1371,15 @@ pub trait ExecutionWorkspaceProvider: Send + Sync {
         branch: &str,
         timeout: std::time::Duration,
     ) -> KataResult<Option<String>>;
+
+    /// Evaluate a bounded jj revset query against a workspace's recorded view
+    /// (`{{ workspace.query("<revset>") }}`).
+    fn query_revset(
+        &self,
+        worktree: &Path,
+        revset: &str,
+        limit: usize,
+    ) -> KataResult<crate::RevsetQueryResult>;
 }
 
 #[cfg(test)]

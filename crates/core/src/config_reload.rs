@@ -127,6 +127,7 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
         work_tree_max_bytes,
         work_tree_max_entries,
         egress_allow,
+        profile_ceilings,
     } = node;
     let new_node = &new.node;
     note(&mut cold, "node.id", id, &new_node.id);
@@ -184,6 +185,12 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
         "node.egress_allow",
         egress_allow,
         &new_node.egress_allow,
+    );
+    note(
+        &mut cold,
+        "node.profile_ceilings",
+        profile_ceilings,
+        &new_node.profile_ceilings,
     );
 
     // ── [runtime] — boot snapshot only ───────────────────────────────

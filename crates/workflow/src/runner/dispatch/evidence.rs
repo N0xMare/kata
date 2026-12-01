@@ -906,9 +906,10 @@ impl WorkflowRunner {
         let changes = provider.recorded_commit_diff(&base_commit, &recorded.head)?;
         Ok(Some(WorkspaceReads::new(
             // Retained for `{{ workspace.query("<revset>") }}` only: a
-            // revset opens the workspace's recorded `.jj` view, never its
-            // files. No eager field consults the path.
+            // revset opens the workspace's recorded `.jj` view through the
+            // effects provider, never its files. No eager field consults the path.
             worktree_path.to_path_buf(),
+            Some(std::sync::Arc::clone(provider)),
             recorded.head,
             recorded.tree_id,
             changes,

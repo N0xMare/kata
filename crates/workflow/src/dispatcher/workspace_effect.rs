@@ -37,12 +37,12 @@ use kata_core::operational::{
 };
 use kata_effects_contract::WorkspaceEffectClass;
 use kata_effects_contract::{
-    ExecutionWorkspaceHandle, ExecutionWorkspaceKey, ExecutionWorkspaceProvider, Forge,
+    ExecutionWorkspaceHandle, ExecutionWorkspaceKey, ExecutionWorkspaceProvider,
+    FORGE_EXPORT_UNCOMMITTED_CANDIDATE, Forge,
 };
 use kata_types::error::{KataError, KataResult};
 use kata_types::target::{TARGET_NOT_LANDABLE, TargetRefusal};
 use kata_types::workflow::WorkspaceEffectOp;
-use kata_vcs::jj::FORGE_EXPORT_UNCOMMITTED_CANDIDATE;
 use ulid::Ulid;
 
 use crate::dispatcher::Dispatcher;
@@ -239,7 +239,11 @@ impl Dispatcher {
         })?;
         let forge_spec = spec.forge.clone().unwrap_or_default();
         Ok(ForgeExportPlan {
-            branch: format!("{}{}", kata_vcs::trunk::FORGE_BRANCH_PREFIX, execution_id),
+            branch: format!(
+                "{}{}",
+                kata_effects_contract::FORGE_BRANCH_PREFIX,
+                execution_id
+            ),
             remote,
             base,
             title: forge_spec

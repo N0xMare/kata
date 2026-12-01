@@ -1018,7 +1018,11 @@ fn refuse_authored_budgets_over_node_ceilings(
         }
         return Ok(());
     };
-    let ceilings = facts.budget_ceilings();
+    let profile_name = match policies.sandbox.as_ref() {
+        Some(SandboxRef::Named(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let ceilings = facts.effective_budget_ceilings(profile_name);
     for (field, authored, ceiling) in [
         ("output_bytes", policies.output_bytes, ceilings.output_bytes),
         (
@@ -1297,7 +1301,11 @@ fn refuse_recorded_capsule_bounds_over_node_ceilings(
         deferred_node_facts.insert(kata_types::node_profile::DeferredNodeFact::Ceilings);
         return Ok(());
     };
-    let ceilings = facts.budget_ceilings();
+    let profile_name = match stage.policies.sandbox.as_ref() {
+        Some(SandboxRef::Named(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let ceilings = facts.effective_budget_ceilings(profile_name);
     let authored = authored_memory_bytes(stage, profiles);
     let recorded_memory = authored.unwrap_or(crate::capsule_rules::CAPSULE_DEFAULT_MEMORY_BYTES);
     if let Some(ceiling) = ceilings.capsule_memory_bytes

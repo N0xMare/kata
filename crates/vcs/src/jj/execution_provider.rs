@@ -1058,4 +1058,13 @@ impl ExecutionWorkspaceProvider for JjBackend {
     ) -> KataResult<Option<String>> {
         JjBackend::remote_branch_head(self, remote, branch, timeout)
     }
+
+    fn query_revset(
+        &self,
+        worktree: &std::path::Path,
+        revset: &str,
+        limit: usize,
+    ) -> KataResult<kata_effects_contract::RevsetQueryResult> {
+        JjBackend::query_revset_at_path(worktree, revset, limit)
+    }
 }

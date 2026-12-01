@@ -1460,6 +1460,7 @@ pub(crate) fn install_node_facts_from_config(cfg: &kata_types::config::KataConfi
             capsule_process_count: cfg.node.capsule_process_count_ceiling,
         },
     );
+    kata_types::node_profile::install_node_profile_ceilings(cfg.node.profile_ceilings.clone());
     kata_types::node_profile::install_node_agents(cfg.agents.clone());
     kata_types::node_profile::install_node_egress_allow(
         cfg.node

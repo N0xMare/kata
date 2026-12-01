@@ -3997,6 +3997,7 @@ fn install_node_facts_or_refuse(cfg: &KataConfig) -> Result<()> {
             capsule_process_count: cfg.node.capsule_process_count_ceiling,
         },
     );
+    kata_types::node_profile::install_node_profile_ceilings(cfg.node.profile_ceilings.clone());
     // The `[agents]` map installs beside them: the `oci` CHECK
     // (`adapter_undeclared`/`adapter_unqualified`) and the capsule assembler
     // resolve a stage's agent label against the same installed map, so a pack

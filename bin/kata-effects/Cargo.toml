@@ -1,0 +1,26 @@
+[package]
+name = "kata-effects-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Isolated Linux VCS and forge effects worker for kata (ADR 0003 §1, §7 & X1, ADR 0005 Layer 5)."
+
+[[bin]]
+name = "kata-effects"
+path = "src/main.rs"
+
+[dependencies]
+kata-types.workspace = true
+kata-effects-contract.workspace = true
+kata-effects-rpc.workspace = true
+kata-vcs.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[lints]
+workspace = true

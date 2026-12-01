@@ -1,0 +1,137 @@
+# Declarative NixOS module for `kata-effects` (ADR 0003 §1, §7 & X1, ADR 0005 Layer 5).
+#
+# Runs the isolated Linux VCS & Forge Effects Worker under its own dedicated
+# system account (`User=kata-effects`):
+# - Sole process touching the jj repository and host git / `gh` credentials.
+# - Serves `ExecutionWorkspaceProvider` and `Forge` over an Ed25519-authenticated
+#   Unix domain socket (`0660`, shared group with `kata-control`), with optional
+#   idle-timeout exit for socket-activated operation.
+# - Zero authority DB, zero model credentials, zero agent/container runtime.
+{ kataDefaultPackage }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.kata.effects;
+in
+{
+  options.services.kata.effects = {
+    enable = lib.mkEnableOption "kata isolated VCS and forge effects worker (`kata-effects`)";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = kataDefaultPackage;
+      description = "kata package providing `kata-effects`.";
+    };
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "kata-effects";
+      description = "Dedicated system user owning the jj repository and git/gh credentials.";
+    };
+
+    group = lib.mkOption {
+      type = lib.types.str;
+      default = "kata-effects";
+      description = "Dedicated system group owning the RPC Unix domain socket (`0660`).";
+    };
+
+    repoPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/kata-effects/repo";
+      description = "Absolute host path to the jj/git repository managed by `kata-effects`.";
+    };
+
+    socketPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/kata-effects/effects.sock";
+      description = "Unix domain socket path bound by `kata-effects`.";
+    };
+
+    controlPubkeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Hex-encoded Ed25519 verifying keys of `kata-control` instances authorized to issue effects RPCs.";
+    };
+
+    idleTimeoutSecs = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 60;
+      description = "Idle exit timeout in seconds (0 disables idle exit).";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional owner-only systemd EnvironmentFile (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    extraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional CLI flags passed to `kata-effects`.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    users.groups.${cfg.group} = { };
+
+    users.users.${cfg.user} = {
+      isSystemUser = true;
+      group = cfg.group;
+      home = "/var/lib/kata-effects";
+      createHome = true;
+    };
+
+    systemd.services.kata-effects = {
+      description = "kata isolated VCS and forge effects worker";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      path = [
+        pkgs.git
+        pkgs.gh
+        pkgs.openssh
+      ];
+
+      serviceConfig = {
+        Type = "simple";
+        User = cfg.user;
+        Group = cfg.group;
+        StateDirectory = "kata-effects";
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = "kata-effects";
+        RuntimeDirectoryMode = "0750";
+        WorkingDirectory = "/var/lib/kata-effects";
+
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [
+          "/var/lib/kata-effects"
+          cfg.repoPath
+        ];
+        Restart = "on-failure";
+        RestartSec = "2s";
+        LimitNOFILE = 65536;
+
+        EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
+
+        Environment = [
+          "KATA_EFFECTS_REPO=${cfg.repoPath}"
+          "KATA_EFFECTS_SOCKET=${cfg.socketPath}"
+          "KATA_EFFECTS_IDLE_TIMEOUT_SECS=${toString cfg.idleTimeoutSecs}"
+        ]
+        ++ lib.optional (
+          cfg.controlPubkeys != [ ]
+        ) "KATA_EFFECTS_CONTROL_PUBKEYS=${lib.concatStringsSep "," cfg.controlPubkeys}";
+
+        ExecStart = "${cfg.package}/bin/kata-effects ${lib.escapeShellArgs cfg.extraArgs}";
+      };
+    };
+  };
+}

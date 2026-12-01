@@ -45,8 +45,8 @@
 
 use std::path::Path;
 
+use kata_effects_contract::{AGENTS_DIR_NAME, JJ_METADATA_DIR_NAME};
 use kata_types::config::VcsConfig;
-use kata_vcs::{AGENTS_DIR_NAME, JJ_METADATA_DIR_NAME};
 
 /// The repository-root-relative directories the jj execution-workspace provider
 /// materializes inside the operator's target repository.

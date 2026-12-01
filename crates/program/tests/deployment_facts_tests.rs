@@ -10,7 +10,9 @@ use kata_program::preflight::build_starlark_workflow_compiled_artifact_with_fact
 use kata_types::config::{AgentBackendConfig, AgentCredentialDecl, ContainmentConfig};
 use kata_types::deployment_facts::DeploymentFacts;
 use kata_types::execution_contract::EgressAuthority;
-use kata_types::node_profile::{DEFAULT_NODE_BUDGET_CEILINGS, NodeBudgetCeilings};
+use kata_types::node_profile::{
+    DEFAULT_NODE_BUDGET_CEILINGS, NodeBudgetCeilings, ProfileResourceCeiling,
+};
 
 fn full_facts(env_programs: Option<BTreeSet<String>>) -> DeploymentFacts {
     DeploymentFacts::new(
@@ -116,4 +118,84 @@ fn explicit_facts_judge_all_four_classes_without_process_globals() {
     )
     .expect("config-only facts admit pack and defer environment");
     assert_eq!(partial.deferred_node_facts, vec!["environment".to_string()]);
+}
+
+#[test]
+fn per_profile_resource_ceilings_override_node_wide_limits_at_admission() {
+    const PACK: &str = r#"
+build_stage = stage(
+    id = "build",
+    run = "echo ok",
+    output_bytes = 2048,
+    sandbox = "build",
+)
+review_stage = stage(
+    id = "review",
+    run = "echo ok",
+    output_bytes = 2048,
+    sandbox = "review",
+)
+workflow(
+    "profile-ceilings-demo",
+    root = [build_stage, review_stage],
+    sandbox_profiles = {
+        "build": sandbox_profile(workspace = "ro", net = "offline"),
+        "review": sandbox_profile(workspace = "ro", net = "offline"),
+    },
+)
+"#;
+
+    // Node-wide output_bytes ceiling = 1024; `build` profile gets 4096, `review` inherits 1024.
+    let base = DeploymentFacts::new(
+        ContainmentConfig {
+            require_contained_model_stages: true,
+        },
+        NodeBudgetCeilings {
+            output_bytes: 1024,
+            ..DEFAULT_NODE_BUDGET_CEILINGS
+        },
+        BTreeMap::new(),
+        BTreeSet::new(),
+        Some(BTreeSet::new()),
+    );
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "build".to_owned(),
+        ProfileResourceCeiling {
+            output_bytes: Some(4096),
+            ..ProfileResourceCeiling::default()
+        },
+    );
+    let facts = base.clone().with_profile_ceilings(overrides.clone());
+
+    // `build` passes (2048 <= 4096), while `review` (2048 > 1024) is refused by name!
+    let err = build_starlark_workflow_compiled_artifact_with_facts(
+        PACK,
+        "profile-ceilings.star",
+        &[],
+        Some(&facts),
+    )
+    .expect_err("review stage over inherited node ceiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("capsule_budget_over_node_ceiling") && msg.contains("review"),
+        "expected refusal naming review stage, got: {msg}"
+    );
+
+    // Giving `review` a 4096 override too admits the whole pack cleanly.
+    overrides.insert(
+        "review".to_owned(),
+        ProfileResourceCeiling {
+            output_bytes: Some(4096),
+            ..ProfileResourceCeiling::default()
+        },
+    );
+    let both_allowed = base.with_profile_ceilings(overrides);
+    build_starlark_workflow_compiled_artifact_with_facts(
+        PACK,
+        "profile-ceilings.star",
+        &[],
+        Some(&both_allowed),
+    )
+    .expect("both stages admit once per-profile ceilings cover them");
 }

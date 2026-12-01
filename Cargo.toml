@@ -14,6 +14,10 @@ members = [
     # ADR 0005 Layer 4): holds model credentials, enforces spend slices,
     # journals OPEN/CLOSED/UNKNOWN marks, and mirrors node revocations.
     "bin/kata-gateway",
+    # Isolated Linux VCS & Forge Effects Worker binary (ADR 0003 §1, §7 & X1,
+    # ADR 0005 Layer 5): sole process touching the jj repository and host
+    # git/forge credentials over an Ed25519-authenticated RPC socket.
+    "bin/kata-effects",
     "bin/kata-worker",
     # The OCI provider: it starts the rootless OCI container
     # `oci_bundle::spec_for` described, from the plan's `config.json` bytes, by
@@ -64,6 +68,10 @@ members = [
     # The repository and forge boundary kata-vcs implements: the provider and
     # forge traits and the values they carry, with no implementation.
     "crates/effects-contract",
+    # Ed25519-authenticated RPC transport for ExecutionWorkspaceProvider and
+    # Forge between kata-control and isolated kata-effects (ADR 0003 X1,
+    # ADR 0005 Layer 5).
+    "crates/effects-rpc",
     # Backend-neutral Content Plane protocol contract (ADR 0005 Layer 2):
     # standard SHA-256 object addressing, per-attempt budgets, read-sets,
     # receipts, and the ContentPlane trait, with no backend linked.
@@ -120,6 +128,10 @@ default-members = [
     # ADR 0005 Layer 4): holds model credentials, enforces spend slices,
     # journals OPEN/CLOSED/UNKNOWN marks, and mirrors node revocations.
     "bin/kata-gateway",
+    # Isolated Linux VCS & Forge Effects Worker binary (ADR 0003 §1, §7 & X1,
+    # ADR 0005 Layer 5): sole process touching the jj repository and host
+    # git/forge credentials over an Ed25519-authenticated RPC socket.
+    "bin/kata-effects",
     "bin/kata-worker",
     "bin/kata-provider-youki",
     "bin/kata-oci-hook",
@@ -422,6 +434,7 @@ kata-worker = { path = "crates/worker" }
 kata-program = { path = "crates/program" }
 kata-workflow = { path = "crates/workflow" }
 kata-effects-contract = { path = "crates/effects-contract" }
+kata-effects-rpc = { path = "crates/effects-rpc" }
 kata-content-contract = { path = "crates/content-contract" }
 kata-content-plane = { path = "crates/content-plane" }
 kata-node-session = { path = "crates/node-session" }

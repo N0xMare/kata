@@ -389,7 +389,7 @@ pub const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
 /// classes. The two never share a knob: a result delta is budgeted against the input
 /// it lands on, and folding the numbers into one would make a bigger input ceiling
 /// silently buy a bigger result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkTreeInputBounds {
     /// The most member bytes the published base tree may total.
     pub max_bytes: u64,
@@ -423,7 +423,7 @@ impl Default for WorkTreeInputBounds {
 /// an encoding over the ceiling is refused) and then addressed and published from here.
 /// The member bytes are NOT carried: they were streamed to the publisher's `put_member`
 /// callback during the walk and never all held at once.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommittedBaseTree {
     /// The base commit the execution workspace was created over, in the backend's own
     /// id spelling (jj's commit hex). Recorded on the head row as the head's provenance —
@@ -453,7 +453,7 @@ pub struct CommittedBaseTree {
 /// truncated the walk. The member bytes are NOT carried: they were streamed
 /// to the publisher's `put_member` callback as each pack, index and marker
 /// completed, and never all held at once.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommittedBaseGitView {
     /// The base commit the view is rooted at, in the backend's own hex
     /// spelling (the git object id the workspace's base names).

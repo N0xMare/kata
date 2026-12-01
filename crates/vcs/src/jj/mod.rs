@@ -67,54 +67,16 @@ pub use apply::{
     WORK_APPLY_MEMBER_MISMATCH,
 };
 
-/// The admission census's `.gitattributes` checkout-conversion check, exposed
-/// for the `/work` apply scope: a delta that WRITES a `.gitattributes` declaring
-/// `filter`/`ident`/`working-tree-encoding`/`eol=crlf` would smuggle a
-/// checkout conversion past the admission census — the delta's own content is
-/// the attribute source it must be judged on, through the ONE parser.
-pub fn checkout_conversion_findings(
-    source_path: &str,
-    bytes: &[u8],
-) -> Vec<kata_effects_contract::UnsupportedRepositoryFeature> {
-    let mut findings = Vec::new();
-    census::emit_checkout_conversion_findings(
-        &[(source_path.to_owned(), bytes.to_vec())],
-        &mut findings,
-    );
-    findings
-}
 pub use durability::{REPOSITORY_NOT_DURABLE, REPOSITORY_TORN, TornRepair};
+pub use kata_effects_contract::{
+    AGENTS_DIR_NAME, JJ_METADATA_DIR_NAME, checkout_conversion_findings,
+};
 pub use op_log_gc::{OpLogGcPolicy, OpLogGcStats};
 pub use workspace_effect::{
     FORGE_EXPORT_UNCOMMITTED_CANDIDATE, FORGE_REMOTE_UNRESOLVED, FORGE_REPOSITORY_UNRESOLVED,
     OCI_CANDIDATE_DISK_DIVERGED, OCI_CANDIDATE_DIVERGED, OCI_DELIVERED_TREE_DIVERGED,
     PARKED_REF_OCCUPIED,
 };
-
-/// The directory name kata joins onto the TARGET REPOSITORY ROOT to hold every
-/// per-execution workspace (`<repo>/agents/<exec>`).
-///
-/// This is a name kata writes into a repository it does not own, so it has two
-/// obligations that must not drift apart: [`JjBackend::agents_root`] CREATES the
-/// tree, and `kata doctor`'s `target_repo_ignore` row proves the operator's repo
-/// IGNORES it. Both read this constant.
-///
-/// The drift is not hypothetical. The first live `gold-loop` run promoted 46
-/// files / 333 insertions of jj internals and candidate-workspace state into a
-/// fixture repository's trunk, because the requirement "the target repo must
-/// ignore these" was stated in kata's own `.gitignore` and in a `kata config
-/// check` advisory string, and verified nowhere.
-pub const AGENTS_DIR_NAME: &str = "agents";
-
-/// jj's own metadata directory, created at the TARGET REPOSITORY ROOT by
-/// [`VcsBackend::open`] when it colocates or adopts (`Workspace::init_colocated_git`
-/// / `Workspace::init_external_git`).
-///
-/// Same two obligations as [`AGENTS_DIR_NAME`]: the code that probes for and
-/// creates it and the doctor row that proves it is ignored read one constant.
-///
-/// [`VcsBackend::open`]: crate::backend::VcsBackend::open
-pub const JJ_METADATA_DIR_NAME: &str = ".jj";
 
 /// Record the wall-clock duration of an expensive jj VCS
 /// operation as the `kata_vcs_operation_duration_seconds{operation}` histogram.
