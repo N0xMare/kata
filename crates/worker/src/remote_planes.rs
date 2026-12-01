@@ -21,8 +21,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use kata_content_contract::{ContentReceipt, verify_object_bytes};
-use kata_content_plane::local::{RemoteArtifactClaimDto, RemoteEnvironmentClaimDto};
+use kata_content_contract::{ContentReceipt, PresignedTransfer, verify_object_bytes};
+use kata_content_plane::local::{
+    PresignSizeRequest, RemoteArtifactClaimDto, RemoteEnvironmentClaimDto,
+};
 use kata_content_plane::node_cache::NodeContentCache;
 use kata_core::store::cas::DurableObject;
 use kata_types::cache::CasAddress;
@@ -268,28 +270,72 @@ impl BlobSource for RemotePlaneBackend {
         {
             return Ok(cached);
         }
-        let url = format!("{}/content/v1/blobs/{object}", self.base_url);
+        let presign_url = format!("{}/content/v1/presign/get/{object}", self.base_url);
+        let direct_url = format!("{}/content/v1/blobs/{object}", self.base_url);
         let auth = self.auth_header();
         let client = self.client.clone();
-        let bytes = self.block_on_http(async move {
-            let resp = client
-                .get(&url)
-                .header(reqwest::header::AUTHORIZATION, auth)
-                .send()
-                .await
-                .map_err(|err| KataError::Network(format!("GET {url}: {err}")))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(KataError::Network(format!(
-                    "GET {url} returned HTTP {status}: {body}"
-                )));
-            }
-            resp.bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|err| KataError::Network(format!("read blob {object}: {err}")))
-        })?;
+        let bytes =
+            self.block_on_http(async move {
+                // Try Topology B direct presigned R2 GET first (zero R2 keys on worker).
+                let presign_resp = client
+                    .post(&presign_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .send()
+                    .await
+                    .map_err(|err| KataError::Network(format!("POST {presign_url}: {err}")))?;
+                if presign_resp.status().is_success() {
+                    let grant_bytes = presign_resp.bytes().await.map_err(|err| {
+                        KataError::Network(format!("read presign grant {presign_url}: {err}"))
+                    })?;
+                    let grant: PresignedTransfer =
+                        serde_json::from_slice(&grant_bytes).map_err(|err| {
+                            refused(&format!("decode PresignedTransfer for {object}: {err}"))
+                        })?;
+                    let mut req = client.get(&grant.url);
+                    for (k, v) in &grant.required_headers {
+                        req = req.header(k, v);
+                    }
+                    let r2_resp = req.send().await.map_err(|err| {
+                        KataError::Network(format!("R2 presigned GET {object}: {err}"))
+                    })?;
+                    let status = r2_resp.status();
+                    if !status.is_success() {
+                        let body = r2_resp.text().await.unwrap_or_default();
+                        return Err(KataError::Network(format!(
+                            "R2 presigned GET {object} returned HTTP {status}: {body}"
+                        )));
+                    }
+                    return r2_resp.bytes().await.map(|b| b.to_vec()).map_err(|err| {
+                        KataError::Network(format!("read R2 blob {object}: {err}"))
+                    });
+                }
+                if presign_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                    let status = presign_resp.status();
+                    let body = presign_resp.text().await.unwrap_or_default();
+                    return Err(KataError::Network(format!(
+                        "POST {presign_url} returned HTTP {status}: {body}"
+                    )));
+                }
+
+                // Topology A fallback: direct authenticated HTTP GET from kata-control CAS.
+                let resp = client
+                    .get(&direct_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .send()
+                    .await
+                    .map_err(|err| KataError::Network(format!("GET {direct_url}: {err}")))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(KataError::Network(format!(
+                        "GET {direct_url} returned HTTP {status}: {body}"
+                    )));
+                }
+                resp.bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|err| KataError::Network(format!("read blob {object}: {err}")))
+            })?;
         if bytes.len() as u64 > maximum {
             return Err(refused(&format!(
                 "object {object} returned {} bytes, exceeding maximum {maximum}",
@@ -348,30 +394,100 @@ impl BlobSink for RemotePlaneBackend {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let oid = ObjectId::new(digest);
         let addr = CasAddress::sha256(oid);
-        let url = format!("{}/content/v1/blobs/{oid}", self.base_url);
+        let presign_put_url = format!("{}/content/v1/presign/put/{oid}", self.base_url);
+        let presign_commit_url = format!("{}/content/v1/presign/commit/{oid}", self.base_url);
+        let direct_url = format!("{}/content/v1/blobs/{oid}", self.base_url);
         let auth = self.auth_header();
         let payload = bytes.to_vec();
+        let size_bytes = payload.len() as u64;
         let client = self.client.clone();
         let receipt: ContentReceipt = self.block_on_http(async move {
+            // Try Topology B direct presigned R2 PUT first (exact SHA-256 + length enforced by R2).
+            let size_body =
+                serde_json::to_vec(&PresignSizeRequest { size_bytes }).unwrap_or_default();
+            let presign_resp = client
+                .post(&presign_put_url)
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(size_body.clone())
+                .send()
+                .await
+                .map_err(|err| KataError::Network(format!("POST {presign_put_url}: {err}")))?;
+            if presign_resp.status().is_success() {
+                let grant_bytes = presign_resp.bytes().await.map_err(|err| {
+                    KataError::Network(format!("read presign PUT grant {presign_put_url}: {err}"))
+                })?;
+                let grant: PresignedTransfer =
+                    serde_json::from_slice(&grant_bytes).map_err(|err| {
+                        refused(&format!("decode PresignedTransfer for {oid}: {err}"))
+                    })?;
+                let mut r2_req = client.put(&grant.url);
+                for (k, v) in &grant.required_headers {
+                    r2_req = r2_req.header(k, v);
+                }
+                let r2_resp =
+                    r2_req.body(payload).send().await.map_err(|err| {
+                        KataError::Network(format!("R2 presigned PUT {oid}: {err}"))
+                    })?;
+                let status = r2_resp.status();
+                if !status.is_success() {
+                    let body = r2_resp.text().await.unwrap_or_default();
+                    return Err(KataError::Network(format!(
+                        "R2 presigned PUT {oid} returned HTTP {status}: {body}"
+                    )));
+                }
+                let commit_resp = client
+                    .post(&presign_commit_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(size_body)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        KataError::Network(format!("POST {presign_commit_url}: {err}"))
+                    })?;
+                let commit_status = commit_resp.status();
+                if !commit_status.is_success() {
+                    let body = commit_resp.text().await.unwrap_or_default();
+                    return Err(KataError::Network(format!(
+                        "POST {presign_commit_url} returned HTTP {commit_status}: {body}"
+                    )));
+                }
+                let body = commit_resp.bytes().await.map_err(|err| {
+                    KataError::Network(format!(
+                        "read R2 commit receipt from {presign_commit_url}: {err}"
+                    ))
+                })?;
+                return serde_json::from_slice::<ContentReceipt>(&body)
+                    .map_err(|err| refused(&format!("decode ContentReceipt: {err}")));
+            }
+            if presign_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                let status = presign_resp.status();
+                let body = presign_resp.text().await.unwrap_or_default();
+                return Err(KataError::Network(format!(
+                    "POST {presign_put_url} returned HTTP {status}: {body}"
+                )));
+            }
+
+            // Topology A fallback: direct authenticated HTTP PUT to kata-control CAS.
             let resp = client
-                .put(&url)
-                .header(reqwest::header::AUTHORIZATION, auth)
+                .put(&direct_url)
+                .header(reqwest::header::AUTHORIZATION, &auth)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(payload)
                 .send()
                 .await
-                .map_err(|err| KataError::Network(format!("PUT {url}: {err}")))?;
+                .map_err(|err| KataError::Network(format!("PUT {direct_url}: {err}")))?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(KataError::Network(format!(
-                    "PUT {url} returned HTTP {status}: {body}"
+                    "PUT {direct_url} returned HTTP {status}: {body}"
                 )));
             }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|err| KataError::Network(format!("read receipt from {url}: {err}")))?;
+            let body = resp.bytes().await.map_err(|err| {
+                KataError::Network(format!("read receipt from {direct_url}: {err}"))
+            })?;
             serde_json::from_slice::<ContentReceipt>(&body)
                 .map_err(|err| refused(&format!("decode ContentReceipt: {err}")))
         })?;

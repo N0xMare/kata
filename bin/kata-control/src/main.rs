@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use kata_api::executor::WorkflowExecutor;
 use kata_api::server::ApiServer;
 use kata_api::state::AppState;
@@ -77,47 +77,70 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Node/control-plane configuration file (`kata.toml`).
+    #[arg(long)]
+    config: PathBuf,
+
+    /// Optional path to the owner-only Ed25519 signing seed file (64 hex chars).
+    /// Defaults to `<node.data_dir>/control.ed25519.key` (created if absent).
+    #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
+    control_key_file: Option<PathBuf>,
+
+    /// Optional Unix domain socket of an isolated `kata-effects` worker.
+    #[arg(long, env = "KATA_EFFECTS_SOCKET")]
+    effects_socket: Option<PathBuf>,
+
+    /// Optional TCP address of an isolated `kata-effects` worker.
+    #[arg(long, env = "KATA_EFFECTS_ADDR")]
+    effects_addr: Option<SocketAddr>,
+
+    /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
+    #[arg(long, env = "KATA_GATEWAY_URL")]
+    gateway_url: Option<String>,
+
+    /// Control-plane bearer token for `--gateway-url`.
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
+    gateway_control_token: String,
+
+    /// Optional listen address (`host:port`) for outbound-dialing `kata-node` WebSocket sessions.
+    #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
+    node_session_listen: Option<String>,
+
+    /// Optional listen address (`host:port`) for the Topology A local CAS Content Plane HTTP API.
+    #[arg(long, env = "KATA_CONTENT_PLANE_LISTEN")]
+    content_plane_listen: Option<String>,
+
+    /// Bearer token authenticating requests to `--content-plane-listen`.
+    #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
+    content_plane_token: String,
+
+    /// Optional Topology B Cloudflare R2 S3 endpoint (e.g. `https://<acct>.r2.cloudflarestorage.com`).
+    #[arg(long, env = "KATA_R2_ENDPOINT")]
+    r2_endpoint: Option<String>,
+
+    /// Optional Topology B Cloudflare R2 bucket name.
+    #[arg(long, env = "KATA_R2_BUCKET")]
+    r2_bucket: Option<String>,
+
+    /// Signing region for `--r2-endpoint` (Cloudflare R2 uses `"auto"`).
+    #[arg(long, env = "KATA_R2_REGION", default_value = "auto")]
+    r2_region: String,
+
+    /// R2 S3 access key ID (held ONLY by `kata-control`, never sent to workers).
+    #[arg(long, env = "KATA_R2_ACCESS_KEY_ID", default_value = "")]
+    r2_access_key_id: String,
+
+    /// R2 S3 secret access key (held ONLY by `kata-control`, never sent to workers).
+    #[arg(long, env = "KATA_R2_SECRET_ACCESS_KEY", default_value = "")]
+    r2_secret_access_key: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Boot and run the control-plane API and durable authority in the foreground.
-    Serve {
-        /// Node/control-plane configuration file (`kata.toml`).
-        #[arg(long)]
-        config: PathBuf,
-
-        /// Optional path to the owner-only Ed25519 signing seed file (64 hex chars).
-        /// Defaults to `<node.data_dir>/control.ed25519.key` (created if absent).
-        #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
-        control_key_file: Option<PathBuf>,
-
-        /// Optional Unix domain socket of an isolated `kata-effects` worker.
-        #[arg(long, env = "KATA_EFFECTS_SOCKET")]
-        effects_socket: Option<PathBuf>,
-
-        /// Optional TCP address of an isolated `kata-effects` worker.
-        #[arg(long, env = "KATA_EFFECTS_ADDR")]
-        effects_addr: Option<SocketAddr>,
-
-        /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
-        #[arg(long, env = "KATA_GATEWAY_URL")]
-        gateway_url: Option<String>,
-
-        /// Control-plane bearer token for `--gateway-url`.
-        #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
-        gateway_control_token: String,
-
-        /// Optional listen address (`host:port`) for outbound-dialing `kata-node` WebSocket sessions.
-        #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
-        node_session_listen: Option<String>,
-
-        /// Optional listen address (`host:port`) for the Topology A local CAS Content Plane HTTP API.
-        #[arg(long, env = "KATA_CONTENT_PLANE_LISTEN")]
-        content_plane_listen: Option<String>,
-
-        /// Bearer token authenticating requests to `--content-plane-listen`.
-        #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
-        content_plane_token: String,
-    },
+    Serve(Box<ServeArgs>),
     /// Emit the self-verifying DeploymentFactsDocument JSON derived from a
     /// `kata.toml` configuration without starting a server.
     Facts {
@@ -225,17 +248,23 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve {
-            config,
-            control_key_file,
-            effects_socket,
-            effects_addr,
-            gateway_url,
-            gateway_control_token,
-            node_session_listen,
-            content_plane_listen,
-            content_plane_token,
-        } => {
+        Command::Serve(args) => {
+            let ServeArgs {
+                config,
+                control_key_file,
+                effects_socket,
+                effects_addr,
+                gateway_url,
+                gateway_control_token,
+                node_session_listen,
+                content_plane_listen,
+                content_plane_token,
+                r2_endpoint,
+                r2_bucket,
+                r2_region,
+                r2_access_key_id,
+                r2_secret_access_key,
+            } = *args;
             serve(ServeOpts {
                 config_path: config,
                 control_key_file,
@@ -246,6 +275,11 @@ async fn run(cli: Cli) -> Result<()> {
                 node_session_listen,
                 content_plane_listen,
                 content_plane_token,
+                r2_endpoint,
+                r2_bucket,
+                r2_region,
+                r2_access_key_id,
+                r2_secret_access_key,
             })
             .await
         }
@@ -481,6 +515,11 @@ struct ServeOpts {
     node_session_listen: Option<String>,
     content_plane_listen: Option<String>,
     content_plane_token: String,
+    r2_endpoint: Option<String>,
+    r2_bucket: Option<String>,
+    r2_region: String,
+    r2_access_key_id: String,
+    r2_secret_access_key: String,
 }
 
 fn load_or_create_control_key(key_path: &Path) -> Result<SigningKey> {
@@ -723,11 +762,44 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         let policies = Arc::new(AttemptPolicyRegistry::new());
         let plane = Arc::new(LocalCasContentPlane::new(
             stage_cache.shared_cas(),
-            policies,
+            Arc::clone(&policies),
         ));
-        let cp_state = Arc::new(
-            LocalContentServerState::new(plane, token).with_operational(Arc::clone(&operational)),
-        );
+        let mut cp_state =
+            LocalContentServerState::new(plane, token).with_operational(Arc::clone(&operational));
+        if let (Some(endpoint), Some(bucket)) = (
+            opts.r2_endpoint.as_deref().filter(|s| !s.trim().is_empty()),
+            opts.r2_bucket.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            if opts.r2_access_key_id.trim().is_empty()
+                || opts.r2_secret_access_key.trim().is_empty()
+            {
+                bail!(
+                    "--r2-endpoint and --r2-bucket require KATA_R2_ACCESS_KEY_ID and KATA_R2_SECRET_ACCESS_KEY"
+                );
+            }
+            let r2 = Arc::new(
+                kata_content_plane::r2::R2ContentPlane::new(
+                    kata_content_plane::r2::R2Config {
+                        endpoint: endpoint.to_owned(),
+                        bucket: bucket.to_owned(),
+                        region: opts.r2_region.clone(),
+                        access_key_id: opts.r2_access_key_id.clone(),
+                        secret_access_key: opts.r2_secret_access_key.clone(),
+                        presign_ttl_secs: kata_content_plane::r2::DEFAULT_R2_PRESIGN_TTL_SECS,
+                    },
+                    Arc::clone(&policies),
+                )
+                .map_err(|err| anyhow::anyhow!("init R2ContentPlane for {bucket}: {err}"))?,
+            );
+            eprintln!("KATA_CONTENT_PLANE_R2={bucket}@{endpoint}");
+            tracing::info!(
+                bucket,
+                endpoint,
+                "attached Topology B Cloudflare R2 presign broker"
+            );
+            cp_state = cp_state.with_r2(r2);
+        }
+        let cp_state = Arc::new(cp_state);
         let cp_listener = tokio::net::TcpListener::bind(listen)
             .await
             .with_context(|| format!("bind content-plane listener on {listen}"))?;

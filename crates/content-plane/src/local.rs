@@ -321,11 +321,13 @@ impl ContentPlane for LocalCasContentPlane {
     }
 }
 
-/// Shared axum state for the Topology A authenticated HTTP Content Protocol.
+/// Shared axum state for the Content Protocol server (Topology A local CAS,
+/// optionally paired with a Topology B Cloudflare R2 presign broker).
 pub struct LocalContentServerState {
     plane: Arc<LocalCasContentPlane>,
     bearer_token: String,
     operational: Option<Arc<OperationalDb>>,
+    r2: Option<Arc<crate::r2::R2ContentPlane>>,
 }
 
 impl std::fmt::Debug for LocalContentServerState {
@@ -334,6 +336,7 @@ impl std::fmt::Debug for LocalContentServerState {
             .field("plane", &self.plane)
             .field("bearer_token", &"<redacted>")
             .field("has_operational", &self.operational.is_some())
+            .field("has_r2", &self.r2.is_some())
             .finish()
     }
 }
@@ -346,6 +349,7 @@ impl LocalContentServerState {
             plane,
             bearer_token: bearer_token.into(),
             operational: None,
+            r2: None,
         }
     }
 
@@ -356,6 +360,15 @@ impl LocalContentServerState {
     #[must_use]
     pub fn with_operational(mut self, operational: Arc<OperationalDb>) -> Self {
         self.operational = Some(operational);
+        self
+    }
+
+    /// Attach a Topology B [`crate::r2::R2ContentPlane`] so remote workers receive
+    /// short-lived SigV4 presigned URLs directly to Cloudflare R2 (zero R2
+    /// credentials on workers; zero blob transit through `kata-control`).
+    #[must_use]
+    pub fn with_r2(mut self, r2: Arc<crate::r2::R2ContentPlane>) -> Self {
+        self.r2 = Some(r2);
         self
     }
 
@@ -879,13 +892,185 @@ async fn handle_get_artifact_claim(
         .into_response()
 }
 
-/// Build the Topology A authenticated HTTP Content Protocol router:
+/// JSON request body for `POST /content/v1/presign/{put,commit}/{sha256}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PresignSizeRequest {
+    /// Exact byte length of the content-addressed blob.
+    pub size_bytes: u64,
+}
+
+async fn handle_presign_get(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_sha256): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let Some(r2) = state.r2.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "r2_not_configured",
+            "R2 presign broker is not enabled on this content plane".to_owned(),
+        );
+    };
+    let arr = match parse_hex_32(&raw_sha256, "object_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let oid = ObjectId::new(arr);
+    let addr = CasAddress::sha256(oid);
+
+    // Ensure the object is present in R2 (seeding from local CAS on first miss).
+    match r2.head(addr).await {
+        Ok(Some(_)) => {}
+        Ok(None) => match state.plane.cas().get(&oid) {
+            Ok(Some(bytes)) => {
+                if let Err(err) = r2.put_verified_bytes_direct(addr, bytes).await {
+                    return content_error_response(&err);
+                }
+            }
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("blob {raw_sha256} not found in R2 or local CAS"),
+                );
+            }
+            Err(err) => {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "backend_unavailable",
+                    err.to_string(),
+                );
+            }
+        },
+        Err(err) => return content_error_response(&err),
+    }
+
+    match r2.presign_direct_get(addr) {
+        Ok(transfer) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&transfer).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(err) => content_error_response(&err),
+    }
+}
+
+async fn handle_presign_put(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_sha256): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let Some(r2) = state.r2.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "r2_not_configured",
+            "R2 presign broker is not enabled on this content plane".to_owned(),
+        );
+    };
+    let arr = match parse_hex_32(&raw_sha256, "object_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let req: PresignSizeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("decode PresignSizeRequest: {err}"),
+            );
+        }
+    };
+    let addr = CasAddress::sha256(ObjectId::new(arr));
+    match r2.presign_direct_put(addr, req.size_bytes) {
+        Ok(transfer) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&transfer).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(err) => content_error_response(&err),
+    }
+}
+
+async fn handle_presign_commit(
+    State(state): State<Arc<LocalContentServerState>>,
+    Path(raw_sha256): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_bearer(&headers, &state.bearer_token) {
+        return http_failure_response(err);
+    }
+    let Some(r2) = state.r2.as_ref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "r2_not_configured",
+            "R2 presign broker is not enabled on this content plane".to_owned(),
+        );
+    };
+    let arr = match parse_hex_32(&raw_sha256, "object_id") {
+        Ok(arr) => arr,
+        Err(err) => return http_failure_response(err),
+    };
+    let req: PresignSizeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("decode PresignSizeRequest: {err}"),
+            );
+        }
+    };
+    let addr = CasAddress::sha256(ObjectId::new(arr));
+    let (bytes, receipt) = match r2.fetch_verified_bytes_direct(addr, req.size_bytes).await {
+        Ok(res) => res,
+        Err(err) => return content_error_response(&err),
+    };
+    if let Err(err) = state.plane.cas().put_durable(&bytes) {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backend_unavailable",
+            err.to_string(),
+        );
+    }
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        serde_json::to_vec(&receipt).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+/// Build the authenticated HTTP Content Protocol router (Topology A local CAS
+/// + optional Topology B R2 presigned URL broker):
 ///
 /// * `PUT  /content/v1/objects/{address}`
 /// * `GET  /content/v1/objects/{address}`
 /// * `HEAD /content/v1/objects/{address}`
 /// * `GET  /content/v1/blobs/{sha256}`
 /// * `PUT  /content/v1/blobs/{sha256}`
+/// * `POST /content/v1/presign/get/{sha256}`
+/// * `POST /content/v1/presign/put/{sha256}`
+/// * `POST /content/v1/presign/commit/{sha256}`
 /// * `GET  /content/v1/index/environments/{env_id_hex}`
 /// * `GET  /content/v1/index/artifacts/{artifact_id_hex}`
 pub fn local_content_router(state: Arc<LocalContentServerState>) -> Router {
@@ -899,6 +1084,18 @@ pub fn local_content_router(state: Arc<LocalContentServerState>) -> Router {
         .route(
             "/content/v1/blobs/{sha256}",
             get(handle_get_blob).put(handle_put_blob),
+        )
+        .route(
+            "/content/v1/presign/get/{sha256}",
+            axum::routing::post(handle_presign_get),
+        )
+        .route(
+            "/content/v1/presign/put/{sha256}",
+            axum::routing::post(handle_presign_put),
+        )
+        .route(
+            "/content/v1/presign/commit/{sha256}",
+            axum::routing::post(handle_presign_commit),
         )
         .route(
             "/content/v1/index/environments/{env_id}",

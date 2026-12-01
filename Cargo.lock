@@ -3640,6 +3640,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "futures",
  "kata-client",
  "kata-op-contract",
  "kata-program",

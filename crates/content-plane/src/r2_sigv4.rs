@@ -6,9 +6,10 @@
 //! path-style R2 requests (`<endpoint>/<bucket>/cas/<aa>/<64-hex>.sha256`).
 //!
 //! For `PUT` transfers, `content-length`, `host`, and `x-amz-content-sha256`
-//! are signed and the CanonicalRequest's `HashedPayload` carries the exact
-//! 64-hex SHA-256 digest (never `UNSIGNED-PAYLOAD`), so Cloudflare R2 rejects
-//! any byte tampering or length mismatch at the storage layer before committing.
+//! are signed headers (with literal `UNSIGNED-PAYLOAD` as the SigV4 query
+//! `HashedPayload` line, as required by AWS S3 / Cloudflare R2), so Cloudflare
+//! R2 rejects any byte tampering or length mismatch at the storage layer before
+//! committing (`XAmzContentSHA256Mismatch`).
 
 use std::collections::BTreeMap;
 

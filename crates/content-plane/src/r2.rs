@@ -114,6 +114,112 @@ impl R2ContentPlane {
         &self.policies
     }
 
+    /// Mint a short-lived SigV4 presigned `GET` URL directly targeting R2 for `address`.
+    pub fn presign_direct_get(
+        &self,
+        address: CasAddress,
+    ) -> Result<PresignedTransfer, ContentError> {
+        let signed = self.presign_object("GET", address, None)?;
+        Ok(PresignedTransfer {
+            protocol_version: CONTENT_PROTOCOL_VERSION,
+            method: TransferMethod::Get,
+            url: signed.url,
+            required_headers: signed.required_headers,
+            expected_address: address,
+            expected_size_bytes: 0,
+            expires_at_unix: signed.expires_at_unix,
+        })
+    }
+
+    /// Mint a short-lived exact-length, exact-SHA-256 SigV4 presigned `PUT` URL
+    /// directly targeting R2 for `(address, size_bytes)`.
+    pub fn presign_direct_put(
+        &self,
+        address: CasAddress,
+        size_bytes: u64,
+    ) -> Result<PresignedTransfer, ContentError> {
+        let sha_hex = address.hash().to_string();
+        let signed = self.presign_object(
+            "PUT",
+            address,
+            Some(PutIntegrity {
+                content_length: size_bytes,
+                content_sha256_hex: &sha_hex,
+            }),
+        )?;
+        Ok(PresignedTransfer {
+            protocol_version: CONTENT_PROTOCOL_VERSION,
+            method: TransferMethod::Put,
+            url: signed.url,
+            required_headers: signed.required_headers,
+            expected_address: address,
+            expected_size_bytes: size_bytes,
+            expires_at_unix: signed.expires_at_unix,
+        })
+    }
+
+    /// Upload verified bytes directly into R2 (used by the control plane when
+    /// seeding a local CAS object into R2 before issuing a presigned GET).
+    pub async fn put_verified_bytes_direct(
+        &self,
+        address: CasAddress,
+        bytes: Vec<u8>,
+    ) -> Result<ContentReceipt, ContentError> {
+        let size_bytes = bytes.len() as u64;
+        verify_object_bytes(address, Some(size_bytes), &bytes)?;
+        let grant = self.presign_direct_put(address, size_bytes)?;
+        let sha_hex = address.hash().to_string();
+        let resp = self
+            .client
+            .put(&grant.url)
+            .header(header::CONTENT_LENGTH, size_bytes)
+            .header(HEADER_AMZ_CONTENT_SHA256, sha_hex)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|err| {
+                ContentError::BackendUnavailable(format!("R2 direct PUT transport failed: {err}"))
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ContentError::InvalidRequest(format!(
+                "R2 rejected direct PUT with HTTP {status}: {body}"
+            )));
+        }
+        self.verify_and_receipt(address, size_bytes).await
+    }
+
+    /// Verify presence via `HEAD`, download bytes from R2, and verify SHA-256 + length.
+    pub async fn fetch_verified_bytes_direct(
+        &self,
+        address: CasAddress,
+        expected_size_bytes: u64,
+    ) -> Result<(Vec<u8>, ContentReceipt), ContentError> {
+        let receipt = self
+            .verify_and_receipt(address, expected_size_bytes)
+            .await?;
+        let grant = self.presign_direct_get(address)?;
+        let resp = self.client.get(&grant.url).send().await.map_err(|err| {
+            ContentError::BackendUnavailable(format!("R2 direct GET failed: {err}"))
+        })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(ContentError::NotFound { address });
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ContentError::BackendUnavailable(format!(
+                "R2 direct GET failed with HTTP {status}: {body}"
+            )));
+        }
+        let body = resp.bytes().await.map_err(|err| {
+            ContentError::BackendUnavailable(format!("R2 direct GET body read failed: {err}"))
+        })?;
+        verify_object_bytes(address, Some(expected_size_bytes), body.as_ref())?;
+        Ok((body.to_vec(), receipt))
+    }
+
     fn presign_object(
         &self,
         method: &str,

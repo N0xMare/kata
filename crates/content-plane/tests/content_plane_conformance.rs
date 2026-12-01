@@ -761,3 +761,173 @@ fn node_content_cache_enforces_sha256_lru_eviction_and_live_attempt_pins() {
     assert_eq!(reopened.stats().object_count, 1);
     assert_eq!(reopened.get(c_addr).unwrap(), Some(c_bytes));
 }
+
+#[tokio::test]
+async fn topology_b_presign_broker_direct_r2_put_get_and_tamper_refusal() {
+    use kata_content_contract::{PresignedTransfer, TransferMethod};
+
+    let (endpoint, mock_r2, r2_handle) = spawn_mock_r2().await;
+    let policies = Arc::new(AttemptPolicyRegistry::new());
+    let local_dir = tempfile::tempdir().unwrap();
+    let cas = Arc::new(
+        CasStore::open(
+            local_dir.path().join("cas.db"),
+            local_dir.path().join("cas"),
+        )
+        .unwrap(),
+    );
+    let local_plane = Arc::new(LocalCasContentPlane::new(cas, Arc::clone(&policies)));
+    let r2_plane = Arc::new(
+        R2ContentPlane::new(
+            R2Config {
+                endpoint,
+                bucket: TEST_R2_BUCKET.to_owned(),
+                region: TEST_R2_REGION.to_owned(),
+                access_key_id: TEST_R2_ACCESS_KEY.to_owned(),
+                secret_access_key: TEST_R2_SECRET_KEY.to_owned(),
+                presign_ttl_secs: 120,
+            },
+            Arc::clone(&policies),
+        )
+        .unwrap(),
+    );
+
+    // 1. Without R2 configured, presign endpoints return 404 (Topology A fallback).
+    let token = "broker-secret-token";
+    let local_only_state = Arc::new(LocalContentServerState::new(
+        Arc::clone(&local_plane),
+        token,
+    ));
+    let (local_only_url, local_only_handle) =
+        spawn_router(local_content_router(local_only_state)).await;
+
+    let payload = b"direct-r2-broker-verified-payload".to_vec();
+    let addr = cas_address_for_canonical_bytes(&payload);
+    let sha = addr.hash().to_string();
+    let http = reqwest::Client::new();
+
+    let size_body =
+        serde_json::to_vec(&serde_json::json!({ "size_bytes": payload.len() })).unwrap();
+
+    let resp = http
+        .post(format!("{local_only_url}/content/v1/presign/put/{sha}"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(size_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    local_only_handle.abort();
+
+    // 2. With R2 configured, presign broker mints direct R2 PUT/GET URLs.
+    let r2_broker_state = Arc::new(
+        LocalContentServerState::new(Arc::clone(&local_plane), token)
+            .with_r2(Arc::clone(&r2_plane)),
+    );
+    let (broker_url, broker_handle) = spawn_router(local_content_router(r2_broker_state)).await;
+
+    // Unauthenticated presign is refused with 401.
+    let unauth = http
+        .post(format!("{broker_url}/content/v1/presign/put/{sha}"))
+        .bearer_auth("wrong-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(size_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Authenticated presign PUT returns signed URL + required headers.
+    let presign_put_bytes = http
+        .post(format!("{broker_url}/content/v1/presign/put/{sha}"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(size_body.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let presign_put: PresignedTransfer = serde_json::from_slice(&presign_put_bytes).unwrap();
+    assert_eq!(presign_put.method, TransferMethod::Put);
+    assert_eq!(
+        presign_put
+            .required_headers
+            .get(HEADER_AMZ_CONTENT_SHA256)
+            .map(String::as_str),
+        Some(sha.as_str())
+    );
+
+    // Tampered payload against the same presigned PUT URL is refused (400) by R2.
+    let mut tampered = payload.clone();
+    tampered[0] ^= 0xff;
+    let mut bad_put = http.put(&presign_put.url);
+    for (k, v) in &presign_put.required_headers {
+        bad_put = bad_put.header(k, v);
+    }
+    let bad_resp = bad_put.body(tampered).send().await.unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(mock_r2.stored_bytes(&cas_object_key(&addr)).is_none());
+
+    // Exact bytes upload directly to mock_r2 (zero R2 credentials in client!).
+    let mut good_put = http.put(&presign_put.url);
+    for (k, v) in &presign_put.required_headers {
+        good_put = good_put.header(k, v);
+    }
+    let good_resp = good_put.body(payload.clone()).send().await.unwrap();
+    assert!(good_resp.status().is_success());
+
+    // External observer BEFORE commit: bytes landed directly in R2, NOT in control's local CAS.
+    assert_eq!(
+        mock_r2.stored_bytes(&cas_object_key(&addr)).as_deref(),
+        Some(payload.as_slice())
+    );
+    assert_eq!(local_plane.head(addr).await.unwrap(), None);
+
+    // Commit verifies the object in R2 and mirrors it into control's local CAS
+    // (bytes-before-reference for downstream stage/effect consumers).
+    let commit_resp = http
+        .post(format!("{broker_url}/content/v1/presign/commit/{sha}"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(size_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(commit_resp.status().is_success());
+    let local_meta = local_plane.head(addr).await.unwrap().unwrap();
+    assert_eq!(local_meta.size_bytes, payload.len() as u64);
+
+    // Presigned GET returns URL fetching exact bytes directly from R2.
+    let presign_get_bytes = http
+        .post(format!("{broker_url}/content/v1/presign/get/{sha}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let presign_get: PresignedTransfer = serde_json::from_slice(&presign_get_bytes).unwrap();
+    assert_eq!(presign_get.method, TransferMethod::Get);
+    let downloaded = http
+        .get(&presign_get.url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.as_ref(), payload.as_slice());
+
+    broker_handle.abort();
+    r2_handle.abort();
+}
