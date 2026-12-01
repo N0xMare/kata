@@ -1,7 +1,7 @@
 # ADR 0005: Two-topology protocols, SHA-256 content plane, NixOS nodes, and Cloudflare edge
 
-- Status: Proposed — after 0.0.1
-- Date: 2026-11-26
+- Status: Accepted
+- Date: 2026-11-26 (accepted 2026-12-01)
 - Scope: the protocol seams that let one `kata` engine deploy across **All-Linux Native**,
   **Linux + R2**, and **Cloudflare-Hybrid** topologies; the `sha2::Sha256` content-store
   digest; NixOS-first node packaging; Nix-only repository environments; and the bounded
@@ -41,7 +41,7 @@ Two operational needs remain open in ADR 0003:
   require project toolchains beyond `kata`'s minimal `busybox` + `git` floor without
   turning `kata` into an unbounded maintainer of curated language environments.
 
-## Decision (proposed)
+## Decision
 
 ### 1. One engine, three backend-neutral protocol seams
 
@@ -186,8 +186,16 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `POST /api/v1/executions` (`source_bundle`) and `KataClient::run_source_bundle*`.
    - **1C (Binary split + `cargo tree` guards):** thin macOS/Linux toolchain & client CLI
      (`bin/kata-cli`, guarded against all control-plane/runtime/DB/VCS/worker/agent crates)
+     with saved deployment contexts (`~/.config/kata/config.toml`), live SSE `run --watch`,
+     `ps`/`logs`/`promote`/`park`/`workspace`, and thin OPERATE-only stdio `mcp`;
      and dedicated Linux control plane (`bin/kata-control`, guarded against
-     worker/agent/nanocode/Code-Mode crates; ADR 0003 A2–A4, S1).
+     worker/agent/nanocode/Code-Mode/VCS crates; ADR 0003 A2–A4, S1) wiring `kata-effects`,
+     Model Gateway slice grants/caps and live revocation mirroring (`node revoke --gateway-url`),
+     outbound `kata-node` WebSocket sessions, and optional Topology B Cloudflare R2 presign
+     brokering (`--r2-endpoint`/`--r2-bucket` -> direct credential-free worker <-> R2 transfers).
+     Cloudflare Gateway deployment is committed in `cloudflare/gateway/deploy.mjs`
+     (`just cloudflare-gateway-deploy`), and Linux kernels without the AppArmor LSM enabled
+     run rootless `youki` fail-closed without requiring AppArmor profile setup.
 2. **Layer 2 (Portable Content Plane — landed):**
    - **2A (`CasStore` standard SHA-256):** `CasDigestFunction::Sha256` (`code = 2`,
      `label = "sha256"`, raw `sha2::Sha256(bytes)` matching R2 `x-amz-content-sha256`

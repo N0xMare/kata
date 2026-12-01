@@ -5,8 +5,10 @@ needs no model and no API key: every stage here is a shell stage.
 
 You need Linux on x86-64, Rust through rustup, a C compiler, git with your
 identity (`user.name`, `user.email`) set, Nix (with the `nix-command`
-feature), cgroup v2 with a systemd user session,
-unprivileged user namespaces, and AppArmor; pull requests (a `pr:<N>` target,
+feature), cgroup v2 with a systemd user session, and
+unprivileged user namespaces (plus AppArmor profile setup on AppArmor-enabled
+kernels such as Ubuntu; kernels without the AppArmor LSM enabled run without
+it); pull requests (a `pr:<N>` target,
 a `forge_export` stage) also need the GitHub CLI, `gh`, logged in. See the
 [README](../README.md#requirements) for details, and for the commands that
 install them on Ubuntu 24.04.
@@ -278,3 +280,41 @@ default agent is the embedded nanocode harness, which needs only `kata login ope
 [README](../README.md#agents-and-credentials) and the
 [operator guide](product/operator-guide.md) cover the credentials. Model-backed
 examples such as `code-review-loop.star` spend real model budget.
+
+## Distributed multi-host and Cloudflare-Hybrid deployment (ADR 0005)
+
+To split the control plane, VCS effects, Model Gateway, Content Plane, and
+stateless remote execution nodes across machines (see
+[ADR 0005](architecture/0005-two-topology-protocols.md)):
+
+1. **Deploy the Model Gateway** (keeps all LLM credentials off execution nodes):
+   - **All-Linux Native:** run `kata-gateway --config ...`.
+   - **Cloudflare Workers + Durable Objects (`GatewayDO`):** set
+     `CLOUDFLARE_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `KATA_GATEWAY_CONTROL_TOKEN`,
+     and your provider key (e.g. `ANTHROPIC_API_KEY`), then run
+     `just cloudflare-gateway-deploy`.
+2. **Start the control plane and isolated VCS worker on your control host:**
+   - Generate the control identity once (`kata-control keygen --out-dir <data-dir>`).
+   - Start `kata-effects --socket <sock> --repo <repo> --control-pubkey <pub>`.
+   - Start `kata-control serve --config kata.toml --effects-socket <sock> --gateway-url <gw-url> --node-session-listen <bind> --content-plane-listen <bind>`.
+   - To use **Cloudflare R2** directly for CAS blob transfers (Topology B, zero R2
+     credentials on workers), add `--r2-endpoint`, `--r2-bucket`, `--r2-region auto`
+     and export `KATA_R2_ACCESS_KEY_ID` / `KATA_R2_SECRET_ACCESS_KEY` on
+     `kata-control` only.
+3. **Admit and connect credential-free remote execution nodes** (Ubuntu, Arch, NixOS):
+   - On the worker: `kata-worker keygen --out-dir <state-dir>`.
+   - On control: `kata-control node token-create --config kata.toml --name <name> --out join.json`
+     followed by `kata-control node admit --config kata.toml --token-file join.json --pubkey <node-pub>`.
+   - On the worker (under a delegated systemd user scope): `kata-worker connect --control-url ws://<ctrl> --control-pubkey <ctrl.pub> --state-dir <state-dir> --content-plane-url http://<cp> --content-plane-token <tok>`.
+   - To revoke a compromised node immediately across both control and the Model
+     Gateway: `kata-control node revoke --config kata.toml --name <name> --gateway-url <gw-url>`.
+4. **Drive workflows from any workstation with the thin client (`kata-cli`):**
+
+```sh
+kata-cli context set prod --api-url https://control.example --default
+kata-cli run workflows/feature.star --watch
+kata-cli ps
+kata-cli logs <execution-id>
+kata-cli promote <execution-id>
+kata-cli mcp   # thin OPERATE-only stdio MCP server for editor/agent clients
+```
