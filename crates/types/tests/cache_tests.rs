@@ -244,42 +244,39 @@ fn object_id_hasher_refuses_a_fed_count_that_is_not_the_declared_length() {
 /// cannot alias.
 #[test]
 fn a_cas_address_names_its_own_digest_function() {
+    use sha2::Digest as _;
+
     let payload = b"the canonical bytes".as_slice();
     let address = cas_address_for_canonical_bytes(payload);
 
     assert_eq!(
         address.function(),
-        CasDigestFunction::Blake3,
+        CasDigestFunction::Sha256,
         "this binary writes under exactly one function"
     );
-    assert_eq!(CasDigestFunction::Blake3.code(), 1);
-    assert_eq!(CasDigestFunction::Blake3.label(), "blake3");
+    assert_eq!(CasDigestFunction::Sha256.code(), 2);
+    assert_eq!(CasDigestFunction::Sha256.label(), "sha256");
 
-    // THE PREIMAGE, spelled by hand: domain tag, function code, length, bytes.
-    let mut expected = blake3::Hasher::new();
-    expected.update(b"kata.cas.object\0");
-    expected.update(&[1u8]);
-    expected.update(&(payload.len() as u64).to_le_bytes());
-    expected.update(payload);
+    // Standard raw SHA-256 (SHA-2): matches Cloudflare R2 x-amz-content-sha256,
+    // sha256sum, Web Crypto SHA-256, OCI, and REAPI byte-for-byte.
+    let expected: [u8; 32] = sha2::Sha256::digest(payload).into();
     assert_eq!(
         address.hash().as_bytes(),
-        expected.finalize().as_bytes(),
-        "the address is blake3(tag || function_code || len_le || bytes); a framing change that \
-         did not take a new CasDigestFunction variant would re-namespace every object silently"
+        &expected,
+        "the address digest must equal raw SHA-256(bytes) for R2 storage-layer verification"
     );
 
-    // GENERATION SEPARATION — a scheme with no function code. Its digest over
-    // the SAME bytes must be a different value,
-    // or the code byte is decorative and the namespace is still shared.
+    // GENERATION SEPARATION — the retired BLAKE3 generation over the SAME bytes
+    // lands at a distinct 32-byte value and carries a distinct label.
     let mut previous_generation = blake3::Hasher::new();
     previous_generation.update(b"kata.cas.object\0");
+    previous_generation.update(&[1u8]);
     previous_generation.update(&(payload.len() as u64).to_le_bytes());
     previous_generation.update(payload);
     assert_ne!(
         address.hash().as_bytes(),
         previous_generation.finalize().as_bytes(),
-        "an address carrying its function must not collide with the address that did not; two \
-         generations sharing one 64-hex namespace is the defect this closes"
+        "SHA-256 generation must not alias retired BLAKE3 generation"
     );
 
     // The digest half is what durable rows key on, and it is the SAME address.
@@ -320,11 +317,11 @@ fn a_cas_address_round_trips_and_refuses_every_spelling_it_does_not_emit() {
 
     assert_eq!(
         rendered.len(),
-        64 + 1 + "blake3".len(),
+        64 + 1 + "sha256".len(),
         "the rendering is <64 hex>.<label>: {rendered}"
     );
     assert!(
-        rendered.ends_with(".blake3"),
+        rendered.ends_with(".sha256"),
         "the function is IN the rendering, or a blob on disk cannot say what verifies it: \
          {rendered}"
     );
@@ -346,21 +343,25 @@ fn a_cas_address_round_trips_and_refuses_every_spelling_it_does_not_emit() {
         Err(CasAddressParseError::NoFunction(_))
     ));
 
-    // UNKNOWN FUNCTION — a future generation. Refusing is the honest answer: a
-    // binary that cannot verify an address must not claim to.
+    // UNKNOWN / RETIRED FUNCTION — both retired `blake3` and a future generation
+    // are refused by name.
     assert!(matches!(
-        format!("{bare}.blake3v2").parse::<CasAddress>(),
+        format!("{bare}.blake3").parse::<CasAddress>(),
+        Err(CasAddressParseError::UnknownFunction { .. })
+    ));
+    assert!(matches!(
+        format!("{bare}.sha256v2").parse::<CasAddress>(),
         Err(CasAddressParseError::UnknownFunction { .. })
     ));
 
     // MALFORMED DIGEST — wrong length, and uppercase hex.
     assert!(matches!(
-        "abc.blake3".parse::<CasAddress>(),
+        "abc.sha256".parse::<CasAddress>(),
         Err(CasAddressParseError::MalformedDigest(_))
     ));
     assert!(
         matches!(
-            format!("{}.blake3", bare.to_uppercase()).parse::<CasAddress>(),
+            format!("{}.sha256", bare.to_uppercase()).parse::<CasAddress>(),
             Err(CasAddressParseError::MalformedDigest(_))
         ),
         "uppercase hex is a valid digest and is refused anyway: one object with two spellings is \
@@ -371,7 +372,7 @@ fn a_cas_address_round_trips_and_refuses_every_spelling_it_does_not_emit() {
     // different address. Spelled through the constructor because there is only
     // one variant today, which is the degenerate parameter, not a missing one.
     assert_eq!(
-        CasAddress::new(CasDigestFunction::Blake3, address.hash()),
+        CasAddress::new(CasDigestFunction::Sha256, address.hash()),
         address
     );
     assert_eq!(
@@ -381,8 +382,9 @@ fn a_cas_address_round_trips_and_refuses_every_spelling_it_does_not_emit() {
          time where a cas_objects row is reconstructed into an address"
     );
     assert_eq!(
-        CasDigestFunction::from_label("blake3"),
-        Some(CasDigestFunction::Blake3)
+        CasDigestFunction::from_label("sha256"),
+        Some(CasDigestFunction::Sha256)
     );
-    assert_eq!(CasDigestFunction::from_label("blake3 "), None);
+    assert_eq!(CasDigestFunction::from_label("blake3"), None);
+    assert_eq!(CasDigestFunction::from_label("sha256 "), None);
 }

@@ -40,8 +40,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 ///
 /// `cas_objects.object_id` is a 32-byte BLOB — the digest half of a
 /// [`CasAddress`] — and cannot carry a function label. Every row → path
-/// reconstruction below therefore spells `CasAddress::blake3(oid)`, which is
-/// sound only while `Blake3` is the sole [`CasDigestFunction`].
+/// reconstruction below therefore spells `CasAddress::sha256(oid)`, which is
+/// sound only while `Sha256` is the sole [`CasDigestFunction`].
 ///
 /// FAILURE MODE: a second variant added without touching the schema would make
 /// every one of those reconstructions silently assume the wrong function, and a
@@ -365,21 +365,41 @@ impl std::fmt::Debug for CasStore {
     }
 }
 
+/// Durable SQLite `PRAGMA user_version` for `cas.db`.
+///
+/// * `0` — retired unversioned BLAKE3 CAS generation (refused on open; recourse:
+///   start with a new empty data directory and preserve the older directory offline).
+/// * `1` — standard SHA-256 (`sha2::Sha256`) CAS generation (ADR 0005 §2).
+pub const CAS_SCHEMA_VERSION: i64 = 1;
+
 impl CasStore {
-    /// Validate the existing unversioned CAS authority without opening the
-    /// source SQLite file for writes.
+    /// Validate an existing `cas.db` schema stamp without opening the source
+    /// SQLite file for writes. Refuses retired `user_version = 0` (BLAKE3) and
+    /// future stamps with [`KataError::SchemaMigrationRequired`].
     pub fn refuse_noncurrent_file_schema(path: impl AsRef<Path>) -> KataResult<()> {
         let path = path.as_ref();
         let version = crate::store::sqlite_backed::stamped_user_version_from_files(path, "cas.db")?;
-        if version != 0 {
+        if version != CAS_SCHEMA_VERSION {
             return Err(KataError::SchemaMigrationRequired(format!(
-                "cas.db has unsupported schema stamp {version}; expected unversioned current shape"
+                "cas.db has unsupported schema stamp {version}; expected schema version \
+                 {CAS_SCHEMA_VERSION} (SHA-256 content addressing) — use a new empty data \
+                 directory and preserve this directory offline"
             )));
         }
         Ok(())
     }
 
     fn validate_current_schema(conn: &Connection) -> KataResult<()> {
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| KataError::Storage(format!("cas.db read user_version: {e}")))?;
+        if version != CAS_SCHEMA_VERSION {
+            return Err(KataError::SchemaMigrationRequired(format!(
+                "cas.db has unsupported schema stamp {version}; expected schema version \
+                 {CAS_SCHEMA_VERSION} (SHA-256 content addressing) — use a new empty data \
+                 directory and preserve this directory offline"
+            )));
+        }
         let mut statement = conn
             .prepare("PRAGMA table_info(cas_objects)")
             .map_err(|e| KataError::Storage(format!("cas.db inspect schema: {e}")))?;
@@ -436,14 +456,12 @@ impl CasStore {
         crate::store::sqlite_backed::refuse_orphan_sidecars_for_missing_main(&db_path, "cas.db")?;
         let existing = db_path.exists();
         if existing {
-            Self::refuse_noncurrent_file_schema(&db_path)?;
-            // Checked before the table: the tree is made only after the table
-            // commits, so every interrupted first creation OF THIS STORE lands
-            // here. An installed main's never reaches it: its identity is
-            // published only after every store is created, boot refuses an
-            // identity-less directory first, and with an identity its preflight
-            // refuses a missing `cas/` before any store opens.
-            if !blob_dir.is_dir() {
+            let stamped =
+                crate::store::sqlite_backed::stamped_user_version_from_files(&db_path, "cas.db")?;
+            // Checked before the version refusal when `stamped <= CAS_SCHEMA_VERSION`:
+            // an interrupted first creation can leave an empty or unstamped `cas.db`
+            // beside a missing `cas/` blob tree.
+            if !blob_dir.is_dir() && stamped <= CAS_SCHEMA_VERSION {
                 return Err(KataError::SchemaMigrationRequired(format!(
                     "cas.db exists but its required blob tree {} is missing or not a directory: \
                      either the content store's first creation was interrupted before the tree \
@@ -452,6 +470,7 @@ impl CasStore {
                     blob_dir.display()
                 )));
             }
+            Self::refuse_noncurrent_file_schema(&db_path)?;
         } else if blob_dir.exists() {
             return Err(KataError::SchemaMigrationRequired(format!(
                 "CAS blob tree {} exists without cas.db; refusing to create an empty authority",
@@ -499,6 +518,8 @@ impl CasStore {
         if !existing {
             conn.execute_batch(CURRENT_CAS_TABLE_SQL)
                 .map_err(|e| KataError::Storage(format!("cas create table failed: {e}")))?;
+            conn.pragma_update(None, "user_version", CAS_SCHEMA_VERSION)
+                .map_err(|e| KataError::Storage(format!("cas set user_version failed: {e}")))?;
         }
 
         std::fs::create_dir_all(blob_dir.join("tmp")).map_err(|e| {
@@ -734,7 +755,7 @@ impl CasStore {
         Ok(match storage {
             None => false,
             Some(storage) if storage == "file" => {
-                self.blob_path(&CasAddress::blake3(*oid)).is_file()
+                self.blob_path(&CasAddress::sha256(*oid)).is_file()
             }
             Some(_) => true,
         })
@@ -802,7 +823,7 @@ impl CasStore {
                 KataError::Storage(format!("cas inline object {oid} has a NULL blob"))
             }),
             Some(_) => {
-                let path = self.blob_path(&CasAddress::blake3(*oid));
+                let path = self.blob_path(&CasAddress::sha256(*oid));
                 match std::fs::read(&path) {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -907,7 +928,7 @@ impl CasStore {
                 inline.ok_or_else(|| refused("inline content has the wrong type or length"))?
             }
             1 if expected > INLINE_THRESHOLD && blob_is_null => {
-                let path = blob_dir.join(blob_relative_path_of_address(&CasAddress::blake3(*oid)));
+                let path = blob_dir.join(blob_relative_path_of_address(&CasAddress::sha256(*oid)));
                 let mut file = open_blob_file(&path).map_err(|error| {
                     refused(&format!("open blob {} failed: {error}", path.display()))
                 })?;
@@ -976,7 +997,7 @@ impl CasStore {
     #[must_use]
     #[cfg(any(test, feature = "test-support"))]
     pub fn __test_blob_path(&self, oid: &ObjectId) -> PathBuf {
-        self.blob_path(&CasAddress::blake3(*oid))
+        self.blob_path(&CasAddress::sha256(*oid))
     }
 }
 
@@ -1052,7 +1073,28 @@ mod schema_contract_tests {
     fn create_cas_fixture(path: &Path, table_sql: &str) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(table_sql).unwrap();
+        conn.pragma_update(None, "user_version", CAS_SCHEMA_VERSION)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_older_v0_blake3_cas_db_is_refused_with_fresh_directory_recourse() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cas.db");
+        let blobs = dir.path().join("cas");
+        std::fs::create_dir(&blobs).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(CURRENT_CAS_TABLE_SQL).unwrap();
         conn.pragma_update(None, "user_version", 0).unwrap();
+        drop(conn);
+
+        let error = CasStore::open(&db, &blobs)
+            .expect_err("retired v0 (BLAKE3) cas.db must be refused on open");
+        assert!(
+            matches!(&error, KataError::SchemaMigrationRequired(msg)
+                if msg.contains("schema stamp 0") && msg.contains("new empty data directory")),
+            "unexpected refusal: {error:?}"
+        );
     }
 
     #[test]
@@ -1215,7 +1257,7 @@ mod address_layout_tests {
 
         assert_eq!(
             blob_relative_path_of_address(&address),
-            format!("{}/{digest}.blake3", &digest[0..2]),
+            format!("{}/{digest}.sha256", &digest[0..2]),
             "the shard is the DIGEST's first two hex characters and the function trails the name"
         );
         // The path is exactly two components, which is what

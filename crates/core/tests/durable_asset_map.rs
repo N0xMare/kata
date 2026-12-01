@@ -318,7 +318,7 @@ fn a_backup_restore_round_trip_recovers_file_backed_cas_bytes() {
         );
         object_id
     };
-    let object_path = blob_relative_path_of_address(&CasAddress::blake3(object_id));
+    let object_path = blob_relative_path_of_address(&CasAddress::sha256(object_id));
     assert_eq!(
         sole_blob(&source_dir.join("cas")),
         source_dir.join("cas").join(&object_path),
@@ -784,7 +784,7 @@ fn a_partial_cas_capture_restores_a_strict_subset_and_boot_refuses_the_dangling_
     // a dangling ROOT, never about the layout.
     let lost_blob = source_dir
         .join("cas")
-        .join(blob_relative_path_of_address(&CasAddress::blake3(lost_id)));
+        .join(blob_relative_path_of_address(&CasAddress::sha256(lost_id)));
     assert!(lost_blob.is_file(), "the object must be file-backed");
     std::fs::remove_file(&lost_blob).expect("remove the object's bytes from the source");
 
@@ -803,7 +803,7 @@ fn a_partial_cas_capture_restores_a_strict_subset_and_boot_refuses_the_dangling_
     // and equality pins the shard as well as the name, asking production for both.
     assert_eq!(
         tree.entries[0].path,
-        blob_relative_path_of_address(&CasAddress::blake3(kept_id)),
+        blob_relative_path_of_address(&CasAddress::sha256(kept_id)),
         "the surviving member must be the object whose bytes are still there, at the path the \
          store puts it"
     );
@@ -1749,8 +1749,8 @@ fn the_cas_blob_layout_shards_on_the_first_two_bytes_and_falls_back_rather_than_
     // `backup_durability_tests.rs`, the `lost_blob` join above), precisely so this remains
     // the SOLE second spelling.
     assert_eq!(
-        blob_relative_path_of_address(&CasAddress::blake3(object_id)),
-        format!("{}/{hex}.blake3", &hex[0..2]),
+        blob_relative_path_of_address(&CasAddress::sha256(object_id)),
+        format!("{}/{hex}.sha256", &hex[0..2]),
         "the FULL layout names the digest function, so a future function cannot land an object on \
          a path this generation would read as its own"
     );
@@ -1759,7 +1759,7 @@ fn the_cas_blob_layout_shards_on_the_first_two_bytes_and_falls_back_rather_than_
             .strip_prefix(dir.path().join("cas"))
             .expect("the blob is under the tree")
             .to_string_lossy(),
-        blob_relative_path_of_address(&CasAddress::blake3(object_id)),
+        blob_relative_path_of_address(&CasAddress::sha256(object_id)),
         "the derived path must be where the store PUT the bytes, or a restore writes objects the \
          store cannot find"
     );

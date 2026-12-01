@@ -98,8 +98,8 @@ fn the_canonical_bytes_of_a_pinned_delta_are_pinned() {
     assert_eq!(
         String::from_utf8(bytes).unwrap(),
         "{\"schema_version\":1,\"base\":{\"schema_version\":14,\
-           \"id\":\"9c4b40095522eaf694fa40c62d315ba67407ac1a52097437fe7507a01c614eb9\",\
-           \"object_id\":\"124c67e4cee004675fd413dbe079d15d4b0d3d0d02e7479e621253609df90ff5\",\
+           \"id\":\"fe70775c8588455cf754b1ea1ada046ecf5e7d458058a26f35346d081947d05e\",\
+           \"object_id\":\"e7417e6260840eb8c1cc32e1da04d4f069db09b76699539ce696e3de83bcf978\",\
            \"size_bytes\":338,\"privacy\":\"private\"},\"changes\":[\
            {\"path\":\"README.md\",\"change\":{\"op\":\"write\",\"node\":{\"kind\":\"file\",\
             \"mode\":\"executable\",\
@@ -117,6 +117,6 @@ fn the_cas_object_id_of_a_pinned_delta_is_pinned() {
     let bytes = pinned_delta().delta_bytes().unwrap();
     assert_eq!(
         cas_address_for_canonical_bytes(&bytes).hash().to_string(),
-        "1be924e881393c76f26d3858484be61179e4e88a04e3cf83e4aa4d9cc4902ff0"
+        "16fdc55ea9ecfbb1e193f9bcce191acfb4a89a2753b43dc1662c0b0758f59be1"
     );
 }

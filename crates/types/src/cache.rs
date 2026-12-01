@@ -1,6 +1,7 @@
 //! Cache key, result, and policy types.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use smol_str::SmolStr;
 
 use crate::primitives::{ContentHash, FixedBytes, ObjectId};
@@ -136,8 +137,10 @@ pub fn hash_field(h: &mut blake3::Hasher, name: &str, value: &[u8]) {
 /// ELSE, which is the generation separation stated as a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum CasDigestFunction {
-    /// blake3 over `b"kata.cas.object\0" ‖ [code] ‖ len_le(u64) ‖ canonical`.
-    Blake3,
+    /// Standard SHA-256 (SHA-2, `sha2::Sha256`) over canonical object bytes.
+    /// Matches Cloudflare R2's storage-layer `x-amz-content-sha256`, `sha256sum`,
+    /// Web Crypto `SHA-256`, Nix NAR hashes, OCI digests, and REAPI (ADR 0005 §2).
+    Sha256,
 }
 
 impl CasDigestFunction {
@@ -146,13 +149,14 @@ impl CasDigestFunction {
     /// Exists so a second variant cannot be added silently: the CAS store
     /// asserts this list's LENGTH at compile time where it reconstructs an
     /// address from a row that stores the hash half only.
-    pub const ALL: &'static [Self] = &[Self::Blake3];
+    pub const ALL: &'static [Self] = &[Self::Sha256];
 
-    /// The durable numeric code folded into the digest preimage.
+    /// The durable numeric code identifying this addressing scheme (code 1
+    /// belonged to the retired BLAKE3 generation and is never reused).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
-            Self::Blake3 => 1,
+            Self::Sha256 => 2,
         }
     }
 
@@ -160,17 +164,16 @@ impl CasDigestFunction {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Blake3 => "blake3",
+            Self::Sha256 => "sha256",
         }
     }
 
     /// The function a label names, or `None` for a label this binary cannot
-    /// address under — including a FUTURE generation's, which is the honest
-    /// answer: a binary that cannot verify an address must not pretend to.
+    /// address under — including retired (`"blake3"`) and future generations.
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
-            "blake3" => Some(Self::Blake3),
+            "sha256" => Some(Self::Sha256),
             _ => None,
         }
     }
@@ -210,17 +213,17 @@ impl CasAddress {
         Self { function, hash }
     }
 
-    /// The address of `hash` under [`CasDigestFunction::Blake3`].
+    /// The address of `hash` under [`CasDigestFunction::Sha256`].
     ///
     /// The reconstruction direction: a store row keys on the 32-byte half and
     /// must re-derive the full address to find the object's blob. Sound only
-    /// while `Blake3` is the sole variant, which
+    /// while `Sha256` is the sole variant, which
     /// `crate::store::cas`'s compile-time assert on
     /// [`CasDigestFunction::ALL`] holds — in `kata-core`, because that is where
     /// the row lives.
     #[must_use]
-    pub const fn blake3(hash: ObjectId) -> Self {
-        Self::new(CasDigestFunction::Blake3, hash)
+    pub const fn sha256(hash: ObjectId) -> Self {
+        Self::new(CasDigestFunction::Sha256, hash)
     }
 
     /// The function half.
@@ -301,12 +304,11 @@ impl std::str::FromStr for CasAddress {
 /// STREAMING callers also use, so there is one spelling of the scheme and not
 /// three.
 ///
-/// The domain tag (`b"kata.cas.object\0"`) namespaces this digest so it can
-/// never collide with another length-prefixed blake3 usage in the crate, even
-/// over identical bytes; the function code makes it impossible for a future
-/// address scheme to collide with THIS one (see [`CasDigestFunction`]); the
-/// length prefix keeps the framing and the payload from bleeding into one
-/// another.
+/// Computes standard raw `SHA-256(canonical)` under [`CasDigestFunction::Sha256`]
+/// so the resulting digest matches `sha256sum`, Cloudflare R2's storage-layer
+/// `x-amz-content-sha256`, OCI, REAPI, and Web Crypto byte-for-byte. Generation
+/// separation from the retired BLAKE3 scheme is carried by the `.sha256` address
+/// label, function code `2`, and `cas.db`'s schema version stamp.
 ///
 /// Callers must pass bytes produced by
 /// [`crate::idempotency::canonicalize_args`]; passing non-canonical bytes
@@ -352,7 +354,7 @@ pub fn object_id_for_canonical_bytes(canonical: &[u8]) -> ObjectId {
 /// prefix; [`cas_address_for_canonical_bytes`] delegates to it so a streaming
 /// address and an in-memory one cannot drift apart.
 pub struct ObjectIdHasher {
-    hasher: blake3::Hasher,
+    hasher: Sha256,
     function: CasDigestFunction,
     declared: u64,
     seen: u64,
@@ -372,23 +374,16 @@ impl ObjectIdHasher {
     /// Begin addressing canonical bytes whose length is known to be
     /// `canonical_len`.
     ///
-    /// There is no function parameter and there should not be one until a
-    /// second [`CasDigestFunction`] exists: this binary WRITES under exactly one
-    /// function, and offering a choice it cannot honour is how a caller comes to
-    /// believe an address was produced under a scheme that was never available.
-    /// The mechanism that survives a second variant is the address itself, which
-    /// already carries the function; the parameter is degenerate today on
-    /// purpose.
+    /// Computes standard raw SHA-256 (`sha2::Sha256`) over the payload bytes so
+    /// the resulting 32-byte digest matches Cloudflare R2's storage-layer
+    /// `x-amz-content-sha256`, `sha256sum`, Web Crypto `SHA-256`, and OCI/REAPI
+    /// byte-for-byte, while enforcing that the streamed byte count equals
+    /// `canonical_len`.
     #[must_use]
     pub fn for_canonical_len(canonical_len: u64) -> Self {
-        let function = CasDigestFunction::Blake3;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kata.cas.object\0");
-        hasher.update(&[function.code()]);
-        hasher.update(&canonical_len.to_le_bytes());
         Self {
-            hasher,
-            function,
+            hasher: Sha256::new(),
+            function: CasDigestFunction::Sha256,
             declared: canonical_len,
             seen: 0,
         }
@@ -405,10 +400,8 @@ impl ObjectIdHasher {
     #[must_use]
     pub fn finish(self) -> Option<CasAddress> {
         (self.seen == self.declared).then(|| {
-            CasAddress::new(
-                self.function,
-                FixedBytes(*self.hasher.finalize().as_bytes()),
-            )
+            let digest: [u8; 32] = self.hasher.finalize().into();
+            CasAddress::new(self.function, FixedBytes(digest))
         })
     }
 }

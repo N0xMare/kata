@@ -1195,7 +1195,7 @@ workflow("recovery-census", root = [seed, park], worktree_isolated = True)
         );
         let descriptor = serde_json::json!({"output_ref": {
             "root_id":hex::encode(root.root_id()),
-            "address":CasAddress::blake3(durable.object_id()).to_string(),
+            "address":CasAddress::sha256(durable.object_id()).to_string(),
             "size_bytes":bytes.len(),
         }});
         assert!(descriptor.get("output").is_none());
@@ -1225,13 +1225,12 @@ workflow("recovery-census", root = [seed, park], worktree_isolated = True)
                 Ok((row.get(0)?, row.get(1)?))
             })
             .unwrap();
-        // Independent documented CAS preimage, not the producer's address helper.
-        let mut address = blake3::Hasher::new();
-        address.update(b"kata.cas.object\0");
-        address.update(&[1]);
-        address.update(&(bytes.len() as u64).to_le_bytes());
-        address.update(&bytes);
-        assert_eq!(stored_digest.as_slice(), address.finalize().as_bytes());
+        // Independent documented CAS preimage (standard raw SHA-256), not the producer's address helper.
+        let expected_digest: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&bytes).into()
+        };
+        assert_eq!(stored_digest.as_slice(), expected_digest.as_slice());
         assert_eq!(
             hex::encode(stored_root),
             descriptor["output_ref"]["root_id"]

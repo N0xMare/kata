@@ -92,6 +92,7 @@ tower.workspace = true
 # `StandInExecution` impls in src tests (`cli/recovery_capture`) — the trait
 # itself declares `#[async_trait]`.
 async-trait.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

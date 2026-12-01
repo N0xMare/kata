@@ -245,13 +245,12 @@ fn assert_large_predecessor_output(data: &Path, execution: Ulid) -> Vec<u8> {
         64 * 1024 * 1024,
     )
     .unwrap();
-    // Independently reconstruct the versioned CAS address preimage.
-    let mut address = blake3::Hasher::new();
-    address.update(b"kata.cas.object\0");
-    address.update(&[1]);
-    address.update(&(bytes.len() as u64).to_le_bytes());
-    address.update(&bytes);
-    assert_eq!(address.finalize().as_bytes().as_slice(), digest);
+    // Independently reconstruct the documented CAS address preimage (standard raw SHA-256).
+    let expected_digest: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(&bytes).into()
+    };
+    assert_eq!(expected_digest.as_slice(), digest);
     let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     // event_accepted is the worker envelope before runner-side validation adds
     // parsed in a later outcome_amended record.

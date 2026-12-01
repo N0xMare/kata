@@ -25,7 +25,7 @@
 //! # Why the id is derived BEFORE the bytes are published
 //!
 //! An [`EnvironmentRef`] is `(manifest CAS id, closure digest)`, and the manifest's
-//! CAS id is `blake3` over its canonical bytes — so the id is knowable from the
+//! CAS id is standard `SHA-256` over its canonical bytes — so the id is knowable from the
 //! bytes alone. Deriving it first is what makes re-declaration idempotent: the
 //! second declare of an identical closure recognises the stored row BEFORE it
 //! stages a second gc root, and therefore never presents the divergent

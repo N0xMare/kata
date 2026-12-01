@@ -411,9 +411,9 @@ fn an_imported_tree_declares_and_leaves_a_registered_promoted_gc_root() {
 
     // The stored bytes hash to their own object id. Recomputed here from the
     // DOCUMENTED preimage rather than by calling the addressing function under
-    // test — `CasDigestFunction::Blake3` is "blake3 over
-    // b\"kata.cas.object\\0\" ‖ [code] ‖ len_le(u64) ‖ canonical", so this
-    // re-derives the scheme and would catch the store silently changing it.
+    // test — `CasDigestFunction::Sha256` is standard raw SHA-256 over the
+    // canonical bytes, so this re-derives the scheme and would catch the store
+    // silently changing it.
     let bytes = raw_cas_blob(&planes.cas_path, &object_digest);
     assert_eq!(
         cas_object_id(&bytes).as_slice(),
@@ -1242,12 +1242,8 @@ fn a_redeclaration_of_a_released_environment_is_refused_before_any_root_is_stage
 /// The CAS object id of `canonical`, from the documented preimage. NOT a call into
 /// `kata_types::cache`: an oracle that shares the code under test is no oracle.
 fn cas_object_id(canonical: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kata.cas.object\0");
-    hasher.update(&[1_u8]);
-    hasher.update(&(canonical.len() as u64).to_le_bytes());
-    hasher.update(canonical);
-    *hasher.finalize().as_bytes()
+    use sha2::Digest as _;
+    sha2::Sha256::digest(canonical).into()
 }
 
 fn hex(bytes: &[u8]) -> String {

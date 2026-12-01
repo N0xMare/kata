@@ -1128,7 +1128,7 @@ fn tree_activation_reads_no_member_through_a_symlinked_shard_in_the_artifact() {
         .expect("open cas");
         let id = cas.put(&payload).expect("put");
         cas.checkpoint().expect("checkpoint");
-        crate::store::cas::blob_relative_path_of_address(&kata_types::cache::CasAddress::blake3(id))
+        crate::store::cas::blob_relative_path_of_address(&kata_types::cache::CasAddress::sha256(id))
     };
     let shard_name = member
         .split('/')

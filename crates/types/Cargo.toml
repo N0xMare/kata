@@ -33,6 +33,7 @@ serde_path_to_error.workspace = true
 # strum_macros.
 strum = { workspace = true, features = ["derive"] }
 blake3.workspace = true
+sha2.workspace = true
 # `CapsuleWorkView::covers` compiles the declared `reads=`/`produces_files=`
 # closure patterns — the same matcher `output_closure` and the read-closure
 # resolver use, over manifest paths rather than a filesystem.

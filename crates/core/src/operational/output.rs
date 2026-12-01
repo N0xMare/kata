@@ -124,7 +124,7 @@ impl OperationalDb {
         );
         let reference = OutputReference {
             root_id: ContentHash::new(root.root_id()),
-            address: CasAddress::blake3(object.object_id()).to_string(),
+            address: CasAddress::sha256(object.object_id()).to_string(),
             size_bytes: object.size(),
         };
         let encoded = serde_json::to_value(reference).map_err(invalid)?;

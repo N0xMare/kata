@@ -18,8 +18,8 @@
 //!
 //! # The preimage these vectors are taken under
 //!
-//! `cas_address_for_canonical_bytes` — `blake3(b"kata.cas.object\0" ‖
-//! function_code ‖ len_le ‖ bytes)`, the ONE spelling of the CAS address
+//! `cas_address_for_canonical_bytes` — standard raw `SHA-256(bytes)` under
+//! [`CasDigestFunction::Sha256`], the ONE spelling of the CAS address
 //! (`kata_types::cache::ObjectIdHasher::for_canonical_len` is the streaming half of
 //! the same scheme, and `cas_address_for_canonical_bytes` delegates to it). It is
 //! cited rather than restated here so a rotation of the CAS scheme itself lands on
@@ -117,7 +117,7 @@ fn the_cas_object_id_of_a_two_entry_tree_manifest_is_pinned() {
     let bytes = two_entry_manifest().manifest_bytes().unwrap();
     assert_eq!(
         cas_address_for_canonical_bytes(&bytes).hash().to_string(),
-        "9b1a5f7d6227b168d5b6a51fe0de4df3eefc781039e5a613597315d5f6f89c27"
+        "0d09ae3debde692f807df3243390b4b6eeba007951580c5310f16c092d325527"
     );
 }
 
@@ -139,7 +139,7 @@ fn the_artifact_id_of_a_two_entry_tree_is_pinned() {
     let reference = ArtifactRef::new(object, bytes.len() as u64, ArtifactPrivacy::Private);
     assert_eq!(
         reference.id().0.to_string(),
-        "fa920f47e6fae760109b58406a9957d11901edb37cb1734e40a8c87fe9b42933"
+        "5d05e1a84f2c66308b814c64ce72eda982781e77adc148c4dd2dcfe5ad031c4a"
     );
     assert_eq!(reference.object_id(), object);
     assert_eq!(reference.size_bytes(), bytes.len() as u64);
@@ -175,7 +175,7 @@ fn the_cas_object_id_of_a_file_exe_link_manifest_is_pinned() {
     let bytes = file_exe_link_manifest().manifest_bytes().unwrap();
     assert_eq!(
         cas_address_for_canonical_bytes(&bytes).hash().to_string(),
-        "ecd3be6566aa986bd8a54fb55e2aa64cac74a62a4a31567121e4c78187ee1515"
+        "09a7d71b932136bff55c474e97fe32d22e69945c27d9587c01ef7d8f6e70e9c3"
     );
 }
 
@@ -189,7 +189,7 @@ fn the_artifact_id_of_a_file_exe_link_tree_is_pinned() {
     let reference = ArtifactRef::new(object, bytes.len() as u64, ArtifactPrivacy::Private);
     assert_eq!(
         reference.id().0.to_string(),
-        "bd9c94dd140bb942288f13c96ce8e04897d9867a7e5ac02df9bd7a52ff5f7713"
+        "ed8d3cb3baa178977208f686d8ec0f71556bad5cdf0776d51ed8ed3fa330ba27"
     );
     assert_eq!(reference.object_id(), object);
     assert_eq!(reference.size_bytes(), bytes.len() as u64);
@@ -209,7 +209,7 @@ fn flipping_one_entrys_mode_is_pinned_to_a_different_address() {
     let bytes = flipped.manifest_bytes().unwrap();
     assert_eq!(
         cas_address_for_canonical_bytes(&bytes).hash().to_string(),
-        "227c57852b0500676e4b6a27282e9cf3e2708142fdd2de553c03186c920b14e3"
+        "8bc6ce4849e37d43249a3930ceb309b82c2e6ea89fe37a6b691029d10e8b4c6c"
     );
     assert_ne!(
         bytes,
@@ -232,6 +232,6 @@ fn a_truncated_member_size_is_pinned_to_a_different_address() {
     let bytes = truncated.manifest_bytes().unwrap();
     assert_eq!(
         cas_address_for_canonical_bytes(&bytes).hash().to_string(),
-        "6495bffff9e7ca570cc33bc879794f2bcf3a0b2b3ebfa42785cc75dd1feaaf89"
+        "f1d6733d0798f7c756793c6a49ec0367c7d17d2b78a7cf3116fdc8c02628b107"
     );
 }

@@ -139,7 +139,7 @@ fn restore_refuses_a_dangling_authoritative_root() {
     };
 
     // A partial restore loses this member but retains the required tree root.
-    let member = blobs.join(blob_relative_path_of_address(&CasAddress::blake3(object)));
+    let member = blobs.join(blob_relative_path_of_address(&CasAddress::sha256(object)));
     std::fs::remove_file(&member).unwrap();
     assert!(blobs.is_dir(), "fixture retains the CAS tree root");
     let cas = CasStore::open(&cas_db, &blobs).unwrap();
@@ -209,10 +209,10 @@ fn k8_payload() -> Vec<u8> {
 /// The object id the child's `put_durable` landed the payload at.
 ///
 /// Re-derived through the CAS's OWN address function rather than restated as a
-/// digest here. That is not stylistic: the id is a DOMAIN-TAGGED, length-prefixed
-/// blake3 (`b"kata.cas.object\0"` ‖ len ‖ bytes), and a bare `blake3(bytes)` here
-/// goes RED on the durability assertion — which reads exactly like an ordering
-/// defect in `put_durable` and is not one. The armed child
+/// digest here. That is not stylistic: any mismatch between a hand-spelled
+/// digest and the store's address scheme goes RED on the durability assertion —
+/// which reads exactly like an ordering defect in `put_durable` and is not one.
+/// The armed child
 /// cannot hand the id back (it aborts), so re-derivation is forced; re-deriving
 /// through the same function the writer used is the only form of it that cannot
 /// disagree with the writer.
@@ -537,7 +537,7 @@ fn crash_cell_k14_nix_root_staged_before_manifest_durable_leaves_a_safe_orphan()
     let blob = dir
         .path()
         .join("cas")
-        .join(blob_relative_path_of_address(&CasAddress::blake3(expected)));
+        .join(blob_relative_path_of_address(&CasAddress::sha256(expected)));
 
     // (2) nothing durable references the environment.
     assert_eq!(
@@ -628,7 +628,7 @@ fn crash_cell_k15_environment_row_committed_before_root_promoted_is_reconcilable
     let blob = dir
         .path()
         .join("cas")
-        .join(blob_relative_path_of_address(&CasAddress::blake3(expected)));
+        .join(blob_relative_path_of_address(&CasAddress::sha256(expected)));
 
     // (1) both rows, from the raw handle, in one statement.
     assert_eq!(

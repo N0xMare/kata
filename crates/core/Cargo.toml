@@ -27,6 +27,7 @@ rusqlite = { workspace = true }
 
 # Hashing for the content-addressed store
 blake3 = { workspace = true }
+sha2 = { workspace = true }
 # Lowercase-hex rendering for operator-facing refusal messages (one spelling, shared
 # with kata-types, rather than a per-module fold over `{byte:02x}`).
 hex    = { workspace = true }

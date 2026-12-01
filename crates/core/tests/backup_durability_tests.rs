@@ -2111,7 +2111,7 @@ fn the_bundled_config_tier_is_derived_from_its_map_row() {
 /// blob layout, and it rots the moment the self-describing address (`<shard>/<64
 /// hex>.<function>`) moves. The member path is DERIVED by calling the production
 /// definition, `kata_core::store::cas::blob_relative_path_of_address` over
-/// `CasAddress::blake3`, so the next move of the scheme cannot rot it: there is one
+/// `CasAddress::sha256`, so the next move of the scheme cannot rot it: there is one
 /// spelling and the test asks for it. COST: this helper does not independently witness the
 /// layout —
 /// `the_cas_blob_layout_shards_on_the_first_two_bytes_and_falls_back_rather_than_panicking`
@@ -2128,7 +2128,7 @@ fn plant_cas_objects(data_dir: &Path, count: u8) -> Vec<(String, Vec<u8>)> {
         let payload = vec![0xC0 ^ seed; INLINE_THRESHOLD + 1 + usize::from(seed)];
         let object_id = cas.put(&payload).expect("put a file-backed object");
         planted.push((
-            blob_relative_path_of_address(&CasAddress::blake3(object_id)),
+            blob_relative_path_of_address(&CasAddress::sha256(object_id)),
             payload,
         ));
     }
