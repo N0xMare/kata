@@ -6570,6 +6570,13 @@ dev-loop-check:
 # SQLite GatewayDO slice/mark/revocation semantics, and orphan-mark alarms.
 cloudflare-gateway-test:
     node --test cloudflare/gateway/src/gateway.test.ts
+    node cloudflare/gateway/deploy.mjs --dry-run
+
+# Deploy `cloudflare/gateway/` (Worker + SQLite GatewayDO) directly via the
+# Cloudflare REST API using `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID`
+# from env / `.env` (zero `wrangler` or npm install required).
+cloudflare-gateway-deploy *args:
+    node cloudflare/gateway/deploy.mjs {{args}}
 
 # Refuse credentials, auth headers, bearer/OAuth tokens, cookie values, private session
 # data, email addresses and unsanitized provider payloads in the committed evidence and

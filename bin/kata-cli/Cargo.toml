@@ -19,6 +19,7 @@ kata-client.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
