@@ -352,6 +352,10 @@ effort and credential refresh in detail.
 - [ADR 0004: MCP's workstation-local forms](docs/architecture/0004-mcp-workstation-local-forms.md)
   (Accepted): the closed list of forms `kata mcp` serves outside the HTTP API, and the
   check that refuses any other within its stated bounds
+- [ADR 0005: Two-topology protocols, SHA-256 content plane, NixOS nodes, and Cloudflare edge](docs/architecture/0005-two-topology-protocols.md)
+  (Proposed): backend-neutral seams for All-Linux Native, Linux + R2, and
+  Cloudflare-Hybrid deployments, `sha2::Sha256` CAS, NixOS-first nodes, and Nix-only
+  stage environments
 - [Documentation index](docs/README.md): every other document, including the
   contributor material
 - [Changelog](CHANGELOG.md)

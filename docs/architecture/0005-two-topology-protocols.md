@@ -1,0 +1,221 @@
+# ADR 0005: Two-topology protocols, SHA-256 content plane, NixOS nodes, and Cloudflare edge
+
+- Status: Proposed — after 0.0.1
+- Date: 2026-11-26
+- Scope: the protocol seams that let one `kata` engine deploy across **All-Linux Native**,
+  **Linux + R2**, and **Cloudflare-Hybrid** topologies; the `sha2::Sha256` content-store
+  digest; NixOS-first node packaging; Nix-only repository environments; and the bounded
+  TypeScript runtime under `cloudflare/`.
+- Companion to / refines: ADR 0001 and ADR 0003 ("What this refines").
+
+## Context
+
+ADR 0001 fixes `kata`'s trust boundaries and single rootless-OCI execution engine
+(`youki`), and ADR 0003 separates the runtime into distinct roles: a thin CLI (`kata`),
+the control plane (`kata-control`), the model gateway (`kata-gateway`), the VCS/forge
+effects worker (`kata-effects`), and stateless execution nodes (`kata-node`).
+
+That separation naturally divides `kata` into two high-level systems:
+
+1. **System 1 — Authoring and compiler toolchain** (`kata` CLI, `kata-program`,
+   `kata-client`, `kata mcp`): pure, zero-runtime-dependency authoring, static checking,
+   fixture testing, and canonical Source Bundle packaging that runs natively on macOS
+   and Linux.
+2. **System 2 — Workflow engine and execution subsystems**: the durable control plane,
+   immutable content store (CAS), credential-holding model gateway, isolated VCS/forge
+   effects worker, and Linux capsule execution nodes.
+
+Two operational needs remain open in ADR 0003:
+
+- **Deployment flexibility without forked semantics.** Single-tenant solo developers and
+  teams want either a 100% self-hosted **All-Linux Native** stack (zero cloud
+  dependencies) or a **Cloudflare-backed** stack leveraging **Cloudflare R2** (zero-egress
+  artifact & Nix binary cache storage) and **Cloudflare Workers / Durable Objects**
+  (keeping LLM credentials, OAuth refresh serialization, pre-first-byte marks, and AI
+  Gateway / Workers AI routing off Linux hosts—with an optional path to Durable Object
+  control-plane hosting later).
+- **Host and environment ergonomics.** Targeting Ubuntu 24 imperatively via `kata host
+  setup` and `sudo kata host apparmor-install` creates operational drift (AppArmor
+  path-pinning, cgroup delegation, `umask`, core-dump handlers), and real repositories
+  require project toolchains beyond `kata`'s minimal `busybox` + `git` floor without
+  turning `kata` into an unbounded maintainer of curated language environments.
+
+## Decision (proposed)
+
+### 1. One engine, three backend-neutral protocol seams
+
+`kata` maintains one set of workflow semantics, checked IR contracts, and conformance
+tests. Topologies vary only behind three narrow, versioned contracts:
+
+| Seam | Contract | All-Linux Native | Cloudflare-Backed |
+|---|---|---|---|
+| **Content Plane (CAS)** | `kata-content-contract` (bytes-before-reference `DurableObject` receipts, per-attempt byte/entry bounds) | Authenticated h2 Content Protocol on `kata-control` backed by local `cas.db` / `cas/` | **Cloudflare R2** accessed directly from Rust via S3 SigV4 + short-lived, exact-length, exact-SHA-256 presigned PUT/GET URLs (zero Worker code required) |
+| **Model Gateway** | `kata-gateway-contract` (`SliceGrant`, `SliceRefill`, `SliceRevoke`, `SliceClosed`, revocation mirror, mark batching, node relay) | Rust `bin/kata-gateway` daemon + local SQLite `gateway.db` | **`cloudflare/gateway/`**: TypeScript Worker + SQLite-backed `GatewayDO` (+ optional Cloudflare AI Gateway / Workers AI) |
+| **Control ↔ Node / Effects** | `kata-transport` + `kata-effects-contract` (`AttemptFence`, leases, intake journal, `ExecutionWorkspaceProvider`, `Forge`) | mTLS over Unix socket / TCP (Ed25519 raw public keys, RFC 7250) | Outbound WSS / HTTPS + Ed25519 peer auth (Linux nodes require zero inbound ports); optional Layer-6 `ControlDO` speaks the same API and node protocols |
+
+Because the three seams are independent, operators compose cleanly along a single
+spectrum without changing workflows, CLI/MCP clients, or Linux binaries:
+
+1. **All-Linux Native:** Linux `kata-control` + local h2 CAS + Linux `kata-gateway` +
+   Linux `kata-node` + Linux `kata-effects`.
+2. **Linux + R2 Only (100% Rust, zero Workers/DOs):** Same Linux services with the
+   Content Plane pointed at Cloudflare R2 (portable artifacts + private R2 Nix binary
+   cache across nodes).
+3. **Cloudflare-Hybrid:** Adds `cloudflare/gateway/` (`GatewayDO` + Worker proxy) so
+   Linux nodes hold zero LLM credentials and route OpenAI, Anthropic, OpenRouter, and
+   Workers AI through Cloudflare's edge (with optional `ControlDO` later).
+
+Every backend implementation behind a seam MUST pass the same shared conformance test
+suite reading outcomes from external observers (R2/CAS bytes, mock LLM wire logs,
+read-only SQLite handles, `/proc`, and `cgroup.procs`).
+
+### 2. SHA-256 (`sha2::Sha256`) for the Content Plane
+
+`CasStore` (`crates/core/src/store/cas.rs`, `CasDigestFunction`) migrates from BLAKE3 to
+standard **SHA-256 (SHA-2)** via `sha2::Sha256` (already in the workspace manifest; never
+SHA3-256). Per `AGENTS.md`, the durable schema version bumps and older BLAKE3 data
+directories are refused by version with the fresh-data-directory recourse.
+
+Why SHA-256 for CAS:
+
+- **Native storage-layer integrity in Cloudflare R2:** Both R2 S3 presigned PUT URLs
+  (`x-amz-content-sha256` + `Content-Length`) and R2 Worker bindings (`put(..., { sha256 })`)
+  verify content integrity inside Cloudflare's storage layer at zero Worker CPU cost and
+  zero third-party runtime dependencies.
+- **Native Web Crypto & ecosystem parity:** Aligns directly with `crypto.subtle`
+  (`SHA-256`), Nix NAR hashes, OCI digests, REAPI (Bazel/Buck2), `sha256sum`, and
+  `kata`'s existing `youki-pin.toml` / `provider_store` digests.
+- **Zero-Worker R2 CAS:** Exact-length, exact-SHA-256 presigned URLs let Rust
+  `kata-control` authorize scoped uploads/downloads for untrusted `kata-node` hosts
+  without exposing bucket credentials and without deploying a custom CAS Worker.
+
+Internal non-CAS domain hashes (`ExecutionProgram`, `OccurrenceId`, `CapsuleId`) may
+remain BLAKE3 or standardize on SHA-256 in a single schema bump; `CasAddress` carries
+its digest label explicitly so the two planes never alias.
+
+### 3. Bounded TypeScript edge runtime under `cloudflare/`
+
+Code that runs on Linux and calls Cloudflare (such as R2 S3 SigV4 presigning and
+uploads) stays **100% Rust**. Code that executes *inside* Cloudflare's `workerd` (V8)
+edge runtime (Workers and Durable Objects) lives in one flat top-level directory,
+`cloudflare/`, written in **TypeScript**:
+
+```text
+cloudflare/
+  package.json          # dev/test tooling only (wrangler, typescript, vitest, @cloudflare/vitest-pool-workers)
+  generated/            # Rust-exported JSON schemas (schemars) + generated TS contract types
+  gateway/              # GatewayDO (SQLite marks/slices/revocations/OAuth lock) + streaming Worker + wrangler.jsonc
+```
+
+Constraints on `cloudflare/`:
+
+- **Runtime dependencies:** Zero Cloudflare REST management SDKs (`cloudflare-typescript`
+  is not used) and minimal/zero third-party runtime npm packages—relying on built-in
+  `cloudflare:workers`, Web APIs (`fetch`, `ReadableStream`, `WebSocket`, `crypto.subtle`
+  Ed25519 + SHA-256), and native DO SQLite / Alarms / AI Gateway bindings.
+- **Single source of truth for wire contracts:** Rust contract crates
+  (`kata-gateway-contract`, `kata-op-contract`) own every wire schema via `schemars`.
+  `cloudflare/generated/` is checked against Rust's emitted schemas in L0/L1 so wire
+  drift fails the build immediately.
+- **Isolation from Rust builds:** `Cargo.toml` excludes `cloudflare/`. All-Linux builds
+  require neither Node nor TypeScript.
+- **Gateway durability invariants on DOs:** Stateless Workers handle long-lived SSE/WS
+  model streams while invoking fast transactional RPCs (`openMark`, `closeMark`,
+  `revokeSlice`) on `GatewayDO`'s co-located SQLite; `GatewayDO` holds rotating OAuth
+  refresh tokens (single refresher) and uses a Durable Object `alarm()` to settle
+  orphaned `OPEN` marks as `Unknown{delivered = true}` after stream/isolate loss.
+
+### 4. Remote-forge-first VCS isolation
+
+`kata` targets **remote git repositories** (`trunk`, `pr:<N>`, pushed refs) as its
+primary workflow model. `kata-effects` runs on Linux under its own host UID with host
+git/forge credentials, fetches the target ref, publishes immutable `/work` and
+`/git-history` trees to the Content Plane (local CAS or R2), pulls stage `TreeDelta`s
+back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push`, and
+`gh pr create` behind ADR 0003 E1 `forge_intents`. Neither Cloudflare nor untrusted
+`kata-node` hosts ever touch the `jj` repository or forge credentials.
+
+### 5. NixOS-first Linux nodes and Nix-only stage environments
+
+- **Single-tenant NixOS-first packaging:** The root `flake.nix` exports declarative
+  NixOS modules (`nixosModules.kata-node`, `nixosModules.kata-effects`,
+  `nixosModules.kata-server`) wiring dedicated UIDs, systemd cgroup delegation
+  (`Delegate=yes`, `KillMode=control-group`, `WatchdogSignal=SIGKILL`), pinned patched
+  `youki`, kernel sysctls, and R2/Cachix Nix substituters atomically—eliminating
+  imperative `kata host setup` and Ubuntu AppArmor path-drift on NixOS hosts.
+  Non-NixOS Linux (e.g. Ubuntu 24) remains supported through the existing documented
+  setup / `system-manager` path, not as the primary target.
+- **Patched `youki` stays the v1 container engine.** Replacing `youki` with a direct
+  Linux kernel launcher (`clone3`/`pivot_root`/cBPF/`pidfd`) is deferred post-v1 behind
+  `kata-provider-protocol`, and untrusted multi-tenant isolation remains microVM work
+  (ADR 0001).
+- **Nix-only repository environments:** Beyond `kata`'s minimal built-in substrate
+  (`nix/node-environment.nix`: `busybox`, `getent`, `gitMinimal`, `cacert` for generic
+  non-build packs), `kata` maintains **no curated catalog of language environments**.
+  Target repositories declare their own pinned Nix closures.
+- **Substitution-only on-demand realization:** `kata-node` auto-realizes declared
+  closures on demand strictly via **signed binary substitution**
+  (`nix-store --realise --max-jobs 0`) from configured trusted caches (`cache.nixos.org`,
+  team R2/Cachix binary caches), never evaluating or building untrusted PR flakes on the
+  execution node's `nix-daemon`. Unused GC roots are reclaimed by bounded LRU eviction
+  without evicting any live attempt's closure.
+
+## Implementation stages
+
+1. **Layer 1 (System 1 split):** Thin macOS/Linux `bin/kata` CLI (`kata-program`,
+   `kata-client`, `kata mcp`, zero runtime/DB/VCS crates) separated from
+   `bin/kata-control`; `DeploymentFacts` + canonical `SourceBundle` + confined
+   evaluation child (ADR 0003 A2–A4, S1).
+2. **Layer 2 (Portable Content Plane):** `CasStore` migration to `sha2::Sha256`;
+   `kata-content-contract`; local h2 CAS server + 100%-Rust Cloudflare R2 presigned
+   PUT/GET backend + `kata-node` local NVMe cache (ADR 0003 C1).
+3. **Layer 3 (Remote Node Session & NixOS Modules):** Ed25519 node enrollment and
+   revocation, mTLS + outbound WSS transport, durable intake journal, `CLOCK_BOOTTIME`
+   provider-side `cgroup.kill`, and `nixosModules.kata-node` (ADR 0003 S2).
+4. **Layer 4 (Model Gateway Seam):** `kata-gateway-contract`, All-Linux
+   `bin/kata-gateway`, `cloudflare/gateway/` (`GatewayDO` + Worker + AI Gateway /
+   Workers AI), and `nanocode` wired credential-free on `kata-node` (ADR 0003 S3).
+5. **Layer 5 (Isolated `kata-effects` & Repo Nix Environments):** Standalone
+   `bin/kata-effects` over RPC (removing `jj-lib`/`gix` from `kata-control` and
+   `kata-api`), substitution-only on-demand Nix realization from R2/Cachix, and
+   configurable per-profile resource ceilings (ADR 0003 X1).
+6. **Layer 6 (Post-v1):** In-kernel `overlayfs` CoW `/work` materialization and
+   O(changes) `TreeDelta` capture on `kata-node`; in-capsule `kata-harness` (ADR 0003
+   S4); optional Durable Object `ControlDO`; R2-backed `sccache` / REAPI remote build
+   cache proxy; optional direct Linux kernel capsule launcher.
+
+## Alternatives considered
+
+- **`workers-rs` (Rust → WASM) for Cloudflare Workers/DOs.** Rejected for v1. `workers-rs`
+  cannot link `tokio`, `rusqlite`, `axum`, or `reqwest`, lags native Cloudflare DO
+  SQLite / WebSocket Hibernation / streaming APIs, and copies streamed LLM/blob chunks
+  across the JS↔WASM boundary. Thin TypeScript under `cloudflare/` locked to Rust
+  `schemars` contracts is simpler and zero-copy for streaming.
+- **Keep BLAKE3 for CAS and run a Cloudflare CAS Worker.** Rejected. Hashing every
+  uploaded blob in Worker JS/WASM CPU adds a Worker to deploy, burns CPU quota, and adds
+  a third-party hash dependency; `sha2::Sha256` unlocks native R2 storage-layer
+  verification and zero-Worker presigned uploads.
+- **Maintain a kata-owned catalog of Python/Node/Rust/Go environments.** Rejected.
+  Violates `kata`'s no-guessing principle, creates an unbounded maintenance matrix, and
+  reintroduces dev/CI/agent skew.
+- **Userspace FUSE / distributed VFS (e.g. `ovnfs`, `tvix-store`) for v1 Linux nodes.**
+  Rejected for v1. Persistent NixOS nodes keep `/nix/store` warm on local NVMe at native
+  kernel speed, and Layer 6's in-kernel `overlayfs` solves `/work` CoW and O(changes)
+  diffing with zero FUSE overhead or extra host daemon attack surface.
+- **Adopt Bazel or Buck2 to build `kata` itself.** Rejected. `kata` is predominantly a
+  single-language Rust workspace with Cargo-specific tooling (`nextest`, `mutants`,
+  `deny`, musl cross-builds, git patches); Cargo + Nix remains far simpler, while users'
+  Bazel/Buck2 repos can run inside Nix-provided capsules (paired with a scoped remote
+  build cache in Layer 6).
+
+## What this refines
+
+- **ADR 0003 §3, §5, §7, §10:** Generalizes the single-topology self-hosted server
+  assumption into the three backend-neutral protocol seams; replaces local-only CAS
+  assumption with `sha2::Sha256` Content Plane (h2 CAS or Rust R2 presigned URLs);
+  resolves ADR 0003 §5's deferred Cloudflare decision via `cloudflare/gateway/`; orders
+  Remote Node Session (Layer 3) ahead of Model Gateway (Layer 4) so gateway auth and
+  revocation mirror build directly on real node identities; and elevates NixOS flake
+  modules as the primary Linux deployment path.
+- **ADR 0001 trust boundary 5 & initial profiles:** Clarifies Nix-only repository
+  environments with substitution-only (`--max-jobs 0`) realization on `kata-node`.
