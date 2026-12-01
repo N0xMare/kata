@@ -67,6 +67,18 @@ in
       description = "Outbound WebSocket URL of `kata-control`'s Remote Node Session endpoint (zero inbound ports on this host).";
     };
 
+    controlPubkeyFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/kata-node/control.ed25519.pub";
+      description = "Path to the pinned Ed25519 verifying key (`.pub`) of `kata-control`.";
+    };
+
+    mainDataDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/kata-node/planes";
+      description = "Data directory whose CAS/operational planes the capsule route resolves inputs from.";
+    };
+
     nodeName = lib.mkOption {
       type = lib.types.str;
       default = config.networking.hostName;
@@ -186,13 +198,15 @@ in
         Environment = [
           "KATA_STATE_DIR=${cfg.stateDir}"
           "KATA_CONTROL_URL=${cfg.controlUrl}"
+          "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
+          "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}"
           "KATA_NODE_NAME=${cfg.nodeName}"
           "KATA_NODE_SLOTS=${toString cfg.slots}"
           "KATA_YOUKI_BIN=${cfg.youkiPackage}/bin/youki"
           "KATA_NODE_ENV_CLOSURE=${cfg.nodeEnvPackage}"
         ];
 
-        ExecStart = "${cfg.package}/bin/kata-worker ${lib.escapeShellArgs cfg.extraArgs}";
+        ExecStart = "${cfg.package}/bin/kata-worker connect ${lib.escapeShellArgs cfg.extraArgs}";
       };
     };
   };

@@ -1,0 +1,266 @@
+//! Outbound-dialing Remote Node Session runner for `kata-worker connect`
+//! (ADR 0003 §3–§4, ADR 0005 Layer 3).
+//!
+//! Connects a standalone `kata-node` execution host outbound over WebSocket to
+//! `kata-control --node-session-listen` (requiring zero inbound firewall ports
+//! on the execution host), performs mutual Ed25519 authentication against the
+//! pinned control-plane verifying key, maintains `CLOCK_BOOTTIME` lease
+//! renewals, persists durable intake state, and runs [`crate::worker_loop`]
+//! over the admitted [`CapsuleRoute`].
+//!
+//! Containment admission (`CapsuleRoute::admit_for`) runs BEFORE dialing
+//! `kata-control`, so a host that cannot certify rootless-OCI containment on
+//! pinned `youki` refuses locally before ever consuming a connection slot.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use kata_crypto::{SigningKey, VerifyingKey};
+use kata_node_session::{HelloMode, NodeIntakeJournal, NodeSessionClientConfig, RemoteNodeClient};
+use kata_transport::WorkerSideTransport;
+use tracing::{error, info, warn};
+
+use crate::capsule_route::CapsuleRoute;
+use crate::owner_home::KataLoginsDir;
+use crate::worker_loop::worker_loop;
+
+/// Configuration for `kata-worker connect` dialing `kata-control` outbound.
+#[derive(Debug, Clone)]
+pub struct RemoteNodeConnectConfig {
+    /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
+    pub control_url: String,
+    /// Pinned Ed25519 verifying key of `kata-control`.
+    pub control_public_key: VerifyingKey,
+    /// Owner-only Ed25519 signing seed file for this node (`node.ed25519.key`).
+    pub node_key_file: PathBuf,
+    /// Owner-only state directory holding `intake_journal.db` and `incarnation`.
+    pub state_dir: PathBuf,
+    /// Control/shared data directory whose `cas.db`/`operational.db` planes the
+    /// capsule route resolves inputs from and publishes outputs into.
+    pub main_data_dir: PathBuf,
+    /// Concurrent stage execution slots advertised to `kata-control`.
+    pub slots: u32,
+    /// Heartbeat cadence emitted over the WebSocket session.
+    pub heartbeat_period: Duration,
+    /// Kata logins directory for `credential.source = "kata_login"` turns.
+    pub logins_dir: KataLoginsDir,
+}
+
+/// Load an existing owner-only Ed25519 node signing key or generate a new one
+/// (writing `0600` seed hex and sibling `.pub` verifying key hex).
+pub fn load_or_create_node_key(key_path: &Path) -> Result<SigningKey> {
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create node key directory {}", parent.display()))?;
+    }
+    let signing_key = if key_path.exists() {
+        let raw = std::fs::read_to_string(key_path)
+            .with_context(|| format!("read node key {}", key_path.display()))?;
+        let seed_bytes = hex::decode(raw.trim())
+            .with_context(|| format!("decode hex seed in {}", key_path.display()))?;
+        let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "node key {} must be 32 bytes (64 hex chars)",
+                key_path.display()
+            )
+        })?;
+        SigningKey::from_seed(seed)
+    } else {
+        let entropy = kata_crypto::generate_shared_secret();
+        let digest = kata_crypto::blake3_bytes(entropy.as_bytes());
+        let seed: [u8; 32] = digest
+            .as_bytes()
+            .try_into()
+            .expect("blake3 digest is 32 bytes");
+        let sk = SigningKey::from_seed(seed);
+        std::fs::write(key_path, format!("{}\n", hex::encode(sk.to_bytes())))
+            .with_context(|| format!("write node key {}", key_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", key_path.display()))?;
+        }
+        sk
+    };
+    let pub_path = key_path.with_extension("pub");
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    std::fs::write(&pub_path, format!("{pub_hex}\n"))
+        .with_context(|| format!("write node pubkey {}", pub_path.display()))?;
+    Ok(signing_key)
+}
+
+/// Parse an Ed25519 verifying key either from a 64-char hex string or a `.pub` file path.
+pub fn parse_verifying_key_or_file(raw: &str) -> Result<VerifyingKey> {
+    let trimmed = raw.trim();
+    let hex_str = if Path::new(trimmed).is_file() {
+        std::fs::read_to_string(trimmed)
+            .with_context(|| format!("read public key file {trimmed}"))?
+    } else {
+        trimmed.to_owned()
+    };
+    let bytes = hex::decode(hex_str.trim()).context("decode Ed25519 verifying key hex")?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 verifying key must be 32 bytes (64 hex chars)"))?;
+    VerifyingKey::from_bytes(arr).map_err(|err| anyhow::anyhow!("invalid Ed25519 key: {err}"))
+}
+
+/// Durably advance the node's monotonic incarnation counter inside `state_dir`.
+fn next_durable_incarnation(state_dir: &Path) -> Result<(u64, u64)> {
+    std::fs::create_dir_all(state_dir)
+        .with_context(|| format!("create node state dir {}", state_dir.display()))?;
+    let path = state_dir.join("incarnation.txt");
+    let prev: u64 = if path.exists() {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?
+            .trim()
+            .parse()
+            .with_context(|| format!("parse incarnation in {}", path.display()))?
+    } else {
+        0
+    };
+    let next = prev.saturating_add(1);
+    let tmp = state_dir.join("incarnation.txt.tmp");
+    {
+        use std::io::Write as _;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        writeln!(f, "{next}")?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("commit incarnation {}", path.display()))?;
+    Ok((1, next))
+}
+
+/// Blocking entry point for `kata-worker connect`.
+pub fn run_remote_node_daemon(cfg: RemoteNodeConnectConfig) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new().context("failed to build tokio runtime")?;
+    rt.block_on(remote_node_loop(cfg))
+}
+
+/// Async body of `kata-worker connect`: certify rootless-OCI containment BEFORE
+/// dialing, authenticate mutually with `kata-control`, and drive `worker_loop`.
+pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
+    kata_types::node_profile::mark_node_installed();
+    crate::sandbox_posture::log_containment_posture_once();
+
+    // Sweep stale provider cgroup subtrees BEFORE dialing so `subtree_clean` is
+    // honestly observed and attested in `NodeHello`.
+    let swept = crate::provider_supervisor::sweep_stale_provider_cgroups(
+        crate::sandbox_bounds::cgroup_delegation(),
+    );
+    if !swept.is_empty() {
+        warn!(
+            count = swept.len(),
+            cgroups = ?swept,
+            "swept stale provider cgroup subtrees before remote-node Hello"
+        );
+    }
+
+    // Fail closed BEFORE dialing if this host cannot certify rootless OCI on pinned youki.
+    let capsule_route = CapsuleRoute::admit_for(&cfg.main_data_dir, cfg.logins_dir)?;
+    info!(
+        route = %capsule_route.describe(),
+        "rootless OCI prerequisite certified; dialing kata-control outbound"
+    );
+
+    let executor_term = crate::executor_term::node_executor_term()
+        .context("derive build executor term for remote node")?;
+    let executor_term_hex = hex::encode(executor_term.digest().as_bytes());
+
+    let node_signing_key = load_or_create_node_key(&cfg.node_key_file)?;
+    let (generation, incarnation) = next_durable_incarnation(&cfg.state_dir)?;
+    let intake_journal = NodeIntakeJournal::open(cfg.state_dir.join("intake_journal.db"))
+        .map_err(|err| anyhow::anyhow!("open node intake journal: {err}"))?;
+    let prior_intake = intake_journal
+        .snapshot()
+        .map_err(|err| anyhow::anyhow!("read node intake journal snapshot: {err}"))?;
+
+    let session_cfg = NodeSessionClientConfig {
+        control_ws_url: cfg.control_url.clone(),
+        node_signing_key,
+        pinned_control_key: cfg.control_public_key,
+        generation,
+        incarnation,
+        release: env!("CARGO_PKG_VERSION").to_owned(),
+        executor_term_hex,
+        containment_certified: true,
+        subtree_clean: true,
+        slots: cfg.slots.max(1),
+        prior_intake,
+        mode: HelloMode::Hello,
+    };
+
+    let client = RemoteNodeClient::connect(session_cfg)
+        .await
+        .map_err(|err| anyhow::anyhow!("connect to kata-control {}: {err}", cfg.control_url))?;
+    let welcome = client.welcome().payload.clone();
+    eprintln!(
+        "KATA_WORKER_CONNECTED={}:{}",
+        welcome.node_id, welcome.node_name
+    );
+    info!(
+        node_id = %welcome.node_id,
+        node_name = %welcome.node_name,
+        incarnation = welcome.incarnation,
+        lease_ttl_ms = welcome.lease_ttl_ms,
+        settled_attempts = welcome.settled_attempts.len(),
+        "mutually authenticated with kata-control over outbound WebSocket"
+    );
+
+    let transport: Arc<dyn WorkerSideTransport> = Arc::new(client);
+    let loop_transport = Arc::clone(&transport);
+    let heartbeat_period = cfg.heartbeat_period;
+    let loop_handle = tokio::spawn(async move {
+        if let Err(err) = worker_loop(
+            loop_transport,
+            capsule_route,
+            heartbeat_period,
+            (None, None),
+        )
+        .await
+        {
+            error!("remote worker loop exited with error: {err}");
+        }
+    });
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        let mut sigint =
+            signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
+        tokio::select! {
+            _ = loop_handle => {
+                info!("remote worker loop exited");
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM; remote worker exiting");
+                transport.shutdown().await.ok();
+            }
+            _ = sigint.recv() => {
+                info!("received SIGINT; remote worker exiting");
+                transport.shutdown().await.ok();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = loop_handle => {
+                info!("remote worker loop exited");
+            }
+            _ = tokio::signal::ctrl_c() => {
+                info!("received shutdown signal; remote worker exiting");
+                transport.shutdown().await.ok();
+            }
+        }
+    }
+
+    Ok(())
+}

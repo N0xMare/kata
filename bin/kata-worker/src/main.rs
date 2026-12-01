@@ -89,6 +89,38 @@ enum Command {
         )]
         capability: Vec<WorkerResource>,
     },
+    /// Generate an owner-only Ed25519 node identity keypair (`node.ed25519.key`
+    /// and `node.ed25519.pub`) in `out_dir` and print the lowercase hex verifying key.
+    Keygen {
+        /// Directory in which to create `node.ed25519.key` (0600) and `node.ed25519.pub`.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Connect outbound over WebSocket to `kata-control --node-session-listen`
+    /// (zero inbound ports on this host; certifies rootless OCI before dialing).
+    Connect {
+        /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
+        #[arg(long, env = "KATA_CONTROL_URL")]
+        control_url: String,
+        /// Pinned Ed25519 verifying key of `kata-control` (64 hex chars or `.pub` path).
+        #[arg(long, env = "KATA_CONTROL_PUBKEY")]
+        control_pubkey: String,
+        /// Owner-only state directory holding `node.ed25519.key`, `intake_journal.db`, and `incarnation.txt`.
+        #[arg(long, env = "KATA_STATE_DIR")]
+        state_dir: PathBuf,
+        /// Optional path to the node's Ed25519 key file (defaults to `<state_dir>/node.ed25519.key`).
+        #[arg(long, env = "KATA_NODE_KEY_FILE")]
+        node_key_file: Option<PathBuf>,
+        /// Main/shared data directory whose `cas.db`/`operational.db` planes the capsule route uses.
+        #[arg(long, env = "KATA_MAIN_DATA_DIR")]
+        main_data_dir: PathBuf,
+        /// Concurrent stage execution slots advertised to `kata-control`.
+        #[arg(long, env = "KATA_NODE_SLOTS", default_value_t = 2)]
+        slots: u32,
+        /// Heartbeat period in milliseconds sent over the WebSocket session.
+        #[arg(long, default_value_t = 1000)]
+        heartbeat_ms: u64,
+    },
     /// Print the binary version and exit.
     Version,
 }
@@ -114,6 +146,36 @@ fn main() -> Result<()> {
         } => {
             let secret = kata_worker::daemon::load_local_enrollment_secret(&secret_file)?;
             kata_worker::daemon::provision_worker(main, secret, out, capability, main_data_dir)
+        }
+        Command::Keygen { out_dir } => {
+            let key_path = out_dir.join("node.ed25519.key");
+            let sk = kata_worker::remote_node::load_or_create_node_key(&key_path)?;
+            println!("{}", hex::encode(sk.verifying_key().to_bytes()));
+            Ok(())
+        }
+        Command::Connect {
+            control_url,
+            control_pubkey,
+            state_dir,
+            node_key_file,
+            main_data_dir,
+            slots,
+            heartbeat_ms,
+        } => {
+            let control_public_key =
+                kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
+            let key_path = node_key_file.unwrap_or_else(|| state_dir.join("node.ed25519.key"));
+            let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
+                control_url,
+                control_public_key,
+                node_key_file: key_path,
+                state_dir,
+                main_data_dir,
+                slots,
+                heartbeat_period: std::time::Duration::from_millis(heartbeat_ms.max(100)),
+                logins_dir: kata_worker::owner_home::KataLoginsDir::resolve(),
+            };
+            kata_worker::remote_node::run_remote_node_daemon(cfg)
         }
         Command::Version => {
             println!("kata-worker {}", env!("CARGO_PKG_VERSION"));

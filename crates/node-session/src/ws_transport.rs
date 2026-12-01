@@ -96,6 +96,8 @@ pub struct PriorOpenAttempt {
 pub struct ConnectedNodeSession {
     /// Admitted node record after committing `(generation, incarnation)`.
     pub node: AdmittedNode,
+    /// Executor term digest attested in the node's signed `NodeHello`.
+    pub executor_term_hex: String,
     /// Settled verdicts for any open attempts from the node's prior incarnation.
     pub settled_attempts: Vec<SettledAttempt>,
     /// Main-side transport implementing [`WorkerTransport`].
@@ -411,6 +413,7 @@ impl RemoteNodeSessionServer {
 
                 Ok(ConnectedNodeSession {
                     node,
+                    executor_term_hex: hello.payload.executor_term_hex,
                     settled_attempts,
                     transport,
                 })

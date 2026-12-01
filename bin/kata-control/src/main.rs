@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -37,19 +37,26 @@ use kata_core::ledger::InFlightLedger;
 use kata_core::operational::OperationalDb;
 use kata_core::store::{SqliteNativeMemoryStore, SqliteWorkflowStore};
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
-use kata_crypto::SigningKey;
+use kata_crypto::{SigningKey, VerifyingKey};
 use kata_effects_contract::{ExecutionWorkspaceProvider, Forge};
 use kata_effects_rpc::{EffectsEndpoint, RemoteEffectsClient};
 use kata_eval_child::EvalChildProgram;
 use kata_gateway::GatewayControlClient;
-use kata_node_session::{ControlSessionConfig, NodeRegistry, RemoteNodeSessionServer};
+use kata_node_session::{ControlSessionConfig, JoinToken, NodeRegistry, RemoteNodeSessionServer};
 use kata_program::library::WorkflowLibrary;
+use kata_transport::WorkerTransport;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::supervisor::WorkerPoolSupervisor;
+use kata_types::containment_claim::ClaimedContainment;
 use kata_types::deployment_facts::DeploymentFacts;
+use kata_types::identity::{WorkerEffectDomain, WorkerMembraneId};
+use kata_types::primitives::ContentHash;
 use kata_workflow::delivery_service::DeliveryService;
 use kata_workflow::dispatcher::Dispatcher;
 use kata_workflow::execution_lifecycle::ExecutionLifecycleFace;
+use kata_workflow::reactor::ResultReactor;
+use smol_str::SmolStr;
+use ulid::Ulid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,6 +127,66 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Manage remote execution nodes in `<node.data_dir>/node_registry.db`.
+    Node {
+        #[command(subcommand)]
+        action: NodeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NodeCommand {
+    /// Mint a single-use enrollment token (`JoinToken` JSON on stdout).
+    TokenCreate {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Optional path to the control signing key (defaults to `<node.data_dir>/control.ed25519.key`).
+        #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
+        control_key_file: Option<PathBuf>,
+        /// Unique operator-chosen node name.
+        #[arg(long)]
+        name: String,
+        /// Concurrent execution slots granted to this node.
+        #[arg(long, default_value_t = 2)]
+        slots: u32,
+        /// Token lifetime in seconds (0 uses default 900s).
+        #[arg(long, default_value_t = 900)]
+        ttl_secs: u64,
+        /// Optional gateway URL embedded in the join token.
+        #[arg(long)]
+        gateway_url: Option<String>,
+        /// Optional path to write the `JoinToken` JSON (0600) instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Consume a single-use `JoinToken` file and admit a node's Ed25519 public key.
+    Admit {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Path to the `JoinToken` JSON file produced by `node token-create`.
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Node's 64-char hex Ed25519 verifying key (or path to a `.pub` file).
+        #[arg(long)]
+        pubkey: String,
+    },
+    /// List all admitted and revoked nodes in `node_registry.db` as JSON.
+    List {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Durably revoke an admitted node by name (`node_revoked` takes effect immediately).
+    Revoke {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Node name to revoke.
+        #[arg(long)]
+        name: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -181,7 +248,143 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", hex::encode(signing_key.verifying_key().to_bytes()));
             Ok(())
         }
+        Command::Node { action } => run_node_command(action),
     }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn decode_verifying_key_arg(raw: &str) -> Result<VerifyingKey> {
+    let trimmed = raw.trim();
+    let hex_str = if Path::new(trimmed).is_file() {
+        std::fs::read_to_string(trimmed)
+            .with_context(|| format!("read public key file {trimmed}"))?
+    } else {
+        trimmed.to_owned()
+    };
+    let bytes = hex::decode(hex_str.trim()).context("decode Ed25519 verifying key hex")?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 verifying key must be 32 bytes (64 hex chars)"))?;
+    VerifyingKey::from_bytes(arr).map_err(|err| anyhow::anyhow!("invalid Ed25519 key: {err}"))
+}
+
+fn open_node_registry_for_config(config_path: &Path) -> Result<(PathBuf, NodeRegistry)> {
+    let manager = ConfigManager::load(config_path)
+        .with_context(|| format!("load config {}", config_path.display()))?;
+    let data_dir = manager.get().node.data_dir.clone();
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let registry = NodeRegistry::open(data_dir.join("node_registry.db"))
+        .map_err(|err| anyhow::anyhow!("open node_registry.db: {err}"))?;
+    Ok((data_dir, registry))
+}
+
+fn run_node_command(action: NodeCommand) -> Result<()> {
+    match action {
+        NodeCommand::TokenCreate {
+            config,
+            control_key_file,
+            name,
+            slots,
+            ttl_secs,
+            gateway_url,
+            out,
+        } => {
+            let (data_dir, registry) = open_node_registry_for_config(&config)?;
+            let key_path = control_key_file.unwrap_or_else(|| data_dir.join("control.ed25519.key"));
+            let control_key = load_or_create_control_key(&key_path)?;
+            let token = registry
+                .create_join_token(
+                    &name,
+                    slots,
+                    &control_key.verifying_key(),
+                    None,
+                    gateway_url,
+                    unix_now_secs(),
+                    ttl_secs,
+                )
+                .map_err(|err| anyhow::anyhow!("create join token: {err}"))?;
+            let json = serde_json::to_string_pretty(&token).context("serialize JoinToken")?;
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, format!("{json}\n"))
+                    .with_context(|| format!("write join token {}", out_path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("chmod 0600 {}", out_path.display()))?;
+                }
+            } else {
+                println!("{json}");
+            }
+            Ok(())
+        }
+        NodeCommand::Admit {
+            config,
+            token_file,
+            pubkey,
+        } => {
+            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let token_raw = std::fs::read_to_string(&token_file)
+                .with_context(|| format!("read join token {}", token_file.display()))?;
+            let token: JoinToken = serde_json::from_str(&token_raw)
+                .with_context(|| format!("parse JoinToken {}", token_file.display()))?;
+            let node_key = decode_verifying_key_arg(&pubkey)?;
+            let admitted = registry
+                .admit_node(
+                    &token.token_id,
+                    &token.secret_hex,
+                    &node_key,
+                    unix_now_secs(),
+                )
+                .map_err(|err| anyhow::anyhow!("admit node: {err}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&admitted).context("serialize AdmittedNode")?
+            );
+            Ok(())
+        }
+        NodeCommand::List { config } => {
+            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let nodes = registry
+                .list_nodes()
+                .map_err(|err| anyhow::anyhow!("list nodes: {err}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&nodes).context("serialize node list")?
+            );
+            Ok(())
+        }
+        NodeCommand::Revoke { config, name } => {
+            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let record = registry
+                .revoke_node(&name, unix_now_secs())
+                .map_err(|err| anyhow::anyhow!("revoke node {name:?}: {err}"))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&record).context("serialize RevocationRecord")?
+            );
+            Ok(())
+        }
+    }
+}
+
+fn parse_or_hash_executor_term(term_hex: &str) -> ContentHash {
+    if let Ok(bytes) = hex::decode(term_hex.trim())
+        && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+    {
+        return ContentHash::new(arr);
+    }
+    let digest = blake3::hash(term_hex.as_bytes());
+    ContentHash::new(*digest.as_bytes())
 }
 
 struct ServeOpts {
@@ -385,7 +588,21 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         None
     };
 
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            Arc::clone(&supervisor),
+            Arc::clone(&heartbeat),
+            Arc::clone(&ledger),
+        )
+        .with_execution_lifecycle(execution_lifecycle.clone())
+        .with_send_timeout(Duration::from_millis(cfg.workers.dispatch_deadline_ms))
+        .with_max_concurrent_dispatches(cfg.runtime.max_concurrent_dispatches),
+    );
+
     // 4. Optional Remote Node Session WebSocket listener (outbound-dialing `kata-node`s).
+    // Each authenticated node is registered into the live `WorkerPoolSupervisor` and
+    // driven by a `ResultReactor` so heartbeats, checkpoints, and stage results route
+    // directly into `Dispatcher` / `WorkflowExecutor`.
     let node_session_task = if let Some(listen) = opts.node_session_listen.as_deref() {
         let registry = Arc::new(
             NodeRegistry::open(cfg.node.data_dir.join("node_registry.db"))
@@ -410,15 +627,60 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         let ws_addr = node_server.local_addr();
         eprintln!("KATA_NODE_SESSION_LISTENING={ws_addr}");
         tracing::info!(%ws_addr, "kata-control node-session WebSocket listener active");
+        let accept_supervisor = Arc::clone(&supervisor);
+        let accept_dispatcher = Arc::clone(&dispatcher);
+        let accept_heartbeat = Arc::clone(&heartbeat);
+        let source_main_id = cfg.node.id.clone();
         Some(tokio::spawn(async move {
             loop {
                 match node_server.accept_one().await {
                     Ok(connected) => {
-                        tracing::info!(
-                            node_id = %connected.node.node_id,
-                            node_name = %connected.node.node_name,
-                            "remote kata-node authenticated"
+                        let node_id = connected.node.node_id.clone();
+                        let node_name = connected.node.node_name.clone();
+                        let worker_id = SmolStr::new(format!("remote:{node_name}:{node_id}"));
+                        let enrollment =
+                            Ulid::from_string(&node_id).unwrap_or_else(|_| Ulid::new());
+                        let domain = WorkerEffectDomain {
+                            source_main: source_main_id.clone(),
+                            membrane: WorkerMembraneId(enrollment),
+                            enrollment,
+                        };
+                        let executor_term =
+                            parse_or_hash_executor_term(&connected.executor_term_hex);
+                        let containment = ClaimedContainment::Available {
+                            evidence: format!(
+                                "remote node {node_name} ({node_id}) attested certified rootless-OCI containment in signed NodeHello"
+                            ),
+                        };
+                        let transport: Arc<dyn WorkerTransport> = connected.transport;
+                        let _recovery_peer = accept_supervisor.register_worker_with_effect_domain(
+                            worker_id.clone(),
+                            Arc::clone(&transport),
+                            vec!["agent:shell".to_owned()],
+                            containment,
+                            executor_term,
+                            domain,
                         );
+                        eprintln!("KATA_NODE_CONNECTED={node_id}:{node_name}");
+                        tracing::info!(
+                            %worker_id,
+                            %node_id,
+                            %node_name,
+                            "remote kata-node authenticated and registered in worker pool"
+                        );
+                        let reactor = ResultReactor::new(
+                            worker_id.clone(),
+                            transport,
+                            Arc::clone(&accept_dispatcher),
+                            Arc::clone(&accept_heartbeat),
+                        );
+                        let reactor_supervisor = Arc::clone(&accept_supervisor);
+                        tokio::spawn(async move {
+                            reactor.run().await;
+                            reactor_supervisor.unregister_worker(worker_id.as_str());
+                            eprintln!("KATA_NODE_DISCONNECTED={node_id}");
+                            tracing::info!(%worker_id, %node_id, "remote kata-node unregistered");
+                        });
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "remote kata-node handshake rejected");
@@ -429,17 +691,6 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     } else {
         None
     };
-
-    let dispatcher = Arc::new(
-        Dispatcher::new(
-            Arc::clone(&supervisor),
-            Arc::clone(&heartbeat),
-            Arc::clone(&ledger),
-        )
-        .with_execution_lifecycle(execution_lifecycle.clone())
-        .with_send_timeout(Duration::from_millis(cfg.workers.dispatch_deadline_ms))
-        .with_max_concurrent_dispatches(cfg.runtime.max_concurrent_dispatches),
-    );
 
     let delivery_service = Arc::new(DeliveryService::new(
         Arc::clone(execution_lifecycle.db()),

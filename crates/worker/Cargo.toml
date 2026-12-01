@@ -14,6 +14,8 @@ test-support = ["kata-agent-nanocode/test-support"]
 [dependencies]
 tempfile.workspace = true
 kata-types.workspace = true
+kata-crypto.workspace = true
+kata-node-session.workspace = true
 kata-transport = { path = "../transport" }
 kata-agent = { path = "../agent" }
 # The embedded nanocode harness: the production registry (`adapter_registry`)

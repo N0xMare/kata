@@ -375,3 +375,314 @@ async fn all_four_shipped_daemons_boot_authenticate_and_serve_end_to_end() {
     gw_guard.shutdown().await;
     effects_guard.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
+    use kata_crypto::{SigningKey, VerifyingKey};
+    use kata_node_session::{HelloMode, NodeSessionClientConfig, RemoteNodeClient};
+    use kata_transport::WorkerSideTransport as _;
+    use kata_transport::types::{HeartbeatPayload, WorkerMessage};
+
+    let control_bin = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
+    let worker_bin = sibling_bin("kata-worker");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let control_data = dir.path().join("control-data");
+    let node_state = dir.path().join("node-state");
+    std::fs::create_dir_all(&control_data).unwrap();
+    std::fs::create_dir_all(&node_state).unwrap();
+
+    let cfg_path = dir.path().join("kata-control.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[node]\nid = \"control-node-e2e\"\ndata_dir = {:?}\n\n\
+             [workers]\n\
+             transports = [{{ type = \"supervised_node\" }}]\n\
+             dispatch_deadline_ms = 5000\n\
+             heartbeat_interval_ms = 2500\n\
+             heartbeat_grace_ms = 10000\n\
+             max_workers = 4\n\n\
+             [api]\nbind = \"127.0.0.1:0\"\n\
+             [api.auth]\ntype = \"disabled\"\n",
+            control_data.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    // 1. Generate Ed25519 keypairs for both `kata-control` and `kata-worker`.
+    let ctrl_kg = StdCommand::new(&control_bin)
+        .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+        .output()
+        .expect("run kata-control keygen");
+    assert!(
+        ctrl_kg.status.success(),
+        "kata-control keygen failed: {}",
+        String::from_utf8_lossy(&ctrl_kg.stderr)
+    );
+    let ctrl_pub_hex = String::from_utf8(ctrl_kg.stdout).unwrap().trim().to_owned();
+    let ctrl_pub_bytes: [u8; 32] = hex::decode(&ctrl_pub_hex).unwrap().try_into().unwrap();
+    let pinned_control_key = VerifyingKey::from_bytes(ctrl_pub_bytes).unwrap();
+
+    let worker_kg = StdCommand::new(&worker_bin)
+        .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+        .output()
+        .expect("run kata-worker keygen");
+    assert!(
+        worker_kg.status.success(),
+        "kata-worker keygen failed: {}",
+        String::from_utf8_lossy(&worker_kg.stderr)
+    );
+    let node_pub_hex = String::from_utf8(worker_kg.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let node_seed_hex = std::fs::read_to_string(node_state.join("node.ed25519.key")).unwrap();
+    let node_seed: [u8; 32] = hex::decode(node_seed_hex.trim())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let node_signing_key = SigningKey::from_seed(node_seed);
+
+    // 2. Mint a single-use JoinToken and admit the node via `kata-control node`.
+    let token_path = dir.path().join("join-token.json");
+    let tok_out = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "token-create",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "node-alpha",
+            "--slots",
+            "4",
+            "--out",
+            token_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kata-control node token-create");
+    assert!(
+        tok_out.status.success(),
+        "token-create failed: {}",
+        String::from_utf8_lossy(&tok_out.stderr)
+    );
+
+    let admit_out = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "admit",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--pubkey",
+            &node_pub_hex,
+        ])
+        .output()
+        .expect("run kata-control node admit");
+    assert!(
+        admit_out.status.success(),
+        "node admit failed: {}",
+        String::from_utf8_lossy(&admit_out.stderr)
+    );
+    let admitted: serde_json::Value = serde_json::from_slice(&admit_out.stdout).unwrap();
+    let node_id = admitted["node_id"].as_str().unwrap().to_owned();
+    assert_eq!(admitted["node_name"], "node-alpha");
+    assert_eq!(admitted["state"], "admitted");
+
+    // Replaying the single-use join token must be refused.
+    let replay_out = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "admit",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--pubkey",
+            &node_pub_hex,
+        ])
+        .output()
+        .expect("run replay kata-control node admit");
+    assert!(
+        !replay_out.status.success(),
+        "replayed single-use join token must fail"
+    );
+
+    let list_out = StdCommand::new(&control_bin)
+        .args(["node", "list", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run kata-control node list");
+    assert!(list_out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    // 3. Prove `kata-worker connect` fails closed BEFORE dialing when no OCI provider is declared.
+    let uncertified = StdCommand::new(&worker_bin)
+        .env_remove("KATA_EXTERNAL_PROVIDER_STORE")
+        .env_remove("KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS")
+        .env_remove("KATA_EXTERNAL_EXECUTION_PROVIDER")
+        .args([
+            "connect",
+            "--control-url",
+            "ws://127.0.0.1:1",
+            "--control-pubkey",
+            &ctrl_pub_hex,
+            "--state-dir",
+            node_state.to_str().unwrap(),
+            "--main-data-dir",
+            control_data.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kata-worker connect without OCI provider");
+    assert!(
+        !uncertified.status.success(),
+        "kata-worker connect must refuse before dialing when no OCI provider is declared"
+    );
+    let uncertified_stderr = String::from_utf8_lossy(&uncertified.stderr);
+    assert!(
+        uncertified_stderr.contains("oci_provider_undeclared"),
+        "expected oci_provider_undeclared, got: {uncertified_stderr}"
+    );
+
+    // 4. Start `kata-control serve --node-session-listen 127.0.0.1:0`.
+    let mut control_child = Command::new(&control_bin)
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--node-session-listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-control");
+    let mut control_lines = BufReader::new(control_child.stderr.take().unwrap()).lines();
+    let control_guard = ChildGuard::new(control_child);
+
+    let ws_addr = wait_for_stderr_prefix(
+        &mut control_lines,
+        "KATA_NODE_SESSION_LISTENING=",
+        "kata-control",
+    )
+    .await;
+    let api_addr = wait_for_stderr_prefix(
+        &mut control_lines,
+        "KATA_CONTROL_LISTENING=",
+        "kata-control",
+    )
+    .await;
+
+    let kata_client = KataClient::new(format!("http://{api_addr}")).expect("KataClient");
+    let before = kata_client
+        .list_workers()
+        .await
+        .expect("list_workers before");
+    assert_eq!(before.len(), 0);
+
+    // 5. Dial `kata-control` outbound as the admitted node over WebSocket.
+    let client = RemoteNodeClient::connect(NodeSessionClientConfig {
+        control_ws_url: format!("ws://{ws_addr}"),
+        node_signing_key: node_signing_key.clone(),
+        pinned_control_key,
+        generation: 1,
+        incarnation: 1,
+        release: env!("CARGO_PKG_VERSION").to_owned(),
+        executor_term_hex: "aa".repeat(32),
+        containment_certified: true,
+        subtree_clean: true,
+        slots: 4,
+        prior_intake: Vec::new(),
+        mode: HelloMode::Hello,
+    })
+    .await
+    .expect("admitted node must connect over outbound WebSocket");
+    assert_eq!(client.welcome().payload.node_id, node_id);
+    assert_eq!(client.welcome().payload.node_name, "node-alpha");
+
+    let connected_banner =
+        wait_for_stderr_prefix(&mut control_lines, "KATA_NODE_CONNECTED=", "kata-control").await;
+    assert_eq!(connected_banner, format!("{node_id}:node-alpha"));
+
+    // Send a live heartbeat through the WebSocket session to prove `ResultReactor` is wired.
+    client
+        .send_result(WorkerMessage::Heartbeat(HeartbeatPayload {
+            active_stages: 0,
+            cpu_utilization: 0.0,
+            memory_bytes: 0,
+            monotonic_nanos: 1,
+        }))
+        .await
+        .expect("send Heartbeat over RemoteNodeClient");
+
+    // Verify `GET /api/v1/workers` now reflects the live remote node.
+    let during = kata_client
+        .list_workers()
+        .await
+        .expect("list_workers during");
+    assert_eq!(during.len(), 1, "expected 1 live remote worker: {during:?}");
+    assert_eq!(during[0].id, format!("remote:node-alpha:{node_id}"));
+    assert_eq!(during[0].transport, "remote_ws");
+    assert!(during[0].alive);
+
+    // 6. Revoke the node via `kata-control node revoke`, close session, verify unregister + refusal.
+    let revoke_out = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "revoke",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "node-alpha",
+        ])
+        .output()
+        .expect("run kata-control node revoke");
+    assert!(
+        revoke_out.status.success(),
+        "node revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+    let rev: serde_json::Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
+    assert_eq!(rev["node_id"], node_id);
+    assert_eq!(rev["outcome"], "committed_pending_mirror");
+
+    client.shutdown().await.expect("shutdown remote client");
+    let disconnected = wait_for_stderr_prefix(
+        &mut control_lines,
+        "KATA_NODE_DISCONNECTED=",
+        "kata-control",
+    )
+    .await;
+    assert_eq!(disconnected, node_id);
+
+    let after = kata_client
+        .list_workers()
+        .await
+        .expect("list_workers after");
+    assert_eq!(after.len(), 0);
+
+    // Any reconnect attempt by the revoked node is refused immediately with `node_revoked`.
+    let reconnect_err = RemoteNodeClient::connect(NodeSessionClientConfig {
+        control_ws_url: format!("ws://{ws_addr}"),
+        node_signing_key,
+        pinned_control_key,
+        generation: 1,
+        incarnation: 2,
+        release: env!("CARGO_PKG_VERSION").to_owned(),
+        executor_term_hex: "aa".repeat(32),
+        containment_certified: true,
+        subtree_clean: true,
+        slots: 4,
+        prior_intake: Vec::new(),
+        mode: HelloMode::Hello,
+    })
+    .await
+    .expect_err("revoked node must be refused on reconnect");
+    assert!(
+        reconnect_err.to_string().contains("node_revoked"),
+        "expected node_revoked, got: {reconnect_err}"
+    );
+
+    control_guard.shutdown().await;
+}

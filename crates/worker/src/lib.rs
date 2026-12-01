@@ -107,6 +107,8 @@ pub mod provider_store;
 /// production install site of the kata seccomp floor on a workload.
 pub mod provider_supervisor;
 mod recovery;
+/// Outbound-dialing Remote Node Session runner for `kata-worker connect`.
+pub mod remote_node;
 /// The RESULT half of the capsule plane: `/out` on
 /// disk becomes a content-addressed tree artifact the main can adopt.
 pub mod result_publication;

@@ -30,8 +30,9 @@ kata-worker = { path = "../../crates/worker" }
 kata-code-mode-host.workspace = true
 kata-types.workspace = true
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
