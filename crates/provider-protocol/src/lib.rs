@@ -128,17 +128,18 @@ pub struct CertificateVersion(pub u16);
 /// The assignment carries no program, argv, environment or working directory of
 /// its own: the stage's are `process.args`, `process.env` and `process.cwd` inside
 /// `OciBundlePlan::config_json`, and the binary the provider executes is the
-/// plan's pinned runtime. Version 9 removed those four fields, so a version-8 peer
-/// is refused at the handshake by its number rather than surfacing as an
-/// undecodable frame.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(9);
+/// plan's pinned runtime. Version 9 removed those four fields; version 10 added
+/// `AssignStage::lease_until_boottime_ns` and `SupervisorFrame::LeaseUntil`
+/// (ADR 0003 §4), so an older peer is refused at the handshake by its number
+/// rather than surfacing as an undecodable frame.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(10);
 
 /// The highest protocol this build can speak.
 ///
 /// A peer above this is refused as [`ProviderRefusal::ProtocolTooNew`], whose
 /// operator recourse is the OPPOSITE of
 /// [`ProviderRefusal::ProtocolTooOld`]'s — upgrade the MAIN, not the provider.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(9);
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(10);
 
 /// The certificate vocabulary this build understands.
 ///
@@ -413,10 +414,24 @@ where
 /// and a payload that refuses a field this build does not know.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "frame", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SupervisorFrame {
-    /// Start the container the frame's plan describes. The only supervisor
-    /// frame.
+    /// Start the container the frame's plan describes.
     Assign(AssignStage),
+    /// Advance the in-flight container's `CLOCK_BOOTTIME` lease deadline `D`
+    /// (ADR 0003 §4). If `CLOCK_BOOTTIME` reaches `D` before another renewal
+    /// arrives, the provider tears the container down via `cgroup.kill`
+    /// independently of the node process.
+    LeaseUntil(LeaseUntilFrame),
+}
+
+/// Monotonic `CLOCK_BOOTTIME` lease deadline update sent from the node
+/// supervisor to the provider while an assignment is running (ADR 0003 §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseUntilFrame {
+    /// New host `CLOCK_BOOTTIME` deadline `D = t_send + L` in nanoseconds.
+    pub lease_until_boottime_ns: u64,
 }
 
 /// Everything the PROVIDER sends.
@@ -523,6 +538,13 @@ pub struct AssignStage {
     /// expected to — the field's presence is not a claim that bytes were
     /// captured, only a place they would land.
     pub capture: CaptureSpec,
+    /// Optional host `CLOCK_BOOTTIME` lease deadline `D` in nanoseconds
+    /// (ADR 0003 §4). When `Some(deadline)`, the provider refuses the
+    /// assignment before `youki run` if `CLOCK_BOOTTIME >= deadline`, and
+    /// kills the running container via `cgroup.kill` if `CLOCK_BOOTTIME`
+    /// reaches the latest granted deadline without a [`SupervisorFrame::LeaseUntil`]
+    /// extension.
+    pub lease_until_boottime_ns: Option<u64>,
 }
 
 /// A rootless OCI container kata has ALREADY DESCRIBED, as the bytes a provider
@@ -2379,9 +2401,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             fields,
-            vec!["assignment_id", "capture", "plan", "protocol_version"],
-            "the assignment's field set: the plan, the spool and the two identifiers, and no \
-             command of its own"
+            vec![
+                "assignment_id",
+                "capture",
+                "lease_until_boottime_ns",
+                "plan",
+                "protocol_version",
+            ],
+            "the assignment's field set: the plan, the spool, the optional boottime lease \
+             deadline and the two identifiers, and no command of its own"
         );
         assert_eq!(
             encoded["capture"]["spool_dir"], "/attempts/a-6/capture",
@@ -2452,7 +2480,28 @@ mod tests {
                 spool_dir: format!("/attempts/{id}/capture"),
                 limit_bytes: 1_048_576,
             },
+            lease_until_boottime_ns: None,
         }
+    }
+
+    #[test]
+    fn lease_until_frame_round_trips_and_refuses_unknown_fields() {
+        let frame = SupervisorFrame::LeaseUntil(LeaseUntilFrame {
+            lease_until_boottime_ns: 987_654_321_000,
+        });
+        let bytes = encode_frame(&frame).expect("encode LeaseUntil");
+        let decoded: SupervisorFrame =
+            read_frame(&mut std::io::Cursor::new(bytes)).expect("decode LeaseUntil");
+        assert_eq!(decoded, frame);
+
+        let doctored = serde_json::json!({
+            "kind": "lease_until",
+            "frame": {
+                "lease_until_boottime_ns": 1234,
+                "extra": true
+            }
+        });
+        assert!(serde_json::from_value::<SupervisorFrame>(doctored).is_err());
     }
 
     /// **A version-8 provider is refused by its NUMBER at the handshake.**

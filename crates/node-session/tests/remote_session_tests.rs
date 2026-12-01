@@ -1,0 +1,405 @@
+//! End-to-end tests for the Remote Node Session protocol (ADR 0003 S2, ADR 0005 Layer 3).
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kata_crypto::SigningKey;
+use kata_node_session::enrollment::{JOIN_TOKEN_TTL_SECS, NodeRegistry, SessionError};
+use kata_node_session::intake::{
+    IntakeEntry, IntakeRecordState, NodeIntakeJournal, SettlementVerdict,
+};
+use kata_node_session::protocol::{HelloMode, SettledAttempt};
+use kata_node_session::ws_transport::{
+    ControlSessionConfig, NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient,
+    RemoteNodeSessionServer,
+};
+use kata_transport::transport::{WorkerSideTransport as _, WorkerTransport as _};
+use kata_transport::types::{HeartbeatPayload, WorkerControl, WorkerMessage};
+
+fn test_control_config(
+    control_sk: SigningKey,
+    control_gen: u64,
+    control_inc: u64,
+) -> ControlSessionConfig {
+    ControlSessionConfig {
+        control_signing_key: control_sk,
+        control_incarnation: control_inc,
+        control_generation: control_gen,
+        expected_release: "0.0.1".to_owned(),
+        expected_executor_term_hex: Some("ab".repeat(32)),
+        lease_ttl_ms: 4_000,
+        renew_interval_ms: 40,
+        kill_bound_ms: 200,
+        settlement_slack_ms: 500,
+    }
+}
+
+fn base_client_config(
+    ws_url: String,
+    node_sk: SigningKey,
+    pinned_control_key: kata_crypto::VerifyingKey,
+) -> NodeSessionClientConfig {
+    NodeSessionClientConfig {
+        control_ws_url: ws_url,
+        node_signing_key: node_sk,
+        pinned_control_key,
+        generation: 1,
+        incarnation: 1,
+        release: "0.0.1".to_owned(),
+        executor_term_hex: "ab".repeat(32),
+        containment_certified: true,
+        subtree_clean: true,
+        slots: 4,
+        prior_intake: Vec::new(),
+        mode: HelloMode::Hello,
+    }
+}
+
+#[tokio::test]
+async fn outbound_ws_session_mutually_authenticates_renews_leases_and_carries_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("nodes.db")).unwrap());
+    let control_sk = SigningKey::from_seed([1u8; 32]);
+    let node_sk = SigningKey::from_seed([2u8; 32]);
+
+    let token = registry
+        .create_join_token(
+            "nix-node-1",
+            4,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            JOIN_TOKEN_TTL_SECS,
+        )
+        .unwrap();
+    let admitted = registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_005,
+        )
+        .unwrap();
+
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let srv = Arc::clone(&server);
+    let accept_task = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+
+    let client = RemoteNodeClient::connect(base_client_config(
+        server.ws_url(),
+        node_sk.clone(),
+        control_sk.verifying_key(),
+    ))
+    .await
+    .unwrap();
+
+    let connected = accept_task.await.unwrap();
+    assert_eq!(connected.node.node_id, admitted.node_id);
+    assert_eq!(connected.transport.kind(), "remote_ws");
+    assert_eq!(connected.transport.peer_pid(), None);
+    assert!(connected.transport.is_alive());
+    assert!(client.is_alive());
+
+    // 1. Observe monotonic CLOCK_BOOTTIME lease renewal arriving on the watch channel.
+    let initial_deadline = client.current_lease_deadline_ns();
+    let mut lease_rx = client.subscribe_lease_deadlines();
+    tokio::time::timeout(Duration::from_secs(2), lease_rx.changed())
+        .await
+        .expect("lease renewal must advance within 2s")
+        .unwrap();
+    let renewed_deadline = *lease_rx.borrow();
+    assert!(
+        renewed_deadline > initial_deadline,
+        "renewed CLOCK_BOOTTIME deadline ({renewed_deadline}) must exceed initial ({initial_deadline})"
+    );
+
+    // 2. Round-trip WorkerControl::Stop (main -> node) and WorkerMessage::Heartbeat (node -> main).
+    let stop_ctrl = WorkerControl::Stop {
+        assignment_id: ulid::Ulid::new(),
+        fence: kata_transport::types::AttemptFence {
+            protocol_version: kata_transport::ATTEMPT_PROTOCOL_VERSION,
+            lease_epoch: 3,
+            worker_id: "nix-node-1".into(),
+        },
+        reason: "operator cancel".to_owned(),
+    };
+    connected
+        .transport
+        .send_control(stop_ctrl.clone())
+        .await
+        .unwrap();
+    let recv_ctrl = tokio::time::timeout(Duration::from_secs(2), client.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recv_ctrl, stop_ctrl);
+
+    let hb = WorkerMessage::Heartbeat(HeartbeatPayload {
+        active_stages: 1,
+        cpu_utilization: 0.25,
+        memory_bytes: 64 * 1024 * 1024,
+        monotonic_nanos: 123_456_789,
+    });
+    client.send_result(hb.clone()).await.unwrap();
+    let recv_msg = tokio::time::timeout(Duration::from_secs(2), connected.transport.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recv_msg, hb);
+
+    // 3. Live revocation cuts off the next renewal AND refuses fresh Hello with `node_revoked`.
+    registry.revoke_node("nix-node-1", 1_700_000_100).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.is_alive() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("revoked node session must close on next renewal");
+
+    let srv2 = Arc::clone(&server);
+    let reject_task = tokio::spawn(async move { srv2.accept_one().await });
+    let mut retry_cfg = base_client_config(server.ws_url(), node_sk, control_sk.verifying_key());
+    retry_cfg.incarnation = 2;
+    let err = RemoteNodeClient::connect(retry_cfg).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "node_revoked"),
+        "expected node_revoked, got {err:?}"
+    );
+    assert!(reject_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncertified_containment()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("nodes.db")).unwrap());
+    let intake = NodeIntakeJournal::open(dir.path().join("intake.db")).unwrap();
+
+    let control_sk = SigningKey::from_seed([3u8; 32]);
+    let node_sk = SigningKey::from_seed([4u8; 32]);
+    let token = registry
+        .create_join_token(
+            "nix-node-2",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            JOIN_TOKEN_TTL_SECS,
+        )
+        .unwrap();
+    let admitted = registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    // Persist intake for incarnation 1: att-acc accepted only, att-run started.
+    intake.record_accepted("att-acc", 1, 1, 1, 1000).unwrap();
+    intake.record_accepted("att-run", 1, 1, 2, 1001).unwrap();
+    intake.record_started("att-run", 1, 1, 2, 1002).unwrap();
+    let snap: Vec<IntakeEntry> = intake.snapshot().unwrap();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(
+        snap[0].state,
+        IntakeRecordState::Accepted { lease_epoch: 1 }
+    );
+    assert_eq!(snap[1].state, IntakeRecordState::Started { lease_epoch: 2 });
+
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 1. Containment uncertified (SKIP is a FAILURE) -> refused by name.
+    let srv = Arc::clone(&server);
+    let t1 = tokio::spawn(async move { srv.accept_one().await });
+    let mut bad_contain =
+        base_client_config(server.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    bad_contain.containment_certified = false;
+    let err = RemoteNodeClient::connect(bad_contain).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "containment_uncertified"),
+        "{err:?}"
+    );
+    assert!(t1.await.unwrap().is_err());
+
+    // 2. Dirty cgroup subtree on Hello -> refused by name.
+    let srv = Arc::clone(&server);
+    let t2 = tokio::spawn(async move { srv.accept_one().await });
+    let mut dirty =
+        base_client_config(server.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    dirty.subtree_clean = false;
+    let err = RemoteNodeClient::connect(dirty).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "subtree_not_clean"),
+        "{err:?}"
+    );
+    assert!(t2.await.unwrap().is_err());
+
+    // 3. Valid Hello settles att-acc (ProvenNotPerformed), att-run (ProvenAmbiguous),
+    //    and att-mark (DeferToMarks) atomically!
+    server.set_prior_open_attempts(
+        &admitted.node_id,
+        vec![
+            PriorOpenAttempt {
+                attempt_id: "att-acc".to_owned(),
+                uses_gateway_marks: false,
+                frame_written: true,
+            },
+            PriorOpenAttempt {
+                attempt_id: "att-run".to_owned(),
+                uses_gateway_marks: false,
+                frame_written: true,
+            },
+            PriorOpenAttempt {
+                attempt_id: "att-mark".to_owned(),
+                uses_gateway_marks: true,
+                frame_written: true,
+            },
+        ],
+    );
+    let mut full_intake = snap;
+    full_intake.push(IntakeEntry {
+        attempt_id: "att-mark".to_owned(),
+        incarnation: 1,
+        generation: 1,
+        state: IntakeRecordState::Started { lease_epoch: 3 },
+        updated_at_ms: 1003,
+    });
+
+    let srv = Arc::clone(&server);
+    let t3 = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut hello_cfg =
+        base_client_config(server.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    hello_cfg.incarnation = 2;
+    hello_cfg.prior_intake = full_intake;
+    let client = RemoteNodeClient::connect(hello_cfg).await.unwrap();
+    let connected = t3.await.unwrap();
+
+    assert_eq!(
+        connected.settled_attempts,
+        vec![
+            SettledAttempt {
+                attempt_id: "att-acc".to_owned(),
+                verdict: SettlementVerdict::ProvenNotPerformed,
+            },
+            SettledAttempt {
+                attempt_id: "att-run".to_owned(),
+                verdict: SettlementVerdict::ProvenAmbiguous,
+            },
+            SettledAttempt {
+                attempt_id: "att-mark".to_owned(),
+                verdict: SettlementVerdict::DeferToMarks,
+            },
+        ]
+    );
+    assert_eq!(
+        client.welcome().payload.settled_attempts,
+        connected.settled_attempts
+    );
+    client.shutdown().await.unwrap();
+    connected.transport.shutdown().await.unwrap();
+
+    // 4. Resume against same control generation & incarnation succeeds.
+    let srv = Arc::clone(&server);
+    let t4 = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut resume_cfg =
+        base_client_config(server.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    resume_cfg.incarnation = 2;
+    resume_cfg.subtree_clean = false; // holding live capsules across Resume!
+    resume_cfg.mode = HelloMode::Resume {
+        held_attempts: vec!["att-live".to_owned()],
+        expected_control_incarnation: 1,
+        expected_control_generation: 1,
+    };
+    let resumed_client = RemoteNodeClient::connect(resume_cfg).await.unwrap();
+    let resumed_conn = t4.await.unwrap();
+    assert!(resumed_conn.settled_attempts.is_empty());
+    resumed_client.shutdown().await.unwrap();
+    resumed_conn.transport.shutdown().await.unwrap();
+
+    // 5. After a control-plane restore (control_generation bumped 1 -> 2), Resume
+    //    targeting generation 1 MUST be refused with `lease_lapsed` (ADR 0003 §4).
+    let restored_server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 2, 1),
+        )
+        .await
+        .unwrap(),
+    );
+    let rsrv = Arc::clone(&restored_server);
+    let t5 = tokio::spawn(async move { rsrv.accept_one().await });
+    let mut stale_resume = base_client_config(
+        restored_server.ws_url(),
+        node_sk.clone(),
+        control_sk.verifying_key(),
+    );
+    stale_resume.incarnation = 2;
+    stale_resume.mode = HelloMode::Resume {
+        held_attempts: vec!["att-live".to_owned()],
+        expected_control_incarnation: 1,
+        expected_control_generation: 1,
+    };
+    let err = RemoteNodeClient::connect(stale_resume).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "lease_lapsed"),
+        "Resume across restore must fail lease_lapsed, got {err:?}"
+    );
+    assert!(t5.await.unwrap().is_err());
+
+    // 6. Wiped node generation (generation bumped 1 -> 2) with EMPTY intake MUST
+    //    NOT trust the empty intake table for an attempt whose frame was written!
+    restored_server.set_prior_open_attempts(
+        &admitted.node_id,
+        vec![PriorOpenAttempt {
+            attempt_id: "att-wiped-node".to_owned(),
+            uses_gateway_marks: false,
+            frame_written: true,
+        }],
+    );
+    let rsrv = Arc::clone(&restored_server);
+    let t6 = tokio::spawn(async move { rsrv.accept_one().await.unwrap() });
+    let mut wiped_hello = base_client_config(
+        restored_server.ws_url(),
+        node_sk,
+        control_sk.verifying_key(),
+    );
+    wiped_hello.generation = 2;
+    wiped_hello.incarnation = 1;
+    wiped_hello.prior_intake = Vec::new();
+    let wiped_client = RemoteNodeClient::connect(wiped_hello).await.unwrap();
+    let wiped_conn = t6.await.unwrap();
+    assert_eq!(
+        wiped_conn.settled_attempts,
+        vec![SettledAttempt {
+            attempt_id: "att-wiped-node".to_owned(),
+            verdict: SettlementVerdict::ProvenAmbiguous,
+        }]
+    );
+    wiped_client.shutdown().await.unwrap();
+    wiped_conn.transport.shutdown().await.unwrap();
+}

@@ -34,6 +34,7 @@ path = "src/main.rs"
 [dependencies]
 kata-provider-protocol = { path = "../../crates/provider-protocol" }
 libc.workspace = true
+rustix = { workspace = true, features = ["time"] }
 serde_json.workspace = true
 sha2.workspace = true
 

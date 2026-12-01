@@ -597,9 +597,12 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
+        // Re-pinned for `tool_host` moving when `kata-provider-protocol` bumped v9 -> v10
+        // (adding `AssignStage::lease_until_boottime_ns` and `SupervisorFrame::LeaseUntil`,
+        // ADR 0003 §4 / ADR 0005 Layer 3).
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "d3676bb3318dcae3890410a2db354341c40713f7b0269699d3cba9ad95c8ddbc",
+            "e9151d26cbaf4af27267ed950585f97523a1efa0656bde080e2b7189b1207aaf",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

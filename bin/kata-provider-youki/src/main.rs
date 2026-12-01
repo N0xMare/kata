@@ -229,6 +229,32 @@ fn parse_measured_basis(argv: &[String]) -> Result<OciMeasuredBasis, String> {
     })
 }
 
+/// Current host `CLOCK_BOOTTIME` in nanoseconds (monotonic, ticks through host
+/// suspend — ADR 0003 §4).
+fn clock_boottime_ns() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec.max(0)).unwrap_or(0);
+    let nsec = u64::try_from(ts.tv_nsec.max(0)).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nsec)
+}
+
+/// Monotonically advance an active lease deadline on `SupervisorFrame::LeaseUntil`.
+fn advance_lease_deadline(current: Option<u64>, incoming: u64) -> u64 {
+    current.map_or(incoming, |cur| cur.max(incoming))
+}
+
+/// Check whether a `CLOCK_BOOTTIME` lease deadline has already elapsed.
+fn lease_expired_reason(deadline_ns: Option<u64>, now_ns: u64) -> Option<String> {
+    let deadline = deadline_ns?;
+    (now_ns >= deadline).then(|| {
+        format!(
+            "lease_until_boottime_ns ({deadline}) elapsed at CLOCK_BOOTTIME {now_ns} \
+             (overdue by {} ns)",
+            now_ns.saturating_sub(deadline)
+        )
+    })
+}
+
 /// What the supervisor's end of the pipe has done.
 enum FromSupervisor {
     /// A frame arrived. BOXED: an assignment carries a whole `config.json`, and an
@@ -304,7 +330,12 @@ fn serve(certificate: &ProviderCertificate) -> Result<(), FrameError> {
             }
             Ok(FromSupervisor::Broken(message)) => return Err(FrameError::Malformed(message)),
         };
-        let SupervisorFrame::Assign(assign) = *frame;
+        let assign = match *frame {
+            SupervisorFrame::Assign(assign) => assign,
+            // Lease updates may arrive while idle between assignments; nothing
+            // is running to extend, so absorb them cleanly.
+            SupervisorFrame::LeaseUntil(_) => continue,
+        };
         // EXHAUSTIVE DESTRUCTURE. A field added to `AssignStage`
         // is `E0027` here, so this provider cannot silently ignore an instruction
         // a newer supervisor considered load-bearing.
@@ -313,7 +344,21 @@ fn serve(certificate: &ProviderCertificate) -> Result<(), FrameError> {
             assignment_id,
             plan,
             capture,
+            lease_until_boottime_ns,
         } = assign;
+
+        // ADR 0003 §4: refuse an assignment whose `CLOCK_BOOTTIME` lease has
+        // already elapsed BEFORE calling `youki run` (nothing starts).
+        if let Some(reason) = lease_expired_reason(lease_until_boottime_ns, clock_boottime_ns()) {
+            write_frame(
+                &mut output,
+                &ProviderFrame::Refused(AssignmentRefused {
+                    assignment_id,
+                    reason: format!("{reason}; refusing before container start"),
+                }),
+            )?;
+            continue;
+        }
 
         // **WHEN ACCEPTANCE GOES OUT, and why it is not unconditional.**
         //
@@ -354,7 +399,13 @@ fn serve(certificate: &ProviderCertificate) -> Result<(), FrameError> {
                 if defer_acceptance {
                     announce_acceptance(&mut output, &assignment_id)?;
                 }
-                finish_container(&assignment_id, &plan, started, &incoming)
+                finish_container(
+                    &assignment_id,
+                    &plan,
+                    started,
+                    &incoming,
+                    lease_until_boottime_ns,
+                )
             }
         };
         write_frame(&mut output, &answer)?;
@@ -945,6 +996,7 @@ fn finish_container(
     plan: &OciBundlePlan,
     started: Started,
     incoming: &mpsc::Receiver<FromSupervisor>,
+    lease_until_boottime_ns: Option<u64>,
 ) -> ProviderFrame {
     let Started {
         mut child,
@@ -961,6 +1013,7 @@ fn finish_container(
         container_id,
         capture_paths.as_ref(),
         incoming,
+        lease_until_boottime_ns,
     );
     // THE FINALLY, on every path including a cancellation: a container left
     // registered makes the NEXT run on this host fail on a name collision rather
@@ -1298,6 +1351,7 @@ fn watch(
     container_id: &str,
     captures: Option<&CaptureFiles>,
     incoming: &mpsc::Receiver<FromSupervisor>,
+    mut lease_deadline_ns: Option<u64>,
 ) -> Watched {
     loop {
         match child.try_wait() {
@@ -1366,28 +1420,46 @@ fn watch(
                 };
             }
         }
-        let cancelled = match incoming.try_recv() {
-            Ok(FromSupervisor::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
-                Some("the supervisor closed the frame stream".to_owned())
+        let mut cancelled = None;
+        loop {
+            match incoming.try_recv() {
+                Ok(FromSupervisor::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    cancelled = Some("the supervisor closed the frame stream".to_owned());
+                    break;
+                }
+                Ok(FromSupervisor::Broken(message)) => {
+                    cancelled = Some(format!("the frame stream could not be read: {message}"));
+                    break;
+                }
+                // ADR 0003 §4: `SupervisorFrame::LeaseUntil` advances the live
+                // `CLOCK_BOOTTIME` kill deadline monotonically while the container runs.
+                Ok(FromSupervisor::Frame(frame)) => match *frame {
+                    SupervisorFrame::LeaseUntil(update) => {
+                        lease_deadline_ns = Some(advance_lease_deadline(
+                            lease_deadline_ns,
+                            update.lease_until_boottime_ns,
+                        ));
+                    }
+                    // A second `Assign` arriving while an assignment is in flight is a
+                    // protocol violation — treated as a cancellation rather than queued.
+                    SupervisorFrame::Assign(_) => {
+                        cancelled = Some(
+                            "a second assignment frame arrived while this assignment was in flight"
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
             }
-            Ok(FromSupervisor::Broken(message)) => {
-                Some(format!("the frame stream could not be read: {message}"))
-            }
-            // A frame arriving while an assignment is in flight is a protocol
-            // violation — the supervisor writes one assignment and reads its
-            // answer — and it is treated as a cancellation rather than queued,
-            // because this provider cannot tell which of the two assignments the
-            // container it is holding belongs to.
-            Ok(FromSupervisor::Frame(_)) => {
-                Some("a second frame arrived while this assignment was in flight".to_owned())
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-        };
-        let cancelled = cancelled.or_else(|| {
-            TERMINATED
-                .load(Ordering::SeqCst)
-                .then(|| "SIGTERM".to_owned())
-        });
+        }
+        let cancelled = cancelled
+            .or_else(|| lease_expired_reason(lease_deadline_ns, clock_boottime_ns()))
+            .or_else(|| {
+                TERMINATED
+                    .load(Ordering::SeqCst)
+                    .then(|| "SIGTERM".to_owned())
+            });
         if let Some(reason) = cancelled {
             note!(
                 "kata-provider-youki: cancelling container {container_id} ({reason}): killing the \
@@ -1819,6 +1891,7 @@ mod tests {
                 captures: None,
             },
             &incoming,
+            None,
         );
         // A script may have taken the state root's permissions away; give them back
         // so the residue can be read and the scratch root removed.
@@ -2016,6 +2089,98 @@ mod tests {
                 .split('\0')
                 .filter_map(|entry| entry.split('=').next())
                 .collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn boottime_lease_deadline_advances_monotonically_and_trips_on_expiry() {
+        let now = clock_boottime_ns();
+        assert!(now > 0);
+        assert!(lease_expired_reason(None, now).is_none());
+        assert!(lease_expired_reason(Some(now + 10_000_000), now).is_none());
+        assert!(lease_expired_reason(Some(now), now).is_some());
+        assert!(lease_expired_reason(Some(now.saturating_sub(1)), now).is_some());
+
+        let d1 = advance_lease_deadline(None, 1_000);
+        assert_eq!(d1, 1_000);
+        // Out-of-order older deadline never moves D backwards.
+        assert_eq!(advance_lease_deadline(Some(d1), 500), 1_000);
+        // Newer grant extends D monotonically.
+        assert_eq!(advance_lease_deadline(Some(d1), 5_000), 5_000);
+    }
+
+    #[test]
+    fn provider_kills_live_child_when_boottime_lease_expires() {
+        let root =
+            std::env::temp_dir().join(format!("kata-youki-lease-kill-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let state_root = root.join("state");
+        let container_dir = state_root.join("leased-container");
+        std::fs::create_dir_all(&container_dir).expect("create container dir");
+        let fake_youki = root.join("fake-youki");
+        std::fs::write(&fake_youki, "#!/bin/sh\nexit 0\n").expect("write fake youki");
+        std::fs::set_permissions(&fake_youki, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake youki");
+
+        let plan = OciBundlePlan {
+            container_id: "leased-container".to_owned(),
+            config_json: "{}".to_owned(),
+            rootfs_mountpoints: Vec::new(),
+            youki: PinnedRuntime {
+                store_path: fake_youki.to_string_lossy().into_owned(),
+                sha256: "0".repeat(64),
+            },
+            cgroup_parent: None,
+            state_root: root.to_string_lossy().into_owned(),
+            stdio: OciStdio::Captured,
+            egress_hook: None,
+        };
+        let staged = Materialized {
+            bundle: root.join("bundle"),
+            state: state_root,
+        };
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child");
+
+        // Hold sender open so EOF never fires; ONLY CLOCK_BOOTTIME lease expiry
+        // can terminate the 30-second sleeper within ~120 ms!
+        let (tx, incoming) = mpsc::channel::<FromSupervisor>();
+        let deadline = clock_boottime_ns() + 120_000_000;
+        let started_at = std::time::Instant::now();
+        let frame = finish_container(
+            "lease-kill-assignment",
+            &plan,
+            Started {
+                child,
+                staged,
+                captures: None,
+            },
+            &incoming,
+            Some(deadline),
+        );
+        let elapsed = started_at.elapsed();
+        drop(tx);
+        std::fs::remove_dir_all(&root).ok();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "provider must kill the 30s sleeper promptly on lease expiry, took {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                frame,
+                ProviderFrame::Completed(StageCompleted {
+                    exit_code: None,
+                    ..
+                })
+            ),
+            "lease-expired cancellation must report Completed {{ exit_code: None }}, got {frame:?}"
         );
     }
 }

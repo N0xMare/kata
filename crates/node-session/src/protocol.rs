@@ -1,0 +1,390 @@
+//! Remote Node Session wire contract and Ed25519 mutual authentication
+//! (ADR 0003 §4, ADR 0005 Layer 3).
+//!
+//! All session frames derive `Serialize`, `Deserialize`, and `JsonSchema`
+//! (`schemars`), serving as the single source of truth for both Topology A
+//! (`kata-control` in Rust) and Topology B (optional Layer-6 `ControlDO`).
+
+use kata_crypto::{Signature, SigningKey, VerifyingKey};
+use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::enrollment::SessionError;
+use crate::intake::{IntakeEntry, SettlementVerdict};
+
+/// Wire version of the Remote Node Session protocol.
+pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 1;
+
+/// Domain separation prefix for Ed25519 session handshake signatures.
+pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v1\0";
+
+/// Whether a node is opening a fresh incarnation (`Hello`) or resuming an
+/// active lease after a transient transport drop (`Resume`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelloMode {
+    /// Fresh node start or post-lease-expiry reconnect after emptying cgroup subtree.
+    Hello,
+    /// Transient transport reconnect while the node's local lease is still valid.
+    Resume {
+        /// Attempts whose containers the node is still actively holding.
+        held_attempts: Vec<String>,
+        /// Control incarnation that previously welcomed this session.
+        expected_control_incarnation: u64,
+        /// Control generation that previously welcomed this session (refused across restore).
+        expected_control_generation: u64,
+    },
+}
+
+/// Unsigned payload signed by the node's Ed25519 key in [`NodeHello`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeHelloPayload {
+    /// Protocol version (`NODE_SESSION_PROTOCOL_VERSION`).
+    pub protocol_version: u32,
+    /// Node's Ed25519 public key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Fresh 32-byte random nonce (64 lowercase hex chars).
+    pub node_nonce_hex: String,
+    /// Node storage generation (incremented if node state directory is wiped).
+    pub generation: u64,
+    /// Node incarnation counter (incremented on every `Hello`, unchanged on `Resume`).
+    pub incarnation: u64,
+    /// Kata release string (`CARGO_PKG_VERSION` / release tag); must match control plane.
+    pub release: String,
+    /// Executor term digest (64 hex chars) naming the node's capsule/containment fence.
+    pub executor_term_hex: String,
+    /// Whether host containment self-check passed with zero skips (a SKIP is a FAILURE).
+    pub containment_certified: bool,
+    /// Whether the node confirmed its kata cgroup subtree empty before dialing (`Hello`).
+    pub subtree_clean: bool,
+    /// Advertised execution slots.
+    pub slots: u32,
+    /// Durable intake journal entries carried from this node's disk.
+    pub prior_intake: Vec<IntakeEntry>,
+    /// `Hello` vs `Resume`.
+    pub mode: HelloMode,
+}
+
+/// First frame sent by an outbound-dialing `kata-node` to `kata-control`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeHello {
+    /// Signed session claim payload.
+    pub payload: NodeHelloPayload,
+    /// Ed25519 signature over `NODE_SESSION_DOMAIN || "node-hello\0" || canonical_json(payload)`.
+    pub signature_hex: String,
+}
+
+impl NodeHello {
+    /// Sign `payload` with `node_key`.
+    pub fn sign(payload: NodeHelloPayload, node_key: &SigningKey) -> Result<Self, SessionError> {
+        let msg = hello_signing_bytes(&payload)?;
+        let sig = node_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(sig.to_bytes()),
+        })
+    }
+
+    /// Decode the claimed node [`VerifyingKey`] and verify `signature_hex`.
+    pub fn verify_signature(&self) -> Result<VerifyingKey, SessionError> {
+        let key = decode_verifying_key(&self.payload.node_public_key_hex)?;
+        let sig = decode_signature(&self.signature_hex)?;
+        let msg = hello_signing_bytes(&self.payload)?;
+        key.verify(&msg, &sig)
+            .map_err(|err| SessionError::Crypto(format!("invalid NodeHello signature: {err}")))?;
+        Ok(key)
+    }
+}
+
+/// One open attempt from a previous incarnation settled during `Hello`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SettledAttempt {
+    /// Attempt identifier.
+    pub attempt_id: String,
+    /// Verdict computed by ADR 0003 §4's settlement rule.
+    pub verdict: SettlementVerdict,
+}
+
+/// Machine-readable refusal codes returned by `kata-control` in [`ControlRefuse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRefusalCode {
+    /// Protocol version unsupported.
+    UnsupportedProtocol,
+    /// Node public key is not admitted.
+    UnknownNode,
+    /// Node has been revoked (`node_revoked`).
+    NodeRevoked,
+    /// Signature verification failed.
+    InvalidSignature,
+    /// Release string does not match control plane.
+    ReleaseMismatch,
+    /// Executor term does not match policy.
+    ExecutorTermMismatch,
+    /// Host containment was not certified (SKIP is a FAILURE).
+    ContainmentUncertified,
+    /// Node's cgroup subtree was not empty before `Hello`.
+    SubtreeNotClean,
+    /// `Resume` refused because control generation/incarnation changed or lease settled (`lease_lapsed`).
+    LeaseLapsed,
+    /// Stale node generation or incarnation.
+    StaleIncarnation,
+}
+
+impl ControlRefusalCode {
+    /// Canonical snake_case code string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedProtocol => "unsupported_protocol",
+            Self::UnknownNode => "unknown_node",
+            Self::NodeRevoked => "node_revoked",
+            Self::InvalidSignature => "invalid_signature",
+            Self::ReleaseMismatch => "release_mismatch",
+            Self::ExecutorTermMismatch => "executor_term_mismatch",
+            Self::ContainmentUncertified => "containment_uncertified",
+            Self::SubtreeNotClean => "subtree_not_clean",
+            Self::LeaseLapsed => "lease_lapsed",
+            Self::StaleIncarnation => "stale_incarnation",
+        }
+    }
+}
+
+/// Unsigned payload signed by `kata-control`'s Ed25519 key in [`ControlWelcome`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlWelcomePayload {
+    /// Protocol version (`NODE_SESSION_PROTOCOL_VERSION`).
+    pub protocol_version: u32,
+    /// Control-assigned node ULID.
+    pub node_id: String,
+    /// Control-assigned node name.
+    pub node_name: String,
+    /// Node's committed incarnation.
+    pub incarnation: u64,
+    /// Node's committed generation.
+    pub generation: u64,
+    /// Control plane's current incarnation.
+    pub control_incarnation: u64,
+    /// Control plane's current durable generation (bumped on restore).
+    pub control_generation: u64,
+    /// Granted lease TTL in milliseconds (`L`, default 20_000).
+    pub lease_ttl_ms: u64,
+    /// Lease renewal cadence in milliseconds (`T_renew`, default 5_000).
+    pub renew_interval_ms: u64,
+    /// Echoed node nonce binding this welcome to the specific `NodeHello`.
+    pub node_nonce_hex: String,
+    /// Fresh 32-byte control nonce (hex).
+    pub control_nonce_hex: String,
+    /// Prior-incarnation attempts settled atomically with this `Hello`.
+    pub settled_attempts: Vec<SettledAttempt>,
+}
+
+/// Signed acceptance frame returned by `kata-control` after committing the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlWelcome {
+    /// Signed welcome payload.
+    pub payload: ControlWelcomePayload,
+    /// Ed25519 signature over `NODE_SESSION_DOMAIN || "control-welcome\0" || canonical_json(payload)`.
+    pub signature_hex: String,
+}
+
+impl ControlWelcome {
+    /// Sign `payload` with `control_key`.
+    pub fn sign(
+        payload: ControlWelcomePayload,
+        control_key: &SigningKey,
+    ) -> Result<Self, SessionError> {
+        let msg = welcome_signing_bytes(&payload)?;
+        let sig = control_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(sig.to_bytes()),
+        })
+    }
+
+    /// Verify `signature_hex` against the node's pinned `expected_control_key`
+    /// and confirm `node_nonce_hex` matches the nonce this node sent.
+    pub fn verify_against_pinned_control(
+        &self,
+        expected_control_key: &VerifyingKey,
+        expected_node_nonce_hex: &str,
+    ) -> Result<(), SessionError> {
+        if self.payload.node_nonce_hex != expected_node_nonce_hex {
+            return Err(SessionError::Crypto(
+                "ControlWelcome node_nonce_hex does not match our NodeHello nonce".to_owned(),
+            ));
+        }
+        let sig = decode_signature(&self.signature_hex)?;
+        let msg = welcome_signing_bytes(&self.payload)?;
+        expected_control_key.verify(&msg, &sig).map_err(|err| {
+            SessionError::Crypto(format!(
+                "ControlWelcome signature failed against pinned control key: {err}"
+            ))
+        })
+    }
+}
+
+/// Handshake response frame from `kata-control` (`Welcome` or `Refuse`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlHandshakeResponse {
+    /// Session admitted and committed.
+    Welcome(ControlWelcome),
+    /// Session refused by name.
+    Refuse {
+        /// Machine-readable refusal code.
+        code: ControlRefusalCode,
+        /// Human-readable explanation.
+        reason: String,
+    },
+}
+
+/// Post-handshake frames sent from `kata-node` -> `kata-control`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum NodeToControlFrame {
+    /// Request renewal of the node-wide lease on `CLOCK_BOOTTIME`.
+    LeaseRenew {
+        /// Monotonic renewal sequence number.
+        seq: u64,
+        /// Node's `CLOCK_BOOTTIME` ns at the moment the renewal was sent (`t_send`).
+        node_boottime_ns: u64,
+    },
+    /// Existing kata worker-to-main protocol frame (`CompletedCapsule`, `Failed`, `Heartbeat`, etc.).
+    WorkerMessage(Box<WorkerMessage>),
+}
+
+/// Post-handshake frames sent from `kata-control` -> `kata-node`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum ControlToNodeFrame {
+    /// Grant a lease renewal; node advances `D = t_send + lease_ttl_ms`.
+    LeaseGranted {
+        /// Echoed renewal sequence number.
+        seq: u64,
+        /// Granted lease TTL in milliseconds (`L`).
+        lease_ttl_ms: u64,
+        /// Control plane's `CLOCK_BOOTTIME` ns when the renewal was received (`t_recv`).
+        control_boottime_ns: u64,
+    },
+    /// Checked dispatch frame carrying a stage/capsule assignment.
+    Dispatch(DispatchFrame),
+    /// Fenced main-to-worker control frame (e.g. `Stop`).
+    Control(WorkerControl),
+    /// Server-initiated immediate teardown (e.g. live revocation).
+    Revoked {
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+fn hello_signing_bytes(payload: &NodeHelloPayload) -> Result<Vec<u8>, SessionError> {
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|err| SessionError::Crypto(format!("serialize NodeHelloPayload: {err}")))?;
+    let mut out = Vec::with_capacity(NODE_SESSION_DOMAIN.len() + 11 + encoded.len());
+    out.extend_from_slice(NODE_SESSION_DOMAIN);
+    out.extend_from_slice(b"node-hello\0");
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+fn welcome_signing_bytes(payload: &ControlWelcomePayload) -> Result<Vec<u8>, SessionError> {
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|err| SessionError::Crypto(format!("serialize ControlWelcomePayload: {err}")))?;
+    let mut out = Vec::with_capacity(NODE_SESSION_DOMAIN.len() + 16 + encoded.len());
+    out.extend_from_slice(NODE_SESSION_DOMAIN);
+    out.extend_from_slice(b"control-welcome\0");
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+/// Decode a 64-hex lowercase Ed25519 verifying key.
+pub fn decode_verifying_key(hex_str: &str) -> Result<VerifyingKey, SessionError> {
+    let raw = hex::decode(hex_str)
+        .map_err(|_| SessionError::Crypto("invalid verifying key hex".to_owned()))?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| SessionError::Crypto("verifying key must be 32 bytes".to_owned()))?;
+    VerifyingKey::from_bytes(arr).map_err(|err| SessionError::Crypto(err.to_string()))
+}
+
+fn decode_signature(hex_str: &str) -> Result<Signature, SessionError> {
+    let raw = hex::decode(hex_str)
+        .map_err(|_| SessionError::Crypto("invalid signature hex".to_owned()))?;
+    let arr: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| SessionError::Crypto("signature must be 64 bytes".to_owned()))?;
+    Ok(Signature::from_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutual_ed25519_handshake_frames_sign_verify_and_emit_json_schema() {
+        let node_sk = SigningKey::from_seed([10u8; 32]);
+        let control_sk = SigningKey::from_seed([20u8; 32]);
+        let wrong_control_sk = SigningKey::from_seed([30u8; 32]);
+
+        let hello_payload = NodeHelloPayload {
+            protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+            node_public_key_hex: hex::encode(node_sk.verifying_key().to_bytes()),
+            node_nonce_hex: "11".repeat(32),
+            generation: 1,
+            incarnation: 1,
+            release: "0.0.1".to_owned(),
+            executor_term_hex: "aa".repeat(32),
+            containment_certified: true,
+            subtree_clean: true,
+            slots: 4,
+            prior_intake: Vec::new(),
+            mode: HelloMode::Hello,
+        };
+        let hello = NodeHello::sign(hello_payload, &node_sk).unwrap();
+        assert_eq!(hello.verify_signature().unwrap(), node_sk.verifying_key());
+
+        let mut tampered_hello = hello.clone();
+        tampered_hello.payload.slots = 999;
+        assert!(tampered_hello.verify_signature().is_err());
+
+        let welcome_payload = ControlWelcomePayload {
+            protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+            node_id: "01JTESTNODE".to_owned(),
+            node_name: "node-a".to_owned(),
+            incarnation: 1,
+            generation: 1,
+            control_incarnation: 1,
+            control_generation: 1,
+            lease_ttl_ms: 20_000,
+            renew_interval_ms: 5_000,
+            node_nonce_hex: "11".repeat(32),
+            control_nonce_hex: "22".repeat(32),
+            settled_attempts: Vec::new(),
+        };
+        let welcome = ControlWelcome::sign(welcome_payload, &control_sk).unwrap();
+        assert!(
+            welcome
+                .verify_against_pinned_control(&control_sk.verifying_key(), &"11".repeat(32))
+                .is_ok()
+        );
+        // Wrong pinned control key MUST fail.
+        assert!(
+            welcome
+                .verify_against_pinned_control(&wrong_control_sk.verifying_key(), &"11".repeat(32))
+                .is_err()
+        );
+        // Wrong echoed nonce MUST fail.
+        assert!(
+            welcome
+                .verify_against_pinned_control(&control_sk.verifying_key(), &"33".repeat(32))
+                .is_err()
+        );
+
+        let schema = schemars::schema_for!(NodeHello);
+        let schema_json = serde_json::to_string(&schema).unwrap();
+        assert!(schema_json.contains("containment_certified"));
+        assert!(schema_json.contains("prior_intake"));
+    }
+}

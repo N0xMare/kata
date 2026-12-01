@@ -49,10 +49,10 @@ use kata_agent::resource_bounds::{
 };
 use kata_provider_protocol::{
     AdmittedProvider, AssignStage, AssignmentAccepted, AssignmentRefused, CaptureSpec,
-    FRAME_HEADER_BYTES, MeasuredUsernsRestriction, OciBundlePlan, OciMeasuredBasis,
-    OpeningFrameError, PROTOCOL_VERSION, PinnedRuntime, ProviderFrame, ProviderRefusal,
-    StageCompleted, SupervisorFrame, admit, body_len, decode_frame, decode_opening_frame,
-    encode_frame,
+    FRAME_HEADER_BYTES, LeaseUntilFrame, MeasuredUsernsRestriction, OciBundlePlan,
+    OciMeasuredBasis, OpeningFrameError, PROTOCOL_VERSION, PinnedRuntime, ProviderFrame,
+    ProviderRefusal, StageCompleted, SupervisorFrame, admit, body_len, decode_frame,
+    decode_opening_frame, encode_frame,
 };
 use kata_types::error::{KataError, KataResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1226,6 +1226,9 @@ pub struct ProviderSupervisor {
     /// acceptance and the terminal frame are all bounded by it — never a fresh budget per
     /// read, which let an assignment run to twice its budget.
     assignment_deadline: Option<tokio::time::Instant>,
+    /// Optional host `CLOCK_BOOTTIME` lease deadline `D` (ns) forwarded on
+    /// `AssignStage` and extended via [`Self::send_lease_until`] (ADR 0003 §4).
+    lease_until_boottime_ns: Option<u64>,
     /// How many frames kata has DECODED from this provider, hello included.
     ///
     /// The crash proof's precondition is *the provider produced at least one
@@ -1520,6 +1523,7 @@ impl ProviderSupervisor {
             stage_timeout: spec.stage_timeout,
             teardown_grace: spec.teardown_grace,
             assignment_deadline: None,
+            lease_until_boottime_ns: None,
             // The hello frame. Read, decoded and admitted — so a peer that wrote
             // nothing can never present as having produced one.
             frames_read: 1,
@@ -1642,6 +1646,37 @@ impl ProviderSupervisor {
     /// # Errors
     /// [`KataError::Protocol`] for a budget overrun, a malformed or out-of-order
     /// frame, or an acceptance naming a different assignment.
+    /// Configure the `CLOCK_BOOTTIME` lease deadline stamped onto subsequent
+    /// [`AssignStage`] frames (ADR 0003 §4).
+    pub const fn set_lease_until_boottime_ns(&mut self, deadline_ns: Option<u64>) {
+        self.lease_until_boottime_ns = deadline_ns;
+    }
+
+    /// Push a [`SupervisorFrame::LeaseUntil`] deadline extension to the live
+    /// provider so its 50 ms `CLOCK_BOOTTIME` watcher extends the running
+    /// container's `cgroup.kill` horizon (ADR 0003 §4).
+    pub async fn send_lease_until(&mut self, lease_until_boottime_ns: u64) -> KataResult<()> {
+        self.lease_until_boottime_ns = Some(
+            self.lease_until_boottime_ns
+                .map_or(lease_until_boottime_ns, |cur| {
+                    cur.max(lease_until_boottime_ns)
+                }),
+        );
+        let frame = SupervisorFrame::LeaseUntil(LeaseUntilFrame {
+            lease_until_boottime_ns,
+        });
+        let bytes = encode_frame(&frame).map_err(|e| frame_fault(&e))?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            KataError::Protocol(
+                "sandbox: this provider's stdin is already closed; cannot send LeaseUntil"
+                    .to_owned(),
+            )
+        })?;
+        stdin.write_all(&bytes).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
     pub async fn assign_stage(
         &mut self,
         stage: StageAssignment<'_>,
@@ -1678,6 +1713,7 @@ impl ProviderSupervisor {
             assignment_id: assignment_id.to_owned(),
             plan,
             capture: capture.clone(),
+            lease_until_boottime_ns: self.lease_until_boottime_ns,
         });
         let bytes = encode_frame(&assign).map_err(|e| frame_fault(&e))?;
         let stdin = self.stdin.as_mut().ok_or_else(|| {

@@ -596,6 +596,7 @@ fn every_frame_round_trips_through_the_real_codec() {
                 spool_dir: "/tmp/kata-stage-capture".to_owned(),
                 limit_bytes: 1_048_576,
             },
+            lease_until_boottime_ns: Some(42_000_000_000),
         });
         let bytes = encode_frame(&assign).expect("encode");
         let mut cursor = std::io::Cursor::new(bytes);

@@ -3891,6 +3891,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-node-session"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "chrono",
+ "futures",
+ "hex",
+ "kata-crypto",
+ "kata-transport",
+ "kata-types",
+ "parking_lot",
+ "rand 0.8.5",
+ "rusqlite",
+ "rustix",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "kata-oci-hook"
 version = "0.0.1"
 dependencies = [
@@ -3948,6 +3975,7 @@ version = "0.0.1"
 dependencies = [
  "kata-provider-protocol",
  "libc",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
 ]

@@ -105,6 +105,8 @@
 
       shippedBins = [
         "kata"
+        "kata-cli"
+        "kata-control"
         "kata-worker"
       ];
 
@@ -350,6 +352,29 @@
         # workspace (its `rust-version` is that pin's minor release).
         rust-toolchain = toolchain;
       };
+
+      # Declarative NixOS modules for Linux nodes and control planes
+      # (ADR 0003 §4, ADR 0005 §5 & Layer 3).
+      nixosModules =
+        let
+          kataNodeModule = import ./nix/modules/kata-node.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+            youkiDefaultPackage = self.packages.${system}.youki;
+            nodeEnvDefaultPackage = self.packages.${system}.node-env;
+          };
+          kataControlModule = import ./nix/modules/kata-control.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+          };
+          kataServerModule = import ./nix/modules/kata-server.nix {
+            inherit kataControlModule kataNodeModule;
+          };
+        in
+        {
+          kata-node = kataNodeModule;
+          kata-control = kataControlModule;
+          kata-server = kataServerModule;
+          default = kataServerModule;
+        };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = [

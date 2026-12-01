@@ -1,0 +1,36 @@
+[package]
+name = "kata-node-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Remote Node Session protocol: Ed25519 enrollment & revocation, durable intake journal, CLOCK_BOOTTIME lease windows, and outbound WebSocket WorkerTransport (ADR 0003 S2, ADR 0005 Layer 3)"
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+kata-crypto.workspace = true
+kata-transport.workspace = true
+kata-types.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+rustix = { workspace = true, features = ["time"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

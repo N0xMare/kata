@@ -193,9 +193,30 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      with SHA-256 verification, LRU eviction, and live-attempt pins
      (`crates/content-plane/src/node_cache.rs`); and a shared conformance suite
      (`crates/content-plane/tests/content_plane_conformance.rs`, ADR 0003 C1).
-3. **Layer 3 (Remote Node Session & NixOS Modules):** Ed25519 node enrollment and
-   revocation, mTLS + outbound WSS transport, durable intake journal, `CLOCK_BOOTTIME`
-   provider-side `cgroup.kill`, and `nixosModules.kata-node` (ADR 0003 S2).
+3. **Layer 3 (Remote Node Session & NixOS Modules — landed):**
+   - **3A (`kata-node-session`):** `CLOCK_BOOTTIME` monotonic clock & lease/settlement
+     arithmetic (`NodeLeaseWindow`, `ControlLeaseTracker` in
+     `crates/node-session/src/clock.rs`), single-use BLAKE3-hashed Ed25519 join tokens
+     + durable admission & immediate revocation with gateway-mirror tracking
+     (`NodeRegistry` in `crates/node-session/src/enrollment.rs`), fsync-durable
+     `Accepted`/`Started` intake journal & TLA+-checked `settle_open_attempt` verdicts
+     (`NodeIntakeJournal` in `crates/node-session/src/intake.rs`), `schemars`-backed
+     mutual Ed25519 `NodeHello`/`ControlWelcome`/`ControlRefuse` wire contract
+     (`crates/node-session/src/protocol.rs`), and outbound WebSocket
+     `RemoteNodeClient` / `RemoteNodeSessionServer` implementing
+     `WorkerSideTransport` / `WorkerTransport` with live `CLOCK_BOOTTIME` renewal
+     broadcasting (`crates/node-session/src/ws_transport.rs`).
+   - **3B (Provider-side `CLOCK_BOOTTIME` lease enforcement):** bumped
+     `kata-provider-protocol` to v10 adding `AssignStage::lease_until_boottime_ns` and
+     `SupervisorFrame::LeaseUntil`; `bin/kata-provider-youki` refuses pre-expired
+     assignments before `youki run` and kills live containers via `cgroup.kill` on
+     `CLOCK_BOOTTIME` lease expiry inside its 50 ms watch loop; `ProviderSupervisor`
+     exposes `set_lease_until_boottime_ns` and `send_lease_until`.
+   - **3C (NixOS flake modules):** declarative `nixosModules.{kata-node,kata-control,kata-server}`
+     under `nix/modules/` exported from `flake.nix`, wiring dedicated system UIDs,
+     `Delegate=yes`, `KillMode=control-group`, `KillSignal=SIGKILL`, `WatchdogSec=10s`,
+     `WatchdogSignal=SIGKILL`, `NotifyAccess=main`, subuid/subgid ranges, and signed
+     Nix substituters (ADR 0003 S2).
 4. **Layer 4 (Model Gateway Seam):** `kata-gateway-contract`, All-Linux
    `bin/kata-gateway`, `cloudflare/gateway/` (`GatewayDO` + Worker + AI Gateway /
    Workers AI), and `nanocode` wired credential-free on `kata-node` (ADR 0003 S3).
