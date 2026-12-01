@@ -189,7 +189,8 @@ pub struct PresignParams<'a> {
 pub struct PutIntegrity<'a> {
     /// Exact byte length signed in `content-length`.
     pub content_length: u64,
-    /// Lowercase 64-hex SHA-256 signed in `x-amz-content-sha256` and CanonicalRequest.
+    /// Lowercase 64-hex SHA-256 signed in `x-amz-content-sha256` (while CanonicalRequest
+    /// keeps literal `UNSIGNED-PAYLOAD` per the AWS SigV4 Query-String Auth spec).
     pub content_sha256_hex: &'a str,
 }
 
@@ -259,17 +260,19 @@ pub fn presign_s3_request(params: &PresignParams<'_>) -> Result<PresignedS3Url, 
     signed_header_map.insert("host".to_owned(), endpoint.host_header.clone());
 
     let mut required_headers = BTreeMap::new();
-    let payload_hash = if let Some(integrity) = params.put_integrity {
+    if let Some(integrity) = params.put_integrity {
         let len_str = integrity.content_length.to_string();
         let sha = integrity.content_sha256_hex.to_ascii_lowercase();
         signed_header_map.insert("content-length".to_owned(), len_str.clone());
         signed_header_map.insert(HEADER_AMZ_CONTENT_SHA256.to_owned(), sha.clone());
         required_headers.insert("content-length".to_owned(), len_str);
-        required_headers.insert(HEADER_AMZ_CONTENT_SHA256.to_owned(), sha.clone());
-        sha
-    } else {
-        UNSIGNED_PAYLOAD.to_owned()
-    };
+        required_headers.insert(HEADER_AMZ_CONTENT_SHA256.to_owned(), sha);
+    }
+    // AWS SigV4 Query-String (presigned URL) specification ALWAYS uses
+    // literal `UNSIGNED-PAYLOAD` as the final line of CanonicalRequest;
+    // payload integrity is bound via the signed `x-amz-content-sha256` and
+    // `content-length` headers (verified live against Cloudflare R2).
+    let payload_hash = UNSIGNED_PAYLOAD;
 
     let signed_headers_list = signed_header_map
         .keys()
@@ -299,7 +302,7 @@ pub fn presign_s3_request(params: &PresignParams<'_>) -> Result<PresignedS3Url, 
         &canonical_query_string,
         &signed_header_map,
         &signed_headers_list,
-        &payload_hash,
+        payload_hash,
         &amz_date,
         &date_stamp,
         params.region,
@@ -465,12 +468,7 @@ pub fn verify_presigned_sigv4(
         .collect::<Vec<_>>()
         .join("&");
 
-    let (payload_hash, signed_payload_sha256) =
-        if let Some(sha) = signed_header_map.get(HEADER_AMZ_CONTENT_SHA256) {
-            (sha.clone(), Some(sha.clone()))
-        } else {
-            (UNSIGNED_PAYLOAD.to_owned(), None)
-        };
+    let signed_payload_sha256 = signed_header_map.get(HEADER_AMZ_CONTENT_SHA256).cloned();
 
     let canonical_uri = aws_uri_encode(raw_path, false);
     let credential_scope = format!("{date_stamp}/{region}/{S3_SERVICE}/aws4_request");
@@ -480,7 +478,7 @@ pub fn verify_presigned_sigv4(
         &canonical_query_string,
         &signed_header_map,
         signed_headers_raw,
-        &payload_hash,
+        UNSIGNED_PAYLOAD,
         amz_date,
         date_stamp,
         region,
@@ -624,6 +622,16 @@ mod tests {
 
         let (base_and_path, query) = signed.url.split_once('?').unwrap();
         let raw_path = base_and_path.strip_prefix("http://127.0.0.1:9999").unwrap();
+
+        // Independent AWS SigV4 Query-String Auth vector (verified live against Cloudflare R2):
+        // CanonicalRequest ends with literal `UNSIGNED-PAYLOAD` even when `x-amz-content-sha256`
+        // is a signed header.
+        assert!(
+            query.ends_with(
+                "&X-Amz-Signature=13257bdc12cfa30b8eacc1ce0d98c25c24ee6a5e585963af2566bbf4ebe5f9cf"
+            ),
+            "presigned PUT signature must match AWS/R2 UNSIGNED-PAYLOAD CanonicalRequest spec: {query}"
+        );
 
         let mut headers = signed.required_headers.clone();
         headers.insert("host".to_owned(), "127.0.0.1:9999".to_owned());

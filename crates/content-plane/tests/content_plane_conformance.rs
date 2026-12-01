@@ -622,7 +622,8 @@ async fn topology_b_r2_sigv4_passes_shared_conformance_and_wire_audit() {
 
     // External observer 2: inspect wire log proving every successful PUT signed
     // `content-length;host;x-amz-content-sha256` with the exact SHA-256 digest
-    // (NOT `UNSIGNED-PAYLOAD`) and was verified by a signed `HEAD` receipt probe.
+    // header (binding body integrity at the storage layer) and was verified by
+    // a signed `HEAD` receipt probe.
     let wire = mock_r2.wire_log();
     let large_put = wire
         .iter()
