@@ -42,7 +42,9 @@ use kata_effects_contract::{ExecutionWorkspaceProvider, Forge};
 use kata_effects_rpc::{EffectsEndpoint, RemoteEffectsClient};
 use kata_eval_child::EvalChildProgram;
 use kata_gateway::GatewayControlClient;
-use kata_gateway_contract::{LoginMode, ModelProtocol, SliceGrantRequest};
+use kata_gateway_contract::{
+    LoginMode, ModelProtocol, NodeRevocationSyncRequest, SliceGrantRequest,
+};
 use kata_node_session::{
     AdmittedNode, ControlSessionConfig, GatewaySliceGrant, GatewaySliceMinter, JoinToken,
     NodeRegistry, RemoteNodeSessionServer,
@@ -103,6 +105,10 @@ struct ServeArgs {
     /// Control-plane bearer token for `--gateway-url`.
     #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
     gateway_control_token: String,
+
+    /// Per-slice token ceiling granted to remote nodes at the Model Gateway.
+    #[arg(long, env = "KATA_GATEWAY_SLICE_MAX_TOKENS", default_value_t = 500_000)]
+    gateway_slice_max_tokens: u64,
 
     /// Optional listen address (`host:port`) for outbound-dialing `kata-node` WebSocket sessions.
     #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
@@ -217,6 +223,12 @@ enum NodeCommand {
         /// Node name to revoke.
         #[arg(long)]
         name: String,
+        /// Optional Model Gateway URL to mirror the revocation to immediately.
+        #[arg(long, env = "KATA_GATEWAY_URL")]
+        gateway_url: Option<String>,
+        /// Control-plane bearer token for `--gateway-url`.
+        #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
+        gateway_control_token: String,
     },
 }
 
@@ -256,6 +268,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_addr,
                 gateway_url,
                 gateway_control_token,
+                gateway_slice_max_tokens,
                 node_session_listen,
                 content_plane_listen,
                 content_plane_token,
@@ -272,6 +285,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_addr,
                 gateway_url,
                 gateway_control_token,
+                gateway_slice_max_tokens,
                 node_session_listen,
                 content_plane_listen,
                 content_plane_token,
@@ -290,7 +304,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", hex::encode(signing_key.verifying_key().to_bytes()));
             Ok(())
         }
-        Command::Node { action } => run_node_command(action),
+        Command::Node { action } => run_node_command(action).await,
     }
 }
 
@@ -326,7 +340,7 @@ fn open_node_registry_for_config(config_path: &Path) -> Result<(PathBuf, NodeReg
     Ok((data_dir, registry))
 }
 
-fn run_node_command(action: NodeCommand) -> Result<()> {
+async fn run_node_command(action: NodeCommand) -> Result<()> {
     match action {
         NodeCommand::TokenCreate {
             config,
@@ -405,11 +419,34 @@ fn run_node_command(action: NodeCommand) -> Result<()> {
             );
             Ok(())
         }
-        NodeCommand::Revoke { config, name } => {
+        NodeCommand::Revoke {
+            config,
+            name,
+            gateway_url,
+            gateway_control_token,
+        } => {
             let (_data_dir, registry) = open_node_registry_for_config(&config)?;
-            let record = registry
+            let mut record = registry
                 .revoke_node(&name, unix_now_secs())
                 .map_err(|err| anyhow::anyhow!("revoke node {name:?}: {err}"))?;
+            if let Some(gw_url) = gateway_url {
+                let gw = GatewayControlClient::new(&gw_url, gateway_control_token)
+                    .map_err(|err| anyhow::anyhow!("build gateway control client: {err}"))?;
+                gw.sync_node_revocation(&NodeRevocationSyncRequest {
+                    node_id: record.node_id.clone(),
+                    node_public_key_hex: record.public_key_hex.clone(),
+                    revoked_at_unix_ms: record.revoked_at_unix.saturating_mul(1000),
+                })
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("mirror revocation to gateway {gw_url} for {name:?}: {err}")
+                })?;
+                record = registry
+                    .mark_revocation_mirrored(&record.node_id, unix_now_secs())
+                    .map_err(|err| {
+                        anyhow::anyhow!("mark revocation mirrored for {name:?}: {err}")
+                    })?;
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&record).context("serialize RevocationRecord")?
@@ -435,6 +472,7 @@ struct ControlGatewaySliceMinter {
     gateway_url: String,
     client: Arc<GatewayControlClient>,
     cas: Arc<kata_core::store::CasStore>,
+    max_tokens: u64,
 }
 
 #[async_trait::async_trait]
@@ -489,7 +527,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             allowed_models,
             deadline_unix_ms: now_ms.saturating_add(wall_ms),
             scopes: Vec::new(),
-            grant_tokens: Some(500_000),
+            grant_tokens: Some(self.max_tokens),
             grant_cost_micros: None,
         };
         self.client
@@ -512,6 +550,7 @@ struct ServeOpts {
     effects_addr: Option<SocketAddr>,
     gateway_url: Option<String>,
     gateway_control_token: String,
+    gateway_slice_max_tokens: u64,
     node_session_listen: Option<String>,
     content_plane_listen: Option<String>,
     content_plane_token: String,
@@ -867,6 +906,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     gateway_url: url.clone(),
                     client: Arc::clone(client),
                     cas: stage_cache.shared_cas(),
+                    max_tokens: opts.gateway_slice_max_tokens,
                 }) as Arc<dyn GatewaySliceMinter>
             });
         Some(tokio::spawn(async move {
