@@ -468,17 +468,17 @@ async fn the_kata_floor_denies_a_floored_syscall_live() {
 // oci-live-smoke` selects an EXACT binary union and a new file would
 // compile and never run in either required lane.
 
-/// Locate the built `kata` binary next to the current test binary.
+/// Locate the built `kata-worker` binary next to the current test binary.
 ///
 /// Under the workspace suite (`just test` / `just gate`) and under `just
-/// oci-live-smoke` (which runs `cargo build -p kata --bin kata` before the
-/// tests) the binary exists at `target/<profile>/kata`; an isolated crate-only
-/// run that never built it self-skips.
+/// oci-live-smoke` (which builds workspace bins before the tests) the binary
+/// exists at `target/<profile>/kata-worker`; an isolated crate-only run that
+/// never built it self-skips.
 fn locate_kata_bin() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut cur = exe.parent();
     while let Some(dir) = cur {
-        let cand = dir.join("kata");
+        let cand = dir.join("kata-worker");
         if cand.is_file() {
             return Some(cand);
         }
@@ -492,23 +492,23 @@ fn locate_kata_bin() -> Option<std::path::PathBuf> {
 
 /// [`locate_kata_bin`], with the absence routed through the live knob.
 ///
-/// A missing `kata` is a RIG deficiency, not a host capability: the probe under
-/// test lives INSIDE this workspace's own binary, so a proof that skipped
-/// because nobody built it would be measuring the build.
+/// A missing `kata-worker` is a RIG deficiency, not a host capability: the probe
+/// under test lives INSIDE this workspace's worker binary, so a proof that
+/// skipped because nobody built it would be measuring the build.
 fn kata_bin_or_skip(test: &str) -> Option<String> {
     let found = locate_kata_bin().and_then(|p| p.to_str().map(str::to_owned));
     if let Some(path) = found {
         return Some(path);
     }
     let msg = format!(
-        "SKIP[{test}]: `kata` binary not locatable next to the test binary — `kata \
+        "SKIP[{test}]: `kata-worker` binary not locatable next to the test binary — `kata-worker \
          __syscall-probe` IS the instrument, so there is nothing to observe without it"
     );
     assert!(
         !require_live(),
         "{msg}\n{env} is set, so a MISSING BUILD ARTIFACT is a FAILURE. `just \
-         oci-live-smoke` builds it (`cargo build -p kata --bin kata`); a lane that let \
-         this skip would certify the namespace-change proof having run no probe at all.",
+         oci-live-smoke` builds it (`cargo build -p kata-worker-bin --bin kata-worker`); a lane \
+         that let this skip would certify the namespace-change proof having run no probe at all.",
         env = REQUIRE_LIVE_ENV,
     );
     eprintln!("{msg}");

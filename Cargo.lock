@@ -3638,18 +3638,24 @@ name = "kata-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "axum 0.8.9",
+ "chrono",
  "clap",
  "dotenvy",
  "futures",
+ "hex",
  "kata-client",
+ "kata-crypto",
  "kata-op-contract",
  "kata-program",
+ "kata-test-utils",
  "kata-types",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "ulid",
 ]
 
 [[package]]
@@ -4257,6 +4263,7 @@ dependencies = [
  "kata-code-mode-host",
  "kata-types",
  "kata-worker",
+ "libc",
  "nix",
  "serde",
  "serde_json",

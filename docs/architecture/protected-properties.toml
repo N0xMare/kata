@@ -13678,7 +13678,7 @@ layer = "L1"
 pins = "against a real server the SDK's forge_reconcile answers OperationRefused(ForgeReconcile) with code conflict for a terminal execution and for an unknown ULID ('no durable lifecycle record'), and not_found for a malformed id."
 
 [[construct.cell]]
-package = "kata"
+package = "kata-api"
 binary = "agent_acceptance"
 test = "row_j_forge_reconcile_is_invocable_and_refuses_honestly"
 kind = "host-free"
@@ -15699,7 +15699,7 @@ layer = "L1"
 pins = "after a discharge stops_standing_against_attempt still returns the stop"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-api"
 binary = "agent_acceptance"
 test = "row_i_discharge_stop_is_invocable_and_refuses_honestly"
 kind = "host-free"

@@ -15,6 +15,8 @@
 // which is `unsafe`. `restore_launch_values` is the one item carrying
 // `#[allow(unsafe_code)]`, with its SAFETY argument.
 
+mod syscall_probe;
+
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::str::FromStr as _;
@@ -120,8 +122,22 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
+    /// Inspect or certify this build's and host's execution providers (`list`, `inspect`, `certify`).
+    ExecutionProvider {
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text, global = true)]
+        format: OutputFormat,
+        #[command(subcommand)]
+        cmd: ExecutionProviderCmd,
+    },
     /// Print the binary version and exit.
     Version,
+    /// Hidden seccomp/userns floor self-probe used by `sandbox_seccomp_tests`.
+    #[command(name = "__syscall-probe", hide = true)]
+    SyscallProbe {
+        #[arg(long)]
+        unshare_userns: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -188,6 +204,22 @@ enum HostCmd {
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecutionProviderCmd {
+    /// List every execution provider compiled into this build.
+    List,
+    /// Inspect a provider's build-axis posture and this host's measured containment posture.
+    Inspect {
+        /// Execution provider spelling (e.g. `oci`, `host`).
+        provider: String,
+    },
+    /// Certify whether this host can deliver the named provider's containment (non-zero on refusal).
+    Certify {
+        /// Execution provider spelling (e.g. `oci`, `host`).
+        provider: String,
     },
 }
 
@@ -292,9 +324,45 @@ fn main() -> Result<()> {
             HostCmd::ApparmorInstall { format } => run_host_apparmor_install(format),
         },
         Command::Certify { format } => run_certify(format),
+        Command::ExecutionProvider { format, cmd } => {
+            let (report, refusal) = match cmd {
+                ExecutionProviderCmd::List => {
+                    (kata_worker::execution_provider_report::list_report(), None)
+                }
+                ExecutionProviderCmd::Inspect { provider } => (
+                    kata_worker::execution_provider_report::inspect_report(&provider)?,
+                    None,
+                ),
+                ExecutionProviderCmd::Certify { provider } => {
+                    kata_worker::execution_provider_report::certify_report(&provider)?
+                }
+            };
+            match format {
+                OutputFormat::Text => {
+                    print!(
+                        "{}",
+                        kata_worker::execution_provider_report::render_report(&report)
+                    );
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .context("serialize ProviderReport")?
+                    );
+                }
+            }
+            if let Some(refusal) = refusal {
+                bail!("{refusal}");
+            }
+            Ok(())
+        }
         Command::Version => {
             println!("kata-worker {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        Command::SyscallProbe { unshare_userns } => {
+            syscall_probe::run_syscall_probe(unshare_userns)
         }
     }
 }

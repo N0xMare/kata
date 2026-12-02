@@ -801,7 +801,7 @@ validate-crate crate filter="":
     fi
 
 # Tier 1 — the deterministic, agent-shaped acceptance harness
-# (`bin/kata/tests/agent_acceptance.rs`). A scripted agent-shaped driver
+# (`crates/api/tests/agent_acceptance.rs`). A scripted agent-shaped driver
 # issues real Operations ONLY through the shared surface in lifecycle order and
 # VERIFIES each temporal invariant at a real engine observable (the counting
 # MockAgentBackend), not by output-equality. Mock-backed + deterministic, so it
@@ -815,7 +815,7 @@ validate-crate crate filter="":
 # which refuses an empty selection, an absent test and a failed one). Standalone, it
 # vouches for the most recent `just test` report and prints when that was written.
 agent-accept:
-    python3 -B scripts/check-junit-ran.py -E 'package(kata) & binary(agent_acceptance)'
+    python3 -B scripts/check-junit-ran.py -E 'package(kata-api) & binary(agent_acceptance)'
 
 # The youki pin's own refusals: pin parse field refusals (kata-types), the
 # rendered-profile golden (kata-worker), and the non-root install / digest mismatch /

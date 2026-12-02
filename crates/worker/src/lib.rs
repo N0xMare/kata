@@ -52,6 +52,7 @@ pub mod egress_handoff;
 pub mod egress_proxy;
 /// The external-provider DECLARATION channel (name + content address) and the
 /// admitted [`execution_route::OciRoute`] the capsule driver runs on.
+pub mod execution_provider_report;
 pub mod execution_route;
 /// This build's EXECUTOR TERM: the rendered seccomp rules, the pinned
 /// youki's content hash and two reference bundle templates, folded into the capsule

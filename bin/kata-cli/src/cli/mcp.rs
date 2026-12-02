@@ -41,6 +41,12 @@ const fn operation_required_scope(op: Operation) -> ApiScope {
     }
 }
 
+/// Whether the thin OPERATE-only MCP surface permits `op`.
+#[must_use]
+pub const fn surface_permits(op: Operation) -> bool {
+    scope_ceiling::permits(op)
+}
+
 /// Type-witness OPERATE-only ceiling: no dispatch arm can be reached without
 /// passing [`OperatePermitted::check`].
 mod scope_ceiling {
