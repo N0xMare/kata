@@ -1,0 +1,18 @@
+[Unit]
+Description=kata Linux Model Gateway (user mode)
+After=default.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=15s
+KillMode=control-group
+WorkingDirectory=%S/kata/gateway
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+EnvironmentFile=-%E/kata/gateway.env
+ExecStart=%h/.local/bin/kata-gateway
+
+[Install]
+WantedBy=default.target

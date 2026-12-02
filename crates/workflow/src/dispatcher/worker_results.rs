@@ -20,6 +20,48 @@ impl Dispatcher {
         if let Err(error) = self.reconcile_terminal_placement_ownership(attempt_id) {
             tracing::warn!(%error, "worker result committed; placement ownership cleanup deferred");
         }
+        if let Some(settler) = self.gateway_slice_settler.clone()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let db = std::sync::Arc::clone(self.execution_lifecycle().db());
+            handle.spawn(async move {
+                match settler
+                    .close_and_collect_marks(attempt_id, "attempt_settled")
+                    .await
+                {
+                    Ok(marks) if !marks.is_empty() => match db.adopt_gateway_marks(attempt_id, &marks) {
+                        Ok(summary) => {
+                            tracing::info!(
+                                %attempt_id,
+                                inserted = summary.inserted,
+                                already_present = summary.already_present,
+                                total_marks = summary.total_attempt_marks,
+                                any_delivered = summary.any_delivered,
+                                any_unknown = summary.any_unknown,
+                                input_tokens = summary.total_input_tokens,
+                                output_tokens = summary.total_output_tokens,
+                                "dispatcher: closed gateway slice and adopted authoritative marks"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %attempt_id,
+                                %error,
+                                "dispatcher: failed to durably adopt closed gateway marks"
+                            );
+                        }
+                    },
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %attempt_id,
+                            %error,
+                            "dispatcher: gateway slice revocation/mark collection failed"
+                        );
+                    }
+                }
+            });
+        }
     }
 
     pub(super) fn plan_worker_failure(

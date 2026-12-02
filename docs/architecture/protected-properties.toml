@@ -1714,12 +1714,12 @@ acknowledged = true
 
 [[property]]
 id = "bounded-cleanup"
-statement = "bounded ownership and cleanup of attempts, descendants, sessions, roots, and spools; and"
+statement = "bounded ownership and cleanup of attempts, descendants, sessions, roots, and spools;"
 host_dependent = true
 
 [[property.citation]]
 at = "docs/architecture/protected-properties.md#protected-properties"
-quote = "bounded ownership and cleanup of attempts, descendants, sessions, roots, and spools; and"
+quote = "bounded ownership and cleanup of attempts, descendants, sessions, roots, and spools;"
 
 [[property.citation]]
 at = "docs/architecture/0001-replacement-architecture.md#agent-execution"
@@ -2035,12 +2035,12 @@ acknowledged = true
 
 [[property]]
 id = "refusal-without-fallback"
-statement = "refusal, without a weaker fallback, when a required capability is absent."
+statement = "refusal, without a weaker fallback, when a required capability is absent;"
 host_dependent = true
 
 [[property.citation]]
 at = "docs/architecture/protected-properties.md#protected-properties"
-quote = "refusal, without a weaker fallback, when a required capability is absent."
+quote = "refusal, without a weaker fallback, when a required capability is absent;"
 
 [[property.citation]]
 at = "docs/architecture/0001-replacement-architecture.md#initial-profiles"
@@ -2220,6 +2220,115 @@ missing = "clause"
 clause = "the route scanner's completeness count is independent of the scanner it counts"
 reason = "R4-15 (plausible, not reproduced): the count shares its lexer with the scanner; no trigger in the tree. Lane after the tag. Owner packet Part C, accepted. [L3 C-59]"
 acknowledged = true
+
+# ──
+
+[[property]]
+id = "effect-permit-at-most-once"
+statement = "at most one performed effect per permit identity;"
+host_dependent = false
+
+[[property.citation]]
+at = "docs/architecture/protected-properties.md#protected-properties"
+quote = "at most one performed effect per permit identity;"
+
+[[property.citation]]
+at = "docs/architecture/0002-effect-permits.md#consequences-and-acceptance"
+quote = "at most one performed effect per permit identity"
+
+[[property.cell]]
+package = "kata-core"
+binary = "operational_forge_intent"
+test = "one_intent_is_open_at_a_time_and_no_push_follows_a_performed_one"
+kind = "host-free"
+layer = "L1"
+pins = "operational.db refuses a second open intent on an attempt and refuses any second push intent after a performed push (verified via second read-only handle)"
+
+[[property.cell]]
+package = "kata-core"
+binary = "operational_gateway_mark"
+test = "gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts"
+kind = "host-free"
+layer = "L1"
+pins = "adopted_gateway_marks enforces UNIQUE(gateway_generation, mark_seq): re-adopting identical marks converges idempotently without duplicating rows, and conflicting marks on an existing permit identity roll back the whole batch (verified via second read-only handle)"
+
+[[property.cell]]
+package = "kata-workflow"
+binary = "workspace_effect"
+test = "crash_after_forge_pr_receipt_recorded_does_not_recreate_pr"
+kind = "host-free"
+layer = "L1"
+pins = "a crash immediately after the pull request's PERFORMED receipt commits replays the recorded outcome without issuing a second push or a second gh pr create (verified against the remote git hook log, the stateful fake forge log, and a second read-only SQLite handle)"
+
+# ──
+
+[[property]]
+id = "effect-permit-intent-before-effect"
+statement = "no effect issued before its intent commits, and no receipt outside the transaction that records the effect's result; and"
+host_dependent = false
+
+[[property.citation]]
+at = "docs/architecture/protected-properties.md#protected-properties"
+quote = "no effect issued before its intent commits, and no receipt outside the transaction that records the effect's result; and"
+
+[[property.citation]]
+at = "docs/architecture/0002-effect-permits.md#consequences-and-acceptance"
+quote = "no effect issued before its intent commits, and no receipt outside the transaction that records the effect's result"
+
+[[property.cell]]
+package = "kata-core"
+binary = "operational_forge_intent"
+test = "a_verdict_is_written_once_and_a_receipt_only_says_performed"
+kind = "host-free"
+layer = "L1"
+pins = "operational.db enforces that a receipt only writes a PERFORMED verdict on an already-committed open intent and refuses a second verdict or a receipt without a committed intent (verified via second read-only handle)"
+
+[[property.cell]]
+package = "kata-workflow"
+binary = "workspace_effect"
+test = "crash_after_forge_read_before_push_intent_records_no_intent_and_pushes_once"
+kind = "host-free"
+layer = "L1"
+pins = "a crash after reading the remote head and before committing the push intent leaves zero intents and zero pushes in the remote's own post-receive log; recovery pushes once"
+
+[[property.cell]]
+package = "kata-workflow"
+binary = "gateway_slice_settlement"
+test = "capsule_settlement_closes_gateway_slice_and_adopts_marks_durably"
+kind = "host-free"
+layer = "L1"
+pins = "when a capsule attempt settles, Dispatcher closes its gateway slice via GatewaySliceSettler and durably commits the gateway-recorded marks into adopted_gateway_marks (verified via second read-only SQLite handle)"
+
+# ──
+
+[[property]]
+id = "effect-permit-no-reperform-unresolved"
+statement = "no automatic re-performance of an effect whose intent has no verdict."
+host_dependent = false
+
+[[property.citation]]
+at = "docs/architecture/protected-properties.md#protected-properties"
+quote = "no automatic re-performance of an effect whose intent has no verdict."
+
+[[property.citation]]
+at = "docs/architecture/0002-effect-permits.md#consequences-and-acceptance"
+quote = "no automatic re-performance of an effect whose intent has no verdict"
+
+[[property.cell]]
+package = "kata-core"
+binary = "operational_forge_intent"
+test = "no_attempt_resolves_past_an_open_intent"
+kind = "host-free"
+layer = "L1"
+pins = "operational.db refuses to resolve an attempt completed while any forge_intents row on that attempt still has no verdict (verified via second read-only handle)"
+
+[[property.cell]]
+package = "kata-workflow"
+binary = "workspace_effect"
+test = "a_pull_request_closed_before_recovery_is_adopted_with_one_create"
+kind = "host-free"
+layer = "L1"
+pins = "an open PR intent left by a crash after gh pr create is resolved by its marker observer (including when closed) rather than automatically re-performing gh pr create (verified against the stateful fake forge's argv log)"
 
 [[construct]]
 id = "shell-stage"
@@ -17828,6 +17937,17 @@ missing = "clause"
 clause = "the shipped restart recovers this boundary as the pin states"
 reason = "mirror class (C-06), the pin's recovery is the cell's own call, not the shipped restart's: calls drive_pending_workspace_effects; no kata-api or live cell; D3 exercised them. Owner packet: acknowledge; a restart-driven cell, read raw, in the first lane after the tag. [L3 B-M06]"
 acknowledged = true
+
+[[crash_family.boundary]]
+name = "after_forge_pr_receipt_recorded"
+
+[[crash_family.boundary.cell]]
+package = "kata-workflow"
+binary = "workspace_effect"
+test = "crash_after_forge_pr_receipt_recorded_does_not_recreate_pr"
+kind = "host-free"
+layer = "L1"
+pins = "the child commits both the push receipt and the pull request PERFORMED receipt together with the completed attempt resolution and dies immediately after; the raw read-only handle confirms completed state with performed receipts before recovery, and a subsequent recovery pass replays cleanly with zero additional pushes in the remote log and zero additional gh pr create calls in the stateful fake forge"
 
 [[crash_family]]
 family = "nix"

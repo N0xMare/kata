@@ -213,13 +213,7 @@ in
         WorkingDirectory = cfg.stateDir;
 
         # ADR 0003 §4 + ADR 0005 §5: system-slice cgroup v2 delegation and double-fault backstops.
-        Delegate = true;
-        DelegateControllers = [
-          "cpu"
-          "io"
-          "memory"
-          "pids"
-        ];
+        Delegate = "cpu io memory pids";
         CPUAccounting = true;
         MemoryAccounting = true;
         IOAccounting = true;

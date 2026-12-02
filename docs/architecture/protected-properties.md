@@ -46,20 +46,25 @@ kata preserves:
 - a derived surface that exposes a subset of its principal and never advertises what its
   principal lacks, save MCP's pinned workstation-local forms (ADR 0004);
 - bounded ownership and cleanup of attempts, descendants, sessions, roots, and
-  spools; and
-- refusal, without a weaker fallback, when a required capability is absent.
+  spools;
+- refusal, without a weaker fallback, when a required capability is absent;
+- at most one performed effect per permit identity;
+- no effect issued before its intent commits, and no receipt outside the transaction
+  that records the effect's result; and
+- no automatic re-performance of an effect whose intent has no verdict.
 
 Effects are settled per attempt. An attempt's terminal records what the main can prove
 about it: a completed attempt is accepted at most once and replays; one PROVEN NOT
 PERFORMED may be redone; one PROVEN AMBIGUOUS (or unclassified) is never re-run
 automatically and is left to the operator. Trees the main lands are idempotent by
 content, and a workspace effect is classified from the repository it changed rather
-than performed again. Two doors refine the attempt: a `forge_export`'s push and its pull
-request each carry an intent row, committed before the effect's first byte, with the
-verdict its receipt or its observer writes (ADR 0002 as ADR 0003 amends it; "Workspace
-effect" below). kata keeps no other per-effect record; ADR 0002
-(`docs/architecture/0002-effect-permits.md`) proposes them for the other doors the main
-performs.
+than performed again. Two doors refine the attempt under accepted
+[ADR 0002](0002-effect-permits.md) (as amended by ADR 0003): a `forge_export`'s push
+and its pull request each carry a `forge_intents` row, committed before the effect's
+first byte, with the verdict its receipt or its observer writes ("Workspace effect"
+below); and embedded-harness model requests leave the capsule through the Model Gateway,
+which records per-request marks under an attempt-scoped slice that the main revokes and
+durably adopts into `adopted_gateway_marks` when the attempt settles.
 
 A worker's death settles every attempt it holds, so the main declares it only on what it
 observed. A worker whose connection closes is settled at once. A worker whose connection

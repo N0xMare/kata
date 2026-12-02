@@ -120,8 +120,7 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
     for required in [
         "systemd.slices.\"kata-capsules\"",
         "Slice = cfg.slice;",
-        "Delegate = true;",
-        "DelegateControllers = [",
+        "Delegate = \"cpu io memory pids\";",
         "Type = \"notify\";",
         "WatchdogSec = \"10s\";",
         "NotifyAccess = \"main\";",

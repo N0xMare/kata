@@ -1,0 +1,9 @@
+[Unit]
+Description=Delegated cgroup v2 slice for kata execution nodes and rootless OCI capsules
+Documentation=https://github.com/N0xMare/kata
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes

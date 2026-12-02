@@ -1,0 +1,32 @@
+[Unit]
+Description=kata execution node (rootless OCI on pinned youki)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+Slice=kata-capsules.slice
+User=kata-node
+Group=kata-node
+StateDirectory=kata-node
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/kata-node
+Delegate=cpu io memory pids
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+KillMode=control-group
+KillSignal=SIGKILL
+WatchdogSec=10s
+WatchdogSignal=SIGKILL
+NotifyAccess=main
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+EnvironmentFile=-/etc/kata/worker.env
+EnvironmentFile=-/var/lib/kata-node/provider.env
+ExecStart=/usr/local/bin/kata-worker connect
+
+[Install]
+WantedBy=multi-user.target

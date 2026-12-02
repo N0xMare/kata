@@ -17,6 +17,7 @@ axum.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
 kata-gateway.workspace = true
+kata-types.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

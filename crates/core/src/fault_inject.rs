@@ -437,6 +437,10 @@ pub const OPERATIONAL_CRASH_BOUNDARIES: &[OperationalCrashBoundary] = &[
         family: OperationalBoundaryFamily::Jj,
     },
     OperationalCrashBoundary {
+        name: "after_forge_pr_receipt_recorded",
+        family: OperationalBoundaryFamily::Jj,
+    },
+    OperationalCrashBoundary {
         name: "after_nix_root_staged_before_manifest_durable",
         family: OperationalBoundaryFamily::Nix,
     },

@@ -1,11 +1,12 @@
 # ADR 0002: Effect permits at the main's effect doors
 
-- Status: Proposed — after 0.0.1; decisions 1 to 4 amended by ADR 0003 ("What this
-  amends"); implemented at one door only, the forge export's push and pull request
-  (ADR 0003's stage E1), and not accepted there: the ledger has no property per
-  guarantee, and no crash cell follows the recording of the pull request's receipt (see
-  "Consequences and acceptance"); the model request's door is owed to ADR 0003's stage S3
-- Date: 2026-10-22
+- Status: Accepted — amended by ADR 0003 ("What this amends"); implemented and
+  ledger-pinned for both effect doors: the forge export's push and pull request
+  (`forge_intents`, ADR 0003 stage E1, with crash cells at every boundary including
+  `after_forge_pr_receipt_recorded`) and the model request door (`adopted_gateway_marks`
+  in operational schema 50 and slice revocation/mark adoption at attempt settlement,
+  ADR 0003 stage S3)
+- Date: 2026-10-22 (accepted 2026-12-02)
 - Scope: per-effect exactly-once records for effects the main performs or adopts
 
 ## Context
@@ -49,7 +50,7 @@ in flight. Where a lookup existed when this ADR was written — the forge export
 open-pull-request check — it was a per-door convention keyed on a name the door chose,
 not a rule the engine enforces for every effect it performs.
 
-## Decision (proposed)
+## Decision
 
 1. **End-to-end scope.** Permits exist only at doors the main performs or adopts. An
    effect that is idempotent by content — a CAS object, a jj or git tree landed by
@@ -57,8 +58,9 @@ not a rule the engine enforces for every effect it performs.
    to an external API, is out of scope: the main can neither gate nor observe it, so a
    permit there would record a claim nothing can check. *As amended by ADR 0003:* an
    embedded-harness model request is no longer such a call — it leaves the capsule
-   through the gateway, a door kata gates and records (ADR 0003's stage S3, not yet
-   built); any other call an agent makes from inside a capsule stays out of scope.
+   through the Model Gateway, a door kata gates and records (ADR 0003's stage S3,
+   adopted into `operational.db`'s `adopted_gateway_marks` when the attempt settles);
+   any other call an agent makes from inside a capsule stays out of scope.
 2. **Identity from deterministic coordinates.** A permit's identity is derived from
    the program's coordinates — execution, stage, attempt, and the effect's index
    within the attempt — and is minted where the effect originates, the way a sync

@@ -186,6 +186,31 @@ pub struct Dispatcher {
     node_fence: Arc<std::sync::OnceLock<Arc<dyn NodeFence>>>,
     /// Held for the whole of one [`Dispatcher::handle_worker_death`]: see there.
     worker_deaths: Arc<tokio::sync::Mutex<()>>,
+    /// Optional Model Gateway slice closer wired by `kata-control` when
+    /// `--gateway-url` is configured (ADR 0002, ADR 0003 §5).
+    gateway_slice_settler: Option<Arc<dyn GatewaySliceSettler>>,
+}
+
+/// Authoritative Model Gateway slice closer invoked when a capsule attempt
+/// reaches terminal settlement (ADR 0002, ADR 0003 §5).
+///
+/// Revokes the attempt's spend slice at the gateway (`POST /control/v1/slices/{id}/revoke`)
+/// and returns its closed marks for durable adoption into `operational.db`.
+pub trait GatewaySliceSettler: Send + Sync {
+    /// Close `slice-<attempt_id>` at the gateway and return all closed marks
+    /// ready for durable adoption into `operational.db`.
+    fn close_and_collect_marks<'a>(
+        &'a self,
+        attempt_id: Ulid,
+        reason: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<kata_core::operational::NewAdoptedGatewayMark>, String>,
+                > + Send
+                + 'a,
+        >,
+    >;
 }
 
 const STARTUP_RECOVERY_NOT_REQUIRED_OPEN: u8 = 0;
@@ -462,7 +487,17 @@ impl Dispatcher {
             dispatch_charges: Arc::default(),
             node_fence: Arc::default(),
             worker_deaths: Arc::default(),
+            gateway_slice_settler: None,
         }
+    }
+
+    /// Attach an authoritative Model Gateway slice closer invoked at capsule
+    /// attempt settlement to revoke the attempt's spend slice and adopt its
+    /// closed marks into `operational.db` (ADR 0002, ADR 0003 §5).
+    #[must_use]
+    pub fn with_gateway_slice_settler(mut self, settler: Arc<dyn GatewaySliceSettler>) -> Self {
+        self.gateway_slice_settler = Some(settler);
+        self
     }
 
     /// Raise the ordered-shutdown fence every live runner parks against. Called

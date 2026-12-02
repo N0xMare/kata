@@ -3896,6 +3896,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "kata-gateway",
+ "kata-types",
  "serde_json",
  "tokio",
  "tracing",

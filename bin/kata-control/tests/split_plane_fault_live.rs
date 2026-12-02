@@ -1078,3 +1078,264 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
         "expected node_revoked refusal, got: {err_text}"
     );
 }
+
+fn recv_notify_datagram(sock: &std::os::unix::net::UnixDatagram, expected: &str, daemon: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let mut buf = [0u8; 128];
+        match sock.recv(&mut buf) {
+            Ok(n) => {
+                let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+                if msg == expected {
+                    return;
+                }
+                seen.push(msg);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(err) => panic!("{daemon} notify socket recv error: {err}"),
+        }
+    }
+    panic!("{daemon} did not deliver sd_notify `{expected}` within 15s (seen: {seen:?})");
+}
+
+#[test]
+#[ignore = "live rootless-OCI split-plane fault proof"]
+fn all_four_daemons_deliver_live_sd_notify_ready_watchdog_and_stopping_datagrams() {
+    use std::os::unix::net::UnixDatagram;
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_bin = sibling_bin("kata-worker");
+    let control_bin = sibling_bin("kata-control");
+    let effects_bin = sibling_bin("kata-effects");
+    let gateway_bin = sibling_bin("kata-gateway");
+
+    let repo = root.path().join("repo");
+    init_fixture_repo(&repo);
+    let control_data = root.path().join("control-data");
+    let node_state = root.path().join("node-state");
+    std::fs::create_dir_all(&control_data).unwrap();
+    std::fs::create_dir_all(&node_state).unwrap();
+    let cfg_path = root.path().join("kata.toml");
+    write_control_config(&cfg_path, &control_data);
+
+    let ctrl_pub = String::from_utf8(
+        Command::new(&control_bin)
+            .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let node_pub = String::from_utf8(
+        Command::new(&worker_bin)
+            .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let token_path = root.path().join("join-token.json");
+    assert!(
+        Command::new(&control_bin)
+            .args([
+                "node",
+                "token-create",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--name",
+                "notify-node-1",
+                "--slots",
+                "2",
+                "--out",
+                token_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(&control_bin)
+            .args([
+                "node",
+                "admit",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--token-file",
+                token_path.to_str().unwrap(),
+                "--pubkey",
+                &node_pub,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let bind_notify = |name: &str| -> (PathBuf, UnixDatagram) {
+        let p = root.path().join(format!("{name}.notify.sock"));
+        let s = UnixDatagram::bind(&p).expect("bind notify socket");
+        s.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set read timeout");
+        (p, s)
+    };
+
+    // 1. kata-effects: READY=1, WATCHDOG=1, SIGTERM -> STOPPING=1
+    let (eff_notify_path, eff_notify) = bind_notify("effects");
+    let effects_sock = root.path().join("effects.sock");
+    let mut eff_child = Command::new(&effects_bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--socket",
+            effects_sock.to_str().unwrap(),
+            "--control-pubkey",
+            &ctrl_pub,
+            "--commit-name",
+            "Kata Test",
+            "--commit-email",
+            "kata@example.test",
+        ])
+        .env("NOTIFY_SOCKET", &eff_notify_path)
+        .env("WATCHDOG_USEC", "1200000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-effects");
+    wait_stderr_markers(&mut eff_child, "kata-effects", &["KATA_EFFECTS_LISTENING="]);
+    let mut eff_guard = ChildGuard::new(eff_child);
+    recv_notify_datagram(&eff_notify, "READY=1", "kata-effects");
+    recv_notify_datagram(&eff_notify, "WATCHDOG=1", "kata-effects");
+
+    // 2. kata-gateway: READY=1, WATCHDOG=1, SIGTERM -> STOPPING=1
+    let (gw_notify_path, gw_notify) = bind_notify("gateway");
+    let gw_db = root.path().join("gateway.db");
+    let mut gw_child = Command::new(&gateway_bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--db",
+            gw_db.to_str().unwrap(),
+            "--control-token",
+            "notify-test-gw-token",
+        ])
+        .env("NOTIFY_SOCKET", &gw_notify_path)
+        .env("WATCHDOG_USEC", "1200000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-gateway");
+    wait_stderr_markers(&mut gw_child, "kata-gateway", &["KATA_GATEWAY_LISTENING="]);
+    let mut gw_guard = ChildGuard::new(gw_child);
+    recv_notify_datagram(&gw_notify, "READY=1", "kata-gateway");
+    recv_notify_datagram(&gw_notify, "WATCHDOG=1", "kata-gateway");
+
+    // 3. kata-control: READY=1, WATCHDOG=1, SIGTERM -> STOPPING=1
+    let (ctrl_notify_path, ctrl_notify) = bind_notify("control");
+    let cp_token = "notify-test-cp-token";
+    let mut ctrl_child = Command::new(&control_bin)
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--effects-socket",
+            effects_sock.to_str().unwrap(),
+            "--content-plane-listen",
+            "127.0.0.1:0",
+            "--content-plane-token",
+            cp_token,
+            "--node-session-listen",
+            "127.0.0.1:0",
+        ])
+        .env("NOTIFY_SOCKET", &ctrl_notify_path)
+        .env("WATCHDOG_USEC", "1200000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-control");
+    let ctrl_markers = wait_stderr_markers(
+        &mut ctrl_child,
+        "kata-control",
+        &[
+            "KATA_CONTENT_PLANE_LISTENING=",
+            "KATA_NODE_SESSION_LISTENING=",
+            "KATA_CONTROL_LISTENING=",
+        ],
+    );
+    let mut ctrl_guard = ChildGuard::new(ctrl_child);
+    recv_notify_datagram(&ctrl_notify, "READY=1", "kata-control");
+    recv_notify_datagram(&ctrl_notify, "WATCHDOG=1", "kata-control");
+
+    // 4. kata-worker: READY=1, WATCHDOG=1, SIGTERM -> STOPPING=1
+    let (provider_env, _unseal) = provision_youki_provider(root.path(), &worker_bin);
+    let (wrk_notify_path, wrk_notify) = bind_notify("worker");
+    let mut wrk_child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"])
+        .arg(&worker_bin)
+        .args([
+            "connect",
+            "--control-url",
+            &format!("ws://{}/ws", ctrl_markers[1].1),
+            "--control-pubkey",
+            &ctrl_pub,
+            "--state-dir",
+            node_state.to_str().unwrap(),
+            "--content-plane-url",
+            &format!("http://{}", ctrl_markers[0].1),
+            "--content-plane-token",
+            cp_token,
+            "--slots",
+            "2",
+            "--heartbeat-ms",
+            "300",
+        ])
+        .envs(provider_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("NOTIFY_SOCKET", &wrk_notify_path)
+        .env("WATCHDOG_USEC", "1200000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-worker");
+    wait_stderr_markers(&mut wrk_child, "kata-worker", &["KATA_WORKER_CONNECTED="]);
+    let mut wrk_guard = ChildGuard::new(wrk_child);
+    recv_notify_datagram(&wrk_notify, "READY=1", "kata-worker");
+    recv_notify_datagram(&wrk_notify, "WATCHDOG=1", "kata-worker");
+
+    // Graceful SIGTERM -> STOPPING=1 proof across all four daemons
+    let send_sigterm = |pid: u32| {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("send SIGTERM")
+                .success()
+        );
+    };
+    send_sigterm(wrk_guard.0.as_ref().unwrap().id());
+    recv_notify_datagram(&wrk_notify, "STOPPING=1", "kata-worker");
+    let _ = wrk_guard.0.as_mut().unwrap().wait();
+    wrk_guard.0 = None;
+
+    send_sigterm(ctrl_guard.0.as_ref().unwrap().id());
+    recv_notify_datagram(&ctrl_notify, "STOPPING=1", "kata-control");
+    let _ = ctrl_guard.0.as_mut().unwrap().wait();
+    ctrl_guard.0 = None;
+
+    send_sigterm(gw_guard.0.as_ref().unwrap().id());
+    recv_notify_datagram(&gw_notify, "STOPPING=1", "kata-gateway");
+    let _ = gw_guard.0.as_mut().unwrap().wait();
+    gw_guard.0 = None;
+
+    send_sigterm(eff_guard.0.as_ref().unwrap().id());
+    recv_notify_datagram(&eff_notify, "STOPPING=1", "kata-effects");
+    let _ = eff_guard.0.as_mut().unwrap().wait();
+    eff_guard.0 = None;
+}

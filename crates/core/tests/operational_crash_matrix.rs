@@ -1870,6 +1870,11 @@ const ELSEWHERE: &[Elsewhere] = &[
         home: "kata_workflow::workspace_effect (forge intents, armed child)",
         source: include_str!("../../workflow/tests/workspace_effect.rs"),
     },
+    Elsewhere {
+        boundary: "after_forge_pr_receipt_recorded",
+        home: "kata_workflow::workspace_effect (forge intents, armed child)",
+        source: include_str!("../../workflow/tests/workspace_effect.rs"),
+    },
 ];
 
 /// Every registered boundary is either driven by a cell above or NAMED as
@@ -2151,6 +2156,12 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         scope: "operational/forge_intent.rs::OperationalDb::resolve_forge_export_attempt",
         standing: Standing::NoCell(
             "The export's terminal: the optional write-once verdict, the no-open-intent refusal, and one `resolve_main_attempt_in_tx` — the shape `Group::ResolveMainAttempt` already crashes at, plus one `UPDATE forge_intents`, all or nothing at the commit. Its pre-commit window is armed at `after_forge_pr_create_before_receipt` (kata_workflow::workspace_effect); the refusal and the verdict-with-terminal commit are pinned by no_attempt_resolves_past_an_open_intent (operational_forge_intent)",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_mark.rs::OperationalDb::adopt_gateway_marks",
+        standing: Standing::NoCell(
+            "Idempotent batch adoption of closed Model Gateway marks keyed by `UNIQUE (gateway_generation, mark_seq)` in one writer transaction: a crash before commit adopts zero marks (the next slice-close delivery or reconciliation re-delivers the same batch); a crash after commit leaves the exact adopted rows, and re-delivery converges with zero duplicate rows while a conflicting terminal rolls back (`gateway_mark_conflict`) — pinned by operational_gateway_mark",
         ),
     },
     WriterTxn {

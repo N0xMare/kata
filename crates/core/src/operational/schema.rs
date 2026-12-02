@@ -355,7 +355,7 @@ use crate::store::sqlite_backed::{self, apply_wal_pragmas};
 ///
 /// A stamp ABOVE this is a newer binary's database and is refused before SQLite
 /// is opened at all.
-pub const OPERATIONAL_SCHEMA_VERSION: i64 = 49;
+pub const OPERATIONAL_SCHEMA_VERSION: i64 = 50;
 
 /// Milliseconds a blocked writer/reader waits on a held SQLite lock before it
 /// surfaces `SQLITE_BUSY`. Mirrors the workspace-wide 5s posture so the single
@@ -1647,6 +1647,44 @@ CREATE TABLE IF NOT EXISTS forge_intents (
 -- (attempt_id, effect_index) index.
 CREATE INDEX IF NOT EXISTS idx_forge_intents_execution
     ON forge_intents (execution_id, seq);
+
+-- Authoritative Model Gateway marks adopted into kata-control's operational authority
+-- (ADR 0002, ADR 0003 §5). Keyed idempotently by `(gateway_generation, mark_seq)` so
+-- repeated slice-close deliveries or replays never duplicate a mark.
+CREATE TABLE IF NOT EXISTS adopted_gateway_marks (
+    seq                 INTEGER NOT NULL PRIMARY KEY,
+    execution_id        BLOB    NOT NULL,
+    attempt_id          BLOB    NOT NULL,
+    slice_id            TEXT    NOT NULL,
+    gateway_generation  INTEGER NOT NULL,
+    mark_seq            INTEGER NOT NULL,
+    model               TEXT    NOT NULL,
+    protocol            TEXT    NOT NULL,
+    opened_at_ms        INTEGER NOT NULL,
+    closed_at_ms        INTEGER,
+    terminal_kind       TEXT    NOT NULL,
+    delivered           INTEGER NOT NULL,
+    input_tokens        INTEGER,
+    output_tokens       INTEGER,
+    cost_micros         INTEGER,
+    unknown_reason      TEXT,
+    adopted_at_ms       INTEGER NOT NULL,
+    UNIQUE (gateway_generation, mark_seq),
+    FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
+    FOREIGN KEY(attempt_id) REFERENCES attempts(attempt_id),
+    CHECK (length(execution_id) = 16),
+    CHECK (length(attempt_id) = 16),
+    CHECK (slice_id <> '' AND model <> '' AND protocol <> ''),
+    CHECK (gateway_generation >= 0 AND mark_seq >= 0),
+    CHECK (terminal_kind IN ('completed', 'rejected', 'not_forwarded', 'unknown')),
+    CHECK (delivered IN (0, 1)),
+    CHECK (terminal_kind = 'completed' OR (input_tokens IS NULL AND output_tokens IS NULL AND cost_micros IS NULL)),
+    CHECK (terminal_kind = 'unknown' OR unknown_reason IS NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_adopted_gateway_marks_attempt
+    ON adopted_gateway_marks (attempt_id, seq);
+CREATE INDEX IF NOT EXISTS idx_adopted_gateway_marks_execution
+    ON adopted_gateway_marks (execution_id, seq);
 ";
 
 /// The complete, coherent operational DDL — [`CREATE_OPERATIONAL_SCHEMA_TEMPLATE`]
@@ -1711,6 +1749,7 @@ pub const OPERATIONAL_TABLES: &[&str] = &[
     "execution_work_tree_heads",
     "execution_git_views",
     "forge_intents",
+    "adopted_gateway_marks",
 ];
 
 /// Every table's declared COLUMN SET, in declaration order — the SHAPE the
@@ -2043,6 +2082,28 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "last_read_error",
         ],
     ),
+    (
+        "adopted_gateway_marks",
+        &[
+            "seq",
+            "execution_id",
+            "attempt_id",
+            "slice_id",
+            "gateway_generation",
+            "mark_seq",
+            "model",
+            "protocol",
+            "opened_at_ms",
+            "closed_at_ms",
+            "terminal_kind",
+            "delivered",
+            "input_tokens",
+            "output_tokens",
+            "cost_micros",
+            "unknown_reason",
+            "adopted_at_ms",
+        ],
+    ),
 ];
 
 /// Every index the current schema declares. Each entry names a hot lookup path
@@ -2086,6 +2147,8 @@ pub const OPERATIONAL_INDEXES: &[&str] = &[
     "idx_execution_work_tree_heads_artifact",
     "idx_execution_git_views_artifact",
     "idx_forge_intents_execution",
+    "idx_adopted_gateway_marks_attempt",
+    "idx_adopted_gateway_marks_execution",
 ];
 
 struct OperationalIndexContract {
@@ -2349,6 +2412,20 @@ const OPERATIONAL_INDEX_CONTRACTS: &[OperationalIndexContract] = &[
         unique: false,
         predicate: None,
     },
+    OperationalIndexContract {
+        name: "idx_adopted_gateway_marks_attempt",
+        table: "adopted_gateway_marks",
+        columns: &["attempt_id", "seq"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_adopted_gateway_marks_execution",
+        table: "adopted_gateway_marks",
+        columns: &["execution_id", "seq"],
+        unique: false,
+        predicate: None,
+    },
 ];
 
 const TRANSITION_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
@@ -2512,6 +2589,26 @@ const FORGE_INTENT_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
     ("unanswered_reads", "INTEGER", 1, 0),
     ("last_unanswered_at_ms", "INTEGER", 0, 0),
     ("last_read_error", "TEXT", 0, 0),
+];
+
+const ADOPTED_GATEWAY_MARK_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
+    ("seq", "INTEGER", 1, 1),
+    ("execution_id", "BLOB", 1, 0),
+    ("attempt_id", "BLOB", 1, 0),
+    ("slice_id", "TEXT", 1, 0),
+    ("gateway_generation", "INTEGER", 1, 0),
+    ("mark_seq", "INTEGER", 1, 0),
+    ("model", "TEXT", 1, 0),
+    ("protocol", "TEXT", 1, 0),
+    ("opened_at_ms", "INTEGER", 1, 0),
+    ("closed_at_ms", "INTEGER", 0, 0),
+    ("terminal_kind", "TEXT", 1, 0),
+    ("delivered", "INTEGER", 1, 0),
+    ("input_tokens", "INTEGER", 0, 0),
+    ("output_tokens", "INTEGER", 0, 0),
+    ("cost_micros", "INTEGER", 0, 0),
+    ("unknown_reason", "TEXT", 0, 0),
+    ("adopted_at_ms", "INTEGER", 1, 0),
 ];
 
 const NIX_ENVIRONMENT_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
@@ -2862,6 +2959,11 @@ fn validate_schema(conn: &Connection) -> KataResult<()> {
         EXECUTION_EVIDENCE_CLAIM_COLUMN_CONTRACT,
     )?;
     validate_authority_column_contract(conn, "forge_intents", FORGE_INTENT_COLUMN_CONTRACT)?;
+    validate_authority_column_contract(
+        conn,
+        "adopted_gateway_marks",
+        ADOPTED_GATEWAY_MARK_COLUMN_CONTRACT,
+    )?;
     validate_index_contracts(conn)
 }
 

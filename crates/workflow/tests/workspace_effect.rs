@@ -7946,6 +7946,72 @@ fn a_closed_pull_request_whose_marker_was_deleted_is_opened_again() {
     );
 }
 
+/// **After the pull request's receipt commits** (`after_forge_pr_receipt_recorded`):
+/// the child pushed, opened the PR, and atomically committed BOTH the PR intent's
+/// `performed` receipt and the attempt's `completed` transition before dying.
+/// Re-driving pending workspace effects on recovery must be a pure no-op: zero
+/// extra pushes, zero duplicate PR creates, and the exact recorded `pr_url` stands
+/// (ADR 0002's fourth crash boundary: after the effect is recorded).
+///
+/// **Would red if:** recovery re-drove a resolved `forge_export` attempt or opened
+/// a second pull request after the receipt already committed.
+#[test]
+fn crash_after_forge_pr_receipt_recorded_does_not_recreate_pr() {
+    workspace_effect_child_entry();
+    if std::env::var(CHILD_MARKER).is_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fx = fixture_with(dir.path(), "forge_export", FixtureInvocation::FrozenTrunk);
+    counted_origin(dir.path(), &dir.path().join("repo"));
+    let (attempt_id, _spec) = claim_export(&fx);
+    drop(fx);
+    let fx = crash_with_the_stateful_forge(
+        "after_forge_pr_receipt_recorded",
+        dir.path(),
+        "crash_after_forge_pr_receipt_recorded_does_not_recreate_pr",
+    );
+    // Read via a second read-only handle BEFORE recovery: both intents and the
+    // attempt are already durably settled.
+    assert_eq!(forge_creates(dir.path()), 1, "the child opened one PR");
+    assert_eq!(pushes(dir.path()).len(), 1, "the child pushed once");
+    assert_eq!(attempt_state(&fx, attempt_id), "completed");
+    assert_eq!(
+        intents_read_only(&fx.planes.op_path, attempt_id),
+        [
+            intent(0, "push", "performed", "receipt"),
+            intent(1, "pull_request", "performed", "receipt"),
+        ]
+    );
+
+    // Recovery sweep runs after restart: must issue zero additional effects.
+    drive_with(&fx, &stateful_forge(dir.path()));
+    assert_eq!(attempt_state(&fx, attempt_id), "completed");
+    assert_eq!(
+        forge_creates(dir.path()),
+        1,
+        "no duplicate PR after receipt"
+    );
+    assert_eq!(
+        pushes(dir.path()).len(),
+        1,
+        "no duplicate push after receipt"
+    );
+    assert_eq!(
+        intents_read_only(&fx.planes.op_path, attempt_id),
+        [
+            intent(0, "push", "performed", "receipt"),
+            intent(1, "pull_request", "performed", "receipt"),
+        ]
+    );
+    let content = resolved_content_read_only(&fx.planes.op_path, attempt_id);
+    assert_eq!(
+        content["pr_url"].as_str(),
+        Some("https://forge.test/o/r/pull/1"),
+        "{content}"
+    );
+}
+
 /// Install `script` as `origin`'s `pre-receive` hook.
 fn pre_receive(origin: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt as _;

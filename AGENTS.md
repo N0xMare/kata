@@ -20,9 +20,9 @@ carry the contract: the Starlark frontend, the `kata` CLI, the API server, the R
 1. [`docs/architecture/0001-replacement-architecture.md`](docs/architecture/0001-replacement-architecture.md)
    — the accepted architecture and its trust boundaries.
    [`docs/architecture/0002-effect-permits.md`](docs/architecture/0002-effect-permits.md)
-   is a proposed ADR (per-effect permits), implemented so far only for the forge export's
-   push and pull request (ADR 0003's stage E1); the rest changes nothing until accepted,
-   after 0.0.1.
+   is the accepted effect-permits ADR (as amended by ADR 0003), covering the forge
+   export's push and pull request (`forge_intents`, stage E1) and the Model Gateway's
+   per-request marks (`adopted_gateway_marks`, stage S3).
 2. [`docs/architecture/protected-properties.md`](docs/architecture/protected-properties.md)
    — the properties the engine preserves and the constructs it ships, each checked
    against the ledger of tests that prove it.

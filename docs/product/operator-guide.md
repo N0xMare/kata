@@ -2593,10 +2593,11 @@ remote's refs unchanged and the fake `gh` only read.
 kata versions the durable formats below. `kata upgrade --dry-run --data-dir <dir>` previews
 what a data directory holds before you start this binary on it.
 
-- **The operational database is at schema 49** (it keeps per-effect intent rows only for
+- **The operational database is at schema 50** (it keeps per-effect intent rows for
   a `forge_export`'s push and pull request, `forge_intents`, each counting the reads its
-  observer's remote left unanswered and keeping the error its command returned, and no
-  other permit table; an
+  observer's remote left unanswered and keeping the error its command returned, plus
+  authoritative Model Gateway marks adopted at slice closure, `adopted_gateway_marks`,
+  keyed idempotently by `(gateway_generation, mark_seq)`; an
   attempt has no failure-retry park: `attempts` carries no retry deadline or retry
   counter, and `awaiting_retry` is not an attempt state; an execution's work head
   records the commit its latest `commit` effect finalized, `committed_commit_id`; every
@@ -2620,7 +2621,7 @@ what a data directory holds before you start this binary on it.
   `XDG_RUNTIME_DIR`).
   A data directory at any other
   schema is refused at boot: `operational.db schema version <n> is not the clean runtime
-  version 49; use a new empty data directory and preserve this directory offline`. A file
+  version 50; use a new empty data directory and preserve this directory offline`. A file
   with no stamp at all is refused naming both things it can be: `operational.db carries no
   schema stamp (version 0): either its first creation was interrupted before the schema
   committed, or it is an older or foreign file`, with the same recourse. `kata upgrade`,

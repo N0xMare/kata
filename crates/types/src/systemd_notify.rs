@@ -18,7 +18,7 @@ use std::time::Duration;
 const MIN_WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Send `READY=1` to systemd indicating the daemon has finished startup
-/// certification and is serving requests / connected to its control plane.
+/// initialization and is serving requests / connected to its control plane.
 pub fn notify_ready() -> io::Result<bool> {
     notify_state("READY=1")
 }

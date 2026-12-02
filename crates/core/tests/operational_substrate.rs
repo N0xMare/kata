@@ -2049,6 +2049,31 @@ fn a_schema_48_data_directory_is_refused_at_open() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
 }
 
+#[test]
+fn a_schema_49_data_directory_is_refused_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+    {
+        let db = OperationalDb::open(&path).unwrap();
+        submit(&db, Ulid::new(), 1);
+        db.debug_stamp_user_version(49).unwrap();
+    }
+    let bytes_before = std::fs::read(&path).unwrap();
+    let error = OperationalDb::open(&path).expect_err("a schema-49 directory is refused");
+    assert!(
+        matches!(error, KataError::SchemaMigrationRequired(_)),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!(
+            "schema version 49 is not the clean runtime version {OPERATIONAL_SCHEMA_VERSION}"
+        )) && message.contains("use a new empty data directory"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+}
+
 /// **The operator guide states the operational schema this build opens, and quotes
 /// the refusal a data directory at any other schema meets as this build prints it.**
 /// An operator reads the version and the recourse there, so a bump that leaves
@@ -2429,9 +2454,12 @@ fn operational_schema_declares_the_hot_path_indexes() {
     // newest-first read of one execution's intents. An attempt's own intents and the
     // `attempts` foreign-key child scan ride the table's UNIQUE (attempt_id,
     // effect_index) index, so they need none.
+    // `idx_adopted_gateway_marks_attempt` serves `adopted_gateway_marks(attempt_id)` and the
+    // `attempts -> adopted_gateway_marks` NO ACTION child scan; `idx_adopted_gateway_marks_execution`
+    // serves the `programs -> adopted_gateway_marks` ON DELETE CASCADE child scan.
     assert_eq!(
         OPERATIONAL_INDEXES.len(),
-        36,
+        38,
         "the declared index set changed; re-derive it from the repo query surfaces"
     );
 

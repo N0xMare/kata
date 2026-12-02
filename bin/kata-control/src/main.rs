@@ -670,6 +670,123 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
     }
 }
 
+/// Control-plane Model Gateway slice closer invoked whenever a capsule attempt
+/// settles terminal (ADR 0002, ADR 0003 §5). Revokes `slice-<attempt_id>` at
+/// the gateway so no post-settlement spend can occur on a partitioned worker
+/// and returns all closed marks for durable adoption into `operational.db`.
+struct ControlGatewaySliceSettler {
+    client: Arc<GatewayControlClient>,
+    operational: Arc<OperationalDb>,
+    cas: Arc<kata_core::store::CasStore>,
+}
+
+impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettler {
+    fn close_and_collect_marks<'a>(
+        &'a self,
+        attempt_id: Ulid,
+        reason: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<kata_core::operational::NewAdoptedGatewayMark>, String>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            // Only `Agent` capsules mint gateway slices; skip shell/command capsules
+            // cleanly without making an unnecessary gateway RPC.
+            let is_agent = self
+                .operational
+                .recovered_attempt(attempt_id)
+                .ok()
+                .flatten()
+                .and_then(|rec| {
+                    rec.arm().ok().and_then(|arm| match arm {
+                        kata_core::operational::AttemptArm::Capsule(occ_id) => Some(occ_id.0.0),
+                        kata_core::operational::AttemptArm::Main(_) => None,
+                    })
+                })
+                .and_then(|occ_id| self.operational.occurrence(occ_id).ok().flatten())
+                .and_then(|occ| occ.capsule_id)
+                .and_then(|cid| self.operational.capsule(cid).ok().flatten())
+                .and_then(|row| {
+                    self.cas
+                        .get(&kata_types::primitives::ObjectId::new(
+                            row.capsule_object_id,
+                        ))
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|bytes| serde_json::from_slice::<Capsule>(&bytes).ok())
+                .is_some_and(|cap| matches!(cap.process(), CapsuleProcess::Agent(_)));
+            if !is_agent {
+                return Ok(Vec::new());
+            }
+
+            let slice_id = format!("slice-{attempt_id}");
+            let closed = match self.client.revoke_slice(&slice_id, reason).await {
+                Ok(resp) => resp,
+                Err(kata_gateway_contract::GatewayContractError::Refused {
+                    code: kata_gateway_contract::GatewayRefusalCode::AttemptFenced,
+                    ..
+                }) => {
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(format!("revoke_slice({slice_id}): {err}")),
+            };
+
+            let marks = closed
+                .marks
+                .into_iter()
+                .map(|m| {
+                    let terminal = match m.terminal {
+                        kata_gateway_contract::MarkTerminal::Completed { usage, delivered } => {
+                            kata_core::operational::AdoptedMarkTerminal::Completed {
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                cost_micros: usage.cost_micros,
+                                delivered,
+                            }
+                        }
+                        kata_gateway_contract::MarkTerminal::Rejected { .. } => {
+                            kata_core::operational::AdoptedMarkTerminal::Rejected {
+                                delivered: false,
+                            }
+                        }
+                        kata_gateway_contract::MarkTerminal::NotForwarded { .. } => {
+                            kata_core::operational::AdoptedMarkTerminal::NotForwarded
+                        }
+                        kata_gateway_contract::MarkTerminal::Unknown { reason, delivered } => {
+                            kata_core::operational::AdoptedMarkTerminal::Unknown {
+                                reason,
+                                delivered,
+                            }
+                        }
+                        kata_gateway_contract::MarkTerminal::Open => {
+                            kata_core::operational::AdoptedMarkTerminal::Unknown {
+                                reason: "open_at_slice_close".to_owned(),
+                                delivered: true,
+                            }
+                        }
+                    };
+                    kata_core::operational::NewAdoptedGatewayMark {
+                        gateway_generation: m.gateway_generation,
+                        mark_seq: m.mark_seq,
+                        slice_id: m.slice_id,
+                        model: m.model,
+                        protocol: m.protocol.as_str().to_owned(),
+                        opened_at_ms: m.opened_at_unix_ms,
+                        closed_at_ms: m.closed_at_unix_ms,
+                        terminal,
+                    }
+                })
+                .collect();
+            Ok(marks)
+        })
+    }
+}
+
 struct ServeOpts {
     config_path: PathBuf,
     control_key_file: Option<PathBuf>,
@@ -1031,6 +1148,16 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         Some(bound) => dispatcher_base.with_node_environment(bound),
         None => dispatcher_base,
     };
+    let dispatcher_base = match gateway_live.as_ref() {
+        Some((_, gw_client)) => {
+            dispatcher_base.with_gateway_slice_settler(Arc::new(ControlGatewaySliceSettler {
+                client: Arc::clone(gw_client),
+                operational: Arc::clone(&operational),
+                cas: stage_cache.shared_cas(),
+            }))
+        }
+        None => dispatcher_base,
+    };
     let (dispatcher_base, startup_recovery_guard) =
         dispatcher_base
             .with_startup_recovery_fence()
@@ -1232,10 +1359,33 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let mut server_task = server.spawn_on(listener);
 
     eprintln!("KATA_CONTROL_LISTENING={bound_addr}");
+    if let Err(err) = kata_types::systemd_notify::notify_ready() {
+        tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
+    }
+    let watchdog_task = kata_types::systemd_notify::watchdog_interval().map(|period| {
+        tracing::info!(
+            watchdog_period_ms = period.as_millis(),
+            "arming systemd WATCHDOG=1 heartbeat loop"
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = kata_types::systemd_notify::notify_watchdog() {
+                    tracing::warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+                }
+            }
+        })
+    });
     tracing::info!(%bound_addr, node_id = %cfg.node.id, "kata-control listening");
 
     wait_for_shutdown_signal().await;
 
+    let _ = kata_types::systemd_notify::notify_stopping();
+    if let Some(task) = watchdog_task {
+        task.abort();
+    }
     let _ = server_task.finish_shutdown(Duration::from_secs(5)).await;
     if let Some(task) = content_plane_task {
         task.abort();

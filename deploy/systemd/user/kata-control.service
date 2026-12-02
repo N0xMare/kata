@@ -1,0 +1,18 @@
+[Unit]
+Description=kata durable control plane (user mode)
+After=default.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=15s
+KillMode=control-group
+WorkingDirectory=%S/kata/control
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+EnvironmentFile=-%E/kata/control.env
+ExecStart=%h/.local/bin/kata-control serve --config %E/kata/kata.toml
+
+[Install]
+WantedBy=default.target

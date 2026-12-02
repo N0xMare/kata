@@ -1,0 +1,28 @@
+[Unit]
+Description=kata durable control plane (kata-control)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=15s
+KillMode=control-group
+User=kata-control
+Group=kata-control
+StateDirectory=kata-control
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/kata-control
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/kata-control
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+EnvironmentFile=-/etc/kata/control.env
+ExecStart=/usr/local/bin/kata-control serve --config /etc/kata/kata.toml
+
+[Install]
+WantedBy=multi-user.target

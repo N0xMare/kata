@@ -51,14 +51,15 @@ pub use ledger::{
     agent_invocation_graph_from_records, invocation_status_for,
 };
 pub use operational::{
-    ArtifactDeclaration, ArtifactKind, ArtifactRow, AttemptClaimSpec, CapsuleDeclaration,
-    CapsuleRow, CasRootOwner, CasRootSpec, ClaimOutcome, CommandSpec, EnvironmentDeclaration,
-    EnvironmentRow, EventAcceptance, ExecutionLifecycleView, FireOutcome, InstallOutcome,
-    InvocationKind, InvocationRecord, InvocationView, LifecycleRow, LifecycleState,
-    MissedFirePolicy, OPERATIONAL_INDEXES, OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS,
-    OPERATIONAL_TABLES, OperationalDb, ProgramRecord, ProgramView, RebindOutcome,
-    RefusedFireOutcome, ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow,
-    StoredCasRoot, SubmitOutcome, refuse_newer_operational_schema,
+    AdoptedGatewayMarkRecord, AdoptedMarkTerminal, ArtifactDeclaration, ArtifactKind, ArtifactRow,
+    AttemptClaimSpec, CapsuleDeclaration, CapsuleRow, CasRootOwner, CasRootSpec, ClaimOutcome,
+    CommandSpec, EnvironmentDeclaration, EnvironmentRow, EventAcceptance, ExecutionLifecycleView,
+    FireOutcome, GatewayMarkAdoptionSummary, InstallOutcome, InvocationKind, InvocationRecord,
+    InvocationView, LifecycleRow, LifecycleState, MissedFirePolicy, NewAdoptedGatewayMark,
+    OPERATIONAL_INDEXES, OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS, OPERATIONAL_TABLES,
+    OperationalDb, ProgramRecord, ProgramView, RebindOutcome, RefusedFireOutcome,
+    ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow, StoredCasRoot,
+    SubmitOutcome, refuse_newer_operational_schema,
 };
 pub use sqlite_immutable::inspect_optional_immutable_sqlite;
 pub use telemetry::{

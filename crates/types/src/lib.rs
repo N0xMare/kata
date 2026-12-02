@@ -97,6 +97,7 @@ pub mod sandbox_seccomp;
 // type shared by the workflow definition, the checked IR, and verifier
 // diagnostics; `file` is a BASENAME so a span never carries a host path.
 pub mod source;
+pub mod systemd_notify;
 pub mod time;
 // The one bound left on a unix socket path once kata addresses it through its
 // parent's descriptor: the file name's length.

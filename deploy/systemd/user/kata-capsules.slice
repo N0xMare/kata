@@ -1,0 +1,8 @@
+[Unit]
+Description=Delegated cgroup v2 slice for user-mode kata execution nodes and rootless OCI capsules
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes

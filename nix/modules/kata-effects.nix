@@ -127,7 +127,10 @@ in
       ];
 
       serviceConfig = {
-        Type = "simple";
+        Type = "notify";
+        NotifyAccess = "main";
+        WatchdogSec = "15s";
+        KillMode = "control-group";
         User = cfg.user;
         Group = cfg.group;
         StateDirectory = "kata-effects";

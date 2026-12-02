@@ -218,8 +218,25 @@ async fn main() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
+    });
+
+    let watchdog_task = kata_types::systemd_notify::watchdog_interval().map(|period| {
+        tracing::info!(
+            watchdog_period_ms = period.as_millis(),
+            "arming systemd WATCHDOG=1 heartbeat loop"
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = kata_types::systemd_notify::notify_watchdog() {
+                    tracing::warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+                }
+            }
+        })
     });
 
     match (args.socket, args.listen) {
@@ -242,6 +259,9 @@ async fn main() -> anyhow::Result<()> {
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
                 .with_context(|| format!("chmod 0660 {}", socket_path.display()))?;
             eprintln!("KATA_EFFECTS_LISTENING={}", socket_path.display());
+            if let Err(err) = kata_types::systemd_notify::notify_ready() {
+                tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
+            }
             tracing::info!(
                 socket = %socket_path.display(),
                 repos = ?mounted_names,
@@ -250,6 +270,10 @@ async fn main() -> anyhow::Result<()> {
                 "kata-effects listening on unix socket"
             );
             server.serve_unix_listener(listener, shutdown_rx).await?;
+            let _ = kata_types::systemd_notify::notify_stopping();
+            if let Some(task) = watchdog_task {
+                task.abort();
+            }
             let _ = std::fs::remove_file(&socket_path);
         }
         (None, Some(addr)) => {
@@ -258,6 +282,9 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("bind kata-effects tcp listener at {addr}"))?;
             let bound = listener.local_addr().context("read bound tcp addr")?;
             eprintln!("KATA_EFFECTS_LISTENING={bound}");
+            if let Err(err) = kata_types::systemd_notify::notify_ready() {
+                tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
+            }
             tracing::info!(
                 listen = %bound,
                 repos = ?mounted_names,
@@ -266,14 +293,40 @@ async fn main() -> anyhow::Result<()> {
                 "kata-effects listening on tcp"
             );
             server.serve_tcp_listener(listener, shutdown_rx).await?;
+            let _ = kata_types::systemd_notify::notify_stopping();
+            if let Some(task) = watchdog_task {
+                task.abort();
+            }
         }
         (Some(_), Some(_)) => {
+            if let Some(task) = watchdog_task {
+                task.abort();
+            }
             bail!("specify either --socket or --listen, not both");
         }
         (None, None) => {
+            if let Some(task) = watchdog_task {
+                task.abort();
+            }
             bail!("specify either --socket <path> or --listen <addr>");
         }
     }
 
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

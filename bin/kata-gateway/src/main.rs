@@ -154,13 +154,55 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("bind kata-gateway on {}", cli.listen))?;
     let bound_addr = listener.local_addr().context("read bound gateway addr")?;
     eprintln!("KATA_GATEWAY_LISTENING={bound_addr}");
+    if let Err(err) = kata_types::systemd_notify::notify_ready() {
+        tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
+    }
+    let watchdog_task = kata_types::systemd_notify::watchdog_interval().map(|period| {
+        tracing::info!(
+            watchdog_period_ms = period.as_millis(),
+            "arming systemd WATCHDOG=1 heartbeat loop"
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = kata_types::systemd_notify::notify_watchdog() {
+                    tracing::warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+                }
+            }
+        })
+    });
     tracing::info!(
         listen = %bound_addr,
         gateway_generation = journal.gateway_generation(),
         "kata-gateway listening"
     );
     axum::serve(listener, gateway_router(state))
+        .with_graceful_shutdown(async {
+            wait_for_shutdown_signal().await;
+            let _ = kata_types::systemd_notify::notify_stopping();
+        })
         .await
         .context("serve kata-gateway")?;
+    if let Some(task) = watchdog_task {
+        task.abort();
+    }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

@@ -91,6 +91,7 @@ mod output;
 pub use output::{resolve_authoritative_output_payload, verify_authoritative_output_references};
 mod evidence;
 mod forge_intent;
+mod gateway_mark;
 mod git_view;
 mod occurrences;
 mod records;
@@ -158,6 +159,10 @@ pub use expansion::{
 pub use forge_intent::{
     ForgeIntentEffect, ForgeIntentId, ForgeIntentOutcome, ForgeIntentRecord, ForgeIntentVerdict,
     ForgeVerdictSource, NewForgeIntent, RecordedForgeVerdict, UnansweredReads,
+};
+pub use gateway_mark::{
+    AdoptedGatewayMarkRecord, AdoptedMarkTerminal, GatewayMarkAdoptionSummary,
+    NewAdoptedGatewayMark,
 };
 pub use git_view::{ExecutionGitView, GIT_VIEW_DIVERGENT};
 pub use lifecycle_view::{

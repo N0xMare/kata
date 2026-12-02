@@ -518,6 +518,7 @@ impl ExportDrive<'_> {
             settle,
             &MainResolution::Complete { output: &output },
         )?;
+        kata_core::fault_inject::operational_crash_point("after_forge_pr_receipt_recorded");
         Ok(None)
     }
 
