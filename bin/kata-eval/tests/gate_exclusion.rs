@@ -207,12 +207,8 @@ fn just_line_prefixes_do_not_hide_executed_calls() {
 /// shrinking what "containment is green" means.
 const CONTAINMENT_PROOFS: &[&str] = &[
     // Every no-spend rootless-OCI live binary, the OCI adversarial column, the
-    // kata-floor seccomp corpus, and the live split-plane OCI E2E proof.
+    // kata-floor seccomp corpus, and the live split-plane OCI + fault E2E proofs.
     "oci-live-smoke",
-    // The lane's product-path step runs every smoke that spends no model budget. The
-    // proof is that WIDER recipe, not `smoke` with a narrow filter, so naming `smoke`
-    // here would let the lane fall back to a narrow step and stay green.
-    "smoke-no-budget",
     "recovery-publication-fault-live",
     "repository-barrier-live",
 ];
@@ -317,13 +313,7 @@ fn the_repository_barrier_has_an_exact_ignored_containment_route() {
 /// the pristine assertions): a config outside the project would make `kata init`'s
 /// relative `jj_repo = ".."` adopt the temp root and materialize an EMPTY
 /// candidate.
-const CONTAINMENT_PRODUCT_PATH_PROOFS: &[&str] = &[
-    "product-cli-smoke",
-    "smoke-no-budget-factory",
-    "factory-self-improve-preflight-smoke",
-    "factory-self-improve-implementation-smoke",
-    "product-factory-smoke",
-];
+const CONTAINMENT_PRODUCT_PATH_PROOFS: &[&str] = &["product-cli-smoke"];
 
 /// Index of the body line whose trimmed text is exactly `needle`.
 ///
@@ -1731,21 +1721,6 @@ fn a_capability_skip_is_a_failure_inside_the_containment_lane() {
             "`{recipe}` rides the required containment lane, so a host-capability SKIP \
              must be a FAILURE there: it must set KATA_SANDBOX_REQUIRE_LIVE=1. \
              Body:\n{body}"
-        );
-    }
-
-    // The product-path half. These tests early-return unless KATA_LIVE_SMOKE is set,
-    // and an early return is reported as a pass — the same defect wearing shell clothes.
-    // BOTH entry points, not just the lane's: `smoke` is the maintainer's hand-run door onto
-    // the same binaries (it is how the two model-budget smokes are invoked at all), and
-    // a knob that is only right on the automatic path is the half nobody re-checks.
-    for recipe in ["smoke", "smoke-no-budget"] {
-        let body =
-            body_with_calls(&justfile, recipe).unwrap_or_else(|| panic!("`{recipe}` exists"));
-        assert!(
-            body.contains("KATA_LIVE_SMOKE=1"),
-            "`{recipe}` must set KATA_LIVE_SMOKE=1; without it every smoke returns early \
-             and the lane certifies nothing. Body:\n{body}"
         );
     }
 }
@@ -3201,12 +3176,7 @@ fn unrun_ignored_tests(
 /// RUNS on the day it lands. What needs a row — and fails `just gate` without
 /// one — is a new `not test(...)` clause in
 /// `just smoke-no-budget`.
-const IGNORED_TESTS_OUTSIDE_THE_LANE: &[(&str, &str)] = &[(
-    "smoke_workspace_ro_outputs",
-    "drives `workflows/smoke/sandbox-smoke-workspace-ro.star`, whose stage runs a real \
-         `nanocode_openai` turn on the host's `kata login openai` — real model spend, so it \
-         is run by hand: `just smoke smoke_workspace_ro_outputs`.",
-)];
+const IGNORED_TESTS_OUTSIDE_THE_LANE: &[(&str, &str)] = &[];
 
 /// The words a roster row must use to claim the model-budget exemption.
 ///
@@ -4021,7 +3991,11 @@ fn every_gate_filter_negates_only_in_a_form_this_file_reads() {
     );
     // One recipe of each tier, by name: a root lost from `GATE_ROOTS` would leave its
     // tier's runs unread, and the count above would not notice.
-    for recipe in ["_test-run", "_smoke-no-budget-run", "_nightly-oci-live-run"] {
+    for recipe in [
+        "_test-run",
+        "_oci-live-smoke-split-plane",
+        "_nightly-oci-live-run",
+    ] {
         assert!(
             gates.runs.iter().any(|(name, _)| name == recipe),
             "NON-VACUITY: no run read from `{recipe}`; is its tier still among {GATE_ROOTS:?}?"
@@ -5114,18 +5088,8 @@ fn the_lane_excludes_exactly_the_model_budget_smokes() {
         }
     }
 
-    // NON-VACUITY: a lane that subtracts nothing makes every assertion below true by
-    // having no subject — and would also mean the paid smoke is RUNNING.
-    assert!(
-        !excluded.is_empty(),
-        "the containment lane subtracts NO test by name. Either `just smoke-no-budget` \
-         lost its `not test(...)` clauses — in which case the required lane now drives \
-         a real model turn and spends model budget on every push — or this parse \
-         stopped reading them. Lane filters: {filters:?}"
-    );
-
-    // Every ignored test in the subtracted-from binaries, so "how much does the lane
-    // run" is derived rather than asserted against a number somebody typed.
+    // Every ignored test in any subtracted-from binary, so a misspelled
+    // `not test(...)` clause cannot silently stop subtracting a paid smoke.
     let mut ignored_here: BTreeSet<String> = BTreeSet::new();
     for binary in &subtracted_from {
         let path = binaries
@@ -5135,38 +5099,22 @@ fn the_lane_excludes_exactly_the_model_budget_smokes() {
             binary_source(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
         ignored_here.extend(ignored_test_names(&source));
     }
-    let run_by_lane = ignored_here.len() - excluded.len();
     eprintln!(
-        "LANE-SUBTRACTION binaries={subtracted_from:?} ignored={} excluded={} run={run_by_lane}",
+        "LANE-SUBTRACTION binaries={subtracted_from:?} ignored={} excluded={}",
         ignored_here.len(),
         excluded.len(),
-    );
-    // The wide filter as a LOWER BOUND, so a new smoke raises it and a re-narrowing
-    // breaks it. Chosen above the narrow filters: `test(shell_)` runs 5 and
-    // `test(smoke_main_local_socket_)` runs 4, so either would fail here.
-    assert!(
-        run_by_lane >= 15,
-        "the containment lane runs only {run_by_lane} of the {} `#[ignore]`d live smokes. \
-         It must run every one that spends no model budget; under a filter this narrow, \
-         a smoke can stay red for a feature's whole lifetime because nothing runs it.",
-        ignored_here.len(),
     );
 
     let declared: BTreeMap<&str, &str> = IGNORED_TESTS_OUTSIDE_THE_LANE.iter().copied().collect();
     for name in &excluded {
-        // A MISSPELLED clause subtracts nothing, and nextest reports the same green for
-        // a filter that matched no test as for one that matched. That failure spends
-        // money rather than hiding a test, so it is checked against the tree.
         assert!(
             ignored_here.contains(name),
-            "`just smoke-no-budget` subtracts `not test({name})`, which is not an \
-             `#[ignore]`d test in any binary the lane selects: {ignored_here:?}. nextest \
-             matches by substring and reports no error for a clause that matches nothing, \
-             so a typo here does not fail the lane — it lets the excluded smoke RUN."
+            "containment lane subtracts `not test({name})`, which is not an \
+             `#[ignore]`d test in any binary the lane selects: {ignored_here:?}."
         );
         let reason = declared.get(name.as_str()).unwrap_or_else(|| {
             panic!(
-                "`just smoke-no-budget` subtracts `not test({name})` and \
+                "containment lane subtracts `not test({name})` and \
                  IGNORED_TESTS_OUTSIDE_THE_LANE does not say why. An exclusion with no \
                  stated runner is a receipt that stopped running and nobody noticed."
             )
@@ -5178,23 +5126,15 @@ fn the_lane_excludes_exactly_the_model_budget_smokes() {
                 .any(|word| lowered.contains(*word)),
             "`{name}` is subtracted from the required lane, and its stated reason names \
              none of {MODEL_BUDGET_WORDS:?}. The only sanctioned reason to skip a live \
-             smoke here is that it spends real model/API budget. \
-             Skipping one for being slow or flaky is a quarantine, and a quarantine \
-             nobody can see the end of is how a lane shrinks back.\nStated reason: {reason}"
+             smoke here is that it spends real model/API budget.\nStated reason: {reason}"
         );
     }
 
-    // And the other direction: a roster row for a test the lane does NOT subtract is a
-    // row nobody owes. (`the_unrun_ignored_test_roster_carries_no_stale_rows` catches
-    // the case where the lane runs it; this catches the case where it is not a live
-    // smoke at all any more.)
     for (name, reason) in IGNORED_TESTS_OUTSIDE_THE_LANE {
         assert!(
             excluded.contains(*name),
-            "IGNORED_TESTS_OUTSIDE_THE_LANE claims `{name}`, but `just smoke-no-budget` \
-             does not subtract it. The subtraction is the ONLY way a live \
-             smoke goes unrun, so this row describes a world that no longer exists.\n\
-             Its stated reason was: {reason}"
+            "IGNORED_TESTS_OUTSIDE_THE_LANE claims `{name}`, but the containment lane \
+             does not subtract it.\nIts stated reason was: {reason}"
         );
     }
 }

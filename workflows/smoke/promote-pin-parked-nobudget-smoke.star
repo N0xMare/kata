@@ -22,8 +22,8 @@
 # silently convert "land exactly the tree validation approved" into "land
 # whatever is there".
 #
-# The driver is `smoke_a_parked_promote_still_refuses_an_unvalidated_tree`
-# in `crates/test-utils/tests/smokes.rs`, and it reads the verdict out of GIT.
+# The promotion pin check reads the verdict out of GIT so a tree mutated while
+# parked on approval can never land on trunk.
 #
 # ── WHY THIS IS NOT A VARIANT OF THE GOLD-LOOP PACK ──────────────────
 #

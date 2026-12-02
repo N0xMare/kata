@@ -47,6 +47,9 @@ tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 
+[build-dependencies]
+chrono.workspace = true
+
 [dev-dependencies]
 chrono.workspace = true
 kata-client.workspace = true

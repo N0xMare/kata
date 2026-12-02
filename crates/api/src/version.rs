@@ -9,9 +9,9 @@
 //! request.
 //!
 //! The shape is identical to the constants compiled into
-//! `bin/kata/src/build_info.rs` — kata-bin builds a
-//! [`VersionInfo`] at boot from those constants and stuffs it
-//! into [`crate::state::AppState`].
+//! `bin/kata-control/src/build_info.rs` — `kata-control` builds a
+//! [`VersionInfo`] at boot from those constants and attaches it
+//! to [`crate::state::AppState`].
 
 use serde::{Deserialize, Serialize};
 

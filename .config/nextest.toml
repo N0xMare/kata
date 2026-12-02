@@ -682,5 +682,5 @@ store-success-output = false
 store-failure-output = true
 
 [[profile.live-smoke.overrides]]
-filter = 'binary(split_plane_oci_live)'
+filter = 'binary(split_plane_oci_live) | binary(split_plane_fault_live)'
 slow-timeout = { period = "60s", terminate-after = 10 }

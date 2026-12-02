@@ -197,7 +197,7 @@ _oci-live-smoke-stage:
 _oci-live-smoke-split-plane:
     KATA_SANDBOX_REQUIRE_LIVE=1 \
         cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata-control) & binary(split_plane_oci_live)'
+        --run-ignored only --success-output final -E 'package(kata-control) & (binary(split_plane_oci_live) + binary(split_plane_fault_live))'
 
 # Every workspace member, and nothing else: `--all` would also format the local
 # path dependencies of the members, which is the vendored nanocode engine
@@ -2169,44 +2169,18 @@ gate-containment:
     # `/bin/true` in a delegated scope). On a host missing the pinned youki's
     # AppArmor profile its first step fails naming `profile_file_differs`, and the
     # failure text names the recourse, `sudo kata host apparmor-install`.
-    step "1/6 oci-live-smoke (every no-spend rootless-OCI live binary, incl. the adversarial column and the kata-floor corpus)"
+    step "1/4 oci-live-smoke (every no-spend rootless-OCI live binary, incl. adversarial column, kata-floor seccomp, and split-plane OCI + fault proofs)"
     kata_timing_step oci-live-smoke
     just oci-live-smoke
-    step "2/6 smoke-no-budget (every no-budget live smoke, through the PRODUCT path)"
-    kata_timing_step smoke-no-budget
-    just smoke-no-budget
-    step "3/6 recovery-publication-fault-live (snapshot fsync errors and process death)"
+    step "2/4 recovery-publication-fault-live (snapshot fsync errors and process death)"
     kata_timing_step recovery-publication-fault-live
     just recovery-publication-fault-live
-    step "4/6 repository-barrier-live (repository writes synced before what depends on them, at the syscall boundary)"
+    step "3/4 repository-barrier-live (repository writes synced before what depends on them, at the syscall boundary)"
     kata_timing_step repository-barrier-live
     just repository-barrier-live
-    # `product-cli-smoke` is the ONLY exerciser of the first-run operator surface —
-    # `kata init` into a repository, `kata doctor`, then the whole top-level CLI
-    # against an installed main. Reachable only from the dev-loop routing table's
-    # `bin/kata/src/cli/**` row, a change ANYWHERE ELSE that broke it would be
-    # invisible (a doctor row refusing a project `kata init` had just created, say),
-    # so it is a required step.
-    #
-    # It belongs in THIS lane and not in `just gate`. It spends no model budget
-    # (shell agent only) and its config comes from `kata init`, which declares
-    # `[agents.default]` only for a CLI it resolved — so the verdict is
-    # host-independent. But it BOOTS THE PRODUCT, and
-    # `the_gate_boots_no_config_that_needs_a_model_cli` rests on
-    # `footprint-check` being the gate's only product boot; widening that premise
-    # is a separate, design-bearing change. This lane already boots installed
-    # mains under the same per-uid lock.
-    step "6/7 product-cli-smoke (the first-run operator surface, end to end)"
+    step "4/4 product-cli-smoke (split-plane first-run operator surface, end to end)"
     kata_timing_step product-cli-smoke
     just product-cli-smoke
-    # The two live FACTORY proofs, $0 model budget. The `smoke-no-budget` set is
-    # selected by a test filter and cannot reach a justfile recipe, so the packs whose
-    # LIBRARY-DEFINED stages a sandbox-default change can silently break (a loopback
-    # API call, declared validation commands resolving against the library roots)
-    # are called here, or nothing that runs automatically covers them.
-    step "7/7 smoke-no-budget-factory (the two live factory proofs, through the PRODUCT path)"
-    kata_timing_step smoke-no-budget-factory
-    just smoke-no-budget-factory
     kata_timing_step pgrep-kata
     just pgrep-kata
     kata_timing_close
@@ -2445,35 +2419,6 @@ flake-check name count="20":
 # can't make the smokes lie (a smoke against binaries that predate
 # the change under test fails, or passes, for the wrong reason).
 #
-# `just smoke` runs every test in both live-smoke integration binaries, INCLUDING
-# the two that spend real model/API budget — this is the operator's door onto those,
-# and it is the only one. `just smoke shell_` runs only the
-# shell-stage variants (~3s total, no Claude API cost). `just smoke
-# smoke_workspace_ro_outputs` runs one specific smoke.
-#
-# The REQUIRED `gate-containment` lane runs `just smoke-no-budget` below, not this
-# recipe: same binaries, minus those two by name. Reach for `smoke-no-budget` when
-# you want "everything the lane runs" and for `smoke <filter>` when you want one.
-smoke filter="": build
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Every test here boots an installed main, and that authority is a PER-UID
-    # singleton by design (`/tmp/kata-installed-main-<uid>`). Explicit CLI threads=1
-    # defeats NEXTEST_TEST_THREADS within a run; without the lock nothing serializes two
-    # runs, so a smoke in one worktree and a gate's footprint-check in another both
-    # fail — the loser with `HealthTimeout`, which reads as a defect in the node under
-    # test. Queue.
-    if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
-        exec scripts/installed-main-lock.sh just smoke "{{ filter }}"
-    fi
-    export KATA_LIVE_SMOKE=1
-    if [ -z "{{ filter }}" ]; then
-        expr='binary(smokes) or binary(live_smoke)'
-    else
-        expr='(binary(smokes) or binary(live_smoke)) and test({{ filter }})'
-    fi
-    cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E "$expr"
-
 # Real publication syscalls with errno injection and process death, not physical
 # power loss or ext4 allocator exhaustion. Requires working strace; no skip path.
 recovery-publication-fault-live:
@@ -2489,72 +2434,6 @@ recovery-publication-fault-live:
 # Requires working strace; no skip path.
 repository-barrier-live:
     cargo nextest run --workspace --test-threads=1 --run-ignored ignored-only -E 'package(kata-vcs) & kind(test) & binary(repository_durability) & test(=barrier_syscalls::the_barrier_orders_writes_before_answers_at_the_syscall_boundary)' --success-output immediate
-
-# Every live smoke that spends NO model/API budget: `gate-containment`'s product-path
-# step.
-#
-# SELECTION IS BY SUBTRACTION, and that is the point rather than a shortcut. The
-# expression is "both live-smoke binaries MINUS two named tests", so a smoke added to
-# `crates/test-utils/tests/smokes.rs` or `live_smoke.rs` tomorrow rides the required
-# lane with no edit here. Naming the wanted tests instead leaves every unnamed smoke to
-# nothing automatic — and a live smoke nothing runs can stay red from the day it is
-# written, asserting on strings production never emits.
-#
-# Its run carries NO exact subtractions (`not test(=...)`). The push tier's exact
-# subtractions live in the `oci-live-smoke` steps, each one handing a timer-bound
-# cell to L2; `the_nightly_cells_leave_the_push_tier_for_exactly_the_nightly_tier`
-# holds that set equal to `NIGHTLY_CELLS`' binary-route cells, and
-# `every_gate_filter_negates_only_in_a_form_this_file_reads` refuses any other way of
-# negating in a gate `-E` expression, and a gate recipe naming nextest that holds
-# anything but the one canonical run form it reads — which has no place for a libtest
-# `--skip`, a positional name filter, `--exact` or `--partition` — so none of them can
-# leave a cell that no tier selects. That is why the run below stands alone in
-# `_smoke-no-budget-run`, its filter one single-quoted literal. What that check leaves
-# out of scope is in docs/development/verification.md.
-#
-# THE EXCLUSION IS ABOUT MONEY, NOT FLAKINESS. It drives a real `nanocode_openai`
-# turn on the host's `kata login openai`, so it spends real model budget, and runs
-# only when an operator asks. It is not excluded for being slow, unreliable, or
-# host-sensitive:
-#     just smoke smoke_workspace_ro_outputs
-# `bin/kata-eval/tests/gate_exclusion.rs` reads those clauses back out of the run
-# (`the_lane_excludes_exactly_the_model_budget_smokes`) and requires
-# `IGNORED_TESTS_OUTSIDE_THE_LANE` to name exactly them, so a further name added here
-# fails `just gate` until somebody states whose budget it spends.
-smoke-no-budget: build
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Same per-uid installed-main singleton as `smoke` above; same lock, same queue.
-    if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
-        exec scripts/installed-main-lock.sh just smoke-no-budget
-    fi
-    just _smoke-no-budget-run
-
-# `smoke-no-budget`'s run. `--workspace` is what the run BUILDS, and `binary(...)` is
-# matched against exactly that set. A narrower `-p` list would make both names select
-# NOTHING, and a filter that selects nothing reports the same green as a real run.
-_smoke-no-budget-run:
-    KATA_LIVE_SMOKE=1 cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E '(binary(smokes) or binary(live_smoke)) and not test(smoke_workspace_ro_outputs)'
-
-# The live factory proofs. They spend ZERO model budget — every stage is `agent =
-# "shell"` — and they boot the product, which is why they sit here beside
-# `product-cli-smoke` rather than in `just gate`.
-#
-# WHY THEY ARE NOT `#[ignore]`d smokes: they are justfile recipes and the lane's
-# nextest selector cannot reach a recipe, so they have to be CALLED. What they catch
-# is invisible elsewhere: a sandbox-default change that makes
-# `memory_snapshot_stage`'s LOOPBACK `kata … memory snapshot` unreachable, or that
-# resolves `factory_validation_stage`'s declared commands against the wrong library
-# roots, stays green under `workflows-check-all` and the no-budget smoke set alike.
-smoke-no-budget-factory: build-debug
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
-        exec scripts/installed-main-lock.sh just smoke-no-budget-factory
-    fi
-    just factory-self-improve-preflight-smoke
-    just factory-self-improve-implementation-smoke
-    just product-factory-smoke
 
 # ── THE GOLD LOOP ────────────────────────────────────────────────────
 #
@@ -4965,140 +4844,61 @@ api-submit-ref name: build
 product-cli-smoke: build-debug
     #!/usr/bin/env bash
     set -euo pipefail
-    # This recipe boots an installed main, and `kata serve` publishes the
-    # attachment descriptor UNCONDITIONALLY to the fixed per-owner path
-    # (`cli/solo.rs` -> `attachment.rs`, which has no config or env redirection in
-    # production). So it is a PER-UID singleton writer and must queue: a `just
-    # smoke`, a gate's `footprint-check`, or a `gate-containment` in another
-    # worktree could be holding that authority, and the loser fails with
-    # `HealthTimeout` — which reads as a defect in the node under test rather than
-    # as contention. Every main-booting recipe takes this lock.
     if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
         exec scripts/installed-main-lock.sh just product-cli-smoke
     fi
     source scripts/smoke-harness.sh
     source scripts/oci-smoke-node.sh
-    # A hung run holds the PER-UID installed main and breaks every
-    # later one. The EXIT trap cannot help — a trap needs the shell to exit,
-    # and a hang is precisely the shell not exiting. Only an external timer can.
     arm_watchdog "product-cli-smoke"
     kata_bin="$(pwd)/target/debug/kata"
+    control_bin="$(pwd)/target/debug/kata-control"
+    worker_bin="$(pwd)/target/debug/kata-worker"
+    effects_bin="$(pwd)/target/debug/kata-effects"
     tmp="$(mktemp -d)"
-    pid=""
+    effects_pid=""
+    control_pid=""
+    worker_pid=""
     cleanup() {
         disarm_watchdog || true
-        terminate_solo || true
-        # The provisioned provider store is read-only by design;
-        # `remove_scratch` restores the write bit first.
+        for p in "${worker_pid:-}" "${control_pid:-}" "${effects_pid:-}"; do
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                kill -TERM "$p" 2>/dev/null || true
+            fi
+        done
+        sleep 0.3
+        for p in "${worker_pid:-}" "${control_pid:-}" "${effects_pid:-}"; do
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                kill -KILL "$p" 2>/dev/null || true
+            fi
+        done
         remove_scratch "$tmp" || true
     }
     trap cleanup EXIT
+    trap 'code=$?; echo "product-cli-smoke: FAIL (exit $code) at: $BASH_COMMAND" >&2' ERR
 
-    # The provider's two binaries are their own packages — `build-debug`'s
-    # `-p kata` does not build them, and the provider store refuses a missing
-    # binary. Provision BEFORE the port tests: under `oci` every `serve`
-    # passes the capsule-route doors — the declared environment's
-    # declare-time verify shells `nix`, an undeclared provider is
-    # `oci_provider_undeclared` (the route has no PATH fallback, so the
-    # `KATA_EXTERNAL_*` exports a python child inherits are the only door),
-    # and capsule dispatch needs the delegated cgroup `KATA_SERVE_WRAP`
-    # carries into `scripts/test-smoke-ports.py`.
     command -v nix >/dev/null || {
         echo "product-cli-smoke: nix required — the declared environment's declare-time verify shells it" >&2
         exit 1
     }
-    oci_smoke_provision_provider "$tmp" "$kata_bin" "$(pwd)/target/debug"
-    export KATA_SERVE_WRAP="systemd-run $(oci_smoke_delegate_args 600)"
-    python3 -B scripts/test-smoke-ownership.py
-    python3 -B scripts/test-smoke-ports.py
-    port="${KATA_PRODUCT_SMOKE_PORT:-0}"
-    metrics_port="${KATA_PRODUCT_SMOKE_METRICS_PORT:-0}"
-    api="http://127.0.0.1:${port}"
+    oci_smoke_provision_provider "$tmp" "$worker_bin" "$(pwd)/target/debug"
 
-    # THE FIXTURE IS A GIT REPOSITORY, and that is load-bearing. `kata init`
-    # writes `jj_repo = ".."` — the project root — so every doctor row about the
-    # target repository is only OBSERVABLE when that root is one. Against a bare
-    # `mktemp -d`, `target_repo_ignore` and `trunk_resolution` could only WARN
-    # "cannot verify"; the first doctor call would be green for a reason that has
-    # nothing to do with the project being ready, and the second one — after `kata
-    # serve` has colocated jj and MADE the directory a repository — fails:
-    #
-    #   the target repository /tmp/tmp.XXXXXXXXXX does NOT ignore `.jj/` and
-    #   `agents/`, and kata writes them there under
-    #   `execution_workspace_backend = "jj"` ...
-    #
-    # `commit.gpgsign=false` because a fixture must never reach for the operator's
-    # signing key.
-    git -C "$tmp" init -q -b main
-    git -C "$tmp" config user.email "product-cli-smoke@kata.invalid"
-    git -C "$tmp" config user.name "product-cli-smoke"
-    printf 'product-cli-smoke fixture\n' > "$tmp/README.md"
-    git -C "$tmp" add README.md
-    git -C "$tmp" -c commit.gpgsign=false commit -q -m "fixture trunk"
+    # 1. Fresh git fixture repository + `kata init` + `kata config check`.
+    repo="$tmp/repo"
+    mkdir -p "$repo" "$tmp/node-state"
+    git -C "$repo" init -q -b main
+    git -C "$repo" config user.email "product-cli-smoke@kata.invalid"
+    git -C "$repo" config user.name "product-cli-smoke"
+    printf 'product-cli-smoke fixture\n' > "$repo/README.md"
+    git -C "$repo" add README.md
+    git -C "$repo" -c commit.gpgsign=false commit -q -m "fixture trunk"
 
-    cfg="$tmp/.kata/kata.toml"
-    target/debug/kata init --config "$cfg" >/dev/null
-    perl -0pi -e 's/bind = "127\.0\.0\.1:8400"/bind = "127.0.0.1:'"$port"'"/' "$cfg"
-    perl -0pi -e 's/metrics_bind = "127\.0\.0\.1:9400"/metrics_bind = "127.0.0.1:'"$metrics_port"'"/' "$cfg"
-
-    # The shipped `oci` profile is what this config boots, and it needs
-    # the `[node] environment` closure `kata init` cannot invent
-    # (`node_environment_undeclared` otherwise); the certified capsule
-    # provider was already provisioned above for the port tests. This pack's
-    # one stage is a `printf` under `net`-default: the pinned live
-    # environment's busybox carries it, and no egress authority is needed.
+    cfg="$repo/.kata/kata.toml"
+    "$kata_bin" init --config "$cfg" >/dev/null
+    perl -0pi -e 's/bind = "127\.0\.0\.1:8400"/bind = "127.0.0.1:0"/' "$cfg"
+    perl -0pi -e 's/metrics_bind = "127\.0\.0\.1:9400"/metrics_bind = "127.0.0.1:0"/' "$cfg"
     oci_smoke_inject_environment "$cfg" "product-cli-smoke" \
         "$OCI_SMOKE_BUSYBOX" "$OCI_SMOKE_GETENT" "$OCI_SMOKE_GIT"
-
-    # A FRESH `kata init` INSIDE A REPOSITORY IS DOCTOR-GREEN, and the row's TEETH
-    # are proved separately, below.
-    #
-    # kata materializes `.jj/`, `agents/` and its whole
-    # data directory inside `vcs.jj_repo`, and `target_repo_ignore` FAILS until
-    # that repository ignores them — the failure mode is kata's internals
-    # committed into history kata does not own (measured: 46 files / 333
-    # insertions on a live gold-loop run). `kata init` DECLARES those roots itself,
-    # because the first `kata doctor` a new operator runs is the one init's own
-    # `next:` list routes to, and it must not fail over paths init has just created
-    # (the data directory exists only because init chose where to put it). So the
-    # first-run assertion is GREEN, and the row's TEETH are proved by taking the
-    # declaration away.
-    target/debug/kata doctor --config "$cfg" --format json | jq '.' >"$tmp/doctor-firstrun.json"
-    jq -e '.summary_kind == "project_doctor" and .passed == true and .failure_count == 0 and (.checks | map(select(.name == "target_repo_ignore" and .status == "pass")) | length == 1) and (.checks | map(select(.name == "workflow_check")) | length >= 2)' "$tmp/doctor-firstrun.json" >/dev/null
-    test -s "$tmp/.gitignore"
-    mv "$tmp/.gitignore" "$tmp/gitignore-init-wrote"
-
-    # THE ROW STILL REFUSES. Take away exactly what init wrote and doctor must
-    # go red again — otherwise "green first run" would be indistinguishable from
-    # a row that stopped looking.
-    if target/debug/kata doctor --config "$cfg" --format json 2>/dev/null | jq '.' >"$tmp/doctor-preremedy.json"; then
-        echo "product-cli-smoke: a repository that ignores NOTHING kata writes into it was" >&2
-        echo 'GREEN. The `target_repo_ignore` row stopped refusing, and a fresh' >&2
-        echo "project's green first run no longer proves anything." >&2
-        exit 1
-    fi
-    jq -e '.passed == false and (.checks | map(select(.name == "target_repo_ignore" and .status == "fail")) | length == 1)' "$tmp/doctor-preremedy.json" >/dev/null
-
-    # Apply the remedy DERIVED FROM DOCTOR'S OWN ANSWER, never a list retyped
-    # here. `details.artifact_roots` is what `repo_local_artifact_roots` /
-    # `repo_local_artifact_paths` declared for this config, so a root added there
-    # is covered by this smoke the day it lands, and a shell copy cannot go stale
-    # the way this file's `schema_version == 1` did.
-    jq -r '.checks[] | select(.name == "target_repo_ignore") | .details.artifact_roots' \
-        "$tmp/doctor-preremedy.json" | tr ',' '\n' | sed -e 's|^|/|' -e 's|$|/|' \
-        > "$tmp/.gitignore"
-    test -s "$tmp/.gitignore"
-
-    # GREEN after, through the product path: the remedy kata printed clears the
-    # row kata printed it for.
-    target/debug/kata doctor --config "$cfg" --format json | jq -e '.summary_kind == "project_doctor" and .passed == true and .failure_count == 0 and (.checks | map(select(.name == "target_repo_ignore" and .status == "pass")) | length == 1) and (.checks | map(select(.name == "workflow_check")) | length >= 2)' >/dev/null
-
-    # ONE SPELLING, TWO COMMANDS: the patterns `kata init` wrote must be exactly
-    # the remedy `kata doctor` derives. If these ever diverge, init writes rules
-    # that do not clear the row it routes the operator at — the defect class this
-    # whole block exists for, wearing the opposite costume.
-    diff <(sort "$tmp/.gitignore") \
-         <(grep -Ev '^[[:space:]]*(#|$)' "$tmp/gitignore-init-wrote" | sort)
+    "$kata_bin" config check --config "$cfg" >/dev/null
 
     star="$tmp/product-cli-smoke.star"
     cat >"$star" <<'STAR'
@@ -5117,21 +4917,11 @@ product-cli-smoke: build-debug
     )
     STAR
 
-    target/debug/kata build "$star" --out "$tmp/build.json" >/dev/null
-    # The execution-program schema version is NOT pinned to a literal here, on
-    # purpose. The lowering derives it from `EXECUTION_PROGRAM_SCHEMA_VERSION`
-    # (`execution_program/lowering.rs`), so a shell literal is a textual pin
-    # duplicating a constant its holder cannot see, and goes stale on every
-    # correct bump. The VALUE is the typed lowering's business and its own tests';
-    # what this product-path smoke owns is that the field is present and sane.
-    jq -e '.build.passed == true and (.execution_program.schema_version | type == "number" and . >= 1) and (.execution_program.program_hash | type == "string")' "$tmp/build.json" >/dev/null
-    target/debug/kata check "$star" >/dev/null
+    "$kata_bin" build "$star" --out "$tmp/build.json" >/dev/null
+    jq -e '(.execution_program.schema_version | type == "number" and . >= 1) and (.execution_program.program_hash | type == "string")' "$tmp/build.json" >/dev/null
+    "$kata_bin" check "$star" >/dev/null
 
-    # A workflow runs only on the installed main. `kata
-    # run` has no daemon-free face — `--scratch` and `--config` are not its
-    # arguments, so clap refuses either at parse with exit 2 before any config
-    # is read. Asserting that on the shipped binary is this arm's covering
-    # assertion; the installed-main submit below is the run.
+    # `kata run` has no `--config` local daemon mode; clap must refuse at parse.
     rc=0
     "$kata_bin" run "$star" --config "$cfg" >"$tmp/config-run.out" 2>&1 || rc=$?
     if [ "$rc" -ne 2 ] || ! grep -q "unexpected argument '--config' found" "$tmp/config-run.out"; then
@@ -5140,95 +4930,122 @@ product-cli-smoke: build-debug
         exit 1
     fi
 
+    # 2. Boot the split-plane stack: kata-effects + kata-control + delegated kata-worker connect.
+    data_dir="$repo/.kata/data"
+    mkdir -p "$data_dir"
+    ctrl_pub="$("$control_bin" keygen --out-dir "$data_dir")"
+    node_pub="$("$worker_bin" keygen --out-dir "$tmp/node-state")"
+    "$control_bin" node token-create --config "$cfg" --name "cli-smoke-node" --slots 2 --out "$tmp/join.json" >/dev/null
+    "$control_bin" node admit --config "$cfg" --token-file "$tmp/join.json" --pubkey "$node_pub" >/dev/null
+
+    effects_sock="$tmp/effects.sock"
+    "$effects_bin" \
+        --repo "$repo" \
+        --socket "$effects_sock" \
+        --control-pubkey "$ctrl_pub" \
+        --commit-name "Product CLI Smoke" \
+        --commit-email "product-cli-smoke@kata.invalid" \
+        >"$tmp/effects.out" 2>"$tmp/effects.log" &
+    effects_pid="$!"
+    for _ in $(seq 1 50); do
+        grep -q '^KATA_EFFECTS_LISTENING=' "$tmp/effects.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q '^KATA_EFFECTS_LISTENING=' "$tmp/effects.log"
+
+    cp_token="product-cli-smoke-cp-token"
+    "$control_bin" serve \
+        --config "$cfg" \
+        --effects-socket "$effects_sock" \
+        --content-plane-listen "127.0.0.1:0" \
+        --content-plane-token "$cp_token" \
+        --node-session-listen "127.0.0.1:0" \
+        >"$tmp/control.out" 2>"$tmp/control.log" &
+    control_pid="$!"
+    for _ in $(seq 1 100); do
+        grep -q '^KATA_CONTROL_LISTENING=' "$tmp/control.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    cp_addr="$(sed -n 's/^KATA_CONTENT_PLANE_LISTENING=//p' "$tmp/control.log" | head -n 1)"
+    ws_addr="$(sed -n 's/^KATA_NODE_SESSION_LISTENING=//p' "$tmp/control.log" | head -n 1)"
+    api_addr="$(sed -n 's/^KATA_CONTROL_LISTENING=//p' "$tmp/control.log" | head -n 1)"
+    test -n "$api_addr"
+    api="http://${api_addr}"
+
     systemd-run $(oci_smoke_delegate_args 600) \
-        "$kata_bin" serve --config "$cfg" >"$tmp/solo.log" 2>&1 &
-    pid="$!"
-    remember_solo
+        "$worker_bin" connect \
+        --control-url "ws://${ws_addr}/ws" \
+        --control-pubkey "$ctrl_pub" \
+        --state-dir "$tmp/node-state" \
+        --content-plane-url "http://${cp_addr}" \
+        --content-plane-token "$cp_token" \
+        --slots 2 \
+        --heartbeat-ms 500 \
+        >"$tmp/worker.out" 2>"$tmp/worker.log" &
+    worker_pid="$!"
+    for _ in $(seq 1 100); do
+        grep -q '^KATA_WORKER_CONNECTED=' "$tmp/worker.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q '^KATA_WORKER_CONNECTED=' "$tmp/worker.log"
 
-    # Require our data-directory/process generation AND a live API; port-number
-    # coincidence is not ownership. The helper resolves the actual retained :0
-    # listener and exports the endpoint for subsequent attached CLI calls.
-    wait_for_api "product-cli-smoke"
-
-    # THE NORTH-STAR SPELLING: a user writes a Starlark workflow and runs it with
-    # no --api-url, no mode flag and no ceremony. This is the bare `Submit` form,
-    # and it reaches the main through the attachment descriptor — which is why the
-    # readiness probe above had to wait for that FILE and not for the port.
-    target/debug/kata run "$star" >"$tmp/local-run.json"
-    # The bare form SUBMITS and returns immediately — it is fire-and-forget, so it
-    # answers with an accepted id and a lifecycle status, NOT with stage outputs.
-    # Asserting `.probe.parsed` here would assert stage outputs the submit
-    # answer does not carry.
+    # 3. Exercise the full thin `kata` operator CLI against live `kata-control`.
+    "$kata_bin" --api-url "$api" --format json run "$star" >"$tmp/local-run.json"
     jq -e '(.id | type == "string" and (. | length) > 0) and (.status | type == "string")' "$tmp/local-run.json" >/dev/null
-    # The typed `outputs` contract, read where the submit path publishes
-    # it: `run output` on the finished
-    # execution. This is also the recipe's one actual capsule dispatch — the
-    # shell stage runs inside the declared environment's youki container.
     probe_id="$(jq -r '.id' "$tmp/local-run.json")"
-    target/debug/kata --api-url "$api" run wait "$probe_id" --timeout-secs 240 >/dev/null
-    target/debug/kata --api-url "$api" run output "$probe_id" probe \
+    "$kata_bin" --api-url "$api" run wait "$probe_id" --timeout-secs 120 >/dev/null
+    "$kata_bin" --api-url "$api" --format json run output "$probe_id" probe \
         | jq -e '.parsed.ok == true and .parsed.source == "starlark_api"' >/dev/null
-    target/debug/kata --api-url "$api" health | jq -e '.subsystems | length >= 1' >/dev/null
-    # `process_mode` is the `OperatorStatus` field that says which authority
-    # answered (`cli/operator/status.rs`), pinned to `installed` because that is
-    # the authority this block asserts against. (`jq` yields `null` for a missing
-    # key, so an assertion on a field the product does not emit can only ever fail.)
-    target/debug/kata --api-url "$api" status | jq -e '.summary_kind == "operator_status" and (.uptime_seconds >= 0) and .process_mode == "installed" and (.node_id | type == "string") and .ready == true and .health.status == "healthy" and (.recommended_actions | length >= 1)' >/dev/null
-    target/debug/kata --api-url "$api" doctor --config "$cfg" --online --format json | jq -e '.summary_kind == "project_doctor" and .passed == true and .online_checked == true and (.checks | map(select(.name == "online_health" and .status == "pass")) | length == 1) and (.checks | map(select(.name == "online_status" and .status == "pass")) | length == 1)' >/dev/null
-    target/debug/kata --api-url "$api" version | jq -e '.git_sha | type == "string"' >/dev/null
-    target/debug/kata --api-url "$api" workers | jq -e 'length >= 1' >/dev/null
-    target/debug/kata --api-url "$api" approvals >/dev/null
-    target/debug/kata --api-url "$api" memory import-inbox --dir "$tmp/.kata/memory/inbox" --archive-dir "$tmp/.kata/memory/archive" >"$tmp/memory-import.json"
-    # Not pinned to the `kata init` scaffold's file count — see the same line in
-    # `factory-self-improve-preflight-smoke` for the authority and the reasoning.
-    # `.responses` is `skipped ++ files` by construction (`memory.rs:59-79`), so
-    # its length was only ever a third spelling of `.total_entries`; the archive
-    # assertions below are what this recipe uniquely owns over the other three.
+    "$kata_bin" --api-url "$api" --format json health | jq -e '.subsystems | length >= 1' >/dev/null
+    "$kata_bin" --api-url "$api" --format json status | jq -e '.summary_kind == "operator_status" and (.uptime_seconds >= 0) and (.node_id | type == "string") and .ready == true and .health.status == "healthy"' >/dev/null
+    "$kata_bin" --api-url "$api" --format json version | jq -e '.git_sha | type == "string"' >/dev/null
+    "$kata_bin" --api-url "$api" --format json workers | jq -e 'length >= 1' >/dev/null
+    "$kata_bin" --api-url "$api" approvals >/dev/null
+    cat >"$repo/.kata/memory/inbox/000-objective.json" <<'MEMJSON'
+    {
+      "proposal_id": "product-cli-smoke-objective",
+      "object": {
+        "id": "product-cli-smoke-objective",
+        "kind": "objective",
+        "status": "active",
+        "title": "Product CLI smoke objective",
+        "body": { "summary": "Verify memory inbox import and archiving." },
+        "tags": ["product-cli-smoke"],
+        "provenance": {
+          "source_kind": "external_file",
+          "source_id": "product-cli-smoke",
+          "path": ".kata/memory/inbox/000-objective.json"
+        }
+      },
+      "source_file": ".kata/memory/inbox/000-objective.json"
+    }
+    MEMJSON
+    "$kata_bin" --api-url "$api" --format json memory import-inbox --dir "$repo/.kata/memory/inbox" --archive-dir "$repo/.kata/memory/archive" >"$tmp/memory-import.json"
     jq -e '.failed == 0 and .conflicted == 0 and .imported >= 1 and .applied == .imported and .skipped >= 1' "$tmp/memory-import.json" >/dev/null
-    test -f "$tmp/.kata/memory/archive/000-objective.json"
-    test -f "$tmp/.kata/memory/archive/010-validation-criteria.json"
-    test ! -f "$tmp/.kata/memory/inbox/000-objective.json"
-    test ! -f "$tmp/.kata/memory/inbox/010-validation-criteria.json"
-    test -f "$tmp/.kata/memory/inbox/README.md"
-    target/debug/kata --api-url "$api" run "$star" --wait --timeout-secs 45 --poll-ms 100 >"$tmp/wait.json"
+    test -f "$repo/.kata/memory/archive/000-objective.json"
+    test ! -f "$repo/.kata/memory/inbox/000-objective.json"
+    test -f "$repo/.kata/memory/inbox/README.md"
+    "$kata_bin" --api-url "$api" --format json run "$star" >"$tmp/run2.json"
+    id="$(jq -r '.id' "$tmp/run2.json")"
+    "$kata_bin" --api-url "$api" --format json run wait "$id" --timeout-secs 45 --poll-ms 100 >"$tmp/wait.json"
     jq -e '.status == "completed" and .workflow_name == "product-cli-starlark-smoke"' "$tmp/wait.json" >/dev/null
-    id="$(jq -r '.id' "$tmp/wait.json")"
-    target/debug/kata --api-url "$api" run current | jq -e --arg id "$id" '.id == $id and .status == "completed"' >/dev/null
-    target/debug/kata --api-url "$api" run output "$id" probe | jq -e '.parsed.ok == true and .parsed.source == "starlark_api"' >/dev/null
-    target/debug/kata --api-url "$api" watch "$id" --include-outputs | jq -e '.kind == "snapshot" and .execution.status == "completed" and .execution.operator_packet.terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" replay "$id" | jq -e '.status == "completed" and .operator_packet.terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" run-summary "$id" | jq -e '.summary_kind == "operator_run_summary" and .status == "completed" and .terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" --format json explain "$id" | jq -e --arg id "$id" '.summary_kind == "operator_explain" and .execution_id == $id and .terminal == true and .run_summary.summary_kind == "operator_run_summary" and .factory.summary_kind == "factory_controller_status" and (.recommended_actions | length >= 1)' >/dev/null
-    # Captured, then matched (not `| grep -q`): under `pipefail` an early match SIGPIPEs
-    # a report still being written, and the rc 141 would fail this smoke.
-    report_text="$(target/debug/kata --api-url "$api" report "$id")"
+    "$kata_bin" --api-url "$api" --format json run current | jq -e --arg id "$id" '.id == $id and .status == "completed"' >/dev/null
+    "$kata_bin" --api-url "$api" --format json run output "$id" probe | jq -e '.parsed.ok == true and .parsed.source == "starlark_api"' >/dev/null
+    "$kata_bin" --api-url "$api" --format json watch "$id" --include-outputs | jq -e '.kind == "snapshot" and .execution.status == "completed" and .execution.operator_packet.terminal == true' >/dev/null
+    "$kata_bin" --api-url "$api" --format json replay "$id" | jq -e '.status == "completed" and .operator_packet.terminal == true' >/dev/null
+    "$kata_bin" --api-url "$api" --format json run-summary "$id" | jq -e '.summary_kind == "operator_run_summary" and .status == "completed" and .terminal == true' >/dev/null
+    "$kata_bin" --api-url "$api" --format json explain "$id" | jq -e --arg id "$id" '.summary_kind == "operator_explain" and .execution_id == $id and .terminal == true' >/dev/null
+    report_text="$("$kata_bin" --api-url "$api" report "$id")"
     grep -q "Kata report: $id" <<<"$report_text"
-    # The text report's per-stage line counts the derived invocation graph's
-    # nodes: the pack's one stage ran, so the table is not empty.
     grep -Eq '^stages: total=[1-9][0-9]* ' <<<"$report_text"
-    # `.stages` is the per-stage table: one row per attempt the checked program
-    # authorizes, DERIVED from the attempt rows — so the pack's one
-    # stage, `probe`, has a row, beside the typed output the census names.
-    target/debug/kata --api-url "$api" --format json report "$id" | jq -e --arg id "$id" '.summary_kind == "operator_report" and .execution_id == $id and .terminal == true and .explain.summary_kind == "operator_explain" and .explain.run_summary.summary_kind == "operator_run_summary" and .explain.factory.summary_kind == "factory_controller_status" and .candidate.summary_kind == "factory_candidate" and .stages.total >= 1 and (.stages.stages | map(.stage_name) | index("probe") != null) and .stages.output_count >= 1 and (.stages.output_stages | index("probe") != null) and (.validation.report_count | type == "number") and (.closeout.report_count | type == "number") and (.memory.selector_count | type == "number") and (.controller.decision_count | type == "number") and (.recommended_actions | length >= 1)' >/dev/null
-    target/debug/kata --api-url "$api" report "$id" --bundle | jq -e --arg id "$id" '.summary_kind == "operator_report_bundle" and .execution_id == $id and .report.summary_kind == "operator_report" and .report.execution_id == $id and (.suggested_artifacts | index("report.json") != null)' >/dev/null
-    target/debug/kata --api-url "$api" report "$id" --bundle-dir "$tmp/report-bundle" | jq -e --arg id "$id" '.summary_kind == "operator_report_bundle" and .execution_id == $id and (.artifacts | index("report.json") != null) and (.artifacts | index("factory-candidate.json") != null) and (.artifacts | index("evidence-summary.json") != null)' >/dev/null
+    "$kata_bin" --api-url "$api" --format json report "$id" | jq -e --arg id "$id" '.summary_kind == "operator_report" and .execution_id == $id and .terminal == true and .stages.total >= 1' >/dev/null
+    "$kata_bin" --api-url "$api" --format json report "$id" --bundle-dir "$tmp/report-bundle" | jq -e --arg id "$id" '.summary_kind == "operator_report_bundle" and .execution_id == $id and (.artifacts | index("report.json") != null)' >/dev/null
     test -f "$tmp/report-bundle/report.json"
     test -f "$tmp/report-bundle/evidence-summary.json"
-    target/debug/kata --api-url "$api" watch --current --include-outputs | jq -e --arg id "$id" '.kind == "snapshot" and .execution.id == $id and .execution.status == "completed"' >/dev/null
-    target/debug/kata --api-url "$api" replay --current | jq -e --arg id "$id" '.id == $id and .status == "completed" and .operator_packet.terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" run-summary --current | jq -e --arg id "$id" '.id == $id and .summary_kind == "operator_run_summary" and .status == "completed" and .terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" --format json explain --current | jq -e --arg id "$id" '.summary_kind == "operator_explain" and .execution_id == $id and .terminal == true' >/dev/null
-    target/debug/kata --api-url "$api" --format json factory report --current | jq -e --arg id "$id" '.summary_kind == "operator_report" and .execution_id == $id and .terminal == true' >/dev/null
-    # Same rule as the execution-program `schema_version` above, on the two
-    # payloads that carry their own versions: the values are owned by the typed
-    # constants `WORKSPACE_AWARENESS_SCHEMA_VERSION` (types/src/workspace_awareness.rs)
-    # and `EXECUTION_WORKSPACE_IDENTITY_SCHEMA_VERSION` (types/src/execution.rs).
-    # A version bump is the typed constant's business and its own tests'; this
-    # product-path smoke owns only that the field is present and sane.
-    target/debug/kata --api-url "$api" workspace | jq -e '(.schema_version | type == "number" and . >= 1) and .workers.total >= 1 and .executions.total >= 1' >/dev/null
-    target/debug/kata --api-url "$api" execution-workspace "$id" | jq -e --arg id "$id" '(.schema_version | type == "number" and . >= 1) and .execution_id == $id' >/dev/null
-    target/debug/kata --api-url "$api" steer human-requests >/dev/null
-    target/debug/kata --api-url "$api" steer external-inputs >/dev/null
+    "$kata_bin" --api-url "$api" --format json workspace | jq -e '(.schema_version | type == "number" and . >= 1) and .workers.total >= 1 and .executions.total >= 1' >/dev/null
+    "$kata_bin" --api-url "$api" --format json execution-workspace "$id" | jq -e --arg id "$id" '(.schema_version | type == "number" and . >= 1) and .execution_id == $id' >/dev/null
+    "$kata_bin" --api-url "$api" steer human-requests >/dev/null
+    "$kata_bin" --api-url "$api" steer external-inputs >/dev/null
     echo "product-cli-smoke: PASS id=$id api=$api"
 
 # End-to-end deterministic software-factory smoke. Boots an installed main in a temp

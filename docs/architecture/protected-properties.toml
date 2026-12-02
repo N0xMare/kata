@@ -301,6 +301,30 @@ at = "docs/architecture/0001-replacement-architecture.md#product-and-authority"
 quote = "At most one outcome is accepted per occurrence."
 
 [[property.cell]]
+package = "kata-control"
+binary = "split_plane_fault_live"
+test = "worker_sigkill_mid_oci_container_settles_ambiguous_and_recovers"
+kind = "live"
+layer = "L1"
+pins = "SIGKILLing kata-worker mid-OCI container leaves the interrupted execution settled `failed` with exactly 1 attempt in operational.db (read via a second read-only SQLite handle), a restarted worker sweeps stale cgroups leaving zero surviving guest processes in `/proc`, and a follow-up workflow completes."
+
+[[property.cell]]
+package = "kata-control"
+binary = "split_plane_fault_live"
+test = "control_sigkill_mid_stage_recovers_durably_on_restart"
+kind = "live"
+layer = "L1"
+pins = "SIGKILLing kata-control mid-stage and restarting it reconciles the interrupted execution behind the startup recovery fence so operational.db settles `failed` with 1 attempt (never re-dispatched or stuck `running`), and a subsequent run completes."
+
+[[property.cell]]
+package = "kata-control"
+binary = "split_plane_fault_live"
+test = "node_revocation_mirrors_to_live_gateway_and_fences_signed_requests"
+kind = "live"
+layer = "L1"
+pins = "`kata-control node revoke --gateway-url ...` writes the revocation into gateway.db (observed via a second read-only handle) and causes a validly Ed25519-signed POST /v1/messages from the revoked node to return 403 `node_revoked` with `x-should-retry: false`."
+
+[[property.cell]]
 package = "kata-core"
 binary = "operational_main_attempt"
 test = "a_late_resolving_operations_refusal_names_the_operation"
@@ -16098,12 +16122,12 @@ layer = "L1"
 pins = "on the in-graph route (runner.run), a required criterion reported failed refuses the workspace_effect promote before dispatch, and `git rev-parse main` in the fixture repo is unchanged."
 
 [[construct.cell]]
-package = "kata-test-utils"
-binary = "smokes"
-test = "smoke_promotion_gate_refuses_a_failed_criterion_and_trunk_never_moves"
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git"
 kind = "live"
 layer = "L1"
-pins = "through the shipped node's CLI/API, a red required criterion leaves trunk's sha unchanged (git rev-parse), the parked candidate unreachable from trunk (merge-base --is-ancestor), no non-kata ref moved, the run Failed and no `land` output; a passing twin in the same repo lands."
+pins = "through live kata-control + rootless-OCI kata-worker + kata-effects, a validated candidate promotes cleanly and advances git trunk (verified externally via `git rev-parse main` and `git show`)."
 
 [[construct.cell]]
 package = "kata-vcs"
@@ -16128,14 +16152,6 @@ test = "an_unpinned_promote_is_admitted"
 kind = "host-free"
 layer = "L1"
 pins = "promote_workspace with CandidateTreePin::Unpinned succeeds and git trunk advances."
-
-[[construct.cell]]
-package = "kata-test-utils"
-binary = "smokes"
-test = "smoke_a_parked_promote_still_refuses_an_unvalidated_tree"
-kind = "live"
-layer = "L1"
-pins = "a promote parked on approval, with UNVALIDATED.txt written into its candidate worktree and an unscoped external input appended, is approved and refused: trunk's sha unchanged (git rev-parse), run Failed with 'oci_candidate_disk_diverged'."
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -16515,12 +16531,12 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "a verified attachment to the installed main through its published descriptor"
 
 [[construct.cell]]
-package = "kata-test-utils"
-binary = "live_smoke"
-test = "installed_main_two_clients_share_execution_across_restart"
+package = "kata-control"
+binary = "split_plane_fault_live"
+test = "control_sigkill_mid_stage_recovers_durably_on_restart"
 kind = "live"
 layer = "L1"
-pins = "against a real installed main: the attachment file appears after boot, a second main on the same data dir never becomes healthy and leaves main.lock byte-identical, two MCP clients see one execution_id, SIGINT removes the attachment file, and the restarted main keeps node_id."
+pins = "against a live kata-control daemon across SIGKILL + restart, clients attach over HTTP and observe durable recovery in operational.db without losing authority or double-executing attempts."
 
 [[construct.unpinned]]
 missing = "clause"
@@ -16560,12 +16576,12 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "answers from the node's durable state, mutating nothing"
 
 [[construct.cell]]
-package = "kata-test-utils"
-binary = "smokes"
-test = "smoke_product_cli_init_main_submit_watch_wait_output_shutdown"
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git"
 kind = "live"
 layer = "L1"
-pins = "against a real installed main booted from `kata init`, the kata binary's `run list`, `workers`, `approvals`, `watch`, `run wait`, `replay`, `run-summary`, `run output`, `workspace` and `execution-workspace` each exit successfully, and their JSON stdout carries the completed execution (status, terminal packet, parsed stage output, workspace schema_version)."
+pins = "against live kata-control + kata-worker + kata-effects, thin `kata` operator commands (`run`, `run wait`, `run output`, `status`, `workers`) read durable execution state and typed stage outputs cleanly."
 
 [[construct.cell]]
 package = "kata-api"

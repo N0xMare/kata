@@ -51,7 +51,7 @@ The two L1 tiers:
 | Tier | Recipe | Steps |
 |---|---|---|
 | Commit | `just gate` | pgrep-stale, fmt, installed-main-lock (under a held lock) + smoke-harness self-tests, then `_gate-commit-core`: deny; **`_gate-common-preflight` ∥ lint ∥ derive-refusal-probe ∥ test-build**; **test ∥ test-doc**; source-tree-unchanged; agent-accept, test-conformance, youki-pin-cells-ran (each reads `test`'s JUnit report); then source-tree-unchanged, pgrep-stale |
-| Push | `just gate-push` | pgrep-stale, `_containment-preconditions` (the host, first); `_gate-push-core`: **build**, quiet-box-wait, footprint-check, test-soak; quiet-box-wait; `gate-containment` (preconditions, oci-live-smoke — every no-spend rootless-OCI live binary including the adversarial column and the kata-floor seccomp corpus, smoke-no-budget, recovery-disk-full-live (its bounded-tmpfs child runs under the pinned youki), recovery-publication-fault-live, repository-barrier-live, product-cli-smoke, smoke-no-budget-factory); source-tree-unchanged |
+| Push | `just gate-push` | pgrep-stale, `_containment-preconditions` (the host, first); `_gate-push-core`: **build**, quiet-box-wait, footprint-check, test-soak; quiet-box-wait; `gate-containment` (preconditions, oci-live-smoke — every no-spend rootless-OCI live binary including the adversarial column, the kata-floor seccomp corpus, and the split-plane OCI + fault live proofs, recovery-publication-fault-live, repository-barrier-live, product-cli-smoke); source-tree-unchanged |
 
 `just gate-nightly` (L2) runs under the installed-main lock: pgrep-stale,
 `_containment-preconditions`, test-build, build — then, KEEPING GOING past a red step
@@ -100,7 +100,7 @@ run of `\` only.
   line is not a canonical run), takes no parameter and carries no attribute; a lock
   re-exec, a sourced temporary directory, a message or an exit status belongs to a
   recipe that calls it by `just NAME`. So a leaf that holds a gate's run (`_test-run`,
-  `_smoke-no-budget-run`, `_nightly-oci-live-run`, `_recovery-*-live-run`,
+  `_nightly-oci-live-run`, `_recovery-*-live-run`,
   `_oci-live-smoke-*`) runs without its caller's installed-main lock, `build` dependency
   and test tmpfs when invoked directly. A canonical run is an optional prefix — any of
   `KATA_LIVE_SMOKE=1`, `KATA_SANDBOX_REQUIRE_LIVE=1`, or `env -u NAME…` with each NAME
@@ -170,7 +170,7 @@ measurement, `quiet-box-wait`, containment or the installed-main lock. `lint` bu
 ONE BUILD OF EACH KIND PER GATE. Every nextest step runs from the ONE workspace test build and selects with
 `-E 'package(...) & ...'` instead of a `-p` list (each `-p` list was its own
 feature-unified build — `every_gate_nextest_invocation_reuses_the_workspace_test_build`);
-`footprint-check` and `smoke-no-budget` share the one `cargo build --workspace --release`,
+`footprint-check` uses the one `cargo build --workspace --release`,
 which is the shipped artifact's build (`one_release_build_serves_both_tiers_and_it_is_the_shipped_one`);
 `agent-accept`, `test-conformance` and `youki-pin-cells-ran` check `test`'s JUnit report
 (`scripts/check-junit-ran.py`) that every test they select RAN AND PASSED, instead of
@@ -365,7 +365,7 @@ tmpfs, so only there can the cell catch that regression. Its bound is the remova
 `test-doc` (the commit tier's doctests, which rustdoc compiles and runs from there);
 `test-soak`, `test-measurement` and the live rigs (`oci-live-smoke`, `recovery-*-live`,
 `live-nanocode`, `e3-crash-matrix`) run one test at a time after `quiet-box-wait`, outside
-the parallel suite the stall starved; `smoke-no-budget`, `jj-parallel-smoke` and
+the parallel suite the stall starved; `jj-parallel-smoke` and
 `nightly-oci-live` are live smokes outside that suite too; and `eval`, `nanocode-bump`,
 `bench-crate`, `flake-check` and `coverage` are by-hand or scoped enablers. Whether their
 cells hold on the runtime tmpfs is not measured. The suite's own durability cells are

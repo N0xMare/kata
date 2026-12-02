@@ -13,9 +13,8 @@
 # ── WHY THIS PACK EXISTS AT ALL ──────────────────────────────────────
 #
 # A capability no shipped pack declares is "documented durable and constructed
-# by nothing". This pack is the constructor, and
-# `smoke_shell_declared_write_closure_enforced`
-# (crates/test-utils/tests/smokes.rs) is the observer.
+# by nothing". This pack is the constructor, and the OCI write-closure
+# live proofs observe its outcome.
 #
 # ── THE TWO STAGES, AND WHY THEY ARE TWO ─────────────────────────────
 #

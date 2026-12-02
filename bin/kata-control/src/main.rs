@@ -1031,6 +1031,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         Some(bound) => dispatcher_base.with_node_environment(bound),
         None => dispatcher_base,
     };
+    let (dispatcher_base, startup_recovery_guard) =
+        dispatcher_base
+            .with_startup_recovery_fence()
+            .context("arm startup recovery fence before sharing dispatcher")?;
     let dispatcher = Arc::new(dispatcher_base);
 
     // 4. Optional Remote Node Session WebSocket listener (outbound-dialing `kata-node`s).
@@ -1183,6 +1187,27 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let workflow_executor = Arc::new(executor_builder);
     workflow_executor.install_child_spawning();
 
+    // Durable crash recovery behind the construction-time startup fence:
+    // reconcile every non-terminal execution, settle interrupted attempts
+    // cleanly as PROVEN AMBIGUOUS (never double-executing an in-flight stage),
+    // activate recovered runners, and only then open dispatch and the HTTP API.
+    let recovery = workflow_executor
+        .recover_in_flight_runs(startup_recovery_guard)
+        .context("recover durable in-flight executions before readiness")?;
+    let reconcile = workflow_executor.reconcile_claimed_controller_applications_at_boot();
+    if reconcile.scanned > 0 {
+        tracing::info!(
+            scanned = reconcile.scanned,
+            "boot reconcile: claimed controller-application sweep completed"
+        );
+    }
+    let startup_guard = workflow_executor
+        .activate_recovered_runs(recovery)
+        .context("activate recovered durable executions")?;
+    startup_guard
+        .release(&dispatcher)
+        .context("release startup recovery fence")?;
+
     let deployment_facts = DeploymentFacts::from_config(
         &cfg,
         kata_types::node_profile::installed_node_environment_programs(),
@@ -1191,6 +1216,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
 
     let state = AppState::with_executor(health, workflow_executor)
         .with_memory_store(memory_store)
+        .with_version_info(kata_control::build_info::version_info())
         .with_deployment_facts(deployment_facts)
         .with_eval_child_program(EvalChildProgram::this_executable())
         .with_runtime_status(cfg.node.id.clone());

@@ -33,8 +33,7 @@
 # spawns differently from the shipped path can stay green while the shipped
 # path cannot enforce at all. So this pack's `build` stage proves its own
 # claim: besides doing real work, it probes a read it must not be allowed to
-# make, and `smoke_shell_declared_read_closure_enforced`
-# (`crates/test-utils/tests/smokes.rs`) asserts the outcome through the
+# make, and the OCI read-closure proofs assert the outcome through the
 # shipped spawn path. It lives here rather than in a new pack because the claim
 # being proved is THIS pack's own, and the enforcement half is only interesting
 # on the stage that also does real work.

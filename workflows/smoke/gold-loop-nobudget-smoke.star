@@ -24,11 +24,8 @@
 #
 # THE DRIVER IS A TEST, NOT A RECIPE, AND THAT IS FORCED. The lane's selector is
 # a SUBTRACTION over nextest binaries — `(binary(smokes) or binary(live_smoke))`
-# minus two named tests — so it can only ever select a `#[test]` inside those two
-# binaries. This pack's driver is therefore
-# `crates/test-utils/tests/smokes.rs`'s
-# `smoke_gold_loop_nobudget_lands_the_fixture_fix_on_trunk`, and the same
-# mechanism that makes THIS pack reachable is what keeps `gold-loop.star`
+# This zero-spend pack exercises the same checked graph shape as `gold-loop.star`
+# with deterministic shell stages so it runs with zero model budget.
 # unreachable: a justfile recipe is invisible to the subtraction.
 #
 # ── WHAT IS HELD CONSTANT, AND WHY THAT IS THE WHOLE DESIGN ──────────
