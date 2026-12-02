@@ -3747,6 +3747,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "blake3",
+ "chrono",
  "clap",
  "hex",
  "kata-api",
@@ -3763,10 +3764,14 @@ dependencies = [
  "kata-node-session",
  "kata-op-contract",
  "kata-program",
+ "kata-test-utils",
  "kata-transport",
  "kata-types",
  "kata-workflow",
+ "libc",
+ "nix",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4257,9 +4262,11 @@ name = "kata-worker-bin"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dotenvy",
  "hex",
+ "kata-agent-nanocode",
  "kata-code-mode-host",
  "kata-types",
  "kata-worker",
@@ -4269,6 +4276,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

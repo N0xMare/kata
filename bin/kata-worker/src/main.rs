@@ -15,6 +15,7 @@
 // which is `unsafe`. `restore_launch_values` is the one item carrying
 // `#[allow(unsafe_code)]`, with its SAFETY argument.
 
+mod login;
 mod syscall_probe;
 
 use std::path::{Path, PathBuf};
@@ -129,6 +130,16 @@ enum Command {
         format: OutputFormat,
         #[command(subcommand)]
         cmd: ExecutionProviderCmd,
+    },
+    /// Manage kata's own embedded-harness logins in `~/.config/kata/logins/`.
+    Login {
+        #[command(subcommand)]
+        cmd: login::LoginCmd,
+    },
+    /// Remove kata's stored login for a provider from `~/.config/kata/logins/`.
+    Logout {
+        #[arg(value_enum)]
+        provider: login::LoginProviderArg,
     },
     /// Print the binary version and exit.
     Version,
@@ -357,6 +368,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Login { cmd } => login::run_login_cmd(cmd),
+        Command::Logout { provider } => login::run_logout_cmd(provider),
         Command::Version => {
             println!("kata-worker {}", env!("CARGO_PKG_VERSION"));
             Ok(())

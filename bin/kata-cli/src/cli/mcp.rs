@@ -219,37 +219,10 @@ fn map_client_error(err: KataClientError) -> OpError {
 }
 
 fn author_local(req: &AuthorRequest) -> Result<Value, OpError> {
-    let target = Path::new(req.config.trim());
     if req.config.trim().is_empty() {
         return Err(OpError::usage("config path must be non-empty"));
     }
-    if target.exists() && !req.force && !req.print {
-        return Err(OpError::conflict(format!(
-            "config file already exists: {} (pass force=true to overwrite)",
-            target.display()
-        )));
-    }
-    let template = "# kata project configuration\n\
-                    [agents.shell]\n\
-                    \n\
-                    [agents.default]\n\
-                    adapter = \"nanocode_anthropic\"\n\
-                    credential = { mode = \"api_key\", source = \"env:ANTHROPIC_API_KEY\" }\n\
-                    model = \"claude-sonnet-4-6\"\n";
-    if !req.print {
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| OpError::engine(format!("create {}: {e}", parent.display())))?;
-        }
-        std::fs::write(target, template)
-            .map_err(|e| OpError::engine(format!("write {}: {e}", target.display())))?;
-    }
-    let resp = AuthorResponse {
-        config: target.display().to_string(),
-        created: !req.print,
-    };
+    let resp: AuthorResponse = super::init::author_for_contract(req)?;
     serde_json::to_value(resp).map_err(|e| OpError::engine(e.to_string()))
 }
 

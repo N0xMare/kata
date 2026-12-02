@@ -604,6 +604,18 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         snapshot_rank: SnapshotRank::Authoritative,
     },
     DurableAsset {
+        family: "node_registry.db (admitted remote execution nodes & revocations)",
+        location: AssetLocation::DataDirFile("node_registry.db"),
+        owner: "kata_node_session::NodeRegistry",
+        // Holds single-use enrollment tokens, admitted Ed25519 node public keys,
+        // incarnation/generation watermarks, and durable revocations.
+        authority: AssetAuthority::Authoritative,
+        capture: CaptureRule::Sqlite,
+        retention: RetentionRule::Unbounded,
+        registration: Registration::Backup,
+        snapshot_rank: SnapshotRank::Authoritative,
+    },
+    DurableAsset {
         family: "stage cache",
         location: AssetLocation::DataDirFile("stage_cache.db"),
         owner: "kata_core::store::SqliteWorkflowStore",

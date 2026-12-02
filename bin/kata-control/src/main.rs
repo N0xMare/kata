@@ -168,10 +168,92 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
-    /// Manage remote execution nodes in `<node.data_dir>/node_registry.db`.
+    /// Manage remote execution nodes in `<node.data_dir>/node_registry.db`
+    /// and declared node Nix environments.
     Node {
         #[command(subcommand)]
         action: NodeCommand,
+    },
+    /// Validate a `kata.toml` control-plane configuration file.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Capture an offline database + CAS snapshot of `<node.data_dir>`.
+    Backup {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Output directory for the backup artifact.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore a verified database + CAS snapshot into an empty offline target.
+    Restore {
+        /// Path to the backup artifact directory.
+        #[arg(long)]
+        from: PathBuf,
+        /// Target control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Also restore the bundled `kata.toml` file from the artifact.
+        #[arg(long)]
+        restore_config: bool,
+    },
+    /// Preview or validate durable store & checked-program compatibility before boot.
+    Upgrade {
+        /// Control-plane data directory containing `operational.db`.
+        #[arg(long, conflicts_with = "config")]
+        data_dir: Option<PathBuf>,
+        /// Control-plane configuration file (`kata.toml`) naming `node.data_dir`.
+        #[arg(long, conflicts_with = "data_dir")]
+        config: Option<PathBuf>,
+        /// Read-only preview (default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Acquire exclusive authority lock and validate current format.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+    },
+    /// Inspect or rebuild drifted operational.db projections from the transition chain.
+    RepairNucleus {
+        /// Control-plane data directory containing `operational.db`.
+        #[arg(long, conflicts_with = "config")]
+        data_dir: Option<PathBuf>,
+        /// Control-plane configuration file (`kata.toml`) naming `node.data_dir`.
+        #[arg(long, conflicts_with = "data_dir")]
+        config: Option<PathBuf>,
+        /// Apply repairable projection rebuilds under exclusive authority lock.
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Parse, validate, and judge every declared `[agents.*]` block in `kata.toml`.
+    Check {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NodeEnvironmentCommand {
+    /// Release an unbound promoted Nix node environment by 64-hex-digit id.
+    Release {
+        /// 64-hex-digit Nix environment id.
+        environment: String,
+        /// Control-plane data directory containing `operational.db`.
+        #[arg(long, conflicts_with = "config")]
+        data_dir: Option<PathBuf>,
+        /// Control-plane configuration file (`kata.toml`) naming `node.data_dir`.
+        #[arg(long, conflicts_with = "data_dir")]
+        config: Option<PathBuf>,
+        /// Emit JSON instead of human text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -233,6 +315,11 @@ enum NodeCommand {
         /// Control-plane bearer token for `--gateway-url`.
         #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
         gateway_control_token: String,
+    },
+    /// Manage declared Nix node environments in `<node.data_dir>/operational.db`.
+    Environment {
+        #[command(subcommand)]
+        action: NodeEnvironmentCommand,
     },
 }
 
@@ -311,6 +398,26 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Node { action } => run_node_command(action).await,
+        Command::Config {
+            action: ConfigCommand::Check { config },
+        } => kata_control::admin::config_check::config_check(&config),
+        Command::Backup { config, out } => kata_control::admin::backup::run_backup_cmd(config, out),
+        Command::Restore {
+            from,
+            config,
+            restore_config,
+        } => kata_control::admin::backup::run_restore_cmd(from, config, restore_config),
+        Command::Upgrade {
+            data_dir,
+            config,
+            dry_run,
+            apply,
+        } => kata_control::admin::upgrade::run_upgrade_cmd(data_dir, config, dry_run, apply),
+        Command::RepairNucleus {
+            data_dir,
+            config,
+            apply,
+        } => kata_control::admin::repair_nucleus::run_repair_nucleus_cmd(data_dir, config, apply),
     }
 }
 
@@ -459,6 +566,20 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             );
             Ok(())
         }
+        NodeCommand::Environment {
+            action:
+                NodeEnvironmentCommand::Release {
+                    environment,
+                    data_dir,
+                    config,
+                    json,
+                },
+        } => kata_control::admin::node_environment::run_release_cmd(
+            &environment,
+            data_dir,
+            config,
+            json,
+        ),
     }
 }
 
@@ -660,16 +781,36 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
     kata_types::node_profile::install_node_egress_allow(egress_allow);
 
-    std::fs::create_dir_all(&cfg.node.data_dir).with_context(|| {
+    // Acquire the exclusive kernel `flock(2)` on `<data_dir>/main.lock` before
+    // opening any durable store. Every subsequent path derives from the
+    // canonical locked directory.
+    let authority_lock = kata_control::data_dir_lock::DataDirLock::acquire(
+        &cfg.node.data_dir,
+        Some(cfg.api.bind.clone()),
+    )
+    .with_context(|| {
         format!(
-            "create control-plane data directory {}",
+            "acquire exclusive control-plane authority lock for {}",
             cfg.node.data_dir.display()
         )
     })?;
+    let data_dir = authority_lock.data_dir().to_path_buf();
+
+    // Refuse boot if any non-terminal execution retains a checked program this
+    // binary cannot dispatch (same check and phrasing as `kata-control upgrade`).
+    let blocking_programs =
+        kata_control::admin::upgrade::execution_program_compatibility_plan(&data_dir)
+            .context("inspect durable checked programs before startup")?;
+    if !blocking_programs.is_empty() {
+        bail!(
+            "control-plane startup refused: {}",
+            kata_control::admin::upgrade::blocking_programs_refusal(&blocking_programs)
+        );
+    }
 
     let key_path = opts
         .control_key_file
-        .unwrap_or_else(|| cfg.node.data_dir.join("control.ed25519.key"));
+        .unwrap_or_else(|| data_dir.join("control.ed25519.key"));
     let control_signing_key = load_or_create_control_key(&key_path)?;
     let control_pubkey_hex = hex::encode(control_signing_key.verifying_key().to_bytes());
     eprintln!("KATA_CONTROL_PUBKEY={control_pubkey_hex}");
@@ -758,18 +899,15 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     ));
 
     let stage_cache = Arc::new(
-        SqliteWorkflowStore::open(cfg.node.data_dir.join("stage_cache.db"))
+        SqliteWorkflowStore::open(data_dir.join("stage_cache.db"))
             .context("open stage_cache.db / CAS")?
             .with_model_reuse_max_age(cfg.runtime.model_reuse_max_age_secs),
     );
-    let ledger = InFlightLedger::open_at(&cfg.node.data_dir.join("ledger_events.db"))
+    let ledger = InFlightLedger::open_at(&data_dir.join("ledger_events.db"))
         .context("open ledger_events.db")?;
     let operational = Arc::new(
-        OperationalDb::open_with_cas(
-            cfg.node.data_dir.join("operational.db"),
-            stage_cache.shared_cas(),
-        )
-        .context("open operational.db")?,
+        OperationalDb::open_with_cas(data_dir.join("operational.db"), stage_cache.shared_cas())
+            .context("open operational.db")?,
     );
     ledger
         .bind_operational(&operational)
@@ -777,8 +915,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let execution_lifecycle = ExecutionLifecycleFace::new(Arc::clone(&operational));
 
     let memory_store = Arc::new(
-        SqliteNativeMemoryStore::open(cfg.node.data_dir.join("memory.db"))
-            .context("open memory.db")?,
+        SqliteNativeMemoryStore::open(data_dir.join("memory.db")).context("open memory.db")?,
     );
 
     // Bind declared `[node] environment` (Nix store closure) so every capsule
@@ -790,7 +927,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 execution_lifecycle.db(),
                 stage_cache.cas(),
                 &kata_core::environment::NixStore::Daemon,
-                &cfg.node.data_dir,
+                &data_dir,
                 declaration,
                 kata_types::node_profile::node_platform().as_ref(),
             )
@@ -897,7 +1034,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     // directly into `Dispatcher` / `WorkflowExecutor`.
     let node_session_task = if let Some(listen) = opts.node_session_listen.as_deref() {
         let registry = Arc::new(
-            NodeRegistry::open(cfg.node.data_dir.join("node_registry.db"))
+            NodeRegistry::open(data_dir.join("node_registry.db"))
                 .map_err(|err| anyhow::anyhow!("open node_registry.db: {err}"))?,
         );
         let session_cfg = ControlSessionConfig {
@@ -1077,6 +1214,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     }
     delivery_task.abort();
     bookkeeper_task.abort();
+    drop(authority_lock);
     Ok(())
 }
 

@@ -7,6 +7,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Dedicated Linux control-plane binary for kata: durable authority, REST/SSE API, DeploymentFacts, and confined kata-eval-child."
 
+[lib]
+name = "kata_control"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kata-control"
 path = "src/main.rs"
@@ -34,6 +38,8 @@ axum.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["env"] }
 hex.workspace = true
+libc.workspace = true
+nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
@@ -42,9 +48,14 @@ tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 kata-client.workspace = true
+kata-core = { workspace = true, features = ["test-support"] }
 kata-gateway-contract.workspace = true
+kata-test-utils.workspace = true
+kata-workflow = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true, features = ["json"] }
+rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 ulid.workspace = true

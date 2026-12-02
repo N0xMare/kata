@@ -59,6 +59,11 @@ struct Cli {
     #[arg(long, env = "OPENAI_API_KEY")]
     openai_api_key: Option<String>,
 
+    /// Optional owner-only file containing the OpenAI API key (e.g., systemd LoadCredential
+    /// or `~/.config/kata/logins/openai-api-key`). Overrides `--openai-api-key` when set.
+    #[arg(long, env = "KATA_OPENAI_API_KEY_FILE")]
+    openai_api_key_file: Option<PathBuf>,
+
     /// Upstream Anthropic base URL (direct `https://api.anthropic.com` or Cloudflare AI Gateway URL).
     #[arg(
         long,
@@ -70,6 +75,21 @@ struct Cli {
     /// Gateway-held Anthropic API key (never exposed to execution nodes).
     #[arg(long, env = "ANTHROPIC_API_KEY")]
     anthropic_api_key: Option<String>,
+
+    /// Optional owner-only file containing the Anthropic API key (e.g., systemd LoadCredential
+    /// or `~/.config/kata/logins/anthropic-api-key`). Overrides `--anthropic-api-key` when set.
+    #[arg(long, env = "KATA_ANTHROPIC_API_KEY_FILE")]
+    anthropic_api_key_file: Option<PathBuf>,
+}
+
+fn read_secret_file(path: &PathBuf) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read API key file {}", path.display()))?;
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        anyhow::bail!("API key file {} is empty", path.display());
+    }
+    Ok(trimmed)
 }
 
 #[tokio::main]
@@ -93,8 +113,17 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("open gateway journal at {}", cli.db.display()))?,
     );
 
+    let openai_key = match cli.openai_api_key_file.as_ref() {
+        Some(path) => Some(read_secret_file(path)?),
+        None => cli.openai_api_key.filter(|k| !k.is_empty()),
+    };
+    let anthropic_key = match cli.anthropic_api_key_file.as_ref() {
+        Some(path) => Some(read_secret_file(path)?),
+        None => cli.anthropic_api_key.filter(|k| !k.is_empty()),
+    };
+
     let mut upstreams = HashMap::new();
-    if let Some(key) = cli.openai_api_key.filter(|k| !k.is_empty()) {
+    if let Some(key) = openai_key {
         upstreams.insert(
             ModelProtocol::OpenAiResponses,
             UpstreamProvider::bearer(&cli.openai_base_url, key.clone()),
@@ -104,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
             UpstreamProvider::bearer(&cli.openai_base_url, key),
         );
     }
-    if let Some(key) = cli.anthropic_api_key.filter(|k| !k.is_empty()) {
+    if let Some(key) = anthropic_key {
         upstreams.insert(
             ModelProtocol::AnthropicMessages,
             UpstreamProvider::anthropic_api_key(&cli.anthropic_base_url, key),

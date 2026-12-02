@@ -5,6 +5,7 @@
 mod api_token;
 mod context;
 mod evidence;
+mod init;
 pub mod mcp;
 mod operator;
 mod output;
@@ -318,6 +319,23 @@ pub enum Command {
         #[arg(long, default_value = "rejected via kata-cli")]
         reason: String,
     },
+    /// Initialize a project-local `.kata/` configuration and starter workflows.
+    Init {
+        /// Path to write `kata.toml` (defaults to `.kata/kata.toml`).
+        #[arg(long, default_value = ".kata/kata.toml")]
+        config: PathBuf,
+        /// Replace an existing `kata.toml` (saving a `.toml.bak` backup).
+        #[arg(long)]
+        force: bool,
+        /// Print the rendered `kata.toml` to stdout without touching disk.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Validate a `kata.toml` configuration file offline.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Mint scoped, ed25519-signed API bearer tokens.
     ApiToken {
         #[command(subcommand)]
@@ -337,8 +355,21 @@ pub enum Command {
     Mcp {
         /// Serve only workstation-local `author`/`check` and the DSL catalog
         /// without connecting to a remote `kata-control` API.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "connect")]
         no_engine: bool,
+        /// Remote `kata-control` API URL to attach to (overrides `--api-url` / context).
+        #[arg(long, value_name = "URL", conflicts_with = "no_engine")]
+        connect: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Parse, validate, and judge declared `[agents.*]` blocks in `kata.toml`.
+    Check {
+        /// Path to `kata.toml`.
+        #[arg(long)]
+        config: PathBuf,
     },
 }
 
@@ -399,6 +430,52 @@ pub fn run_main() -> ExitCode {
     }
 }
 
+fn run_config_check_cmd(path: &Path) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+    let cfg: KataConfig =
+        toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?;
+    cfg.validate()
+        .map_err(|e| anyhow::anyhow!("config validation failed for {}: {e}", path.display()))?;
+
+    kata_types::containment_policy::install_node_containment_policy(cfg.containment);
+    kata_types::node_profile::mark_node_installed();
+    kata_types::node_profile::install_node_agents(cfg.agents.clone());
+
+    let mut unservable = Vec::new();
+    for (label, agent) in &cfg.agents {
+        if agent.is_deterministic() {
+            continue;
+        }
+        let selects = format!("agent `{label}`");
+        if let Err(refusal) =
+            kata_program::execution_program::refuse_agent_block(&selects, label, agent)
+        {
+            unservable.push(format!("`[agents.{label}]`: {refusal}"));
+        }
+    }
+
+    println!("config {} parsed and validated OK", path.display());
+    println!("  node.id       = {}", cfg.node.id);
+    println!("  node.data_dir = {}", cfg.node.data_dir.display());
+    println!("  api.bind      = {}", cfg.api.bind);
+    println!("  agents        = {} defined", cfg.agents.len());
+    if !unservable.is_empty() {
+        println!("  unservable agent blocks = {}", unservable.len());
+        for block in &unservable {
+            println!("    {block}");
+        }
+        bail!(
+            "config {} parsed and validated OK, but {} agent block(s) are unservable — every stage \
+             that selects one is refused at check and at admission: {}",
+            path.display(),
+            unservable.len(),
+            unservable.join("; ")
+        );
+    }
+    Ok(())
+}
+
 fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -422,6 +499,14 @@ fn dispatch(cli: Cli) -> Result<()> {
     let format = cli.format;
 
     match cli.command {
+        Command::Init {
+            config,
+            force,
+            print,
+        } => init::run_init_cmd(config, force, print),
+        Command::Config {
+            cmd: ConfigCmd::Check { config },
+        } => run_config_check_cmd(&config),
         Command::ApiToken { cmd } => api_token::run_api_token_cmd(cmd),
         Command::Evidence { cmd } => evidence::run_evidence_cmd(cmd),
         Command::Skill { cmd } => match cmd {
@@ -724,11 +809,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             println!("rejected {execution_id}");
             Ok(())
         }),
-        Command::Mcp { no_engine } => block_on(async {
+        Command::Mcp { no_engine, connect } => block_on(async {
             let binding = if no_engine {
                 mcp::ThinMcpBinding::LocalOnly
             } else {
-                let client = build_client(api_url_opt, context_opt)?;
+                let effective_api = connect.as_deref().or(api_url_opt);
+                let client = build_client(effective_api, context_opt)?;
                 mcp::ThinMcpBinding::Remote(Box::new(client))
             };
             mcp::serve_stdio(binding).await
@@ -957,7 +1043,40 @@ async fn run_check_cmd(
     }
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&artifact)?);
+            let mut error_count = 0usize;
+            let mut warning_count = 0usize;
+            let mut info_count = 0usize;
+            for diag in &artifact.execution_program.verifier.diagnostics {
+                match diag.severity {
+                    kata_program::execution_program::VerifierSeverity::Error => error_count += 1,
+                    kata_program::execution_program::VerifierSeverity::Warning => {
+                        warning_count += 1;
+                    }
+                    kata_program::execution_program::VerifierSeverity::Info => info_count += 1,
+                }
+            }
+            let status = artifact.execution_program.verifier.status;
+            let passed = status != kata_program::execution_program::VerifierStatus::Error
+                && !(deny_warnings
+                    && status == kata_program::execution_program::VerifierStatus::Warn);
+            let status_str = match status {
+                kata_program::execution_program::VerifierStatus::Pass => "pass",
+                kata_program::execution_program::VerifierStatus::Warn => "warn",
+                kata_program::execution_program::VerifierStatus::Error => "error",
+            };
+            let resp = kata_op_contract::responses::CheckResponse {
+                name: artifact.name.clone(),
+                passed,
+                status: status_str.to_owned(),
+                error_count,
+                warning_count,
+                info_count,
+                deferred_node_facts: artifact.deferred_node_facts.clone(),
+                capsule_networks: Vec::new(),
+            };
+            let envelope =
+                kata_op_contract::OpEnvelope::ok(kata_op_contract::Operation::Check, resp);
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
         }
         OutputFormat::Human => {
             println!(

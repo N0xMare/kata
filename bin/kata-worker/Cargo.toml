@@ -27,9 +27,11 @@ path = "src/main.rs"
 kata-worker = { path = "../../crates/worker" }
 # `main` first runs this binary as a Code Mode interpreter process when it was
 # started as one: the daemon re-executes itself for each Code Mode worker.
+kata-agent-nanocode.workspace = true
 kata-code-mode-host.workspace = true
 kata-types.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
 hex.workspace = true
@@ -37,11 +39,13 @@ nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
+kata-agent-nanocode = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]
