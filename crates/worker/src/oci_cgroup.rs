@@ -419,6 +419,214 @@ impl OciParentCgroup {
     pub fn knobs(&self) -> &[(String, String)] {
         &self.knobs
     }
+
+    /// Harvest kernel cgroup v2 resource accounting (`cpu.stat`, `memory.peak`,
+    /// `memory.current`, `pids.peak`, `io.stat`, and PSI `*.pressure`) from this
+    /// capsule's parent cgroup before teardown removes the directory.
+    ///
+    /// Reading from the parent cgroup aggregates the `container/` leaf's
+    /// hierarchical accounting and remains readable even after the container
+    /// process exits and before `supervisor.shutdown()` removes the sweep root.
+    #[must_use]
+    pub fn read_accounting(&self) -> CgroupResourceSnapshot {
+        read_cgroup_accounting(&self.path)
+    }
+}
+
+/// Kernel cgroup v2 `cpu.stat` accounting fields (microseconds / throttle counts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuAccounting {
+    /// Total CPU time consumed (`usage_usec`).
+    pub usage_usec: u64,
+    /// User-space CPU time (`user_usec`).
+    pub user_usec: u64,
+    /// Kernel-space CPU time (`system_usec`).
+    pub system_usec: u64,
+    /// Number of CFS throttling periods (`nr_throttled`).
+    pub nr_throttled: u64,
+    /// Total time spent throttled (`throttled_usec`).
+    pub throttled_usec: u64,
+}
+
+/// Kernel cgroup v2 `io.stat` aggregate byte counters across all block devices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoAccounting {
+    /// Total bytes read across all devices (`rbytes`).
+    pub read_bytes: u64,
+    /// Total bytes written across all devices (`wbytes`).
+    pub write_bytes: u64,
+}
+
+/// Kernel Pressure Stall Information (`*.pressure`) snapshot for one resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PsiMetric {
+    /// 10-second `some` pressure percentage (`some avg10=...`).
+    pub some_avg10: f64,
+    /// Cumulative `some` stall microseconds (`some ... total=...`).
+    pub some_total_usec: u64,
+    /// 10-second `full` pressure percentage (`full avg10=...`), when present.
+    pub full_avg10: Option<f64>,
+    /// Cumulative `full` stall microseconds (`full ... total=...`), when present.
+    pub full_total_usec: Option<u64>,
+}
+
+/// Point-in-time cgroup v2 resource & PSI accounting snapshot harvested from a
+/// capsule cgroup prior to teardown.
+///
+/// Every field is optional because individual controllers (`io`, `cpu`, PSI)
+/// depend on host kernel configuration and delegation; a missing controller file
+/// yields `None` without ever failing or delaying teardown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CgroupResourceSnapshot {
+    /// Parsed `cpu.stat`, if readable.
+    pub cpu: Option<CpuAccounting>,
+    /// Peak memory usage in bytes (`memory.peak`), if readable.
+    pub memory_peak_bytes: Option<u64>,
+    /// Current memory usage in bytes (`memory.current`), if readable.
+    pub memory_current_bytes: Option<u64>,
+    /// Peak PID count (`pids.peak`), if readable.
+    pub pids_peak: Option<u64>,
+    /// Aggregated `io.stat` read/write bytes, if readable.
+    pub io: Option<IoAccounting>,
+    /// CPU PSI (`cpu.pressure`), if readable.
+    pub cpu_psi: Option<PsiMetric>,
+    /// Memory PSI (`memory.pressure`), if readable.
+    pub memory_psi: Option<PsiMetric>,
+    /// I/O PSI (`io.pressure`), if readable.
+    pub io_psi: Option<PsiMetric>,
+}
+
+/// Read all available cgroup v2 resource accounting and PSI files from `dir`.
+#[must_use]
+pub fn read_cgroup_accounting(dir: &Path) -> CgroupResourceSnapshot {
+    CgroupResourceSnapshot {
+        cpu: std::fs::read_to_string(dir.join("cpu.stat"))
+            .ok()
+            .and_then(|raw| parse_cpu_stat(&raw)),
+        memory_peak_bytes: read_u64_knob(&dir.join("memory.peak")),
+        memory_current_bytes: read_u64_knob(&dir.join("memory.current")),
+        pids_peak: read_u64_knob(&dir.join("pids.peak")),
+        io: std::fs::read_to_string(dir.join("io.stat"))
+            .ok()
+            .map(|raw| parse_io_stat(&raw)),
+        cpu_psi: std::fs::read_to_string(dir.join("cpu.pressure"))
+            .ok()
+            .and_then(|raw| parse_psi(&raw)),
+        memory_psi: std::fs::read_to_string(dir.join("memory.pressure"))
+            .ok()
+            .and_then(|raw| parse_psi(&raw)),
+        io_psi: std::fs::read_to_string(dir.join("io.pressure"))
+            .ok()
+            .and_then(|raw| parse_psi(&raw)),
+    }
+}
+
+fn read_u64_knob(path: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    trimmed.parse().ok()
+}
+
+fn parse_cpu_stat(raw: &str) -> Option<CpuAccounting> {
+    let mut acc = CpuAccounting::default();
+    let mut saw_any = false;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "usage_usec" => {
+                acc.usage_usec = val;
+                saw_any = true;
+            }
+            "user_usec" => {
+                acc.user_usec = val;
+                saw_any = true;
+            }
+            "system_usec" => {
+                acc.system_usec = val;
+                saw_any = true;
+            }
+            "nr_throttled" => {
+                acc.nr_throttled = val;
+                saw_any = true;
+            }
+            "throttled_usec" => {
+                acc.throttled_usec = val;
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+    saw_any.then_some(acc)
+}
+
+fn parse_io_stat(raw: &str) -> IoAccounting {
+    let mut acc = IoAccounting::default();
+    for line in raw.lines() {
+        for token in line.split_whitespace().skip(1) {
+            if let Some(v) = token
+                .strip_prefix("rbytes=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                acc.read_bytes = acc.read_bytes.saturating_add(v);
+            } else if let Some(v) = token
+                .strip_prefix("wbytes=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                acc.write_bytes = acc.write_bytes.saturating_add(v);
+            }
+        }
+    }
+    acc
+}
+
+fn parse_psi(raw: &str) -> Option<PsiMetric> {
+    let mut some: Option<(f64, u64)> = None;
+    let mut full: Option<(f64, u64)> = None;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let mut avg10: Option<f64> = None;
+        let mut total: Option<u64> = None;
+        for token in parts {
+            if let Some(v) = token
+                .strip_prefix("avg10=")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                avg10 = Some(v);
+            } else if let Some(v) = token
+                .strip_prefix("total=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                total = Some(v);
+            }
+        }
+        if let (Some(a), Some(t)) = (avg10, total) {
+            match kind {
+                "some" => some = Some((a, t)),
+                "full" => full = Some((a, t)),
+                _ => {}
+            }
+        }
+    }
+    let (some_avg10, some_total_usec) = some?;
+    Some(PsiMetric {
+        some_avg10,
+        some_total_usec,
+        full_avg10: full.map(|(a, _)| a),
+        full_total_usec: full.map(|(_, t)| t),
+    })
 }
 
 impl Drop for OciParentCgroup {
@@ -459,5 +667,89 @@ impl Drop for OciParentCgroup {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    #[test]
+    fn read_cgroup_accounting_parses_cpu_memory_pids_io_and_psi() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 125430\nuser_usec 100000\nsystem_usec 25430\nnr_periods 10\nnr_throttled 2\nthrottled_usec 4500\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("memory.peak"), "67108864\n").unwrap();
+        std::fs::write(dir.path().join("memory.current"), "4096\n").unwrap();
+        std::fs::write(dir.path().join("pids.peak"), "7\n").unwrap();
+        std::fs::write(
+            dir.path().join("io.stat"),
+            "259:0 rbytes=1024 wbytes=2048 rios=1 wios=2\n8:0 rbytes=512 wbytes=256 rios=1 wios=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cpu.pressure"),
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=98765\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("memory.pressure"),
+            "some avg10=0.40 avg60=0.10 avg300=0.02 total=1234\nfull avg10=0.05 avg60=0.01 avg300=0.00 total=321\n",
+        )
+        .unwrap();
+
+        let snap = read_cgroup_accounting(dir.path());
+        assert_eq!(
+            snap.cpu,
+            Some(CpuAccounting {
+                usage_usec: 125_430,
+                user_usec: 100_000,
+                system_usec: 25_430,
+                nr_throttled: 2,
+                throttled_usec: 4_500,
+            })
+        );
+        assert_eq!(snap.memory_peak_bytes, Some(67_108_864));
+        assert_eq!(snap.memory_current_bytes, Some(4096));
+        assert_eq!(snap.pids_peak, Some(7));
+        assert_eq!(
+            snap.io,
+            Some(IoAccounting {
+                read_bytes: 1536,
+                write_bytes: 2304,
+            })
+        );
+        assert_eq!(
+            snap.cpu_psi,
+            Some(PsiMetric {
+                some_avg10: 1.25,
+                some_total_usec: 98_765,
+                full_avg10: Some(0.0),
+                full_total_usec: Some(0),
+            })
+        );
+        assert_eq!(
+            snap.memory_psi,
+            Some(PsiMetric {
+                some_avg10: 0.40,
+                some_total_usec: 1234,
+                full_avg10: Some(0.05),
+                full_total_usec: Some(321),
+            })
+        );
+        assert_eq!(snap.io_psi, None);
+    }
+
+    #[test]
+    fn read_cgroup_accounting_degrades_gracefully_on_empty_or_max_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("memory.peak"), "max\n").unwrap();
+        std::fs::write(dir.path().join("cpu.pressure"), "garbage\n").unwrap();
+
+        let snap = read_cgroup_accounting(dir.path());
+        assert_eq!(snap, CgroupResourceSnapshot::default());
     }
 }

@@ -1411,9 +1411,23 @@ impl OciStageDriver {
                 return Err(OciDriveRefusal::ProviderRefusedStage(report.to_string()));
             }
             Err(reason) => {
+                let accounting = parent.read_accounting();
                 let report = supervisor
                     .kill_and_contain(format!("operator stop: {reason}"))
                     .await;
+                tracing::info!(
+                    provider = OCI_PROVIDER_NAME,
+                    attempt = attempt_tag,
+                    cpu_usage_usec = accounting.cpu.map(|c| c.usage_usec),
+                    cpu_throttled_usec = accounting.cpu.map(|c| c.throttled_usec),
+                    memory_peak_bytes = accounting.memory_peak_bytes,
+                    pids_peak = accounting.pids_peak,
+                    io_read_bytes = accounting.io.map(|io| io.read_bytes),
+                    io_write_bytes = accounting.io.map(|io| io.write_bytes),
+                    memory_psi_some_total_usec = accounting.memory_psi.map(|p| p.some_total_usec),
+                    cpu_psi_some_total_usec = accounting.cpu_psi.map(|p| p.some_total_usec),
+                    "oci capsule cgroup v2 resource accounting harvested before stop teardown"
+                );
                 // An UNCONFIRMED sweep keeps the attempt root, exactly as a completed
                 // stage's ambiguous teardown does: removing it would race a container
                 // kata cannot account for.
@@ -1431,7 +1445,21 @@ impl OciStageDriver {
             }
         };
 
+        let accounting = parent.read_accounting();
         let teardown = supervisor.shutdown().await;
+        tracing::info!(
+            provider = OCI_PROVIDER_NAME,
+            attempt = attempt_tag,
+            cpu_usage_usec = accounting.cpu.map(|c| c.usage_usec),
+            cpu_throttled_usec = accounting.cpu.map(|c| c.throttled_usec),
+            memory_peak_bytes = accounting.memory_peak_bytes,
+            pids_peak = accounting.pids_peak,
+            io_read_bytes = accounting.io.map(|io| io.read_bytes),
+            io_write_bytes = accounting.io.map(|io| io.write_bytes),
+            memory_psi_some_total_usec = accounting.memory_psi.map(|p| p.some_total_usec),
+            cpu_psi_some_total_usec = accounting.cpu_psi.map(|p| p.some_total_usec),
+            "oci capsule cgroup v2 resource accounting harvested"
+        );
         let StageOutcome {
             accepted: _,
             completed,
