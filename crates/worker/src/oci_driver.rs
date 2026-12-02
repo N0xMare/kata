@@ -740,6 +740,9 @@ pub struct OciStageOutput {
     /// The kernel stamps [`crate::materialize::materialize`] recorded for `/work`
     /// at write time — the delta publisher's unchanged-member evidence.
     pub work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    /// Rootless `overlayfs` directories backing `/work` when CoW materialization
+    /// was used (ADR 0005 Layer 6), enabling O(changes) `upperdir` delta capture.
+    pub work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
     /// What an `Egress` capsule's worker-owned proxy observed and how its own
     /// teardown scored — `None` for `Offline`, which has no proxy.
     pub egress: Option<OciEgressOutcome>,
@@ -834,6 +837,12 @@ impl OciStageDriver {
     pub const fn with_upstream_dial(mut self, dial: crate::egress_proxy::UpstreamDial) -> Self {
         self.upstream_dial = Some(dial);
         self
+    }
+
+    /// Content-addressed immutable `overlayfs` lowerdir cache beneath `worker_state`.
+    pub(crate) fn work_lower_cache(&self) -> PathBuf {
+        self.worker_state
+            .join(crate::overlay_work::OVERLAY_LOWER_CACHE_DIR)
     }
 
     /// The route this driver serves — the seam's own admitted value.
@@ -998,7 +1007,8 @@ impl OciStageDriver {
             .map_err(OciDriveRefusal::RuntimeChanged)?;
 
         // 2 — the capsule's inputs on disk, beneath the root this attempt owns.
-        let roots = crate::materialize::materialize(
+        let lower_cache = self.work_lower_cache();
+        let roots = crate::materialize::materialize_with_overlay_cache(
             request.capsule,
             request.environment,
             request.trees,
@@ -1006,6 +1016,7 @@ impl OciStageDriver {
             request.probe,
             attempt_root,
             request.execution_id,
+            Some(&lower_cache),
         )
         .map_err(OciDriveRefusal::MaterializationRefused)?;
         let mounts = adapt_roots(&roots, attempt_root, request.capsule.budgets().memory_bytes)?;
@@ -1049,6 +1060,7 @@ impl OciStageDriver {
         // run, so this is the last point before the delta scan that still holds
         // them.
         output.work_snapshot = roots.work_snapshot;
+        output.work_overlay = roots.work_overlay;
         if !teardown.is_confirmed() {
             return Err(OciDriveRefusal::TeardownAmbiguous {
                 outcome: teardown,
@@ -1480,6 +1492,7 @@ impl OciStageDriver {
                 // Filled by `drive_under`, which owns the materializer's record —
                 // `run` never sees it.
                 work_snapshot: None,
+                work_overlay: None,
                 egress: egress_outcome,
             },
             teardown,
@@ -1511,6 +1524,7 @@ struct PartialOutput {
     /// The materializer's `/work` tuple record — drive-side, not frame-derived:
     /// the post-run delta scan reuses base nodes whose stamps still stand.
     work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
     /// The egress proxy's observation — `None` for `Offline`.
     egress: Option<OciEgressOutcome>,
 }
@@ -1532,6 +1546,7 @@ impl OciStageOutput {
             attempt_root,
             container_id: parts.container_id,
             work_snapshot: parts.work_snapshot,
+            work_overlay: parts.work_overlay,
             egress: parts.egress,
         }
     }
@@ -1566,8 +1581,11 @@ pub(crate) fn adapt_roots(
     attempt_root: &Path,
     tmp_bytes: u64,
 ) -> Result<BundleMounts, OciDriveRefusal> {
-    let mounts =
+    let mut mounts =
         BundleMounts::under(attempt_root, tmp_bytes).map_err(OciDriveRefusal::PlanRefused)?;
+    if let Some(overlay) = &roots.work_overlay {
+        mounts = mounts.with_work_overlay(overlay.clone());
+    }
     // A REAL comparison, for the reason `plan_under`'s container-id check is one: a
     // `debug_assert!` is absent from the release build `just build` produces, and this
     // is the equality the whole adaptation rests on. If the materializer's layout and

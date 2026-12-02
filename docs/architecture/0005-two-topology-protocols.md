@@ -292,10 +292,21 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      under `[node.profile_ceilings.<name>]` in `crates/types/src/{config,node_profile,
      deployment_facts}.rs`, wired through `DeploymentFacts::effective_budget_ceilings`
      and `crates/program/src/execution_program/compile.rs` admission checks (ADR 0003 X1).
-6. **Layer 6 (Post-v1):** In-kernel `overlayfs` CoW `/work` materialization and
-   O(changes) `TreeDelta` capture on `kata-node`; in-capsule `kata-harness` (ADR 0003
-   S4); optional Durable Object `ControlDO`; R2-backed `sccache` / REAPI remote build
-   cache proxy; optional direct Linux kernel capsule launcher.
+6. **Layer 6 (In-kernel CoW & Post-v1):**
+   - **6A (In-kernel rootless `overlayfs` CoW `/work` & O(changes) `TreeDelta` — landed):**
+     Content-addressed immutable `lowerdir` cache (`<worker_state>/work-lowers/<artifact_hex>`,
+     populated once via atomic sibling staging + `rename` in `crates/worker/src/overlay_work.rs`),
+     per-attempt OCI `overlay` mount with `userxattr` (`lowerdir`/`upperdir`/`workdir` in
+     `crates/worker/src/oci_bundle.rs` & `materialize.rs` for non-empty unconfined `/work`),
+     and O(changes) `upperdir` `TreeDelta` capture (`publish_work_delta_from_overlay_upper`
+     in `crates/worker/src/work_delta.rs` + `TreeDelta::from_verified_changes` in
+     `crates/types/src/tree_delta.rs`) handling `0:0` char-dev whiteouts,
+     `user.overlay.opaque` / `trusted.overlay.opaque` xattrs, copy-up no-op filtering,
+     file↔directory replacements (paired with `delta_nodes_match` in
+     `crates/vcs/src/jj/apply.rs`), and `.gitignore` inheritance from unmodified `lowerdir`.
+   - **6B (Future):** In-capsule `kata-harness` (ADR 0003 S4); optional Durable Object
+     `ControlDO`; R2-backed `sccache` / REAPI remote build cache proxy; optional direct
+     Linux kernel capsule launcher.
 
 ## Alternatives considered
 

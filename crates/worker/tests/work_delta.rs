@@ -2075,3 +2075,222 @@ fn a_confined_view_reports_the_stage_edit_and_never_a_deletion() {
     );
     drop(rig.dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn overlay_lower_cache_reuses_dir_and_upper_delta_handles_opaque_gitignore_copyup_and_type_swaps() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kata_worker::materialize::{BlobSource, DeclaredTreeResolver, LocalCasBlobSource};
+    use kata_worker::overlay_work::ensure_cached_lowerdir;
+    use kata_worker::work_delta::publish_work_delta_from_overlay_upper;
+
+    struct CountingBlobSource<'a> {
+        inner: &'a dyn BlobSource,
+        reads: AtomicUsize,
+    }
+    impl BlobSource for CountingBlobSource<'_> {
+        fn read_verified(
+            &self,
+            object: kata_types::primitives::ObjectId,
+            expected_size: u64,
+            maximum: u64,
+        ) -> kata_types::KataResult<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_verified(object, expected_size, maximum)
+        }
+    }
+
+    let rig = rig();
+    // Publish base blobs into CAS so `ensure_cached_lowerdir` can materialize them.
+    let put = |bytes: &[u8]| rig.cas.put_durable(bytes).unwrap().object_id();
+    let base_entries = vec![
+        TreeEntry {
+            path: TreePath::new(".gitignore").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"*.ignored\n"),
+                size_bytes: 10,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("keep.txt").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"before\n"),
+                size_bytes: 7,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("untouched.txt").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"same\n"),
+                size_bytes: 5,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("script.sh").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"#!/bin/sh\necho ok\n"),
+                size_bytes: 18,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("sub/old_a.txt").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"old-a\n"),
+                size_bytes: 6,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("sub/old_b.txt").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"old-b\n"),
+                size_bytes: 6,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("was_file").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"file-body\n"),
+                size_bytes: 10,
+            },
+        },
+        TreeEntry {
+            path: TreePath::new("was_dir/x.txt").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: put(b"nested\n"),
+                size_bytes: 7,
+            },
+        },
+    ];
+    let base = publish_base(&rig, &manifest(base_entries), ArtifactPrivacy::Public);
+
+    // 1. First `ensure_cached_lowerdir` populates the immutable lowerdir; second
+    //    call hits the cache in O(1) with ZERO blob reads.
+    let cache_root = rig.dir.path().join("work-lowers");
+    let cas_source = LocalCasBlobSource::open(&rig.cas_db, &rig.dir.path().join("cas")).unwrap();
+    let counting = CountingBlobSource {
+        inner: &cas_source,
+        reads: AtomicUsize::new(0),
+    };
+    let base_id = base.reference.id();
+    let lower1 = ensure_cached_lowerdir(&cache_root, base_id, &base.manifest, &counting).unwrap();
+    assert_eq!(counting.reads.load(Ordering::Relaxed), 8);
+    let lower2 = ensure_cached_lowerdir(&cache_root, base_id, &base.manifest, &counting).unwrap();
+    assert_eq!(lower1, lower2);
+    assert_eq!(
+        counting.reads.load(Ordering::Relaxed),
+        8,
+        "second lowerdir lookup must be an O(1) cache hit with zero blob reads"
+    );
+
+    // 2. Build an upperdir containing mutations, copy-up no-op, opaque dir,
+    //    file<->dir swaps, top-level .git, and an ignored file matching lower/.gitignore.
+    let upper = rig.dir.path().join("upper");
+    std::fs::create_dir_all(&upper).unwrap();
+    std::fs::write(upper.join(".git"), b"gitdir: /git\n").unwrap();
+    std::fs::write(upper.join("added.txt"), b"brand-new\n").unwrap();
+    std::fs::write(upper.join("keep.txt"), b"after\n").unwrap();
+    // Copy-up no-op (exact same bytes + 0644 mode as base).
+    std::fs::write(upper.join("untouched.txt"), b"same\n").unwrap();
+    std::fs::set_permissions(
+        upper.join("untouched.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    // Mode flip (same bytes, 0755 executable).
+    std::fs::write(upper.join("script.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(
+        upper.join("script.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // Ignored by unmodified lower/.gitignore.
+    std::fs::write(upper.join("scratch.ignored"), b"do-not-capture\n").unwrap();
+    // Opaque recreated directory `sub/` (replaces old_a.txt + old_b.txt with reborn.txt).
+    let upper_sub = upper.join("sub");
+    std::fs::create_dir(&upper_sub).unwrap();
+    rustix::fs::setxattr(
+        &upper_sub,
+        c"user.overlay.opaque",
+        b"y",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .unwrap();
+    std::fs::write(upper_sub.join("reborn.txt"), b"reborn\n").unwrap();
+    // Base file replaced by directory.
+    std::fs::create_dir(upper.join("was_file")).unwrap();
+    std::fs::write(upper.join("was_file/child.txt"), b"child\n").unwrap();
+    // Base directory replaced by regular file.
+    std::fs::write(upper.join("was_dir"), b"now-a-file\n").unwrap();
+
+    let trees = DeclaredTreeResolver::new(vec![base.reference.clone()], &cas_source);
+    let sink = CasBlobSink(&rig.cas);
+    let delta_ref =
+        publish_work_delta_from_overlay_upper(&upper, &lower1, base_id, &trees, ample(), &sink)
+            .expect("overlay upperdir delta publishes cleanly");
+
+    let delta = read_delta(&rig, &delta_ref);
+    let summary: Vec<(&str, &str)> = delta
+        .changes()
+        .iter()
+        .map(|c| (c.path.as_str(), kind(&c.change)))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("added.txt", "write(file)"),
+            ("keep.txt", "write(file)"),
+            ("script.sh", "write(file)"),
+            ("sub/old_a.txt", "delete"),
+            ("sub/old_b.txt", "delete"),
+            ("sub/reborn.txt", "write(file)"),
+            ("was_dir", "write(file)"),
+            ("was_dir/x.txt", "delete"),
+            ("was_file", "delete"),
+            ("was_file/child.txt", "write(file)"),
+        ],
+        "overlay upperdir delta must filter copy-up no-ops, honor lower/.gitignore, exclude .git, \
+         expand opaque dirs, and handle file<->dir swaps"
+    );
+
+    // Applying the delta to base must succeed without TREE_DELTA_NOOP_WRITE or DELETE_ABSENT.
+    let applied = delta
+        .apply(&base.manifest)
+        .expect("overlay delta applies cleanly to base manifest");
+    let applied_paths: Vec<&str> = applied.entries().iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        applied_paths,
+        vec![
+            ".gitignore",
+            "added.txt",
+            "keep.txt",
+            "script.sh",
+            "sub/reborn.txt",
+            "untouched.txt",
+            "was_dir",
+            "was_file/child.txt",
+        ]
+    );
+    let script_node = applied
+        .entries()
+        .iter()
+        .find(|e| e.path.as_str() == "script.sh")
+        .unwrap();
+    assert!(matches!(
+        script_node.node,
+        TreeNode::File {
+            mode: TreeEntryMode::Executable,
+            ..
+        }
+    ));
+    drop(rig.dir);
+}

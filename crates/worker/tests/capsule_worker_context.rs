@@ -615,6 +615,7 @@ impl CapsuleDriver for RecordingDriver {
             // absent record by hashing every member, which is the slow path
             // the snapshot exists to skip.
             work_snapshot: None,
+            work_overlay: None,
             // The fixture capsule is `Offline`: no proxy, no record.
             egress: None,
         })

@@ -201,6 +201,10 @@ pub struct BundleMounts {
     /// [`Self::with_toolhost`] sets it, and only such a capsule may arrive
     /// carrying one ([`spec_for`]'s agreement check).
     toolhost: Option<PathBuf>,
+    /// Optional rootless `overlayfs` backing for `/work` (ADR 0005 Layer 6):
+    /// `lowerdir` (shared immutable base tree) + `workdir` (per-attempt kernel
+    /// scratch), with `self.work` as `upperdir`. `None` from [`Self::under`].
+    work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
 }
 
 /// The worker-resolved halves of an `Egress` capsule's `hooks.createContainer`
@@ -302,7 +306,23 @@ impl BundleMounts {
             egress: None,
             git_view: None,
             toolhost: None,
+            work_overlay: None,
         })
+    }
+
+    /// Back `/work` with an in-kernel rootless `overlayfs` (`userxattr`) mount
+    /// using `overlay.lowerdir` (shared read-only base), `self.work` (per-attempt
+    /// `upperdir`), and `overlay.workdir` (per-attempt kernel scratch).
+    #[must_use]
+    pub fn with_work_overlay(mut self, overlay: crate::overlay_work::WorkOverlayDirs) -> Self {
+        self.work_overlay = Some(overlay);
+        self
+    }
+
+    /// The `overlayfs` directories backing `/work`, if configured.
+    #[must_use]
+    pub const fn work_overlay(&self) -> Option<&crate::overlay_work::WorkOverlayDirs> {
+        self.work_overlay.as_ref()
     }
 
     /// Give this attempt's container the tool host: `dir` is the provider
@@ -1316,12 +1336,33 @@ fn bundle_mounts(
         )?);
     }
 
-    built.push(mount(
-        GUEST_WORK,
-        "none",
-        work_source,
-        &["rbind", "rw", "nosuid", "nodev", "rprivate"],
-    )?);
+    if let Some(overlay) = mounts.work_overlay() {
+        let lower = utf8_source(&overlay.lowerdir, GUEST_WORK)?;
+        let ovl_work = utf8_source(&overlay.workdir, GUEST_WORK)?;
+        let lower_opt = format!("lowerdir={lower}");
+        let upper_opt = format!("upperdir={work_source}");
+        let work_opt = format!("workdir={ovl_work}");
+        built.push(mount(
+            GUEST_WORK,
+            "overlay",
+            "overlay",
+            &[
+                lower_opt.as_str(),
+                upper_opt.as_str(),
+                work_opt.as_str(),
+                "userxattr",
+                "nosuid",
+                "nodev",
+            ],
+        )?);
+    } else {
+        built.push(mount(
+            GUEST_WORK,
+            "none",
+            work_source,
+            &["rbind", "rw", "nosuid", "nodev", "rprivate"],
+        )?);
+    }
     // `/out` also gets `noexec`, and `/work` cannot: `/out` is a RESULT directory
     // kata reads afterwards and nothing in it is ever meant to run, while a stage
     // legitimately builds and runs binaries inside its own tree.

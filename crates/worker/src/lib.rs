@@ -87,6 +87,8 @@ pub mod oci_driver;
 /// CERTIFY the rootless-OCI runtime (the pinned youki, its exact-path AppArmor
 /// profile, cgroup delegation, and a real container), or refuse it BY NAME.
 pub mod oci_runtime;
+/// Rootless in-kernel `overlayfs` CoW `/work` lowerdir cache (ADR 0005 Layer 6).
+pub mod overlay_work;
 /// The effective owner's home, resolved from the account record and never
 /// from ambient `HOME`: the per-owner root every kata binary of a uid agrees on.
 pub mod owner_home;

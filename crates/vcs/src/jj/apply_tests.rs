@@ -832,3 +832,80 @@ fn the_effect_tag_walk_honours_the_since_ms_bound() {
         "a bound past every op's timestamp stops the walk before the tag"
     );
 }
+
+/// Regression: replacing a base file with a directory (emitting `Delete(file)`
+/// plus `Write(file/child)`) AND replacing a base directory with a regular file
+/// (emitting `Delete(dir/child)` plus `Write(dir)`) must both apply cleanly,
+/// pass `assert_delta_nodes_present`, check out onto disk, and classify as
+/// `Applied` via `delta_nodes_match`.
+#[test]
+fn file_to_dir_and_dir_to_file_replacements_apply_and_verify() {
+    let (_tmp, backend, handle) = colocated_workspace();
+    // Seed a directory `dir_to_file/old.txt` in a first apply so the second
+    // apply tests both directions in one delta:
+    //   1. `modify.txt` (file) -> `modify.txt/nested.txt` (directory)
+    //   2. `dir_to_file/old.txt` (directory) -> `dir_to_file` (file)
+    let head0 = wc_commit_hex(&backend, &handle);
+    let mut members = Members(HashMap::new());
+    let seed_dir = TreeDelta::new(
+        kata_types::execution_contract::ArtifactRef::new(
+            ObjectId::zero(),
+            0,
+            kata_types::execution_contract::ArtifactPrivacy::Private,
+        ),
+        vec![file_change(&mut members, "dir_to_file/old.txt", b"old\n")],
+    )
+    .unwrap();
+    let seeded = backend
+        .apply_work_delta(
+            &handle,
+            &head0,
+            &seed_dir,
+            &members_fn(&members),
+            "t-seed-dir",
+        )
+        .unwrap();
+
+    let swap_delta = TreeDelta::new(
+        kata_types::execution_contract::ArtifactRef::new(
+            ObjectId::zero(),
+            0,
+            kata_types::execution_contract::ArtifactPrivacy::Private,
+        ),
+        vec![
+            TreeChange {
+                path: TreePath::new("modify.txt").unwrap(),
+                change: TreeChangeKind::Delete,
+            },
+            file_change(&mut members, "modify.txt/nested.txt", b"nested\n"),
+            TreeChange {
+                path: TreePath::new("dir_to_file/old.txt").unwrap(),
+                change: TreeChangeKind::Delete,
+            },
+            file_change(&mut members, "dir_to_file", b"now-a-file\n"),
+        ],
+    )
+    .unwrap();
+
+    let applied = backend
+        .apply_work_delta(
+            &handle,
+            &seeded.commit_id,
+            &swap_delta,
+            &members_fn(&members),
+            "t-type-swaps",
+        )
+        .expect("file->dir and dir->file replacements must apply cleanly");
+
+    assert!(handle.path.join("modify.txt").is_dir());
+    assert_eq!(
+        fs::read_to_string(handle.path.join("modify.txt/nested.txt")).unwrap(),
+        "nested\n"
+    );
+    assert!(handle.path.join("dir_to_file").is_file());
+    assert_eq!(
+        fs::read_to_string(handle.path.join("dir_to_file")).unwrap(),
+        "now-a-file\n"
+    );
+    assert_eq!(wc_commit_hex(&backend, &handle), applied.commit_id);
+}

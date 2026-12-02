@@ -460,7 +460,12 @@ fn delta_nodes_match(
         })?;
         match &change.change {
             TreeChangeKind::Delete => {
-                if value.as_resolved().is_some_and(Option::is_some) {
+                // `TreeManifest`/`TreeDelta` is leaf-only: directories are not
+                // entries. When a base file/symlink is replaced by a directory
+                // (`Delete("a")` + `Write("a/b")`), jj's `path_value("a")` is
+                // `Some(TreeValue::Tree(_))` rather than `None`. Anything else
+                // (a surviving leaf or an unresolved conflict) is not deleted.
+                if !matches!(value.as_resolved(), Some(None | Some(TreeValue::Tree(_)))) {
                     return Ok(false);
                 }
             }

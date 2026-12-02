@@ -4256,7 +4256,10 @@ dependencies = [
  "kata-code-mode-host",
  "kata-types",
  "kata-worker",
+ "nix",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

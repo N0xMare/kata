@@ -227,6 +227,11 @@ pub trait InteractiveTeardown: Send {
     /// `/work` delta is computed against, or `None` when the capsule mapped
     /// no `/work`.
     fn work_snapshot(&self) -> Option<&crate::work_delta::MaterializationSnapshot>;
+    /// Rootless `overlayfs` directories backing `/work` when CoW materialization
+    /// was used (ADR 0005 Layer 6), enabling O(changes) `upperdir` delta capture.
+    fn work_overlay(&self) -> Option<&crate::overlay_work::WorkOverlayDirs> {
+        None
+    }
     /// Take the attempt-root guard the launch acquired — the `flock` that
     /// keeps a co-resident worker's sweep off a live capsule's tree. The
     /// caller decides the tree's disposition AFTER the outcome: `remove`d
@@ -276,6 +281,7 @@ pub struct InteractiveCapsule {
     /// The `/work` base snapshot the materializer took, carried to the teardown
     /// half so the composition can publish the delta after the container's exit.
     work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
     /// The `flock`ed guard on the attempt root — held from launch so a
     /// co-resident worker's start-sweep never removes a live capsule's tree;
     /// carried to the teardown half, which hands it to the composition for
@@ -353,7 +359,8 @@ impl InteractiveCapsule {
             .resolve()
             .map_err(|error| refuse_placement(OciDriveRefusal::ProviderUnresolved(error)))?;
 
-        let roots = crate::materialize::materialize(
+        let lower_cache = driver.work_lower_cache();
+        let roots = crate::materialize::materialize_with_overlay_cache(
             request.capsule,
             request.environment,
             request.trees,
@@ -361,6 +368,7 @@ impl InteractiveCapsule {
             request.probe,
             &attempt_root,
             request.execution_id,
+            Some(&lower_cache),
         )
         .map_err(|error| refuse_placement(OciDriveRefusal::MaterializationRefused(error)))?;
         let mut mounts = crate::oci_driver::adapt_roots(
@@ -435,6 +443,7 @@ impl InteractiveCapsule {
             fifos,
             egress,
             roots.work_snapshot.clone(),
+            roots.work_overlay.clone(),
             owned_root,
         )
         .await
@@ -446,6 +455,7 @@ impl InteractiveCapsule {
     /// `Drop` and both terminal paths consume it, so a `?` that dropped one would
     /// leave a floored provider and its cgroup behind for a container that never
     /// started. Every refusal from here on goes through an orderly `shutdown` first.
+    #[allow(clippy::too_many_arguments)]
     async fn assign_under(
         mut supervisor: ProviderSupervisor,
         attempt_tag: &str,
@@ -455,6 +465,7 @@ impl InteractiveCapsule {
         fifos: LiveStdio,
         egress: Option<crate::oci_driver::EgressAttempt>,
         work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+        work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
         owned_root: crate::attempt_root::OwnedAttemptRoot,
     ) -> Result<Self, InteractiveLaunchRefusal> {
         macro_rules! shut_down_and_refuse {
@@ -698,6 +709,7 @@ impl InteractiveCapsule {
             stderr: Some(stderr),
             exit: None,
             work_snapshot,
+            work_overlay,
             owned_root: Some(owned_root),
         })
     }
@@ -780,6 +792,7 @@ impl InteractiveCapsule {
                 supervisor,
                 proxy,
                 work_snapshot: self.work_snapshot.take(),
+                work_overlay: self.work_overlay.take(),
                 owned_root: self.owned_root.take(),
                 parent,
                 attempt_root: self.attempt_root.clone(),
@@ -847,6 +860,7 @@ pub(super) struct InteractiveTeardownHandle {
     proxy: Option<EgressProxy>,
     /// The `/work` base snapshot — see the trait's accessor.
     work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
     /// The `flock`ed root guard — see the trait's accessor.
     owned_root: Option<crate::attempt_root::OwnedAttemptRoot>,
     /// Held until after the teardown verdict is read — its own `Drop` `rmdir`s
@@ -1267,6 +1281,10 @@ impl InteractiveTeardown for InteractiveTeardownHandle {
 
     fn work_snapshot(&self) -> Option<&crate::work_delta::MaterializationSnapshot> {
         self.work_snapshot.as_ref()
+    }
+
+    fn work_overlay(&self) -> Option<&crate::overlay_work::WorkOverlayDirs> {
+        self.work_overlay.as_ref()
     }
 
     fn take_attempt_root(&mut self) -> Option<crate::attempt_root::OwnedAttemptRoot> {

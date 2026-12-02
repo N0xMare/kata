@@ -119,7 +119,7 @@ use kata_types::primitives::ObjectId;
 use kata_types::tree_artifact::{
     MAX_MEMBER_BYTES, SymlinkTarget, TreeEntry, TreeManifest, TreeNode, TreePath,
 };
-use kata_types::tree_delta::{TreeChangeKind, TreeDelta};
+use kata_types::tree_delta::{TreeChange, TreeChangeKind, TreeDelta};
 
 use crate::materialize::{Dir, TreeResolver};
 use crate::result_publication::{BlobSink, RESULT_PRIVACY, executable_mode};
@@ -530,6 +530,102 @@ pub fn publish_work_delta(
     let delta = TreeDelta::between(base_reference, &base, &result)
         .map_err(WorkDeltaRefusal::BaseMismatch)?;
 
+    finalize_and_publish_delta(&root, &delta, budgets, sink)
+}
+
+/// Publish the `/work` delta in O(changes) by scanning ONLY an `overlayfs`
+/// `upperdir` (`upper`) against the immutable base `lowerdir` (`lower`) and
+/// base [`TreeManifest`] (ADR 0005 Layer 6).
+///
+/// Handles Linux rootless `overlayfs` (`userxattr`) artifacts:
+/// - `0:0` character-device whiteouts (`st_rdev == 0`) -> `Delete` for the
+///   matching base file or every base entry beneath the deleted directory;
+/// - opaque directories (`user.overlay.opaque == "y"` or
+///   `trusted.overlay.opaque == "y"`) -> `Delete` for every base entry beneath
+///   the directory unless recreated with new content in `upper`;
+/// - copy-up no-ops (bytes + owner-exec mode unchanged from base) -> filtered
+///   out so `TreeDelta::apply` never sees `TREE_DELTA_NOOP_WRITE`;
+/// - file↔directory type replacements -> `Delete` for overwritten base paths;
+/// - `.gitignore` inheritance from unmodified ancestor directories in `lower`.
+///
+/// Produces a canonical [`TreeDelta`] identical to [`publish_work_delta`] over
+/// the merged tree without stat'ing unchanged base files.
+///
+/// # Errors
+///
+/// Exactly [`WorkDeltaRefusal`]'s arms.
+pub fn publish_work_delta_from_overlay_upper(
+    upper: &Path,
+    lower: &Path,
+    base_artifact: ArtifactId,
+    trees: &dyn TreeResolver,
+    budgets: CapsuleBudgets,
+    sink: &dyn BlobSink,
+) -> Result<ArtifactRef, WorkDeltaRefusal> {
+    let base_reference = trees
+        .tree_reference(base_artifact)
+        .map_err(WorkDeltaRefusal::BaseUnresolved)?;
+    let base = trees
+        .tree_manifest(base_artifact)
+        .map_err(WorkDeltaRefusal::BaseUnresolved)?;
+
+    let upper_root = Dir::open(upper).map_err(|error| WorkDeltaRefusal::Unreadable {
+        path: upper.to_path_buf(),
+        error: error.to_string(),
+    })?;
+    let lower_root = Dir::open(lower).map_err(|error| WorkDeltaRefusal::Unreadable {
+        path: lower.to_path_buf(),
+        error: error.to_string(),
+    })?;
+
+    let base_nodes: std::collections::HashMap<&str, &TreeNode> = base
+        .entries()
+        .iter()
+        .map(|entry| (entry.path.as_str(), &entry.node))
+        .collect();
+    let base_paths: Vec<&str> = base
+        .entries()
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+
+    let mut changes_by_path: std::collections::BTreeMap<String, Option<TreeNode>> =
+        std::collections::BTreeMap::new();
+    scan_overlay_upper(
+        &upper_root,
+        &lower_root,
+        &base_nodes,
+        &base_paths,
+        &mut changes_by_path,
+    )?;
+
+    let mut changes = Vec::with_capacity(changes_by_path.len());
+    for (raw_path, maybe_node) in changes_by_path {
+        let path = TreePath::new(&raw_path).map_err(|error| WorkDeltaRefusal::Unrepresentable {
+            path: upper.join(&raw_path),
+            reason: error.to_string(),
+        })?;
+        let change = match maybe_node {
+            Some(node) => TreeChangeKind::Write { node },
+            None => TreeChangeKind::Delete,
+        };
+        changes.push(TreeChange { path, change });
+    }
+
+    let delta = TreeDelta::from_verified_changes(base_reference, &base, changes)
+        .map_err(WorkDeltaRefusal::BaseMismatch)?;
+
+    finalize_and_publish_delta(&upper_root, &delta, budgets, sink)
+}
+
+/// Shared ceiling enforcement and member-before-delta CAS publication for both
+/// full-tree and overlayfs `upperdir` capture.
+fn finalize_and_publish_delta(
+    root: &Dir,
+    delta: &TreeDelta,
+    budgets: CapsuleBudgets,
+    sink: &dyn BlobSink,
+) -> Result<ArtifactRef, WorkDeltaRefusal> {
     // THE BOUNDS, over the whole delta, before a byte is published — the same
     // contract as the result publisher's module docs state for `/out`.
     let changes = delta.changes().len() as u64;
@@ -572,18 +668,11 @@ pub fn publish_work_delta(
         else {
             continue;
         };
-        publish_member(&root, &change.path, *object, *size_bytes, sink)?;
+        publish_member(root, &change.path, *object, *size_bytes, sink)?;
     }
     let receipt = sink
         .publish(&delta_bytes)
         .map_err(WorkDeltaRefusal::PublicationFailed)?;
-    // The delta and every member it names are fsync-durable in the store, and
-    // the `CompletedCapsule` frame that could name them is not built yet — the
-    // frame is constructed from this function's `Ok`, so nothing downstream of
-    // an abort here can produce one. Recovery is the result-publish window's
-    // own: the objects carry no root (the only writer of `cas_roots` is the
-    // accepting transaction on the main), so they are orphan residue, and
-    // the attempt's reclaim re-runs the stage rather than repairing this.
     kata_core::fault_inject::operational_crash_point(
         "after_work_delta_published_before_completion",
     );
@@ -592,6 +681,333 @@ pub fn publish_work_delta(
         receipt.size(),
         DELTA_PRIVACY,
     ))
+}
+
+struct PendingOverlayDir {
+    upper: Dir,
+    lower: Option<Dir>,
+    prefix: String,
+    ancestor_patterns: usize,
+    excluded: bool,
+}
+
+fn is_overlay_opaque_dir(dir: &Dir) -> Result<bool, WorkDeltaRefusal> {
+    const USER_OPAQUE: &std::ffi::CStr = c"user.overlay.opaque";
+    const TRUSTED_OPAQUE: &std::ffi::CStr = c"trusted.overlay.opaque";
+    if dir
+        .get_xattr(USER_OPAQUE)
+        .map_err(|error| unreadable(dir, error))?
+        .as_deref()
+        == Some(b"y")
+    {
+        return Ok(true);
+    }
+    if dir
+        .get_xattr(TRUSTED_OPAQUE)
+        .map_err(|error| unreadable(dir, error))?
+        .as_deref()
+        == Some(b"y")
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn base_paths_beneath<'a>(base_paths: &'a [&'a str], relative: &str) -> &'a [&'a str] {
+    let prefix = format!("{relative}/");
+    let start = base_paths.partition_point(|path| *path < prefix.as_str());
+    let mut end = start;
+    while let Some(path) = base_paths.get(end) {
+        if path.starts_with(prefix.as_str()) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    &base_paths[start..end]
+}
+
+fn load_overlay_gitignore(
+    upper: &Dir,
+    lower: Option<&Dir>,
+    prefix: &str,
+    search: &mut gix_ignore::Search,
+) -> Result<(), WorkDeltaRefusal> {
+    const GITIGNORE: &std::ffi::CStr = c".gitignore";
+    let display = upper.display().join(".gitignore");
+    match upper.stat_child(GITIGNORE) {
+        Ok(stat) => {
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                == rustix::fs::FileType::RegularFile
+            {
+                load_gitignore(upper, prefix, search)?;
+            }
+            // Whiteout (0:0 char dev) or non-regular replacement shadows lower's `.gitignore`.
+            Ok(())
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            if let Some(lower_dir) = lower {
+                load_gitignore(lower_dir, prefix, search)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(unreadable_path(&display, &error)),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn scan_overlay_upper(
+    upper_root: &Dir,
+    lower_root: &Dir,
+    base_nodes: &std::collections::HashMap<&str, &TreeNode>,
+    base_paths: &[&str],
+    changes_by_path: &mut std::collections::BTreeMap<String, Option<TreeNode>>,
+) -> Result<(), WorkDeltaRefusal> {
+    let mut search = gix_ignore::Search::default();
+    let mut pending = vec![PendingOverlayDir {
+        upper: upper_root
+            .reopen()
+            .map_err(|error| unreadable(upper_root, error))?,
+        lower: Some(
+            lower_root
+                .reopen()
+                .map_err(|error| unreadable(lower_root, error))?,
+        ),
+        prefix: String::new(),
+        ancestor_patterns: 0,
+        excluded: false,
+    }];
+
+    while let Some(frame) = pending.pop() {
+        let directory = frame.upper;
+        search.patterns.truncate(frame.ancestor_patterns);
+        if !frame.excluded {
+            load_overlay_gitignore(&directory, frame.lower.as_ref(), &frame.prefix, &mut search)?;
+        }
+
+        for name in directory
+            .entries()
+            .map_err(|error| unreadable(&directory, error))?
+        {
+            if frame.prefix.is_empty() && name.to_bytes() == b".git" {
+                continue;
+            }
+            let display = directory
+                .display()
+                .join(String::from_utf8_lossy(name.to_bytes()).as_ref());
+            let stat = directory
+                .stat_child(&name)
+                .map_err(|error| unreadable_path(&display, &error))?;
+            let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+
+            let mut relative_bytes = frame.prefix.as_bytes().to_vec();
+            if !relative_bytes.is_empty() {
+                relative_bytes.push(b'/');
+            }
+            relative_bytes.extend_from_slice(name.to_bytes());
+            let relative = std::str::from_utf8(&relative_bytes).ok();
+
+            // Overlayfs whiteout: 0:0 character device in upperdir represents deletion
+            // of a lower entry (file, symlink, or entire directory).
+            if matches!(kind, rustix::fs::FileType::CharacterDevice) && stat.st_rdev == 0 {
+                if let Some(rel) = relative {
+                    if base_nodes.contains_key(rel) {
+                        changes_by_path.insert(rel.to_owned(), None);
+                    } else {
+                        for p in base_paths_beneath(base_paths, rel) {
+                            changes_by_path.insert((*p).to_owned(), None);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let is_dir = matches!(kind, rustix::fs::FileType::Directory);
+            let tracked = relative.is_some_and(|rel| {
+                base_nodes.contains_key(rel) || tracked_beneath(base_paths, rel)
+            });
+            let ignored = frame.excluded
+                || search
+                    .pattern_matching_relative_path(
+                        bstr::BStr::new(&relative_bytes),
+                        Some(is_dir),
+                        gix_glob::pattern::Case::Sensitive,
+                    )
+                    .is_some_and(|matched| !matched.pattern.is_negative());
+            if ignored {
+                if !tracked {
+                    continue;
+                }
+                if is_dir {
+                    let rel = relative
+                        .expect("a directory with a tracked base entry has a UTF-8 path")
+                        .to_owned();
+                    let child = directory
+                        .open_child_dir(&name)
+                        .map_err(|error| unreadable_path(&display, &error))?;
+                    if base_nodes.contains_key(rel.as_str()) {
+                        changes_by_path.insert(rel.clone(), None);
+                    }
+                    let opaque = is_overlay_opaque_dir(&child)?;
+                    if opaque {
+                        for p in base_paths_beneath(base_paths, &rel) {
+                            changes_by_path.insert((*p).to_owned(), None);
+                        }
+                    }
+                    let child_lower = if opaque {
+                        None
+                    } else {
+                        frame
+                            .lower
+                            .as_ref()
+                            .and_then(|l| l.open_child_dir(&name).ok())
+                    };
+                    pending.push(PendingOverlayDir {
+                        upper: child,
+                        lower: child_lower,
+                        prefix: rel,
+                        ancestor_patterns: search.patterns.len(),
+                        excluded: true,
+                    });
+                    continue;
+                }
+            }
+
+            let Some(relative) = relative.map(str::to_owned) else {
+                return Err(WorkDeltaRefusal::Unrepresentable {
+                    path: display,
+                    reason: "the name is not UTF-8, and a tree path is".to_owned(),
+                });
+            };
+            let path =
+                TreePath::new(&relative).map_err(|error| WorkDeltaRefusal::Unrepresentable {
+                    path: display.clone(),
+                    reason: error.to_string(),
+                })?;
+            if let Some(component) = path.reserved_vcs_component() {
+                return Err(WorkDeltaRefusal::Unrepresentable {
+                    path: display,
+                    reason: format!(
+                        "{token}: `{component}` is a VCS-internal name — a delta \
+                         path carrying it could never check out of a jj workspace, so it is \
+                         refused at capture rather than published",
+                        token = kata_types::tree_artifact::WORK_DELTA_RESERVED_PATH,
+                    ),
+                });
+            }
+
+            match kind {
+                rustix::fs::FileType::Directory => {
+                    let child = directory
+                        .open_child_dir(&name)
+                        .map_err(|error| unreadable_path(&display, &error))?;
+                    // Base file/symlink replaced by a directory.
+                    if base_nodes.contains_key(relative.as_str()) {
+                        changes_by_path.insert(relative.clone(), None);
+                    }
+                    let opaque = is_overlay_opaque_dir(&child)?;
+                    if opaque {
+                        for p in base_paths_beneath(base_paths, &relative) {
+                            changes_by_path.insert((*p).to_owned(), None);
+                        }
+                    }
+                    let child_lower = if opaque {
+                        None
+                    } else {
+                        frame
+                            .lower
+                            .as_ref()
+                            .and_then(|l| l.open_child_dir(&name).ok())
+                    };
+                    pending.push(PendingOverlayDir {
+                        upper: child,
+                        lower: child_lower,
+                        prefix: relative,
+                        ancestor_patterns: search.patterns.len(),
+                        excluded: false,
+                    });
+                }
+                rustix::fs::FileType::RegularFile => {
+                    // Base directory replaced by a regular file.
+                    for p in base_paths_beneath(base_paths, &relative) {
+                        changes_by_path.insert((*p).to_owned(), None);
+                    }
+                    let entry = scan_file(&directory, &name, path, display)?;
+                    if base_nodes
+                        .get(relative.as_str())
+                        .is_some_and(|base_node| **base_node == entry.node)
+                    {
+                        changes_by_path.remove(relative.as_str());
+                    } else {
+                        changes_by_path.insert(relative, Some(entry.node));
+                    }
+                }
+                rustix::fs::FileType::Symlink => {
+                    // Base directory replaced by a symlink.
+                    for p in base_paths_beneath(base_paths, &relative) {
+                        changes_by_path.insert((*p).to_owned(), None);
+                    }
+                    let target = directory
+                        .read_link(&name)
+                        .map_err(|error| unreadable_path(&display, &error))?;
+                    let target =
+                        target
+                            .into_string()
+                            .map_err(|_| WorkDeltaRefusal::Unrepresentable {
+                                path: display.clone(),
+                                reason: "the link's target is not UTF-8, and a SymlinkTarget is"
+                                    .to_owned(),
+                            })?;
+                    let target = SymlinkTarget::new(target.as_str()).map_err(|error| {
+                        WorkDeltaRefusal::Unrepresentable {
+                            path: display.clone(),
+                            reason: error.to_string(),
+                        }
+                    })?;
+                    let node = TreeNode::Symlink { target };
+                    if base_nodes
+                        .get(relative.as_str())
+                        .is_some_and(|base_node| **base_node == node)
+                    {
+                        changes_by_path.remove(relative.as_str());
+                    } else {
+                        changes_by_path.insert(relative, Some(node));
+                    }
+                }
+                rustix::fs::FileType::Fifo => {
+                    return Err(WorkDeltaRefusal::SpecialFile {
+                        path: display,
+                        kind: "fifo",
+                    });
+                }
+                rustix::fs::FileType::Socket => {
+                    return Err(WorkDeltaRefusal::SpecialFile {
+                        path: display,
+                        kind: "socket",
+                    });
+                }
+                rustix::fs::FileType::CharacterDevice => {
+                    return Err(WorkDeltaRefusal::SpecialFile {
+                        path: display,
+                        kind: "character device",
+                    });
+                }
+                rustix::fs::FileType::BlockDevice => {
+                    return Err(WorkDeltaRefusal::SpecialFile {
+                        path: display,
+                        kind: "block device",
+                    });
+                }
+                rustix::fs::FileType::Unknown => {
+                    return Err(WorkDeltaRefusal::SpecialFile {
+                        path: display,
+                        kind: "unknown kind",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One directory the walk still owes a listing: the descriptor proven once,

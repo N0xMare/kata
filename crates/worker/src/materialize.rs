@@ -324,6 +324,12 @@ pub struct MaterializedRoots {
     /// `/work` — `Capsule::new` has already refused every other shape). `None`
     /// on every capsule without one, which is every `Command` capsule.
     pub git_view: Option<crate::git_view::GitViewLayout>,
+    /// In-kernel rootless `overlayfs` directories when `/work` is backed by a
+    /// cached immutable `lowerdir` + per-attempt `upperdir` (`<root>/work`) +
+    /// `workdir` (`<root>/work-ovl-work`) (ADR 0005 Layer 6). `None` when
+    /// `/work` was materialized directly (no lower cache, empty tree, or
+    /// confined `CapsuleWorkView`).
+    pub work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
 }
 
 /// Materialize one capsule's mappings beneath `root`.
@@ -378,6 +384,45 @@ pub fn materialize(
     root: &Path,
     execution: ulid::Ulid,
 ) -> KataResult<MaterializedRoots> {
+    materialize_with_overlay_cache(
+        capsule,
+        environment,
+        trees,
+        source,
+        probe,
+        root,
+        execution,
+        None,
+    )
+}
+
+/// [`materialize`], optionally backing an unconfined non-empty `/work` mapping
+/// with an in-kernel rootless `overlayfs` (`userxattr`) mount whose immutable
+/// `lowerdir` is cached under `overlay_lower_cache/<artifact_hex>` (ADR 0005
+/// Layer 6).
+///
+/// When `overlay_lower_cache` is `Some` and `/work` is non-empty and unconfined:
+/// - `<root>/work` is left empty as the per-attempt `upperdir`,
+/// - `<root>/work-ovl-work` is created as the per-attempt `workdir`,
+/// - the base tree is materialized once into `overlay_lower_cache/<artifact_hex>`
+///   and reused in O(1) across attempts, and
+/// - the O(N) `MaterializationSnapshot::take` walk is skipped because post-run
+///   capture scans only `upperdir` in O(changes).
+///
+/// # Errors
+///
+/// Same refused set as [`materialize`], plus overlay lowerdir cache errors.
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_with_overlay_cache(
+    capsule: &Capsule,
+    environment: &NixEnvironmentManifest,
+    trees: &dyn TreeResolver,
+    source: &dyn BlobSource,
+    probe: &dyn StorePathProbe,
+    root: &Path,
+    execution: ulid::Ulid,
+    overlay_lower_cache: Option<&Path>,
+) -> KataResult<MaterializedRoots> {
     verify_closure_present(environment, probe)?;
 
     std::fs::create_dir_all(root)
@@ -386,6 +431,7 @@ pub fn materialize(
         .map_err(|error| io_refused(&format!("open directory {}", root.display()), &error))?;
 
     let mut work_snapshot = None;
+    let mut work_overlay = None;
     let mut created = Vec::with_capacity(MATERIALIZED_ROOTS.len());
     for (guest, name) in MATERIALIZED_ROOTS {
         created.push((*guest, root_dir.create_child(name, DIRECTORY_MODE)?));
@@ -400,14 +446,43 @@ pub fn materialize(
             continue;
         }
         let dir = mapping_root(&created, &mapping.guest_path)?;
-        let view = (mapping.guest_path.as_str() == crate::work_delta::WORK_GUEST_ROOT)
-            .then(|| capsule.work_view())
-            .flatten();
+        let is_work = mapping.guest_path.as_str() == crate::work_delta::WORK_GUEST_ROOT;
+        let view = is_work.then(|| capsule.work_view()).flatten();
+        if is_work
+            && view.is_none()
+            && let Some(cache_root) = overlay_lower_cache
+        {
+            let manifest = trees.tree_manifest(mapping.artifact)?;
+            let workdir = root.join(crate::overlay_work::ATTEMPT_WORK_OVERLAY_WORKDIR);
+            if !manifest.entries().is_empty()
+                && crate::overlay_work::overlay_paths_valid(cache_root, dir.display(), &workdir)
+            {
+                let lowerdir = crate::overlay_work::ensure_cached_lowerdir(
+                    cache_root,
+                    mapping.artifact,
+                    &manifest,
+                    source,
+                )?;
+                if crate::overlay_work::overlay_paths_valid(&lowerdir, dir.display(), &workdir) {
+                    let _ = root_dir.create_child(
+                        crate::overlay_work::ATTEMPT_WORK_OVERLAY_WORKDIR,
+                        DIRECTORY_MODE,
+                    )?;
+                    work_overlay = Some(crate::overlay_work::WorkOverlayDirs { lowerdir, workdir });
+                    continue;
+                }
+            }
+            materialize_manifest_into_dir(dir, &manifest, source, None)?;
+            work_snapshot = Some(crate::work_delta::MaterializationSnapshot::take(
+                dir.display(),
+            )?);
+            continue;
+        }
         materialize_tree(dir, mapping.artifact, trees, source, view)?;
         if let Some(view) = view {
             materialize_include_dirs(dir, view)?;
         }
-        if mapping.guest_path.as_str() == crate::work_delta::WORK_GUEST_ROOT {
+        if is_work {
             // The materializer's own record of what it wrote, taken the moment
             // the tree is complete — BEFORE the stage runs. `st_ctime` is the
             // field an unprivileged guest cannot rewind (`utimensat` reaches
@@ -421,8 +496,9 @@ pub fn materialize(
 
     // THE GIT VIEW — after every mapping lands (the `/work` the gitfile is
     // written into is complete, and its snapshot already taken, so `work/.git`
-    // is never part of the base the delta diffs). `Capsule::new` has already
-    // refused the view on anything but an `Agent` capsule mapping `/work`.
+    // is never part of the base the delta diffs). Under overlayfs, `<root>/work`
+    // is the per-attempt `upperdir`, so `.git` lands in `upperdir` without ever
+    // touching the shared immutable `lowerdir`.
     let git_view = match capsule.git_view() {
         Some(view) => Some(crate::git_view::materialize_git_view(
             view, trees, source, root, execution,
@@ -435,6 +511,7 @@ pub fn materialize(
         out: root.join("out"),
         work_snapshot,
         git_view,
+        work_overlay,
     })
 }
 
@@ -554,6 +631,17 @@ pub(crate) fn materialize_tree(
     view: Option<&kata_types::execution_contract::CapsuleWorkView>,
 ) -> KataResult<()> {
     let manifest = trees.tree_manifest(artifact)?;
+    materialize_manifest_into_dir(dir, &manifest, source, view)
+}
+
+/// Write a pre-resolved [`TreeManifest`]'s entries beneath `dir`, using the
+/// same `openat`/`O_NOFOLLOW`/verified-copy discipline as [`materialize_tree`].
+pub(crate) fn materialize_manifest_into_dir(
+    dir: &Dir,
+    manifest: &TreeManifest,
+    source: &dyn BlobSource,
+    view: Option<&kata_types::execution_contract::CapsuleWorkView>,
+) -> KataResult<()> {
     for entry in manifest.entries() {
         // The confined `/work` view: a member the declared
         // closure does not cover is never written — the capsule materializes
@@ -790,6 +878,18 @@ impl Dir {
     /// resolved.
     pub(crate) fn read_link(&self, name: &std::ffi::CStr) -> rustix::io::Result<std::ffi::CString> {
         rustix::fs::readlinkat(&self.fd, name, Vec::new())
+    }
+
+    /// Read an extended attribute on this open directory descriptor (used to
+    /// detect `user.overlay.opaque` / `trusted.overlay.opaque` on overlayfs
+    /// `upperdir` directories without re-resolving any path).
+    pub(crate) fn get_xattr(&self, name: &std::ffi::CStr) -> rustix::io::Result<Option<Vec<u8>>> {
+        let mut buf = [0u8; 64];
+        match rustix::fs::fgetxattr(&self.fd, name, &mut buf) {
+            Ok(len) => Ok(Some(buf[..len].to_vec())),
+            Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Open a child DIRECTORY under this descriptor, refusing a link

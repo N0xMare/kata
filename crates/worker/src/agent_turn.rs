@@ -507,6 +507,7 @@ async fn run_session_and_settle(
     // verdict.
     let mut teardown = teardown;
     let work_snapshot = teardown.work_snapshot().cloned();
+    let work_overlay = teardown.work_overlay().cloned();
     let root_guard = teardown.take_attempt_root();
     // The egress proxy, taken beside the other teardown-owned state — `Some`
     // only on an `Egress` capsule; drained after the container's sweep, in the
@@ -880,8 +881,18 @@ async fn run_session_and_settle(
                         .find(|mapping| {
                             mapping.guest_path.as_str() == crate::work_delta::WORK_GUEST_ROOT
                         })
-                        .map(|mapping| {
-                            crate::work_delta::publish_work_delta(
+                        .map(|mapping| match &work_overlay {
+                            Some(overlay) => {
+                                crate::work_delta::publish_work_delta_from_overlay_upper(
+                                    &attempt_root.join(crate::oci_bundle::ATTEMPT_WORK_DIRECTORY),
+                                    &overlay.lowerdir,
+                                    mapping.artifact,
+                                    request.trees,
+                                    capsule.budgets(),
+                                    execution.sink,
+                                )
+                            }
+                            None => crate::work_delta::publish_work_delta(
                                 &attempt_root.join(crate::oci_bundle::ATTEMPT_WORK_DIRECTORY),
                                 mapping.artifact,
                                 request.trees,
@@ -889,7 +900,7 @@ async fn run_session_and_settle(
                                 execution.sink,
                                 work_snapshot.as_ref(),
                                 capsule.work_view(),
-                            )
+                            ),
                         })
                         .transpose()
                         .map_err(|error| {

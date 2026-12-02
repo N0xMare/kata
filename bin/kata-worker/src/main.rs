@@ -377,12 +377,12 @@ fn run_host_apparmor_install(format: OutputFormat) -> Result<()> {
     match format {
         OutputFormat::Text => {
             println!("--- kata-worker host apparmor-install ---");
-            println!("profile    {}", report.profile_path);
-            println!("name       {}", report.profile_name);
-            println!("attaches   {}", report.store_path);
-            println!("sha256     {}", report.profile_sha256);
-            println!("reload     {}", report.reload);
-            println!("loaded     {}", report.loaded_check);
+            println!("profile    {}", report.profile_path); // kata-spacing: intentional
+            println!("name       {}", report.profile_name); // kata-spacing: intentional
+            println!("attaches   {}", report.store_path); // kata-spacing: intentional
+            println!("sha256     {}", report.profile_sha256); // kata-spacing: intentional
+            println!("reload     {}", report.reload); // kata-spacing: intentional
+            println!("loaded     {}", report.loaded_check); // kata-spacing: intentional
             println!("---");
         }
         OutputFormat::Json => {

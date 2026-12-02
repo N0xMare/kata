@@ -302,15 +302,25 @@ async fn execute_resolved_capsule(
             .find(|mapping| mapping.guest_path.as_str() == crate::work_delta::WORK_GUEST_ROOT)
         {
             Some(mapping) => Some(
-                crate::work_delta::publish_work_delta(
-                    &output.attempt_root.join(ATTEMPT_WORK_DIRECTORY),
-                    mapping.artifact,
-                    execution.trees,
-                    capsule.budgets(),
-                    execution.sink,
-                    output.work_snapshot.as_ref(),
-                    capsule.work_view(),
-                )
+                match &output.work_overlay {
+                    Some(overlay) => crate::work_delta::publish_work_delta_from_overlay_upper(
+                        &output.attempt_root.join(ATTEMPT_WORK_DIRECTORY),
+                        &overlay.lowerdir,
+                        mapping.artifact,
+                        execution.trees,
+                        capsule.budgets(),
+                        execution.sink,
+                    ),
+                    None => crate::work_delta::publish_work_delta(
+                        &output.attempt_root.join(ATTEMPT_WORK_DIRECTORY),
+                        mapping.artifact,
+                        execution.trees,
+                        capsule.budgets(),
+                        execution.sink,
+                        output.work_snapshot.as_ref(),
+                        capsule.work_view(),
+                    ),
+                }
                 .map_err(KataError::from)?,
             ),
             None => None,
@@ -335,6 +345,7 @@ async fn execute_resolved_capsule(
         attempt_root,
         container_id,
         work_snapshot: _,
+        work_overlay: _,
         egress,
     } = output;
     // Removed on BOTH arms of the publish, still holding the lock: the result is an

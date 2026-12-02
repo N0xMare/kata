@@ -180,6 +180,26 @@ impl TreeDelta {
         })
     }
 
+    /// Build a canonical delta from pre-computed `changes` after verifying
+    /// `base_ref` matches `base`'s canonical manifest bytes (the same check
+    /// [`Self::between`] and [`Self::apply`] perform).
+    ///
+    /// Used by O(changes) overlayfs `upperdir` capture so delta construction
+    /// never allocates or sorts an O(N) post-run [`TreeManifest`].
+    ///
+    /// # Errors
+    ///
+    /// [`TREE_DELTA_BASE_MISMATCH`] when `base_ref` does not match `base`, or
+    /// any refusal from [`Self::new`].
+    pub fn from_verified_changes(
+        base_ref: ArtifactRef,
+        base: &TreeManifest,
+        changes: Vec<TreeChange>,
+    ) -> KataResult<Self> {
+        refuse_base_mismatch(&base_ref, base)?;
+        Self::new(base_ref, changes)
+    }
+
     /// The MINIMAL canonical delta between `base` and `result`, named against
     /// `base_ref` — which must BE `base`'s reference, or the delta it emits is
     /// one [`Self::apply`] could never accept.
