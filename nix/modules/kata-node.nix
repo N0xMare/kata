@@ -85,22 +85,22 @@ in
       description = "Remote Content Plane HTTP/HTTPS URL (`kata-control --content-plane-listen` or R2) for zero-shared-filesystem execution.";
     };
 
-    contentPlaneToken = lib.mkOption {
-      type = lib.types.str;
-      default = "";
-      description = "Bearer token authenticating requests to `contentPlaneUrl` (prefer passing via systemd EnvironmentFile in production).";
-    };
-
-    nodeName = lib.mkOption {
-      type = lib.types.str;
-      default = config.networking.hostName;
-      description = "Operator-visible node identity name enrolled with `kata-control`.";
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute host path to an owner-only systemd EnvironmentFile holding `KATA_CONTENT_PLANE_TOKEN` (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
     slots = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2;
       description = "Maximum concurrent stage execution slots advertised by this node.";
+    };
+
+    slice = lib.mkOption {
+      type = lib.types.str;
+      default = "kata-capsules.slice";
+      description = "Dedicated systemd system slice with delegated cgroup v2 controllers (`cpu`, `io`, `memory`, `pids`) for headless capsule isolation without a `systemd --user` session.";
     };
 
     subUidStart = lib.mkOption {
@@ -181,6 +181,18 @@ in
       cfg.nodeEnvPackage
     ];
 
+    # Dedicated system slice for headless rootless-OCI capsule delegation without
+    # requiring `systemd --user` / `logind` sessions.
+    systemd.slices."kata-capsules" = {
+      description = "Delegated cgroup v2 slice for kata execution nodes and rootless OCI capsules";
+      sliceConfig = {
+        CPUAccounting = true;
+        MemoryAccounting = true;
+        IOAccounting = true;
+        TasksAccounting = true;
+      };
+    };
+
     systemd.services.kata-node = {
       description = "kata execution node (rootless OCI on pinned youki)";
       wantedBy = [ "multi-user.target" ];
@@ -193,14 +205,25 @@ in
 
       serviceConfig = {
         Type = "notify";
+        Slice = cfg.slice;
         User = cfg.user;
         Group = cfg.group;
         StateDirectory = "kata-node";
         StateDirectoryMode = "0700";
         WorkingDirectory = cfg.stateDir;
 
-        # ADR 0003 §4 + ADR 0005 §5: cgroup v2 delegation and double-fault backstops.
+        # ADR 0003 §4 + ADR 0005 §5: system-slice cgroup v2 delegation and double-fault backstops.
         Delegate = true;
+        DelegateControllers = [
+          "cpu"
+          "io"
+          "memory"
+          "pids"
+        ];
+        CPUAccounting = true;
+        MemoryAccounting = true;
+        IOAccounting = true;
+        TasksAccounting = true;
         KillMode = "control-group";
         KillSignal = "SIGKILL";
         WatchdogSec = "10s";
@@ -211,21 +234,39 @@ in
         RestartSec = "2s";
         LimitNOFILE = 65536;
 
+        EnvironmentFile =
+          lib.optional (cfg.environmentFile != null) cfg.environmentFile
+          ++ [ "-${cfg.stateDir}/provider.env" ];
+
         Environment =
           [
             "KATA_STATE_DIR=${cfg.stateDir}"
             "KATA_CONTROL_URL=${cfg.controlUrl}"
             "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
-            "KATA_NODE_NAME=${cfg.nodeName}"
             "KATA_NODE_SLOTS=${toString cfg.slots}"
-            "KATA_YOUKI_BIN=${cfg.youkiPackage}/bin/youki"
-            "KATA_NODE_ENV_CLOSURE=${cfg.nodeEnvPackage}"
+            "KATA_EXTERNAL_PROVIDER_STORE=${cfg.stateDir}/providers"
+            "KATA_EXTERNAL_EXECUTION_PROVIDER=youki"
           ]
           ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
           ++ lib.optionals (cfg.contentPlaneUrl != null) [
             "KATA_CONTENT_PLANE_URL=${cfg.contentPlaneUrl}"
-            "KATA_CONTENT_PLANE_TOKEN=${cfg.contentPlaneToken}"
           ];
+
+        ExecStartPre = pkgs.writeShellScript "kata-node-provision-provider" ''
+          set -euo pipefail
+          stage="$(${pkgs.coreutils}/bin/mktemp -d "${cfg.stateDir}/.provider-stage-XXXXXX")"
+          trap '${pkgs.coreutils}/bin/rm -rf "$stage"' EXIT
+          ${pkgs.coreutils}/bin/cp -rL "${cfg.package}/share/kata/provider-source/." "$stage/"
+          ${pkgs.coreutils}/bin/cp -L "${pkgs.iproute2}/bin/ip" "$stage/ip"
+          ${pkgs.coreutils}/bin/chmod 0755 "$stage/ip"
+          out="$(KATA_EXTERNAL_PROVIDER_STORE="${cfg.stateDir}/providers" \
+            "${cfg.package}/bin/kata-worker" sandbox install-external-provider --name youki "$stage")"
+          addr="$(printf '%s\n' "$out" | ${pkgs.gnused}/bin/sed -n 's/^export KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=//p')"
+          test -n "$addr"
+          printf 'KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=%s\n' "$addr" > "${cfg.stateDir}/provider.env.tmp"
+          ${pkgs.coreutils}/bin/chmod 0600 "${cfg.stateDir}/provider.env.tmp"
+          ${pkgs.coreutils}/bin/mv "${cfg.stateDir}/provider.env.tmp" "${cfg.stateDir}/provider.env"
+        '';
 
         ExecStart = "${cfg.package}/bin/kata-worker connect ${lib.escapeShellArgs cfg.extraArgs}";
       };

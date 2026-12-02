@@ -234,6 +234,25 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         "KATA_WORKER_CONNECTED={}:{}",
         welcome.node_id, welcome.node_name
     );
+    if let Err(err) = crate::systemd_notify::notify_ready() {
+        warn!(error = %err, "failed to deliver systemd READY=1 notification");
+    }
+    let watchdog_handle = crate::systemd_notify::watchdog_interval().map(|period| {
+        info!(
+            watchdog_period_ms = period.as_millis(),
+            "arming systemd WATCHDOG=1 heartbeat loop"
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = crate::systemd_notify::notify_watchdog() {
+                    warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+                }
+            }
+        })
+    });
     info!(
         node_id = %welcome.node_id,
         node_name = %welcome.node_name,
@@ -272,10 +291,12 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM; remote worker exiting");
+                let _ = crate::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
             }
             _ = sigint.recv() => {
                 info!("received SIGINT; remote worker exiting");
+                let _ = crate::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
             }
         }
@@ -288,9 +309,13 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             }
             _ = tokio::signal::ctrl_c() => {
                 info!("received shutdown signal; remote worker exiting");
+                let _ = crate::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
             }
         }
+    }
+    if let Some(handle) = watchdog_handle {
+        handle.abort();
     }
 
     Ok(())

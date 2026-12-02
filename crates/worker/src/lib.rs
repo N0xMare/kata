@@ -124,6 +124,8 @@ pub mod result_publication;
 pub mod sandbox_bounds;
 pub mod sandbox_posture;
 mod start_deadline;
+/// Minimal pure-Rust systemd `sd_notify(3)` client (`READY=1`, `WATCHDOG=1`, `STOPPING=1`).
+pub mod systemd_notify;
 /// The WORKSPACE half of the capsule plane's mutation record:
 /// a post-run `/work` becomes a content-addressed [`kata_types::tree_delta::TreeDelta`]
 /// the main verifies and records.

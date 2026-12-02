@@ -65,10 +65,22 @@ in
       description = "Optional Unix domain socket path of the isolated `kata-effects` worker.";
     };
 
+    effectsRepoName = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional repository selector sent to a multi-repo `kata-effects` daemon.";
+    };
+
     gatewayUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional owner-only systemd EnvironmentFile holding `KATA_GATEWAY_CONTROL_TOKEN`, `KATA_CONTENT_PLANE_TOKEN`, and/or `KATA_R2_ACCESS_KEY_ID` / `KATA_R2_SECRET_ACCESS_KEY` (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
     configFile = lib.mkOption {
@@ -161,18 +173,18 @@ in
         RestartSec = "2s";
         LimitNOFILE = 65536;
 
+        EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
+
         LoadCredential = lib.optional (cfg.r2.credentialsFile != null) "r2-credentials:${toString cfg.r2.credentialsFile}";
 
         Environment = [
-          "KATA_DATA_DIR=${cfg.stateDir}"
-          "KATA_API_LISTEN=${cfg.listenAddress}"
           "KATA_NODE_SESSION_LISTEN=${cfg.nodeSessionListenAddress}"
-          "KATA_CONTENT_PLANE=${cfg.contentPlane}"
         ]
         ++ lib.optional (
           cfg.contentPlaneListenAddress != null
         ) "KATA_CONTENT_PLANE_LISTEN=${cfg.contentPlaneListenAddress}"
         ++ lib.optional (cfg.effectsSocket != null) "KATA_EFFECTS_SOCKET=${cfg.effectsSocket}"
+        ++ lib.optional (cfg.effectsRepoName != null) "KATA_EFFECTS_REPO_NAME=${cfg.effectsRepoName}"
         ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
         ++ lib.optionals (cfg.contentPlane == "r2") [
           "KATA_R2_ENDPOINT=${cfg.r2.endpoint}"
