@@ -993,9 +993,6 @@ enum CompileSiteClass {
     /// program persisted are one value in one call frame. Lineage is satisfied
     /// because there is no pre-existing run whose lineage could be ignored.
     SubmitFace,
-    /// Install / migration / rebind: the compile produces a PIN that later firing
-    /// reads back. The schedule path works this way.
-    InstallOrMigration,
     /// Read-only projection: preflight, inspect, or an upgrade compat sweep. The
     /// result is reported, never dispatched.
     PreflightOrInspect,
@@ -1045,12 +1042,6 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
         "crates/eval-child/src/child.rs",
         "execute_request",
         CompileSiteClass::SubmitFace,
-    ),
-    // -- install / migration: the compile produces a PIN ---------------------
-    (
-        "bin/kata/src/boot.rs",
-        "reconcile_one_schedule",
-        CompileSiteClass::InstallOrMigration,
     ),
     // -- preflight / inspect: reported, never dispatched ---------------------
     (

@@ -41,7 +41,7 @@ fn kata_cli_dependency_closure_contains_no_runtime_or_control_plane_crates() {
             "tree",
             "--offline",
             "-p",
-            "kata-cli",
+            "kata",
             "--edges",
             "normal",
             "--prefix",
@@ -50,7 +50,7 @@ fn kata_cli_dependency_closure_contains_no_runtime_or_control_plane_crates() {
             "{p}",
         ])
         .output()
-        .expect("run cargo tree -p kata-cli");
+        .expect("run cargo tree -p kata");
     assert!(
         output.status.success(),
         "cargo tree failed: {}",
@@ -63,7 +63,7 @@ fn kata_cli_dependency_closure_contains_no_runtime_or_control_plane_crates() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert!(
-        present.contains("kata-cli")
+        present.contains("kata")
             && present.contains("kata-program")
             && present.contains("kata-client")
             && present.contains("kata-types"),
@@ -77,6 +77,6 @@ fn kata_cli_dependency_closure_contains_no_runtime_or_control_plane_crates() {
         .collect();
     assert!(
         violations.is_empty(),
-        "kata-cli pulled forbidden control-plane/runtime crate(s) into its normal dependency closure: {violations:?}"
+        "kata pulled forbidden control-plane/runtime crate(s) into its normal dependency closure: {violations:?}"
     );
 }

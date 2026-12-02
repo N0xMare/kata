@@ -64,6 +64,7 @@ pub(crate) fn parse_cli_params(
 }
 
 /// Submit `kata run <workflow> --submit|--watch|--wait` through the API node.
+#[allow(dead_code)]
 pub(crate) fn run_workflow_cmd(
     api_url: &str,
     workflow: String,

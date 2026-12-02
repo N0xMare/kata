@@ -1234,7 +1234,7 @@ fn the_authoritative_assets_nothing_reaches_are_named_not_counted() {
         .map(|asset| asset.location.name())
         .collect();
     let expected: BTreeSet<&str> = [
-        "local-worker.secret",
+        "control.ed25519.key",
         "main-identity.json",
         "operator secret/proxy backend",
         "vcs.jj_repo",
@@ -1302,10 +1302,12 @@ fn the_authoritative_assets_nothing_reaches_are_named_not_counted() {
 /// Crate segment -> source root, for resolving an `owner` path.
 const OWNER_CRATE_ROOTS: &[(&str, &str)] = &[
     ("kata_core", "crates/core/src"),
+    ("kata_node_session", "crates/node-session/src"),
     ("kata_program", "crates/program/src"),
     ("kata_worker", "crates/worker/src"),
     ("kata_transport", "crates/transport/src"),
     ("kata_vcs", "crates/vcs/src"),
+    ("kata_control", "bin/kata-control/src"),
     ("kata", "bin/kata/src"),
 ];
 

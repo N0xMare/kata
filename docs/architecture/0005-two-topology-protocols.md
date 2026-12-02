@@ -304,9 +304,27 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `user.overlay.opaque` / `trusted.overlay.opaque` xattrs, copy-up no-op filtering,
      file↔directory replacements (paired with `delta_nodes_match` in
      `crates/vcs/src/jj/apply.rs`), and `.gitignore` inheritance from unmodified `lowerdir`.
+   - **Track 1 (Landed):** Hermetic packaging & multi-repo execution plane: compile-time
+     embedded Starlark stdlib in `kata-program` (`embedded_stdlib.rs`) with atomic cache
+     materialization (eliminating `current_exe()` checkout coupling); explicit
+     `CommitIdentity` injection in `JjBackend::with_configured_identity` and `kata-effects`
+     (`--commit-name`/`--commit-email`, bypassing host `~/.gitconfig`); and multi-repo
+     `EFFECTS_RPC_PROTOCOL_VERSION = 2` binding target `repo` into the Ed25519 signing
+     preimage (`kata-effects --named-repo NAME=PATH`, `kata-control --effects-repo`,
+     and `nix/modules/kata-effects.nix`).
+   - **Track 2 (Landed):** Retired the legacy single-host `bin/kata` monolith and promoted
+     the thin, zero-runtime, macOS/Linux-portable client CLI (`bin/kata`, binary `kata`,
+     enforced by `bin/kata/tests/dependency_closure_guard.rs`). Durable authority admin
+     (`config check`, `backup`, `restore`, `upgrade`, `repair-nucleus`,
+     `node environment release`, kernel `flock` on `<data_dir>/main.lock`) moved to
+     `kata-control`; rootless-OCI containment posture (`execution-provider`, `__syscall-probe`,
+     `login`/`logout`) moved to `kata-worker`; and `kata-gateway` gained file-based API key
+     loading (`--openai-api-key-file` / `--anthropic-api-key-file`). Shipped binaries in
+     `flake.nix` are now strictly the 5 split-plane binaries: `kata`, `kata-control`,
+     `kata-gateway`, `kata-effects`, `kata-worker`.
    - **6B (Future):** In-capsule `kata-harness` (ADR 0003 S4); optional Durable Object
      `ControlDO`; R2-backed `sccache` / REAPI remote build cache proxy; optional direct
-     Linux kernel capsule launcher.
+     Linux kernel capsule launcher / pluggable microVM `CapsuleDriver`.
 
 ## Alternatives considered
 

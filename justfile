@@ -166,118 +166,12 @@ oci-live-smoke: _workspace-bins
         exit "$rc"
     fi
 
-    # The OCI-MAIN corpus: durable installed mains under the `oci` profile run the
-    # shipped packs through the normal client path, and runtime state is read off
-    # the host. Its oci mains run in a delegated scope and provision the provider
-    # built above; they need no other main running (one installed main per user
-    # holds the discovery lease). The binary's KILL cells SIGKILL an oci main run
-    # as a transient service mid-container/mid-sleep; `--test-threads=1` keeps the
-    # cells apart. Its 130 s long capsule — a REAL-TIMER cell — is subtracted
-    # EXACTLY and runs in L2 by `nightly-oci-live`, as is `oci_stage_live`'s 36 s
-    # wall-clock cell above (`NIGHTLY_CELLS` in gate_exclusion.rs names each one's
-    # host-free twins).
     echo
-    echo "== 3/8 — kata's oci mains: the installed binary end to end =="
-    just _oci-live-smoke-main
+    echo "== 3/3 — split-plane rootless-OCI E2E (kata-control + kata-effects + kata-worker + kata) =="
+    just _oci-live-smoke-split-plane
     rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: the oci-main cells FAILED (exit $rc)." >&2
-        exit "$rc"
-    fi
-
-    # The representative pack: `agent-change` driven end to end on a REAL
-    # external worker — the nanocode turn inside a real container against a
-    # scripted mock model (`mock_model`: its `exec_command` writes the fixture's
-    # change), the criterion, the parked gate decided through `kata run approve`,
-    # and commit/promote/forge_export asserted from OUTSIDE kata (raw transitions,
-    # git refs, the fake `gh`'s log, the mock's own request log). Every kill is a
-    # SIGKILL at a durable park or with the mock holding a model request, never a
-    # timer; the panel retry, the agent loop, the cost bound, worker liveness,
-    # model reuse and a provider response the mock fails mid-turn with a terminal
-    # `response.failed` (PROVEN AMBIGUOUS, never re-run) ride the same rig. Each cell asserts it fails by name rather
-    # than skipping when the host cannot prove containment.
-    # `code_mode_host_live`: a nanocode stage whose Code Mode
-    # cell's interpreter is killed mid-cell (SIGKILL, the OOM killer's stand-in;
-    # mock model, no budget) ends only that interpreter process under a
-    # `local_socket` worker daemon, read alive off `/proc`; and the harness crash point armed on a `kata serve` that
-    # supervises its node ends only that node — the main alive, the attempt
-    # PROVEN AMBIGUOUS, the node's subtree empty, a new node started.
-    # `nanocode_interruption_live` is the no-spend twin of `live-nanocode`'s
-    # interruption cells: the pack's nanocode turn against a mock that logs a
-    # request and never answers, the worker killed (both kinds), the main killed
-    # with its supervised node's turn outstanding and restarted, the worker
-    # killed during a tool call, and an operator cancel.
-    echo
-    echo "== 4/8 — the agent-change pack: mock model, real container, full gate; nanocode containment and interruption =="
-    just _oci-live-smoke-agent-change
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: the agent-change end-to-end cells FAILED (exit $rc)." >&2
-        exit "$rc"
-    fi
-
-    # The representative workflow's CHECKED-COMMAND twin: the same rig and an
-    # external-worker matrix, `workflows/std/checked-command.star` running a
-    # deterministic shell `implement` where an agent turn would stand — the
-    # repo's own `tools/implement.sh`, which the cell's fixture authors; its
-    # sleeping shape parks the implement capsule so the kill and cancel arms
-    # act on a real running container, never a timer.
-    echo
-    echo "== 5/8 — the checked-command pack: real checked capsule, full gate =="
-    just _oci-live-smoke-checked-command
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: the checked-command end-to-end cells FAILED (exit $rc)." >&2
-        exit "$rc"
-    fi
-
-    # The shipped `change` pack on the same rig: plan, the implement -> test
-    # fix loop with a scripted mock model as `[agents.default]`, the parked
-    # approve, and commit -> promote -> forge_export into the local bare remote
-    # and the fake `gh`, on a `main` trunk and on a `master` one; plus its
-    # exhaustion park, the closeout park of a loop a per-loop bound cut short,
-    # its on-disk mismatch refusal, a provider refusal before the container, and
-    # an operator promote onto a renamed trunk refused as a conflict on every
-    # face. Every outcome is read from git, the remote, a fresh clone, the shim
-    # and the mock's own log.
-    echo
-    echo "== 6/8 — the change pack: fix loop, approval, PR, park and refusal =="
-    just _oci-live-smoke-change
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: the change pack's end-to-end cells FAILED (exit $rc)." >&2
-        exit "$rc"
-    fi
-
-    # The shipped `review` pack on the same rig: a `pr:1` target resolved
-    # through the fake `gh` and fetched from the local bare remote, `find` and
-    # `verify` answered by the mock model, through the CLI and through REST,
-    # plus a trunk review. Each typed answer is validated against the contract
-    # by the cell itself; the remote's refs, the shim's log and
-    # `refs/kata/targets` are read from git and the filesystem.
-    echo
-    echo "== 7/8 — the review pack: pull request and trunk reviews, typed answers =="
-    just _oci-live-smoke-review
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: the review pack's end-to-end cells FAILED (exit $rc)." >&2
-        exit "$rc"
-    fi
-
-    # E3's process column (`e3_crash_matrix_live`, D2 §5.4) on the same rig and the
-    # mock model: the main or the worker killed at the parked gate, at fixed fault
-    # points (P1 placed not sent, P3 after the turn, P4 between push and PR) and mid
-    # model call (P2, the mock holding `implement`'s request), then restarted, every
-    # settlement read from outside kata. The selectors that would spend (a
-    # provider-backed agent, the real forge) are unset here, so an operator's shell
-    # cannot turn this step into a funded run; the host column is its own binary,
-    # which needs a machine to kill and no gate runs.
-    echo
-    echo "== 8/8 — E3's process column: kills and restarts on the mock model =="
-    just _oci-live-smoke-e3
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "oci-live-smoke: E3's process column FAILED (exit $rc)." >&2
+        echo "oci-live-smoke: the split-plane rootless-OCI E2E proof FAILED (exit $rc)." >&2
         exit "$rc"
     fi
     echo "oci-live-smoke OK — the rootless-OCI route is proven live on this kernel."
@@ -300,30 +194,10 @@ _oci-live-smoke-stage:
         cargo nextest run --workspace -P live-smoke --test-threads=1 \
         --run-ignored only --success-output final -E 'package(kata-workflow) & binary(oci_stage_live) & not test(=a_capsule_past_its_wall_clock_is_stopped_by_its_provider_budget_live)'
 
-_oci-live-smoke-main:
-    cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & binary(oci_main_live) & not test(=a_capsule_past_120_seconds_completes_on_its_own_wall_clock_live)'
-
-_oci-live-smoke-agent-change:
-    cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & (binary(agent_change_live) + binary(code_mode_host_live) + binary(nanocode_interruption_live))'
-
-_oci-live-smoke-checked-command:
-    cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & binary(checked_command_live)'
-
-_oci-live-smoke-change:
-    cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & binary(change_live)'
-
-_oci-live-smoke-review:
-    cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & binary(review_live)'
-
-_oci-live-smoke-e3:
-    env -u KATA_E3_AGENT -u KATA_E3_FUNDED -u KATA_E3_FORGE_CLONE \
+_oci-live-smoke-split-plane:
+    KATA_SANDBOX_REQUIRE_LIVE=1 \
         cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata) & binary(e3_crash_matrix_live)'
+        --run-ignored only --success-output final -E 'package(kata-control) & binary(split_plane_oci_live)'
 
 # Every workspace member, and nothing else: `--all` would also format the local
 # path dependencies of the members, which is the vendored nanocode engine
@@ -873,18 +747,12 @@ youki-pin-cells-ran:
 test-conformance:
     #!/usr/bin/env bash
     set -euo pipefail
-    # `binary(contract_parity)` is in the filter because `test(conformance)` is a
-    # test-NAME substring. The CROSS-FACE conformance
-    # harness is `bin/kata/tests/contract_parity.rs`, and not one of its four
-    # tests has "conformance" anywhere in its name — measured: the workspace's tests
-    # listed under `-E 'test(conformance)'` hold 0 `contract_parity` lines, while
-    # `-E 'binary(contract_parity)'` lists 4. Without the binary
-    # clause a REQUIRED gate step named for conformance would never run the harness
-    # that proves it, and a floor asking only that the selection span `kata-transport`
-    # and `kata-program` (the commonware adversarial-draw suites) could not see that.
-    # It is the trap AGENTS.md names: a bare name filter is a test-NAME substring
-    # and can silently select zero.
-    filter='test(conformance) or binary(contract_parity)'
+    # `binary(thin_cli_e2e)` is in the filter because `test(conformance)` is a
+    # test-NAME substring. The cross-face CLI↔API conformance harness is
+    # `bin/kata/tests/thin_cli_e2e.rs`, and its test names do not contain
+    # "conformance". Without the binary clause, a REQUIRED gate step named for
+    # conformance would never verify the thin CLI↔control-plane contract suite.
+    filter='test(conformance) or binary(thin_cli_e2e)'
 
     # The selection, as one `<binary-id> <test>` line per selected test — and each one
     # already proven to have RUN AND PASSED in `just test`'s JUnit report. `just test`
@@ -912,12 +780,11 @@ test-conformance:
     # The floor above spans only the adversarial-draw packages, so it stays green
     # with the cross-face harness unselected. Named separately
     # because it is a different property: those two prove a protocol under an
-    # adversarial draw, this one proves the FACES agree, and a recipe called
-    # `test-conformance` is read as proving both.
-    if ! grep -q 'contract_parity' <<<"$listing"; then
+    # adversarial draw, this one proves the thin CLI and control-plane API agree.
+    if ! grep -q 'thin_cli_e2e' <<<"$listing"; then
         echo "test-conformance: NO cross-face parity test selected. The harness is" >&2
-        echo "  bin/kata/tests/contract_parity.rs and none of its test NAMES" >&2
-        echo "  contain 'conformance', so a name filter alone selects zero of them and" >&2
+        echo "  bin/kata/tests/thin_cli_e2e.rs and its test NAMES do not contain" >&2
+        echo "  'conformance', so a name filter alone selects zero of them and" >&2
         echo "  still exits 0." >&2
         missing=1
     fi
@@ -930,8 +797,8 @@ test-conformance:
         printf '%s\n' "$listing" >&2
         exit 1
     fi
-    parity="$(printf '%s\n' "$listing" | grep -c 'contract_parity' || true)"
-    echo "test-conformance: ${selected} tests selected, ran and passed in 'just test' — adversarial-draw across kata-transport + kata-program, plus ${parity} cross-face parity"
+    parity="$(printf '%s\n' "$listing" | grep -c 'thin_cli_e2e' || true)"
+    echo "test-conformance: ${selected} tests selected, ran and passed in 'just test' — adversarial-draw across kata-transport + kata-program, plus ${parity} cross-face CLI↔API tests"
 
 # ─── Eval harness ───────────────────────────────────────────────────
 #
@@ -1310,15 +1177,18 @@ footprint-check size_ceil_mib=FOOTPRINT_SIZE_CEIL_MIB rss_ceil_mib=FOOTPRINT_RSS
 
     echo "footprint-check: building the release workspace (the shipped artifact's build)…"
     just build
-    bin="target/release/kata"
+    bin="target/release/kata-control"
+    cli_bin="target/release/kata"
     [ -x "$bin" ] || { echo "footprint-check: release binary not found at $bin" >&2; exit 1; }
+    [ -x "$cli_bin" ] || { echo "footprint-check: release CLI binary not found at $cli_bin" >&2; exit 1; }
     source scripts/oci-smoke-node.sh
 
     # ── Floor 1: release binary size ──────────────────────────────
     size_bytes=$(stat -c%s "$bin")
     size_mib=$(( size_bytes / 1024 / 1024 ))
+    cli_size_mib=$(( $(stat -c%s "$cli_bin") / 1024 / 1024 ))
     ceil_mib="{{size_ceil_mib}}"
-    echo "footprint-check: release binary size = ${size_mib} MiB (ceiling ${ceil_mib} MiB)"
+    echo "footprint-check: kata-control release size = ${size_mib} MiB, kata CLI = ${cli_size_mib} MiB (ceiling ${ceil_mib} MiB)"
     if [ "$size_mib" -gt "$ceil_mib" ]; then
         echo "footprint-check: FAIL — release binary ${size_mib} MiB exceeds ${ceil_mib} MiB ceiling." >&2
         echo "  Actionable: check for debug info in release (strip/split-debuginfo), a fat" >&2
@@ -1391,34 +1261,28 @@ footprint-check size_ceil_mib=FOOTPRINT_SIZE_CEIL_MIB rss_ceil_mib=FOOTPRINT_RSS
         echo "footprint-check: nix required — the declared environment's declare-time verify shells it" >&2
         exit 1
     }
-    oci_smoke_provision_provider "$tmp" "$bin_abs" "$(pwd)/target/release"
 
-    echo "footprint-check: booting installed main (port $port, metrics $metrics_port, data_dir $data_dir)…"
-    # The installed main refuses a redirected HOME by design (tilde
-    # expansion must be stable across service startup) and owns the real
-    # per-owner discovery lease, so this boots with the true owner HOME and
-    # isolates through explicit config paths only. The gate's pgrep-stale
-    # bookends guarantee no other main contends during the measurement.
-    systemd-run $(oci_smoke_delegate_args 600) \
-        env KATA_STDLIB_DIR="$stdlib_dir" "$bin_abs" serve --config "$cfg" \
+    echo "footprint-check: booting kata-control (port $port, metrics $metrics_port, data_dir $data_dir)…"
+    env KATA_STDLIB_DIR="$stdlib_dir" "$bin_abs" serve --config "$cfg" \
         > "$log" 2>&1 &
     kata_pid=$!
     pid="$kata_pid"
     remember_solo
 
-    # A reserved TCP listener is not runtime readiness. Require this process's
-    # descriptor/lock identity AND a matching ready API status before RSS sampling.
-    # Each probe has an external two-second timeout inside the wall-clock budget.
     ready_secs="{{ready_secs}}"
     ready_deadline=$(( SECONDS + ready_secs ))
     ready=0
     while [ "$SECONDS" -lt "$ready_deadline" ]; do
         if ! kill -0 "$kata_pid" 2>/dev/null; then
-            echo "footprint-check: FAIL — installed main exited before ready. log tail:" >&2
+            echo "footprint-check: FAIL — kata-control exited before ready. log tail:" >&2
             tail -30 "$log" >&2 || true
             exit 1
         fi
-        if timeout --kill-after=1s 2s python3 scripts/smoke-endpoint.py "$cfg" "$kata_pid" --ready >/dev/null 2>&1 && [ "$SECONDS" -lt "$ready_deadline" ]; then ready=1; break; fi
+        listen_addr="$(sed -n 's/^KATA_CONTROL_LISTENING=//p' "$log" | head -n 1 || true)"
+        if [ -n "$listen_addr" ] && timeout --kill-after=1s 2s curl -sf "http://${listen_addr}/api/v1/health" >/dev/null 2>&1 && [ "$SECONDS" -lt "$ready_deadline" ]; then
+            ready=1
+            break
+        fi
         sleep 0.5
     done
     if [ "$ready" -ne 1 ]; then
@@ -1923,12 +1787,6 @@ gate-nightly:
     kata_timing_step junit-nightly-oci-live
     mv target/nextest/live-smoke/junit.xml "$junit/nightly-oci-live.xml"
     kata_timing_record $?
-    kata_timing_step recovery-checkpoint-live
-    just recovery-checkpoint-live
-    kata_timing_record $?
-    kata_timing_step junit-recovery-checkpoint-live
-    mv target/nextest/live-smoke/junit.xml "$junit/recovery-checkpoint-live.xml"
-    kata_timing_record $?
     kata_timing_step pgrep-kata
     just pgrep-kata
     kata_timing_record $?
@@ -1966,7 +1824,7 @@ nightly-oci-live:
 _nightly-oci-live-run:
     KATA_SANDBOX_REQUIRE_LIVE=1 cargo nextest run --workspace -P live-smoke --test-threads=1 \
         --run-ignored all --success-output final \
-        -E '(package(kata-workflow) & binary(oci_stage_live) & test(=a_capsule_past_its_wall_clock_is_stopped_by_its_provider_budget_live)) | (package(kata) & binary(oci_main_live) & test(=a_capsule_past_120_seconds_completes_on_its_own_wall_clock_live))'
+        -E '(package(kata-workflow) & binary(oci_stage_live) & test(=a_capsule_past_its_wall_clock_is_stopped_by_its_provider_budget_live))'
 
 
 # `cargo deny` against an advisory database FETCHED NOW. The advisory database changes
@@ -2311,19 +2169,16 @@ gate-containment:
     # `/bin/true` in a delegated scope). On a host missing the pinned youki's
     # AppArmor profile its first step fails naming `profile_file_differs`, and the
     # failure text names the recourse, `sudo kata host apparmor-install`.
-    step "1/7 oci-live-smoke (every no-spend rootless-OCI live binary, incl. the adversarial column and the kata-floor corpus)"
+    step "1/6 oci-live-smoke (every no-spend rootless-OCI live binary, incl. the adversarial column and the kata-floor corpus)"
     kata_timing_step oci-live-smoke
     just oci-live-smoke
-    step "2/7 smoke-no-budget (every no-budget live smoke, through the PRODUCT path)"
+    step "2/6 smoke-no-budget (every no-budget live smoke, through the PRODUCT path)"
     kata_timing_step smoke-no-budget
     just smoke-no-budget
-    step "3/7 recovery-disk-full-live (real filesystem exhaustion before publication)"
-    kata_timing_step recovery-disk-full-live
-    just recovery-disk-full-live
-    step "4/7 recovery-publication-fault-live (snapshot fsync errors and process death)"
+    step "3/6 recovery-publication-fault-live (snapshot fsync errors and process death)"
     kata_timing_step recovery-publication-fault-live
     just recovery-publication-fault-live
-    step "5/7 repository-barrier-live (repository writes synced before what depends on them, at the syscall boundary)"
+    step "4/6 repository-barrier-live (repository writes synced before what depends on them, at the syscall boundary)"
     kata_timing_step repository-barrier-live
     just repository-barrier-live
     # `product-cli-smoke` is the ONLY exerciser of the first-run operator surface —
@@ -2618,34 +2473,6 @@ smoke filter="": build
         expr='(binary(smokes) or binary(live_smoke)) and test({{ filter }})'
     fi
     cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E "$expr"
-
-# The checkpoint acceptance runs a real contained timer after source loss. Its
-# unit-test location needs an exact selector outside the ordinary host-independent gate.
-# An L2 step (`gate-nightly`): three 15 s real-timer cells, ~75 s.
-recovery-checkpoint-live:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
-        exec scripts/installed-main-lock.sh just recovery-checkpoint-live
-    fi
-    just _recovery-checkpoint-live-run
-
-_recovery-checkpoint-live-run:
-    KATA_LIVE_SMOKE=1 KATA_SANDBOX_REQUIRE_LIVE=1 cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E 'package(kata) & kind(lib) & (test(=cli::recovery_capture::checkpoint_live_tests::checkpoint_source_loss_resumes_real_timer_and_successor_once_across_two_main_processes) | test(=cli::recovery_capture::checkpoint_live_tests::checkpoint_preserves_previously_validated_candidate_revalidates_and_lands_after_source_loss) | test(=cli::recovery_capture::checkpoint_live_tests::checkpoint_refuses_native_landing_when_restored_candidate_changes_after_revalidation))'
-
-# Real ENOSPC on bounded tmpfs; this does not certify ext4 writeback/fsync failure.
-# The bounded child runs in a rootless container of the PINNED youki — the runtime
-# `_containment-preconditions`' blocking `rootless OCI` row proves.
-recovery-disk-full-live:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "${KATA_INSTALLED_MAIN_LOCK_HELD:-0}" != "1" ]; then
-        exec scripts/installed-main-lock.sh just recovery-disk-full-live
-    fi
-    just _recovery-disk-full-live-run
-
-_recovery-disk-full-live-run:
-    KATA_LIVE_SMOKE=1 KATA_SANDBOX_REQUIRE_LIVE=1 cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E 'package(kata) & kind(lib) & (test(=cli::recovery_capture::disk_full_tests::recovery_capture_real_enospc_refuses_unpublished_artifacts))'
 
 # Real publication syscalls with errno injection and process death, not physical
 # power loss or ext4 allocator exhaustion. Requires working strace; no skip path.
@@ -3527,18 +3354,18 @@ config-check:
 # Compile and preflight a workflow without executing it.
 # Usage: just workflows-check kata-loop-lite
 workflows-check workflow:
-    cargo run --quiet -- workflows check {{workflow}}
+    cargo run --quiet --bin kata -- workflows check {{workflow}}
 
 # Compile and preflight every effective workflow in the layered library, the
 # `workflows/smoke` rigs included: the explicit stdlib dir opens its `smoke`
 # sibling, which neither a bundle nor a checkout build resolves.
 workflows-check-all:
-    KATA_STDLIB_DIR="$PWD/workflows/std" cargo run --quiet -- workflows check --all
+    KATA_STDLIB_DIR="$PWD/workflows/std" cargo run --quiet --bin kata -- workflows check --all
 
 # Strict pre-run check that treats verifier warnings as launch blockers.
 # Usage: just workflows-check-strict kata-loop-lite
 workflows-check-strict workflow:
-    cargo run --quiet -- workflows check {{workflow}} --deny-warnings
+    cargo run --quiet --bin kata -- workflows check {{workflow}} --deny-warnings
 
 # Preflight the canonical Kata-on-Kata factory pack before a live model-backed run.
 factory-self-improve-preflight out_dir="/tmp/kata-factory-self-improve-preflight":

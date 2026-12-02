@@ -606,7 +606,7 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     DurableAsset {
         family: "node_registry.db (admitted remote execution nodes & revocations)",
         location: AssetLocation::DataDirFile("node_registry.db"),
-        owner: "kata_node_session::NodeRegistry",
+        owner: "kata_node_session::enrollment::NodeRegistry",
         // Holds single-use enrollment tokens, admitted Ed25519 node public keys,
         // incarnation/generation watermarks, and durable revocations.
         authority: AssetAuthority::Authoritative,
@@ -669,7 +669,7 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     DurableAsset {
         family: "main identity and worker credentials",
         location: AssetLocation::DataDirFile("main-identity.json"),
-        owner: "kata::data_dir_lock",
+        owner: "kata_control::data_dir_lock",
         authority: AssetAuthority::Authoritative,
         capture: CaptureRule::SealedOrRebound,
         retention: RetentionRule::Indefinite,
@@ -678,13 +678,27 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     },
     DurableAsset {
         family: "main identity and worker credentials",
-        location: AssetLocation::DataDirFile("local-worker.secret"),
-        owner: "kata::local_capacity",
+        location: AssetLocation::DataDirFile("control.ed25519.key"),
+        owner: "kata_control::authority_file",
         authority: AssetAuthority::Authoritative,
         capture: CaptureRule::SealedOrRebound,
         retention: RetentionRule::Indefinite,
         registration: Registration::Unregistered,
         snapshot_rank: SnapshotRank::Authoritative,
+    },
+    DurableAsset {
+        family: "main identity and worker credentials",
+        location: AssetLocation::DataDirFile("control.ed25519.pub"),
+        owner: "kata_control::authority_file",
+        authority: AssetAuthority::Rebuildable {
+            from: "control.ed25519.key",
+        },
+        capture: CaptureRule::Excluded {
+            because: "public key derived from `control.ed25519.key`",
+        },
+        retention: RetentionRule::Indefinite,
+        registration: Registration::Unregistered,
+        snapshot_rank: SnapshotRank::NotCaptured,
     },
     // -- the SECOND durable root: a worker node's own directory ---------------
     //
@@ -721,47 +735,14 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         location: AssetLocation::SubordinateWorkerFile("subordinate-worker:credential_path"),
         owner: "kata_worker::daemon",
         // The enrollment credential is identity material ON THE WORKER NODE.
-        // `local-worker.secret` is the main's copy, which it checks every local
-        // worker's proof against; a standalone `kata-worker` authenticates with
-        // this file, from its own directory, and nothing in the main's data
-        // directory stands in for it. (The supervised node's copy,
-        // `node.cred`, is rendered from `local-worker.secret` at every boot.)
+        // A standalone `kata-worker` authenticates with this file from its own
+        // directory, and nothing in the control plane's data directory stands
+        // in for it.
         authority: AssetAuthority::Authoritative,
         capture: CaptureRule::SealedOrRebound,
         retention: RetentionRule::Indefinite,
         registration: Registration::Unregistered,
         snapshot_rank: SnapshotRank::Authoritative,
-    },
-    // -- the supervised node's rendered files ---------------------------------
-    //
-    // `kata serve` writes both at every boot from its own config and
-    // `local-worker.secret` (`kata::supervised_node`); the node's membrane
-    // store is the data directory's own `idempotency.db` above.
-    DurableAsset {
-        family: "node configuration",
-        location: AssetLocation::DataDirFile("node.toml"),
-        owner: "kata::supervised_node",
-        authority: AssetAuthority::Rebuildable { from: "--config" },
-        capture: CaptureRule::Excluded {
-            because: "rendered from the main's config at every boot",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
-    DurableAsset {
-        family: "main identity and worker credentials",
-        location: AssetLocation::DataDirFile("node.cred"),
-        owner: "kata::supervised_node",
-        authority: AssetAuthority::Rebuildable {
-            from: "local-worker.secret",
-        },
-        capture: CaptureRule::Excluded {
-            because: "a copy of `local-worker.secret`, rendered at every boot",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
     },
     // -- operator intent ------------------------------------------------------
     DurableAsset {
@@ -809,20 +790,7 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     DurableAsset {
         family: "pidfiles/locks",
         location: AssetLocation::DataDirFile("main.lock"),
-        owner: "kata::data_dir_lock",
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "process coordination; a restored lock describes a process \
-                      that is not running",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
-    DurableAsset {
-        family: "pidfiles/locks",
-        location: AssetLocation::DataDirFile("installed-main.discovery.lock"),
-        owner: "kata::data_dir_lock",
+        owner: "kata_control::data_dir_lock",
         authority: AssetAuthority::Transient,
         capture: CaptureRule::Excluded {
             because: "process coordination; a restored lock describes a process \
@@ -851,7 +819,7 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     },
     DurableAsset {
         family: "pidfiles/locks",
-        // The supervised node's socket, bound by the main.
+        // Local Unix-socket transport listener, when bound under `<data_dir>`.
         location: AssetLocation::DataDirFile("node.sock"),
         owner: "kata_transport::local_socket::LocalSocketListener",
         authority: AssetAuthority::Transient,
@@ -862,64 +830,17 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         registration: Registration::Unregistered,
         snapshot_rank: SnapshotRank::NotCaptured,
     },
-    DurableAsset {
-        family: "pidfiles/locks",
-        // The supervised node's `kata-worker` writes it: the main starts the node
-        // with `KATA_DATA_DIR` = the data directory, which names its pidfile's.
-        location: AssetLocation::DataDirFile("kata-worker.pid"),
-        owner: "kata::supervised_node",
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "process coordination; a restored pidfile describes a process \
-                      that is not running",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
-    DurableAsset {
-        family: "derived events/metrics/traces/read projections",
-        location: AssetLocation::DataDirFile("installed-main.shutdown.json"),
-        owner: "kata::shutdown_journal",
-        authority: AssetAuthority::Rebuildable {
-            from: "the next clean shutdown",
-        },
-        capture: CaptureRule::Excluded {
-            because: "describes the last shutdown of a main that is not the one \
-                      being restored",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
     // -- publish-through-rename residue --------------------------------------
     //
-    // Each is the tmp half of a write-then-rename publish that current code
-    // performs —
-    // `shutdown_journal`'s `TEMPORARY_FILE`, `data_dir_lock`'s
-    // `.main-identity-<ulid>.tmp` and `supervised_node`'s
-    // `.node-staged-<file>-<pid>` — so each is exactly what a node killed
-    // mid-publish leaves behind, which is the state a recovery contract is most
-    // likely to meet and least likely to have thought about.
-    DurableAsset {
-        family: "derived events/metrics/traces/read projections",
-        location: AssetLocation::DataDirFile(".installed-main.shutdown.tmp"),
-        owner: "kata::shutdown_journal",
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "crash residue of the shutdown journal's write-then-rename \
-                      publish; it describes a shutdown that did not complete",
-        },
-        retention: RetentionRule::Reclaimable,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
+    // The tmp half of a write-then-rename publish that `data_dir_lock` performs
+    // (`.main-identity-<ulid>.tmp`) — what a control plane killed mid-publish
+    // leaves behind.
     DurableAsset {
         family: "main identity and worker credentials",
         // A PREFIX, not a file: the name carries a fresh ULID per attempt
         // (`.main-identity-<ulid>.tmp`), so no exact row could ever match one.
         location: AssetLocation::DataDirPrefix(".main-identity-"),
-        owner: "kata::data_dir_lock",
+        owner: "kata_control::data_dir_lock",
         // The half-published identity of a directory that HAS no identity yet.
         // Transient, not authoritative: a `.tmp` that lost its rename never
         // became anyone's identity, and treating it as one would make an
@@ -928,24 +849,6 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         capture: CaptureRule::Excluded {
             because: "an identity file whose atomic publish did not complete; \
                       the next boot allocates a new one",
-        },
-        retention: RetentionRule::Reclaimable,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
-    DurableAsset {
-        family: "node configuration",
-        // A PREFIX: the staged half of `node.toml` or `node.cred`, named by the
-        // file and the main's pid (`.node-staged-node.toml-<pid>`).
-        location: AssetLocation::DataDirPrefix(".node-staged-"),
-        owner: "kata::supervised_node",
-        // Rendered from the config and `local-worker.secret`, like the files it
-        // stages: a staged `node.cred` holds the enrollment secret, so it is never
-        // captured.
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "a node file whose atomic publish did not complete; the next \
-                      boot renders both files again",
         },
         retention: RetentionRule::Reclaimable,
         registration: Registration::Unregistered,
@@ -1944,7 +1847,7 @@ mod tests {
         for expected in [
             "cas",
             "main-identity.json",
-            "local-worker.secret",
+            "control.ed25519.key",
             "vcs.jj_repo",
         ] {
             assert!(

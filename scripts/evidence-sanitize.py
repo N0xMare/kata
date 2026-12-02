@@ -11,8 +11,8 @@ Two halves share ONE rule table, so the sanitizer removes exactly what the check
 THE SCANNED SET. With no PATH, `check` scans every tracked or untracked-but-not-ignored
 file whose repository path matches `SCANNED_GLOBS`: the committed evidence
 (`docs/evidence/**`) and the evidence kit that wrote it (`scripts/evidence-kit/**`),
-every test input under `test/**`, the `fixtures/` and `goldens/` directories under each
-crate's `tests/`, and the `goldens/` under each binary's `tests/`. Those globs are the routing table's `Evidence
+every test input under `test/**`, and the `fixtures/` and `goldens/` directories under each
+crate's `tests/`. Those globs are the routing table's `Evidence
 and fixtures` row, so `just verify` runs this check for any change to a scanned file.
 With PATHs it scans those files, and every file under those directories, whatever their
 location. Nothing else is scanned: source code, docs outside `docs/evidence/`, and the
@@ -180,7 +180,6 @@ SCANNED_GLOBS = (
     "test/**",
     "crates/*/tests/fixtures/**",
     "crates/*/tests/goldens/**",
-    "bin/*/tests/goldens/**",
 )
 ROUTING_DOC = "docs/development/verification.md"
 ROUTING_ROW = "Evidence and fixtures"
@@ -1293,7 +1292,7 @@ def self_test():
         ("docs/evidence/runs/x/review.json", True),
         ("test/fixtures/workflows/a.json", True),
         ("crates/agent/tests/fixtures/fake.rs", True),
-        ("bin/kata/tests/goldens/surface_inventory.json", True),
+        ("crates/api/tests/goldens/surface_inventory.json", True),
         ("crates/agent/src/adapter.rs", False),
         ("bin/kata/tests/cli_tests.rs", False),
         ("docs/product/operator-guide.md", False),

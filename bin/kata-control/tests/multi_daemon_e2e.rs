@@ -108,7 +108,7 @@ async fn all_four_shipped_daemons_boot_authenticate_and_serve_end_to_end() {
     let control_bin = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
     let effects_bin = sibling_bin("kata-effects");
     let gateway_bin = sibling_bin("kata-gateway");
-    let cli_bin = sibling_bin("kata-cli");
+    let cli_bin = sibling_bin("kata");
 
     // 1. Generate control-plane Ed25519 identity via `kata-control keygen`.
     let key_dir = dir.path().join("keys");

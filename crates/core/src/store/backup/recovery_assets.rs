@@ -133,7 +133,7 @@ pub enum RecoveryTreatment {
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryRebindTarget {
     MainIdentity,
-    LocalWorkerCredential,
+    ControlSigningKey,
     SubordinateWorkerCredential,
     WorkflowRoots,
     OperatorBackend,
@@ -275,7 +275,7 @@ fn ordered_commits(commits: &[String]) -> bool {
 fn expected_rebind(location: &str) -> Option<RecoveryRebindTarget> {
     Some(match location {
         "main-identity.json" => RecoveryRebindTarget::MainIdentity,
-        "local-worker.secret" => RecoveryRebindTarget::LocalWorkerCredential,
+        "control.ed25519.key" => RecoveryRebindTarget::ControlSigningKey,
         "subordinate-worker:credential_path" => RecoveryRebindTarget::SubordinateWorkerCredential,
         "workflow roots" => RecoveryRebindTarget::WorkflowRoots,
         "operator secret/proxy backend" => RecoveryRebindTarget::OperatorBackend,

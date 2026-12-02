@@ -1,11 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "bin/kata",
     # Thin, macOS/Linux-portable kata toolchain & client CLI
     # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
     # kata-op-contract, kata-program, and kata-client only.
-    "bin/kata-cli",
+    "bin/kata",
     # Dedicated Linux control-plane binary (ADR 0003 §1 & S1,
     # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
     # zero worker/agent/nanocode/Code-Mode crates.
@@ -115,11 +114,10 @@ exclude = ["vendor/nanocode-code-mode-engine", "cloudflare"]
 # The test-only crates (kata-test-utils, kata-test-seeded and the commonware
 # runtime under it) and kata-eval build only under `--workspace` or `-p`.
 default-members = [
-    "bin/kata",
     # Thin, macOS/Linux-portable kata toolchain & client CLI
     # (ADR 0003 §1 & A4, ADR 0005 Layer 1C): depends on kata-types,
     # kata-op-contract, kata-program, and kata-client only.
-    "bin/kata-cli",
+    "bin/kata",
     # Dedicated Linux control-plane binary (ADR 0003 §1 & S1,
     # ADR 0005 Layer 1C): holds durable authority and kata-eval-child, linking
     # zero worker/agent/nanocode/Code-Mode crates.

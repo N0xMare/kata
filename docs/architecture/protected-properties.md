@@ -250,15 +250,12 @@ checker refuses a row without an entry and an entry without a row.
 | SDK operation methods | `kata_client::KataClient` | one public method per fronted operation, spelled with the contract's word | `sdk-operation-methods` |
 | Skill install | `kata skill install --host claude-code` or `codex` | an additive `.mcp.json` merge and the installed `SKILL.md`; `codex` prints the steps and writes nothing | `skill-install` |
 | Shared dispatch | the request bodies of author, check, run, observe and list on any face | the shared dispatch's per-operation semantics, the workstation-local forms refused `usage` | `op-dispatch-node-operations` |
-| Service install | `kata service install`, `start`, `stop`, `restart`, `status`, `logs`, `uninstall` | one systemd-user unit running the one foreground installed main through `__service-exec` | `node-verb-service` |
-| Upgrade | `kata upgrade [--dry-run or --apply]` | a report of what boot would refuse on a data directory, never a migration | `node-verb-upgrade` |
-| Repair nucleus | `kata repair-nucleus [--apply]` | the operational projection rebuilt from its chain, never the reverse | `node-verb-repair-nucleus` |
-| Host setup | `kata host setup`; `kata host apparmor-install` | the host checks, the pinned youki, the provider store and the node's oci declarations, finished by `kata doctor` | `node-verb-host-setup` |
-| Doctor | `kata doctor [--online]` | one pass, warn or fail row per readiness check, without booting a node | `node-verb-doctor` |
-| Config check | `kata config check --config <path>` | the TOML parse, `KataConfig::validate` and the CHECK's config-only judgement of every harness agent block | `node-verb-config-check` |
+| Upgrade | `kata-control upgrade [--dry-run or --apply]` | a report of what boot would refuse on a data directory, never a migration | `node-verb-upgrade` |
+| Repair nucleus | `kata-control repair-nucleus [--apply]` | the operational projection rebuilt from its chain, never the reverse | `node-verb-repair-nucleus` |
+| Config check | `kata-control config check --config <path>`; `kata config check --config <path>` | the TOML parse, `KataConfig::validate` and the CHECK's config-only judgement of every harness agent block | `node-verb-config-check` |
 | API token mint | `kata api-token mint --scope ...` | an ed25519-signed bearer whose scope is bound into the signature | `node-verb-api-token` |
-| Execution provider | `kata execution-provider list`, `inspect`, `certify` | the closed provider world, its containment posture and the one rootless-OCI certification | `node-verb-execution-provider` |
-| External provider install | `kata sandbox install-external-provider` | the provider directory copied, hashed and sealed into the by-hash store | `node-verb-sandbox-install-external-provider` |
+| Execution provider | `kata-worker execution-provider list`, `inspect`, `certify` | the closed provider world, its containment posture and the one rootless-OCI certification | `node-verb-execution-provider` |
+| External provider install | `kata-worker sandbox install-external-provider` | the provider directory copied, hashed and sealed into the by-hash store | `node-verb-sandbox-install-external-provider` |
 | Capsule materialization | no authored form: every capsule stage's input mappings | verified CAS bytes written into the attempt root, never through a planted symlink, within member and manifest ceilings | `capsule-materialization` |
 | Promotion gate | `stage(agent = "workspace_effect", op = "promote")`; `kata run promote`; `validation_criterion(required = True)` | a landing only of the candidate tree its passing required validation stamped | `promotion-gate` |
 | Closeout park | no authored form: the closeout of every `worktree_isolated` run | the candidate parked under `parked/<exec>`, a refusal recorded as closeout evidence before the terminal lifecycle | `closeout-park` |

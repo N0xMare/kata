@@ -206,131 +206,16 @@ fn just_line_prefixes_do_not_hide_executed_calls() {
 /// Deleting one, or quietly dropping it from the lane, fails a test rather than
 /// shrinking what "containment is green" means.
 const CONTAINMENT_PROOFS: &[&str] = &[
-    // Every no-spend rootless-OCI live binary, the OCI adversarial column and the
-    // kata-floor seccomp corpus.
+    // Every no-spend rootless-OCI live binary, the OCI adversarial column, the
+    // kata-floor seccomp corpus, and the live split-plane OCI E2E proof.
     "oci-live-smoke",
     // The lane's product-path step runs every smoke that spends no model budget. The
     // proof is that WIDER recipe, not `smoke` with a narrow filter, so naming `smoke`
     // here would let the lane fall back to a narrow step and stay green.
     "smoke-no-budget",
-    // `recovery-checkpoint-live` is not here: its three cells are real-timer cells, so
-    // it is an L2 proof — `NIGHTLY_PROOFS` holds it, and `NIGHTLY_CELLS` names its
-    // host-free twins.
-    "recovery-disk-full-live",
     "recovery-publication-fault-live",
     "repository-barrier-live",
 ];
-
-const CHECKPOINT_LIVE_TEST: &str = "cli::recovery_capture::checkpoint_live_tests::checkpoint_source_loss_resumes_real_timer_and_successor_once_across_two_main_processes";
-const CANDIDATE_RECOVERY_LIVE_TEST: &str = "cli::recovery_capture::checkpoint_live_tests::checkpoint_preserves_previously_validated_candidate_revalidates_and_lands_after_source_loss";
-const CANDIDATE_CHANGED_LIVE_TEST: &str = "cli::recovery_capture::checkpoint_live_tests::checkpoint_refuses_native_landing_when_restored_candidate_changes_after_revalidation";
-const DISK_FULL_RECOVERY_LIVE_TEST: &str = "cli::recovery_capture::disk_full_tests::recovery_capture_real_enospc_refuses_unpublished_artifacts";
-
-/// Pin this one literal recipe command; this is not a general shell evaluator.
-fn checkpoint_live_command_is_exact(body: &str) -> bool {
-    recovery_live_command_is_exact(
-        body,
-        &[
-            CHECKPOINT_LIVE_TEST,
-            CANDIDATE_RECOVERY_LIVE_TEST,
-            CANDIDATE_CHANGED_LIVE_TEST,
-        ],
-    )
-}
-
-fn recovery_live_command_is_exact(body: &str, tests: &[&str]) -> bool {
-    let folded = body.replace("\\\n", " ");
-    let commands: Vec<_> = folded
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#') && line.contains("cargo nextest run"))
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
-    let expression = tests
-        .iter()
-        .map(|test| format!("test(={test})"))
-        .collect::<Vec<_>>()
-        .join(" | ");
-    commands
-        == [format!(
-            "KATA_LIVE_SMOKE=1 KATA_SANDBOX_REQUIRE_LIVE=1 cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all -E 'package(kata) & kind(lib) & ({expression})'"
-        )]
-}
-
-#[test]
-fn checkpoint_source_loss_acceptance_has_an_exact_ignored_containment_route() {
-    let justfile = justfile_text();
-    let body =
-        body_with_calls(&justfile, "recovery-checkpoint-live").expect("checkpoint recipe exists");
-    assert!(
-        checkpoint_live_command_is_exact(&body),
-        "checkpoint recipe lost its exact ignored, serial live-smoke invocation: {body}"
-    );
-    assert!(body.contains("exec scripts/installed-main-lock.sh just recovery-checkpoint-live"));
-    let source = std::fs::read_to_string(
-        repo_root().join("bin/kata/src/cli/recovery_capture/checkpoint_live_tests.rs"),
-    )
-    .expect("checkpoint acceptance source exists");
-    for test in [
-        CHECKPOINT_LIVE_TEST,
-        CANDIDATE_RECOVERY_LIVE_TEST,
-        CANDIDATE_CHANGED_LIVE_TEST,
-    ] {
-        let name = test.rsplit("::").next().unwrap();
-        assert!(
-            ignored_test_names(&source).iter().any(|test| test == name),
-            "contained recovery acceptance {name} must be ignored by the ordinary gate"
-        );
-    }
-    for mutation in [
-        body.replace("--run-ignored all", ""),
-        body.replace("--test-threads=1", "--test-threads=2"),
-        body.replace("-P live-smoke", "-P default"),
-        body.replace("package(kata) & kind(lib) & ", ""),
-        body.replace("kind(lib)", "kind(bin)"),
-        body.replace(CHECKPOINT_LIVE_TEST, "unrelated_test"),
-        body.replace(CANDIDATE_RECOVERY_LIVE_TEST, "unrelated_test"),
-        body.replace(CANDIDATE_CHANGED_LIVE_TEST, "unrelated_test"),
-        body.replace("KATA_SANDBOX_REQUIRE_LIVE=1", "KATA_SANDBOX_REQUIRE_LIVE=0"),
-        format!("{body}\ntrue # cargo nextest run"),
-    ] {
-        assert!(
-            !checkpoint_live_command_is_exact(&mutation),
-            "counterfeit checkpoint route was accepted: {mutation}"
-        );
-    }
-}
-
-#[test]
-fn recovery_disk_exhaustion_has_an_exact_ignored_containment_route() {
-    let justfile = justfile_text();
-    let body = body_with_calls(&justfile, "recovery-disk-full-live").unwrap();
-    assert!(recovery_live_command_is_exact(
-        &body,
-        &[DISK_FULL_RECOVERY_LIVE_TEST]
-    ));
-    assert!(body.contains("exec scripts/installed-main-lock.sh just recovery-disk-full-live"));
-    let source = std::fs::read_to_string(
-        repo_root().join("bin/kata/src/cli/recovery_capture/disk_full_tests.rs"),
-    )
-    .unwrap();
-    let name = DISK_FULL_RECOVERY_LIVE_TEST.rsplit("::").next().unwrap();
-    assert!(ignored_test_names(&source).iter().any(|test| test == name));
-    for mutation in [
-        body.replace("--run-ignored all", ""),
-        body.replace("--test-threads=1", "--test-threads=2"),
-        body.replace("-P live-smoke", "-P default"),
-        body.replace("package(kata) & kind(lib) & ", ""),
-        body.replace("kind(lib)", "kind(bin)"),
-        body.replace(DISK_FULL_RECOVERY_LIVE_TEST, "unrelated_test"),
-        body.replace("KATA_SANDBOX_REQUIRE_LIVE=1", "KATA_SANDBOX_REQUIRE_LIVE=0"),
-    ] {
-        assert!(!recovery_live_command_is_exact(
-            &mutation,
-            &[DISK_FULL_RECOVERY_LIVE_TEST]
-        ));
-    }
-}
 
 #[test]
 fn publication_sync_faults_have_an_exact_ignored_containment_route() {
@@ -1838,11 +1723,7 @@ fn the_containment_lane_reaches_every_containment_proof() {
 fn a_capability_skip_is_a_failure_inside_the_containment_lane() {
     let justfile = justfile_text();
 
-    for recipe in [
-        "oci-live-smoke",
-        "nightly-oci-live",
-        "recovery-checkpoint-live",
-    ] {
+    for recipe in ["oci-live-smoke", "nightly-oci-live"] {
         let body =
             body_with_calls(&justfile, recipe).unwrap_or_else(|| panic!("`{recipe}` exists"));
         assert!(
@@ -1935,7 +1816,6 @@ const NIGHTLY_PROOFS: &[&str] = &[
     "deny-fresh",
     "test-measurement",
     "nightly-oci-live",
-    "recovery-checkpoint-live",
     "cold-build",
     "flake-checks",
     "model-check-0003",
@@ -1967,26 +1847,6 @@ struct NightlyCell {
 
 const NIGHTLY_CELLS: &[NightlyCell] = &[
     NightlyCell {
-        source: "bin/kata/tests/oci_main_live.rs",
-        route: NightlyRoute::Binary("oci_main_live"),
-        test: "a_capsule_past_120_seconds_completes_on_its_own_wall_clock_live",
-        bound_by: "133-136 s: a `sleep 130` capsule under `timeout_ms = 180000`, by design",
-        twins: &[
-            (
-                "crates/worker/tests/provider_supervisor.rs",
-                "a_capsule_provider_waits_the_capsules_own_wall_clock",
-            ),
-            (
-                "crates/worker/tests/oci_driver_refusals.rs",
-                "the_capsule_route_launches_its_provider_with_the_capsules_own_wall_clock",
-            ),
-            (
-                "crates/workflow/tests/capsule_assembly.rs",
-                "the_three_mappings_are_work_out_and_tmp_over_the_declared_trees",
-            ),
-        ],
-    },
-    NightlyCell {
         source: "crates/workflow/tests/oci_stage_live.rs",
         route: NightlyRoute::Binary("oci_stage_live"),
         test: "a_capsule_past_its_wall_clock_is_stopped_by_its_provider_budget_live",
@@ -2004,66 +1864,6 @@ const NIGHTLY_CELLS: &[NightlyCell] = &[
             (
                 "crates/worker/tests/provider_supervisor.rs",
                 "a_capsule_provider_waits_the_capsules_own_wall_clock",
-            ),
-        ],
-    },
-    NightlyCell {
-        source: "bin/kata/src/cli/recovery_capture/checkpoint_live_tests.rs",
-        route: NightlyRoute::Recipe("recovery-checkpoint-live"),
-        test: "checkpoint_source_loss_resumes_real_timer_and_successor_once_across_two_main_processes",
-        bound_by: "25 s: a 15 s durable `sleep` that must fire across two main processes",
-        twins: &[
-            (
-                "crates/workflow/tests/oci_check_and_dispatch.rs",
-                "a_durable_sleep_parks_main_side_and_releases_its_successor_after_the_deadline",
-            ),
-            (
-                "crates/core/src/store/backup/checkpoint_files_tests.rs",
-                "checkpoint_files_source_loss_restores_bytes_modes_empty_dirs_and_deletions",
-            ),
-            (
-                "bin/kata/src/cli/recovery_references/cohort.rs",
-                "checkpoint_binding_refuses_changed_cut_program_attempt_and_deadline",
-            ),
-            (
-                "crates/core/tests/backup_recovery_v4.rs",
-                "checkpoint_origin_evidence_survives_a_second_backup_with_deep_and_staging_like_names",
-            ),
-        ],
-    },
-    NightlyCell {
-        source: "bin/kata/src/cli/recovery_capture/checkpoint_live_tests.rs",
-        route: NightlyRoute::Recipe("recovery-checkpoint-live"),
-        test: "checkpoint_preserves_previously_validated_candidate_revalidates_and_lands_after_source_loss",
-        bound_by: "23-24 s: the same 15 s durable `sleep`",
-        twins: &[
-            (
-                "crates/vcs/tests/recovery_references.rs",
-                "recovery_execution_workspace_restores_exact_source_commit_after_source_loss",
-            ),
-            (
-                "crates/workflow/tests/promotion_candidate_coherence.rs",
-                "revalidating_all_required_proofs_rotates_the_pin_but_partial_revalidation_does_not",
-            ),
-            (
-                "crates/vcs/tests/jj_backend.rs",
-                "jj_promote_parks_rebased_candidate_fail_closed_until_revalidated",
-            ),
-        ],
-    },
-    NightlyCell {
-        source: "bin/kata/src/cli/recovery_capture/checkpoint_live_tests.rs",
-        route: NightlyRoute::Recipe("recovery-checkpoint-live"),
-        test: "checkpoint_refuses_native_landing_when_restored_candidate_changes_after_revalidation",
-        bound_by: "24 s: the same 15 s durable `sleep`",
-        twins: &[
-            (
-                "crates/vcs/tests/candidate_tree_pin.rs",
-                "a_candidate_edited_after_the_stamp_is_refused_with_both_trees_named",
-            ),
-            (
-                "crates/types/tests/candidate_tree_pin_refusals.rs",
-                "a_mismatch_refuses_and_names_both_trees",
             ),
         ],
     },
@@ -2212,9 +2012,8 @@ fn the_nightly_cells_leave_the_push_tier_for_exactly_the_nightly_tier() {
         .map(|cell| cell.test.to_string())
         .collect();
     assert!(
-        binary_cells.len() >= 2,
-        "NON-VACUITY: only {} binary-route nightly cells",
-        binary_cells.len()
+        !binary_cells.is_empty(),
+        "NON-VACUITY: no binary-route nightly cells"
     );
     // Two binary-route cells are the correct population until a new timer-bound
     // cell earns the tier move.
@@ -2382,7 +2181,7 @@ fn the_nightly_cells_leave_the_push_tier_for_exactly_the_nightly_tier() {
 #[test]
 fn every_nightly_live_step_runs_ignored_tests() {
     let justfile = justfile_text();
-    for recipe in ["nightly-oci-live", "recovery-checkpoint-live"] {
+    for recipe in ["nightly-oci-live"] {
         let body =
             body_with_calls(&justfile, recipe).unwrap_or_else(|| panic!("`{recipe}` exists"));
         let folded = body.replace("\\\n", " ");
@@ -2459,29 +2258,6 @@ const CAPABILITY_CONDITIONAL_OUTSIDE_THE_LANE: &[(&str, &str)] = &[
         "its ignored upstream-jj lock CHILD-PROCESS fixture is re-executed by the \
          sibling lock tests with --exact --ignored. Those parent tests run in \
          just test; the child is not an optional host-capability proof.",
-    ),
-    (
-        "nanocode_live",
-        "N6's live acceptance of the embedded harness on REAL providers: \
-         `nanocode_openai` × kata's own ChatGPT login (`kata login openai`) and \
-         `nanocode_anthropic` × the operator's `env:ANTHROPIC_API_KEY`, through real nodes \
-         and rootless-youki capsules — MODEL BUDGET, which a maintainer spends by hand. \
-         Every cell PANICS with the named host fact (a missing key, a refused login, an \
-         uncertified youki) rather than skipping. Its no-spend twin, \
-         `nanocode_interruption_live`, rides `oci-live-smoke`. Run by: `just live-nanocode`, \
-         by hand, never by an unattended lane.",
-    ),
-    (
-        "e3_crash_matrix_host_live",
-        "E3's HOST column (D2 §5.4): P1-P4 with the WHOLE machine killed through \
-         `KATA_E3_HOST_KILL_CMD` while the armed process is stopped at its point, then \
-         resumed after the machine restarts on the same disk (`KATA_E3_HOST_RESUME`). It \
-         needs a machine to kill, which no lane has, and a provider-backed nanocode agent \
-         (it refuses the mock, which the machine's kill ends); its process-column twins \
-         (`e3_crash_matrix_live`) ride the containment lane in `oci-live-smoke` on the \
-         mock. Its arm phase has run only against a stand-in kill command and its resume \
-         phase never. Every cell PANICS (a VOID or a refusal naming the missing command) \
-         rather than skipping. Run by: hand, on the VM, never by an unattended lane.",
     ),
 ];
 
@@ -4218,7 +3994,7 @@ fn every_gate_filter_negates_only_in_a_form_this_file_reads() {
         .filter_map(|(_, run)| run.filter.as_ref())
         .collect();
     assert!(
-        filters.len() >= 10,
+        filters.len() >= 6,
         "NON-VACUITY: only {} filter expressions read across {GATE_ROOTS:?}",
         filters.len()
     );

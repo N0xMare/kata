@@ -915,7 +915,12 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let execution_lifecycle = ExecutionLifecycleFace::new(Arc::clone(&operational));
 
     let memory_store = Arc::new(
-        SqliteNativeMemoryStore::open(data_dir.join("memory.db")).context("open memory.db")?,
+        SqliteNativeMemoryStore::open(data_dir.join("memory.db"))
+            .context("open memory.db")?
+            .with_compaction(
+                cfg.runtime.memory_compaction_max_live_per_namespace,
+                cfg.runtime.memory_compaction_write_interval,
+            ),
     );
 
     // Bind declared `[node] environment` (Nix store closure) so every capsule

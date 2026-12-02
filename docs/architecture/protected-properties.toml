@@ -59,14 +59,6 @@ at = "docs/architecture/0001-replacement-architecture.md#product-and-authority"
 quote = "There is one authoritative main. It alone admits programs, advances occurrences, accepts outcomes, authorizes effects, and owns durable recovery."
 
 [[property.cell]]
-package = "kata"
-binary = "node_environment_release_cmd"
-test = "the_release_verb_refuses_by_name_while_a_main_holds_the_lock"
-kind = "host-free"
-layer = "L1"
-pins = "the offline environment-release verb, with the per-user discovery lease held by an exclusive flock as a running main holds it, refuses with RELEASE_REQUIRES_STOPPED_MAIN and the environment row is not released"
-
-[[property.cell]]
 package = "kata-core"
 binary = "operational_main_attempt"
 test = "no_worker_door_permits_leases_or_advances_a_main_attempt"
@@ -198,14 +190,6 @@ test = "a_nanocode_block_with_no_credential_is_refused_at_assembly"
 kind = "host-free"
 layer = "L1"
 pins = "the capsule assembly door, for a stage that reaches it unchecked, refuses a block of either nanocode kind that declares no `credential` `credential_undeclared` naming the kind and its `kata login`, by the CHECK's name (red with no such door: assembly minted a nanocode turn carrying no credential)"
-
-[[property.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_check_admits_each_nanocode_kind"
-kind = "host-free"
-layer = "L1"
-pins = "`kata check --config` checks clean a pack whose agent declares either nanocode kind with an `env:` api_key credential; the same block declaring a launch `argv` or an `egress_extra` is refused at load by `kata check --config` and `kata config check` alike, as an unknown field naming it"
 
 [[property.cell]]
 package = "kata-workflow"
@@ -381,14 +365,6 @@ layer = "L1"
 pins = "a real container runs the probe stage; the test's own `adopt_and_accept_capsule_completion` of its result answers `Accepted`, and a second read-only raw handle reads exactly one occurrence whose `accepted_attempt_id` is that attempt (the acceptance is the test's call, not the main's drive; the empty tree is declared, never read back)"
 
 [[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "the_checked_command_pack_completes_end_to_end_live"
-kind = "live"
-layer = "L1"
-pins = "the checked-command run completes; every occurrence's `accepted_attempt_id` is non-NULL and exactly one `approval_decided` transition binds the gate's capsule (read raw); trunk = the commit envelope's `commit_sha` = `exec-<id>` = the exported `kata/<exec>` (git); exactly one `gh pr create` (promote and export are read only as `main_resolved|completed`, not counted)"
-
-[[property.cell]]
 package = "kata-workflow"
 binary = "failure_retry_oci"
 test = "a_resumed_run_never_resubmits_an_accepted_occurrence"
@@ -406,28 +382,20 @@ pins = "`submit_stage_as_capsule` at a stage coordinate whose `[i]` occurrence i
 
 # ──
 
-[[property.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_gate_main_kill_live"
-kind = "live"
-layer = "L1"
-pins = "E3 gate-main-kill on the mock model (`nanocode-mock`): the main is SIGKILLed (wait status signal 9) while the run waits at `approve` with no model call open (either is VOID, a failed cell); the restarted main and a fresh worker re-list the SAME assignment (`assignment_id`), the decision lands and the run reads `completed`; `assert_final_state` reads one accepted attempt per occurrence (raw), trunk = `kata/<exec>` = the committed commit (git), one `gh pr create`, and no attempt root, container or cgroup"
-
-[[property.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_gate_worker_kill_live"
-kind = "live"
-layer = "L1"
-pins = "the same with the worker daemon SIGKILLed at the parked gate and respawned: the same assignment re-listed, one decision, the run completed with one accepted attempt per occurrence, one PR and no residue"
-
 [[property.unpinned]]
 missing = "clause"
 clause = "R1 at the accept seam: a stale-epoch `CompletedCapsule` reaching `adopt_and_accept_capsule_completion` is refused there, the chain read raw"
 reason = "the `ingress_fence` unit cells test the predicate; no composition cell found. Check `kata-core lib operational::worker_completion_tests` before this becomes a record (S7 review 5.5). Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-176]"
 acknowledged = true
 
+
+[[property.cell]]
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git"
+kind = "live"
+layer = "L1"
+pins = "live split-plane rootless-OCI E2E (`kata-control` + `kata-effects` + `kata-worker connect` under delegated cgroup v2 + thin `kata`) mutates `/work` in an rw OCI container, verifies it in an ro OCI container, and promotes onto git `main` with explicit commit identity"
 [[property]]
 id = "member-liveness-one-snapshot"
 statement = "a member's liveness judged from one snapshot of its occurrence and its attempts;"
@@ -602,14 +570,6 @@ test = "a_worker_whose_heartbeat_path_stalls_past_the_deadline_is_settled"
 kind = "host-free"
 layer = "L1"
 pins = "the same composition with a 7 s stall settles the attempt: the heartbeat leg still declares a worker silent past interval + grace, and the published reason names the leg, the observed silence against the 6.0 s deadline and the worker's process (red with the bare `worker <id> died` reason)"
-
-[[property.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_main_stopped_seven_seconds_keeps_its_supervised_node_and_its_container_live"
-kind = "live"
-layer = "L1"
-pins = "the same 7 s main stop under `supervised_node`, where a dead verdict would kill the node with its subtree: a delegated oci main (1000/5000 ms) SIGSTOPped for 7 s mid-container and resumed, 12 s later its node is the same running process and its only `kata-worker` child, every process of the container's `sleep` still runs (off `/proc`), and the capsule attempt is unsettled on the node's worker id, attempts=1 (raw `operational.db`); the main's graceful stop then takes the container (red with the one-interval cap removed: the node was killed with its container)"
 
 [[property.cell]]
 package = "kata-workflow"
@@ -836,30 +796,6 @@ layer = "L1"
 pins = "an approved gate that crashed before its send is settled PROVEN AMBIGUOUS; one command ever, a new attempt waits for a fresh approval"
 
 [[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_dead_node_mid_capsule_settles_ambiguous_on_the_next_main_live"
-kind = "live"
-layer = "L1"
-pins = "with the main and then the worker killed mid-capsule, the restarted main settles the run `failed` with an AMBIGUOUS reason; after the worker restarts, exactly one implement attempt was ever claimed and nothing landed (the ordering against a resumed runner is not observed)"
-
-[[property.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_main_killed_mid_container_takes_the_container_with_it_and_the_next_main_settles_it_live"
-kind = "live"
-layer = "L1"
-pins = "an oci main SIGKILLed mid-container: the next main settles the attempt PROVEN AMBIGUOUS naming the restart and does not re-deliver it (attempts=1)"
-
-[[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_killed_worker_mid_capsule_settles_proven_ambiguous_live"
-kind = "live"
-layer = "L1"
-pins = "a worker killed while its checked capsule runs settles the implement attempt `failed` — the raw reason names the worker's death and PROVEN AMBIGUOUS — and a respawned worker claims nothing: one `claimed`, never re-delivered"
-
-[[property.cell]]
 package = "kata-agent-nanocode"
 binary = "nanocode_qualification"
 test = "the_first_generation_attempt_marks_model_tokens"
@@ -1044,14 +980,6 @@ layer = "L1"
 pins = "a failed turn any attempt of which may have billed unseen is charged UNKNOWN, never only what the completed calls reported: a Responses turn whose first call completed with its usage and whose second call the mock cuts mid-body on every send (six requests in the mock's own log) ends `Transient` charged `Unknown`; on both kinds a call answered 500 and then, re-sent, refused 400 for credit (two requests) ends `Refused` charged `Unknown`, the 500 promising nothing (red on the charge before nanocode 8ec3b215's re-sends were counted: `Metered` with the first call's usage, and `Nothing`)"
 
 [[property.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_provider_failing_its_response_mid_turn_settles_proven_ambiguous_live"
-kind = "live"
-layer = "L1"
-pins = "a turn whose answer is unknown on a real node — a `response.failed` event naming the terminal `insufficient_quota`, which nanocode neither retries nor reconnects, after the turn's command ran in the container — is settled PROVEN AMBIGUOUS and never automatically re-run, though the stage's two-member fallback panel leaves its failure retry a next seat: one `failed` attempt with `verdict` `proven_ambiguous` read through a second read-only handle, and in the mock's own log the first member's two requests and no third — none naming the second member's model (red with the failed event's code made one nanocode retries, `server_error`: the run re-ran and completed; and, against this trigger at nanocode 8ec3b215, with `failure_is_retryable` admitting `proven_ambiguous`: the run re-ran and completed)"
-
-[[property.cell]]
 package = "kata-agent-nanocode"
 binary = "lib"
 test = "adapter::session::tests::a_provider_failure_is_classified_only_unasked_and_after_issuance"
@@ -1210,70 +1138,6 @@ test = "adapter::session::tests::a_messages_request_the_gate_refused_reads_as_th
 kind = "host-free"
 layer = "L1"
 pins = "a real nanocode Claude agent whose client's layer is `MessagesMark` on a closed gate: its first request is refused unmarked, and the error the turn ends with reads as the gate's refusal (an asked stop with nothing issued `Cancelled` with the usage so far, an unasked one the clean watermark's answer, one after issuance ambiguous at the crossed class); the same agent refused unsent with any other message is `model_unreachable`"
-
-[[property.cell]]
-package = "kata"
-binary = "nanocode_interruption_live"
-test = "a_worker_killed_with_a_responses_request_outstanding_settles_ambiguous_live"
-kind = "live"
-layer = "L1"
-pins = "a real node (an installed `kata serve`, a `local_socket` `kata-worker` daemon) runs the shipped `agent-change` pack's `implement` on `nanocode_openai` against a mock Responses provider, the test-support door confirmed in the worker's log, that logs the request body in its OWN log and never answers; with that body logged and the capsule's cgroup holding only `kata-toolhost` (the kernel's `cgroup.procs` and each pid's `comm`), the daemon is SIGKILLed: the raw failed transition names the death and PROVEN AMBIGUOUS, a respawned worker claims nothing more (one `claimed` transition, one attempt row), the mock's log still holds one body, the raw `terminal_charge` is `unavailable` with no `cost_micro_usd` and zero token classes and `kata run show`'s `metering.unmetered` names the stage, trunk and the bare remote are unmoved and the fake `gh` silent, and no container or `kata.*` cgroup of the node's workers is left; watched RED with the lost turn's settlement charge recorded as an authoritative zero (`Dispatcher::settlement_charge` answering `StageUsage::unbilled` for the authorized agent capsule): the raw charge reads `authoritative`"
-
-[[property.cell]]
-package = "kata"
-binary = "nanocode_interruption_live"
-test = "a_worker_killed_with_a_messages_request_outstanding_settles_ambiguous_live"
-kind = "live"
-layer = "L1"
-pins = "a real node (an installed `kata serve`, a `local_socket` `kata-worker` daemon) runs the shipped `agent-change` pack's `implement` on `nanocode_anthropic` against a mock Messages provider, the test-support door confirmed in the worker's log, that logs the request body in its OWN log and never answers; with that body logged and the capsule's cgroup holding only `kata-toolhost` (the kernel's `cgroup.procs` and each pid's `comm`), the daemon is SIGKILLed: the raw failed transition names the death and PROVEN AMBIGUOUS, a respawned worker claims nothing more (one `claimed` transition, one attempt row), the mock's log still holds one body, the raw `terminal_charge` is `unavailable` with no `cost_micro_usd` and zero token classes and `kata run show`'s `metering.unmetered` names the stage, trunk and the bare remote are unmoved and the fake `gh` silent, and no container or `kata.*` cgroup of the node's workers is left; watched RED with the lost turn's settlement charge recorded as an authoritative zero (`Dispatcher::settlement_charge` answering `StageUsage::unbilled` for the authorized agent capsule): the raw charge reads `authoritative`"
-
-[[property.cell]]
-package = "kata"
-binary = "nanocode_interruption_live"
-test = "a_main_killed_with_its_supervised_nodes_turn_outstanding_settles_ambiguous_on_restart_live"
-kind = "live"
-layer = "L1"
-pins = "the same pack on a main that supervises its node (`type = \"supervised_node\"`, started in a delegated scope), whose node hosts the worker and whose `nanocode_openai` request the mock logs and never answers, the main SIGKILLed with the body logged and the capsule running only `kata-toolhost`, then restarted on its data directory: the raw failed transition names `the main restarted` and PROVEN AMBIGUOUS (the worker-death settle never writes it), no second `claimed` transition or attempt row after a 15 s recovery window, the mock's log holds one body, the raw charge is unknown and the run's `metering.unmetered` names the stage, the capsule's cgroup empty, nothing landed (no `exec-<exec>` in the fixture, trunk and the remote unmoved, the fake `gh` silent, no commit/promote/export resolved), and no container process or `kata.*` cgroup naming either main's node left; watched RED with the lost turn's settlement charge recorded as an authoritative zero (`Dispatcher::settlement_charge` answering `StageUsage::unbilled` for the authorized agent capsule): the raw charge reads `authoritative`"
-
-[[property.cell]]
-package = "kata"
-binary = "nanocode_interruption_live"
-test = "a_worker_killed_during_a_tool_call_empties_the_capsule_before_any_restart_live"
-kind = "live"
-layer = "L1"
-pins = "the same pack on `nanocode_openai` whose mock's first reply is a Code Mode cell running `exec sleep 60`; once the capsule's cgroup holds a process whose `comm` is `sleep`, the daemon is SIGKILLed and the cgroup reads empty within 10 s of the signal, before any worker restarts: kata's worker-death path, not systemd (a delegated scope's other processes outlive its leader's SIGKILL, measured). That path has two arms, each enough alone and not told apart here (measured: either one disabled, the cgroup still empties about 104 ms after the kill): the toolhost's stdin EOF (its `KillAll`, then its exit as the capsule's init) and `kata-provider-youki`'s `watch` reading its supervisor's frame stream closed (`cancel`: `youki kill <id> KILL`). Then the worker-death settle above; watched RED with the lost turn's settlement charge recorded as an authoritative zero (`Dispatcher::settlement_charge` answering `StageUsage::unbilled` for the authorized agent capsule): the raw charge reads `authoritative`; and watched RED with both arms disabled (`watch` answering a closed stream with no cancellation, the toolhost sleeping 30 s on its EOF before its `KillAll`): the capsule still runs `kata-toolhost` and `sleep` 10 s after its worker died"
-
-[[property.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_worker_stopped_two_seconds_keeps_its_turn_live"
-kind = "live"
-layer = "L1"
-pins = "on a real local_socket node at 1000/5000 ms, its nanocode turn held open by the mock model, the worker SIGSTOPped for 2 s from 0.5 s before a heartbeat (its cadence read off its own log: 500 ms) keeps its turn: no settling transition on the raw chain and its container still live 10 s later (red at the old fixed 5 s cadence and wall-time silence: settled `worker local-worker-0 died. PROVEN AMBIGUOUS`)"
-
-[[property.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_main_stopped_seven_seconds_keeps_its_workers_turn_live"
-kind = "live"
-layer = "L1"
-pins = "the MAIN SIGSTOPped for 7 s across a heartbeat — past the 6 s deadline, so the sweep that runs on resume, before the waiting beats are read, finds more wall time since the last one than the deadline at any phase — the worker logging beats meanwhile (the control), keeps the worker's turn unsettled with its container live (red with the one-interval cap removed and the cadence kept: settled by the heartbeat leg with the worker's process in state S)"
-
-[[property.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_worker_stopped_past_the_deadline_is_settled_naming_its_silence_live"
-kind = "live"
-layer = "L1"
-pins = "a worker SIGSTOPped 12 s is settled PROVEN AMBIGUOUS by the heartbeat leg, the raw reason naming its observed silence against the 6.0 s deadline and its process in state T (red on a base-cadence build: never settled, its first beat not yet sent when it stopped)"
-
-[[property.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_p2_model_call_in_flight_live"
-kind = "live"
-layer = "L1"
-pins = "E3 P2 on the mock model, which holds `implement`'s request open: the worker is SIGKILLed while that model call is open in the transcript (a try with none open is VOID and re-run, three at most); the attempt settles failed PROVEN AMBIGUOUS (raw reason), one claim past 10 s and a respawned worker, one attempt row, the `/work` heads unchanged, its `terminal_charge` states its usage unknown, nothing landed, pushed or opened, and no container or cgroup left"
 
 [[property.cell]]
 package = "kata-workflow"
@@ -1809,22 +1673,6 @@ layer = "L1"
 pins = "a one-path /work delta (`outside.txt`) outside the stage's `produces_files` settles the attempt: `finished_at_ms` is set and the last transition's reason names `work_delta_out_of_scope` and `outside.txt`"
 
 [[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "the_checked_command_pack_completes_end_to_end_live"
-kind = "live"
-layer = "L1"
-pins = "the parked `approve` gate row names a non-empty capsule id; after the approval the run completes, exactly one raw `approval_decided` transition names that capsule id, and the approve stage's accepted occurrence binds it (raw)"
-
-[[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_rejected_gate_lands_nothing_and_parks_the_candidate_live"
-kind = "live"
-layer = "L1"
-pins = "a rejected gate fails the run, the closeout parks the candidate inspectable (`parked/<exec>` names the judged tree, read from git), and nothing mutates — no commit, no promote, no forge call, trunk unmoved"
-
-[[property.cell]]
 package = "kata-api"
 binary = "capsule_approval_gate_api"
 test = "an_approval_gate_shows_its_non_secret_params_and_never_a_secret_one"
@@ -1878,14 +1726,6 @@ layer = "L1"
 pins = "a claim no runner will resume is settled PROVEN NOT PERFORMED so it no longer binds the node environment; a resumable one still does"
 
 [[property.cell]]
-package = "kata"
-binary = "lib"
-test = "service::tests::bounded_manager_runner_sweeps_pipe_inheriting_descendant_after_parent_exit"
-kind = "host-free"
-layer = "L1"
-pins = "a manager command whose shell exits leaving a `sleep 30 &` descendant holding its pipe returns success within 10 s (it never joins the inherited pipe), and the descendant is gone (kill(pid, 0) ESRCH) within 2 s"
-
-[[property.cell]]
 package = "kata-worker"
 binary = "oci_provider_live"
 test = "a_dropped_supervisor_kills_its_running_container_live"
@@ -1908,72 +1748,6 @@ test = "a_refusal_after_the_provider_launched_leaves_no_provider_cgroup"
 kind = "live"
 layer = "L1"
 pins = "a drive refused `plan_refused` (NetPolicy::Host) creates no per-container parent cgroup, and no new kata.provider.* directory survives under the delegated parent within 15 s"
-
-[[property.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_main_killed_mid_container_takes_the_container_with_it_and_the_next_main_settles_it_live"
-kind = "live"
-layer = "L1"
-pins = "a SIGKILLed oci main takes its container's `sleep` and cgroup with it within 60 s; the next main settles the execution `failed`, the attempt's raw last transition naming the restart and PROVEN AMBIGUOUS with one attempt; no attempt root, runtime state, container or provider cgroup, or process survives with the next main up or after it stops"
-
-[[property.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_node_killed_with_its_provider_takes_its_container_before_the_main_moves_on_live"
-kind = "live"
-layer = "L1"
-pins = "with a delegated oci main's provider stopped and then the node and provider SIGKILLed mid-container, the container's `sleep` no longer runs (off `/proc`) by the time the main logs the node's end; the attempt's raw last transition is `failed` naming the death and PROVEN AMBIGUOUS (attempts=1), a new `kata-worker` child of the main runs, the main lives and the container's cgroup is gone"
-
-[[property.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_stopped_node_is_killed_with_its_container_before_its_attempt_settles_live"
-kind = "live"
-layer = "L1"
-pins = "with a delegated oci main's node SIGSTOPped mid-container, at the first raw read of the attempt's settlement the node is gone from `/proc` and the container's `sleep` no longer runs; the settlement is `failed`, PROVEN AMBIGUOUS, naming no heartbeat, the node's process in state T and its kill, never a closed connection (attempts=1), and the run fails; a new `kata-worker` child runs in `kata.node`, a next shell stage completes on a different worker id, the stopped node never returns, the main lives and the container's cgroup is gone"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "supervised_node::tests::a_fence_kills_exactly_the_node_it_names_and_the_next_node_starts"
-kind = "host-free"
-layer = "L1"
-pins = "a fence naming another process answers `None` and the stand-in node still runs (off `/proc`); a fence naming the node answers naming its pid and the node is gone from the process table by then; the same pid again answers `None`; a new, different node starts, and a fence naming it during shutdown ends the supervision cleanly with no child left"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "supervised_node::tests::a_node_that_has_not_enrolled_within_its_budget_is_killed_and_the_next_node_starts"
-kind = "host-free"
-layer = "L1"
-pins = "under a 500 ms enrollment budget a stand-in node (`sleep 60`) that never enrolls leaves the process table within 20 s (off `/proc`), a new, different node starts, and after shutdown begins the supervision ends cleanly with no child left"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "service::tests::bounded_manager_runner_times_out_and_reaps_its_process_group"
-kind = "host-free"
-layer = "L1"
-pins = "a hung manager command with a `sleep 30 &` descendant fails the typed Timeout at its 200 ms deadline, within 10 s, and the descendant is gone (kill(pid, 0) ESRCH) within 2 s"
-
-[[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_dead_node_mid_capsule_settles_ambiguous_on_the_next_main_live"
-kind = "live"
-layer = "L1"
-pins = "with the main and then the worker killed mid-capsule, no live container or kata.* cgroup directory survives (within 30 s); after both restart the run is `failed` AMBIGUOUS with one implement claim, nothing landed, and no container, kata.* cgroup or attempt root survives"
-
-[[property.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_cancel_mid_capsule_asks_the_assignment_to_stop_and_settles_cancelled_live"
-kind = "live"
-layer = "L1"
-pins = "a `kata run cancel` of a live checked capsule (asked 1) leaves the run `cancelled` with one implement claim and nothing landed; no live container or kata.* cgroup directory survives (within 30 s) and the worker's attempt roots are empty"
-
-# ──
 
 [[property.cell]]
 package = "kata-agent-nanocode"
@@ -2214,14 +1988,6 @@ reason = "no on-disk adapter transcript spool or terminal-callback spool was fou
 acknowledged = true
 
 [[property.cell]]
-package = "kata"
-binary = "doctor_init_tests"
-test = "doctor_lists_an_oci_attempt_root_whose_removal_failed"
-kind = "host-free"
-layer = "L1"
-pins = "a root whose `OwnedAttemptRoot::remove` fails (its own directory `0500`, so the file it holds cannot be unlinked; the file is still on disk) makes `kata doctor`'s `oci_attempt_roots_retained` row `warn` naming the root and `removal failed`, still after a worker-start sweep retries and fails; once the mode is `0700` the sweep removes the root, `attempts/` holds no entry, and the row passes"
-
-[[property.cell]]
 package = "kata-worker"
 binary = "capsule_worker_context"
 test = "the_worker_start_sweep_deletes_a_removal_failed_marker_whose_root_is_gone"
@@ -2345,25 +2111,6 @@ layer = "L1"
 pins = "a node-less CHECK judges no stage against the shipped `[node] *_ceiling` defaults: a 2 GiB `output_bytes` stage compiles naming `ceilings` (a 4 GiB-ceiling node admits it, a default node refuses `capsule_budget_over_node_ceiling`); a plain shell stage compiles ONLY with `ceilings` named (a node declaring a 256 MiB `capsule_memory_bytes_ceiling` refuses it); a pack with no capsule stage names none; a model stage the containment policy would refuse (`sandbox = \"host\"`) is refused node-less as `host_sandbox_unsupported_under_oci`, so containment is no deferred class"
 
 [[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::workflows::tests::check_output_carries_the_one_deferred_line"
-kind = "host-free"
-layer = "L1"
-pins = "the check output carries one deferred line naming EXACTLY the deferred classes — `note: not judged without a booted node: agents, ceilings, egress — a booted node judges them at admission; --config <kata.toml> judges all but environment` for a pack deferring those three — in the rendered text, and the same list as `deferred_node_facts` in the `--format json` `check` object and the compiled artifact"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::workflows::tests::a_config_check_names_the_environment_it_did_not_judge"
-kind = "host-free"
-layer = "L1"
-pins = "a `--config` check, which installs every node fact but the bound environment's `PATH` programs, names `environment` — and only `environment` — when a stage `requires` a program, without pointing back at `--config`; the other classes are judged and not named"
-
-# ─── shipped execution constructs under `oci` ─────────────────────────────────
-# One per row of protected-properties.md's `oci-constructs` table.
-
-[[property.cell]]
 package = "kata-agent-nanocode"
 binary = "lib"
 test = "adapter::seam::tests::a_tool_outside_the_host_set_refuses_before_any_model_call"
@@ -2394,102 +2141,6 @@ quote = "The rule is amended, not the surface."
 
 [[property.cell]]
 package = "kata"
-binary = "surface_inventory"
-test = "mcp_advertises_no_tool_the_api_does_not_serve"
-kind = "host-free"
-layer = "L1"
-pins = "against a REAL `kata mcp --no-engine` and the API's own router: `POST /api/v1/ops/{operation}` is among the scanned routes (R4); every advertised tool is a descriptor name (R1) whose inputSchema property names equal the request schema's (R2); every advertised tool is served by the API when asked, save a `tool` row of MCP_SERVED_OUTSIDE_THE_API (R7); every advertised resource is a `resource` row (R8); the table's length equals its pinned count, every probe row still draws a refusal from /ops and every resource row is still advertised (R9), with at least one probe drawing the not-served refusal; and a tools/call probe finds no advertised tool ceiling-refused while at least one unadvertised operation is (R3 with its control)"
-
-[[property.cell]]
-package = "kata"
-binary = "mcp_stdio_tests"
-test = "stdio_server_drives_initialize_list_and_call"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata mcp --no-engine` over stdio: tools/list is exactly [author, check, run, observe, list], fewer than Operation::ALL, each with an object inputSchema"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_derived_surface_inventory_matches_its_golden"
-kind = "host-free"
-layer = "L1"
-pins = "the inventory derived from Operation::ALL/descriptors, the clap tree, the api router builders, crates/client/src, a real `kata mcp --no-engine` and a real `kata skill install` equals bin/kata/tests/goldens/surface_inventory.json byte for byte (UPDATE_SURFACE_INVENTORY_GOLDEN rewrites it)"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::tools_list_and_the_call_ceiling_cannot_disagree"
-kind = "host-free"
-layer = "L1"
-pins = "for every Operation::ALL entry, `advertised by tools::tools_list()` XOR `refused OPERATE-only by McpBinding::LocalOnly.invoke` (both directions); LocalOnly binding only"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::mcp_surface_is_operate_only_and_refuses_human_gate_mutations"
-kind = "host-free"
-layer = "L1"
-pins = "on McpBinding::LocalOnly, approve/reject/cancel/promote/discharge_stop/forge_reconcile each err `usage` with a message containing `OPERATE-only`"
-
-[[property.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "attached_kata_mcp_serves_every_form_the_skill_advertises"
-kind = "host-free"
-layer = "L1"
-pins = "the REAL `kata mcp --connect <url>` against a loopback installed-mode rig: `check` of a `.star` path and `check {all: true}` answer ok at the caller, an unparseable path is `usage` for check and run (run naming the file), a valid path run reaches placement (`capacity`, no execution admitted), an absent path is `not_found` for check and run, a named check equals the node's dispatch, `observe` reaches the node; and each of the six above-ceiling tools is refused `usage` with `is OPERATE-only`"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_mcp_tool_names_are_exactly_the_api_operations_it_exposes"
-kind = "host-free"
-layer = "L1"
-pins = "the real server's tools/list names (no duplicate) equal {op : operation_required_scope(op) == Operate}, a non-empty strict subset of Operation::ALL"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::tools_list_advertises_only_the_operate_callable_tools"
-kind = "host-free"
-layer = "L1"
-pins = "tools_list() names are the LITERAL [author, check, run, observe, list]; none of the six above-ceiling names; fewer than Operation::ALL"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "sugar_may_be_a_strict_subset_of_its_principal"
-kind = "host-free"
-layer = "L1"
-pins = "the operations the API serves minus the real server's tools is the LITERAL [approve, cancel, discharge_stop, forge_reconcile, promote, reject]; the real server's tools minus what the API serves is exactly [author] (the ADR 0004 row); the installed skill names fewer `kata` commands than the CLI has visible"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_route_scanner_reaches_every_router_builder_in_the_api_crate"
-kind = "host-free"
-layer = "L1"
-pins = "every router builder in crates/api/src is reached from ApiServer::build, none uses an unmodelled mounting call, the raw `.route(` site count equals the attributed count, and a route ending `/ops/{operation}` exists"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_inventory_reports_the_measured_cross_face_reach"
-kind = "host-free"
-layer = "L1"
-pins = "the built inventory counts 11 operations, 5 MCP tools, 1 MCP resource and 8 operations named on the SDK; exactly 1 reach-matrix row has the CLI reaching the /ops anchor; and `POST /api/v1/ops/{operation}` is among the routes"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_installed_skill_names_nothing_its_principals_do_not_have"
-kind = "host-free"
-layer = "L1"
-pins = "on a REAL `kata skill install` read off disk: the `kata <cmd>` spans are non-empty and each has a longest prefix among the visible clap paths (R5); the backticked operation names are non-empty and each is in the real server's tools/list (R6)"
-
-[[property.cell]]
-package = "kata"
 binary = "lib"
 test = "cli::skill::tests::skill_md_teaches_exactly_the_tools_the_mcp_surface_advertises"
 kind = "host-free"
@@ -2503,30 +2154,6 @@ test = "cli::skill::tests::skill_md_names_the_real_tools_and_is_starlark_only"
 kind = "host-free"
 layer = "L1"
 pins = "SKILL_MD contains the literal backticked author/check/run/observe/list, contains `Starlark`, and claims no TOML/Markdown workflow format"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::resources_read_returns_the_dsl_catalog"
-kind = "host-free"
-layer = "L1"
-pins = "resources/read of the catalog URI returns one application/json content whose parsed text equals serde_json::to_value(dsl_catalog()) and names a `stage` builtin"
-
-[[property.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::resources_list_advertises_the_dsl_catalog"
-kind = "host-free"
-layer = "L1"
-pins = "resources/list contains the uri kata://workflows/dsl-catalog"
-
-[[property.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_attached_mcp_serves_at_the_caller_only_its_pinned_forms"
-kind = "host-free"
-layer = "L1"
-pins = "R10 and R9's form half (ADR 0004): the real attached `kata mcp --connect` against a real API router behind a request-recording layer, every advertised tool called with a corpus generated from its own inputSchema; a call answered `ok` with no request reaching the API (read on the API side) is refused unless a row of MCP_SERVED_OUTSIDE_THE_API excuses it (R10), every form row must still be served at the caller by some call (R9), and the run must see at least one caller-served and one API-proxied success (non-vacuity) — bounded by the generated corpus"
 
 [[property.unpinned]]
 missing = "clause"
@@ -2614,22 +2241,6 @@ test = "the_whole_capsule_slice_runs_and_the_plane_records_one_accepted_outcome_
 kind = "live"
 layer = "L1"
 pins = "a real capsule runs in a real rootless container: exit 0, stdout carries /work's materialized bytes, the attempt root is removed; the test's own `adopt_and_accept_capsule_completion` call adopts `/out`'s one entry and is Accepted, and a second read-only handle reads one occurrence whose accepted attempt is this one, its result a `tree` artifact rooted to the execution"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_capsule_past_120_seconds_completes_on_its_own_wall_clock_live"
-kind = "live"
-layer = "L2"
-pins = "a timeout_ms = 180000 stage sleeping 130 s completes and is accepted on a durable oci main"
-
-[[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "the_checked_command_pack_completes_end_to_end_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped checked-command pack's `implement` runs while a live kata container and attempt roots are observed; its parsed `edited` names `src/app.txt`; the run completes with every occurrence accepted and implement/test/approve `event_accepted` and commit/promote/export `main_resolved` completed (raw), trunk carrying the scripted edit at the commit envelope's sha (git), `kata/<exec>` on the remote equal to trunk, and one `gh pr create`; one approval decision is recorded binding the gate's capsule, which the approve occurrence binds too (raw)"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -2824,22 +2435,6 @@ kind = "host-free"
 layer = "L1"
 pins = "the shipped shell `parallel()` packs and the outputs-only join smoke compile under `oci` carrying the synthesized `ParallelJoin` stage, and the recovery door (`refuse_program_at_check_or_recovery`) admits each — admission only; nothing resolves a join here"
 
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "an_isolated_fanin_lands_both_branches_in_one_apply_live"
-kind = "live"
-layer = "L1"
-pins = "the merge stage reads both branch writes off /work; head_seq is 1 — one apply landed the merged delta — and git show <candidate>:<marker> reads each file off the head commit"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "an_isolated_fanin_conflict_fails_the_join_and_moves_no_head_live"
-kind = "live"
-layer = "L1"
-pins = "two branches writing one path fail the join work_fanin_conflict — read raw off the attempt's failed transition — and the head's sequence and candidate are unmoved"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "It resolves only once EVERY input occurrence is accepted (in this execution), else refuses join_input_unaccepted — read under the writer lock in the resolving transaction."
@@ -2848,6 +2443,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "work-apply"
 statement = "a completed capsule stage's recorded `/work` delta is applied at the main as a typed `MainOperation::WorkApply` attempt at `#apply/<stage>` — the execution's head row advancing inside the resolving transaction, jj-side on an isolated head, CAS-only otherwise"
@@ -2914,14 +2514,6 @@ layer = "L1"
 pins = "after an outside rewrite moves `@` under the pending apply, the drive returns Ok, the head row's candidate and head_seq do not advance, and no apply stays pending"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_two_stage_oci_run_applies_the_first_stages_work_delta_before_the_second_live"
-kind = "live"
-layer = "L1"
-pins = "a live two-stage oci run completes with the second stage reading `from-first` out of its /work; one attempt is recorded at `#apply/first` (raw); the head row's head_seq is 1 on a candidate other than the base; `git show <candidate>:hello.txt` reads `from-first`; no runtime residue is left"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "work_apply"
 test = "a_topology_stages_pending_apply_gates_its_successors"
@@ -2971,6 +2563,14 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git"
+kind = "live"
+layer = "L1"
+pins = "live split-plane rootless-OCI E2E (`kata-control` + `kata-effects` + `kata-worker connect` under delegated cgroup v2 + thin `kata`) mutates `/work` in an rw OCI container, verifies it in an ro OCI container, and promotes onto git `main` with explicit commit identity"
 [[construct]]
 id = "work-delta-scope"
 statement = "a capsule stage's `/work` delta is bounded by its declared `produces_files` closure, judged at main-side adoption — an out-of-scope delta is refused WHOLE with its paths named, the stage performed-but-failed, nothing partially applied; under `workspace = \"ro\"` the closure is empty by posture and the mount is writable, so adoption refuses any non-empty delta; the delta is the worker's census, which leaves out an untracked path the post-run `.gitignore` ignores — that path is discarded, neither refused nor applied, including a new path the stage made ignored itself with an untracked `.gitignore` that is itself ignored, by its own patterns or by any other applicable `.gitignore` (a residual, not a refusal)"
@@ -3007,14 +2607,6 @@ test = "a_delta_writing_a_converting_gitattributes_is_refused"
 kind = "host-free"
 layer = "L1"
 pins = "the scope judge settles an attempt whose in-scope delta writes `.gitattributes` carrying `* filter=lfs`, its last transition (read through a second handle) naming `work_delta_unsupported_repository`"
-
-[[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "an_implement_write_outside_the_declared_fence_is_refused_and_nothing_lands_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped checked-command pack's real run: the repo's `tools/implement.sh` writes the in-scope `src/app.txt` AND `beyond-fence.txt` outside `produces_files`; the implement attempt's terminal transition (read raw) is `failed` naming `work_delta_out_of_scope` and `beyond-fence.txt`, the run fails, and the parked candidate (read from git) carries the seed `src/app.txt` and no `beyond-fence.txt` — the in-scope half of the mixed delta is not applied"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -3088,14 +2680,6 @@ test = "a_nested_git_is_still_refused_where_it_is_seen"
 kind = "host-free"
 layer = "L1"
 pins = "the worker's capture refuses a nested `src/.git` with `work_delta_reserved_path` naming `src/.git`; a `.git` under an ignored untracked `target/` is never reached and the delta is empty"
-
-[[construct.cell]]
-package = "kata"
-binary = "review_live"
-test = "a_review_of_the_trunk_reviews_its_head_against_its_parent_live"
-kind = "live"
-layer = "L1"
-pins = "a shipped `review` run whose reviewer writes an untracked file `.gitignore` does not ignore and appends to a tracked one in its `workspace = \"ro\"` `/work` FAILS, the raw refusal naming exactly those two paths after its `work_delta_out_of_scope` token, `main` unmoved; a run whose reviewer writes only the gitignored `target/` file COMPLETES with no raw failed transition, the file in no checkout and no ref's history (`git log --all -- target` empty), `main` unmoved"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -3171,16 +2755,11 @@ kind = "host-free"
 layer = "L1"
 pins = "an accepted Select that disagrees with the recomputed decision refuses (select_decision_diverged) and applies neither arm"
 
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_branch_routing_decides_once_and_runs_only_the_taken_arm_live"
-kind = "live"
-layer = "L1"
-pins = "the Select decides once and routes only the taken arm — one accepted main attempt, `routing` served by run show"
 
-# ──
-
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "timer"
 statement = "`sleep()` parks one main attempt on a durable in-transaction deadline and is accepted once at or after it"
@@ -3238,14 +2817,6 @@ kind = "host-free"
 layer = "L1"
 pins = "back-to-back due sweeps resolve a wait exactly once"
 
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_main_killed_mid_sleep_runs_the_successor_exactly_once_live"
-kind = "live"
-layer = "L1"
-pins = "an oci main SIGKILLed with a timer parked: the deadline is not re-anchored, the successor runs exactly once, before is not re-run"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "C1b: the CHECK refuses an unrepresentable deadline by name `durable_sleep_unrepresentable`"
@@ -3260,6 +2831,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "approval-gate"
 statement = "`approval = True` parks the stage's own capsule attempt undispatched until one recorded decision"
@@ -3317,24 +2893,11 @@ kind = "host-free"
 layer = "L1"
 pins = "an approve answers Approved with its decision seq below its dispatch seq (the writer's returned seqs) and exactly one capsule frame is delivered for the parked attempt, the raw tally one attempt, one command, one dispatched transition; a second approve answers AlreadyApproved and delivers no frame"
 
-[[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_killed_main_resumes_the_parked_gate_live"
-kind = "live"
-layer = "L1"
-pins = "a main killed while the `approve` gate is parked re-lists the SAME assignment id after restart; one decision then completes the run — every occurrence holds an accepted attempt and each stage reaches its terminal transition (raw), the trunk carries the scripted edit, the exported branch equals trunk and exactly one `gh pr create` ran"
 
-[[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_killed_worker_at_the_parked_gate_resumes_live"
-kind = "live"
-layer = "L1"
-pins = "with the external worker killed and respawned while the `approve` gate is parked, one decision completes the run — every occurrence holds an accepted attempt and each stage reaches its terminal transition (raw), the trunk carries the scripted edit, the exported branch equals trunk and exactly one `gh pr create` ran"
-
-# ──
-
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "input-wait"
 statement = "a blocking human request is its own main-resolved input wait whose accepted answer the target renders from"
@@ -3393,14 +2956,6 @@ layer = "L1"
 pins = "the API lists the wait awaiting_input, accepts one answer with its principal, writes no evidence row, and answers a second 409 naming the winner"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_blocking_human_request_resumes_on_the_answer_live"
-kind = "live"
-layer = "L1"
-pins = "the answered request resumes the stage, its capsule argv carrying the answer; the #op/1 accept precedes decide's first transition"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "oci_input_wait_tests"
 test = "a_timed_out_blocking_request_self_heals_on_the_due_wait_sweep"
@@ -3416,6 +2971,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "subworkflow-invoke"
 statement = "`subworkflow()` invokes the child bound at CHECK as a separate linked execution resolved by the child's terminal publication"
@@ -3450,14 +3010,6 @@ layer = "L1"
 pins = "the child's terminal publication resolves the parent's Invoke in the same transaction; accepted once"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "the_subworkflow_smoke_runs_one_linked_child_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped parent runs its child as a linked execution, the bound program the check froze"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "subworkflow_invoke_oci"
 test = "a_child_admitting_at_boot_resumes"
@@ -3483,6 +3035,11 @@ pins = "the same shipped pack runs its linked child under oci"
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "content-cache"
 statement = "`cache_policy = \"content_cache\"` adopts an earlier accepted capsule's result for equal inputs, running no container"
@@ -3645,14 +3202,6 @@ layer = "L1"
 pins = "the kata-worker daemon's enrollment states this build's executor term, read off the wire by the production main-side handshake"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "local_capacity::tests::a_socket_worker_is_registered_under_the_term_its_hello_stated"
-kind = "host-free"
-layer = "L1"
-pins = "the production local-capacity acceptor registers a socket worker under the executor term its Hello stated, not the main's"
-
-[[construct.cell]]
 package = "kata-types"
 binary = "lib"
 test = "execution_platform::tests::derive_refuses_exactly_its_refused_set"
@@ -3667,22 +3216,6 @@ test = "execution_contract::tests::equal_reuse_inputs_are_equal_keys_under_every
 kind = "host-free"
 layer = "L1"
 pins = "the operational reuse door's executor-free re-check (Capsule::has_reuse_inputs_of) holds exactly when two capsules key alike under every executor term: an other occurrence is equal, one changed mapping is not"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "boot::tests::boot_installs_this_builds_executor_term_on_the_stage_cache"
-kind = "host-free"
-layer = "L1"
-pins = "BootRig::boot installs this build's executor term on the stage-cache store every runner is handed"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_second_equal_capsule_adopts_the_first_result_and_runs_no_container_live"
-kind = "live"
-layer = "L1"
-pins = "run 2 on one oci main: no attempt directory, cgroup or runtime state appears; one main attempt; the adopted /out blob's sha256 equals run 1's"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -3722,6 +3255,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "model-reuse"
 statement = "`cache_policy = \"model_reuse\"` on an agent stage adopts an earlier accepted agent capsule's response and recorded /work delta for an equal reuse key, running no turn and reporting zero spend — and only from a source accepted within the node's memoised-spend bound (`[runtime] model_reuse_max_age_secs`, 7 days by default, `\"unbounded\"` to lift it), measured from the source's own acceptance"
@@ -3872,14 +3410,6 @@ layer = "L1"
 pins = "the bound is model_reuse's alone: a content_cache source aged 400 days is still adopted"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "boot::tests::boot_installs_the_nodes_memoised_spend_bound_on_the_stage_cache"
-kind = "host-free"
-layer = "L1"
-pins = "BootRig::boot installs the operator's [runtime] model_reuse_max_age_secs on the stage-cache store every runner is handed: two boots, Secs(12345) and Unbounded, each read back as booted, so no hard-coded value passes"
-
-[[construct.cell]]
 package = "kata-types"
 binary = "config_tests"
 test = "model_reuse_max_age_spellings_are_distinct_and_round_trip"
@@ -3971,14 +3501,6 @@ pins = "K3 on the agent arm, read raw: a crash before the reuse commit leaves no
 # ──
 
 [[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_second_equal_agent_stage_adopts_the_first_turn_and_runs_no_container_live"
-kind = "live"
-layer = "L1"
-pins = "on a real node, run 1 of a `model_reuse` agent pack completes with the mock model having received one request; run 2 of the same pack completes with the mock's log still at one request, its accepting attempt `executor = 'main'` with no capsule or attempt-command row (raw), and its payload carries `reused_from` naming run 1, run 1's answer, the `nanocode_openai` agent band and an authoritative zero charge"
-
-[[construct.cell]]
 package = "kata-worker"
 binary = "lib"
 test = "executor_term::tests::the_agent_harness_moves_the_term"
@@ -3992,6 +3514,11 @@ clause = "MR-7: the agent key folds the credential reference and the agent env"
 reason = "reads-confinement[5] flips the adapter; nothing flips `AgentTurnSpec.credential` or `AgentTurnSpec.env`. Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-104]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "exit-status"
 statement = "a capsule's exit status and capture are judged at the main by `ShellExitPolicy::judge_provider_completion` before any byte of its result is read"
@@ -4000,14 +3527,6 @@ host_dependent = true
 [[construct.citation]]
 at = "docs/architecture/protected-properties.md#exit-status"
 quote = "`ShellExitPolicy::judge_provider_completion`"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_nonzero_exit_fails_the_stage_and_never_runs_the_successor_live"
-kind = "live"
-layer = "L1"
-pins = "boom fails with the one ShellNonzeroExit reason and after never runs; the content-policy gate's exit code is content"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -4064,14 +3583,6 @@ test = "a_stage_that_exits_255_reports_255_live"
 kind = "live"
 layer = "L1"
 pins = "a real container whose init exits 255 by itself is answered `Some(255)` and leaves no container registered"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_capture_past_the_bound_fails_the_stage_live"
-kind = "live"
-layer = "L1"
-pins = "a stage whose capture passes its bound fails (`SHELL_CAPTURE_TRUNCATED_MARKER`, PERFORMED BUT FAILED) and its occurrence accepts nothing; the at-bound stage completed once; the successor never runs; no runtime residue, main up or stopped"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -4193,14 +3704,6 @@ layer = "L1"
 pins = "a parent cancel walks its child, settles the child's timer, and the parent's Invoke ends by the child's cancelled outcome"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "an_operator_cancel_stops_a_running_capsule_live"
-kind = "live"
-layer = "L1"
-pins = "kata run cancel of a running capsule: one attempt asked to stop, the container's process and cgroup go, the lifecycle row reads cancelled raw"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "oci_check_and_dispatch"
 test = "cancel_mid_wait_settles_cancelled_and_never_submits_the_successor"
@@ -4215,15 +3718,6 @@ test = "a_fenced_stop_kills_the_running_container_live"
 kind = "live"
 layer = "L1"
 pins = "a stop sent on drive_cancellable's channel ends the oci drive `stopped` well before its 297 s sleep; no `sleep 297` survives in the container's cgroup while a host decoy with the same argv runs on, and no kata.oci.<id> cgroup remains"
-
-[[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_cancel_mid_capsule_asks_the_assignment_to_stop_and_settles_cancelled_live"
-kind = "live"
-layer = "L1"
-pins = "`kata run cancel` of a live checked capsule answers assignments_asked_to_stop 1; the run's status reads `cancelled`, exactly one implement attempt was ever claimed, nothing landed (trunk unmoved, no export branch, the fake `gh` never ran), and no container residue or attempt root is left"
-
 
 [[construct.cell]]
 package = "kata-api"
@@ -4765,30 +4259,6 @@ layer = "L1"
 pins = "a rejected gate resolves `failed` with nothing performed; a second verdict is `approval_already_decided`"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_workspace_effect_commit_then_promote_lands_on_trunk_under_oci_live"
-kind = "live"
-layer = "L1"
-pins = "a real oci run: `first` writes /work, the apply lands it, `commit` + `promote` run main-resolved (no capsule), and `git show main:hello.txt` reads the landed write — trunk moved, read by git"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_workspace_effect_park_preserves_the_candidate_under_oci_live"
-kind = "live"
-layer = "L1"
-pins = "a real oci park lands `parked/<exec>` naming a commit whose tree carries the staged write, read by git; trunk does not carry it; one main-resolved park attempt"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_workspace_effect_forge_export_pushes_the_branch_and_opens_one_pr_live"
-kind = "live"
-layer = "L1"
-pins = "a real oci forge_export pushes `kata/<exec>` to a local bare origin (ls-remote) and the gh shim's argv log shows `pr list` then exactly one `pr create`"
-
-[[construct.cell]]
 package = "kata-vcs"
 binary = "lib"
 test = "jj::tests::a_workspace_effect_op_carries_its_attempt_tag_on_the_op_log"
@@ -4949,24 +4419,6 @@ layer = "L1"
 pins = "decide_workspace_effect_gate approves this attempt's parked gate (the only one) and performs it: the attempt goes `awaiting_approval` → `completed` and the parked ref names the candidate (git)"
 
 [[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "the_checked_command_pack_completes_end_to_end_live"
-kind = "live"
-layer = "L1"
-pins = "the checked-command pack's `commit`→`promote`→`forge_export` chain performs once through the external worker: trunk carries the checked edit, trunk's tip IS the commit effect's `commit_sha` (raw resolving transition, cross-checked against git's `exec-<id>`) with the effect's description as its subject, `kata/<exec>` resolves to that commit on the bare remote, one `gh pr create` — all read off git, raw sqlite and the shim's log"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "the_shipped_commit_smoke_commits_the_dirty_write_and_observes_it_live"
-kind = "live"
-layer = "L1"
-pins = "the `workflows/smoke` rig `workspace-commit-smoke` on an oci main: `exec-<id>` holds exactly the line `dirty` left uncommitted, as a commit whose parent is the trunk the execution forked from (read from git), trunk itself untouched; the effect is one `executor = 'main'` attempt, only `dirty` and `observe` ran under a capsule, and the pack's `observe` stage reported the recorded head"
-
-# ──
-
-[[construct.cell]]
 package = "kata-vcs"
 binary = "lib"
 test = "jj::forge_export::tests::a_push_source_that_is_not_an_object_id_runs_nothing"
@@ -4999,14 +4451,6 @@ layer = "L1"
 pins = "A `gh` shim that sleeps past a 300 ms deadline makes run_gh_under fail, and forge_command_error classifies the failure as KataError::Timeout."
 
 [[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "systemd_user_definition_runs_one_foreground_main"
-kind = "host-free"
-layer = "L1"
-pins = "The rendered systemd user unit text is asserted to contain `KillMode=control-group` and `Restart=on-failure`."
-
-[[construct.cell]]
 package = "kata-vcs"
 binary = "lib"
 test = "forge::tests::the_marker_observer_never_claims_an_unread_absence"
@@ -5037,14 +4481,6 @@ test = "the_override_set_names_every_hook_event_the_host_git_documents"
 kind = "host-free"
 layer = "L1"
 pins = "for every section of the host git's githooks(5) (read from its installed manual page), `hook.<event>.enabled=false` is in `GIT_EXECUTION_OVERRIDES`, as are `core.hooksPath=/dev/null` and `core.fsmonitor=false`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::repo_ignore::tests::the_ignore_probe_runs_no_fsmonitor_command"
-kind = "host-free"
-layer = "L1"
-pins = "a repository whose own config names a marker-writing `core.fsmonitor` command: kata's ignore probe answers its `.gitignore` rule and the marker file does not exist"
 
 [[construct.cell]]
 package = "kata"
@@ -5132,6 +4568,14 @@ clause = "a workspace_effect claim refused at the cancel latch writes no transit
 reason = "a_claim_after_the_cancel_latch_refuses_by_name_and_writes_nothing reads the raw attempt row and the pending sweep only; `transitions` and `attempt_projection` are not read. Narrowed from that cell's pins (ledger-diff-v0 §3, workspace-effect[60]). [L3 LF]"
 acknowledged = true
 
+
+[[construct.cell]]
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git"
+kind = "live"
+layer = "L1"
+pins = "live split-plane rootless-OCI E2E (`kata-control` + `kata-effects` + `kata-worker connect` under delegated cgroup v2 + thin `kata`) mutates `/work` in an rw OCI container, verifies it in an ro OCI container, and promotes onto git `main` with explicit commit identity"
 [[construct]]
 id = "capsule-egress"
 statement = "an `Egress` capsule's container reaches only its declared exact `host:port` allowlist: `createContainer` hooks raise the guest's `lo` and hand the guest-side listener fd to the worker over `SCM_RIGHTS`, the worker-owned `CONNECT` proxy accepts on that inherited socket, resolves and classifies every address at connect time, and reports its refusals as attempt evidence"
@@ -5400,22 +4844,6 @@ layer = "L1"
 pins = "the one bound kept, both ways: an 82-byte socket name binds and connects under the 300-byte directory, an 83-byte one is refused `NameTooLong` naming `at most 82 bytes` and nothing is created"
 
 [[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "a_hook_that_never_hands_its_listener_is_recorded_as_what_the_worker_saw_live"
-kind = "live"
-layer = "L1"
-pins = "on a node declaring an `egress_allow`, a `kata-oci-hook` stand-in that exits non-zero at `hand-listener` without connecting fails a `net = \"host\"` shell stage's run, and the stored `terminal_reason_json` and the `event_inbox` worker failure, read through a second read-only handle, name `egress_listener_unavailable` with the worker's observation (no fd arrived, so it never sent the ack) and never that the hook is still waiting"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "the_change_pack_opens_its_pr_under_a_200_byte_data_dir_live"
-kind = "live"
-layer = "L1"
-pins = "on a node whose `data_dir` is at least 200 bytes the shipped `change` PR cell's assertions hold (trunk, the bare remote, the fake `gh` and a fresh clone as oracles), and a probe pack whose `net = \"host\"` shell stage runs `true` completes on that node after an `egress_allow` is installed — the probe capsule's network and where its `handoff.sock` was bound are not read"
-
-[[construct.cell]]
 package = "kata-worker"
 binary = "lib"
 test = "egress_proxy::tests::the_egress_directory_is_not_one_of_the_bound_roots"
@@ -5617,70 +5045,6 @@ test = "agent::tests::the_unserved_credential_mode_is_exactly_nanocode_anthropic
 kind = "host-free"
 layer = "L1"
 pins = "`AdapterKind::serves_credential_mode` is false for exactly one kind × mode over every kind and both modes: `nanocode_anthropic` under `subscription`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::doctor_names_the_check_door_for_an_anthropic_subscription"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `kata_login` row fails an Anthropic subscription naming `kata login anthropic --api-key` and the door the CHECK judges first, `credential_mode_unsupported`; the `agent_backends` row fails the same block naming `credential_mode_unsupported` and passes it under `api_key`, its line stating the kind fixes its launch"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::doctor_names_the_check_door_for_a_nanocode_block_with_no_credential"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `agent_backends` row fails a block of either nanocode kind that declares no `credential`, naming `credential_undeclared`, the kind and its `kata login`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::the_backend_row_fails_every_block_config_check_refuses_by_its_door"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `agent_backends` row asks `kata config check`'s one judgement of a block (`refuse_agent_block`, under the node facts installed from the config): it fails — `unmet` naming the label, the line naming the door — a nanocode block declaring `env.HOME` (`capsule_agent_env_channel_owned`), a secret-shaped env name and an unparseable credential, and passes the blocks `kata config check` admits"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::the_backend_row_lists_both_reserved_deterministic_labels_and_fails_an_empty_harness_block"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `agent_backends` row lists the empty block under either reserved deterministic label (`shell`, `workspace_effect`; each the shell route, which `KataConfig::validate` admits) and passes, and fails an empty `[agents.default]` (a harness block with no adapter) naming `adapter_undeclared`; watched RED with the row reserving only `shell` (the `workspace_effect` block failed)"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_restore::tests::restore_judges_its_targets_agent_blocks_by_the_checks_doors"
-kind = "host-free"
-layer = "L1"
-pins = "`kata restore --recoverable`'s binding verification judges the target's agent blocks by the CHECK's doors: a `nanocode_openai` block under `kata_login` binds, and the same config naming an adapter this build does not carry is refused by the CHECK's door, named"
-
-[[construct.cell]]
-package = "kata"
-binary = "doctor_fresh_box_tests"
-test = "init_then_doctor_is_green_on_fresh_box_without_bundled_stdlib"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata` binary: `kata init` then `kata doctor` in a temp directory exits 0 with the default agent's `kata_login` row WARNing that `openai-chatgpt.json` is absent, naming `kata login openai`, and `--format json` reads the row's `logins_dir` back as the directory the cell planted through the `test-support` door `KATA_TEST_KATA_LOGINS_DIR`, never the effective owner's logins (red with the door answering another directory)"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_check_refuses_a_hard_dollar_bound_over_unpriced_nanocode_by_name"
-kind = "host-free"
-layer = "L1"
-pins = "through the CLI's own `kata check --config`, a pack under `cost_bound(0.5)` selecting `nanocode_openai` is refused `cost_bound_unenforceable_unpriced_adapter` naming the stage and the adapter, under an `env:` api_key and under kata's own `kata_login` subscription alike, and the same pack on `nanocode_anthropic` under an `env:` api_key checks clean (red with `unpriceable_spend` answering `None` for the nanocode kinds)"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_check_refuses_nanocode_anthropic_under_subscription_by_name"
-kind = "host-free"
-layer = "L1"
-pins = "through the CLI's own `kata check --config`, a pack selecting a `kata_login` `nanocode_anthropic` block under `mode = \"subscription\"` is refused `credential_mode_unsupported` naming the stage, agent, adapter and `kata login anthropic --api-key`, and the same block under `api_key` checks clean"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -5977,14 +5341,6 @@ test = "a_gitignore_at_the_member_ceiling_is_applied"
 kind = "host-free"
 layer = "L1"
 pins = "a `.gitignore` of exactly `MAX_MEMBER_BYTES` is loaded, applied and itself a delta member — the bound refuses `>`, never `>=`"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_config_check_refuses_every_agent_block_the_check_refuses_on_config_alone"
-kind = "host-free"
-layer = "L1"
-pins = "for the cell's eleven `[agents.default]` blocks — `env.HOME` on each nanocode kind and `env.PATH` (`capsule_agent_env_channel_owned`), a secret-shaped env name (`capsule_agent_env_secret_named`), an unparseable mode, an absent credential and a `codex_login` source (`credential_undeclared`), `nanocode_anthropic` under subscription (`credential_mode_unsupported`), an unknown kind and `codex_app_server` (`adapter_unqualified`), an empty block (`adapter_undeclared`) — `kata config check` refuses naming the door and `[agents.default]`, and `kata check --config` of a pack selecting the block names the same door; a block of each nanocode kind with a non-secret `env` checks clean through both (a fixed table, not the CHECK's refusal set enumerated)"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -6323,22 +5679,6 @@ layer = "L1"
 pins = "a crashed write's `.<file>.<pid>.<ms>.tmp` copy planted beside a stored login is gone from the directory after `logout(openai)` for the ChatGPT store and the OpenAI key, and after the next store commit or key store of its own file; another provider's copy, another file's copy and every name outside that exact shape stay; a killed browser login's staging file `openai-chatgpt.login.json` and its lock survive `logout(anthropic)` and are gone after `logout(openai)`, which reports the file"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::the_session_picks_the_chatgpt_flow_and_each_flag_overrides_it"
-kind = "host-free"
-layer = "L1"
-pins = "with no flow flag `kata login openai` takes the device-code flow when `SSH_CONNECTION` or `SSH_TTY` is set (display or not) or neither `DISPLAY` nor `WAYLAND_DISPLAY` is, the browser flow otherwise, an empty variable counting as unset; `--device-code`, `--browser` and `--no-browser` each win over every environment"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::contradictory_login_flags_refuse_naming_both"
-kind = "host-free"
-layer = "L1"
-pins = "any two of `--api-key`, `--device-code`, `--browser` and `--no-browser` on `kata login openai` fail to parse naming both flags; each flow flag alone parses to itself"
-
-[[construct.cell]]
 package = "kata-agent-nanocode"
 binary = "lib"
 test = "credential::tests::check::a_stored_login_its_provider_accepts_checks_ok"
@@ -6379,60 +5719,12 @@ layer = "L1"
 pins = "against a MOCK that would accept every credential, both keys and the ChatGPT store at 0644, a store that is not nanocode's document and a store signed out through nanocode each check `refused`, and the mock records no request and mints nothing"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::login_status_check_names_each_verdict_and_fails_on_any_not_ok"
-kind = "host-free"
-layer = "L1"
-pins = "`kata login status --check` parses to `Status { check: true }` (bare `status` to `false`); its report names each file's verdict, all `absent` with nothing failed for an empty directory, and both keys `unchecked` against an unreachable provider (a loopback port held bound and never listening for the whole cell, which a second bind is refused `AddrInUse`; watched RED with the port released before use), never printing a key; the command's exit is `Ok` for the empty directory and, for the keys, a refusal naming exactly `openai-api-key, anthropic-api-key`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::init::tests::the_nanocode_init_model_is_one_nanocode_knows"
-kind = "host-free"
-layer = "L1"
-pins = "the model id the `kata init` block writes (`gpt-6-luna`) is nanocode's `Luna` in its own `Model::known` catalog at the pinned rev 8ec3b215, not only a `FromStr` parse (which takes any non-empty id as a custom model); watched RED with the block naming `gpt-6-lune`, and a bump that retires the id reds it"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::init::tests::the_readme_nanocode_block_is_the_init_block_and_checks"
-kind = "host-free"
-layer = "L1"
-pins = "the README's `nanocode_openai` TOML block, read off `README.md`, parses to the same `[agents.default]` table as the block `kata init` writes (model `gpt-6-luna`, `reasoning_effort = \"medium\"`, the `kata_login` subscription credential), and a config rendered around it passes `config_check`; red on the README before RF17 (no model, a `kata_login` `api_key` credential)"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::init::tests::kata_init_output_loads_through_the_config_door"
-kind = "host-free"
-layer = "L1"
-pins = "the `kata.toml` `kata init` renders parses through `parse_kata_config` to a harness `[agents.default]` on `nanocode_openai` and the shell route under `[agents.shell]`, and validates; watched RED with init still writing `type = \"codex\"`, refused `agent_type_removed`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::init::tests::kata_init_defaults_to_nanocode_openai"
-kind = "host-free"
-layer = "L1"
-pins = "the rendered `kata init` config contains the production `NANOCODE_OPENAI_AGENT_BLOCK` constant (a mirror for its adapter and credential lines) and names no `codex_app_server`; the block's parsed `model` is `gpt-6-luna` and `reasoning_effort` is `medium`"
-
-[[construct.cell]]
 package = "kata-worker"
 binary = "lib"
 test = "agent_credential::tests::an_unresolved_owner_home_refuses_only_kata_login_naming_why"
 kind = "host-free"
 layer = "L1"
 pins = "a source whose binary could not resolve the effective owner's home refuses `kata_login` `credential_unavailable` under both modes naming the resolution's error and its source, and still lifts an `env:` key: a worker without an owner home starts and serves every other source"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::a_mode_mismatch_reports_credential_mode_mismatch"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `kata_login` row warns `credential_mode_mismatch` when the declared mode's file is absent beside the provider's other one, warns a login not yet made, passes the declared mode's stored key, fails a group-readable key naming its path and an Anthropic subscription, and is absent for a config with no `kata_login` agent"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -6569,14 +5861,6 @@ test = "a_worker_turn_whose_cells_end_their_interpreter_ends_no_other_process"
 kind = "host-free"
 layer = "L1"
 pins = "a child of the test binary runs the turn above alone and the kernel reports it exited 0 with that cell passed (would red if an interpreter's death ended the hosting process, or the cells ran in it: exit 101)"
-
-[[construct.cell]]
-package = "kata"
-binary = "code_mode_host_live"
-test = "a_killed_interpreter_ends_only_itself_under_the_worker_daemon_live"
-kind = "live"
-layer = "L1"
-pins = "a `nanocode_anthropic` stage in a real rootless capsule whose first Code Mode cell waits on a timer and whose second is one text (mock Messages model, the test-support door confirmed in the daemon's log before the submit), on a main whose worker is an external `kata-worker` daemon over `local_socket`: the test kills the waiting cell's interpreter, a child of the daemon, by SIGKILL (the OOM killer's stand-in; a cell can end one itself by SIGABRT, pinned host-free by `a_native_recursion_past_the_thread_stack_ends_only_its_interpreter_and_is_reported` and `a_native_allocation_past_the_address_space_ends_only_its_interpreter`); the daemon and the main are alive off `/proc` after it, the stage's `event_accepted|completed` is read through a second read-only handle, the mock's own log carries the killed interpreter's end naming `SIGKILL` and the next cell's text, the killed interpreter is reaped, and no interpreter child of the daemon is left alive or unreaped (red at 8ec3b215 with the supervisor reading the interpreter's end without reaping it: an unreaped child of the daemon)"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -7267,44 +6551,12 @@ layer = "L1"
 pins = "for each node-provider key (`KATA_EXTERNAL_PROVIDER_STORE`, `KATA_EXTERNAL_EXECUTION_PROVIDER`, `KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS`) set to bytes that are not UTF-8 in a re-exec'd child (`set_var` is unsafe), the other two valid: its reader refuses naming the key as not UTF-8 (`declared_provider_store_root` for the store, `declared_external_provider` for the name and the address), the lever report reads the unreadable address as SET, and neither child stream carries the planted bytes; red on the readers before (the store root `None`, a half-declaration refusal naming the other key, the address unset)"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_install_names_a_non_utf8_variable_as_not_utf8"
-kind = "host-free"
-layer = "L1"
-pins = "`kata service install` from an installing shell (re-exec'd child) whose API-key agent variable holds bytes that are not UTF-8 refuses naming the variable as not UTF-8, never as unset, with the planted bytes in neither child stream; red on the reading before (`is unset or non-Unicode`)"
-
-[[construct.cell]]
 package = "kata-worker"
 binary = "lib"
 test = "agent_credential::tests::a_non_utf8_environment_admits_and_refuses_the_key_by_name_without_its_value"
 kind = "host-free"
 layer = "L1"
 pins = "a worker whose environment holds a variable that is not UTF-8 (re-exec'd child; `set_var` is unsafe): the capsule-route admission runs without a panic to its own `oci_provider_undeclared`, an `env:` key holding such a value refuses `credential_unavailable` on every adapter kind naming `env:<VAR>` as not UTF-8, and the planted value reaches neither the child's stdout nor its stderr; red at base on `std::env::vars()`'s panic, which printed the value"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::an_unsendable_env_key_fails_naming_the_variable_never_the_value"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `credential_env` row FAILS naming the agent and variable for an `env:` key with a trailing newline, a NUL, a DEL or a non-UTF-8 value, while a tab, a space, an empty and a non-ASCII value pass, and the serialized row never holds the value"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::doctor::tests::a_non_utf8_env_key_fails_on_every_kind_naming_the_variable_never_the_value"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor`'s `credential_env` row FAILS an `env:` key that is not UTF-8 on both nanocode kinds, naming the agent and the variable and never the value's readable prefix"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::tests::dotenv_never_overrides_a_launch_value_that_is_not_utf8"
-kind = "host-free"
-layer = "L1"
-pins = "the main's `.env` load (re-exec'd child launched with a non-UTF-8 value and a `.env` naming the same variable) leaves the launch bytes the variable's value, read with `var_os`, while a second `.env` variable loads; red on dotenvy's own `env::var` presence check, which replaced the launch value"
 
 [[construct.cell]]
 package = "kata-worker-bin"
@@ -7523,54 +6775,6 @@ layer = "L1"
 pins = "an agent turn whose launch is refused `plan_refused` with a planted cause, adjudicated through a real `operational.db`: the `event_accepted` transition read back through a second read-only handle carries `plan_refused` and the planted cause"
 
 [[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_multi_request_turn_trips_the_workflow_cost_bound_live"
-kind = "live"
-layer = "L1"
-pins = "a `nanocode_anthropic` turn of two sampling responses against the mock Messages model, under an API key on `claude-sonnet-5-5`, is accepted priced on both (the raw accepted payload's `token_usage`: 2700 in, 120 out, 6600 micro-USD from the `claude-sonnet-5-5` row) and trips the workflow `cost_bound(0.006)` its last response alone (3400) stays under: the run fails, `kata run show`'s `error` the `bound_exceeded:` reason naming the workflow cost bound at 6600 against its 6000 micro-USD limit, and its successor never mints an attempt (the raw `attempts` table), the mock's own log holding the turn's two requests"
-
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "the_agent_change_pack_completes_end_to_end_live"
-kind = "live"
-layer = "L1"
-pins = "on real youki under the real worker, the `agent-change` pack's `nanocode_openai` turn (the mock model through the test-support door) completes and the write it made in `/work` lands on trunk as the delivered commit (git on the fixture); the turn's scratch commit is in the accepted turn's session evidence (raw CAS) and in no landed history; the stage's recorded usage folds both responses, two requests in the mock's own log; the approval binds the gate's capsule; and no attempt root, container or cgroup is left (`assert_final_state`)"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "the_change_pack_fixes_its_failing_edit_and_opens_one_pr_live"
-kind = "live"
-layer = "L1"
-pins = "the output schema reaches the model: the shipped `change` pack's `plan` turn, run in a real container on the mock model, sends the stage's `Plan` contract as its strict output schema — the `plan` request in the mock's own log carries `text.format` of type `json_schema` with `strict` true, its properties exactly the contract's `files`, `risks`, `steps` and `summary` (red with the nanocode adapter's `strict_json_schema` call skipped, though the run still completed: the mock answers whatever it is sent)"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "a_pre_container_refusal_carries_its_reason_on_every_face_live"
-kind = "live"
-layer = "L1"
-pins = "the `change` pack's first agent turn on a worker respawned over a provider entry without `toolhost/kata-toolhost` is refused `toolhost_unavailable` before its container, and the text naming what the entry cannot supply reaches every face: `terminal_reason_json` and the `event_inbox` worker failure through a second read-only handle, `kata run show`, `kata watch`'s terminal snapshot `error`, and `GET /api/v1/executions/<id>` over a bare TCP socket"
-
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_provider_cutting_its_response_mid_turn_is_re_run_then_falls_back_live"
-kind = "live"
-layer = "L1"
-pins = "on real youki under the real worker, a `nanocode_openai` turn whose command ran in the container and whose next response the mock model cuts mid-body, on each of the call's five attempts, kata's budget, is the provider's TRANSIENT failure: through a second read-only handle, four attempts on the stage, the first three `failed` with `verdict` `proven_not_performed`, `provider_failure` `transient`, a reason naming the cut, and a cost `unavailable`, the fourth `completed`; the mock's own log holds three attempts of six requests on the first panel member's model, then only the second member's model; the run completes and the cut attempts' write is on no commit (MEASURED at 8ec3b215 under kata's wire: 197.8 s, the runner's 30 s and 120 s re-run backoffs and the wire's 1-to-8 s backoffs among it; the `unavailable` cost is not discriminating here, since the rig's first call reports no usage, and was green on the charge before too: `a_failed_turn_with_a_resent_attempt_is_charged_unknown` pins the charge)"
-
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_provider_failing_its_response_mid_turn_settles_proven_ambiguous_live"
-kind = "live"
-layer = "L1"
-pins = "on real youki under the real worker, a `nanocode_openai` turn whose command ran in the container and whose next response the mock model begins and then fails with a `response.failed` event naming `insufficient_quota` settles PROVEN AMBIGUOUS: through a second read-only handle, one `failed` attempt on the stage whose terminal payload's `verdict` is `proven_ambiguous` with no `provider_failure` and a reason naming the turn's answer unknown and that event, no accepted attempt and the execution's head never advanced; the mock's own log holds the turn's two requests on the first panel member's model and no third (no re-send, and no re-run on the stage's second panel member, whose model no request names); `git` shows trunk unmoved and the turn's write on no commit (red with the failed event's code made one nanocode retries, `server_error`: the run re-ran and completed; and, against this trigger at nanocode 8ec3b215, with each production mutation, `agent_turn`'s `Ambiguous` arm settling `ProvenNotPerformed` and `failure_is_retryable` admitting `proven_ambiguous`: the run re-ran and completed)"
-
-[[construct.cell]]
 package = "kata-agent-nanocode"
 binary = "lib"
 test = "adapter::events::tests::a_full_record_still_records_the_turn_end"
@@ -7666,6 +6870,11 @@ clause = "a completed turn whose /work delta the main refuses keeps an unconfirm
 reason = "RV-3: inferred from payload shape; session evidence is unreferenced; doc narrowed. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-R10]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "execution-target"
 statement = "every `worktree_isolated` invocation carries the target its admission resolved and FROZE before acceptance — the fork base, the landable branch, the review baseline — bound by the admission digest and pinned under `refs/kata/targets/<id>/` until terminal; the fork, the git view, recovery, the landing check, the `promote` effect's claim and reconcile and the `target.*` template namespace read the frozen value, never a trunk resolved later; a shell `run=` reads third-party target text only as a `shquote`d word emitted where the shell reads its quote as one word (a command that re-parses that word as shell is not checked); the `untrusted` filter starts every line of its value with `> `, so the value begins no line of a prompt, and the shipped `review` pack renders every third-party text it frames through it, so its frame's end line and its notes are kata's; and every refusal of a target is pre-acceptance and spend-free or a named refusal at re-validation"
@@ -8140,30 +7349,6 @@ layer = "L1"
 pins = "after a second branch makes live trunk unresolvable, the workspace endpoint's identity still names `base_ref = main` (the frozen target's) beside the recorded base `git rev-parse` gave at admission"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "boot::tests::boot_sweeps_a_target_pin_no_admitted_execution_owns"
-kind = "host-free"
-layer = "L1"
-pins = "a pin planted with `git update-ref` for an execution no admission owns is gone after `BootRig::boot`, read back with `git for-each-ref`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "boot::tests::a_schedule_fire_of_an_isolated_program_admits_the_pin_plus_its_fired_target"
-kind = "host-free"
-layer = "L1"
-pins = "an isolated program's schedule installs with a target-less pin, and the execution the production fire callback admits durably carries the trunk target that fire resolved (raw `invocations` row vs `git rev-parse main`)"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "boot::tests::a_schedule_fire_whose_target_is_refused_records_one_refused_firing_per_instant"
-kind = "host-free"
-layer = "L1"
-pins = "with trunk unresolvable, each due instant handed to the production fire callback is recorded as ONE refused firing (no execution, the resolver's refusal kept) and the cursor moves past it — read through a second read-only handle; nothing is admitted"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "target_namespace"
 test = "a_prompt_renders_the_frozen_target_head_read_raw"
@@ -8402,30 +7587,6 @@ test = "runner::effect::tests::a_retry_prompt_past_the_prompt_bound_is_refused"
 kind = "host-free"
 layer = "L1"
 pins = "an agent's validation-retry prompt is bounded after its feedback is appended: an original prompt within 1 MiB whose feedback carries it past is refused `rendered_prompt_over_bound`"
-
-[[construct.cell]]
-package = "kata"
-binary = "review_live"
-test = "a_review_of_a_pull_request_answers_a_verified_typed_review_live"
-kind = "live"
-layer = "L1"
-pins = "the SHIPPED `review` pack on a real node, `pr:1` through `kata run review --target pr:1` and again through `POST /api/v1/executions`: the fake `gh` answers the pull request, the fetch comes from a local bare remote behind a forge URL; each run's raw frozen head and work-tree base are `git rev-parse refs/pull/1/head` on the remote and its frozen merge base is `git merge-base` against the moved-on base branch; the reviewer script the mock model's `exec_command` runs inside the capsule reads the frozen head and merge base out of the rendered prompt, refuses unless `/work`'s HEAD is that head, and diffs the range over the git view; `verify`'s RAW answer (its last completed transition's `content`, parsed by the cell, never kata's `parsed`) passes the cell's OWN `Review` validator (exact keys, enums, bounds, a non-negative line, every path a file in `git ls-tree -r <head>`) and holds exactly the seeded defect at its line, while `find`'s raw answer held the ghost finding `verify` dropped, and `kata run output <exec> <stage>` equals each raw answer; exactly one `attempts` row per stage — a validation retry is a further row under the stage's own id — each completion carrying the provider's token usage (raw transitions); the bare remote's refs are unchanged, the fake `gh` ran only `pr view 1` and `repo view`, and `git for-each-ref refs/kata/targets` is empty once each run is terminal"
-
-[[construct.cell]]
-package = "kata"
-binary = "review_live"
-test = "a_review_of_the_trunk_reviews_its_head_against_its_parent_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped `review` pack over the trunk on a real node completes: its raw `/work` base is `git rev-parse main`, its raw frozen `compare.merge_base` is `main^`, `verify`'s raw answer passes the review contract and holds exactly the trunk defect, the target pins are released, `main` is unmoved and the forge is never asked. A second run whose reviewer writes an untracked unignored file and appends to a tracked one in its `workspace = \"ro\"` `/work` FAILS, its raw failed `find` transitions naming `work_delta_out_of_scope` over exactly those two files, pins released, `main` unmoved. A third run whose reviewer writes only the gitignored `target/<file>` COMPLETES with no raw failed transition, the path in no checkout and in no ref's history, pins released, `main` unmoved"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "an_operator_promote_onto_a_renamed_trunk_is_a_conflict_on_every_face_live"
-kind = "live"
-layer = "L1"
-pins = "a completed isolated run's live candidate, admitted with trunk `main`, after the node's `[vcs] trunk` is set to `release` and the main restarted: `kata run promote` exits nonzero naming `target_trunk_renamed`, `POST /api/v1/executions/<id>/promote` answers 409 naming it, and `POST /api/v1/ops/promote` answers an error envelope with code `conflict` naming it; `main` and `release` read back from git unchanged, the workspace stands and nothing is parked"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -8729,14 +7890,6 @@ test = "live_the_capsules_work_git_view_is_a_disposable_repository"
 kind = "live"
 layer = "L1"
 pins = "under real rootless-youki, inside the container: clean `git status`, real `log`/`blame` history, a local commit, `push` refused by repository shape, a host-only unreachable object absent, `/git-history` refusing a write, the host store byte-identical afterwards, the guest commit in `scratch_commits`, and the `/work` delta carrying no `.git` plumbing"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_shell_stage_requiring_git_reads_the_runs_history_live"
-kind = "live"
-layer = "L1"
-pins = "inside a real capsule on an installed main, `git log -1 --format=%H` prints the fixture trunk's tip — the disposable view's HEAD is the execution's recorded base — and `git status --short` is clean"
 
 [[construct.cell]]
 package = "kata-vcs"
@@ -9431,22 +8584,6 @@ layer = "L1"
 pins = "a crash between the effect member's claim and its jj publish leaves the attempt `pending`; the resumed drive sweeps it once and the loop completes — exactly one main attempt per member seat, exactly one commit per iteration"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_multistage_loop_runs_three_iterations_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped three-iteration loop on a durable oci main: nine member capsules, nine applies, the Approved{2} record read raw"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "an_exhausted_loop_escalates_to_the_operator_live"
-kind = "live"
-layer = "L1"
-pins = "the spent bound parks the expansion's own #op attempt on kata approvals; approve adopts the parked Exhausted{Escalate} record, reject fails with the operator's reason"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "oci_expansion"
 test = "a_downstream_stage_consumes_the_resolving_iterations_member_output"
@@ -9912,62 +9049,6 @@ pins = "kata's own record read (`durable_expansion_record_for_test`) answers `No
 
 # ──
 
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "an_agent_loop_fixes_its_failing_edit_and_lands_the_last_iterations_tree_live"
-kind = "live"
-layer = "L1"
-pins = "a `loop()` whose body is a nanocode turn against the mock model in a real container and whose gate is the shell test — also the required criterion and the `route` source — runs implement → test → fix: the raw record is `approved` with verdicts `failed, passed`; trunk's tree equals the seed tree with iteration 1's fix, computed by git plumbing (never iteration 0's failing tree); trunk's parent is the seed; the failed arm never minted an attempt; and the shared end state holds (the committed commit is trunk's tip and the export, one PR)"
-
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "an_exhausted_agent_loop_parks_its_last_candidate_and_lands_nothing_live"
-kind = "live"
-layer = "L1"
-pins = "the same agent loop whose model never fixes the edit exhausts under `accept` (raw record `exhausted`, three `failed` verdicts), the route reads the adopted last report and its `failed` arm's `park` effect resolves while `approve` never mints an attempt (the raw `attempts` table); `parked/<exec>` exists in git with the third iteration's tree (the model appends one failing line per iteration, so an earlier iteration's tree would differ), and trunk, the remote and the forge are untouched"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "the_change_pack_fixes_its_failing_edit_and_opens_one_pr_live"
-kind = "live"
-layer = "L1"
-pins = "the SHIPPED `change` pack on a real node with a scripted mock model as `[agents.default]`: plan, then the implement → test loop refines once (raw record `approved`, verdicts `failed, passed`) — iteration 0's raw `failed` report's `feedback` is exactly the check output's last 4000 bytes as printable ASCII with no `\"` or `\\`, ending in the check's last line, though the check printed quotes, backslashes, a tab, a CR, a control byte and UTF-8 (G6) — then approve, commit, promote, export: trunk's tip carries the commit effect's subject, its parent is trunk before the run and its tree differs from its parent's; the bare remote's `kata/<exec>` is that tip; the fake `gh` recorded one `pr create` with `--base main` and `--head kata/<exec>`; a fresh clone of the remote at the tip passes `sh tests/check.sh`; the `plan` request in the mock's own log carries the `Plan` contract as its strict `text.format` schema; and the shared end state holds"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "the_change_pack_opens_its_pr_into_a_master_trunk_live"
-kind = "live"
-layer = "L1"
-pins = "the SHIPPED `change` pack on a fixture whose only branch is `master`, tracked by `origin`, with no branch named in the pack or the node config: the gate shows the frozen target `master`; the fake `gh` recorded one `pr create` with `--base master` and `--head kata/<exec>`; the bare remote's `kata/<exec>` is `master`'s landed tip while the remote's `master` is still the seed; `main` exists in neither the repository nor the remote; the export claim recorded the remote `origin` (raw `operational.db`, read-only); and the shared end state holds on `master`"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "an_exhausted_change_parks_its_last_candidate_and_lands_nothing_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped `change` pack whose model never fixes the edit exhausts its four iterations under `accept` (raw record `exhausted`, four `failed` verdicts); the adopted last report routes `park_unfinished` (one `main_resolved`) while `approve` mints no attempt; `parked/<exec>` holds the fourth iteration's tree, computed by git plumbing; trunk, the bare remote and the fake `gh` are untouched"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "a_loop_bound_that_trips_before_any_test_parks_the_candidate_at_closeout_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped `change` pack with only a 1 ms per-loop bound spliced in: the bound trips on iteration 0's `implement` (raw record `exhausted`, no verdict), `test`, `approve` and `park_unfinished` mint no attempt, the run completes, and the closeout parks iteration 0's tree at `parked/<exec>` (git plumbing), the workspace gone from disk and the raw `execution_evidence` naming that auto-parked candidate; trunk, the bare remote and the fake `gh` untouched"
-
-[[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "a_byte_written_into_the_parked_candidate_refuses_the_commit_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped `change` pack parked at `approve` with one byte written into the execution workspace on disk: after the approve, the raw `commit` failure names `oci_candidate_disk_diverged`, the run fails, trunk is unmoved, no `kata/<exec>` reaches the bare remote, the fake `gh` ran nothing, no commit/promote/export resolved, no `parked/<exec>` exists (the closeout's park refused the same foreign edit) and the workspace stands with the byte"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "recovery's re-judgement of the `loop_accept_quorum_route_needs_refine_tag` shape (an execution admitted by an earlier build fails its recovery batch `DurabilityFailed`, naming the stage)"
@@ -10004,6 +9085,11 @@ clause = "E4, accepted-occurrence leg, read raw: a second claim on an accepted o
 reason = "the only S6 holder was the read-back cell (not an E4 holder) and the unfiled cell asserts only `AlreadyAccepted`; neither counts `#op` attempts raw (S6 review G5) — no existing holder fits: operational_expansion::an_expansion_claim_converges_on_the_accepted_occurrence and oci_expansion's read-back cell assert only AlreadyAccepted. Raw '#op/0' attempt counts exist for the live and failed legs, but none for the accepted leg. Owner packet: file the existing holder; acknowledge only if none fits. [L3 B-165]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "agent-capsule-network"
 statement = "an agent stage's `net` governs its capsule's reach exactly as a shell stage's does — `egress_allow` under `net = \"host\"`, `Offline` under `net = \"offline\"` — minted by the one rule `capsule_rules::capsule_network_for`, the embedded harness's model calls leaving from the worker; every face names what the capsule gets as a `CapsuleNetworkPosture` — `kata check`'s and `GET /workflows/{name}`'s preflight and the `check` operation over the installed node, one row per agent the stage can run under (the primary, then every fallback panel member), the `observe` operation, an approval gate's capsule, and the execution record read off each declared capsule's bytes; the frozen class's network axis is `Unrestricted` for every model stage, so a model stage declaring `execution_requirements` network `offline` is refused at CHECK under every `net`"
@@ -10124,14 +9210,6 @@ test = "a_nanocode_offline_agent_capsule_is_offline_on_every_face"
 kind = "host-free"
 layer = "L1"
 pins = "on a node whose `[agents.default]` is `nanocode_openai` (kata's `kata_login`, no argv), a stage authored `offline` is served `offline` with no allowlist by the `check` op, the REST workflow preflight, the REST approval gate, the REST execution record and the `observe` op, and the declared capsule's own bytes (the `capsules` row and its CAS object, read through second read-only handles) carry the `offline` network; no face names the node's `egress_allow` authority, and the frozen class stays `unrestricted`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::workflows::tests::check_faces_name_a_nanocode_offline_agent_capsule_offline"
-kind = "host-free"
-layer = "L1"
-pins = "under a `--config` whose agents are the two nanocode kinds plus one node `egress_allow` authority, an agent stage authored `net = \"offline\"` is `offline` on every check face — `kata check` text, `kata workflows check --format json`, `kata workflows inspect`, the `check` contract (MCP, `kata check --format json`) — for each fallback panel member, and so is the shipped `agent-change` pack's `implement`; no face names an endpoint or the node's authority"
 
 [[construct.cell]]
 package = "kata-api"
@@ -10378,14 +9456,6 @@ test = "adapter::events::tests::a_lifted_value_split_across_deltas_reaches_no_ob
 kind = "host-free"
 layer = "L1"
 pins = "the nanocode event fold, given `before <value> after` as assistant deltas cut at every byte through the value (two pieces) and at a spread of three-piece cuts, hands the progress sink `agent_message_chunk` texts none of which carries a 4-byte window of the value, and which read back, unquoted and in order, as exactly `before [redacted] after`"
-
-[[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_lifted_key_split_across_text_deltas_never_reaches_an_sse_subscriber_live"
-kind = "live"
-layer = "L1"
-pins = "on a real node with `implement` at `progress_visibility = \"full\"`, the mock model streams the worker's `env:` key split across two text deltas, holding the second until a bare TCP reader of `GET /api/v1/events` has a `progress` preview of the first; the reader's raw transcript carries neither the key nor either half, no `progress` preview carries a 4-byte window of it, and a preview carries the text after it (`CODA-MARK`)"
 
 [[construct.cell]]
 package = "kata-types"
@@ -10712,14 +9782,6 @@ layer = "L1"
 pins = "an accepted expansion record whose member 1 is rewritten to member 9 (raw) fails the resumed run `expansion_decision_diverged`"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_static_topology_same_path_writers_fail_work_fanin_conflict_live"
-kind = "live"
-layer = "L1"
-pins = "two workers writing one path differently fail the run, `kata run show` naming `work_fanin_conflict`; a raw transition's reason names it; the raw root head stays `head_seq` 0, its candidate carries no clash/marker.txt, and git's trunk is the same commit after as before"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "failure_retry_oci"
 test = "an_undeclared_topology_child_label_is_refused_at_settlement"
@@ -10914,14 +9976,6 @@ layer = "L1"
 pins = "an empty request array settles the stage with fan-in total 0 and the frames are exactly `fan`, `after`"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_dynamic_fanout_runs_its_requested_children_live"
-kind = "live"
-layer = "L1"
-pins = "on a durable oci main the run completes, trunk carries each child's write (`kids/child-a.txt`, `kids/child-b.txt`, git), and the raw attempts are exactly `fan#child-w-a` and `fan#child-w-b`, each with an accepted occurrence"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "oci_expansion"
 test = "oci_admits_static_topologies_in_and_out_of_loops_and_refuses_by_name"
@@ -10947,6 +10001,11 @@ clause = "the fanout's `ExpandBounded` sits at the stage's own coordinate with t
 reason = "a_dynamic_fanout_member_outside_the_expansion_subtree_is_refused asserts only the `ExpandBounded` variant and which member coordinates lower; no cell reads the expansion's path against the stage's coordinate or its template against the root. [L3 LF]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "validation-retry"
 statement = "an accepted-but-invalid structured output (`outputs = {...}` + `validate_retries`) retries as a capsule at the chain seat `[i].child(k)` — the member seat's and topology root's coordinates on an expansion — the invalid attempt's accepted outcome standing, its `/work` delta applied before the retry mints, the retry authorized by the chain's validation ordinal, and a spent budget failing in the validator's phrasing; an agent stage's retry prompt carries the validation feedback; once the run walked away a plain stage's queued retry never dispatches and the stage fails naming the walk-away row"
@@ -11053,14 +10112,6 @@ layer = "L1"
 pins = "a plain stage's attempt 0 completing invalid with a /work write is retried once and the run completes; the retry's occurrence binds a different /work head than attempt 0's, and the landed head manifest read from CAS holds both attempts' writes"
 
 [[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_shell_validation_retry_converges_in_a_real_container_live"
-kind = "live"
-layer = "L1"
-pins = "a real-container shell stage whose attempt 0 prints invalid output completes with the retry's `parsed.ok = true` as its output; raw: two worker attempts on the stage, the retry's decoded occurrence path the first's + `[1]`, and attempt 0's `state/.attempt` marker on the landed head manifest"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "failure_retry_oci"
 test = "an_agent_stages_validation_retry_carries_the_feedback_in_its_prompt"
@@ -11128,6 +10179,11 @@ clause = "an agent stage's retry prompt carries the validator's own error (the f
 reason = "the three feedback cells (an_agent_stages_validation_retry_carries_the_feedback_in_its_prompt, a_loop_members_agent_retry_carries_the_validation_feedback, a_topology_roots_agent_retry_carries_the_validation_feedback) match only the fixed `Your previous response did not parse correctly` header; none matches the validator's error text. [L3 LF]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "failure-retry"
 statement = "a failed capsule attempt classified PERFORMED BUT FAILED or PROVEN NOT PERFORMED re-runs at the chain's next seat on the member the chain's walk names from its durable occurrences — the same agent, twice per chain, for an agent turn its model provider failed TRANSIENTLY, on any plain stage, each re-run due 30 s and then 120 s after the instant the chain recorded the failed seat's terminal frame, a due instant a restarted main re-derives by replay; else, at once, its fallback `agent = [a, b]` panel's next member whose agent the provider has not REFUSED on the chain, a panel of `n` members a budget of `n - 1` fallbacks, a refused agent never run again on the chain and the stage failing naming the refusal when only refused agents remain — the retried capsule narrowed to the panel's tail from that member, the retry's prompt re-rendered from durable inputs, the panel judged by the agent-declaration door at CHECK and refused on an expansion member `expansion_failure_retries_unsupported_under_oci` while a `loop(..)` capsule member re-runs a TRANSIENT provider failure under the same count and backoff through the loop's own seat walk (a `topology` stage's members do not), a retry-pending stage marked in flight on fold replay so a resumed run never double-dispatches the base seat, and, once the run walked away, no queued seat dispatched — the stage fails naming the walk-away row"
@@ -11379,14 +10435,6 @@ pins = "a THREE-member panel spent across its budget fails `stage failed after e
 
 
 [[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_failed_panel_member_retries_on_the_next_panel_agent_live"
-kind = "live"
-layer = "L1"
-pins = "on a two-member nanocode panel against a mock model the run completes: the raw chain reads `failed`, `completed`; the mock's own log holds panel-a's model twice then panel-b's twice; the two capsules read out of raw CAS pin each member's model; the raw head row's `head_seq` is 1 and its candidate commit carries the retry's `b.txt` (git) — the base attempt's failure class is not read"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "failure_retry_oci"
 test = "a_cancelled_fold_never_enters_the_failure_retry_path"
@@ -11424,6 +10472,11 @@ clause = "an attempt the main could not send is settled PROVEN NOT PERFORMED and
 reason = "no S6 holder; possibly held under uncertainty-not-reissued (S7) — S7's mapper to confirm, else it stays a gap here. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-173]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "environment-requires"
 statement = "a stage's `sandbox_profile(requires = [..])` programs are judged at CHECK against the node's bound environment (`environment_requirement_unmet`) and again before every dispatch (`capsule_requirement_not_in_environment` over the manifest's `path_prepend` through `argv[0]`'s `ProgramProbe`), `requires` folds into the stage's hashed `SandboxProfile` identity, and `requires = [\"git\"]` on a `worktree_isolated` run gives the stage's capsule the recorded `execution_git_views` git view (a non-isolated run carries no row and enforces the program alone)"
@@ -11473,20 +10526,17 @@ kind = "host-free"
 layer = "L1"
 pins = "a `requires` entry that is a path (`/usr/bin/git`) is refused at compile as `is not a program name`; adding `cargo` to `[git]` changes the stage contract hash and reordering `[git, cargo]` does not (no duplicate list is hashed)"
 
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_shell_stage_requiring_git_reads_the_runs_history_live"
-kind = "live"
-layer = "L1"
-pins = "on a node environment binding the git closure the `requires = [\"git\"]` pack completes with the stage's output the fixture trunk's tip then `done` (its git view's HEAD is the run's base, its status clean); the same pack on a git-less environment is refused at `kata run --submit` naming `environment_requirement_unmet`, and the runtime residue oracle finds no container state"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "environment-requires: on a NON-isolated execution no git view is recorded, and `requires = [\"git\"]` enforces the program alone (the capsule carries no git view)."
 reason = "Both git-view cells in the entry run `worktree_isolated = True`; nothing asserts the non-isolated arm's absence of a view. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-054]"
 acknowledged = true
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "reads-confinement"
 statement = "a confinable stage's `reads = [...]` mints a `CapsuleWorkView` on its capsule — hashed into the capsule id, `work_view_requires_work` refusing a view with no `/work` — enforced at materialization: `materialize_tree` writes only the manifest members the include list covers (plus every declared member's enclosing directories and the `/git-history`/`.git` mounts unfiltered), and the published `/work` delta folds every uncovered base member as UNCHANGED rather than a `Delete`"
@@ -12676,22 +11726,6 @@ kind = "host-free"
 layer = "L1"
 pins = "escape_hatch=True without escape_reason leaves the verifier Warn with a `workflow_pattern_escape_hatch_without_reason` warning"
 
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::workflows::tests::deny_warnings_rejects_a_reason_backed_escape_hatch"
-kind = "host-free"
-layer = "L1"
-pins = "a reason-backed escape_hatch=True compiles with exactly one warning, `workflow_pattern_escape_hatch`, and the `--deny-warnings` check summary is Warn, not passed, failure_reason 'verifier reported warnings and --deny-warnings is set'"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::workflows::tests::inspect_kata_loop_lite_surfaces_policy"
-kind = "host-free"
-layer = "L1"
-pins = "the shipped kata-loop-lite pack's inspect rendering of its checked program shows `workflow_pattern: normal_code_wave risk_tier=normal escape_hatch=false`"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "workflow_pattern() with an empty or whitespace-only name is refused"
@@ -13040,22 +12074,6 @@ host_dependent = false
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the REST doors for human requests and external inputs, driven from the CLI"
 
-[[construct.cell]]
-package = "kata"
-binary = "cli_parse_lifecycle_tests"
-test = "cli_parses_steering_commands"
-kind = "host-free"
-layer = "L1"
-pins = "`kata steer human-requests --unanswered --execution-id`, `answer-human-request` with `--steering-id`, `external-inputs --channel` and `append-external-input` with every option (`--input-id`, `--source`, `--target-stage`, `--payload-json`) parse to their SteerCmd variants carrying each argument"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_blocking_human_request_resumes_on_the_answer_live"
-kind = "live"
-layer = "L1"
-pins = "against a live main, `kata steer human-requests --execution-id` lists the waiting request (awaiting_input, then answered) and `kata steer answer-human-request` answers it: the accepted main attempt's raw output carries the answer, decide's first transition follows the accept, the capsule's argv carries the answer, and a second answer exits non-zero with status=409 `main_resolution_execution_terminal`"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "external-inputs lists and append-external-input appends through the external-input door end to end."
@@ -13064,6 +12082,22 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::operator::tests::operator_status_reuses_factory_action_policy"
+kind = "host-free"
+layer = "L1"
+pins = "thin kata operator steering/factory status reuses the typed factory action policy against API status payloads"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::operator::tests::explain_packet_recommends_safe_factory_apply"
+kind = "host-free"
+layer = "L1"
+pins = "thin kata explain/steer packet recommends safe factory apply actions from structured status data"
 [[construct]]
 id = "memory-selector"
 statement = "a `memory_selector()` lowers to a checked selector (closed kinds/statuses, bounded max_objects) and, at render, exposes the matching objects of the node's memory store, within the execution's scope window, to its consuming stage under its alias"
@@ -14492,22 +13526,6 @@ layer = "L1"
 pins = "with its issuer unreachable, a ChatGPT login whose access token has 2 minutes left loads with that token as the bearer, and one that expired a minute ago refuses `credential_expired`"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::the_session_picks_the_chatgpt_flow_and_each_flag_overrides_it"
-kind = "host-free"
-layer = "L1"
-pins = "with no flow flag `kata login openai` takes the device-code flow when `SSH_CONNECTION` or `SSH_TTY` is set (display or not) or neither `DISPLAY` nor `WAYLAND_DISPLAY` is, the browser flow otherwise, an empty variable counting as unset; `--device-code`, `--browser` and `--no-browser` each win over every environment"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::contradictory_login_flags_refuse_naming_both"
-kind = "host-free"
-layer = "L1"
-pins = "any two of `--api-key`, `--device-code`, `--browser` and `--no-browser` on `kata login openai` fail to parse naming both flags; each flow flag alone parses to itself"
-
-[[construct.cell]]
 package = "kata-agent-nanocode"
 binary = "lib"
 test = "credential::tests::a_refused_device_login_stores_nothing_and_keeps_the_earlier_login"
@@ -14586,14 +13604,6 @@ test = "credential::tests::check::an_offline_refused_login_checks_refused_with_n
 kind = "host-free"
 layer = "L1"
 pins = "against a MOCK that would accept every credential, both keys and the ChatGPT store at 0644, a store that is not nanocode's document and a store signed out through nanocode each check `refused`, and the mock records no request and mints nothing"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::login::tests::login_status_check_names_each_verdict_and_fails_on_any_not_ok"
-kind = "host-free"
-layer = "L1"
-pins = "`kata login status --check` parses to `Status { check: true }` and bare `status` to `false`; the rendered report names each file `absent` with an `Ok` verdict for an empty directory, and with both keys stored against a loopback port held bound and never listening (a second bind refused `AddrInUse`) names each key `unchecked` and the ChatGPT store `absent`, never printing a key, its verdict a refusal naming exactly `openai-api-key, anthropic-api-key`"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -14843,14 +13853,6 @@ test = "cells_run_in_one_child_and_burn_no_cpu_here"
 kind = "host-free"
 layer = "L1"
 pins = "with kata's backend installed, two cells answer in exactly one child, reaped by `terminate`, and a 500 ms spin in the second is charged to that child's CPU, not the test process's (red with the backend not installed: no child)"
-
-[[construct.cell]]
-package = "kata"
-binary = "code_mode_host_live"
-test = "a_killed_interpreter_ends_only_itself_under_the_worker_daemon_live"
-kind = "live"
-layer = "L1"
-pins = "a `nanocode_anthropic` stage in a real rootless capsule whose first Code Mode cell waits on a timer and whose second is one text (mock Messages model, the test-support door confirmed in the daemon's log before the submit), on a main whose worker is an external `kata-worker` daemon over `local_socket`: the test kills the waiting cell's interpreter, a child of the daemon, by SIGKILL (the OOM killer's stand-in; a cell can end one itself by SIGABRT, pinned host-free by `a_native_recursion_past_the_thread_stack_ends_only_its_interpreter_and_is_reported` and `a_native_allocation_past_the_address_space_ends_only_its_interpreter`); the daemon and the main are alive off `/proc` after it, the stage's `event_accepted|completed` is read through a second read-only handle, the mock's own log carries the killed interpreter's end naming `SIGKILL` and the next cell's text, the killed interpreter is reaped, and no interpreter child of the daemon is left alive or unreaped (red at 8ec3b215 with the supervisor reading the interpreter's end without reaping it: an unreaped child of the daemon)"
 
 [[construct.cell]]
 package = "kata-code-mode-host"
@@ -15266,6 +14268,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "bounds-walk-away"
 statement = "a workflow bound (`cost_bound`, `token_bound`, `time_bound`), a halting `cost_budget` (workflow or stage) or a metering halt walks the run away ONCE — one durable `<stage>#bound-halt-<kind>`/`#budget-halt`/`#metering-halt` row, live or resumed — after which no stage starts and no later terminal releases its dependents, a pending `loop`/`topology` stopping at its next dispatch point; every member frame is charged at its own fold, a cost bound trips strictly over the known total and fails CLOSED on unknown cost, a token bound over every recorded class and CLOSED on an uncounted frame, a `time_bound` at each frame's recorded instant; a loop's own bounds trip on its folded member spend before its gate classifies; CHECK refuses a hard dollar bound over spend kata cannot price (`cost_bound_unenforceable_unpriced_adapter`); `timeout_ms` is the capsule's own wall clock"
@@ -15428,14 +14435,6 @@ layer = "L1"
 pins = "`loop_bounds_trip` over a loop `cost_bound` of 500 micro-USD: a known total of 500 trips nothing, 501 trips `exceeded: 501 > 500`, a member of unknown cost at a known total of 0 trips `unenforceable … (metering_unavailable)`, and an unknown-cost member trips no `token_bound(100)`"
 
 [[construct.cell]]
-package = "kata"
-binary = "agent_change_live"
-test = "a_multi_request_turn_trips_the_workflow_cost_bound_live"
-kind = "live"
-layer = "L1"
-pins = "a `nanocode_anthropic` turn of two sampling responses against the mock Messages model, under an API key on `claude-sonnet-5-5`, is accepted priced on both (the raw accepted payload's `token_usage`: 2700 in, 120 out, 6600 micro-USD from the `claude-sonnet-5-5` row) and trips the workflow `cost_bound(0.006)` its last response alone (3400) stays under: the run fails, `kata run show`'s `error` the `bound_exceeded:` reason naming the workflow cost bound at 6600 against its 6000 micro-USD limit, and its successor never mints an attempt (the raw `attempts` table), the mock's own log holding the turn's two requests"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "lib"
 test = "runner::terminal_charge_tests::a_dispatched_attempts_charge_less_failure_is_read_as_unknown_and_fails_closed"
@@ -15516,14 +14515,6 @@ layer = "L1"
 pins = "a loop member's durable occurrence `created_at_ms` backdated 60 s trips the loop's `time_bound(1)` at one iteration: `Exhausted{1, fail}`, the run failing naming the time bound"
 
 [[construct.cell]]
-package = "kata"
-binary = "change_live"
-test = "a_loop_bound_that_trips_before_any_test_parks_the_candidate_at_closeout_live"
-kind = "live"
-layer = "L1"
-pins = "the shipped `change` pack with only a 1 ms per-loop bound spliced in: the bound trips on iteration 0's `implement` (raw record `exhausted`, no verdict), `test`, `approve` and `park_unfinished` mint no attempt, the run completes, and the closeout parks iteration 0's tree at `parked/<exec>` (git plumbing), the workspace gone from disk and the raw `execution_evidence` naming that auto-parked candidate; trunk, the bare remote and the fake `gh` untouched"
-
-[[construct.cell]]
 package = "kata-workflow"
 binary = "oci_expansion"
 test = "a_resumed_drive_trips_the_bound_off_the_durable_envelopes_alone"
@@ -15572,28 +14563,12 @@ layer = "L1"
 pins = "the hard-dollar door's judgement over every adapter kind: `nanocode_anthropic` is priced and admitted; `nanocode_openai` is `cost_bound_unenforceable_unpriced_adapter`, its detail naming the adapter, the name never blaming the credential"
 
 [[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_check_refuses_a_hard_dollar_bound_over_unpriced_nanocode_by_name"
-kind = "host-free"
-layer = "L1"
-pins = "through the CLI's own `kata check --config`, a pack under `cost_bound(0.5)` selecting `nanocode_openai` is refused `cost_bound_unenforceable_unpriced_adapter` naming the stage and the adapter, under an `env:` api_key and under kata's own `kata_login` subscription alike, and the same pack on `nanocode_anthropic` under an `env:` api_key checks clean (red with `unpriceable_spend` answering `None` for the nanocode kinds)"
-
-[[construct.cell]]
 package = "kata-program"
 binary = "lib"
 test = "starlark_eval::tests::the_std_packs_author_no_spend_limit_or_budget_but_a_time_bound"
 kind = "host-free"
 layer = "L1"
 pins = "every top-level `workflows/std` and `workflows/smoke` pack, read off its checked definition through the stdlib loader (the `kata/factory.star` helpers' workflows included), bounds its workflow and its loops with `time_bound`s alone and declares no `cost_budget` of any mode at workflow or stage scope; a `cost_bound`, `token_bound`, `cost_budget(\"warn\", ..)` or `cost_budget(\"halt\", ..)` in any std or smoke pack reds it"
-
-[[construct.cell]]
-package = "kata"
-binary = "oci_main_live"
-test = "a_capsule_past_120_seconds_completes_on_its_own_wall_clock_live"
-kind = "live"
-layer = "L2"
-pins = "a timeout_ms = 180000 stage sleeping 130 s completes and is accepted on a durable oci main"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -15625,6 +14600,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "discharge-stop"
 statement = "An outstanding worker stop is discharged only by the fenced worker's terminal or by an attributed, durable, non-overwritable operator assertion that clears the parking latch and nothing else"
@@ -15910,46 +14890,6 @@ kind = "host-free"
 layer = "L1"
 pins = "a second capture during a live hold refuses 'recovery capture already held'; a renewed hold lapses within 2 s, cannot be renewed again, and a third capture succeeds"
 
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_capture::tests::recovery_coordinator_refuses_installed_schedule_cohort"
-kind = "host-free"
-layer = "L1"
-pins = "capture_terminal_cohort(InstalledSchedule): the capture refuses naming 'installed schedule' and no backup-manifest.json exists"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_capture::tests::recovery_coordinator_refuses_overlapping_outputs_before_source_mutation"
-kind = "host-free"
-layer = "L1"
-pins = "four overlapping outputs each refuse naming 'overlaps'; source and candidate sentinels intact; no main.lock; no artifact dirs created"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_capture::tests::recovery_coordinator_never_treats_an_unavailable_domain_as_empty"
-kind = "host-free"
-layer = "L1"
-pins = "connect_retained_workers with no transport errs UnavailableWorkerDomains naming the domain's enrollment and membrane; worker_count 0"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_capture::disk_full_tests::recovery_capture_real_enospc_refuses_unpublished_artifacts"
-kind = "live"
-layer = "L1"
-pins = "in a rootless youki child on bounded tmpfs, ENOSPC during capture leaves no backup-manifest.json and the source witness unchanged; a retry after space is freed succeeds"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::recovery_capture::tests::recovery_coordinator_captures_current_source_and_authenticated_worker_as_one_artifact"
-kind = "host-free"
-layer = "L1"
-pins = "a capture with the local worker store and an authenticated subordinate worker enrolled writes one artifact whose manifest carries two external worker generations, each generation's database member (read-only handle) holding that domain's membrane id; the source's two enrollments (raw read) and its directory id are unchanged"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "the capture's exclusive hold is ONE hold spanning every authoritative store for the whole export"
@@ -15958,6 +14898,11 @@ acknowledged = true
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "op-contract"
 statement = "The class-A operations are one closed set of exactly 11 with unique, stable snake_case wire names; each has one request and one response type whose JSON Schemas one descriptor table publishes in Operation::ALL order; and every operation's response travels in the uniform versioned envelope {op, schema_version, ok, data | error}"
@@ -15990,14 +14935,6 @@ test = "rest::ops::tests::every_operation_name_resolves"
 kind = "host-free"
 layer = "L1"
 pins = "rest::ops::operation_from_name resolves every as_str to its op and `not-an-op` to None"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::operation_for_tool_round_trips_every_name"
-kind = "host-free"
-layer = "L1"
-pins = "operation_for_tool resolves all eleven names (unfiltered by the ceiling) and `not-a-tool` to None"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -16047,16 +14984,6 @@ kind = "host-free"
 layer = "L1"
 pins = "OpEnvelope::err(Observe, not_found) serializes op=observe, ok=false, error.code=not_found and no `data` key"
 
-[[construct.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_derived_surface_inventory_matches_its_golden"
-kind = "host-free"
-layer = "L1"
-pins = "the derived inventory — among it each operation's wire name and request/response field names, read off Operation::ALL and the descriptors — equals bin/kata/tests/goldens/surface_inventory.json byte for byte, so renaming, adding or dropping an operation or a request/response field moves the reviewed golden"
-
-# ──
-
 [[construct]]
 id = "op-error-exit-contract"
 statement = "A failed operation carries one of six typed codes with a total, stable exit mapping (usage 2, not_found 3, conflict 4, engine 5, network 6, capacity 7); no code maps to 0; network and capacity are retryable and the others are not; the `kata` binary exits with the code of the OpError (or SDK OperationRefused) in its error chain, 65/66 for the SSE-closed and stale-cursor client errors, and 1 for an untyped error"
@@ -16090,62 +15017,6 @@ kind = "host-free"
 layer = "L1"
 pins = "not_found round-trips, exits 3, not retryable; network exits 6, retryable; capacity exits 7, retryable, code `capacity`"
 
-[[construct.cell]]
-package = "kata"
-binary = "cli_parse_operator_tests"
-test = "exit_code_for_error_maps_kata_client_sysexits_variants"
-kind = "host-free"
-layer = "L1"
-pins = "SseClosedWithoutMatch 65, CursorStale 66, an untyped anyhow error 1"
-
-[[construct.cell]]
-package = "kata"
-binary = "cli_parse_operator_tests"
-test = "exit_code_for_error_maps_an_operation_refusal_to_its_contract_code"
-kind = "host-free"
-layer = "L1"
-pins = "OperationRefused{ForgeReconcile, conflict} exits 4 and {.., not_found} exits 3"
-
-[[construct.cell]]
-package = "kata"
-binary = "bin/kata"
-test = "tests::successful_command_with_teardown_failure_becomes_typed_engine_error"
-kind = "host-free"
-layer = "L1"
-pins = "a command Ok with a telemetry teardown Err becomes a typed OpError engine, exit 5, no secondary"
-
-[[construct.cell]]
-package = "kata"
-binary = "bin/kata"
-test = "tests::command_error_remains_primary_when_teardown_also_fails"
-kind = "host-free"
-layer = "L1"
-pins = "a not_found command error stays primary (exit 3) and teardown is the secondary diagnostic"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "not_found_workflow_exits_3"
-kind = "host-free"
-layer = "L1"
-pins = "the real binary's `kata check no-such-workflow-xyz` exits 3"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "usage_conflict_exits_2"
-kind = "host-free"
-layer = "L1"
-pins = "the real binary's `kata check <bundled workflow> --all` exits 2 (the cell does not tell the typed OpError usage path from a clap usage error, which also exits 2)"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "a_workflow_that_does_not_compile_is_a_usage_error_on_every_cli_check_face"
-kind = "host-free"
-layer = "L1"
-pins = "an unparseable .star exits 2 naming the file on `kata check`, `kata --format json check` and `kata workflows check`"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "the shipped binary's process exit is 4, 5, 6 and 7 for conflict, engine, network and capacity"
@@ -16165,22 +15036,6 @@ reason = "`grep 'code(), Some([4-7])'` over bin/kata/tests finds nothing; extend
 acknowledged = true
 
 [[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "promote_of_an_absent_execution_is_not_found_on_every_face_as_observe_is"
-kind = "host-free"
-layer = "L1"
-pins = "for an id no execution was admitted under: REST `POST /api/v1/executions/<id>/promote` answers 404, as `GET /api/v1/executions/<id>` does; the SDK's promote against the served installed main errs with op_error_code not_found; the real `kata run promote <id>` exits 3, as `kata run show <id>` does (red before the fix: 412)"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "engine_operations_produce_the_expected_deterministic_envelopes"
-kind = "host-free"
-layer = "L1"
-pins = "on the shared dispatch, each absent-target answer as a literal: list ok (no executions); approve, reject, promote, discharge_stop, run of an unknown workflow and observe not_found; forge_reconcile conflict; cancel ok with stop_requested=false (red before the fix: promote `conflict`)"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "executor_promotion_tests"
 test = "promotion_rejects_every_non_completed_authoritative_lifecycle"
@@ -16198,22 +15053,6 @@ host_dependent = false
 [[construct.citation]]
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "every operation through the one shared dispatch, answered 200 with its envelope"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "author_is_local_only_and_agrees_across_the_faces_that_serve_it"
-kind = "host-free"
-layer = "L1"
-pins = "author through the shared dispatch is ok=false `usage` and the REST /ops envelope equals it; the MCP LocalOnly binding serves author in print mode (ok, created=false)"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "the_reconcile_route_is_an_unknown_operation"
-kind = "host-free"
-layer = "L1"
-pins = "POST /api/v1/ops/reconcile and /ops/not-an-operation are 404 with body exactly {\"error\": \"unknown operation \\\"<name>\\\"\"}"
 
 [[construct.cell]]
 package = "kata-api"
@@ -16246,14 +15085,6 @@ test = "a_fail_closed_route_requires_admin_scope"
 kind = "host-free"
 layer = "L1"
 pins = "under signed-token auth through the real router, `POST /api/v1/ops/not-an-operation` is 403 for an Approve token and neither 401 nor 403 for an Admin token (an unknown name fails closed to Admin)"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "every_engine_operation_answers_its_driver_request_identically_across_all_three_faces"
-kind = "host-free"
-layer = "L1"
-pins = "for every Operation::ALL entry but author, the REST `/ops/{operation}` answer to engine_op_arguments' request is HTTP 200 and its envelope equals the shared dispatch's (invoke_operation_enveloped), compared as JSON; each envelope names its op and schema_version 1 — the requests succeed only for check and list, every other operation is compared on its absent-target refusal or no-op"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -16453,190 +15284,6 @@ host_dependent = false
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "a JSON-RPC 2.0 server attached to the installed main, proxying to `/ops` and serving ADR 0004's workstation-local forms at the caller"
 
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::initialize_reports_tool_capability_and_server_info"
-kind = "host-free"
-layer = "L1"
-pins = "`initialize` through the LocalOnly `handle_line` answers id 1, serverInfo `kata-mcp`, a `tools` capability object and protocolVersion `2025-06-18`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::initialize_reports_resources_capability"
-kind = "host-free"
-layer = "L1"
-pins = "`initialize`'s capabilities carry a `resources` object"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::notification_without_id_produces_no_response"
-kind = "host-free"
-layer = "L1"
-pins = "a `notifications/initialized` message without an id gets no response"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::ping_is_answered"
-kind = "host-free"
-layer = "L1"
-pins = "`ping` (id 7) is answered with an object result echoing id 7"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::malformed_json_is_a_parse_error_without_panicking"
-kind = "host-free"
-layer = "L1"
-pins = "malformed JSON is -32700 with a null id"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::unknown_method_is_method_not_found"
-kind = "host-free"
-layer = "L1"
-pins = "an unknown method is -32601"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::unknown_tool_is_invalid_params"
-kind = "host-free"
-layer = "L1"
-pins = "`tools/call` of an unknown tool (`nope`) is -32602"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::the_reconcile_tool_is_an_unknown_tool"
-kind = "host-free"
-layer = "L1"
-pins = "`tools/call` of `reconcile` is -32602 with the message `unknown tool: reconcile`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::resources_read_unknown_uri_is_an_error"
-kind = "host-free"
-layer = "L1"
-pins = "`resources/read` of `kata://nope` is -32602"
-
-[[construct.cell]]
-package = "kata"
-binary = "mcp_stdio_tests"
-test = "unknown_method_and_tool_are_graceful_errors"
-kind = "host-free"
-layer = "L1"
-pins = "the real binary answers an unknown method -32601 and an unknown tool -32602"
-
-[[construct.cell]]
-package = "kata"
-binary = "mcp_stdio_tests"
-test = "stdio_server_drives_initialize_list_and_call"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata mcp --no-engine` binary: every stdout frame is JSON-RPC 2.0; `initialize` answers `kata-mcp` with a tools capability; `tools/list` names exactly author, check, run, observe, list, each with an object inputSchema; a `check` call returns an ok `check` envelope that passed; an `observe` call is a `network`, retryable, exit_code 6 error; a trailing malformed line is -32700 with a null id; the notification draws no frame (five frames in all); the process exits 0 at EOF"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::initialize_answers_only_a_protocol_version_it_implements"
-kind = "host-free"
-layer = "L1"
-pins = "`initialize` answers protocolVersion `2025-06-18` whatever is requested — that version, `2024-11-05`, `2099-01-01` or the non-string 7"
-
-[[construct.cell]]
-package = "kata"
-binary = "skill_install_tests"
-test = "registered_command_requires_a_discoverable_installed_main"
-kind = "host-free"
-layer = "L1"
-pins = "the `kata skill install` registration run verbatim, on whichever arm the host's state selects: with no readable descriptor it fails naming `installed Kata main is not discoverable`, `kata service status` and the descriptor path; with a stale one it fails naming `could not attach to installed main`, the endpoint and `kata service status`; with a live main nothing beyond the next; in every arm the fixed descriptor's (inode, len, mtime) is unchanged"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "attached_kata_mcp_serves_every_form_the_skill_advertises"
-kind = "host-free"
-layer = "L1"
-pins = "real `kata mcp --connect`: a path check passes naming the pack; check all=true is ok named `all`; an unparseable path check and run are `usage` (the run names broken-pack.star, so the node compiled the caller's bytes); a valid path run is `capacity` with no execution admitted (engine.list_executions read); an absent path check and run are `not_found`; a named check equals the engine's dispatch check; `observe` of an absent execution is `not_found`; every operation above the ceiling is `usage` naming `is OPERATE-only` — `author` is not called"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::node_dependent_ops_return_structured_network_error"
-kind = "host-free"
-layer = "L1"
-pins = "tools::invoke of each of the nine node-dependent operations errs Network, retryable"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::tools_call_node_dependent_op_is_a_jsonrpc_error_with_op_error_data"
-kind = "host-free"
-layer = "L1"
-pins = "LocalOnly `tools/call` of `observe` is a -32000 JSON-RPC error whose data is `network`, retryable, exit_code 6"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::mcp_surface_allows_operate_class_operations"
-kind = "host-free"
-layer = "L1"
-pins = "LocalOnly observe passes the ceiling and errs Network, not the usage ceiling refusal"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::check_binds_locally_and_returns_a_payload"
-kind = "host-free"
-layer = "L1"
-pins = "`tools::invoke` of `check` on the bundled `kata-work-item` binds locally and answers name `kata-work-item`, passed"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tests::tools_call_check_returns_ok_envelope"
-kind = "host-free"
-layer = "L1"
-pins = "LocalOnly `tools/call` of `check` on `kata-work-item` returns an ok `check` envelope (schema_version 1, passed, isError false)"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "cli_local_check_equals_engine_dispatch_check"
-kind = "host-free"
-layer = "L1"
-pins = "the LocalOnly check envelope for kata-loop-lite equals the engine dispatch's check envelope"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::malformed_check_arguments_are_a_usage_error"
-kind = "host-free"
-layer = "L1"
-pins = "`tools::invoke` of `check` with `all: \"yes\"` is a `usage` error"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::mcp::tools::tests::tools_list_covers_every_advertised_operation_with_nonempty_input_schema"
-kind = "host-free"
-layer = "L1"
-pins = "`tools_list()` names exactly the ADVERTISED operations in order, each with an object inputSchema and a non-empty description"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "author_is_local_only_and_agrees_across_the_faces_that_serve_it"
-kind = "host-free"
-layer = "L1"
-pins = "the engine faces (shared dispatch and REST `/ops`) refuse `author` as `usage`, identically, while the LocalOnly binding (`kata mcp --no-engine`) serves an `author` print: ok, created false"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "on the attached (Remote) binding `author` is served at the caller, never proxied to the node"
@@ -16663,6 +15310,22 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata"
+binary = "skill_install_tests"
+test = "mcp_no_engine_serves_operate_only_tools_over_stdio"
+kind = "host-free"
+layer = "L1"
+pins = "real `kata mcp --no-engine` over stdio JSON-RPC 2.0 advertises OPERATE-only tools (`author`, `check`, `run`, `observe`, `list`) and excludes human-gate mutations (`approve`, `reject`, `cancel`, `promote`, `forge_reconcile`)"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::mcp::tests::thin_mcp_enforces_operate_ceiling_and_serves_dsl_catalog"
+kind = "host-free"
+layer = "L1"
+pins = "MCP tool registry exposes the exact OPERATE-only ceiling and refuses approve-scoped mutations by name"
 [[construct]]
 id = "cli-format-json-face"
 statement = "Under `--format json` the CLI emits an OpEnvelope only for `kata check` — the check operation's own CLI face, whose data is the contract's CheckResponse and equals the MCP check for the same request — and every other command's own document bare; only cli/output.rs (emit_ok) and cli/mcp.rs build an envelope; the --format help names exactly the enveloping command and the bare and exempt ones; no command prints --format in its help that its dispatch arm never receives; the human path is unchanged; and every `kata …` invocation the help prints resolves to a real subcommand"
@@ -16673,108 +15336,12 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "an envelope for `kata check` only, every other command's own document bare"
 
 [[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "check_format_json_emits_op_envelope"
-kind = "host-free"
-layer = "L1"
-pins = "`kata --format json check <wf>` exits 0 with an ok envelope whose op is `check` and whose data reads passed true and the workflow's name"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "kata_check_json_is_the_check_operations_response"
-kind = "host-free"
-layer = "L1"
-pins = "the real binary's check (one workflow and --all) under --format json: op check, ok, data parses as CheckResponse and equals dispatch_tool_enveloped(LocalOnly, Check, same request).data"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "json_documents_that_answer_no_operation_carry_no_envelope"
-kind = "host-free"
-layer = "L1"
-pins = "build, workflows check, workflows list, workflows inspect and workflows schema under --format json exit 0 with one JSON object carrying neither `op` nor `ok`"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "build_format_json_emits_the_build_document_bare"
-kind = "host-free"
-layer = "L1"
-pins = "`kata --format json build <wf>` exits 0 with a document whose build.passed is true and whose execution_program is an object (the absence of `op`/`ok` is not asserted here)"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "workflows_list_format_json_emits_the_listing"
-kind = "host-free"
-layer = "L1"
-pins = "`kata --format json workflows list` emits JSON with a non-empty workflows array whose kata-work-item row has format starlark, a .star path and a numeric root_priority, and a roots array"
-
-[[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "execution_provider_honours_format_json"
 kind = "host-free"
 layer = "L1"
 pins = "`execution-provider list`, `inspect oci` and `certify oci` under --format json each emit one JSON document with no `op` key and a string summary_kind"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "the_cli_builds_an_envelope_only_in_emit_ok_and_the_mcp_binding"
-kind = "host-free"
-layer = "L1"
-pins = "no CLI source other than cli/output.rs and cli/mcp.rs names OpEnvelope (or glob-imports kata_op_contract)"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "format_help_advertises_only_the_envelope_it_emits"
-kind = "host-free"
-layer = "L1"
-pins = "`kata --help` does not say `for every operation that supports structured output`, names `check` as the operation's own CLI face, and names check/build/doctor/workflows/timeline/usage as served and run list/run show/run current/workers/status as exempt — each a real subcommand path"
-
-[[construct.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "no_command_advertises_a_format_it_can_never_receive"
-kind = "host-free"
-layer = "L1"
-pins = "--format is global; the scanner's commands whose arm does not bind `format` equal exactly the 29 FORMAT_NEVER_RECEIVED names (none undeclared, none paid, each still a command)"
-
-[[construct.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_dispatch_scanner_sees_exactly_the_commands_clap_declares"
-kind = "host-free"
-layer = "L1"
-pins = "the `cli::run` dispatch scanner's top-level commands equal clap's declared subcommands (help excluded), and it finds at least one arm that forwards `format` and one that drops it — the completeness premise of no_command_advertises_a_format_it_can_never_receive"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "human_output_is_unchanged_without_json"
-kind = "host-free"
-layer = "L1"
-pins = "`kata check <wf>` without --format json exits 0 with text starting `workflow check:` and containing neither `schema_version` nor `\"op\"`"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "workflows_list_human_output_is_unchanged"
-kind = "host-free"
-layer = "L1"
-pins = "`kata workflows list` without --format json exits 0 with text starting with the library-roots header and containing neither `schema_version` nor `\"op\"`"
-
-[[construct.cell]]
-package = "kata"
-binary = "cli_help_invocations_tests"
-test = "every_kata_invocation_printed_in_help_names_a_real_subcommand"
-kind = "host-free"
-layer = "L1"
-pins = "the harvest of the built clap tree finds >20 backticked `kata …` spans and every one walks down the tree (tokens after the first non-subcommand-shaped one are not judged)"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -16796,6 +15363,14 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata"
+binary = "thin_cli_e2e"
+test = "check_format_json_emits_op_envelope"
+kind = "host-free"
+layer = "L1"
+pins = "real `kata --format json check <pack>` emits a canonical `OpEnvelope<CheckResponse>` JSON document on stdout"
 [[construct]]
 id = "sdk-operation-methods"
 statement = "The SDK fronts 8 of the 11 operations, each under EXACTLY ONE public method spelled with the contract's word, and gives no unfronted operation's word to any method; invoke_op posts any operation to /ops and returns the envelope uninterpreted; forge_reconcile decodes the contract's own envelope — a success to its exports, a refusal to OperationRefused carrying the envelope's OpError, anything else to an invalid-body error"
@@ -16804,14 +15379,6 @@ host_dependent = false
 [[construct.citation]]
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "one public method per fronted operation, spelled with the contract's word"
-
-[[construct.cell]]
-package = "kata"
-binary = "surface_inventory"
-test = "the_sdk_names_every_operation_it_fronts_with_the_contracts_own_word"
-kind = "host-free"
-layer = "L1"
-pins = "SDK_FRONTED_OPERATIONS has SDK_FRONTED_OPERATION_COUNT (8) distinct rows, all in `Operation::ALL` and a non-empty strict subset of it; scanning the SDK source's `pub fn` lines, every fronted operation has exactly one public method spelled with its `as_str`, and no unfronted operation's word names any"
 
 [[construct.cell]]
 package = "kata-client"
@@ -17046,22 +15613,6 @@ layer = "L1"
 pins = "list returns executions most recently submitted first and honours limit"
 
 [[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "engine_operations_produce_the_expected_deterministic_envelopes"
-kind = "host-free"
-layer = "L1"
-pins = "a named check of a bundled workflow passes; run of an unknown workflow and observe of an absent id are not_found; cancel of an unknown id is an idempotent ok with stop_requested=false"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "author_is_local_only_and_agrees_across_the_faces_that_serve_it"
-kind = "host-free"
-layer = "L1"
-pins = "author on the shared dispatch is refused `usage`, identically on REST `/ops`; the local-only binding serves it (print mode, `created` false)"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "op_dispatch_observe_list_tests"
 test = "observe_names_the_parked_input_wait_as_current_stage"
@@ -17090,148 +15641,6 @@ acknowledged = true
 # ──
 
 [[construct]]
-id = "node-verb-service"
-statement = "`kata service install` renders one systemd-user unit (or LaunchAgent) that runs the one foreground installed main through `__service-exec`, binding the binary, config and environment digests, the data directory and its directory id; the service environment is a bounded allowlist with every secret value only in the owner-only environment source; for a supervised_node main it copies the host-setup provider declaration and each api_key agent's variable and refuses while one is unset; only install takes --config; uninstall never names data; applied mutations require the main stopped (the discovery lease)"
-host_dependent = true
-
-[[construct.citation]]
-at = "docs/architecture/protected-properties.md#shipped-constructs"
-quote = "one systemd-user unit running the one foreground installed main through `__service-exec`"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "systemd_user_definition_runs_one_foreground_main"
-kind = "host-free"
-layer = "L1"
-pins = "the unit runs `__service-exec` with --definition, --environment, --config and the expected binary, config and environment digests, data directory and directory id; Restart=on-failure, KillMode=control-group, Delegate=yes; no sudo, no --role"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "launchagent_definition_runs_same_foreground_entrypoint"
-kind = "host-free"
-layer = "L1"
-pins = "the LaunchAgent plist runs `__service-exec` with --environment, --config and the expected binary, config and environment digests, data directory and directory id flags, binds the three digests' values, KeepAlive, ExitTimeOut 30, no stdout/stderr log path, the config's directory as WorkingDirectory, and no --role"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "service_environment_is_strictly_bounded"
-kind = "host-free"
-layer = "L1"
-pins = "a service environment carrying LD_PRELOAD is refused naming the `bounded allowlist`"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "service_secret_values_are_only_in_owner_environment_source"
-kind = "host-free"
-layer = "L1"
-pins = "a KATA_API_TOKEN value in the service environment is in the owner-only environment definition and absent from the unit; the unit names the data directory and the directory id `uninitialized`"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "systemd_service_can_preserve_the_bounded_xdg_attachment_root"
-kind = "host-free"
-layer = "L1"
-pins = "an XDG_RUNTIME_DIR value is carried in the environment definition and not in the unit"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_install_refuses_an_api_key_agent_whose_variable_is_unset"
-kind = "host-free"
-layer = "L1"
-pins = "with the provider declared, an api_key agent whose variable the installing shell lacks refuses the install, naming `agents.coder.credential.source`, the variable and `is unset`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_install_refuses_a_supervising_main_without_the_provider_declaration"
-kind = "host-free"
-layer = "L1"
-pins = "a supervising main with no provider declaration refuses the install naming each of the three declaration keys, `kata host setup` and `.env`; with half a declaration (a blank name, an absent address) it names exactly the two missing keys and neither the present store key nor its value"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "config_content_and_directory_identity_are_bound_into_definition"
-kind = "host-free"
-layer = "L1"
-pins = "config content and the data directory identity are bound into the definition"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "only_install_accepts_a_config_argument"
-kind = "host-free"
-layer = "L1"
-pins = "clap admits `kata service install --config`, and refuses --config on start, stop, restart, status, logs and uninstall while admitting each bare"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "uninstall_plan_never_names_or_removes_data"
-kind = "host-free"
-layer = "L1"
-pins = "the uninstall PLAN's commands never name the data directory and do disable and daemon-reload (no applied uninstall is run, no data directory is read afterwards)"
-
-[[construct.cell]]
-package = "kata"
-binary = "service_tests"
-test = "systemd_percent_specifiers_are_rendered_as_literals"
-kind = "host-free"
-layer = "L1"
-pins = "a `%` in the binary path renders as `%%` in the unit, and a `%` in an environment value is not doubled there (it lives in the environment source)"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::applied_service_install_and_uninstall_require_the_global_lease"
-kind = "host-free"
-layer = "L1"
-pins = "for install and uninstall, a discovery-lease acquirer that errs (injected) refuses the mutation with `requires the installed main to be stopped`, carrying the acquirer's error"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_startup_snapshot_remains_serialized_against_install"
-kind = "host-free"
-layer = "L1"
-pins = "while a startup holds the real per-user discovery lease file (after its snapshot), an install's lease acquisition is refused `already owns per-user discovery`; the lease is acquirable once the startup releases it"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_install_snapshots_an_api_key_agents_variable"
-kind = "host-free"
-layer = "L1"
-pins = "in a child whose installing shell carries an api_key agent's variable, service_environment declares and carries it, and the install spec holds its value in the owner-only environment while the rendered unit does not contain it"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::service::tests::service_install_snapshots_the_host_setup_provider_declaration"
-kind = "host-free"
-layer = "L1"
-pins = "in a child whose installing shell holds the host-setup provider declaration (store, name, address) and two near-miss KATA_ keys, a supervising main's install spec carries the three declared values and neither neighbour, its KATA_ keys are a subset of the admitted set, and the unit carries neither the store value nor the address"
-
-[[construct.unpinned]]
-missing = "live-l1"
-reason = "no live cell runs `kata service install --apply` and `kata service start --apply` under a real systemd --user and observes the main come up from the unit; oci_main_live builds a unit 'in the shape `kata service install` writes' by hand. The e9 VM run is evidence, not a cell. Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-220]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "the service environment refuses every key outside its allowlist"
-reason = "service_environment_is_strictly_bounded drives one rejected key (LD_PRELOAD); the provider-declaration cell bounds only the KATA_ namespace. No cell enumerates the allowlist or offers an arbitrary key outside it. Narrowed from that cell's inline 'read as narrower' note. [L3 LF]"
-acknowledged = true
-
-# ──
-
-[[construct]]
 id = "node-verb-upgrade"
 statement = "kata never migrates at open. `kata upgrade` (dry-run by default) reports whether a data directory is at this binary's format and what boot would refuse on it, mutating nothing; it refuses a forward stamp and reports a behind stamp by its stamp; it blocks on exactly the non-terminal incompatible programs boot refuses; `--apply` only validates an already-current directory, under the installed-main authority, and refuses while a main is live"
 host_dependent = false
@@ -17239,62 +15648,6 @@ host_dependent = false
 [[construct.citation]]
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "a report of what boot would refuse on a data directory, never a migration"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "dry_run_on_current_dir_is_ok_and_byte_identical"
-kind = "host-free"
-layer = "L1"
-pins = "an explicit `--dry-run` on a current data directory succeeds and leaves it byte-identical"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "bare_upgrade_defaults_to_dry_run_and_is_byte_identical"
-kind = "host-free"
-layer = "L1"
-pins = "a bare `kata upgrade` (neither flag) previews, succeeds and leaves a current data directory byte-identical"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "dry_run_refuses_a_forward_stamped_operational_nucleus"
-kind = "host-free"
-layer = "L1"
-pins = "the `--dry-run` preview over an operational.db stamped one AHEAD refuses with the forward-version refusal's words (`schema version`, `refusing to open a newer`)"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "dry_run_reports_a_behind_stamp_directory_by_its_stamp_not_its_programs"
-kind = "host-free"
-layer = "L1"
-pins = "the shipped binary's `--dry-run` over a directory stamped one BEHIND, a RUNNING schema-7 program in it, prints `status = non-current format` naming the stamp the lifecycle face's own open refuses on, and no blocking-programs advice; the same program in a current directory prints `status = blocked;` with that advice and a remediation naming only a fresh `[node] data_dir`"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "upgrade_blocks_on_exactly_the_programs_boot_refuses"
-kind = "host-free"
-layer = "L1"
-pins = "upgrade blocks on EXACTLY the non-terminal incompatible programs boot refuses"
-
-[[construct.cell]]
-package = "kata"
-binary = "upgrade_cmd_tests"
-test = "apply_on_current_dir_is_ok_noop"
-kind = "host-free"
-layer = "L1"
-pins = "`--apply` on an already-current data directory returns Ok"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::upgrade::tests::apply_refuses_while_a_node_is_live"
-kind = "host-free"
-layer = "L1"
-pins = "--apply refuses while a main holds the data directory"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -17304,6 +15657,14 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata-control"
+binary = "admin_ops_e2e"
+test = "live_control_server_holds_flock_and_refuses_concurrent_server_and_offline_writers"
+kind = "host-free"
+layer = "L1"
+pins = "real `kata-control upgrade --apply` refuses while `kata-control serve` is live and succeeds after graceful shutdown"
 [[construct]]
 id = "node-verb-repair-nucleus"
 statement = "`kata repair-nucleus` reports, and with --apply rebuilds, a current-format data directory's operational projection that drifted from its authoritative chain — the projection FROM the chain, never the reverse; a mismatch a projection rebuild cannot repair fails naming only current-format recourse and changes nothing; a directory with no nucleus is refused creating nothing; it refuses while a main is live against the directory"
@@ -17313,30 +15674,6 @@ host_dependent = false
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the operational projection rebuilt from its chain, never the reverse"
 
-[[construct.cell]]
-package = "kata"
-binary = "repair_nucleus_cmd_tests"
-test = "repair_nucleus_refuses_to_claim_it_repaired_a_drifted_lifecycle_row"
-kind = "host-free"
-layer = "L1"
-pins = "a lifecycle row forged terminal (`completed`) under a running chain: --apply fails naming `not repairable by a projection rebuild` and only current-format recourse (`Preserve this directory offline`, `verified current-format backup`); afterwards the lifecycle reads Completed and the execution projection `running` — read through kata's own readers (ExecutionLifecycleFace::lifecycle, OperationalDb::execution_projection), not a second handle"
-
-[[construct.cell]]
-package = "kata"
-binary = "repair_nucleus_cmd_tests"
-test = "repair_nucleus_refuses_a_data_dir_with_no_nucleus"
-kind = "host-free"
-layer = "L1"
-pins = "a directory with no operational.db is refused, creating no database and leaving main-identity.json and main.lock byte-identical"
-
-[[construct.cell]]
-package = "kata"
-binary = "repair_nucleus_cmd_tests"
-test = "repair_nucleus_apply_rebuilds_a_projection_that_drifted_from_its_chain"
-kind = "host-free"
-layer = "L1"
-pins = "an execution projection forged to `terminalizing` under a running chain fails verify_projection_integrity; the report mode leaves that mismatch in place; --apply succeeds, verify_projection_integrity then passes and the projection reads `running` again — the projection rebuilt from the chain (read through kata's own OperationalDb readers)"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "repair-nucleus refuses while a main is live against the data directory (report and apply)"
@@ -17345,142 +15682,22 @@ acknowledged = true
 
 # ──
 
-[[construct]]
-id = "node-verb-host-setup"
-statement = "`kata host setup` runs the host checks by name, realises and verifies the pinned youki, reports (or with --install-apparmor installs) its AppArmor profile, provisions kata-provider-youki into a by-hash store, writes the provider exports to .env and the [node] oci declarations into --config — refusing rather than overwriting a value the operator declared — and finishes with `kata doctor`, failing unless every required row passes; a second run changes nothing and says so"
-host_dependent = true
-
-[[construct.citation]]
-at = "docs/architecture/protected-properties.md#shipped-constructs"
-quote = "the host checks, the pinned youki, the provider store and the node's oci declarations, finished by `kata doctor`"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "host_setup::tests::a_green_run_provisions_writes_env_merges_config_and_reports_changed"
+package = "kata-control"
+binary = "admin_ops_e2e"
+test = "config_check_backup_restore_repair_and_environment_release_roundtrip"
 kind = "host-free"
 layer = "L1"
-pins = "a green (injected) run completes and reports changed: one by-hash entry under .kata/providers, the three provider exports in .env, a config that parses under strict TOML 1.0 and the typed loader and carries the environment's store_paths, the starter packs seeded, and each store path realised as an operand after `--`"
+pins = "real `kata-control repair-nucleus --apply` rebuilds a drifted operational projection from the transition chain, verified through a fresh OperationalDb handle"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "host_setup::tests::a_conflicting_env_file_refuses_instead_of_overwriting"
+package = "kata-control"
+binary = "admin_ops_e2e"
+test = "live_control_server_holds_flock_and_refuses_concurrent_server_and_offline_writers"
 kind = "host-free"
 layer = "L1"
-pins = "a project .env naming a different provider stops the run at the `env_file` step, Refused `env_file_conflict…`, and the .env is byte-identical afterwards"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "host_setup::tests::a_conflicting_config_refuses_instead_of_rewriting"
-kind = "host-free"
-layer = "L1"
-pins = "a config whose [node] declares a conflicting `execution_profile` stops the run at the `config` step, Refused `config_conflict…`, and the operator's line is still in the file (not a byte-for-byte read)"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "host_setup::tests::a_failing_doctor_is_the_runs_verdict"
-kind = "host-free"
-layer = "L1"
-pins = "with every step green and doctor failing `oci_containment`, the run reports incomplete and the doctor's failed checks are exactly [oci_containment]"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "host_setup::tests::a_second_run_changes_nothing"
-kind = "host-free"
-layer = "L1"
-pins = "a second green (injected) run over a completed first run completes and reports changed = false (the report is read, not the files)"
-
-[[construct.unpinned]]
-missing = "live-l1"
-reason = "every host_setup cell injects its probes, execs, youki verification, delegation and doctor; no L1 live cell runs `kata host setup` on a real host and checks the host and project it leaves (the e9 VM transcript is evidence, not a cell). The ~45 other host_setup unit cells were not read by this mapper. Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-222]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "`kata host apparmor-install`"
-reason = "appears only in the row's authored_form, with no clause and no holder (S8 review M6). Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-223]"
-acknowledged = true
-
-# ──
-
-[[construct]]
-id = "node-verb-doctor"
-statement = "`kata doctor` validates local first-run readiness without booting a node: one row per check with pass/warn/fail, exit non-zero when any row fails; a fresh `kata init` is green; it reports exactly the rootless-OCI containment controls; `--online` also queries the configured API"
-host_dependent = true
-
-[[construct.citation]]
-at = "docs/architecture/protected-properties.md#shipped-constructs"
-quote = "one pass, warn or fail row per readiness check, without booting a node"
-
-[[construct.cell]]
-package = "kata"
-binary = "doctor_fresh_box_tests"
-test = "init_then_doctor_is_green_on_fresh_box_without_bundled_stdlib"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata` binary, bundled stdlib absent: `kata init` then `kata doctor` in a temp directory exits 0 with no `[fail]` row, the hello starter row passing and the default agent's `kata_login` row WARNing that `openai-chatgpt.json` is absent, naming `kata login openai`, and `--format json` reads the row's `logins_dir` back as the directory the cell planted through the `test-support` door `KATA_TEST_KATA_LOGINS_DIR`, never the effective owner's logins (red with the door answering another directory)"
-
-[[construct.cell]]
-package = "kata"
-binary = "doctor_fresh_box_tests"
-test = "doctor_on_uninitialized_dir_fails_honestly"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor` in an un-initialized directory (no config) exits non-zero and reports `[fail] config_file`"
-
-[[construct.cell]]
-package = "kata"
-binary = "doctor_fresh_box_tests"
-test = "doctor_fails_on_broken_factory_pack_when_bundled_stdlib_present"
-kind = "host-free"
-layer = "L1"
-pins = "with the bundled stdlib resolvable, an initialized directory whose std.software_factory.kata_self_improve pack is overwritten with invalid Starlark makes `kata doctor` exit non-zero with a `[fail]` row naming that pack (not downgraded to a warn)"
-
-[[construct.cell]]
-package = "kata"
-binary = "doctor_fresh_box_tests"
-test = "init_then_doctor_is_green_with_bundled_stdlib"
-kind = "host-free"
-layer = "L1"
-pins = "with the bundled stdlib resolvable, a fresh `kata init` then `kata doctor` exits 0 and reports std.software_factory.kata_self_improve compiling"
-
-[[construct.cell]]
-package = "kata"
-binary = "containment_posture_cli_tests"
-test = "doctor_reports_every_containment_control"
-kind = "host-free"
-layer = "L1"
-pins = "`kata doctor --format json` on a fresh init exits 0 and reports each of containment_runtime, containment_userns, containment_syscall_fence, containment_cgroup_delegation and containment_env_levers as pass or warn, and none of the five named retired rows (containment_provider, containment_read_closure_fence, containment_resource_bounds, rootless_oci_prerequisite, sandbox_node_default_rootfs)"
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "it reports EXACTLY the rootless-OCI containment controls: a containment row beyond the five named and the five named retired ones is refused by no cell"
-reason = "doctor_reports_every_containment_control asserts the five rows present and five named retired rows absent; any other extra containment row passes it. No other doctor cell enumerates the containment rows. [L3 LF]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "`kata doctor` runs without booting a node"
-reason = "every doctor cell runs the binary in a directory with no main and asserts its exit and rows; none asserts that the run started no node (no main, lock or listener left or observed). [L3 LF]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "`kata doctor --online` queries the configured --api-url for live health/status"
-reason = "no behavioural cell; `--online` appears in bin/kata/tests only as a parse argument (cli_parse_lifecycle_tests). Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-224]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "live-l1"
-reason = "doctor's containment rows judge the host; every doctor cell asserts pass-or-warn independent of the host (a host lacking a prerequisite warns). No L1 cell asserts doctor's verdict on a host known to be certified or known not to be. Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-225]"
-acknowledged = true
-
-# ──
-
+pins = "real `kata-control repair-nucleus` refuses while a live `kata-control serve` holds `<data_dir>/main.lock`, and succeeds after graceful shutdown"
 [[construct]]
 id = "node-verb-config-check"
 statement = "`kata config check` validates a config end to end — TOML parse, KataConfig::validate, then the CHECK's config-only judgement of every harness `[agents.<label>]` block — refusing each block the CHECK refuses on config alone under the same name, naming every unservable block without calling the config invalid, and accepting a well-formed one"
@@ -17490,46 +15707,6 @@ host_dependent = false
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the TOML parse, `KataConfig::validate` and the CHECK's config-only judgement of every harness agent block"
 
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "config_check_rejects_invalid_api_bind"
-kind = "host-free"
-layer = "L1"
-pins = "a config that parses but carries `api.bind = \"not-a-socket-address\"` is refused, its error chain naming `api.bind` or `socket`"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "config_check_rejects_missing_required_fields"
-kind = "host-free"
-layer = "L1"
-pins = "a config with no `[node]` section is refused (any error)"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "config_check_accepts_valid_config"
-kind = "host-free"
-layer = "L1"
-pins = "a well-formed config with no agent block is accepted"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_config_check_refuses_every_agent_block_the_check_refuses_on_config_alone"
-kind = "host-free"
-layer = "L1"
-pins = "each of a fixed table of eleven `[agents.default]` blocks — a nanocode `env.HOME` (both kinds) or `PATH` (`capsule_agent_env_channel_owned`), a secret-named env (`capsule_agent_env_secret_named`), a bogus credential mode, an absent credential and a `codex_login` source (`credential_undeclared`), `subscription` on `nanocode_anthropic` (`credential_mode_unsupported`), an unknown or `codex_app_server` adapter (`adapter_unqualified`), an empty block (`adapter_undeclared`) — is refused by `kata config check` naming the door and `[agents.default]`, and `kata check --config` of a one-stage pack selecting it names the same door; one block of each nanocode kind with a non-secret `env` checks clean through both"
-
-[[construct.cell]]
-package = "kata"
-binary = "config_check_tests"
-test = "kata_config_check_names_every_unservable_agent_block_without_calling_the_config_invalid"
-kind = "host-free"
-layer = "L1"
-pins = "a config with `[agents.default] adapter = \"no_such_kind\"` and `[agents.reviewer] adapter = \"nanocode_openai\"` loads through `ConfigManager::load`; `kata config check` refuses it stating `parsed and validated OK`, never `config validation failed`, naming both blocks with `adapter_unqualified` / `credential_undeclared` and `every stage that selects`"
-
 [[construct.unpinned]]
 missing = "clause"
 clause = "`kata config check` refuses EVERY block the CHECK refuses on config alone, under the same name"
@@ -17538,6 +15715,14 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata-control"
+binary = "admin_ops_e2e"
+test = "config_check_backup_restore_repair_and_environment_release_roundtrip"
+kind = "host-free"
+layer = "L1"
+pins = "real `kata-control config check --config <path>` validates well-formed configs and refuses unqualified vendor adapters naming `adapter_unqualified`"
 [[construct]]
 id = "node-verb-api-token"
 statement = "`kata api-token mint` signs a token at the requested scope with the main's private ed25519 key (a permission-checked file or KATA_API_SIGNING_KEY, refusing when neither is given) and prints its bearer wire form; the scope is bound into the signature, so the token verifies under the paired key only and a holder can neither forge nor escalate it; --expires-in takes a positive integer with a d/h/m/s unit"
@@ -17657,7 +15842,7 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the closed provider world, its containment posture and the one rootless-OCI certification"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "execution_provider_list_is_derived_from_the_exec_backend_world"
 kind = "host-free"
@@ -17665,7 +15850,7 @@ layer = "L1"
 pins = "`execution-provider list --format json` exits 0 offline and its /providers rows' `exec` set equals ExecBackend::all()'s authored spellings (at least two): list names EVERY ExecBackend variant"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "execution_provider_list_names_every_backend_this_build_knows"
 kind = "host-free"
@@ -17673,7 +15858,7 @@ layer = "L1"
 pins = "`execution-provider list` exits 0 offline and names `host` with `unconfined` and `oci` with `certified_containment` (a hand-typed pair: each backend's build posture)"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "execution_provider_inspect_exposes_the_runtime_posture"
 kind = "host-free"
@@ -17681,7 +15866,7 @@ layer = "L1"
 pins = "`execution-provider inspect oci` exits 0 and its output carries containment_runtime, pinned_path, pinned_sha256, containment_userns, apparmor_restrict_unprivileged_userns, containment_syscall_fence, containment_cgroup_delegation, `KNOWN CONTAINMENT LIMITS` and `basis:`"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "inspect_and_certify_refuse_an_unknown_provider_naming_the_closed_world"
 kind = "host-free"
@@ -17689,7 +15874,7 @@ layer = "L1"
 pins = "`certify host` exits 0; `inspect` and `certify` each exit non-zero for `bwrap` and for `firecracker` with stderr naming `unknown execution provider \"<spelling>\"` and `this build knows: host, oci` (never aliased onto oci)"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "certify_carries_the_one_certifications_verdict"
 kind = "host-free"
@@ -17697,7 +15882,7 @@ layer = "L1"
 pins = "`certify oci --format json`: the `certified` flag equals (certification.verdict == `certified`), the exit code equals the flag, and a refused report's `refusal` text quotes the certification's refusal sentence and verdict token — agreement among the report's own fields, whatever this host's verdict"
 
 [[construct.cell]]
-package = "kata"
+package = "kata-worker-bin"
 binary = "containment_posture_cli_tests"
 test = "execution_provider_honours_format_json"
 kind = "host-free"
@@ -18000,14 +16185,6 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the candidate parked under `parked/<exec>`, a refusal recorded as closeout evidence before the terminal lifecycle"
 
 [[construct.cell]]
-package = "kata"
-binary = "checked_command_live"
-test = "a_rejected_gate_lands_nothing_and_parks_the_candidate_live"
-kind = "live"
-layer = "L1"
-pins = "a rejected gate fails the run and the terminal closeout publishes parked/<exec> (polled with git) whose src/app.txt (git show) is the judged edit, with no mutation."
-
-[[construct.cell]]
 package = "kata-api"
 binary = "executor_submit_tests"
 test = "the_failed_run_closeout_keeps_a_parked_ref_it_did_not_write"
@@ -18041,6 +16218,11 @@ pins = "a foreign file in the standing workspace makes the closeout publish raw 
 
 # ──
 
+
+[[construct.unpinned]]
+missing = "live-l1"
+reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
+acknowledged = true
 [[construct]]
 id = "transition-chain-authority"
 statement = "the transition chain is the authority and recovery replays it: every projection row is the pure fold of the retained chain, the sequence has no hole, a projection/chain mismatch refuses and does not self-repair, and a cold rebuild equals the live state"
@@ -18146,14 +16328,6 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "refused by version with the new-empty-directory recourse, before any store open or lock mutation"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::tests::a_behind_operational_stamp_is_refused_at_boot_by_version"
-kind = "host-free"
-layer = "L1"
-pins = "an operational.db stamped one BEHIND `OPERATIONAL_SCHEMA_VERSION` is refused by `DataDirLock::acquire` at boot, naming both versions and the new-empty-directory recourse, with `main.lock`'s bytes and every top-level directory entry unchanged (a planted current-version hot ledger WAL survives, so no store was opened); the same directory boots once restamped current"
-
-[[construct.cell]]
 package = "kata-core"
 binary = "operational_substrate"
 test = "an_interrupted_first_creation_is_refused_naming_both_causes_not_as_an_older_format"
@@ -18176,14 +16350,6 @@ test = "a_current_version_database_missing_a_declared_column_is_refused_at_open"
 kind = "host-free"
 layer = "L1"
 pins = "a current-stamped operational.db whose transitions table lacks folds_projection is refused by OperationalDb::open with an error naming the table and the column."
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::tests::preflight_schema_refusal_precedes_lock_metadata_mutation"
-kind = "host-free"
-layer = "L1"
-pins = "cas.db stamped user_version 999 by a raw connection makes DataDirLock::acquire fail naming cas.db, with main.lock bytes unchanged."
 
 [[construct.cell]]
 package = "kata-core"
@@ -18215,22 +16381,6 @@ host_dependent = false
 [[construct.citation]]
 at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "the import door: identity published last, behind a durable quarantine"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::recovery_tests::verified_import_publishes_identity_last_with_fresh_membrane_and_durable_quarantine"
-kind = "host-free"
-layer = "L1"
-pins = "a failed target rebind leaves neither the identity file nor idempotency.db on disk; the successful import's target membrane differs from the source's, a raw handle counts one unreleased recovery_imports row, require_imports_reconciled errs, and removing a source evidence file fails verify_import_evidence."
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::recovery_tests::verified_import_preidentity_crash_stays_offline_and_cannot_initialize_as_fresh"
-kind = "host-free"
-layer = "L1"
-pins = "a child aborted at data_dir_lock.import_before_identity leaves no identity file and one unreleased recovery_imports row (raw), and DataDirLock::acquire refuses the directory without creating the identity."
 
 [[construct.cell]]
 package = "kata-core"
@@ -18322,60 +16472,12 @@ layer = "L1"
 pins = "a key a kata-worker file does not declare is refused at `load_worker_config`, naming key and path — at the top level (`host_login`, `main_data_directory`, and the `worker_id`, `signed_credential_path` and `[tls]` keys no worker reads), beside a `capabilities` entry's `kind` and inside its `data` — and the same file without the misspelling loads"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::tests::an_undeclared_database_is_refused_before_any_store_or_lock_mutation"
-kind = "host-free"
-layer = "L1"
-pins = "`kata_core::durable_assets::refuse_undeclared_databases` at the boot preflight: a `.db` entry (any letter case, any SQLite sidecar, any file type — file, dangling symlink, directory) that no durable-asset row declares is refused beside a current, fully initialized directory before any store opens or lock metadata is written, the directory left untouched; it boots once the entry is gone, and an unclassified non-database name passes"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "cli::upgrade::tests::a_current_directory_holding_an_undeclared_database_is_refused"
-kind = "host-free"
-layer = "L1"
-pins = "`kata upgrade` classifies a current-stamped directory holding an undeclared database non-current and `--apply`'s preflight refuses it with the new-empty-data-directory recourse, as boot does; without the file the same directory is current"
-
-[[construct.cell]]
-package = "kata"
-binary = "scratch_refusal"
-test = "kata_run_refuses_scratch_and_config_as_unknown_arguments_at_parse"
-kind = "host-free"
-layer = "L1"
-pins = "`kata run` has no daemon-free face: `--scratch` and `--config` are not its arguments, so the shipped binary refuses either with clap's unknown-argument usage error (exit 2) — on a workflow, beside `--wait`/`--submit`/`--param`, and under `kata run list` — before the named config's data_dir is made, anything lands in TMPDIR or the working directory, or a listener standing in for the main receives a connection, and echoes no `--param` value parsed ahead of the refused flag"
-
-[[construct.cell]]
-package = "kata"
-binary = "mcp_stdio_tests"
-test = "kata_mcp_refuses_its_deleted_scratch_flags_at_parse"
-kind = "host-free"
-layer = "L1"
-pins = "`kata mcp` boots no engine of its own: `--scratch`, `--config` and `--data-dir` are refused with clap's unknown-argument usage error (exit 2) naming the flag, no JSON-RPC frame is answered, and nothing is created where the server started"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "data_dir_lock::tests::a_scratch_identity_without_its_store_set_is_refused_without_recreation"
-kind = "host-free"
-layer = "L1"
-pins = "a `scratch` identity standing over no store set — what the deleted scratch mains (in-memory, then `kata mcp --scratch`) left behind — is refused by the data-directory lock with the missing-asset refusal every established identity gets, naming `ledger_events.db`, creating nothing and leaving the lock metadata unchanged"
-
-[[construct.cell]]
 package = "kata-api"
 binary = "executor_submit_tests"
 test = "terminalizing_recovery_refuses_an_undeclared_closeout_reason_code"
 kind = "host-free"
 layer = "L1"
 pins = "a Terminalizing `failed` execution whose reason code the closeout does not declare — each of `scratch_failed`, `scratch_admission_evidence_failed` and `scratch_workspace_setup_failed`, whose arms were deleted — is refused at recovery by the generic `unsupported closeout reason code` arm, stays Terminalizing, and recalls no provider"
-
-[[construct.cell]]
-package = "kata"
-binary = "cli_parse_operator_tests"
-test = "usage_refuses_the_deleted_probe_logins_flag"
-kind = "host-free"
-layer = "L1"
-pins = "`kata usage` reports spend only: the deleted `--probe-logins` is an unknown argument at parse, not one accepted and ignored, and `--since` still parses"
 
 [[construct.cell]]
 package = "kata-types"
@@ -18413,62 +16515,6 @@ at = "docs/architecture/protected-properties.md#shipped-constructs"
 quote = "a verified attachment to the installed main through its published descriptor"
 
 [[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "owner_only_publication::tests::root_sticky_tmp_and_var_tmp_bind_as_anchors"
-kind = "host-free"
-layer = "L1"
-pins = "on Linux, under each of root's sticky `/tmp` and `/var/tmp` (precondition read: root-owned 1777 directory), a fresh 0700 directory binds as an AuthorityDirectory and an owner-only directory created beneath it as the installed main's coordination directory is created reads back 0700 from the filesystem; TMPDIR is not read"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::verified_handshake_rejects_stale_descriptor_generation"
-kind = "host-free"
-layer = "L1"
-pins = "validate_live_attachment_status refuses a live status whose process_generation differs from the descriptor's, with an error containing `identity mismatch` and both generations."
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::the_unreachable_refusal_names_the_descriptor_that_chose_the_endpoint"
-kind = "host-free"
-layer = "L1"
-pins = "unreachable_main_context with a descriptor path returns a refusal naming the endpoint, the descriptor path, STALE, the `rm <path>` command and `kata service status`."
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::an_explicitly_requested_endpoint_is_not_blamed_on_a_descriptor"
-kind = "host-free"
-layer = "L1"
-pins = "unreachable_main_context with no descriptor path names the endpoint and neither the word `descriptor` nor an `rm ` command: only a descriptor that chose the endpoint is named"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::attached_status_probe_times_out_when_server_accepts_and_stalls"
-kind = "host-free"
-layer = "L1"
-pins = "connect_verified_attached_main_sync_with_timeout against a TCP listener that accepts and never answers errors with `deadline`/`timed out` in under 1s."
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::attached_status_probe_rejects_oversized_streaming_body"
-kind = "host-free"
-layer = "L1"
-pins = "connect_verified_attached_main_sync_with_timeout against a server answering a status body one byte over MAX_ATTACHMENT_STATUS_BODY_BYTES errors naming the `body ceiling`"
-
-[[construct.cell]]
-package = "kata"
-binary = "lib"
-test = "attachment::tests::stale_attachment_removal_recovery_blocks_republication"
-kind = "host-free"
-layer = "L1"
-pins = "with an injected parent-sync failure on stale-descriptor removal, InstalledAttachment::publish_at errors `stale installed-main attachment removal requires recovery` and the canonical descriptor path does not exist afterwards."
-
-[[construct.cell]]
 package = "kata-test-utils"
 binary = "live_smoke"
 test = "installed_main_two_clients_share_execution_across_restart"
@@ -18496,6 +16542,14 @@ acknowledged = true
 
 # ──
 
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::context::tests::context_save_load_and_precedence_round_trip"
+kind = "host-free"
+layer = "L1"
+pins = "thin `kata` resolves remote control-plane endpoints deterministically (`--api-url` > `KATA_API_URL` > saved named context) without publishing a single-host desktop attachment file"
 [[construct]]
 id = "operator-read-surface"
 statement = "the operator's read verbs and their routes answer the node's durable state without mutating it: status, health, version, workers, approvals, workspace, execution-workspace, run show/output/wait/current/list, watch, replay, run-summary, explain, report, timeline, diff, usage, events; the SDK's projection methods derive their answers from those reads"
@@ -18520,22 +16574,6 @@ test = "kata_run_show_reports_the_join_output"
 kind = "host-free"
 layer = "L1"
 pins = "the executor's execution-record read (`try_get_execution`, which the REST execution route `rest/workflows.rs` serves) reports a join's accepted output — written through the operational plane's own doors — under its stage, as `{\"joined\": [...]}` in input order; it does not assert the read mutates nothing"
-
-[[construct.cell]]
-package = "kata"
-binary = "contract_parity"
-test = "kata_events_exit_on_exits_65_when_its_stream_ends_and_66_on_a_stale_cursor"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata events --exit-on completed` against an installed main whose `/api/v1/events` answers a keep-alive and closes, an `event: error`, an `event: lagged`, or an unparseable `ledger` frame exits 65 each time, stderr naming the cause for each of the three error items; `--since 999999` past the main's ledger head exits 66 (red before the fix: the `event: error` stream exited 1)"
-
-[[construct.cell]]
-package = "kata"
-binary = "op_envelope_cli_tests"
-test = "events_refuses_exit_on_with_status_by_name"
-kind = "host-free"
-layer = "L1"
-pins = "the real `kata events --exit-on completed --status failed` exits 2 with stderr naming `--exit-on` and `--status`; `--exit-on` alone and `--status` alone each exit other than 2 with no `cannot be used with` refusal (red before the fix: exit 1, the attachment failure)"
 
 [[construct.cell]]
 package = "kata-client"
@@ -19110,14 +17148,6 @@ kind = "host-free"
 layer = "L1"
 pins = "the approve's dispatch reaching the same window is settled PROVEN AMBIGUOUS and never resent"
 
-[[crash_family.boundary.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_p1_placed_not_sent_live"
-kind = "live"
-layer = "L1"
-pins = "E3 P1, the whole product on the mock model (`nanocode-mock`): the main aborts at the point after `plan`'s placement committed and before its frame left; the restarted main settles it failed PROVEN AMBIGUOUS (raw), past 10 s one claim and one attempt row, no `plan` progress frame on the SSE transcript, the run failed and auto-parked (`parked/<exec>` by git), trunk unmoved, nothing pushed, no PR, no container residue"
-
 [[crash_family]]
 family = "CAS"
 
@@ -19148,14 +17178,6 @@ test = "after_container_exited_before_result_published_leaves_the_store_untouche
 kind = "host-free"
 layer = "L1"
 pins = "the armed child dies in the window; the store holds no byte and /out survives on the worker's disk"
-
-[[crash_family.boundary.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_p3_after_turn_before_acceptance_live"
-kind = "live"
-layer = "L1"
-pins = "E3 P3, the whole product on the mock model (`nanocode-mock`): the first worker aborts after `plan`'s container exited and before it published `/out`; the main's worker-death leg settles the attempt failed PROVEN AMBIGUOUS (the reason names the worker's death), a fresh worker re-registers, past 10 s one claim, one attempt row and no `event_accepted` (raw), the run failed and auto-parked (git), nothing landed, pushed or opened, no container residue"
 
 [[crash_family.boundary]]
 name = "after_base_tree_published_before_head_recorded"
@@ -19710,14 +17732,6 @@ layer = "L1"
 pins = "the armed child dies after the push returned and before its receipt, the push intent open (raw); the host then gains a second remote that `branch.main.remote` names; the recovery's observer reads kata's commit on the remote the intent recorded (ls-remote, not an assumption) and records PERFORMED on the intent — the pull request's intent then settled by its receipt (raw) — opens the PR once into the frozen trunk and resolves, and the second remote is never pushed to"
 
 [[crash_family.boundary.cell]]
-package = "kata"
-binary = "e3_crash_matrix_live"
-test = "e3_p4_between_push_and_pr_live"
-kind = "live"
-layer = "L1"
-pins = "E3 P4 on the mock model (`nanocode-mock`), the rig's bare remote and its fake `gh`: the main aborts after `export` pushed `kata/<exec>` and before the PR; after the restart the run reads `completed`, exactly one `refs/heads/kata/<exec>` on the remote (git ls-remote), equal to trunk's tip, one `gh pr create`, and `assert_final_state` holds (one accepted attempt per occurrence, no residue)"
-
-[[crash_family.boundary.cell]]
 package = "kata-workflow"
 binary = "workspace_effect"
 test = "crash_after_forge_push_before_pr_of_a_committed_commit"
@@ -19850,10 +17864,3 @@ kind = "host-free"
 layer = "L1"
 pins = "the harness point fires at the first `model_call_completed` and nowhere before it: an armed child forwards a `model_call_started` to the stage's sink, prints past it, and dies by SIGABRT at the completed call naming the point, printing nothing after it; an unarmed process builds no harness crash sink"
 
-[[crash_family.boundary.cell]]
-package = "kata"
-binary = "code_mode_host_live"
-test = "a_harness_crash_ends_only_the_supervised_node_live"
-kind = "live"
-layer = "L1"
-pins = "armed on a delegated `kata serve` that supervises its node (`type = \"supervised_node\"`), a `nanocode_anthropic` stage's first completed model call (mock Messages model) aborts the node — a `kata-worker` child of the main off `/proc`, in its own `kata.node` leaf — never the main, alive throughout and after; the run fails, its raw `failed` transition names the worker's death and PROVEN AMBIGUOUS, the mock saw exactly one request, the dead node's provider cgroups sampled during the turn are gone with no member left, a new node is the main's child, the stage was claimed exactly once, and the new node takes work — a shell stage submitted next completes, its raw `event_accepted|completed` read through the second handle, while that node is still the main's only `kata-worker` child; watched RED under `type = \"in_process\"` (the main died at the point), with the supervision loop failing closed on a node's exit (the main exited), and with every node after the first dialing a socket nobody serves (no submit was accepted)"

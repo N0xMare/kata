@@ -1,140 +1,62 @@
-//! Kata CLI surface.
+//! Thin, macOS/Linux-portable `kata` toolchain & remote-control CLI surface.
 //!
-//! The production surface has one installed durable main (`kata serve` or the
-//! native user service). Operator commands and `kata mcp` attach to it; a
-//! workflow runs only there.
-//!
-//! The module is split into one file per subcommand group:
-//!
-//! * `types` — clap subcommand enums
-//! * `workflows` — `kata workflows list` / `inspect`
-//! * `solo` — foreground installed-main boot
-//! * `config_check` — `kata config check` and the typed-summary
-//!   printer used by `solo` boot
-
-use std::path::{Path, PathBuf};
-
-use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+//! Links ZERO runtime, database, VCS, worker, agent, or Linux-only crates.
 
 mod api_token;
-mod backup;
-mod config_check;
-pub(crate) mod doctor;
+mod context;
 mod evidence;
-mod execution_provider;
-pub(crate) mod init;
-mod login;
+mod init;
 pub mod mcp;
-mod node_environment;
 mod operator;
 mod output;
-mod recovery_artifact_verifier;
-mod recovery_capture;
-mod recovery_references;
-mod recovery_restore;
-mod repair_nucleus;
-mod repo_ignore;
-mod service;
 mod skill;
-mod solo;
-mod syscall_probe;
 mod types;
-mod upgrade;
-mod workflows;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use futures::StreamExt as _;
+use kata_client::KataClient;
+use kata_op_contract::OpError;
+use kata_program::bundle::pack_source_bundle_from_file;
+use kata_program::library::WorkflowLibrary;
+use kata_program::preflight::build_workflow_compiled_artifact_from_file_with_facts;
+use kata_types::bundle::SourceBundle;
+use kata_types::config::KataConfig;
+use kata_types::deployment_facts::DeploymentFacts;
+use kata_types::execution::{ExecutionRecord, ExecutionStatus};
 
 pub use output::OutputFormat;
-
-pub(crate) use kata_types::config::DELEGATED_SCOPE;
 pub use types::{
-    ApiTokenCmd, CliApiScope, ConfigCmd, EvidenceCmd, ExecutionProviderCmd, FactoryCmd, HostCmd,
-    LoginCmd, LoginProviderArg, MemoryCmd, NodeCmd, NodeEnvironmentCmd, RunCmd, SandboxCmd,
-    ServiceCmd, SkillCmd, SkillHost, SteerCmd, WorkflowsCmd,
+    ApiTokenCmd, BundleCmd, CliApiScope, ContextCmd, EvidenceCmd, FactoryCmd, MemoryCmd, RunCmd,
+    SkillCmd, SkillHost, SteerCmd, WorkflowsCmd,
 };
 
-/// Test-only helpers — re-exports gated through `cli::testing` so that
-/// integration tests under `bin/kata/tests/` can reach internals
-/// without those internals appearing in shipped builds. The crate's self
-/// dev-dependency enables `test-support` for integration-test binaries.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub mod testing {
-    /// Initialize the current fixed persistent-engine store set for CLI
-    /// integration fixtures through the same identity-last path as production.
-    pub fn initialize_clean_data_dir_for_test(path: &std::path::Path) -> anyhow::Result<()> {
-        drop(crate::data_dir_lock::DataDirLock::initialize_installed_for_test(path)?);
-        Ok(())
-    }
+pub(crate) use kata_types::config::DELEGATED_SCOPE;
 
-    pub use super::backup::run_restore_cmd_with_lease_paths;
-    pub use super::config_check::{
-        config_check, render_agent_listing, render_stdlib_roots, render_vcs_preflight,
-    };
-    pub use super::doctor::{DoctorStatus, doctor_report_with_logins_dir};
+use self::context::{ClientConfig, ContextEntry, config_path, resolve_current_endpoint};
 
-    /// A logins directory that holds no kata login, for
-    /// [`doctor_report_with_logins_dir`]: `no-kata-logins` beside `config`,
-    /// which nothing creates. A doctor cell plants it so its `kata_login` row
-    /// never reads the effective owner's own logins.
-    #[must_use]
-    pub fn no_kata_logins(config: &std::path::Path) -> Result<std::path::PathBuf, String> {
-        Ok(config
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("no-kata-logins"))
-    }
-    pub use super::node_environment::{
-        RELEASE_REQUIRES_STOPPED_MAIN, run_release_cmd_with_lease_paths,
-    };
-    pub use super::repair_nucleus::{
-        run_repair_nucleus_cmd, run_repair_nucleus_cmd_with_lease_paths,
-    };
-    pub use super::upgrade::{
-        execution_program_compatibility_plan, resolve_data_dir, run_upgrade_cmd,
-        run_upgrade_cmd_with_lease_paths,
-    };
-}
-
-use crate::host_setup;
-use crate::provider_install;
-
-/// Top-level Kata CLI.
 #[derive(Debug, Parser)]
-#[command(name = "kata", version, about = "Kata coordination binary")]
+#[command(
+    name = "kata",
+    version,
+    about = "Thin, portable kata toolchain & remote-control client CLI"
+)]
 pub struct Cli {
-    /// Base URL of the installed Kata main. Used by operator-facing
-    /// commands such as `kata watch` and `kata run list`. When the API
-    /// is token-protected, set `KATA_API_TOKEN` for the bearer token.
-    #[arg(
-        long,
-        env = "KATA_API_URL",
-        default_value = "http://127.0.0.1:8400",
-        global = true
-    )]
-    pub api_url: String,
+    /// Base URL of the remote kata-control API (overrides saved context and KATA_API_URL).
+    #[arg(long, global = true)]
+    pub api_url: Option<String>,
 
-    /// Global output format for the commands that HAVE a human text
-    /// renderer. Defaults to human-readable text.
-    ///
-    /// `json` makes `check` — the `check` operation's own CLI face — emit the
-    /// schema'd, versioned `OpEnvelope` (`{op, schema_version, ok, data}`)
-    /// whose `data` is that operation's response, the document the MCP `check`
-    /// tool and REST `/ops/check` return. Every other such command emits its
-    /// own JSON document bare, with no envelope, because it is no operation's
-    /// response: build, doctor, workflows list/inspect/check/schema,
-    /// sandbox install-external-provider, host setup/apparmor-install,
-    /// execution-provider, explain, report, factory report, timeline, diff,
-    /// usage. None of these takes a per-command `--json`.
-    ///
-    /// It does NOT wrap the operator read commands. Those emit bare
-    /// records in every format and always have — one JSON document
-    /// (`run show`, `run output`, `run current`, `run wait`, `status`,
-    /// `health`, `version`, `workspace`, `execution-workspace`) or
-    /// newline-delimited JSON, one record per line (`run list` under
-    /// `--json`/`--format json`, `workers`, `approvals`,
-    /// `steer`). `run list`'s raw NDJSON is deliberate: enveloping it
-    /// would break every consumer that parses that stream. The `factory`
-    /// subcommands likewise emit bare JSON in every format.
+    /// Named deployment context from `~/.config/kata/config.toml`.
+    #[arg(long, env = "KATA_CONTEXT", global = true)]
+    pub context: Option<String>,
+
+    /// Output format (`human` or `json`). `run list` emits newline-delimited
+    /// JSON (NDJSON), one execution record per line, under `--format json` / `--json`.
     #[arg(long, value_enum, default_value_t = OutputFormat::Human, global = true)]
     pub format: OutputFormat,
 
@@ -142,1141 +64,319 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Whether an error from this invocation needs the native-service diagnostic
-/// fallback before the normal tracing subscriber exists.
-#[doc(hidden)]
-#[must_use]
-pub fn is_native_service_invocation(cli: &Cli) -> bool {
-    matches!(&cli.command, Command::ServiceExec { .. })
-        || matches!(&cli.command, Command::Serve { .. })
-            && std::env::var_os(crate::attachment::SERVICE_DISCOVERY_LEASE_FD_ENV).is_some()
-}
-
-/// Detect the native manager/trampoline boundary before Clap can reject argv.
-/// The installed definition places `__service-exec` exactly at argv[1]; the
-/// exec'd `serve` image carries at least one reserved descriptor marker even
-/// when a malformed partial handoff must later fail closed.
-#[doc(hidden)]
-#[must_use]
-pub fn is_raw_native_service_invocation() -> bool {
-    raw_native_service_invocation_from(
-        std::env::args_os().nth(1).as_deref(),
-        std::env::var_os(crate::attachment::SERVICE_DISCOVERY_LEASE_FD_ENV).is_some(),
-        std::env::var_os(crate::authority_file::SERVICE_CONFIG_SNAPSHOT_FD_ENV).is_some(),
-    )
-}
-
-fn raw_native_service_invocation_from(
-    first_argument: Option<&std::ffi::OsStr>,
-    discovery_handoff: bool,
-    config_handoff: bool,
-) -> bool {
-    first_argument == Some(std::ffi::OsStr::new("__service-exec"))
-        || discovery_handoff
-        || config_handoff
-}
-
-/// Load an operator-local `.env` only for an ordinary CLI process.
-///
-/// The installed-service trampoline clears the environment and execs `serve`
-/// with an immutable, digest-bound snapshot plus two reserved descriptor
-/// markers. Neither the manager-launched trampoline nor that second image may
-/// read `.env`: the former has an exact hidden argv and the latter would add
-/// post-install values outside the snapshot digest. Either marker suppresses
-/// dotenv loading; malformed partial handoffs fail later without consulting
-/// ambient working-directory state. The presence-only `KATA_NO_DOTENV`
-/// process marker provides the same suppression for any ordinary invocation.
-///
-/// `.env` never overrides a launch value. dotenvy judges a variable present
-/// with `std::env::var`, which errs on a value that is not UTF-8 as on an
-/// unset one, so such a launch value is put back after the load: a worker
-/// refuses that key by name instead of lifting the file's.
-///
-/// Called first in `main`, before any thread exists: it writes the process
-/// environment.
-#[doc(hidden)]
-pub fn load_operator_dotenv() {
-    let service_trampoline =
-        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__service-exec"));
-    let native_service_handoff = service_trampoline
-        || std::env::var_os(crate::attachment::SERVICE_DISCOVERY_LEASE_FD_ENV).is_some()
-        || std::env::var_os(crate::authority_file::SERVICE_CONFIG_SNAPSHOT_FD_ENV).is_some();
-    if should_load_operator_dotenv(
-        native_service_handoff,
-        !kata_types::operator_dotenv_enabled(),
-    ) {
-        let _ = LAUNCH_ENV_NAMES.set(std::env::vars_os().map(|(name, _)| name).collect());
-        let undecodable: Vec<_> = std::env::vars_os()
-            .filter(|(_, value)| value.to_str().is_none())
-            .collect();
-        let _ = dotenvy::dotenv();
-        restore_launch_values(undecodable);
-    }
-}
-
-/// Put back each launch value `.env` replaced — only a value that is not UTF-8
-/// can be, since dotenvy leaves every variable `std::env::var` reads.
-#[allow(unsafe_code)]
-fn restore_launch_values(launch: Vec<(std::ffi::OsString, std::ffi::OsString)>) {
-    for (name, value) in launch {
-        if std::env::var_os(&name).as_ref() != Some(&value) {
-            // SAFETY: `load_operator_dotenv` runs first in `main`, before any
-            // thread exists, so nothing reads or writes the environment
-            // concurrently — the same boundary dotenvy's own `set_var` relies on.
-            unsafe { std::env::set_var(&name, &value) };
-        }
-    }
-}
-
-/// A variable of the environment this process was LAUNCHED with — `None` for
-/// one only `.env` supplied. `.env` never overrides a launch value, so a
-/// launch value is the one a rewritten `.env` cannot change.
-pub(crate) fn launch_env_var(key: &str) -> Option<String> {
-    let value = std::env::var(key).ok()?;
-    match LAUNCH_ENV_NAMES.get() {
-        Some(names) if !names.contains(std::ffi::OsStr::new(key)) => None,
-        _ => Some(value),
-    }
-}
-
-/// The variable names this process was launched with, captured just before
-/// [`load_operator_dotenv`] loads `.env`. Unset when no `.env` load ran, and
-/// then every variable is a launch value.
-static LAUNCH_ENV_NAMES: std::sync::OnceLock<std::collections::BTreeSet<std::ffi::OsString>> =
-    std::sync::OnceLock::new();
-
-fn should_load_operator_dotenv(native_service_handoff: bool, dotenv_disabled: bool) -> bool {
-    !native_service_handoff && !dotenv_disabled
-}
-
-/// Mirror unexpected native-service panics into the macOS unified log before
-/// invoking Rust's default panic hook. Launchd intentionally has no fixed
-/// stdout/stderr files, so the unified event is the bounded durable diagnostic
-/// path for a panic that bypasses `main`'s normal `Result` handling.
-#[doc(hidden)]
-pub fn install_native_service_panic_hook(native_service: bool) {
-    #[cfg(target_os = "macos")]
-    if native_service {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let payload = info
-                .payload()
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("non-string panic payload");
-            let location = info.location().map_or_else(
-                || "unknown location".to_owned(),
-                |location| {
-                    format!(
-                        "{}:{}:{}",
-                        location.file(),
-                        location.line(),
-                        location.column()
-                    )
-                },
-            );
-            let _ = crate::macos_unified_log::write_startup_error(&format!(
-                "native Kata service panic at {location}: {payload}"
-            ));
-            default_hook(info);
-        }));
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = native_service;
-}
-
-/// Preserve startup failures that occur before the service process can install
-/// its telemetry subscriber. On macOS the launchd plist intentionally has no
-/// unbounded stdout/stderr files, so these errors go directly to the same
-/// exact unified-log subsystem/category as normal service events.
-#[doc(hidden)]
-pub fn report_native_service_startup_error(native_service: bool, message: &str) {
-    if !native_service {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = crate::macos_unified_log::write_startup_error(message);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = message;
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the one installed durable main in the foreground.
-    ///
-    /// User service managers invoke this exact entrypoint; Kata never
-    /// daemonizes itself or creates a second supervisory control plane.
-    Serve {
-        /// Installed-main node configuration.
-        #[arg(long)]
-        config: PathBuf,
-    },
-    /// Manage the native per-user service for the one installed main.
-    Service {
-        #[command(subcommand)]
-        cmd: ServiceCmd,
-    },
-    /// Internal native-service trampoline. Loads the owner-only environment
-    /// source, then execs the same binary's installed-main entrypoint.
-    #[command(name = "__service-exec", hide = true)]
-    ServiceExec {
-        #[arg(long)]
-        definition: PathBuf,
-        #[arg(long)]
-        environment: PathBuf,
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        expected_binary_digest: String,
-        #[arg(long)]
-        expected_config_digest: String,
-        #[arg(long)]
-        expected_environment_digest: String,
-        #[arg(long)]
-        expected_data_directory: PathBuf,
-        #[arg(long)]
-        expected_directory_id: String,
-    },
-    /// Initialize project-local Kata config and workflow override dirs.
-    Init {
-        /// Config file to create. Defaults to `./.kata/kata.toml`.
-        #[arg(long, default_value = ".kata/kata.toml")]
-        config: PathBuf,
-        /// Replace an existing config after writing a timestamped backup.
-        #[arg(long)]
-        force: bool,
-        /// Print the generated TOML and do not touch the filesystem.
-        #[arg(long)]
-        print: bool,
-    },
-    /// Validate local first-run project readiness without booting a node.
-    Doctor {
-        /// Config file to validate. Defaults to `./.kata/kata.toml`.
-        #[arg(long, default_value = ".kata/kata.toml")]
-        config: PathBuf,
-        /// Additional workflow name or `.star` path to compile-check.
-        #[arg(long = "workflow")]
-        workflow: Vec<String>,
-        /// Also query the configured `--api-url` for live health/status.
-        #[arg(long)]
-        online: bool,
-    },
-    /// Subsystem health snapshot from a running API node.
-    Health,
-    /// Top-level system status from a running API node.
-    Status,
-    /// Running daemon build provenance.
-    Version {
-        /// Also compare the daemon build SHA against local `git rev-parse HEAD`.
-        #[arg(long)]
-        compare: bool,
-    },
-    /// Build a workflow into the checked execution IR without running it.
-    Build {
-        /// Workflow library name or path to a `.star` workflow file.
-        workflow: String,
-        /// Write the portable build JSON projection, including checked IR, to
-        /// this path.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Exit nonzero when the checked execution program has warnings.
-        #[arg(long)]
-        deny_warnings: bool,
-        /// Node config (`kata.toml`) whose `[node]` facts this judgment
-        /// installs — without it, the build judges the pack alone and names
-        /// every node fact class it did not judge (`agents`, `ceilings`,
-        /// `egress`, `environment`); with it, all but `environment`, which only
-        /// a booted node binds. `KATA_CONFIG` is the same door spelled in the environment —
-        /// how a pack-authored `kata build` validation command inherits the
-        /// profile of the node its stage runs inside.
-        #[arg(long, env = "KATA_CONFIG")]
-        config: Option<PathBuf>,
-    },
-    /// Check a workflow without running it.
+    /// Check a `.star` workflow pack (or `--all` library workflows) without running it.
     Check {
-        /// Workflow library name or path to a `.star` workflow file.
+        /// Workflow library name or path to a `.star` file (omit when passing `--all`).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         workflow: Option<String>,
-        /// Check every effective workflow in the layered library.
+        /// Check every workflow discovered in the local layered library.
         #[arg(long)]
         all: bool,
-        /// Exit nonzero when the checked execution program has warnings.
+        /// Target deployment to judge against — either an API base URL
+        /// (`http://...` / `https://...`) or a local DeploymentFacts JSON file.
+        #[arg(long, conflicts_with = "config")]
+        against: Option<String>,
+        /// Local `kata.toml` whose `[node]` facts to judge against.
+        #[arg(long, env = "KATA_CONFIG", conflicts_with = "against")]
+        config: Option<PathBuf>,
+        /// Exit non-zero if the compiled program has verifier warnings.
         #[arg(long)]
         deny_warnings: bool,
-        /// Node config (`kata.toml`) whose `[node]` facts this judgment
-        /// installs — without it, the check judges the pack alone and names
-        /// every node fact class it did not judge (`agents`, `ceilings`,
-        /// `egress`, `environment`); with it, all but `environment`, which only
-        /// a booted node binds. `KATA_CONFIG` is the same door spelled in the environment —
-        /// how a pack-authored `kata check` validation command inherits the
-        /// profile of the node its stage runs inside.
-        #[arg(long, env = "KATA_CONFIG")]
-        config: Option<PathBuf>,
-        /// Target deployment to judge against — either an API base URL
-        /// (`http://...` / `https://...`, fetching `GET /api/v1/deployment/facts`
-        /// with `KATA_API_TOKEN` when set) or a local JSON deployment-facts file.
-        /// Judges every node fact class including `environment`; mutually
-        /// exclusive with `--config`.
+    },
+    /// Compile a `.star` workflow pack into checked IR JSON.
+    Build {
+        /// Workflow library name or path to a `.star` file.
+        workflow: String,
+        /// Write compiled artifact JSON to this path (stdout if omitted).
         #[arg(long)]
+        out: Option<PathBuf>,
+        /// Target deployment (`http(s)://...` or local facts JSON file).
+        #[arg(long, conflicts_with = "config")]
         against: Option<String>,
+        /// Local `kata.toml` whose `[node]` facts to judge against.
+        #[arg(long, env = "KATA_CONFIG", conflicts_with = "against")]
+        config: Option<PathBuf>,
+        /// Exit non-zero if the compiled program has verifier warnings.
+        #[arg(long)]
+        deny_warnings: bool,
     },
-    /// Inspect preserved workflow/factory evidence packets without booting Kata.
-    Evidence {
+    /// Pack or verify canonical self-verifying workflow SourceBundles.
+    Bundle {
         #[command(subcommand)]
-        cmd: EvidenceCmd,
+        cmd: BundleCmd,
     },
-    /// Submit, inspect, or control a workflow on the installed main.
-    #[command(subcommand_precedence_over_arg = true)]
-    Run {
-        /// Inspect or control executions through a running API node.
-        #[command(subcommand)]
-        cmd: Option<RunCmd>,
-        /// Workflow library NAME or path to a `.star` workflow file.
-        ///
-        /// A value that names an existing file, contains a path separator, or
-        /// ends in `.star` is treated as a PATH: this command reads the file
-        /// and submits its source. Anything else is a library NAME, sent to
-        /// the main as it is: the MAIN resolves it, against the workflow roots
-        /// it took from its own working directory and `HOME` when it started,
-        /// highest priority first: `./.kata/workflows/` (project) →
-        /// `~/.kata/workflows/` (user) → the bundled stdlib → the bundled
-        /// `kata-factory` workflows → the bundled examples, and, when the
-        /// main's `KATA_STDLIB_DIR` names the stdlib, that directory's `smoke`
-        /// sibling last. `kata check` and
-        /// `kata workflows list` resolve a name where they run instead, so from
-        /// a directory other than the one the main started in, pass the PATH.
-        /// Starlark (`.star`) is the sole workflow frontend; TOML is only the
-        /// node config (`kata.toml`).
-        workflow: Option<String>,
-        /// Submit the workflow to the running API node and print its execution id.
-        #[arg(long)]
-        submit: bool,
-        /// Submit the workflow to the running API node and stream it until terminal.
-        #[arg(long, conflicts_with = "wait")]
-        watch: bool,
-        /// Submit the workflow to the running API node and poll until terminal.
-        #[arg(long, conflicts_with = "watch")]
-        wait: bool,
-        /// Include full execution outputs in `--watch` snapshot lines.
-        #[arg(long)]
-        include_outputs: bool,
-        /// Maximum seconds for `--wait`.
-        #[arg(long, default_value_t = 60)]
-        timeout_secs: u64,
-        /// Poll interval in milliseconds for `--wait`.
-        #[arg(long, default_value_t = 500)]
-        poll_ms: u64,
-        /// A typed invocation param `name=value` (repeatable). The value
-        /// is parsed as JSON when it parses (`3`, `true`, `"x"`, `[1,2]`),
-        /// otherwise taken as a bare string. Resolved against the workflow's
-        /// declared `workflow(params=..)` contract at admission.
-        #[arg(long = "param", value_name = "NAME=VALUE")]
-        param: Vec<String>,
-        /// A JSON file of `{name: value}` invocation params. Merged UNDER
-        /// `--param` (an explicit `--param` overrides the same key in the file).
-        #[arg(long = "params-file", value_name = "PATH")]
-        params_file: Option<PathBuf>,
-        /// What an isolated workflow works on: `trunk` (the default) or
-        /// `pr:<N>`, the forge's pull request N (read through `gh`, its head
-        /// and base fetched). Resolved and frozen when the run is admitted, so
-        /// the run's base does not move with the branch afterwards. Refused for
-        /// a workflow that forks no isolated workspace.
-        #[arg(long = "target", value_name = "SPEC")]
-        target: Option<String>,
-    },
-    /// Follow one execution with live snapshots and ledger/progress events.
-    Watch {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-        /// Include full execution outputs in snapshot lines.
-        #[arg(long)]
-        include_outputs: bool,
-        /// Stop following after N seconds and exit non-zero, naming the last
-        /// status seen and how many frames arrived.
-        ///
-        /// `0` (the default) follows until the execution is terminal, which is
-        /// what an operator watching a long workflow wants and why this is not
-        /// bounded by default — a four-hour run is not a hang. Scripts and
-        /// non-interactive callers, which have nobody to press Ctrl-C, should
-        /// always pass a bound. A stalled *connection* is bounded regardless,
-        /// by the SDK's own read deadline.
-        #[arg(long, default_value_t = 0)]
-        timeout_secs: u64,
-    },
-    /// Tail the global ledger SSE event stream (`GET /events`). One JSON
-    /// `LedgerEvent` per line. Streams forever until SIGINT or the
-    /// transport closes; `--filter-execution` narrows to a single
-    /// execution. `--since`/`--status` are pushed down as server-side
-    /// filters. Without `--exit-on` this does NOT auto-stop on terminal
-    /// status (use `kata run wait` for that); with `--exit-on` it stops
-    /// at the first matching event.
-    Events {
-        /// Only show events whose `execution_id` matches this id.
-        #[arg(long)]
-        filter_execution: Option<String>,
-        /// Server-side status filter (repeatable, or comma-separated),
-        /// e.g. `--status completed --status failed`. Unknown status
-        /// strings are rejected by the server (HTTP 400).
-        #[arg(long, value_delimiter = ',')]
-        status: Vec<String>,
-        /// Resume from durable-log sequence number `<seq> + 1` instead
-        /// of streaming from the current tail. A `<seq>` past the
-        /// server's current ledger head fails with exit code 66
-        /// (`kata` maps `KataClientError::CursorStale`).
-        #[arg(long)]
-        since: Option<u64>,
-        /// Print the first event whose status is in this set (repeatable,
-        /// or comma-separated; `--status`'s values) and exit 0. This set is
-        /// the server-side status filter of the wait, so `--status` beside
-        /// it is refused. If the stream ends before a match arrives — it
-        /// closes, or ends on an SSE error, a lagged subscription or a
-        /// malformed frame, stated on stderr — exit with code 65
-        /// (`KataClientError::SseClosedWithoutMatch`); resume with `--since`.
-        #[arg(long, value_delimiter = ',', conflicts_with = "status")]
-        exit_on: Vec<String>,
-    },
-    /// Print an operator replay packet for one execution.
-    Replay {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-        /// Include full stage outputs and per-invocation output payloads.
-        #[arg(long)]
-        include_outputs: bool,
-    },
-    /// Print a compact native operator run summary for one execution.
-    RunSummary {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-    },
-    /// Explain the current run state and safest next operator action.
-    Explain {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-    },
-    /// Print a unified operator closeout report for one execution.
-    Report {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-        /// Emit an export-ready report bundle JSON packet.
-        #[arg(long)]
-        bundle: bool,
-        /// Write an export-ready report bundle directory.
-        #[arg(long, value_name = "DIR", conflicts_with = "bundle")]
-        bundle_dir: Option<PathBuf>,
-    },
-    /// Render a chronological, human-readable timeline of one execution.
-    ///
-    /// Reconstructs the run's lifecycle from the ledger/evidence the API
-    /// already exposes (`GET /executions/{id}`): submitted → running →
-    /// per-stage dispatch/start/finish with durations → retries/parks →
-    /// terminal. One line per event, absolute UTC timestamp + delta from
-    /// the previous event. `--format json` emits the structured timeline
-    /// packet instead of text.
-    Timeline {
-        /// Execution id (Ulid as a string).
-        #[arg(required_unless_present = "current", conflicts_with = "current")]
-        execution_id: Option<String>,
-        /// Resolve the newest execution from the API node.
-        #[arg(long)]
-        current: bool,
-        /// With `--current`, restrict to non-terminal executions.
-        #[arg(long, requires = "current")]
-        active: bool,
-    },
-    /// Show one stage's INPUT vs OUTPUT delta for an execution.
-    ///
-    /// INPUT is the parsed outputs of upstream stages the stage consumed
-    /// (per the evidence chain) plus any stage-scoped external inputs.
-    /// OUTPUT is the stage's completed envelope (content, parsed, exit_code,
-    /// cost) from `GET /executions/{id}/stages/{stage}/output`, alongside the
-    /// workspace-effect summary (files touched) when the stage carried one.
-    /// `--format json` emits the structured diff packet.
-    Diff {
-        /// Execution id (Ulid as a string).
-        execution_id: String,
-        /// Stage name to diff.
-        stage: String,
-    },
-    /// Normalized provider spend report over a time window.
-    ///
-    /// SPEND is aggregated from the node's own ledger (per backend and model:
-    /// runs, tokens, cost). kata runs no vendor CLI for it and reads no
-    /// vendor's plan or rate-limit answer.
-    Usage {
-        /// Spend window: a duration like `7d`, `24h`, `30m`, `90s`, or `all`.
-        #[arg(long, default_value = "7d")]
-        since: String,
-    },
-    /// List parked human gates waiting for operator review.
-    Approvals,
-    /// List registered workers from the live supervisor inventory.
-    Workers,
-    /// Print the compact workspace awareness snapshot.
-    Workspace,
-    /// Print execution-scoped workspace detail.
-    ExecutionWorkspace {
-        /// Execution id (Ulid as a string).
-        execution_id: String,
-    },
-    /// Inspect the containment trust model: which execution providers this build
-    /// ships, and what this host actually delivers.
-    ExecutionProvider {
-        #[command(subcommand)]
-        cmd: ExecutionProviderCmd,
-    },
-    /// Inspect or provide steering inputs for running workflows.
-    Steer {
-        #[command(subcommand)]
-        cmd: SteerCmd,
-    },
-    /// Inspect or propose native workflow/factory memory.
-    Memory {
-        #[command(subcommand)]
-        cmd: MemoryCmd,
-    },
-    /// Inspect and apply checked factory controller decisions.
-    Factory {
-        #[command(subcommand)]
-        cmd: FactoryCmd,
-    },
-    /// Inspect, list, and resolve workflows in the standard library.
+    /// Inspect, check, test, or dump the schema catalog for workflows.
     Workflows {
         #[command(subcommand)]
         cmd: WorkflowsCmd,
     },
-    /// Config utilities.
+    /// Submit a workflow (packing local `.star` files into a SourceBundle) or
+    /// invoke run-scoped operator controls (`list`, `show`, `output`, `current`,
+    /// `wait`, `approve`, `reject`, `cancel`, `promote`, `park`, `forge-reconcile`,
+    /// `discharge-stop`).
+    Run {
+        #[command(subcommand)]
+        cmd: Option<RunCmd>,
+        /// Workflow library name, `.star` file path, or pre-packed `.json` bundle.
+        workflow: Option<String>,
+        /// Typed invocation param `name=value` (repeatable).
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        param: Vec<String>,
+        /// JSON object file providing invocation params (merged with `--param`).
+        #[arg(long = "params-file")]
+        params_file: Option<PathBuf>,
+        /// Target ref (`trunk` or `pr:<N>`).
+        #[arg(long)]
+        target: Option<String>,
+        /// Pin the locally compiled `program_hash` in the submitted SourceBundle
+        /// so the server refuses any compiler disagreement by name.
+        #[arg(long)]
+        pin_hash: bool,
+        /// Stream live status/stage progress until the execution reaches a
+        /// terminal state (exits non-zero on failure or cancellation).
+        #[arg(long, short = 'w')]
+        watch: bool,
+    },
+    /// Manage saved remote deployment contexts (`~/.config/kata/config.toml`).
+    Context {
+        #[command(subcommand)]
+        cmd: ContextCmd,
+    },
+    /// List recent executions on the remote kata-control API.
+    #[command(alias = "list")]
+    Ps {
+        /// Maximum number of executions to display.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Filter by status (`pending`, `running`, `completed`, `failed`, `cancelled`).
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Fetch and display stage outputs/logs for an execution.
+    Logs {
+        /// Execution ID.
+        execution_id: String,
+        /// Optional specific stage name (shows all stages when omitted).
+        stage: Option<String>,
+    },
+    /// Stream live SSE events for an execution until terminal.
+    Watch {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+        #[arg(long)]
+        include_outputs: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
+    /// Tail the global execution ledger SSE event stream.
+    Events {
+        #[arg(long)]
+        filter_execution: Option<String>,
+        #[arg(long = "status")]
+        status: Vec<String>,
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long = "exit-on")]
+        exit_on: Vec<String>,
+    },
+    /// Render the replay trace for an execution.
+    Replay {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+        #[arg(long)]
+        include_outputs: bool,
+    },
+    /// Render a compact run summary for an execution.
+    RunSummary {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+    },
+    /// Explain an execution's routing, gates, and outcome.
+    Explain {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+    },
+    /// Render a closeout report or export a report bundle for an execution.
+    Report {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+        #[arg(long)]
+        bundle: bool,
+        #[arg(long, value_name = "DIR", conflicts_with = "bundle")]
+        bundle_dir: Option<PathBuf>,
+    },
+    /// Render an execution's stage timeline.
+    Timeline {
+        #[arg(required_unless_present = "current", conflicts_with = "current")]
+        execution_id: Option<String>,
+        #[arg(long)]
+        current: bool,
+        #[arg(long, requires = "current")]
+        active: bool,
+    },
+    /// Diff an execution's outputs or workspace changes for a stage.
+    Diff {
+        execution_id: String,
+        #[arg(long)]
+        stage: String,
+    },
+    /// Summarize token/cost usage across recent executions.
+    Usage {
+        #[arg(long, default_value = "7d")]
+        since: String,
+    },
+    /// Steering/evidence commands backed by the running Kata API node.
+    Steer {
+        #[command(subcommand)]
+        cmd: SteerCmd,
+    },
+    /// Native memory/context commands backed by the running Kata API node.
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+    /// Product-facing controller commands for autonomous factory workflows.
+    Factory {
+        #[command(subcommand)]
+        cmd: FactoryCmd,
+    },
+    /// Promote an execution's parked candidate branch onto trunk.
+    Promote { execution_id: String },
+    /// Park an execution's workspace onto a durable branch ref.
+    Park {
+        execution_id: String,
+        /// Optional explicit parked ref name.
+        #[arg(long)]
+        ref_name: Option<String>,
+    },
+    /// Fetch and verify `GET /api/v1/deployment/facts` from the remote API.
+    Facts {
+        /// Optional path to write the verified DeploymentFactsDocument JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Query `GET /api/v1/health`.
+    Health,
+    /// Query `GET /api/v1/system/status`.
+    Status,
+    /// Query `GET /api/v1/version` (and optionally compare against this CLI's build).
+    Version {
+        #[arg(long)]
+        compare: bool,
+    },
+    /// List pending approvals from the remote API.
+    Approvals,
+    /// List registered workers from the remote API.
+    Workers,
+    /// Print workspace awareness snapshot (or one execution's workspace view).
+    Workspace {
+        /// Optional execution ID to inspect that execution's workspace details.
+        execution_id: Option<String>,
+    },
+    /// Print one execution's workspace awareness view.
+    ExecutionWorkspace { execution_id: String },
+    /// Show a single execution record by id.
+    Show { execution_id: String },
+    /// Cancel a running execution by id.
+    Cancel {
+        execution_id: String,
+        #[arg(long, default_value = "cancelled via kata")]
+        reason: String,
+    },
+    /// Approve a parked execution gate.
+    Approve {
+        execution_id: String,
+        #[arg(long, default_value = "operator")]
+        approver: String,
+    },
+    /// Reject a parked execution gate.
+    Reject {
+        execution_id: String,
+        #[arg(long, default_value = "operator")]
+        approver: String,
+        #[arg(long, default_value = "rejected via kata")]
+        reason: String,
+    },
+    /// Initialize a project-local `.kata/` configuration and starter workflows.
+    Init {
+        /// Path to write `kata.toml` (defaults to `.kata/kata.toml`).
+        #[arg(long, default_value = ".kata/kata.toml")]
+        config: PathBuf,
+        /// Replace an existing `kata.toml` (saving a `.toml.bak` backup).
+        #[arg(long)]
+        force: bool,
+        /// Print the rendered `kata.toml` to stdout without touching disk.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Validate a `kata.toml` configuration file offline.
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
     /// Mint scoped, ed25519-signed API bearer tokens.
-    ///
-    /// `SignedToken` API auth (`[api.auth].type = "signed_token"`) is
-    /// un-deployable without this: it produces the `Authorization: Bearer
-    /// <token>` values the API verifies. `kata api-token mint --scope
-    /// operate|approve|admin` signs a token with the main's PRIVATE key
-    /// (from `--signing-key-file` or `KATA_API_SIGNING_KEY`) and prints the
-    /// base64url wire form to stdout.
     ApiToken {
         #[command(subcommand)]
         cmd: ApiTokenCmd,
     },
-    /// Back up the durable stores under `node.data_dir` into an artifact
-    /// directory (ledger + memory + workflow state + config). Consistent
-    /// even while a node is live; see `just backup`.
-    Backup {
-        /// Config file naming the `node.data_dir` to back up.
-        #[arg(long, default_value = ".kata/kata.toml")]
-        config: PathBuf,
-        /// Output artifact directory (created if absent).
-        #[arg(long)]
-        out: PathBuf,
-        /// Capture a complete source-fenced recovery artifact; requires a stopped main.
-        #[arg(long)]
-        recoverable: bool,
-    },
-    /// Extract a data-snapshot artifact into an identity-less offline target.
-    /// Refuses runtime-format targets and live mains; see `just restore`.
-    Restore {
-        /// Backup artifact directory produced by `kata backup`.
-        #[arg(long)]
-        from: PathBuf,
-        /// Config file naming the `node.data_dir` to restore into.
-        #[arg(long, default_value = ".kata/kata.toml")]
-        config: PathBuf,
-        /// Also restore the bundled config copy over `--config`.
-        #[arg(long)]
-        restore_config: bool,
-        /// Verify and activate a fresh clone with explicit target bindings and checkpoint decisions.
-        #[arg(long, conflicts_with = "restore_config")]
-        recoverable: bool,
-        /// Exact artifact-bound operator approvals for checkpointed executions.
-        #[arg(long, requires = "recoverable")]
-        recovery_decisions: Option<PathBuf>,
-    },
-    /// Preview durable-store compatibility or validate a current data dir.
-    ///
-    /// kata NEVER migrates silently at open — opening a data dir whose ledger
-    /// schema predates this binary fails closed with a typed error. This
-    /// command is a read-only diagnostic: `--dry-run` (the default) reports
-    /// whether the directory is at this binary's format, and what boot would
-    /// refuse on it, without mutating; `--apply` only validates a directory
-    /// that is already at the current format.
-    Upgrade {
-        /// Data directory to inspect or validate (the dir holding `operational.db`).
-        /// Takes precedence over `--config`.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Config file naming the `node.data_dir` (used when `--data-dir` is
-        /// omitted).
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Preview only; make no changes. This is the default.
-        #[arg(long, conflicts_with = "apply")]
-        dry_run: bool,
-        /// Validate an already-current clean-format directory under authority.
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Report — and, with `--apply`, repair — a current-format data dir whose
-    /// operational projection has drifted from its authoritative chain.
-    /// Refuses to run while a node is live against the data dir.
-    RepairNucleus {
-        /// Data directory to inspect/repair (the dir holding `operational.db`).
-        /// Takes precedence over `--config`.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Config file naming the `node.data_dir` when `--data-dir` is omitted.
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Rebuild every repairable projection in place. Without it the
-        /// command reports and changes nothing.
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Sandbox provider management.
-    ///
-    /// `install-external-provider` provisions an external provider the
-    /// capsule route spawns into this node's by-hash provider store and prints
-    /// the three exports that route the node to it.
-    Sandbox {
+    /// Inspect preserved offline evidence packets.
+    Evidence {
         #[command(subcommand)]
-        cmd: SandboxCmd,
+        cmd: EvidenceCmd,
     },
-    /// Node-level administration. Offline: refuses while the installed main runs.
-    Node {
-        #[command(subcommand)]
-        cmd: NodeCmd,
-    },
-    /// Prepare this host for the rootless-youki `oci` execution profile.
-    ///
-    /// Owns the shipped containment plane's host policy: the pinned youki's
-    /// exact-path AppArmor profile (`apparmor-install`).
-    Host {
-        #[command(subcommand)]
-        cmd: HostCmd,
-    },
-    /// Log kata's embedded agent harness in to a model provider.
-    ///
-    /// The login is kata's OWN: an owner-only file under
-    /// `~/.config/kata/logins/` that an `[agents.<label>]` block reads with
-    /// `credential = { mode = .., source = "kata_login" }`. kata refreshes it
-    /// and never shares it with, or reads it from, another tool. Offline.
-    Login {
-        #[command(subcommand)]
-        cmd: LoginCmd,
-    },
-    /// Remove kata's own login files for a provider. The issuer is not told:
-    /// the removed tokens stay valid there until they expire. Offline.
-    Logout {
-        /// The provider whose login files are removed.
-        #[arg(value_enum)]
-        provider: LoginProviderArg,
-    },
-    /// Wire kata into a host coding agent.
-    ///
-    /// `kata skill install --host claude-code [--dir <project>]` registers kata
-    /// as an MCP server for the host (an ADDITIVE `mcpServers.kata` merge into
-    /// `<dir>/.mcp.json`, launching `kata mcp`) AND installs a kata skill
-    /// (`<dir>/.claude/skills/kata/SKILL.md`) that teaches the host the
-    /// author → check → run → observe loop through the kata MCP tools. Both
-    /// writes are idempotent. `--host codex` prints the manual registration
-    /// steps (Codex has no project-local MCP/skill file — a documented
-    /// narrowing).
+    /// Wire kata MCP + authoring skill into a host coding agent.
     Skill {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
-    /// Run the agent-native MCP server.
-    ///
-    /// Speaks line-delimited JSON-RPC 2.0 over stdin/stdout, exposing kata's
-    /// shared operation contract as MCP tools (`initialize` / `tools/list` /
-    /// `tools/call`). stdio is its one transport, tokenless: only the process
-    /// that spawned it holds its pipes, and it listens on no socket.
-    ///
-    /// By default this is an attached client of the installed main selected by
-    /// `--api-url`. It never creates workflow authority and boots no engine;
-    /// `--no-engine` keeps only the local `author`/`check` bindings.
+    /// Run the thin OPERATE-only stdio JSON-RPC 2.0 MCP server.
     Mcp {
-        /// Override the installed main URL the node-dependent operations are
-        /// proxied to (its `/ops` route). Set `KATA_API_TOKEN` if the main is
-        /// token-protected.
-        #[arg(long, conflicts_with = "no_engine")]
-        connect: Option<String>,
-        /// Do not boot an engine: `author`/`check` bind locally and the
-        /// node-dependent operations return the structured "requires a running
-        /// node" error.
-        #[arg(long)]
+        /// Serve only workstation-local `author`/`check` and the DSL catalog
+        /// without connecting to a remote `kata-control` API.
+        #[arg(long, conflicts_with = "connect")]
         no_engine: bool,
+        /// Remote `kata-control` API URL to attach to (overrides `--api-url` / context).
+        #[arg(long, value_name = "URL", conflicts_with = "no_engine")]
+        connect: Option<String>,
     },
-    /// Hidden: the kata-floor syscall self-probe.
-    ///
-    /// Reports `/proc/self/status` before and after an optional
-    /// `unshare(CLONE_NEWUSER)`, then attempts every
-    /// `FloorEligibility::KataFloor` entry of
-    /// [`kata_types::sandbox_seccomp::DENIED_SYSCALLS`] with deliberately
-    /// inert arguments, emitting one NDJSON row each. It installs nothing: the
-    /// floor is loaded by `kata_worker::process::attach_kata_floor` in this
-    /// process's `pre_exec`, before `main` runs, so the identical invocation
-    /// with and without `CommandPrefix::kata_floor_bpf` is the proof's
-    /// containment/control pair. Not an operator command; hidden from `--help`.
-    #[command(name = "__syscall-probe", hide = true)]
-    SyscallProbe {
-        /// Enter a NEW user namespace before probing, and report the
-        /// capability regain the seccomp floor must survive.
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Parse, validate, and judge declared `[agents.*]` blocks in `kata.toml`.
+    Check {
+        /// Path to `kata.toml`.
         #[arg(long)]
-        unshare_userns: bool,
+        config: PathBuf,
     },
 }
 
-/// Dispatch a parsed CLI invocation.
-pub fn run(cli: Cli) -> Result<()> {
-    let Cli {
-        mut api_url,
-        format,
-        command,
-    } = cli;
-    if command_uses_attached_main(&command) {
-        api_url = crate::attachment::resolve_verified_attached_endpoint(&api_url)?;
-    }
-    match command {
-        Command::Serve { config } => solo::run_installed_main(config),
-        Command::Service { cmd } => service::run_service_cmd(cmd),
-        Command::ServiceExec {
-            definition,
-            environment,
-            config,
-            expected_binary_digest,
-            expected_config_digest,
-            expected_environment_digest,
-            expected_data_directory,
-            expected_directory_id,
-        } => service::run_service_exec(
-            definition,
-            environment,
-            config,
-            expected_binary_digest,
-            expected_config_digest,
-            expected_environment_digest,
-            expected_data_directory,
-            expected_directory_id,
-        ),
-        Command::Init {
-            config,
-            force,
-            print,
-        } => init::run_init_cmd(config, force, print),
-        Command::Doctor {
-            config,
-            workflow,
-            online,
-        } => doctor::run_doctor_cmd(&api_url, config, workflow, online, format),
-        Command::Health => operator::run_health_cmd(&api_url),
-        Command::Status => operator::run_status_cmd(&api_url),
-        Command::Version { compare } => operator::run_version_cmd(&api_url, compare),
-        Command::Build {
-            workflow,
-            out,
-            deny_warnings,
-            config,
-        } => workflows::run_build_cmd(
-            &workflow,
-            out.as_deref(),
-            deny_warnings,
-            config.as_deref(),
-            format,
-        ),
-        Command::Check {
-            workflow,
-            all,
-            deny_warnings,
-            config,
-            against,
-        } => workflows::run_check_cmd(
-            workflow.as_deref(),
-            all,
-            deny_warnings,
-            config.as_deref(),
-            against.as_deref(),
-            format,
-        ),
-        Command::Evidence { cmd } => evidence::run_evidence_cmd(cmd),
-        Command::Login { cmd } => login::run_login_cmd(cmd),
-        Command::Logout { provider } => login::run_logout_cmd(provider),
-        Command::Run {
-            cmd,
-            workflow,
-            submit,
-            watch,
-            wait,
-            include_outputs,
-            timeout_secs,
-            poll_ms,
-            param,
-            params_file,
-            target,
-        } => run_or_boot(
-            &api_url,
-            RunOrBoot {
-                cmd,
-                format,
-                workflow,
-                params: operator::parse_cli_params(&param, params_file.as_deref())?,
-                target: target
-                    .as_deref()
-                    .map(kata_types::target::TargetSpec::parse)
-                    .transpose()
-                    .map_err(|refusal| anyhow::anyhow!("--target refused: {refusal}"))?,
-                workflow_mode: workflow_run_mode(submit, watch, wait, include_outputs),
-                timeout_secs,
-                poll_ms,
-            },
-        ),
-        Command::Watch {
-            execution_id,
-            current,
-            active,
-            include_outputs,
-            timeout_secs,
-        } => operator::run_watch_cmd(
-            &api_url,
-            execution_id,
-            current,
-            active,
-            include_outputs,
-            timeout_secs,
-        ),
-        Command::Events {
-            filter_execution,
-            status,
-            since,
-            exit_on,
-        } => operator::run_events_cmd(&api_url, filter_execution, status, since, exit_on),
-        Command::Replay {
-            execution_id,
-            current,
-            active,
-            include_outputs,
-        } => operator::run_replay_cmd(&api_url, execution_id, current, active, include_outputs),
-        Command::RunSummary {
-            execution_id,
-            current,
-            active,
-        } => operator::run_run_summary_cmd(&api_url, execution_id, current, active),
-        Command::Explain {
-            execution_id,
-            current,
-            active,
-        } => operator::run_explain_cmd(&api_url, execution_id, current, active, format),
-        Command::Report {
-            execution_id,
-            current,
-            active,
-            bundle,
-            bundle_dir,
-        } => operator::run_report_cmd(
-            &api_url,
-            execution_id,
-            current,
-            active,
-            operator::ReportOutputMode::from_flags(bundle, bundle_dir),
-            format,
-        ),
-        Command::Timeline {
-            execution_id,
-            current,
-            active,
-        } => operator::run_timeline_cmd(&api_url, execution_id, current, active, format),
-        Command::Diff {
-            execution_id,
-            stage,
-        } => operator::run_diff_cmd(&api_url, execution_id, stage, format),
-        Command::Usage { since } => operator::run_usage_cmd(&api_url, &since, format),
-        Command::Approvals => operator::run_approvals_cmd(&api_url),
-        Command::Workers => operator::run_workers_cmd(&api_url),
-        Command::Workspace => operator::run_workspace_cmd(&api_url),
-        Command::ExecutionWorkspace { execution_id } => {
-            operator::run_execution_workspace_cmd(&api_url, execution_id)
-        }
-        Command::ExecutionProvider { cmd } => {
-            execution_provider::run_execution_provider_cmd(cmd, format)
-        }
-        Command::Steer { cmd } => operator::run_steer_cmd(&api_url, cmd),
-        Command::Memory { cmd } => operator::run_memory_cmd(&api_url, cmd),
-        Command::Factory { cmd } => operator::run_factory_cmd(&api_url, cmd, format),
-        Command::Workflows { cmd } => workflows::run_workflows_cmd(cmd, format),
-        Command::Config {
-            cmd: ConfigCmd::Check { config },
-        } => config_check::config_check(&config),
-        Command::ApiToken { cmd } => api_token::run_api_token_cmd(cmd),
-        Command::Backup {
-            config,
-            out,
-            recoverable,
-        } => {
-            if recoverable {
-                recovery_capture::run_backup_recoverable_cmd(config, out)
-            } else {
-                backup::run_backup_cmd(config, out)
-            }
-        }
-        Command::Restore {
-            from,
-            config,
-            restore_config,
-            recoverable,
-            recovery_decisions,
-        } => {
-            if recoverable {
-                recovery_restore::run_restore_recoverable_cmd(from, config, recovery_decisions)
-            } else {
-                backup::run_restore_cmd(from, config, restore_config)
-            }
-        }
-        Command::Upgrade {
-            data_dir,
-            config,
-            dry_run,
-            apply,
-        } => upgrade::run_upgrade_cmd(data_dir, config, dry_run, apply),
-        Command::RepairNucleus {
-            data_dir,
-            config,
-            apply,
-        } => repair_nucleus::run_repair_nucleus_cmd(data_dir, config, apply),
-        Command::Node {
-            cmd:
-                NodeCmd::Environment {
-                    cmd:
-                        NodeEnvironmentCmd::Release {
-                            id,
-                            data_dir,
-                            config,
-                        },
-                },
-        } => node_environment::run_release_cmd(&id, data_dir, config, format),
-        Command::Sandbox {
-            cmd:
-                SandboxCmd::InstallExternalProvider {
-                    name,
-                    source,
-                    store,
-                },
-        } => {
-            let report =
-                provider_install::run_install_external_provider(&name, &source, store.as_deref())?;
-            // `--format json` is honoured rather than accepted and dropped —
-            // an operator scripting a provision needs the address the run
-            // minted. The report is no operation's response, so it is bare.
-            match format {
-                output::OutputFormat::Json => {
-                    output::emit_record(&report)?;
-                }
-                output::OutputFormat::Human => {
-                    print!("{}", provider_install::render_provider_install(&report));
-                }
-            }
-            Ok(())
-        }
-        Command::Host {
-            cmd: HostCmd::ApparmorInstall,
-        } => {
-            let report = host_setup::run_apparmor_install()?;
-            // The same bare `--format json` report the provider install emits.
-            match format {
-                output::OutputFormat::Json => {
-                    output::emit_record(&report)?;
-                }
-                output::OutputFormat::Human => {
-                    print!("{}", host_setup::render_apparmor_install(&report));
-                }
-            }
-            Ok(())
-        }
-        Command::Host {
-            cmd:
-                HostCmd::Setup {
-                    config,
-                    install_apparmor,
-                    environment_file,
-                    provider_source,
-                    provider_ip,
-                },
-        } => {
-            let report = host_setup::run_setup(&host_setup::HostSetupArgs {
-                config,
-                install_apparmor,
-                environment_file,
-                provider_source,
-                provider_ip,
-            })?;
-            match format {
-                output::OutputFormat::Json => {
-                    output::emit_record(&report)?;
-                }
-                output::OutputFormat::Human => {
-                    print!("{}", host_setup::render_setup(&report));
-                }
-            }
-            // The report always reaches the operator first; the nonzero exit
-            // then names what held — the refusal row's own text, or the
-            // deferred action(s) when nothing refused — so a script keys on
-            // the same token the human saw.
-            anyhow::ensure!(
-                report.complete,
-                "kata host setup incomplete: {}",
-                report
-                    .steps
-                    .iter()
-                    .rev()
-                    .find(|row| row.status == host_setup::StepStatus::Refused)
-                    .map_or_else(
-                        || {
-                            if report.actions.is_empty() {
-                                "kata doctor reported failures".to_string()
-                            } else {
-                                format!(
-                                    "operator action(s) outstanding: {}",
-                                    report.actions.join("; ")
-                                )
-                            }
-                        },
-                        |row| row.detail.clone(),
-                    ),
-            );
-            Ok(())
-        }
-        Command::Skill {
-            cmd: SkillCmd::Install { host, dir },
-        } => skill::run_skill_install_cmd(host, dir),
-        Command::Mcp { connect, no_engine } => mcp::run_mcp_cmd(connect, no_engine, &api_url),
-        Command::SyscallProbe { unshare_userns } => {
-            syscall_probe::run_syscall_probe(unshare_userns)
-        }
-    }
-}
-
-fn command_uses_attached_main(command: &Command) -> bool {
-    match command {
-        Command::Doctor { online, .. } => *online,
-        Command::Run { .. }
-        | Command::Health
-        | Command::Status
-        | Command::Version { .. }
-        | Command::Watch { .. }
-        | Command::Events { .. }
-        | Command::Replay { .. }
-        | Command::RunSummary { .. }
-        | Command::Explain { .. }
-        | Command::Report { .. }
-        | Command::Timeline { .. }
-        | Command::Diff { .. }
-        | Command::Usage { .. }
-        | Command::Approvals
-        | Command::Workers
-        | Command::Workspace
-        | Command::ExecutionWorkspace { .. }
-        | Command::Steer { .. }
-        | Command::Memory { .. }
-        | Command::Factory { .. } => true,
-        Command::Serve { .. }
-        | Command::Service { .. }
-        | Command::ServiceExec { .. }
-        | Command::Init { .. }
-        | Command::Build { .. }
-        | Command::Check { .. }
-        | Command::Evidence { .. }
-        | Command::Workflows { .. }
-        | Command::Config { .. }
-        | Command::ApiToken { .. }
-        | Command::Backup { .. }
-        | Command::Restore { .. }
-        | Command::Upgrade { .. }
-        | Command::RepairNucleus { .. }
-        | Command::Node { .. }
-        | Command::Sandbox { .. }
-        // `host` verbs are OFFLINE by construction — a host being prepared has
-        // no main to attach to, and `apparmor-install` must run before any
-        // main could contain anything.
-        | Command::Host { .. }
-        // kata's own login is a file on this host; `login status` reads it
-        // offline (`--check` reaches the providers, never a main), and a login
-        // must be possible before any main exists.
-        | Command::Login { .. }
-        | Command::Logout { .. }
-        // `execution-provider` is OFFLINE by construction. Every fact it
-        // reports is a property of this binary or of this host, measured in this
-        // process — so an operator diagnosing why their node will not contain
-        // anything can run it before, and without, a live main.
-        | Command::ExecutionProvider { .. }
-        | Command::Skill { .. }
-        | Command::Mcp { .. }
-        // The syscall self-probe reports what THIS process's
-        // kernel says about itself. It has no main to attach to and must not
-        // acquire one — an attachment handshake before the report would put
-        // network syscalls between the floor and the observation.
-        | Command::SyscallProbe { .. } => false,
-    }
-}
-
-/// Resolve the process exit code for a top-level command error.
-///
-/// Checks, in order: the sysexits-style `kata-client` SSE/cursor
-/// variants surfaced by `kata events --exit-on`/`--since`
-/// (`KataClientError::SseClosedWithoutMatch` → 65,
-/// `KataClientError::CursorStale` → 66), a refusal the main ANSWERED — an
-/// `/ops` refusal's own code, or a REST status's class
-/// ([`kata_client::KataClientError::op_error_code`]: the class the `/ops`
-/// face gives the same refusal) — then the generic `OpError` contract
-/// (2..=7), falling back to a flat `1` for untyped errors (the transport's
-/// and the SDK's own failures among them).
-///
-/// Exposed from the library crate (rather than living inline in
-/// `src/main.rs`) so it is exercised directly by
-/// `tests/cli_parse_operator_tests.rs` without a subprocess harness —
-/// `main`'s `ExitCode`-returning body itself is not unit-testable from
-/// `tests/`.
+/// Map a CLI error onto kata's deterministic exit-code contract.
 #[must_use]
 pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     use kata_client::KataClientError;
-    use kata_op_contract::OpError;
 
     if let Some(client_err) = err.downcast_ref::<KataClientError>() {
         match client_err {
@@ -1291,375 +391,1253 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     err.downcast_ref::<OpError>().map_or(1, OpError::exit_code)
 }
 
-/// The construction of "an execution reached a `Failed` terminal".
-///
-/// kata's exit-code contract ([`kata_op_contract::OpError::exit_code`]) gives a
-/// *Failed* execution exit `5`, **engine**, so this is an `OpError::engine` — never
-/// an untyped `anyhow` wrap, which [`exit_code_for_error`] cannot downcast and lands
-/// on the flat `1`.
-///
-/// `reason` carries the engine's own message and the error is NOT wrapped: `main`
-/// renders `Error: {err:?}`, i.e. anyhow's full chain, and the caller already
-/// interpolates the underlying error into `reason`, so a source arm would print the
-/// same sentence twice, once as the message and once as `Caused by:`.
 pub(crate) fn failed_execution_is_an_engine_error(
     execution_id: impl std::fmt::Display,
     reason: &str,
 ) -> anyhow::Error {
-    kata_op_contract::OpError::engine(format!("execution {execution_id} failed: {reason}")).into()
+    OpError::engine(format!("execution {execution_id} failed: {reason}")).into()
 }
 
-/// The CANCELLED sibling of [`failed_execution_is_an_engine_error`]: an
-/// operator stop is a non-success terminal, so it takes
-/// the same engine-class typed error — same exit code, deterministic mapping —
-/// but says `was cancelled`, not `failed`. One constructor family keeps the two
-/// terminals distinguishable in prose and identical in class.
 pub(crate) fn cancelled_execution_is_an_engine_error(
     execution_id: impl std::fmt::Display,
 ) -> anyhow::Error {
-    kata_op_contract::OpError::engine(format!("execution {execution_id} was cancelled")).into()
+    OpError::engine(format!("execution {execution_id} was cancelled")).into()
 }
 
-struct RunOrBoot {
-    cmd: Option<RunCmd>,
-    format: OutputFormat,
-    workflow: Option<String>,
-    /// Parsed `--param`/`--params-file` invocation params.
-    params: serde_json::Map<String, serde_json::Value>,
-    /// Parsed `--target`.
-    target: Option<kata_types::target::TargetSpec>,
-    workflow_mode: WorkflowRunMode,
-    timeout_secs: u64,
-    poll_ms: u64,
+pub(crate) fn looks_like_path(s: &str) -> bool {
+    let path = Path::new(s);
+    path.is_file()
+        || s.contains(std::path::MAIN_SEPARATOR)
+        || s.contains('/')
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("star"))
 }
 
-enum WorkflowRunMode {
-    Submit,
-    Watch { include_outputs: bool },
-    Wait,
-    InvalidIncludeOutputs,
-}
-
-/// Which face `kata run <workflow>` takes for a given flag combination.
-///
-/// Named rather than inlined at the dispatch site because the LAST arm is
-/// load-bearing and invisible: with no mode flag at all the command is
-/// `Submit` — fire-and-forget to the installed main.
-#[allow(
-    clippy::fn_params_excessive_bools,
-    reason = "these ARE the four clap flags, verbatim and in dispatch order; folding them into \
-              an enum here would relocate the very branch chain this function exists to name"
-)]
-const fn workflow_run_mode(
-    submit: bool,
-    watch: bool,
-    wait: bool,
-    include_outputs: bool,
-) -> WorkflowRunMode {
-    if watch {
-        WorkflowRunMode::Watch { include_outputs }
-    } else if wait {
-        WorkflowRunMode::Wait
-    } else if submit {
-        WorkflowRunMode::Submit
-    } else if include_outputs {
-        WorkflowRunMode::InvalidIncludeOutputs
-    } else {
-        WorkflowRunMode::Submit
+/// Top-level CLI entry point invoked by `src/main.rs`.
+pub fn run_main() -> ExitCode {
+    if kata_types::operator_dotenv_enabled() {
+        let _ = dotenvy::dotenv();
+    }
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            let code = exit_code_for_error(&error);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
     }
 }
 
-fn run_or_boot(api_url: &str, args: RunOrBoot) -> Result<()> {
-    let RunOrBoot {
-        cmd,
-        format,
-        workflow,
-        params,
-        target,
-        workflow_mode,
-        timeout_secs,
-        poll_ms,
-    } = args;
+fn run_config_check_cmd(path: &Path) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+    let cfg: KataConfig =
+        toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?;
+    cfg.validate()
+        .map_err(|e| anyhow::anyhow!("config validation failed for {}: {e}", path.display()))?;
 
-    if let Some(cmd) = cmd {
-        if workflow.is_some() {
-            bail!(
-                "`kata run` accepts either an operator subcommand or a workflow target, not both"
-            );
-        }
-        if !params.is_empty() {
-            bail!("`kata run <operator-subcommand>` does not accept --param/--params-file");
-        }
-        if target.is_some() {
-            bail!("`kata run <operator-subcommand>` does not accept --target");
-        }
-        return operator::run_run_cmd(api_url, cmd, format);
-    }
-
-    let (watch, wait, include_outputs) = match workflow_mode {
-        WorkflowRunMode::Submit => (false, false, false),
-        WorkflowRunMode::Watch { include_outputs } => (true, false, include_outputs),
-        WorkflowRunMode::Wait => (false, true, false),
-        WorkflowRunMode::InvalidIncludeOutputs => {
-            bail!("`kata run --include-outputs` is only supported with --watch")
-        }
-    };
-    let workflow = workflow.ok_or_else(|| {
-        anyhow::anyhow!("`kata run --submit|--watch|--wait` requires a workflow target")
-    })?;
-    operator::run_workflow_cmd(
-        api_url,
-        workflow,
-        params,
-        target,
-        watch,
-        wait,
-        include_outputs,
-        timeout_secs,
-        poll_ms,
-    )
-}
-
-/// Canonical heuristic for deciding whether a CLI workflow/workflow argument
-/// addresses a filesystem path (vs. a library reference to resolve by name).
-///
-/// Uses the superset separator set (`MAIN_SEPARATOR` plus explicit `/` and
-/// `\\`) so the answer is platform-independent, and treats a `.toml`/`.star`
-/// extension (case-insensitive) as path-addressed.
-pub(crate) fn looks_like_path(target: &str) -> bool {
-    let has_workflow_extension = Path::new(target)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(extension.to_ascii_lowercase().as_str(), "toml" | "star")
-        });
-
-    target.contains(std::path::MAIN_SEPARATOR)
-        || target.contains('/')
-        || target.contains('\\')
-        || has_workflow_extension
-}
-
-/// Install the node facts a `kata.toml` declares for any local command that
-/// judges packs or agent blocks (`doctor`, `config check`, `check --config`,
-/// `build --config`, `restore --recoverable`) — the same set
-/// `BootRig::boot` installs at the one funnel, so the check answers what the
-/// node that owns this config would answer rather than the shipped default.
-/// The bound environment's `PATH` programs stay uninstalled (they are
-/// resolved from the store at boot, unresolvable here), and the `oci`
-/// environment arm treats an absent list as unjudged.
-pub(crate) fn install_node_facts_from_config(cfg: &kata_types::config::KataConfig) {
     kata_types::containment_policy::install_node_containment_policy(cfg.containment);
     kata_types::node_profile::mark_node_installed();
-    kata_types::node_profile::install_node_budget_ceilings(
-        kata_types::node_profile::NodeBudgetCeilings {
-            output_bytes: cfg.node.output_bytes_ceiling,
-            work_delta_bytes: cfg.node.work_delta_bytes_ceiling,
-            work_delta_entries: cfg.node.work_delta_entries_ceiling,
-            capsule_memory_bytes: cfg.node.capsule_memory_bytes_ceiling,
-            capsule_process_count: cfg.node.capsule_process_count_ceiling,
-        },
-    );
-    kata_types::node_profile::install_node_profile_ceilings(cfg.node.profile_ceilings.clone());
     kata_types::node_profile::install_node_agents(cfg.agents.clone());
-    kata_types::node_profile::install_node_egress_allow(
-        cfg.node
-            .egress_allow
-            .iter()
-            .map(|spelling| {
-                kata_types::execution_contract::EgressAuthority::from_authority_str(spelling)
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-            .expect("node.egress_allow entries were proved at config load"),
-    );
+
+    let mut unservable = Vec::new();
+    for (label, agent) in &cfg.agents {
+        if agent.is_deterministic() {
+            continue;
+        }
+        let selects = format!("agent `{label}`");
+        if let Err(refusal) =
+            kata_program::execution_program::refuse_agent_block(&selects, label, agent)
+        {
+            unservable.push(format!("`[agents.{label}]`: {refusal}"));
+        }
+    }
+
+    println!("config {} parsed and validated OK", path.display());
+    println!("  node.id       = {}", cfg.node.id);
+    println!("  node.data_dir = {}", cfg.node.data_dir.display());
+    println!("  api.bind      = {}", cfg.api.bind);
+    println!("  agents        = {} defined", cfg.agents.len());
+    if !unservable.is_empty() {
+        println!("  unservable agent blocks = {}", unservable.len());
+        for block in &unservable {
+            println!("    {block}");
+        }
+        bail!(
+            "config {} parsed and validated OK, but {} agent block(s) are unservable — every stage \
+             that selects one is refused at check and at admission: {}",
+            path.display(),
+            unservable.len(),
+            unservable.join("; ")
+        );
+    }
+    Ok(())
 }
 
-/// Canonical relative-path normalizer: leaves absolute paths untouched and
-/// prefixes relative paths with `./` so they render/anchor explicitly.
-pub(crate) fn normalize_relative_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
+fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for CLI command")?
+        .block_on(future)
+}
+
+fn resolve_api_url(cli_api_url: Option<&str>, cli_context: Option<&str>) -> Result<String> {
+    Ok(resolve_current_endpoint(cli_api_url, cli_context)?.api_url)
+}
+
+fn build_client(cli_api_url: Option<&str>, cli_context: Option<&str>) -> Result<KataClient> {
+    resolve_current_endpoint(cli_api_url, cli_context)?.to_client()
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch(cli: Cli) -> Result<()> {
+    let api_url_opt = cli.api_url.as_deref();
+    let context_opt = cli.context.as_deref();
+    let format = cli.format;
+
+    match cli.command {
+        Command::Init {
+            config,
+            force,
+            print,
+        } => init::run_init_cmd(config, force, print),
+        Command::Config {
+            cmd: ConfigCmd::Check { config },
+        } => run_config_check_cmd(&config),
+        Command::ApiToken { cmd } => api_token::run_api_token_cmd(cmd),
+        Command::Evidence { cmd } => evidence::run_evidence_cmd(cmd),
+        Command::Skill { cmd } => match cmd {
+            SkillCmd::Install { host, dir } => skill::run_skill_install_cmd(host, dir),
+        },
+        Command::Context { cmd } => run_context_cmd(cmd, api_url_opt, context_opt, format),
+        Command::Watch {
+            execution_id,
+            current,
+            active,
+            include_outputs,
+            timeout_secs,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_watch_cmd(
+                &api_url,
+                execution_id,
+                current,
+                active,
+                include_outputs,
+                timeout_secs,
+            )
+        }
+        Command::Events {
+            filter_execution,
+            status,
+            since,
+            exit_on,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_events_cmd(&api_url, filter_execution, status, since, exit_on)
+        }
+        Command::Replay {
+            execution_id,
+            current,
+            active,
+            include_outputs,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_replay_cmd(&api_url, execution_id, current, active, include_outputs)
+        }
+        Command::RunSummary {
+            execution_id,
+            current,
+            active,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_run_summary_cmd(&api_url, execution_id, current, active)
+        }
+        Command::Explain {
+            execution_id,
+            current,
+            active,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_explain_cmd(&api_url, execution_id, current, active, format)
+        }
+        Command::Report {
+            execution_id,
+            current,
+            active,
+            bundle,
+            bundle_dir,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_report_cmd(
+                &api_url,
+                execution_id,
+                current,
+                active,
+                operator::ReportOutputMode::from_flags(bundle, bundle_dir),
+                format,
+            )
+        }
+        Command::Timeline {
+            execution_id,
+            current,
+            active,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_timeline_cmd(&api_url, execution_id, current, active, format)
+        }
+        Command::Diff {
+            execution_id,
+            stage,
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_diff_cmd(&api_url, execution_id, stage, format)
+        }
+        Command::Usage { since } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_usage_cmd(&api_url, &since, format)
+        }
+        Command::Steer { cmd } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_steer_cmd(&api_url, cmd)
+        }
+        Command::Memory { cmd } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_memory_cmd(&api_url, cmd)
+        }
+        Command::Factory { cmd } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_factory_cmd(&api_url, cmd, format)
+        }
+        Command::ExecutionWorkspace { execution_id } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_execution_workspace_cmd(&api_url, execution_id)
+        }
+        Command::Version { compare } => {
+            if compare {
+                let api_url = resolve_api_url(api_url_opt, context_opt)?;
+                operator::run_version_cmd(&api_url, true)
+            } else {
+                block_on(async {
+                    let client = build_client(api_url_opt, context_opt)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&client.version().await?)?
+                    );
+                    Ok(())
+                })
+            }
+        }
+        Command::Run {
+            cmd: Some(sub),
+            workflow: None,
+            ..
+        } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_run_cmd(&api_url, sub, format)
+        }
+        Command::Run {
+            cmd: Some(_),
+            workflow: Some(_),
+            ..
+        } => Err(OpError::usage("cannot pass both a workflow and a `run` subcommand").into()),
+        Command::Run {
+            cmd: None,
+            workflow,
+            param,
+            params_file,
+            target,
+            pin_hash,
+            watch,
+        } => {
+            let workflow = workflow.ok_or_else(|| {
+                OpError::usage(
+                    "specify a workflow name/path or a `run` subcommand (e.g. `run list`)",
+                )
+            })?;
+            let params = operator::parse_cli_params(&param, params_file.as_deref())?;
+            block_on(run_workflow_submit(
+                api_url_opt,
+                context_opt,
+                format,
+                workflow,
+                params,
+                target,
+                pin_hash,
+                watch,
+            ))
+        }
+        Command::Check {
+            workflow,
+            all,
+            against,
+            config,
+            deny_warnings,
+        } => block_on(run_check_cmd(
+            workflow,
+            all,
+            against,
+            config,
+            deny_warnings,
+            format,
+        )),
+        Command::Build {
+            workflow,
+            out,
+            against,
+            config,
+            deny_warnings,
+        } => block_on(run_build_cmd(workflow, out, against, config, deny_warnings)),
+        Command::Bundle { cmd } => block_on(run_bundle_cmd(cmd, format)),
+        Command::Workflows { cmd } => run_workflows_cmd(cmd, format),
+        Command::Ps { limit, status } => {
+            block_on(run_ps_cmd(api_url_opt, context_opt, limit, status, format))
+        }
+        Command::Logs {
+            execution_id,
+            stage,
+        } => block_on(run_logs_cmd(
+            api_url_opt,
+            context_opt,
+            execution_id,
+            stage,
+            format,
+        )),
+        Command::Promote { execution_id } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            client.promote(&execution_id).await?;
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "promoted": execution_id,
+                    }))?
+                ),
+                OutputFormat::Human => println!("promoted {execution_id}"),
+            }
+            Ok(())
+        }),
+        Command::Park {
+            execution_id,
+            ref_name,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            let parked = client.park(&execution_id, ref_name.as_deref()).await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&parked)?),
+                OutputFormat::Human => {
+                    println!(
+                        "parked {execution_id} -> {} ({})",
+                        parked.parked_ref, parked.commit_sha
+                    );
+                }
+            }
+            Ok(())
+        }),
+        Command::Facts { out } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            let facts = client.deployment_facts().await?;
+            let json = facts.to_json_pretty().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, json)
+                    .with_context(|| format!("write {}", out_path.display()))?;
+            } else {
+                println!("{json}");
+            }
+            Ok(())
+        }),
+        Command::Health => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_health_cmd(&api_url)
+        }
+        Command::Status => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_status_cmd(&api_url)
+        }
+        Command::Approvals => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_approvals_cmd(&api_url)
+        }
+        Command::Workers => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            operator::run_workers_cmd(&api_url)
+        }
+        Command::Workspace { execution_id } => {
+            let api_url = resolve_api_url(api_url_opt, context_opt)?;
+            if let Some(id) = execution_id {
+                operator::run_execution_workspace_cmd(&api_url, id)
+            } else {
+                operator::run_workspace_cmd(&api_url)
+            }
+        }
+        Command::Show { execution_id } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&client.observe(&execution_id).await?)?
+            );
+            Ok(())
+        }),
+        Command::Cancel {
+            execution_id,
+            reason,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            client.cancel(&execution_id, &reason).await?;
+            println!("cancelled {execution_id}");
+            Ok(())
+        }),
+        Command::Approve {
+            execution_id,
+            approver,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            client.approve(&execution_id, &approver).await?;
+            println!("approved {execution_id}");
+            Ok(())
+        }),
+        Command::Reject {
+            execution_id,
+            approver,
+            reason,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            client.reject(&execution_id, &approver, &reason).await?;
+            println!("rejected {execution_id}");
+            Ok(())
+        }),
+        Command::Mcp { no_engine, connect } => block_on(async {
+            let binding = if no_engine {
+                mcp::ThinMcpBinding::LocalOnly
+            } else {
+                let effective_api = connect.as_deref().or(api_url_opt);
+                let client = build_client(effective_api, context_opt)?;
+                mcp::ThinMcpBinding::Remote(Box::new(client))
+            };
+            mcp::serve_stdio(binding).await
+        }),
+    }
+}
+
+fn run_workflows_cmd(cmd: WorkflowsCmd, format: OutputFormat) -> Result<()> {
+    match cmd {
+        WorkflowsCmd::List { all } => {
+            let lib = WorkflowLibrary::default_roots();
+            let entries = if all {
+                lib.list()
+            } else {
+                lib.list_effective()
+            };
+            match format {
+                OutputFormat::Json => {
+                    let json_entries: Vec<serde_json::Value> = entries
+                        .iter()
+                        .map(|e| {
+                            serde_json::json!({
+                                "name": e.name,
+                                "path": e.path.display().to_string(),
+                                "root_priority": e.root_priority,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&json_entries)?);
+                }
+                OutputFormat::Human => {
+                    for entry in entries {
+                        println!("{}\t{}", entry.name, entry.path.display());
+                    }
+                }
+            }
+            Ok(())
+        }
+        WorkflowsCmd::Inspect { name, config } => block_on(async {
+            let facts = resolve_facts(None, config.as_deref()).await?;
+            let (path, roots) = resolve_workflow_path(&name)?;
+            let artifact = build_workflow_compiled_artifact_from_file_with_facts(
+                &path,
+                &roots,
+                facts.as_ref(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&artifact)?),
+                OutputFormat::Human => {
+                    println!(
+                        "name={} path={} stages={} edges={} program_hash={}",
+                        artifact.name,
+                        path.display(),
+                        artifact.stage_count,
+                        artifact.edge_count,
+                        artifact.execution_program.program_hash
+                    );
+                }
+            }
+            Ok(())
+        }),
+        WorkflowsCmd::Check {
+            workflow,
+            all,
+            deny_warnings,
+            config,
+            against,
+        } => block_on(run_check_cmd(
+            workflow,
+            all,
+            against,
+            config,
+            deny_warnings,
+            format,
+        )),
+        WorkflowsCmd::Test {
+            fixture,
+            show_rendered,
+        } => {
+            let library = WorkflowLibrary::default_roots();
+            let outcome = kata_program::test_harness::check_fixture_file(
+                Path::new(&fixture),
+                library.roots(),
+            )
+            .with_context(|| format!("driving workflow fixture {fixture}"))?;
+            if show_rendered {
+                println!(
+                    "rendered prompts ({} stage(s)):",
+                    outcome.run.rendered_prompts.len()
+                );
+                for (stage, prompt) in &outcome.run.rendered_prompts {
+                    println!("  ── {stage} ──");
+                    for line in prompt.lines() {
+                        println!("    {line}");
+                    }
+                }
+                println!();
+            }
+            if outcome.passed() {
+                println!(
+                    "PASS {fixture}: {} ran, {} skipped, {} branch(es), {} loop(s)",
+                    outcome.run.ran.len(),
+                    outcome.run.skipped.len(),
+                    outcome.run.branch_taken.len(),
+                    outcome.run.loop_iterations.len(),
+                );
+                Ok(())
+            } else {
+                for failure in &outcome.failures {
+                    eprintln!("  - {failure}");
+                }
+                bail!(
+                    "FAIL {fixture}: {} assertion(s) did not hold",
+                    outcome.failures.len()
+                );
+            }
+        }
+        WorkflowsCmd::Schema => {
+            let catalog = kata_program::dsl_catalog::dsl_catalog();
+            println!("{}", serde_json::to_string_pretty(&catalog)?);
+            Ok(())
+        }
+    }
+}
+
+async fn run_check_cmd(
+    workflow: Option<String>,
+    all: bool,
+    against: Option<String>,
+    config: Option<PathBuf>,
+    deny_warnings: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    let facts = resolve_facts(against.as_deref(), config.as_deref()).await?;
+    if all {
+        let library = WorkflowLibrary::default_roots();
+        let entries = library.list();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let roots = roots_with_file_parent(&entry.path);
+            match build_workflow_compiled_artifact_from_file_with_facts(
+                &entry.path,
+                &roots,
+                facts.as_ref(),
+            ) {
+                Ok(artifact) => {
+                    let warn_fail = deny_warnings && !artifact.preflight.warnings.is_empty();
+                    if warn_fail {
+                        failed += 1;
+                        results.push(serde_json::json!({
+                            "name": entry.name,
+                            "path": entry.path.display().to_string(),
+                            "status": "failed",
+                            "error": format!("{} warning(s) under --deny-warnings", artifact.preflight.warnings.len()),
+                        }));
+                    } else {
+                        passed += 1;
+                        results.push(serde_json::json!({
+                            "name": artifact.name,
+                            "path": entry.path.display().to_string(),
+                            "status": "passed",
+                            "program_hash": artifact.execution_program.program_hash.to_string(),
+                        }));
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    results.push(serde_json::json!({
+                        "name": entry.name,
+                        "path": entry.path.display().to_string(),
+                        "status": "failed",
+                        "error": err.to_string(),
+                    }));
+                }
+            }
+        }
+        match format {
+            OutputFormat::Json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total": passed + failed,
+                        "passed": passed,
+                        "failed": failed,
+                        "workflows": results,
+                    }))?
+                );
+            }
+            OutputFormat::Human => {
+                println!(
+                    "workflow check --all: {} (total={} passed={} failed={})",
+                    if failed == 0 { "passed" } else { "failed" },
+                    passed + failed,
+                    passed,
+                    failed,
+                );
+                for r in &results {
+                    println!(
+                        "  - {:<6} {} {}",
+                        r["status"].as_str().unwrap_or(""),
+                        r["name"].as_str().unwrap_or(""),
+                        r["path"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        if failed > 0 {
+            bail!("{failed} workflow(s) failed check --all");
+        }
+        return Ok(());
+    }
+    let wf = workflow.ok_or_else(|| OpError::usage("specify a workflow or `--all`"))?;
+    let (path, roots) = resolve_workflow_path(&wf)?;
+    let artifact =
+        build_workflow_compiled_artifact_from_file_with_facts(&path, &roots, facts.as_ref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if deny_warnings && !artifact.preflight.warnings.is_empty() {
+        bail!(
+            "workflow {:?} produced {} warning(s) under --deny-warnings",
+            artifact.name,
+            artifact.preflight.warnings.len()
+        );
+    }
+    match format {
+        OutputFormat::Json => {
+            let mut error_count = 0usize;
+            let mut warning_count = 0usize;
+            let mut info_count = 0usize;
+            for diag in &artifact.execution_program.verifier.diagnostics {
+                match diag.severity {
+                    kata_program::execution_program::VerifierSeverity::Error => error_count += 1,
+                    kata_program::execution_program::VerifierSeverity::Warning => {
+                        warning_count += 1;
+                    }
+                    kata_program::execution_program::VerifierSeverity::Info => info_count += 1,
+                }
+            }
+            let status = artifact.execution_program.verifier.status;
+            let passed = status != kata_program::execution_program::VerifierStatus::Error
+                && !(deny_warnings
+                    && status == kata_program::execution_program::VerifierStatus::Warn);
+            let status_str = match status {
+                kata_program::execution_program::VerifierStatus::Pass => "pass",
+                kata_program::execution_program::VerifierStatus::Warn => "warn",
+                kata_program::execution_program::VerifierStatus::Error => "error",
+            };
+            let resp = kata_op_contract::responses::CheckResponse {
+                name: artifact.name.clone(),
+                passed,
+                status: status_str.to_owned(),
+                error_count,
+                warning_count,
+                info_count,
+                deferred_node_facts: artifact.deferred_node_facts.clone(),
+                capsule_networks: Vec::new(),
+            };
+            let envelope =
+                kata_op_contract::OpEnvelope::ok(kata_op_contract::Operation::Check, resp);
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        }
+        OutputFormat::Human => {
+            println!(
+                "ok: {} ({} stages, {} edges, program_hash={})",
+                artifact.name,
+                artifact.stage_count,
+                artifact.edge_count,
+                artifact.execution_program.program_hash
+            );
+            if !artifact.deferred_node_facts.is_empty() {
+                println!(
+                    "note: not judged without a booted node: {}",
+                    artifact.deferred_node_facts.join(", ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_build_cmd(
+    workflow: String,
+    out: Option<PathBuf>,
+    against: Option<String>,
+    config: Option<PathBuf>,
+    deny_warnings: bool,
+) -> Result<()> {
+    let facts = resolve_facts(against.as_deref(), config.as_deref()).await?;
+    let (path, roots) = resolve_workflow_path(&workflow)?;
+    let artifact =
+        build_workflow_compiled_artifact_from_file_with_facts(&path, &roots, facts.as_ref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if deny_warnings && !artifact.preflight.warnings.is_empty() {
+        bail!(
+            "workflow {:?} produced {} warning(s) under --deny-warnings",
+            artifact.name,
+            artifact.preflight.warnings.len()
+        );
+    }
+    let rendered = serde_json::to_string_pretty(&artifact)?;
+    if let Some(out_path) = out {
+        std::fs::write(&out_path, rendered)
+            .with_context(|| format!("write {}", out_path.display()))?;
     } else {
-        PathBuf::from(".").join(path)
+        println!("{rendered}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_submit(
+    api_url_opt: Option<&str>,
+    context_opt: Option<&str>,
+    format: OutputFormat,
+    workflow: String,
+    params: serde_json::Map<String, serde_json::Value>,
+    target: Option<String>,
+    pin_hash: bool,
+    watch: bool,
+) -> Result<()> {
+    let client = build_client(api_url_opt, context_opt)?;
+    let path = Path::new(&workflow);
+    let is_json_ext = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let is_star_ext = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("star"));
+    let is_path = path.is_file()
+        || workflow.contains(std::path::MAIN_SEPARATOR)
+        || is_star_ext
+        || is_json_ext;
+
+    let exec = if is_path && is_json_ext {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let bundle = SourceBundle::from_json_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        client
+            .run_source_bundle_with_params(&bundle, &[], &params, target.as_deref())
+            .await?
+    } else if is_path {
+        let roots = roots_with_file_parent(path);
+        let expected_hash = if pin_hash {
+            let artifact =
+                build_workflow_compiled_artifact_from_file_with_facts(path, &roots, None)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(artifact.execution_program.program_hash)
+        } else {
+            None
+        };
+        let bundle = pack_source_bundle_from_file(path, &roots, expected_hash)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        client
+            .run_source_bundle_with_params(&bundle, &[], &params, target.as_deref())
+            .await?
+    } else {
+        client
+            .run_with_params(&workflow, &[], &params, target.as_deref())
+            .await?
+    };
+
+    if !watch {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": exec.id(),
+                "status": "pending",
+            }))?
+        );
+        return Ok(());
+    }
+
+    let final_rec = watch_execution(&client, exec.id(), format).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&final_rec)?);
+        }
+        OutputFormat::Human => {
+            print_execution_summary(&final_rec);
+        }
+    }
+    if final_rec.status != ExecutionStatus::Completed {
+        return Err(match final_rec.status {
+            ExecutionStatus::Cancelled => cancelled_execution_is_an_engine_error(&final_rec.id),
+            _ => failed_execution_is_an_engine_error(
+                &final_rec.id,
+                final_rec.error.as_deref().unwrap_or("non-completed status"),
+            ),
+        });
+    }
+    Ok(())
+}
+
+async fn run_ps_cmd(
+    api_url_opt: Option<&str>,
+    context_opt: Option<&str>,
+    limit: usize,
+    status: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    let client = build_client(api_url_opt, context_opt)?;
+    let mut rows = client.list().await?;
+    if let Some(filter) = status.as_deref() {
+        let target = filter.to_ascii_lowercase();
+        rows.retain(|r| format!("{:?}", r.status).to_ascii_lowercase() == target);
+    }
+    rows.sort_by_key(|a| std::cmp::Reverse(a.submitted_at_ms));
+    rows.truncate(limit);
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        OutputFormat::Human => {
+            if rows.is_empty() {
+                println!("no executions");
+            } else {
+                println!(
+                    "{:<28} {:<10} {:<24} {:<12} WORKER",
+                    "EXECUTION_ID", "STATUS", "WORKFLOW", "COST_USD"
+                );
+                for r in &rows {
+                    println!(
+                        "{:<28} {:<10} {:<24} {:<12} {}",
+                        r.id,
+                        format!("{:?}", r.status).to_ascii_lowercase(),
+                        r.workflow_name,
+                        format_micro_usd(r.running_cost_micro_usd),
+                        r.worker_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_logs_cmd(
+    api_url_opt: Option<&str>,
+    context_opt: Option<&str>,
+    execution_id: String,
+    stage: Option<String>,
+    format: OutputFormat,
+) -> Result<()> {
+    let client = build_client(api_url_opt, context_opt)?;
+    if let Some(stage_name) = stage {
+        let out = client.get_stage_output(&execution_id, &stage_name).await?;
+        match format {
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+            OutputFormat::Human => print_stage_output_human(&stage_name, &out),
+        }
+        return Ok(());
+    }
+    let rec = client.observe(&execution_id).await?;
+    match format {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": rec.id,
+                    "status": rec.status,
+                    "outputs": rec.outputs,
+                    "error": rec.error,
+                }))?
+            );
+        }
+        OutputFormat::Human => {
+            if let Some(outputs) = &rec.outputs {
+                for (name, val) in outputs {
+                    print_stage_output_human(name, val);
+                }
+            } else {
+                println!(
+                    "execution {} ({:?}): no stage outputs yet",
+                    rec.id, rec.status
+                );
+            }
+            if let Some(err) = &rec.error {
+                eprintln!("error: {err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_context_cmd(
+    cmd: ContextCmd,
+    cli_api_url: Option<&str>,
+    cli_context: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let path = config_path()?;
+    let mut cfg = ClientConfig::load_from(&path)?;
+    match cmd {
+        ContextCmd::Set {
+            name,
+            api_url,
+            token_file,
+            default,
+        } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                bail!("context name must be non-empty");
+            }
+            cfg.contexts.insert(
+                trimmed.to_owned(),
+                ContextEntry {
+                    api_url: api_url.trim().trim_end_matches('/').to_owned(),
+                    token_file,
+                },
+            );
+            if default || cfg.default_context.is_none() {
+                cfg.default_context = Some(trimmed.to_owned());
+            }
+            cfg.save_to(&path)?;
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "saved": trimmed,
+                        "default_context": cfg.default_context,
+                        "config_path": path.display().to_string(),
+                    }))?
+                ),
+                OutputFormat::Human => {
+                    println!(
+                        "saved context `{trimmed}` in {} (default={})",
+                        path.display(),
+                        cfg.default_context.as_deref() == Some(trimmed)
+                    );
+                }
+            }
+            Ok(())
+        }
+        ContextCmd::Use { name } => {
+            if !cfg.contexts.contains_key(&name) {
+                bail!("unknown context `{name}`");
+            }
+            cfg.default_context = Some(name.clone());
+            cfg.save_to(&path)?;
+            println!("active default context set to `{name}`");
+            Ok(())
+        }
+        ContextCmd::List => {
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&cfg)?),
+                OutputFormat::Human => {
+                    if cfg.contexts.is_empty() {
+                        println!("no saved contexts ({})", path.display());
+                    } else {
+                        for (name, entry) in &cfg.contexts {
+                            let mark = if cfg.default_context.as_deref() == Some(name.as_str()) {
+                                "*"
+                            } else {
+                                " "
+                            };
+                            let tok = entry
+                                .token_file
+                                .as_ref()
+                                .map(|p| format!(" (token_file={})", p.display()))
+                                .unwrap_or_default();
+                            println!("{mark} {name:<16} {}{tok}", entry.api_url);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        ContextCmd::Show { name } => {
+            let resolved = resolve_current_endpoint(cli_api_url, name.as_deref().or(cli_context))?;
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "context": resolved.context_name,
+                        "api_url": resolved.api_url,
+                        "authenticated": resolved.bearer_token.is_some(),
+                        "config_path": path.display().to_string(),
+                    }))?
+                ),
+                OutputFormat::Human => {
+                    println!(
+                        "context={} api_url={} authenticated={}",
+                        resolved.context_name.as_deref().unwrap_or("<none>"),
+                        resolved.api_url,
+                        resolved.bearer_token.is_some()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ContextCmd::Remove { name } => {
+            if cfg.contexts.remove(&name).is_none() {
+                bail!("unknown context `{name}`");
+            }
+            if cfg.default_context.as_deref() == Some(name.as_str()) {
+                cfg.default_context = cfg.contexts.keys().next().cloned();
+            }
+            cfg.save_to(&path)?;
+            println!("removed context `{name}`");
+            Ok(())
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+async fn watch_execution(
+    client: &KataClient,
+    execution_id: &str,
+    format: OutputFormat,
+) -> Result<ExecutionRecord> {
+    if matches!(format, OutputFormat::Human) {
+        eprintln!("watching execution {execution_id}...");
+    }
 
-    #[test]
-    fn installed_service_handoff_does_not_reload_dotenv() {
-        const CHILD: &str = "KATA_DOTENV_HANDOFF_TEST_CHILD";
-        const EXPECT_LOAD: &str = "KATA_DOTENV_HANDOFF_TEST_EXPECT_LOAD";
-        const AMBIENT: &str = "KATA_DOTENV_HANDOFF_REGRESSION";
+    let mut seen_stages: BTreeSet<String> = BTreeSet::new();
+    let mut sse = client
+        .subscribe_events(None)
+        .await
+        .ok()
+        .map(|s| s.filter_execution(execution_id.to_owned()));
 
-        if std::env::var_os(CHILD).is_some() {
-            load_operator_dotenv();
-            let expected = std::env::var_os(EXPECT_LOAD).as_deref() == Some("yes".as_ref());
-            assert_eq!(
-                std::env::var_os(AMBIENT).is_some(),
-                expected,
-                "dotenv load decision diverged for service handoff"
-            );
-            return;
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(".env"), format!("{AMBIENT}=drifted\n")).unwrap();
-        let descendant = root.path().join("nested/descendant");
-        std::fs::create_dir_all(&descendant).unwrap();
-        for marker_case in 0_u8..=7 {
-            let should_load = marker_case == 0;
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .arg("--exact")
-                .arg("cli::tests::installed_service_handoff_does_not_reload_dotenv")
-                .arg("--nocapture")
-                .current_dir(&descendant)
-                .env_clear()
-                .env(CHILD, "1")
-                .env(EXPECT_LOAD, if should_load { "yes" } else { "no" });
-            if marker_case & 1 != 0 {
-                command.env(crate::attachment::SERVICE_DISCOVERY_LEASE_FD_ENV, "91");
+    loop {
+        let rec = client.observe(execution_id).await?;
+        if matches!(format, OutputFormat::Human)
+            && let Some(outputs) = &rec.outputs
+        {
+            for (stage, val) in outputs {
+                if seen_stages.insert(stage.clone()) {
+                    let exit = val.get("exit_code").and_then(serde_json::Value::as_i64);
+                    eprintln!(
+                        "  [stage completed] {stage}{}",
+                        exit.map(|c| format!(" (exit={c})")).unwrap_or_default()
+                    );
+                }
             }
-            if marker_case & 2 != 0 {
-                command.env(crate::authority_file::SERVICE_CONFIG_SNAPSHOT_FD_ENV, "92");
+        }
+        if rec.status.is_terminal() {
+            return Ok(rec);
+        }
+
+        if let Some(stream) = sse.as_mut() {
+            match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+                Ok(Some(Ok(ev))) => {
+                    if matches!(format, OutputFormat::Human) {
+                        eprintln!("  [stage] {} -> {:?}", ev.stage_name, ev.new_status);
+                    }
+                }
+                Ok(None | Some(Err(_))) => {
+                    sse = None;
+                }
+                Err(_) => {}
             }
-            if marker_case & 4 != 0 {
-                command.env(kata_types::KATA_NO_DOTENV, "");
+        } else {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+}
+
+fn format_micro_usd(micro_usd: u64) -> String {
+    let dollars = micro_usd / 1_000_000;
+    let frac = (micro_usd % 1_000_000) / 100;
+    format!("${dollars}.{frac:04}")
+}
+
+fn print_execution_summary(rec: &ExecutionRecord) {
+    println!(
+        "execution={} workflow={} status={:?} worker={} cost={}",
+        rec.id,
+        rec.workflow_name,
+        rec.status,
+        rec.worker_id,
+        format_micro_usd(rec.running_cost_micro_usd)
+    );
+    if let Some(parked) = &rec.evidence.parked_candidate {
+        println!("parked_ref={} ({})", parked.parked_ref, parked.commit_sha);
+    }
+    if let Some(outputs) = &rec.outputs {
+        for (stage, val) in outputs {
+            print_stage_output_human(stage, val);
+        }
+    }
+}
+
+fn print_stage_output_human(stage: &str, val: &serde_json::Value) {
+    println!("--- stage: {stage} ---");
+    if let Some(exit) = val.get("exit_code").and_then(serde_json::Value::as_i64) {
+        println!("exit_code: {exit}");
+    }
+    if let Some(usage) = val.get("token_usage").filter(|u| !u.is_null()) {
+        println!("token_usage: {usage}");
+    }
+    if let Some(content) = val
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        println!("{content}");
+    }
+}
+
+async fn run_bundle_cmd(cmd: BundleCmd, format: OutputFormat) -> Result<()> {
+    match cmd {
+        BundleCmd::Pack {
+            workflow,
+            out,
+            pin_hash,
+            against,
+        } => {
+            let roots = roots_with_file_parent(&workflow);
+            let expected_hash = if pin_hash {
+                let facts = resolve_facts(against.as_deref(), None).await?;
+                let artifact = build_workflow_compiled_artifact_from_file_with_facts(
+                    &workflow,
+                    &roots,
+                    facts.as_ref(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Some(artifact.execution_program.program_hash)
+            } else {
+                None
+            };
+            let bundle = pack_source_bundle_from_file(&workflow, &roots, expected_hash)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let rendered = serde_json::to_string_pretty(&bundle)?;
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, rendered)
+                    .with_context(|| format!("write {}", out_path.display()))?;
+            } else {
+                println!("{rendered}");
             }
-            let output = command.output().expect("run dotenv decision child");
-            assert!(
-                output.status.success(),
-                "dotenv decision child failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            Ok(())
+        }
+        BundleCmd::Verify { bundle } => {
+            let bytes =
+                std::fs::read(&bundle).with_context(|| format!("read {}", bundle.display()))?;
+            let decoded =
+                SourceBundle::from_json_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            match format {
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "entry": decoded.entry,
+                            "file_count": decoded.files.len(),
+                            "subworkflow_count": decoded.subworkflows.len(),
+                            "digest": decoded.digest,
+                            "expected_program_hash": decoded.expected_program_hash,
+                        }))?
+                    );
+                }
+                OutputFormat::Human => {
+                    println!(
+                        "ok: {} ({} files, {} subworkflows, digest={})",
+                        decoded.entry,
+                        decoded.files.len(),
+                        decoded.subworkflows.len(),
+                        decoded.digest
+                    );
+                }
+            }
+            Ok(())
         }
     }
+}
 
-    /// `.env` is loaded from the real cwd-ancestor search: a key only `.env`
-    /// declares is not a launch value, and a key the launch environment
-    /// declares stays one — with the launch value, which `.env` never
-    /// overrides.
-    #[test]
-    fn launch_env_var_tells_a_launch_value_from_a_dotenv_one() {
-        const CHILD: &str = "KATA_LAUNCH_ENV_TEST_CHILD";
-        const FROM_FILE: &str = "KATA_LAUNCH_ENV_FROM_FILE";
-        const LAUNCHED: &str = "KATA_LAUNCH_ENV_LAUNCHED";
-
-        if std::env::var_os(CHILD).is_some() {
-            load_operator_dotenv();
-            assert_eq!(std::env::var(FROM_FILE).as_deref(), Ok("file"));
-            assert_eq!(launch_env_var(FROM_FILE), None, "only `.env` declared it");
-            assert_eq!(launch_env_var(LAUNCHED).as_deref(), Some("launch"));
-            return;
+async fn resolve_facts(
+    against: Option<&str>,
+    config: Option<&Path>,
+) -> Result<Option<DeploymentFacts>> {
+    if let Some(target) = against {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let client = KataClient::new_with_env_token(target)?;
+            let facts = client.deployment_facts().await?;
+            return Ok(Some(facts));
         }
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join(".env"),
-            format!("{FROM_FILE}=file\n{LAUNCHED}=file\n"),
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("cli::tests::launch_env_var_tells_a_launch_value_from_a_dotenv_one")
-            .arg("--nocapture")
-            .current_dir(root.path())
-            .env_clear()
-            .env(CHILD, "1")
-            .env(LAUNCHED, "launch")
-            .output()
-            .expect("run launch-env child");
-        assert!(
-            output.status.success(),
-            "launch-env child failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("1 passed"),
-            "the child ran the cell: {stdout}"
-        );
+        let bytes = std::fs::read(target)
+            .with_context(|| format!("read deployment facts file {target:?}"))?;
+        let facts = DeploymentFacts::from_json_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(Some(facts));
     }
+    if let Some(cfg_path) = config {
+        let raw = std::fs::read_to_string(cfg_path)
+            .with_context(|| format!("read config {}", cfg_path.display()))?;
+        let cfg: KataConfig =
+            toml::from_str(&raw).with_context(|| format!("parse {}", cfg_path.display()))?;
+        let facts = DeploymentFacts::from_config(&cfg, None).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(Some(facts));
+    }
+    Ok(None)
+}
 
-    /// **`.env` never overrides a launch value that is not UTF-8.** dotenvy
-    /// judges a variable present with `std::env::var`, which errs on such a
-    /// value as on an unset one, so a `.env` line of the same name would replace
-    /// it — and a worker would lift the file's key instead of refusing the
-    /// launch one. The child is launched with a non-UTF-8 value and a `.env`
-    /// naming it plus a second variable; after the load the launch bytes are
-    /// still the variable's, read with `var_os`, and the second variable loaded.
-    ///
-    /// **Would red if:** the load handed presence to dotenvy's `env::var` check
-    /// alone (the variable read `file`).
-    #[test]
-    fn dotenv_never_overrides_a_launch_value_that_is_not_utf8() {
-        use std::os::unix::ffi::OsStrExt as _;
-        const CHILD: &str = "KATA_LAUNCH_UTF8_TEST_CHILD";
-        const KEY: &str = "KATA_LAUNCH_UTF8_TEST_KEY";
-        const LOADED: &str = "KATA_LAUNCH_UTF8_TEST_LOADED";
-        const LAUNCH_VALUE: &[u8] = b"sk-launch\xff";
-
-        if std::env::var_os(CHILD).is_some() {
-            load_operator_dotenv();
-            assert_eq!(
-                std::env::var_os(KEY)
-                    .as_deref()
-                    .map(std::ffi::OsStr::as_bytes),
-                Some(LAUNCH_VALUE),
-                "the launch value, not `.env`'s"
-            );
-            assert_eq!(std::env::var(LOADED).as_deref(), Ok("file"));
-            return;
+fn resolve_workflow_path(workflow: &str) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let candidate = Path::new(workflow);
+    if candidate.is_file()
+        || workflow.contains(std::path::MAIN_SEPARATOR)
+        || candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("star"))
+    {
+        if !candidate.is_file() {
+            bail!("workflow file not found: {}", candidate.display());
         }
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join(".env"),
-            format!("{KEY}=file\n{LOADED}=file\n"),
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("cli::tests::dotenv_never_overrides_a_launch_value_that_is_not_utf8")
-            .arg("--nocapture")
-            .current_dir(root.path())
-            .env_clear()
-            .env(CHILD, "1")
-            .env(KEY, std::ffi::OsStr::from_bytes(LAUNCH_VALUE))
-            .output()
-            .expect("run launch-utf8 child");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "launch-utf8 child failed: stdout={stdout} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        return Ok((candidate.to_path_buf(), roots_with_file_parent(candidate)));
     }
-
-    #[test]
-    fn manager_launched_service_trampoline_does_not_load_dotenv() {
-        assert!(should_load_operator_dotenv(false, false));
-        assert!(!should_load_operator_dotenv(true, false));
-        assert!(!should_load_operator_dotenv(false, true));
-        assert!(!should_load_operator_dotenv(true, true));
+    let lib = WorkflowLibrary::default_roots();
+    let resolved = lib.resolve(workflow).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut roots = lib.roots().to_vec();
+    if let Some(parent) = resolved.parent()
+        && !roots.iter().any(|r| r == parent)
+    {
+        roots.insert(0, parent.to_path_buf());
     }
+    Ok((resolved, roots))
+}
 
-    #[test]
-    fn malformed_native_service_argv_is_detected_before_clap_rejects_it() {
-        assert!(raw_native_service_invocation_from(
-            Some(std::ffi::OsStr::new("__service-exec")),
-            false,
-            false,
-        ));
-        let error = Cli::try_parse_from(["kata", "__service-exec"])
-            .expect_err("missing definition-bound arguments must fail parsing");
-        let diagnostic = error.to_string();
-        assert!(diagnostic.contains("required arguments were not provided"));
-        assert!(diagnostic.contains("--definition"));
+fn roots_with_file_parent(path: &Path) -> Vec<PathBuf> {
+    let mut roots = WorkflowLibrary::default_roots().roots().to_vec();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !roots.iter().any(|r| r == parent)
+    {
+        roots.insert(0, parent.to_path_buf());
     }
+    roots
 }

@@ -105,7 +105,6 @@
 
       shippedBins = [
         "kata"
-        "kata-cli"
         "kata-control"
         "kata-gateway"
         "kata-effects"

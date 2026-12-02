@@ -222,15 +222,13 @@ test-group = "heavy-io"
 # sub-second unit test whose hang the 60s cap was written for.
 [[profile.default.overrides]]
 filter = '''
-    test(cli::recovery_capture::tests::)
-    | test(data_dir_lock::recovery_tests::)
-    | test(sqlite_immutable::tests::)
+    test(sqlite_immutable::tests::)
     | test(store::backup::tests::)
     | binary(backup_tests)
     | binary(backup_durability_tests)
     | binary(backup_recovery_v4)
     | binary(durable_asset_map)
-    | test(cli::backup::tests::)
+    | binary(admin_ops_e2e)
 '''
 slow-timeout = { period = "120s", terminate-after = 3 }
 
@@ -270,15 +268,10 @@ filter = '''
     test(sqlite_immutable)
     | binary(backup_tests)
     | binary(backup_durability_tests)
-    | binary(backup_omission_report_tests)
     | binary(durable_asset_map)
-    | binary(upgrade_cmd_tests)
-    | test(cli::backup::tests::)
+    | binary(admin_ops_e2e)
     | test(store::backup::tests::)
     | test(durable_assets::tests::)
-    | test(restore_stays_bound_to_locked_directory_after_parent_alias_retarget)
-    | test(apply_stays_bound_to_the_locked_directory_after_parent_alias_retarget)
-    | test(dry_run_stays_on_one_physical_source_after_parent_alias_retarget)
 '''
 test-group = "heavy-io"
 # The `slow-timeout` matters as much as the group: heavy-io serializes these
@@ -688,17 +681,6 @@ path = "junit.xml"
 store-success-output = false
 store-failure-output = true
 
-# The E3 crash matrix (`oci-live-smoke`'s step 8, `just e3-crash-matrix`, and the host
-# column by hand): a cell boots a node, runs the change pack across a kill and a
-# restart, and P2 re-runs a VOID try up to three times; on a real model that is many
-# minutes, so its cells get 30 minutes, not the profile's five.
 [[profile.live-smoke.overrides]]
-filter = 'binary(e3_crash_matrix_live) | binary(e3_crash_matrix_host_live)'
-slow-timeout = { period = "60s", terminate-after = 30 }
-
-# N6's funded nanocode cells (`just live-nanocode`): a real model's turn, three in the
-# re-prompt measurement, plus the pack's gate and effects; a real provider on a busy host
-# runs past the profile's five minutes.
-[[profile.live-smoke.overrides]]
-filter = 'binary(nanocode_live)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+filter = 'binary(split_plane_oci_live)'
+slow-timeout = { period = "60s", terminate-after = 10 }

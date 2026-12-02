@@ -221,7 +221,7 @@ fn recovery_source(
         let location = asset.location.name();
         let rebind = match location {
             "main-identity.json" => Some(RecoveryRebindTarget::MainIdentity),
-            "local-worker.secret" => Some(RecoveryRebindTarget::LocalWorkerCredential),
+            "control.ed25519.key" => Some(RecoveryRebindTarget::ControlSigningKey),
             "subordinate-worker:credential_path" => {
                 Some(RecoveryRebindTarget::SubordinateWorkerCredential)
             }

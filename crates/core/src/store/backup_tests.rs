@@ -333,7 +333,7 @@ fn structural_inventory_alone_cannot_earn_recoverable() {
     // falsifiable — see the comment on it.
     let unclaimable = [
         "main-identity.json",
-        "local-worker.secret",
+        "control.ed25519.key",
         "subordinate-worker:idempotency.db",
         "subordinate-worker:credential_path",
         "vcs.jj_repo",

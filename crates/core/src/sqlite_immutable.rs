@@ -2456,15 +2456,14 @@ mod tests {
         );
 
         // Transitive reachers, enumerated because no call site names them: the durable
-        // asset map and the backup CLI tests drive `store::backup`
+        // asset map and `kata-control`'s admin ops tests drive `store::backup`
         // into the coordinator.
         for clause in [
-            "test(cli::backup::tests::)",
+            "binary(admin_ops_e2e)",
             "test(durable_assets::tests::)",
             "binary(backup_durability_tests)",
             "binary(backup_recovery_v4)",
             "binary(durable_asset_map)",
-            "binary(backup_omission_report_tests)",
         ] {
             assert!(
                 config.contains(clause),
@@ -2477,15 +2476,10 @@ mod tests {
     test(sqlite_immutable)
     | binary(backup_tests)
     | binary(backup_durability_tests)
-    | binary(backup_omission_report_tests)
     | binary(durable_asset_map)
-    | binary(upgrade_cmd_tests)
-    | test(cli::backup::tests::)
+    | binary(admin_ops_e2e)
     | test(store::backup::tests::)
     | test(durable_assets::tests::)
-    | test(restore_stays_bound_to_locked_directory_after_parent_alias_retarget)
-    | test(apply_stays_bound_to_the_locked_directory_after_parent_alias_retarget)
-    | test(dry_run_stays_on_one_physical_source_after_parent_alias_retarget)
 '''
 test-group = "heavy-io""#;
         assert_eq!(

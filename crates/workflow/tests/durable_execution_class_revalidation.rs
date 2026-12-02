@@ -766,7 +766,6 @@ fn every_shipped_pack_still_loads_through_the_decode_gate() {
 ///   preview and enforcement one predicate rather than two that agree today.
 const DURABLE_PROGRAM_DECODE_DOORS: &[&str] = &[
     "crates/api/src/executor/mod.rs",
-    "bin/kata/src/cli/recovery_references/cohort.rs",
     "crates/workflow/src/dispatcher/capsule_settlement.rs",
     "crates/workflow/src/execution_program_store.rs",
     "crates/workflow/src/schedule/face.rs",

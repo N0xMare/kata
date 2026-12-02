@@ -150,7 +150,7 @@ impl ClientConfig {
         if let Some(name) = cli_context.map(str::trim).filter(|c| !c.is_empty()) {
             let entry = self.contexts.get(name).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "unknown context {name:?}; configure it with `kata-cli context set {name} --api-url <url>`"
+                    "unknown context {name:?}; configure it with `kata context set {name} --api-url <url>`"
                 )
             })?;
             let token = match env_token {

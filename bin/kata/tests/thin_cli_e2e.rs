@@ -58,7 +58,7 @@ fn kata_cli_packs_verifies_and_checks_against_deployment_facts_file() {
     )
     .expect("write facts");
 
-    let bin = env!("CARGO_BIN_EXE_kata-cli");
+    let bin = env!("CARGO_BIN_EXE_kata");
 
     // 1. Check against facts file passes with zero deferred classes.
     let check_out = Command::new(bin)
@@ -151,4 +151,32 @@ fn kata_cli_packs_verifies_and_checks_against_deployment_facts_file() {
         unmet_stderr.contains("nonexistent_tool"),
         "expected refusal naming nonexistent_tool, got: {unmet_stderr}"
     );
+}
+
+#[test]
+fn check_format_json_emits_op_envelope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pack = dir.path().join("ok.star");
+    std::fs::write(
+        &pack,
+        "s = stage(id = \"s\", run = \"echo ok\", agent = \"shell\")\n\
+         workflow(\"ok-wf\", root = [s])\n",
+    )
+    .expect("write pack");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_kata"))
+        .args(["--format", "json", "check", pack.to_str().unwrap()])
+        .output()
+        .expect("run kata --format json check");
+    assert!(
+        out.status.success(),
+        "kata --format json check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse OpEnvelope JSON");
+    assert_eq!(envelope["op"], "check");
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"]["name"], "ok-wf");
+    assert_eq!(envelope["data"]["passed"], true);
 }

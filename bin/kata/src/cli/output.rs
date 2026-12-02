@@ -51,6 +51,7 @@ impl OutputFormat {
 /// `status`, `health`, `version`, `workers`, `approvals`, `workspace`, `steer`)
 /// emit bare records or NDJSON in every format; `run list`'s divergence is
 /// deliberate and documented on `operator::run::run_list_emits_full_records`.
+#[allow(dead_code)]
 pub fn emit_ok<R: OpResponse>(response: &R) -> Result<()> {
     write_pretty_json(&OpEnvelope::ok(R::OP, response))
 }
