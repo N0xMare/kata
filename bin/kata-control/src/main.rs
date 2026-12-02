@@ -98,6 +98,10 @@ struct ServeArgs {
     #[arg(long, env = "KATA_EFFECTS_ADDR")]
     effects_addr: Option<SocketAddr>,
 
+    /// Optional named repository on a multi-repo `kata-effects` daemon.
+    #[arg(long, env = "KATA_EFFECTS_REPO_NAME")]
+    effects_repo: Option<String>,
+
     /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
     #[arg(long, env = "KATA_GATEWAY_URL")]
     gateway_url: Option<String>,
@@ -266,6 +270,7 @@ async fn run(cli: Cli) -> Result<()> {
                 control_key_file,
                 effects_socket,
                 effects_addr,
+                effects_repo,
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
@@ -283,6 +288,7 @@ async fn run(cli: Cli) -> Result<()> {
                 control_key_file,
                 effects_socket,
                 effects_addr,
+                effects_repo,
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
@@ -548,6 +554,7 @@ struct ServeOpts {
     control_key_file: Option<PathBuf>,
     effects_socket: Option<PathBuf>,
     effects_addr: Option<SocketAddr>,
+    effects_repo: Option<String>,
     gateway_url: Option<String>,
     gateway_control_token: String,
     gateway_slice_max_tokens: u64,
@@ -671,10 +678,14 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let remote_effects: Option<Arc<RemoteEffectsClient>> =
         match (opts.effects_socket, opts.effects_addr) {
             (Some(sock), None) => {
-                let client = Arc::new(RemoteEffectsClient::new(
+                let mut client = RemoteEffectsClient::new(
                     EffectsEndpoint::Unix(sock.clone()),
                     control_signing_key.clone(),
-                ));
+                );
+                if let Some(repo) = opts.effects_repo.as_deref() {
+                    client = client.with_repo(repo);
+                }
+                let client = Arc::new(client);
                 let ping_client = Arc::clone(&client);
                 tokio::task::spawn_blocking(move || ping_client.ping())
                     .await
@@ -685,20 +696,32 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             sock.display()
                         )
                     })?;
-                tracing::info!(socket = %sock.display(), "connected to isolated kata-effects");
+                tracing::info!(
+                    socket = %sock.display(),
+                    repo = ?opts.effects_repo,
+                    "connected to isolated kata-effects"
+                );
                 Some(client)
             }
             (None, Some(addr)) => {
-                let client = Arc::new(RemoteEffectsClient::new(
+                let mut client = RemoteEffectsClient::new(
                     EffectsEndpoint::Tcp(addr),
                     control_signing_key.clone(),
-                ));
+                );
+                if let Some(repo) = opts.effects_repo.as_deref() {
+                    client = client.with_repo(repo);
+                }
+                let client = Arc::new(client);
                 let ping_client = Arc::clone(&client);
                 tokio::task::spawn_blocking(move || ping_client.ping())
                     .await
                     .context("join effects ping")?
                     .with_context(|| format!("authenticate against kata-effects tcp {addr}"))?;
-                tracing::info!(%addr, "connected to isolated kata-effects");
+                tracing::info!(
+                    %addr,
+                    repo = ?opts.effects_repo,
+                    "connected to isolated kata-effects"
+                );
                 Some(client)
             }
             (Some(_), Some(_)) => {

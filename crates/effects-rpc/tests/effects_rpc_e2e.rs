@@ -294,3 +294,249 @@ async fn effects_rpc_server_exits_cleanly_on_idle_timeout() {
     .expect("idle server must exit within timeout")
     .expect("serve_unix_listener ok");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_repo_routing_explicit_identity_and_signed_repo_tamper_refusal() {
+    use std::collections::BTreeMap;
+
+    use kata_effects_rpc::EffectsRepoTarget;
+    use kata_effects_rpc::protocol::{EffectsRpcRequest, SignedRequestEnvelope, unix_now_ms};
+    use kata_types::commit_identity::{CommitIdentity, SANDBOX_AGENT_EMAIL, SANDBOX_AGENT_NAME};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_alpha = tmp.path().join("repo-alpha");
+    let repo_beta = tmp.path().join("repo-beta");
+    init_git_repo(&repo_alpha);
+    init_git_repo(&repo_beta);
+
+    // Clear repo-local git identity on `repo_alpha` to prove explicit
+    // `with_configured_identity` works without ambient `~/.gitconfig` or repo
+    // `user.name`/`user.email`.
+    for key in ["user.name", "user.email"] {
+        let out = Command::new("git")
+            .args(["-C", repo_alpha.to_str().unwrap(), "config", key, ""])
+            .output()
+            .expect("clear git config");
+        assert!(out.status.success());
+    }
+
+    // Kata-minted / sandbox-agent explicit identity must be refused.
+    let bad = <JjBackend as VcsBackend>::open(&repo_alpha)
+        .expect("open alpha")
+        .with_configured_identity(Some(CommitIdentity::new(
+            SANDBOX_AGENT_NAME,
+            SANDBOX_AGENT_EMAIL,
+        )));
+    assert!(
+        bad.is_err(),
+        "with_configured_identity must refuse sandbox-agent identity"
+    );
+
+    let alpha_backend = Arc::new(
+        <JjBackend as VcsBackend>::open(&repo_alpha)
+            .expect("open alpha")
+            .with_configured_identity(Some(CommitIdentity::new(
+                "Kata Headless Bot",
+                "headless-bot@example.invalid",
+            )))
+            .expect("explicit identity"),
+    );
+    let beta_backend = Arc::new(<JjBackend as VcsBackend>::open(&repo_beta).expect("open beta"));
+
+    let control_sk = SigningKey::from_seed([77u8; 32]);
+    let control_pub_hex = hex::encode(control_sk.verifying_key().to_bytes());
+
+    // Cryptographic proof: mutating `envelope.repo` after signing invalidates Ed25519 signature.
+    let mut tampered = SignedRequestEnvelope::sign_for_repo(
+        &EffectsRpcRequest::Ping,
+        Some("alpha"),
+        &control_sk,
+        unix_now_ms(),
+    )
+    .expect("sign");
+    tampered.repo = Some("beta".to_owned());
+    let tamper_err = tampered
+        .verify_and_decode(unix_now_ms(), 30_000)
+        .expect_err("tampering with signed repo name must fail verification");
+    assert!(
+        matches!(tamper_err, KataError::Authentication(_)),
+        "expected Authentication refusal on repo tamper, got: {tamper_err:?}"
+    );
+
+    let mut mounted = BTreeMap::new();
+    mounted.insert(
+        "alpha".to_owned(),
+        EffectsRepoTarget {
+            provider: alpha_backend,
+            forge: None,
+        },
+    );
+    mounted.insert(
+        "beta".to_owned(),
+        EffectsRepoTarget {
+            provider: beta_backend,
+            forge: None,
+        },
+    );
+
+    let socket_path = tmp.path().join("multi-repo.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind unix socket");
+    let cfg = EffectsRpcServerConfig::single_control_pubkey(&control_pub_hex);
+    let server =
+        Arc::new(EffectsRpcServer::multi_repo(mounted, None, cfg).expect("multi_repo server"));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move {
+        server
+            .serve_unix_listener(listener, shutdown_rx)
+            .await
+            .expect("serve multi-repo");
+    });
+
+    let unscoped = RemoteEffectsClient::new(
+        EffectsEndpoint::Unix(socket_path.clone()),
+        control_sk.clone(),
+    );
+    let alpha_client = unscoped.clone().with_repo("alpha");
+    let beta_client = unscoped.clone().with_repo("beta");
+    let bogus_client = unscoped.clone().with_repo("nonexistent");
+
+    let (alpha_sha, beta_sha) = tokio::task::spawn_blocking(move || {
+        // 1. list_repos works without targeting a specific repo.
+        assert_eq!(
+            unscoped.list_repos().expect("list_repos"),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        // 2. Omitting repo when no default is configured fails closed.
+        let missing_err = unscoped
+            .ping()
+            .expect_err("unscoped ping without default must fail closed");
+        assert!(
+            matches!(missing_err, KataError::Validation(_)),
+            "expected Validation, got: {missing_err:?}"
+        );
+        // 3. Unknown repo fails closed.
+        let bogus_err = bogus_client
+            .ping()
+            .expect_err("unknown repo must fail closed");
+        assert!(
+            matches!(bogus_err, KataError::Validation(_)),
+            "expected Validation, got: {bogus_err:?}"
+        );
+
+        // 4. Route an isolated write+park to `alpha` (with explicit commit identity!).
+        let run_one = |client: &RemoteEffectsClient, filename: &str, body: &[u8]| -> String {
+            assert_eq!(client.ping().expect("ping"), EFFECTS_RPC_PROTOCOL_VERSION);
+            let exec_id = Ulid::new();
+            let target = client
+                .resolve_target(exec_id, &TargetSpec::Trunk, None)
+                .expect("resolve target");
+            let key = ExecutionWorkspaceKey::execution(exec_id);
+            let handle = client.create_workspace(&key, &target).expect("create ws");
+            let mut blobs = HashMap::new();
+            let base = client
+                .committed_base_tree(&handle, WorkTreeInputBounds::default(), &mut |bytes| {
+                    let oid = sha256_object_id(bytes);
+                    blobs.insert(oid, bytes.to_vec());
+                    Ok(oid)
+                })
+                .expect("base tree");
+            let oid = sha256_object_id(body);
+            blobs.insert(oid, body.to_vec());
+            let base_manifest_oid = sha256_object_id(&base.manifest_bytes);
+            let delta = TreeDelta::new(
+                ArtifactRef::new(
+                    base_manifest_oid,
+                    base.manifest_bytes.len() as u64,
+                    ArtifactPrivacy::Private,
+                ),
+                vec![TreeChange {
+                    path: TreePath::new(filename).unwrap(),
+                    change: TreeChangeKind::Write {
+                        node: TreeNode::File {
+                            mode: TreeEntryMode::Regular,
+                            object: oid,
+                            size_bytes: body.len() as u64,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+            let applied = client
+                .apply_work_delta(
+                    &handle,
+                    &base.candidate_commit_id,
+                    &delta,
+                    &|id, _| Ok(blobs.get(&id).unwrap().clone()),
+                    "multi-repo-test",
+                )
+                .expect("apply delta");
+            let parked = client
+                .park_workspace_recorded(&key, Some("routed"), &applied.commit_id)
+                .expect("park");
+            parked.commit_sha
+        };
+
+        let a = run_one(&alpha_client, "alpha-only.txt", b"in-alpha\n");
+        let b = run_one(&beta_client, "beta-only.txt", b"in-beta\n");
+        (a, b)
+    })
+    .await
+    .expect("join blocking");
+
+    // Independent git verification: each repo received ONLY its own file, AND
+    // `alpha` carries the explicit headless commit identity!
+    let alpha_show = Command::new("git")
+        .args([
+            "-C",
+            repo_alpha.to_str().unwrap(),
+            "show",
+            &format!("{alpha_sha}:alpha-only.txt"),
+        ])
+        .output()
+        .expect("git show alpha");
+    assert!(alpha_show.status.success());
+    assert_eq!(String::from_utf8_lossy(&alpha_show.stdout), "in-alpha\n");
+
+    let alpha_author = Command::new("git")
+        .args([
+            "-C",
+            repo_alpha.to_str().unwrap(),
+            "log",
+            "-1",
+            "--format=%an <%ae>",
+            &alpha_sha,
+        ])
+        .output()
+        .expect("git log alpha author");
+    assert!(alpha_author.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&alpha_author.stdout).trim(),
+        "Kata Headless Bot <headless-bot@example.invalid>"
+    );
+
+    let alpha_no_beta = Command::new("git")
+        .args([
+            "-C",
+            repo_alpha.to_str().unwrap(),
+            "show",
+            &format!("{alpha_sha}:beta-only.txt"),
+        ])
+        .output()
+        .expect("git show alpha no beta");
+    assert!(!alpha_no_beta.status.success());
+
+    let beta_show = Command::new("git")
+        .args([
+            "-C",
+            repo_beta.to_str().unwrap(),
+            "show",
+            &format!("{beta_sha}:beta-only.txt"),
+        ])
+        .output()
+        .expect("git show beta");
+    assert!(beta_show.status.success());
+    assert_eq!(String::from_utf8_lossy(&beta_show.stdout), "in-beta\n");
+
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
+}

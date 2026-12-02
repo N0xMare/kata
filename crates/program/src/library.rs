@@ -149,7 +149,7 @@ impl WorkflowLibrary {
         let current_exe = std::env::current_exe().ok();
         let checkout_root = discover_checkout_root(current_exe.as_deref());
         let manifest_dir = checkout_root.map(|root| root.join("crates/program"));
-        let roots = resolve_default_roots(
+        let mut roots = resolve_default_roots(
             cwd.as_deref(),
             home.as_deref(),
             stdlib_dir.as_deref(),
@@ -159,15 +159,48 @@ impl WorkflowLibrary {
                 .and_then(Path::to_str)
                 .unwrap_or_default(),
         );
+        let incomplete_warning =
+            incomplete_installed_layout_warning(current_exe.as_deref(), stdlib_dir.as_deref());
+        // Standalone / Nix / copied binary fallback: when no explicit
+        // `KATA_STDLIB_DIR`, no partial/complete installed `share/kata` layout,
+        // and no dev checkout bundled root exists on disk, materialize the
+        // compile-time embedded `{std, kata-factory, examples}` roots once into
+        // a content-addressed cache directory so the binary works anywhere with
+        // zero source-checkout coupling.
+        let explicit_stdlib = stdlib_dir.as_deref().is_some_and(|v| !v.is_empty());
+        let bundled_start = usize::from(cwd.is_some())
+            + usize::from(home.as_deref().is_some_and(|h| !h.is_empty()));
+        let any_bundled_present = roots
+            .get(bundled_start..)
+            .is_some_and(|bundled| bundled.iter().any(|root| root.is_dir()));
+        if !explicit_stdlib && incomplete_warning.is_none() && !any_bundled_present {
+            match crate::embedded_stdlib::materialize_embedded_stdlib_roots() {
+                Ok(embedded_roots) => roots.extend(embedded_roots),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to materialize embedded workflow stdlib");
+                }
+            }
+        }
         if let Some(warning) = no_roots_present_warning(&roots) {
             tracing::warn!("{warning}");
         }
-        if let Some(warning) =
-            incomplete_installed_layout_warning(current_exe.as_deref(), stdlib_dir.as_deref())
-        {
+        if let Some(warning) = incomplete_warning {
             tracing::warn!("{warning}");
         }
         Self::new(roots)
+    }
+
+    /// Build a library backed strictly by the compile-time embedded
+    /// `{std, kata-factory, examples}` workflow roots, with zero host-path or
+    /// checkout lookup.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any cache-materialization failure from
+    /// [`crate::embedded_stdlib::materialize_embedded_stdlib_roots`].
+    pub fn embedded_only() -> KataResult<Self> {
+        let roots = crate::embedded_stdlib::materialize_embedded_stdlib_roots()?;
+        Ok(Self::new(roots.to_vec()))
     }
 
     /// The configured roots, in priority order (highest priority first).

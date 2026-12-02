@@ -79,6 +79,7 @@ impl Write for SyncStream {
 pub struct RemoteEffectsClient {
     endpoint: EffectsEndpoint,
     signing_key: SigningKey,
+    repo: Option<String>,
     io_timeout: Duration,
 }
 
@@ -86,6 +87,7 @@ impl std::fmt::Debug for RemoteEffectsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteEffectsClient")
             .field("endpoint", &self.endpoint)
+            .field("repo", &self.repo)
             .field(
                 "control_pubkey_hex",
                 &hex::encode(self.signing_key.verifying_key().to_bytes()),
@@ -102,8 +104,25 @@ impl RemoteEffectsClient {
         Self {
             endpoint,
             signing_key,
+            repo: None,
             io_timeout: Duration::from_secs(330),
         }
+    }
+
+    /// Bind this client to a specific named repository mounted on a multi-repo
+    /// `kata-effects` daemon. The repository name is bound into every Ed25519
+    /// request signature.
+    #[must_use]
+    pub fn with_repo(mut self, repo: impl Into<String>) -> Self {
+        let name = repo.into();
+        self.repo = (!name.trim().is_empty()).then_some(name);
+        self
+    }
+
+    /// Return the named repository this client routes to, if explicit.
+    #[must_use]
+    pub fn repo(&self) -> Option<&str> {
+        self.repo.as_deref()
     }
 
     /// Override the per-RPC socket read/write timeout.
@@ -111,6 +130,14 @@ impl RemoteEffectsClient {
     pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
         self
+    }
+
+    /// List all repository names mounted on the connected `kata-effects` daemon.
+    pub fn list_repos(&self) -> KataResult<Vec<String>> {
+        match self.call_simple(&EffectsRpcRequest::ListRepos)? {
+            EffectsRpcResponse::Repos { repos } => Ok(repos),
+            other => Err(unexpected_response("ListRepos", &other)),
+        }
     }
 
     /// Verify connectivity and Ed25519 authentication against `kata-effects`.
@@ -162,8 +189,13 @@ impl RemoteEffectsClient {
         let mut stream = self
             .connect()
             .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
-        let envelope = SignedRequestEnvelope::sign(request, &self.signing_key, unix_now_ms())
-            .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
+        let envelope = SignedRequestEnvelope::sign_for_repo(
+            request,
+            self.repo.as_deref(),
+            &self.signing_key,
+            unix_now_ms(),
+        )
+        .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
         write_frame_sync(&mut stream, &envelope)
             .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
 

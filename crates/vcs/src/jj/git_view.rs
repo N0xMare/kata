@@ -241,10 +241,9 @@ impl JjBackend {
         // SAME `resolve_commit_identity` `create_workspace` runs at admission,
         // resolved per operation so an operator fixing their git config is not
         // stuck behind a cached answer.
-        let identity = crate::identity::resolve_commit_identity(
-            &crate::identity::observe_identity_at(self.repo_root()),
-        )
-        .map_err(|err| KataError::Validation(format!("{GIT_VIEW_IDENTITY_UNAVAILABLE}: {err}")))?;
+        let identity = self.resolve_effective_identity().map_err(|err| {
+            KataError::Validation(format!("{GIT_VIEW_IDENTITY_UNAVAILABLE}: {err}"))
+        })?;
         let identity = kata_types::execution_contract::GitIdentity {
             name: smol_str::SmolStr::from(identity.name.as_str()),
             email: smol_str::SmolStr::from(identity.email.as_str()),

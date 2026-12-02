@@ -1,7 +1,7 @@
 //! Ed25519-authenticated server for `kata-effects-rpc` serving
 //! [`ExecutionWorkspaceProvider`] and [`Forge`] over Unix domain sockets or TCP.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{
-    CallbackRequest, CallbackResponse, ClientFrame, DEFAULT_MAX_AUTH_SKEW_MS,
+    CallbackRequest, CallbackResponse, ClientFrame, DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS,
     EFFECTS_RPC_PROTOCOL_VERSION, EffectsRpcRequest, EffectsRpcResponse, ServerFrame,
     SignedRequestEnvelope, WireKataError, WireRpcError, WireTargetRefusal, read_frame_async,
     unix_now_ms, write_frame_async,
@@ -52,30 +52,111 @@ impl EffectsRpcServerConfig {
     }
 }
 
-/// RPC server wrapping one [`ExecutionWorkspaceProvider`] and optional [`Forge`].
+/// One mounted repository target served by [`EffectsRpcServer`].
+#[derive(Clone)]
+pub struct EffectsRepoTarget {
+    pub provider: Arc<dyn ExecutionWorkspaceProvider>,
+    pub forge: Option<Arc<dyn Forge>>,
+}
+
+/// RPC server wrapping one or more named [`EffectsRepoTarget`] repositories.
 pub struct EffectsRpcServer {
-    provider: Arc<dyn ExecutionWorkspaceProvider>,
-    forge: Option<Arc<dyn Forge>>,
+    repos: BTreeMap<String, EffectsRepoTarget>,
+    default_repo: Option<String>,
     config: EffectsRpcServerConfig,
 }
 
 impl EffectsRpcServer {
-    /// Create a new RPC server. Normalizes allowed public keys to lowercase hex.
+    /// Create a single-repository RPC server registered under `"default"`.
+    /// Normalizes allowed public keys to lowercase hex.
     #[must_use]
     pub fn new(
         provider: Arc<dyn ExecutionWorkspaceProvider>,
         forge: Option<Arc<dyn Forge>>,
-        mut config: EffectsRpcServerConfig,
+        config: EffectsRpcServerConfig,
     ) -> Self {
+        let mut repos = BTreeMap::new();
+        repos.insert(
+            DEFAULT_EFFECTS_REPO.to_owned(),
+            EffectsRepoTarget { provider, forge },
+        );
+        Self::multi_repo(repos, Some(DEFAULT_EFFECTS_REPO.to_owned()), config)
+            .expect("single-repo EffectsRpcServer registration is always valid")
+    }
+
+    /// Create a multi-repository RPC server routing signed requests by their
+    /// authenticated `repo` name (falling back to `default_repo` when `None`).
+    ///
+    /// # Errors
+    ///
+    /// Refuses an empty repository map, blank repository names, or a
+    /// `default_repo` that does not name a registered repository.
+    pub fn multi_repo(
+        repos: BTreeMap<String, EffectsRepoTarget>,
+        default_repo: Option<String>,
+        mut config: EffectsRpcServerConfig,
+    ) -> Result<Self, KataError> {
+        if repos.is_empty() {
+            return Err(KataError::Config(
+                "effects rpc server requires at least one mounted repository".to_owned(),
+            ));
+        }
+        for name in repos.keys() {
+            if name.trim().is_empty() || name.contains('\n') {
+                return Err(KataError::Config(format!(
+                    "invalid effects repository name {name:?}"
+                )));
+            }
+        }
+        let resolved_default = match default_repo {
+            Some(name) => {
+                if !repos.contains_key(&name) {
+                    return Err(KataError::Config(format!(
+                        "default effects repository {name:?} is not in configured repos: {:?}",
+                        repos.keys().collect::<Vec<_>>()
+                    )));
+                }
+                Some(name)
+            }
+            None if repos.len() == 1 => repos.keys().next().cloned(),
+            None => None,
+        };
         config.allowed_control_pubkeys_hex = config
             .allowed_control_pubkeys_hex
             .into_iter()
             .map(|k| k.to_ascii_lowercase())
             .collect();
-        Self {
-            provider,
-            forge,
+        Ok(Self {
+            repos,
+            default_repo: resolved_default,
             config,
+        })
+    }
+
+    fn resolve_target_repo(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<&EffectsRepoTarget, KataError> {
+        if let Some(name) = requested {
+            self.repos.get(name).ok_or_else(|| {
+                KataError::Validation(format!(
+                    "unknown effects repository {name:?}; configured repositories: {:?}",
+                    self.repos.keys().collect::<Vec<_>>()
+                ))
+            })
+        } else {
+            let default_name = self.default_repo.as_deref().ok_or_else(|| {
+                KataError::Validation(format!(
+                    "multi-repo kata-effects requires an explicit target repository name \
+                     (no default configured); configured repositories: {:?}",
+                    self.repos.keys().collect::<Vec<_>>()
+                ))
+            })?;
+            self.repos.get(default_name).ok_or_else(|| {
+                KataError::Internal(format!(
+                    "configured default effects repository {default_name:?} missing"
+                ))
+            })
         }
     }
 
@@ -173,16 +254,27 @@ impl EffectsRpcServer {
     {
         let envelope: SignedRequestEnvelope = read_frame_async(&mut stream).await?;
         let now_ms = unix_now_ms();
-        let request = match envelope.verify_and_decode(now_ms, self.config.max_auth_skew_ms) {
-            Ok((pubkey_hex, req)) => {
-                if !self
-                    .config
-                    .allowed_control_pubkeys_hex
-                    .contains(&pubkey_hex)
-                {
-                    let err = KataError::Authentication(format!(
-                        "control pubkey {pubkey_hex} is not authorized for kata-effects"
-                    ));
+        let (repo_name, request) =
+            match envelope.verify_and_decode(now_ms, self.config.max_auth_skew_ms) {
+                Ok((pubkey_hex, repo_name, req)) => {
+                    if !self
+                        .config
+                        .allowed_control_pubkeys_hex
+                        .contains(&pubkey_hex)
+                    {
+                        let err = KataError::Authentication(format!(
+                            "control pubkey {pubkey_hex} is not authorized for kata-effects"
+                        ));
+                        write_frame_async(
+                            &mut stream,
+                            &ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    (repo_name, req)
+                }
+                Err(err) => {
                     write_frame_async(
                         &mut stream,
                         &ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
@@ -190,8 +282,20 @@ impl EffectsRpcServer {
                     .await?;
                     return Ok(());
                 }
-                req
-            }
+            };
+
+        if matches!(request, EffectsRpcRequest::ListRepos) {
+            let repos = self.repos.keys().cloned().collect();
+            write_frame_async(
+                &mut stream,
+                &ServerFrame::FinalOk(Box::new(EffectsRpcResponse::Repos { repos })),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let target = match self.resolve_target_repo(repo_name.as_deref()) {
+            Ok(target) => target,
             Err(err) => {
                 write_frame_async(
                     &mut stream,
@@ -204,8 +308,8 @@ impl EffectsRpcServer {
 
         let (cb_req_tx, mut cb_req_rx) =
             mpsc::unbounded_channel::<(CallbackRequest, std_mpsc::SyncSender<CallbackResponse>)>();
-        let provider = Arc::clone(&self.provider);
-        let forge = self.forge.clone();
+        let provider = Arc::clone(&target.provider);
+        let forge = target.forge.clone();
 
         let mut exec_handle = tokio::task::spawn_blocking(move || {
             dispatch_blocking(provider.as_ref(), forge.as_deref(), request, &cb_req_tx)
@@ -267,6 +371,9 @@ fn dispatch_blocking(
         EffectsRpcRequest::Ping => Ok(EffectsRpcResponse::Pong {
             protocol_version: EFFECTS_RPC_PROTOCOL_VERSION,
         }),
+        EffectsRpcRequest::ListRepos => Err(WireRpcError::Kata(WireKataError::from(
+            &KataError::Internal("ListRepos handled before target dispatch".to_owned()),
+        ))),
         EffectsRpcRequest::Backend => Ok(EffectsRpcResponse::Backend {
             backend: provider.backend(),
         }),

@@ -2,10 +2,11 @@
 #
 # Runs the isolated Linux VCS & Forge Effects Worker under its own dedicated
 # system account (`User=kata-effects`):
-# - Sole process touching the jj repository and host git / `gh` credentials.
+# - Sole process touching the jj repositories and host git / `gh` credentials.
 # - Serves `ExecutionWorkspaceProvider` and `Forge` over an Ed25519-authenticated
-#   Unix domain socket (`0660`, shared group with `kata-control`), with optional
-#   idle-timeout exit for socket-activated operation.
+#   Unix domain socket (`0660`, shared group with `kata-control`), supporting
+#   single-repo (`repoPath`), multi-repo (`repos`), explicit commit identity
+#   (`commitName` / `commitEmail`), and optional idle-timeout exit.
 # - Zero authority DB, zero model credentials, zero agent/container runtime.
 { kataDefaultPackage }:
 {
@@ -16,6 +17,10 @@
 }:
 let
   cfg = config.services.kata.effects;
+  namedRepoSpecs = lib.mapAttrsToList (name: path: "${name}=${path}") cfg.repos;
+  allRepoPaths =
+    lib.optional (cfg.repoPath != null && cfg.repoPath != "") cfg.repoPath
+    ++ lib.attrValues cfg.repos;
 in
 {
   options.services.kata.effects = {
@@ -40,9 +45,33 @@ in
     };
 
     repoPath = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.nullOr lib.types.str;
       default = "/var/lib/kata-effects/repo";
-      description = "Absolute host path to the jj/git repository managed by `kata-effects`.";
+      description = "Absolute host path to the default jj/git repository managed by `kata-effects` (set `null` when using only `repos`).";
+    };
+
+    repos = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Named repositories served by this `kata-effects` daemon (`{ name = \"/path/to/repo\"; }`).";
+    };
+
+    defaultRepo = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Default repository name for clients omitting `--effects-repo` in multi-repo mode.";
+    };
+
+    commitName = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Explicit git commit author/committer name (bypasses ambient host `~/.gitconfig`).";
+    };
+
+    commitEmail = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Explicit git commit author/committer email (bypasses ambient host `~/.gitconfig`).";
     };
 
     socketPath = lib.mkOption {
@@ -111,10 +140,7 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = [
-          "/var/lib/kata-effects"
-          cfg.repoPath
-        ];
+        ReadWritePaths = [ "/var/lib/kata-effects" ] ++ allRepoPaths;
         Restart = "on-failure";
         RestartSec = "2s";
         LimitNOFILE = 65536;
@@ -122,10 +148,14 @@ in
         EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
 
         Environment = [
-          "KATA_EFFECTS_REPO=${cfg.repoPath}"
           "KATA_EFFECTS_SOCKET=${cfg.socketPath}"
           "KATA_EFFECTS_IDLE_TIMEOUT_SECS=${toString cfg.idleTimeoutSecs}"
         ]
+        ++ lib.optional (cfg.repoPath != null && cfg.repoPath != "") "KATA_EFFECTS_REPO=${cfg.repoPath}"
+        ++ lib.optional (namedRepoSpecs != [ ]) "KATA_EFFECTS_REPOS=${lib.concatStringsSep "," namedRepoSpecs}"
+        ++ lib.optional (cfg.defaultRepo != null) "KATA_EFFECTS_DEFAULT_REPO=${cfg.defaultRepo}"
+        ++ lib.optional (cfg.commitName != null) "KATA_EFFECTS_COMMIT_NAME=${cfg.commitName}"
+        ++ lib.optional (cfg.commitEmail != null) "KATA_EFFECTS_COMMIT_EMAIL=${cfg.commitEmail}"
         ++ lib.optional (
           cfg.controlPubkeys != [ ]
         ) "KATA_EFFECTS_CONTROL_PUBKEYS=${lib.concatStringsSep "," cfg.controlPubkeys}";

@@ -106,6 +106,7 @@ impl VcsBackend for JjBackend {
             // site, and absent means "ask this repository", never "assume
             // `main`".
             configured_trunk: None,
+            configured_identity: None,
         })
     }
 

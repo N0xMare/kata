@@ -14,7 +14,7 @@ pub mod server;
 
 pub use client::{EffectsEndpoint, RemoteEffectsClient};
 pub use protocol::{
-    DEFAULT_MAX_AUTH_SKEW_MS, EFFECTS_RPC_PROTOCOL_VERSION, MAX_FRAME_BYTES, SignedRequestEnvelope,
-    build_signing_preimage,
+    DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS, EFFECTS_RPC_PROTOCOL_VERSION, MAX_FRAME_BYTES,
+    SignedRequestEnvelope, build_signing_preimage,
 };
-pub use server::{EffectsRpcServer, EffectsRpcServerConfig};
+pub use server::{EffectsRepoTarget, EffectsRpcServer, EffectsRpcServerConfig};

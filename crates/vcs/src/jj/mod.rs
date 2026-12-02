@@ -121,6 +121,10 @@ pub struct JjBackend {
     /// and a NAME goes stale the same way a commit does - a branch renamed, a
     /// `git remote set-head` run after the node booted.
     configured_trunk: Option<String>,
+    /// Explicit commit identity configured at the effects boundary (e.g.
+    /// `kata-effects --commit-name / --commit-email`), bypassing ambient host
+    /// `~/.gitconfig` probing. Still refuses empty or kata-minted identities.
+    configured_identity: Option<kata_types::commit_identity::CommitIdentity>,
 }
 
 impl JjBackend {
@@ -159,12 +163,72 @@ impl JjBackend {
         self.configured_trunk.as_deref()
     }
 
-    /// jj settings for operations against THIS backend's repository, carrying
-    /// the host's own commit identity.
+    /// Configure an explicit commit identity for this backend, bypassing
+    /// ambient host `~/.gitconfig` scraping on headless compute/effects nodes.
     ///
-    /// See [`Self::user_settings_at`] — this is the `&self` spelling, and it is
-    /// what almost every call site wants.
+    /// Refuses empty/blank values and any kata-minted or sandbox-agent
+    /// identity using the same rule as [`crate::identity::resolve_commit_identity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KataError::Validation`] if the supplied name or email is empty
+    /// or matches a refused kata-minted/sandbox-agent identity.
+    pub fn with_configured_identity(
+        mut self,
+        identity: Option<kata_types::commit_identity::CommitIdentity>,
+    ) -> KataResult<Self> {
+        let validated = match identity {
+            None => None,
+            Some(id) => {
+                let name = id.name.trim();
+                let email = id.email.trim();
+                if name.is_empty() || email.is_empty() {
+                    return Err(KataError::Validation(
+                        "explicit commit identity refused: both name and email must be non-empty"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(reason) =
+                    kata_types::commit_identity::kata_minted_identity_reason(name, email)
+                {
+                    return Err(KataError::Validation(format!(
+                        "explicit commit identity refused: {reason}"
+                    )));
+                }
+                Some(kata_types::commit_identity::CommitIdentity::new(
+                    name, email,
+                ))
+            }
+        };
+        self.configured_identity = validated;
+        Ok(self)
+    }
+
+    /// Explicit commit identity configured on this backend, if any.
+    #[must_use]
+    pub fn configured_identity(&self) -> Option<&kata_types::commit_identity::CommitIdentity> {
+        self.configured_identity.as_ref()
+    }
+
+    /// Resolve the commit identity in force for this backend: explicit
+    /// `configured_identity` first, else git's answer for `self.repo_path`.
+    pub(super) fn resolve_effective_identity(
+        &self,
+    ) -> KataResult<kata_types::commit_identity::CommitIdentity> {
+        if let Some(identity) = &self.configured_identity {
+            return Ok(identity.clone());
+        }
+        crate::identity::resolve_commit_identity(&crate::identity::observe_identity_at(
+            self.repo_root(),
+        ))
+    }
+
+    /// jj settings for operations against THIS backend's repository, carrying
+    /// either the explicitly configured identity or the host's own git identity.
     fn user_settings(&self) -> KataResult<UserSettings> {
+        if let Some(identity) = &self.configured_identity {
+            return Self::user_settings_with_identity(Some(identity));
+        }
         Self::user_settings_at(&self.repo_path)
     }
 
@@ -222,10 +286,18 @@ impl JjBackend {
     /// spawns). A jj operation loads a repo
     /// and snapshots a working copy; this is noise beside it.
     fn user_settings_at(repo_root: &Path) -> KataResult<UserSettings> {
-        let mut config = StackedConfig::with_defaults();
-        if let Ok(identity) = crate::identity::resolve_commit_identity(
+        let identity = crate::identity::resolve_commit_identity(
             &crate::identity::observe_identity_at(repo_root),
-        ) {
+        )
+        .ok();
+        Self::user_settings_with_identity(identity.as_ref())
+    }
+
+    fn user_settings_with_identity(
+        identity: Option<&kata_types::commit_identity::CommitIdentity>,
+    ) -> KataResult<UserSettings> {
+        let mut config = StackedConfig::with_defaults();
+        if let Some(identity) = identity {
             let layer = ConfigLayer::parse(
                 ConfigSource::CommandArg,
                 &format!(

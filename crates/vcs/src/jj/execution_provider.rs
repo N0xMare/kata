@@ -517,9 +517,7 @@ impl ExecutionWorkspaceProvider for JjBackend {
         target: &ExecutionTarget,
     ) -> KataResult<ExecutionWorkspaceHandle> {
         let agent = Self::execution_workspace_agent(key)?;
-        crate::identity::resolve_commit_identity(&crate::identity::observe_identity_at(
-            self.repo_root(),
-        ))?;
+        self.resolve_effective_identity()?;
         let handle = self.durably("create_workspace", |_| {
             self.create_workspace_based(
                 &agent,

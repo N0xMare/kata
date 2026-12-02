@@ -34,8 +34,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ulid::Ulid;
 
-/// Current wire protocol version.
-pub const EFFECTS_RPC_PROTOCOL_VERSION: u32 = 1;
+/// Current wire protocol version (v2 binds target `repo` into the Ed25519 signing preimage).
+pub const EFFECTS_RPC_PROTOCOL_VERSION: u32 = 2;
+
+/// Default repository name used when single-repo mode is configured.
+pub const DEFAULT_EFFECTS_REPO: &str = "default";
 
 /// Hard frame cap (64 MiB — matches `TreeManifest::MAXIMUM_ENCODED_BYTES`).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -55,16 +58,19 @@ pub fn unix_now_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-/// Canonical Ed25519 signing preimage binding protocol version, timestamp, and
-/// SHA-256 digest of the raw request JSON payload.
+/// Canonical Ed25519 signing preimage binding protocol version, timestamp,
+/// optional target repository name, and SHA-256 digest of the raw request JSON payload.
 #[must_use]
 pub fn build_signing_preimage(
     protocol_version: u32,
     timestamp_unix_ms: u64,
+    repo: Option<&str>,
     request_json: &[u8],
 ) -> Vec<u8> {
     let body_sha = hex::encode(Sha256::digest(request_json));
-    format!("kata-effects-rpc-v{protocol_version}\n{timestamp_unix_ms}\n{body_sha}").into_bytes()
+    let repo_label = repo.unwrap_or("");
+    format!("kata-effects-rpc-v{protocol_version}\n{timestamp_unix_ms}\n{repo_label}\n{body_sha}")
+        .into_bytes()
 }
 
 /// Top-level Ed25519-authenticated request frame sent by `kata-control`.
@@ -73,14 +79,26 @@ pub struct SignedRequestEnvelope {
     pub protocol_version: u32,
     pub control_pubkey_hex: String,
     pub timestamp_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub signature_hex: String,
     pub request_json: String,
 }
 
 impl SignedRequestEnvelope {
-    /// Sign `request` with `signing_key` at `timestamp_unix_ms`.
+    /// Sign `request` for the server's default repository.
     pub fn sign(
         request: &EffectsRpcRequest,
+        signing_key: &SigningKey,
+        timestamp_unix_ms: u64,
+    ) -> Result<Self, KataError> {
+        Self::sign_for_repo(request, None, signing_key, timestamp_unix_ms)
+    }
+
+    /// Sign `request` bound cryptographically to optional target repository `repo`.
+    pub fn sign_for_repo(
+        request: &EffectsRpcRequest,
+        repo: Option<&str>,
         signing_key: &SigningKey,
         timestamp_unix_ms: u64,
     ) -> Result<Self, KataError> {
@@ -90,6 +108,7 @@ impl SignedRequestEnvelope {
         let preimage = build_signing_preimage(
             EFFECTS_RPC_PROTOCOL_VERSION,
             timestamp_unix_ms,
+            repo,
             request_json.as_bytes(),
         );
         let signature = signing_key.sign(&preimage);
@@ -97,18 +116,19 @@ impl SignedRequestEnvelope {
             protocol_version: EFFECTS_RPC_PROTOCOL_VERSION,
             control_pubkey_hex: hex::encode(signing_key.verifying_key().to_bytes()),
             timestamp_unix_ms,
+            repo: repo.map(str::to_owned),
             signature_hex: hex::encode(signature.to_bytes()),
             request_json,
         })
     }
 
     /// Verify protocol version, clock skew, Ed25519 signature, and decode the
-    /// inner [`EffectsRpcRequest`].
+    /// inner [`EffectsRpcRequest`] alongside the signed target repository name.
     pub fn verify_and_decode(
         &self,
         now_ms: u64,
         max_auth_skew_ms: u64,
-    ) -> Result<(String, EffectsRpcRequest), KataError> {
+    ) -> Result<(String, Option<String>, EffectsRpcRequest), KataError> {
         if self.protocol_version != EFFECTS_RPC_PROTOCOL_VERSION {
             return Err(KataError::Protocol(format!(
                 "unsupported effects rpc protocol version {}; expected {}",
@@ -135,6 +155,7 @@ impl SignedRequestEnvelope {
         let preimage = build_signing_preimage(
             self.protocol_version,
             self.timestamp_unix_ms,
+            self.repo.as_deref(),
             self.request_json.as_bytes(),
         );
         verifying_key.verify(&preimage, &signature).map_err(|err| {
@@ -142,7 +163,11 @@ impl SignedRequestEnvelope {
         })?;
         let request: EffectsRpcRequest = serde_json::from_str(&self.request_json)
             .map_err(|err| KataError::Protocol(format!("decode effects rpc request: {err}")))?;
-        Ok((self.control_pubkey_hex.to_ascii_lowercase(), request))
+        Ok((
+            self.control_pubkey_hex.to_ascii_lowercase(),
+            self.repo.clone(),
+            request,
+        ))
     }
 }
 
@@ -261,6 +286,7 @@ pub enum WireRpcError {
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EffectsRpcRequest {
     Ping,
+    ListRepos,
     Backend,
     PromotionSnapshotsDirty,
     ResolveTarget {
@@ -472,6 +498,9 @@ pub enum EffectsRpcRequest {
 pub enum EffectsRpcResponse {
     Pong {
         protocol_version: u32,
+    },
+    Repos {
+        repos: Vec<String>,
     },
     Unit,
     Bool {

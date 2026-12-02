@@ -34,6 +34,7 @@ mod dsl;
 /// grammar, reflected from the typed builtin families so an author can target a
 /// schema instead of reverse-engineering the DSL from examples.
 pub use dsl::catalog as dsl_catalog;
+pub mod embedded_stdlib;
 pub mod execution_program;
 pub mod invocation_plan;
 pub mod library;

@@ -656,6 +656,7 @@ mod tests {
             repo_path: dir.path().to_path_buf(),
             op_log_gc: crate::jj::op_log_gc::OpLogGcPolicy::default(),
             configured_trunk: None,
+            configured_identity: None,
         };
         let missing = dir.path().join("no-such-git");
         let err = backend
@@ -703,6 +704,7 @@ mod tests {
             repo_path: dir.path().to_path_buf(),
             op_log_gc: crate::jj::op_log_gc::OpLogGcPolicy::default(),
             configured_trunk: None,
+            configured_identity: None,
         };
         kata_test_utils::git::init_git_repo_at(dir.path());
         let git = dir.path().join("git-records-prompt");
@@ -788,6 +790,7 @@ mod tests {
                 repo_path: dir.path().to_path_buf(),
                 op_log_gc: crate::jj::op_log_gc::OpLogGcPolicy::default(),
                 configured_trunk: None,
+                configured_identity: None,
             };
             let git = dir.path().join("git-records-runs");
             std::fs::write(&git, "#!/bin/sh\necho \"$*\" >> \"$0.log\"\nexit 0\n").unwrap();

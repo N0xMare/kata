@@ -46,6 +46,9 @@ regex.workspace = true
 # publishes, so a new variant cannot be missing from a hand-written list.
 strum.workspace = true
 
+[build-dependencies]
+sha2.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 # Adversarial-draw conformance: `arbitrary`-driven conformance harnesses for the
