@@ -99,6 +99,8 @@ pub mod pricing;
 /// with the seccomp fd, declared bounds, and the kata seccomp floor installed
 /// fail-closed, and the cgroup-population teardown probe.
 pub mod process;
+/// Provisioning an external provider directory into the by-hash provider store.
+pub mod provider_install;
 /// The BY-HASH EXTERNAL PROVIDER STORE: an external provider is
 /// identified by CONTENT, resolved to a HOST path, and never mounted. It owns
 /// the store's whole mechanism — provision, hash, seal, verify.

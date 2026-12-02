@@ -61,10 +61,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Check a `.star` workflow pack without running it.
+    /// Check a `.star` workflow pack (or `--all` library workflows) without running it.
     Check {
-        /// Workflow library name or path to a `.star` file.
-        workflow: String,
+        /// Workflow library name or path to a `.star` file (omit when passing `--all`).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        workflow: Option<String>,
+        /// Check every workflow discovered in the local layered library.
+        #[arg(long)]
+        all: bool,
         /// Target deployment to judge against — either an API base URL
         /// (`http://...` / `https://...`) or a local DeploymentFacts JSON file.
         #[arg(long, conflicts_with = "config")]
@@ -292,12 +296,94 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check {
             workflow,
+            all,
             against,
             config,
             deny_warnings,
         } => {
             let facts = resolve_facts(against.as_deref(), config.as_deref()).await?;
-            let (path, roots) = resolve_workflow_path(&workflow)?;
+            if all {
+                let library = WorkflowLibrary::default_roots();
+                let entries = library.list();
+                let mut passed = 0usize;
+                let mut failed = 0usize;
+                let mut results = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let roots = roots_with_file_parent(&entry.path);
+                    match build_workflow_compiled_artifact_from_file_with_facts(
+                        &entry.path,
+                        &roots,
+                        facts.as_ref(),
+                    ) {
+                        Ok(artifact) => {
+                            let warn_fail =
+                                deny_warnings && !artifact.preflight.warnings.is_empty();
+                            if warn_fail {
+                                failed += 1;
+                                results.push(serde_json::json!({
+                                    "name": entry.name,
+                                    "path": entry.path.display().to_string(),
+                                    "status": "failed",
+                                    "error": format!("{} warning(s) under --deny-warnings", artifact.preflight.warnings.len()),
+                                }));
+                            } else {
+                                passed += 1;
+                                results.push(serde_json::json!({
+                                    "name": artifact.name,
+                                    "path": entry.path.display().to_string(),
+                                    "status": "passed",
+                                    "program_hash": artifact.execution_program.program_hash.to_string(),
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(serde_json::json!({
+                                "name": entry.name,
+                                "path": entry.path.display().to_string(),
+                                "status": "failed",
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                }
+                match cli.format {
+                    OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "total": passed + failed,
+                                "passed": passed,
+                                "failed": failed,
+                                "workflows": results,
+                            }))?
+                        );
+                    }
+                    OutputFormat::Human => {
+                        println!(
+                            "workflow check --all: {} (total={} passed={} failed={})",
+                            if failed == 0 { "passed" } else { "failed" },
+                            passed + failed,
+                            passed,
+                            failed,
+                        );
+                        for r in &results {
+                            println!(
+                                "  - {:<6} {} {}",
+                                r["status"].as_str().unwrap_or(""),
+                                r["name"].as_str().unwrap_or(""),
+                                r["path"].as_str().unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+                if failed > 0 {
+                    bail!("{failed} workflow(s) failed check --all");
+                }
+                return Ok(());
+            }
+            let wf = workflow.ok_or_else(|| anyhow::anyhow!("specify a workflow or `--all`"))?;
+            let (path, roots) = resolve_workflow_path(&wf)?;
             let artifact = build_workflow_compiled_artifact_from_file_with_facts(
                 &path,
                 &roots,

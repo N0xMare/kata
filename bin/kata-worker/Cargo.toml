@@ -33,11 +33,13 @@ anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
 hex.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# `tests/pidfile_tests/code_mode_interpreter.rs` drives the binary's interpreter frames by hand.
-serde_json.workspace = true
 
 [lints]
 workspace = true

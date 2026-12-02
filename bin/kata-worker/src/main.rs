@@ -16,12 +16,16 @@
 // `#[allow(unsafe_code)]`, with its SAFETY argument.
 
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::str::FromStr as _;
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use kata_types::identity::WorkerResource;
 use kata_types::operator_dotenv_enabled;
+use kata_types::youki_pin::YoukiPin;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 // `pidfile` lives in the `kata_worker_bin` library crate
 // (`src/lib.rs`) so integration tests under `tests/` can reach it;
@@ -98,39 +102,93 @@ enum Command {
     },
     /// Connect outbound over WebSocket to `kata-control --node-session-listen`
     /// (zero inbound ports on this host; certifies rootless OCI before dialing).
-    Connect {
-        /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
-        #[arg(long, env = "KATA_CONTROL_URL")]
-        control_url: String,
-        /// Pinned Ed25519 verifying key of `kata-control` (64 hex chars or `.pub` path).
-        #[arg(long, env = "KATA_CONTROL_PUBKEY")]
-        control_pubkey: String,
-        /// Owner-only state directory holding `node.ed25519.key`, `intake_journal.db`, and `incarnation.txt`.
-        #[arg(long, env = "KATA_STATE_DIR")]
-        state_dir: PathBuf,
-        /// Optional path to the node's Ed25519 key file (defaults to `<state_dir>/node.ed25519.key`).
-        #[arg(long, env = "KATA_NODE_KEY_FILE")]
-        node_key_file: Option<PathBuf>,
-        /// Main/shared data directory whose `cas.db`/`operational.db` planes the capsule route uses.
-        /// Optional when `--content-plane-url` is provided (zero shared filesystem).
-        #[arg(long, env = "KATA_MAIN_DATA_DIR")]
-        main_data_dir: Option<PathBuf>,
-        /// Remote Content Plane base URL (`kata-control --content-plane-listen`), enabling
-        /// zero-shared-filesystem execution across hosts.
-        #[arg(long, env = "KATA_CONTENT_PLANE_URL")]
-        content_plane_url: Option<String>,
-        /// Bearer token authenticating requests to `--content-plane-url`.
-        #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
-        content_plane_token: String,
-        /// Concurrent stage execution slots advertised to `kata-control`.
-        #[arg(long, env = "KATA_NODE_SLOTS", default_value_t = 2)]
-        slots: u32,
-        /// Heartbeat period in milliseconds sent over the WebSocket session.
-        #[arg(long, default_value_t = 1000)]
-        heartbeat_ms: u64,
+    Connect(Box<ConnectArgs>),
+    /// Provision and manage this node's by-hash external OCI provider store.
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
+    },
+    /// Host-level rootless OCI setup commands for this worker node.
+    Host {
+        #[command(subcommand)]
+        cmd: HostCmd,
+    },
+    /// Run rootless-OCI certification (`youki` pin, AppArmor posture, cgroup v2 delegation,
+    /// and functional container probe) on this host and exit non-zero on refusal.
+    Certify {
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Print the binary version and exit.
     Version,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+struct ConnectArgs {
+    /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
+    #[arg(long, env = "KATA_CONTROL_URL")]
+    control_url: String,
+    /// Pinned Ed25519 verifying key of `kata-control` (64 hex chars or `.pub` path).
+    #[arg(long, env = "KATA_CONTROL_PUBKEY")]
+    control_pubkey: String,
+    /// Owner-only state directory holding `node.ed25519.key`, `intake_journal.db`, and `incarnation.txt`.
+    #[arg(long, env = "KATA_STATE_DIR")]
+    state_dir: PathBuf,
+    /// Optional path to the node's Ed25519 key file (defaults to `<state_dir>/node.ed25519.key`).
+    #[arg(long, env = "KATA_NODE_KEY_FILE")]
+    node_key_file: Option<PathBuf>,
+    /// Main/shared data directory whose `cas.db`/`operational.db` planes the capsule route uses.
+    /// Optional when `--content-plane-url` is provided (zero shared filesystem).
+    #[arg(long, env = "KATA_MAIN_DATA_DIR")]
+    main_data_dir: Option<PathBuf>,
+    /// Remote Content Plane base URL (`kata-control --content-plane-listen`), enabling
+    /// zero-shared-filesystem execution across hosts.
+    #[arg(long, env = "KATA_CONTENT_PLANE_URL")]
+    content_plane_url: Option<String>,
+    /// Bearer token authenticating requests to `--content-plane-url`.
+    #[arg(long, env = "KATA_CONTENT_PLANE_TOKEN", default_value = "")]
+    content_plane_token: String,
+    /// Concurrent stage execution slots advertised to `kata-control`.
+    #[arg(long, env = "KATA_NODE_SLOTS", default_value_t = 2)]
+    slots: u32,
+    /// Heartbeat period in milliseconds sent over the WebSocket session.
+    #[arg(long, default_value_t = 1000)]
+    heartbeat_ms: u64,
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxCmd {
+    /// Provision an external OCI provider directory into this node's by-hash provider store.
+    InstallExternalProvider {
+        /// Provider name (e.g. `youki`).
+        #[arg(long)]
+        name: String,
+        /// Provider store root directory (falls back to `KATA_EXTERNAL_PROVIDER_STORE`).
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        /// Source directory containing `kata-provider-<name>` (and `kata-oci-hook`, `toolhost/kata-toolhost`).
+        source: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HostCmd {
+    /// Install and reload the exact-path AppArmor profile for the pinned `youki` runtime (requires root).
+    ApparmorInstall {
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
 }
 
 fn main() -> Result<()> {
@@ -161,17 +219,18 @@ fn main() -> Result<()> {
             println!("{}", hex::encode(sk.verifying_key().to_bytes()));
             Ok(())
         }
-        Command::Connect {
-            control_url,
-            control_pubkey,
-            state_dir,
-            node_key_file,
-            main_data_dir,
-            content_plane_url,
-            content_plane_token,
-            slots,
-            heartbeat_ms,
-        } => {
+        Command::Connect(args) => {
+            let ConnectArgs {
+                control_url,
+                control_pubkey,
+                state_dir,
+                node_key_file,
+                main_data_dir,
+                content_plane_url,
+                content_plane_token,
+                slots,
+                heartbeat_ms,
+            } = *args;
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
             let key_path = node_key_file.unwrap_or_else(|| state_dir.join("node.ed25519.key"));
@@ -199,9 +258,195 @@ fn main() -> Result<()> {
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
         }
+        Command::Sandbox { cmd } => match cmd {
+            SandboxCmd::InstallExternalProvider {
+                name,
+                store,
+                format,
+                source,
+            } => {
+                let report = kata_worker::provider_install::run_install_external_provider(
+                    &name,
+                    &source,
+                    store.as_deref(),
+                )?;
+                match format {
+                    OutputFormat::Text => {
+                        print!(
+                            "{}",
+                            kata_worker::provider_install::render_provider_install(&report)
+                        );
+                    }
+                    OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report)
+                                .context("serialize ProviderInstallReport")?
+                        );
+                    }
+                }
+                Ok(())
+            }
+        },
+        Command::Host { cmd } => match cmd {
+            HostCmd::ApparmorInstall { format } => run_host_apparmor_install(format),
+        },
+        Command::Certify { format } => run_certify(format),
         Command::Version => {
             println!("kata-worker {}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ApparmorInstallReport {
+    summary_kind: &'static str,
+    profile_path: String,
+    profile_name: String,
+    store_path: String,
+    profile_sha256: String,
+    reload: String,
+    loaded_check: String,
+}
+
+fn run_host_apparmor_install(format: OutputFormat) -> Result<()> {
+    let pin = YoukiPin::embedded();
+    let euid = nix::unistd::geteuid().as_raw();
+    let dir = Path::new(kata_worker::oci_runtime::APPARMOR_PROFILE_DIRECTORY);
+    let target = dir.join(pin.profile_name());
+    if euid != 0 {
+        bail!(
+            "writing `{}` and running `apparmor_parser -r` require root (euid 0; this process is \
+             euid {euid}). Re-run it as `sudo kata-worker host apparmor-install` — this command \
+             never escalates.",
+            target.display()
+        );
+    }
+    kata_worker::oci_runtime::pinned_binary_sha256(pin).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rendered = kata_worker::oci_runtime::render_apparmor_profile(pin);
+    std::fs::write(&target, &rendered)
+        .with_context(|| format!("write AppArmor profile {}", target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("chmod 0644 {}", target.display()))?;
+    }
+    let output = ProcessCommand::new("apparmor_parser")
+        .args(["-r", &target.display().to_string()])
+        .output()
+        .context("spawn `apparmor_parser -r`")?;
+    if !output.status.success() {
+        bail!(
+            "`apparmor_parser -r {}` failed ({}): {}",
+            target.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let loaded = kata_worker::oci_runtime::fold_loaded_profile(
+        pin,
+        std::fs::read_to_string(kata_worker::oci_runtime::APPARMOR_LOADED_PROFILES)
+            .as_deref()
+            .map_err(std::string::ToString::to_string),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let loaded_check = match loaded {
+        kata_worker::oci_runtime::ApparmorProfile::Loaded
+        | kata_worker::oci_runtime::ApparmorProfile::NotEnabled => {
+            format!(
+                "verified — `{}` is in the kernel's loaded list",
+                pin.profile_name()
+            )
+        }
+        kata_worker::oci_runtime::ApparmorProfile::Unknown => format!(
+            "unverifiable — {} could not be read",
+            kata_worker::oci_runtime::APPARMOR_LOADED_PROFILES
+        ),
+    };
+    let report = ApparmorInstallReport {
+        summary_kind: "kata-worker host apparmor-install",
+        profile_path: target.display().to_string(),
+        profile_name: pin.profile_name().to_string(),
+        store_path: pin.store_path().to_string(),
+        profile_sha256: hex::encode(Sha256::digest(rendered.as_bytes())),
+        reload: format!("apparmor_parser -r {}", target.display()),
+        loaded_check,
+    };
+    match format {
+        OutputFormat::Text => {
+            println!("--- kata-worker host apparmor-install ---");
+            println!("profile    {}", report.profile_path);
+            println!("name       {}", report.profile_name);
+            println!("attaches   {}", report.store_path);
+            println!("sha256     {}", report.profile_sha256);
+            println!("reload     {}", report.reload);
+            println!("loaded     {}", report.loaded_check);
+            println!("---");
+        }
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).context("serialize ApparmorInstallReport")?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct CertifyReport {
+    certified: bool,
+    store_path: Option<String>,
+    sha256: Option<String>,
+    apparmor_profile: Option<String>,
+    refusal: Option<String>,
+}
+
+fn run_certify(format: OutputFormat) -> Result<()> {
+    match kata_worker::oci_runtime::certified_oci_route() {
+        Ok(cert) => {
+            let report = CertifyReport {
+                certified: true,
+                store_path: Some(cert.store_path.display().to_string()),
+                sha256: Some(cert.sha256.clone()),
+                apparmor_profile: Some(cert.profile.label().to_string()),
+                refusal: None,
+            };
+            match format {
+                OutputFormat::Text => {
+                    println!(
+                        "certified: youki={} sha256={} apparmor={}",
+                        cert.store_path.display(),
+                        cert.sha256,
+                        cert.profile.label()
+                    );
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).context("serialize CertifyReport")?
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(refusal) => {
+            let report = CertifyReport {
+                certified: false,
+                store_path: None,
+                sha256: None,
+                apparmor_profile: None,
+                refusal: Some(refusal.to_string()),
+            };
+            if matches!(format, OutputFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).context("serialize CertifyReport")?
+                );
+            }
+            Err(anyhow::anyhow!("{refusal}"))
         }
     }
 }
