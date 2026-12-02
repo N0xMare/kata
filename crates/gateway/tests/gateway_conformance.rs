@@ -627,3 +627,43 @@ fn cloudflare_generated_gateway_schemas_match_rust_schemars_verbatim() {
         "cloudflare/generated/gateway-schemas.json drifted from kata_gateway_contract::export_gateway_schemas()"
     );
 }
+
+#[test]
+fn extract_wire_usage_includes_anthropic_prompt_cache_tokens_without_double_counting_openai() {
+    // Anthropic plain JSON: `input_tokens` is exclusive of cache read/creation tokens.
+    let anthropic_json = br#"{
+        "id": "msg_cache_1",
+        "usage": {
+            "input_tokens": 6,
+            "cache_read_input_tokens": 18500,
+            "cache_creation_input_tokens": 420,
+            "output_tokens": 135
+        }
+    }"#;
+    let parsed_json = kata_gateway::server::extract_wire_usage(anthropic_json);
+    assert_eq!(parsed_json.input_tokens, 6 + 18500 + 420);
+    assert_eq!(parsed_json.output_tokens, 135);
+
+    // Anthropic SSE stream: `message_start` carries uncached + cache read/creation input tokens.
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":12000,\"cache_creation_input_tokens\":300,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":88}}\n\n",
+    );
+    let parsed_sse = kata_gateway::server::extract_wire_usage(anthropic_sse.as_bytes());
+    assert_eq!(parsed_sse.input_tokens, 6 + 12000 + 300);
+    assert_eq!(parsed_sse.output_tokens, 88);
+
+    // OpenAI Responses JSON: `input_tokens` is already inclusive of `input_tokens_details.cached_tokens`.
+    let openai_json = br#"{
+        "usage": {
+            "input_tokens": 500,
+            "input_tokens_details": { "cached_tokens": 400 },
+            "output_tokens": 50
+        }
+    }"#;
+    let parsed_openai = kata_gateway::server::extract_wire_usage(openai_json);
+    assert_eq!(parsed_openai.input_tokens, 500);
+    assert_eq!(parsed_openai.output_tokens, 50);
+}

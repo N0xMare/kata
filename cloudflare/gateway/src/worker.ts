@@ -211,11 +211,20 @@ function extractUsageFromJson(parsed: unknown): MarkUsage {
   if (!u || typeof u !== "object") {
     return { input_tokens: 0, output_tokens: 0, cost_micros: null };
   }
-  const input = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
+  const baseInput = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
+  // Anthropic reports `input_tokens` exclusive of prompt-cache tokens; OpenAI
+  // does not emit these top-level keys (its `input_tokens` already includes
+  // `input_tokens_details.cached_tokens`).
+  const cacheRead = Number(u.cache_read_input_tokens ?? 0);
+  const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
+  const input =
+    (Number.isFinite(baseInput) ? baseInput : 0) +
+    (Number.isFinite(cacheRead) ? cacheRead : 0) +
+    (Number.isFinite(cacheCreate) ? cacheCreate : 0);
   const output = Number(u.output_tokens ?? u.completion_tokens ?? 0);
   const cost = typeof u.cost_micros === "number" ? u.cost_micros : null;
   return {
-    input_tokens: Number.isFinite(input) ? input : 0,
+    input_tokens: input,
     output_tokens: Number.isFinite(output) ? output : 0,
     cost_micros: cost,
   };

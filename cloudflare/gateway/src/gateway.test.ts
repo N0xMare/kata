@@ -466,6 +466,51 @@ test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => 
     output_tokens: 19,
     cost_micros: null,
   });
+
+  // Anthropic reports `input_tokens` exclusive of cache_read_input_tokens and
+  // cache_creation_input_tokens; both JSON and SSE must fold them into input_tokens
+  // so prompt-cached turns cannot bypass GatewayDO's token budget.
+  const anthropicCachedJson = JSON.stringify({
+    id: "msg_cache_1",
+    usage: {
+      input_tokens: 6,
+      cache_read_input_tokens: 18500,
+      cache_creation_input_tokens: 420,
+      output_tokens: 135,
+    },
+  });
+  assert.deepEqual(extractWireUsage(anthropicCachedJson), {
+    input_tokens: 6 + 18500 + 420,
+    output_tokens: 135,
+    cost_micros: null,
+  });
+
+  const anthropicCachedSse = [
+    "event: message_start",
+    'data: {"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":6,"cache_read_input_tokens":12000,"cache_creation_input_tokens":300,"output_tokens":1}}}',
+    "",
+    "event: message_delta",
+    'data: {"type":"message_delta","usage":{"output_tokens":88}}',
+  ].join("\n");
+  assert.deepEqual(extractWireUsage(anthropicCachedSse), {
+    input_tokens: 6 + 12000 + 300,
+    output_tokens: 88,
+    cost_micros: null,
+  });
+
+  // OpenAI `input_tokens` is already inclusive of `input_tokens_details.cached_tokens`.
+  const openaiCachedJson = JSON.stringify({
+    usage: {
+      input_tokens: 500,
+      input_tokens_details: { cached_tokens: 400 },
+      output_tokens: 50,
+    },
+  });
+  assert.deepEqual(extractWireUsage(openaiCachedJson), {
+    input_tokens: 500,
+    output_tokens: 50,
+    cost_micros: null,
+  });
 });
 
 test("default Worker fetch routes through GatewayDO.fetch stub RPC cleanly", async () => {

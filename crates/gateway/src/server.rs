@@ -906,11 +906,25 @@ fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
     let Some(u) = usage else {
         return MarkUsage::default();
     };
-    let input_tokens = u
+    let base_input_tokens = u
         .get("input_tokens")
         .or_else(|| u.get("prompt_tokens"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    // Anthropic reports `input_tokens` exclusive of prompt-cache tokens; OpenAI
+    // does not emit these top-level keys (its `input_tokens` already includes
+    // `input_tokens_details.cached_tokens`).
+    let cache_read_input_tokens = u
+        .get("cache_read_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation_input_tokens = u
+        .get("cache_creation_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let input_tokens = base_input_tokens
+        .saturating_add(cache_read_input_tokens)
+        .saturating_add(cache_creation_input_tokens);
     let output_tokens = u
         .get("output_tokens")
         .or_else(|| u.get("completion_tokens"))
