@@ -278,6 +278,7 @@ checker refuses a row without an entry and an entry without a row.
 | Stage output reference | `{{ stages.<producer>.parsed }}`, `.content` | checked at load against the producer's outputs and the consumer's dependency closure | `stage-output-reference` |
 | Evaluator hermeticity | `load(...)` in a pack | whitelisted roots only, no graph or schedule from a loaded module, a budgeted evaluation, every module's bytes in program identity | `evaluator-hermeticity` |
 | Pack resolution | `kata run <name>`; `workflow_ref`; `subworkflow(pack =)` | a name resolved through the ordered workflow roots, the resolved bytes the ones admitted | `pack-resolution` |
+| Firecracker microVM | `IsolationClass::MicroVm` (`NodeIsolationClass::MicroVm`) on a KVM-certified worker node (ADR 0006) | `kata-provider-firecracker` boots a single-shot Firecracker VMM (`--no-api --config-file`) with the Nix-pinned `vmlinux`, read-only EROFS closure, static musl `kata-vm-init`, zero NIC (`CONFIG_VIRTIO_NET=n`), vsock `/work` sync, optional L7 vsock egress proxy, and untouched `kata-toolhost` over vsock | `firecracker-microvm` |
 <!-- oci-constructs:end -->
 
 ## How each construct runs
@@ -1344,3 +1345,19 @@ the manifest members the view covers, plus every declared member's enclosing
 directories, while `/git-history` and the `/work/.git` gitfile land unfiltered. A base
 member the view did not cover reads back UNCHANGED in the delta, never as a `Delete`, so
 a confined stage cannot erase the head by hiding it.
+
+### Firecracker microVM
+
+Under [ADR 0006](0006-microvm-execution-provider.md), a KVM-capable worker node may run
+`kata-provider-firecracker` as its hardware-isolated execution provider (`IsolationClass::MicroVm`).
+Host certification probes `/dev/kvm` only (Firecracker emulates `virtio-vsock` in userspace and
+never uses `/dev/vhost-vsock`) and verifies the Nix-pinned `firecracker`, `mkfs.erofs`, minimal
+`vmlinux` (`CONFIG_VIRTIO_NET=n`), and static musl `kata-vm-init` digests into
+`firecracker_executor_term`, keeping microVM reuse keys strictly disjoint from `youki` OCI keys.
+Each run boots Firecracker single-shot (`--no-api --config-file`) with built-in seccomp v2 enabled,
+zero network interfaces, a read-only EROFS closure image, and a size-bounded guest `/work` `tmpfs`
+synchronized solely over length-prefixed `virtio-vsock` frames with strict relative-path and
+symlink-escape validation (zero host-side ext4 mount or parser). Egress uses a cooperative host
+L7 HTTP/HTTPS `CONNECT` allowlist proxy over vsock port `5002` while retaining zero NICs; agent
+stages bridge untouched static musl `kata-toolhost` over vsock port `5001` into the worker FIFOs;
+abrupt provider death is swept by `cgroup.kill` over the VMM's cgroup.

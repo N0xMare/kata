@@ -1,0 +1,189 @@
+# ADR 0006: Hardware-isolated Firecracker microVM execution provider
+
+- Status: Accepted
+- Date: 2026-12-02
+- Scope: adding an optional KVM hardware-isolated execution provider
+  (`kata-provider-firecracker`) behind `kata-provider-protocol`, alongside the
+  existing rootless-OCI provider (`kata-provider-youki`), with strict per-stage
+  isolation routing (`IsolationClass::MicroVm`) and zero weaker fallback.
+- Companion to / refines: ADR 0001 ("Initial profiles" and trust boundary 5),
+  ADR 0003 (§4 execution nodes), and ADR 0005 (Nix-pinned node substrates).
+
+## Context
+
+ADR 0001 ships one rootless-OCI execution engine (`youki`) on Linux user
+namespaces, delegated cgroups v2, seccomp-BPF, and AppArmor. That boundary is
+fast (~20 ms cold start) and runs everywhere rootless user namespaces exist,
+including hosts without KVM.
+
+Untrusted third-party repositories, adversarial code-execution stages, and
+multi-tenant execution nodes benefit from a **hardware-virtualized kernel
+boundary** (KVM) so a guest Linux kernel bug or syscall escape cannot reach the
+host kernel. At the same time, kata's architecture already isolates runtime
+execution behind an unlinked external provider wire boundary
+(`crates/provider-protocol`), content-addressed provider store
+(`KATA_EXTERNAL_EXECUTION_PROVIDER` + `KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS`),
+static musl guest init (`kata-toolhost`), and out-of-capsule CAS/VCS/gateway
+planes.
+
+Two design alternatives were evaluated and rejected for kata's hot path:
+
+- **`microvm.nix` as per-stage runtime provider:** Rejected. `microvm.nix` is a
+  NixOS machine packaging & systemd lifecycle layer (initrd + NixOS activation +
+  guest systemd + 1–3 s boot + flake evaluation). Booting a full NixOS appliance
+  per stage bloats the guest TCB and couples stage execution to Nix evaluation.
+  Instead, kata adopts `microvm.nix`'s **image-building pattern** (packing a
+  declared Nix closure into a deterministic read-only EROFS disk image cached
+  per `environment_id`), while keeping `microvm.nix` orthogonal for host-level
+  service appliances.
+- **`microsandbox` (`libkrun` / `krunfw`) as primary provider:** Deferred.
+  `microsandbox` centers on OCI image registries and its own daemon/session
+  layer (duplicating kata's worker, CAS, and session plane) and relies on
+  `virtiofs` + TSI rather than zero-NIC offline hardware isolation.
+
+## Decision
+
+### 1. Firecracker (`--no-api --config-file`) as the microVM VMM
+
+`bin/kata-provider-firecracker` is an unlinked, by-hash external provider
+speaking `kata-provider-protocol`, driving a Nix-pinned `firecracker` binary
+(with built-in seccomp v2 enabled; `--no-seccomp` is never passed) in
+single-shot `--no-api --config-file <vm.json>` mode.
+
+- **No HTTP API socket on v1 hot path:** Ephemeral per-attempt runs need no
+  hotplug or pause/resume API. Eliminating the local HTTP API socket removes
+  readiness polling, HTTP client glue, and multi-call boot sequencing.
+- **Unprivileged first, Jailer optional:** Direct unprivileged Firecracker
+  (running in group `kvm`, inside kata's delegated sweep cgroup with built-in
+  seccomp v2) works identically under `--mode user` (workstation dogfooding,
+  zero root) and `--mode system`. Firecracker's `jailer` (per-VM chroot + UID
+  drop) may be layered later as a `--mode system` hardening option without
+  changing the protocol or guest contract.
+- **Double-fault cgroup teardown:** `firecracker` runs inside kata's owned
+  `cgroup_parent` sweep subtree. A `SIGKILL` on `kata-provider-firecracker`
+  still allows `ProviderSupervisor` to reap the VMM process, vCPU threads, and
+  KVM FDs atomically via `cgroup.kill`.
+
+### 2. Host certification: `/dev/kvm` only (never `/dev/vhost-vsock`)
+
+Firecracker emulates `virtio-vsock` entirely in userspace inside the VMM and
+multiplexes guest `AF_VSOCK` ports onto a host `AF_UNIX` socket (`uds_path`,
+using `CONNECT <port>\n` for host→guest and `<uds_path>_<port>` for
+guest→host). Firecracker **does not open `/dev/vhost-vsock`**.
+
+Therefore `certify_firecracker`:
+
+1. Probes **`/dev/kvm` only** (ioctl `KVM_GET_API_VERSION` and a minimal VM
+   creation/close check) — never `/dev/vhost-vsock`, which would cause false
+   refusals on hosts without `vhost_vsock` loaded or accessible to non-root.
+2. Verifies the pinned `firecracker` binary and minimal `vmlinux` kernel
+   (`CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_VIRTIO_BLK=y`, `CONFIG_EROFS_FS=y`,
+   `CONFIG_TMPFS=y`, zero USB/PCI/sound/NIC drivers) against
+   `config/firecracker-pin.toml` by SHA-256.
+3. Emits `FirecrackerMeasuredBasis` containing **all** execution-relevant
+   digests:
+   - `firecracker_sha256` (pinned VMM binary)
+   - `kernel_sha256` (pinned `vmlinux`)
+   - `guest_init_sha256` (static musl `kata-vm-init` guest PID 1 binary)
+   - `boot_args_sha256` (canonical kernel command line)
+   - `cpu_template` (optional CPU template label, or `none`)
+4. Folds `FirecrackerMeasuredBasis` into the worker's executor term and capsule
+   reuse key, guaranteeing a stage cached under `youki` can never alias a
+   `firecracker` execution (and two different kernels or guest inits never alias
+   each other).
+
+### 3. Hermetic Nix closure rootfs + zero-host-FS-parser `/work` sync
+
+- **Read-only Nix closure rootfs (`Drive 0`):** For each declared
+  `environment_id`, `kata-provider-firecracker` builds and caches a deterministic
+  read-only EROFS image (`mkfs.erofs`) under `<state_dir>/vm-env-cache/<env_id>.erofs`
+  containing the declared `/nix/store/...` closure, `/bin`, `/etc/ssl/certs`,
+  `/.kata/kata-vm-init`, and `/.kata/kata-toolhost`. The host `/nix/store` is
+  never shared over `virtiofs`.
+- **Untouched `kata-toolhost` inside agent microVMs:** Guest PID 1 is a small,
+  dedicated static musl binary (`bin/kata-vm-init`). For shell stages it executes
+  the stage directly; for agent turns it spawns the exact same static musl
+  `/.kata/kata-toolhost` with stdin/stdout pipes bridged byte-for-byte over
+  `virtio-vsock`, leaving `kata-toolhost` and `youki`'s `TOOLHOST_SOURCE_DIGEST`
+  completely untouched.
+- **Zero host-side ext4 parsing for `/work`:** The host never mounts or runs
+  `e2fsprogs`/`debugfs` over guest-controlled filesystem images (avoiding both
+  root mount requirements and C filesystem parser attack surface on untrusted
+  bytes).
+  - Inside the guest, `/work` is a size-bounded `tmpfs` (or guest-formatted
+    ephemeral `virtio-blk` scratch disk).
+  - Before executing the stage/agent, the host streams materialized `/work`
+    files over `virtio-vsock` using strict length-prefixed binary frames.
+  - On normal exit, guest PID 1 (`kata-vm-init`) kills and reaps all child
+    processes so `/work` is quiescent, then streams the post-run `/work` files
+    back over `virtio-vsock` before calling `reboot(LINUX_REBOOT_CMD_RESTART)`
+    (which under `reboot=k` triggers Firecracker's i8042 reset and exits the
+    VMM cleanly with `exit_code=0`).
+  - The host validates every relative path (`TreePath`), refuses path traversal
+    and non-regular/escaping symlinks, enforces `work_tree_max_bytes` and
+    `work_tree_max_entries`, and feeds kata's existing `TreeDelta` + CAS
+    pipeline unchanged.
+  - On crash, timeout, or `SIGKILL`, the attempt settles `Failed`/`Ambiguous`
+    and its partial `/work` mutations are discarded per ADR 0001; no post-mortem
+    guest disk parser is needed.
+
+### 4. Networking & L7 egress scope
+
+- **`NetPolicy::Offline` (default):** Zero `virtio-net` device attached to the
+  microVM — hardware-level zero NIC.
+- **`NetPolicy::Egress`:** Still zero `virtio-net` device. The provider runs a
+  host-side allowlist proxy bound to a dedicated `vsock` port enforcing kata's
+  declared `egress_allow` `host:port` rules; guest PID 1 runs a minimal
+  loopback proxy (`127.0.0.1:<port>`) and exports `HTTP_PROXY`/`HTTPS_PROXY`
+  (plus `NO_PROXY`) to the stage process.
+  - **Stated scope (L7 cooperative):** Because the microVM has no NIC, nothing
+    can bypass the proxy. Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` or open
+    raw non-HTTP TCP sockets **fail closed** (`ENETUNREACH`), rather than
+    silently routing. Transparent rootless L3/L4 TCP egress (`tun` + userspace
+    `smoltcp`/slirp tunneled over the same `vsock` port) is the clean upgrade
+    path if raw-socket egress is ever required without `CAP_NET_ADMIN`.
+
+### 5. Single-provider-per-node routing with strict `IsolationClass`
+
+- Execution nodes advertise `IsolationClass` (`oci` or `microvm`) in signed
+  `NodeHello` capabilities (one provider per `kata-worker` process; a single
+  workstation may run both a `youki` node and a `firecracker` node side by side).
+- Starlark stages may declare `isolation = "microvm"` (defaulting to any
+  certified containment backend, or `"oci"`).
+- `kata-control` routes `isolation = "microvm"` strictly to enrolled nodes
+  advertising `IsolationClass::MicroVm` and refuses admission/placement by name
+  (`isolation_class_unavailable`) if none is available — **zero weaker fallback**
+  to `youki`.
+
+### 6. Protocol & certificate versioning
+
+- The microVM wire contract lives in a dedicated leaf crate,
+  `crates/firecracker-protocol` (`FIRECRACKER_PROTOCOL_VERSION = 1`,
+  `FIRECRACKER_CERTIFICATE_VERSION = 1`), keeping `crates/provider-protocol`
+  (rootless OCI `youki`) and `TOOLHOST_SOURCE_DIGEST` independently versioned
+  with zero cross-coupling.
+- `crates/firecracker-protocol` defines both the host↔provider frames
+  (`VmSupervisorFrame` / `VmProviderFrame` / `FirecrackerMeasuredBasis` /
+  `FirecrackerVmPlan`) and the host↔guest `virtio-vsock` frames
+  (`HostVsockFrame` / `GuestVsockFrame` for `/work` upload, stage/toolhost
+  execution, capture streaming, and post-run `/work` delta collection).
+- Every decode enforces `#[serde(deny_unknown_fields)]` and exhaustive
+  destructuring.
+
+## Acceptance criteria
+
+- Host-free tests pin `config/firecracker-pin.toml` parsing/refusals,
+  `ProtocolVersion(11)` / `CertificateVersion(5)` framing & certificate
+  mismatch refusals, executor-term separation (`youki` vs `firecracker`), and
+  zero-fallback routing when `isolation = "microvm"` has no Firecracker node.
+- Live `/dev/kvm` tests prove:
+  1. Shell stage execution + `/work` create/modify/delete round-trip over
+     `vsock` into CAS `TreeDelta`.
+  2. Interactive `kata-toolhost` agent session over `vsock`.
+  3. `NetPolicy::Offline` zero-NIC enforcement & `NetPolicy::Egress` L7
+     allowlist enforcement (allowlisted host succeeds; non-allowlisted host and
+     raw sockets refused).
+  4. Abrupt `SIGKILL` of `kata-provider-firecracker` → `cgroup.kill` empties
+     the VMM and vCPU threads cleanly.
+- Protected properties and live cells are recorded in
+  `docs/architecture/protected-properties.{md,toml}` and verified in L1 gates.

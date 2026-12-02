@@ -214,6 +214,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         incarnation,
         release: env!("CARGO_PKG_VERSION").to_owned(),
         executor_term_hex,
+        isolation_class: kata_node_session::NodeIsolationClass::Oci,
         containment_certified: true,
         subtree_clean: true,
         slots: cfg.slots.max(1),

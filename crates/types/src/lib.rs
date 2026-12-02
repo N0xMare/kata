@@ -28,6 +28,7 @@ pub mod containment_claim;
 pub mod containment_policy;
 pub mod deployment_facts;
 pub mod error;
+pub mod firecracker_pin;
 pub mod git_policy;
 pub mod node_profile;
 // Seven-axis checked execution class: the orthogonal

@@ -136,6 +136,7 @@ oci-live-smoke: _workspace-bins
     # from this same target directory. `nanocode_capsule_live` drives it with the real
     # nanocode adapter against a mock provider on the loopback: no model budget.
     cargo build -p kata-toolhost --target x86_64-unknown-linux-musl || exit $?
+    cargo build -p kata-vm-init --target x86_64-unknown-linux-musl || exit $?
 
     echo "== 1/8 — kata-worker's OCI live binaries, then the kata-floor seccomp corpus =="
     just _oci-live-smoke-worker
@@ -182,7 +183,7 @@ oci-live-smoke: _workspace-bins
 _oci-live-smoke-worker:
     KATA_SANDBOX_REQUIRE_LIVE=1 \
         cargo nextest run --workspace -P live-smoke --test-threads=1 \
-        --run-ignored only --success-output final -E 'package(kata-worker) & (binary(oci_runtime_live) + binary(oci_bundle_live) + binary(oci_provider_live) + binary(interactive_capsule_live) + binary(egress_oci_live) + binary(git_view_live) + binary(oci_adversarial_live) + binary(toolhost_live) + binary(nanocode_capsule_live))'
+        --run-ignored only --success-output final -E 'package(kata-worker) & (binary(oci_runtime_live) + binary(oci_bundle_live) + binary(oci_provider_live) + binary(interactive_capsule_live) + binary(egress_oci_live) + binary(git_view_live) + binary(oci_adversarial_live) + binary(toolhost_live) + binary(nanocode_capsule_live) + binary(firecracker_provider_live))'
 
 _oci-live-smoke-seccomp:
     KATA_SANDBOX_REQUIRE_LIVE=1 \
@@ -584,6 +585,7 @@ e3-crash-matrix: _workspace-bins
     cargo build -p kata-provider-youki --bin kata-provider-youki || exit $?
     cargo build -p kata-oci-hook --bin kata-oci-hook || exit $?
     cargo build -p kata-toolhost --target x86_64-unknown-linux-musl || exit $?
+    cargo build -p kata-vm-init --target x86_64-unknown-linux-musl || exit $?
     cargo nextest run -p kata -P live-smoke --test-threads=1 --run-ignored all \
         --success-output final -E 'binary(e3_crash_matrix_live)'
 

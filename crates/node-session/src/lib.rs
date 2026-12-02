@@ -42,8 +42,8 @@ pub use intake::{
 };
 pub use protocol::{
     ControlRefusalCode, ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode,
-    NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeToControlFrame,
-    SettledAttempt,
+    NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeIsolationClass,
+    NodeToControlFrame, SettledAttempt,
 };
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, NodeSessionClientConfig,

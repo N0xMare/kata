@@ -24,6 +24,43 @@ use serde::{Deserialize, Serialize};
 
 // ---------------- Execution isolation ----------------
 
+/// Hardware / kernel isolation tier advertised by an execution node in
+/// `NodeHello` and optionally required by a stage (ADR 0006).
+///
+/// Placement is strictly fail-closed: a stage requiring [`Self::MicroVm`] is
+/// routed ONLY to nodes advertising [`Self::MicroVm`] and refused by name if
+/// none is enrolled — never silently downgraded to [`Self::Oci`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationClass {
+    /// Rootless OCI container on the pinned `youki` runtime (ADR 0001).
+    #[default]
+    Oci,
+    /// Hardware-virtualized KVM microVM on the pinned `firecracker` runtime (ADR 0006).
+    MicroVm,
+}
+
+impl IsolationClass {
+    /// Stable snake_case token used on the wire, CLI, and Starlark authoring.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oci => "oci",
+            Self::MicroVm => "microvm",
+        }
+    }
+
+    /// Parse a canonical isolation class token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "oci" => Some(Self::Oci),
+            "microvm" => Some(Self::MicroVm),
+            _ => None,
+        }
+    }
+}
+
 /// How the worker wraps the agent subprocess. Names a CONTAINMENT provider only
 /// — never WHERE the action runs.
 ///

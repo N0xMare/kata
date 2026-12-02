@@ -37,6 +37,36 @@ pub enum HelloMode {
     },
 }
 
+/// Isolation class advertised by a remote execution node in [`NodeHelloPayload`]
+/// (ADR 0006). Mirrors [`kata_types::sandbox::IsolationClass`] with `JsonSchema`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeIsolationClass {
+    /// Rootless OCI container on pinned `youki` (default).
+    #[default]
+    Oci,
+    /// Hardware-isolated KVM microVM on pinned `firecracker`.
+    MicroVm,
+}
+
+impl From<kata_types::sandbox::IsolationClass> for NodeIsolationClass {
+    fn from(value: kata_types::sandbox::IsolationClass) -> Self {
+        match value {
+            kata_types::sandbox::IsolationClass::Oci => Self::Oci,
+            kata_types::sandbox::IsolationClass::MicroVm => Self::MicroVm,
+        }
+    }
+}
+
+impl From<NodeIsolationClass> for kata_types::sandbox::IsolationClass {
+    fn from(value: NodeIsolationClass) -> Self {
+        match value {
+            NodeIsolationClass::Oci => Self::Oci,
+            NodeIsolationClass::MicroVm => Self::MicroVm,
+        }
+    }
+}
+
 /// Unsigned payload signed by the node's Ed25519 key in [`NodeHello`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeHelloPayload {
@@ -54,6 +84,9 @@ pub struct NodeHelloPayload {
     pub release: String,
     /// Executor term digest (64 hex chars) naming the node's capsule/containment fence.
     pub executor_term_hex: String,
+    /// Certified isolation tier provided by this node (`oci` or `microvm`).
+    #[serde(default)]
+    pub isolation_class: NodeIsolationClass,
     /// Whether host containment self-check passed with zero skips (a SKIP is a FAILURE).
     pub containment_certified: bool,
     /// Whether the node confirmed its kata cgroup subtree empty before dialing (`Hello`).
@@ -357,6 +390,7 @@ mod tests {
             incarnation: 1,
             release: "0.0.1".to_owned(),
             executor_term_hex: "aa".repeat(32),
+            isolation_class: NodeIsolationClass::Oci,
             containment_certified: true,
             subtree_clean: true,
             slots: 4,
@@ -369,6 +403,18 @@ mod tests {
         let mut tampered_hello = hello.clone();
         tampered_hello.payload.slots = 999;
         assert!(tampered_hello.verify_signature().is_err());
+
+        // Switching isolation_class from MicroVm -> Oci (or vice versa) must break the Ed25519 signature.
+        let mut microvm_payload = hello.payload.clone();
+        microvm_payload.isolation_class = NodeIsolationClass::MicroVm;
+        let microvm_hello = NodeHello::sign(microvm_payload, &node_sk).unwrap();
+        assert_eq!(
+            microvm_hello.verify_signature().unwrap(),
+            node_sk.verifying_key()
+        );
+        let mut downgraded = microvm_hello.clone();
+        downgraded.payload.isolation_class = NodeIsolationClass::Oci;
+        assert!(downgraded.verify_signature().is_err());
 
         let welcome_payload = ControlWelcomePayload {
             protocol_version: NODE_SESSION_PROTOCOL_VERSION,

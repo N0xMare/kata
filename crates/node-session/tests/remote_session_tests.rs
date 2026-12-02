@@ -49,6 +49,7 @@ fn base_client_config(
         incarnation: 1,
         release: "0.0.1".to_owned(),
         executor_term_hex: "ab".repeat(32),
+        isolation_class: kata_node_session::NodeIsolationClass::Oci,
         containment_certified: true,
         subtree_clean: true,
         slots: 4,

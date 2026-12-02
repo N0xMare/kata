@@ -1,0 +1,16 @@
+[package]
+name = "kata-firecracker-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Leaf wire protocol for kata-provider-firecracker and guest PID 1 kata-vm-init (ADR 0006)."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

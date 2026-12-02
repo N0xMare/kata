@@ -1,0 +1,33 @@
+# Firecracker microVM containment-binary & guest-kernel pin (ADR 0006) —
+# the SINGLE source read by `certify_firecracker`, `kata-provider-firecracker`,
+# and the microVM executor term.
+#
+# Realized from kata's locked nixpkgs revision (`nix/nixpkgs-pin.nix`):
+#   nix build -o .kata/firecracker-root -f nix/firecracker.nix
+#   nix build -o .kata/firecracker-kernel-root -f nix/firecracker-kernel.nix
+#
+# Every digest below is folded into `FirecrackerMeasuredBasis` and the microVM
+# capsule reuse key: moving any binary or kernel moves the executor term and
+# forces a fresh cache key rather than silently aliasing two VMM/kernel builds.
+
+[firecracker]
+realised_by = "nix build -o .kata/firecracker-root -f nix/firecracker.nix"
+version = "1.16.1"
+store_path = "/nix/store/233pg2n3jqv5q9ycq39nb9ydprf199q5-firecracker-1.16.1/bin/firecracker"
+sha256 = "09a822d04fd46236676aa4778512e0e93adf3f783ccc58652f0ea758a9dbe3f5"
+pinned_on = "2026-12-02"
+
+[mkfs_erofs]
+realised_by = "nix build -o .kata/firecracker-root -f nix/firecracker.nix"
+version = "1.9.4"
+store_path = "/nix/store/bhrnmwxdgs7i4w205jlcq9svsszrghi9-erofs-utils-1.9.4/bin/mkfs.erofs"
+sha256 = "1c11f615464efe8719bcdf2dfbb534bc9f97d41360fa2613d54645f6320bd2f6"
+pinned_on = "2026-12-02"
+
+[kernel]
+realised_by = "nix build -o .kata/firecracker-kernel-root -f nix/firecracker-kernel.nix"
+version = "6.18.53"
+store_path = "/nix/store/17nqxp5dpm89qcvj9xhhl4zwi5ka1x11-kata-firecracker-vmlinux-6.18.53/vmlinux"
+sha256 = "c975b03f38fa262b6669e41949df69b4d6850d2c87ccd5a26f86f791ab50e99e"
+boot_args = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro rootfstype=erofs init=/.kata/kata-vm-init quiet"
+pinned_on = "2026-12-02"

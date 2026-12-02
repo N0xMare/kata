@@ -17095,6 +17095,125 @@ missing = "cells"
 reason = "the entry files no cell; three candidate cells named by the S1 reviewer were not read for a verdict. Owner packet: acknowledge; a cell is optional (0.0.2). [L3 B-258]"
 acknowledged = true
 
+# ──
+
+[[construct]]
+id = "firecracker-microvm"
+statement = "a KVM-certified worker runs stages inside a single-shot Firecracker microVM with pinned VMM/kernel/init digests folded into its executor term, zero NIC, vsock /work sync with escape refusal, L7 allowlist egress over vsock, untouched kata-toolhost bridging, and cgroup.kill VMM reaping"
+host_dependent = true
+
+[[construct.citation]]
+at = "docs/architecture/protected-properties.md#firecracker-microvm"
+quote = "Host certification probes `/dev/kvm` only (Firecracker emulates `virtio-vsock` in userspace and never uses `/dev/vhost-vsock`) and verifies the Nix-pinned `firecracker`, `mkfs.erofs`, minimal `vmlinux` (`CONFIG_VIRTIO_NET=n`), and static musl `kata-vm-init` digests into `firecracker_executor_term`, keeping microVM reuse keys strictly disjoint from `youki` OCI keys."
+
+[[construct.citation]]
+at = "docs/architecture/0006-microvm-execution-provider.md#context"
+quote = "Untrusted third-party repositories, adversarial code-execution stages, and multi-tenant execution nodes benefit from a **hardware-virtualized kernel boundary** (KVM) so a guest Linux kernel bug or syscall escape cannot reach the host kernel."
+
+[[construct.cell]]
+package = "kata-types"
+binary = "lib"
+test = "firecracker_pin::tests::embedded_firecracker_pin_parses_cleanly"
+kind = "host-free"
+layer = "L1"
+pins = "config/firecracker-pin.toml parses cleanly, pins /nix/store paths with 64-hex SHA-256 digests, and enforces rootfstype=erofs and init=/.kata/kata-vm-init boot args"
+
+[[construct.cell]]
+package = "kata-types"
+binary = "lib"
+test = "firecracker_pin::tests::unknown_field_and_bad_sha256_or_store_path_are_refused"
+kind = "host-free"
+layer = "L1"
+pins = "FirecrackerPin::parse refuses unknown TOML sections, malformed SHA-256 digests, and non-/nix/store paths"
+
+[[construct.cell]]
+package = "kata-firecracker-protocol"
+binary = "lib"
+test = "tests::frame_codec_round_trips_and_refuses_zero_or_unknown_fields"
+kind = "host-free"
+layer = "L1"
+pins = "the Firecracker wire frame codec round-trips frames, refuses zero-length headers, and denies unknown JSON fields"
+
+[[construct.cell]]
+package = "kata-firecracker-protocol"
+binary = "lib"
+test = "tests::certificate_admission_requires_exact_basis_and_versions"
+kind = "host-free"
+layer = "L1"
+pins = "admit_firecracker_hello accepts only exact protocol/certificate versions and exact FirecrackerMeasuredBasis equality, refusing any kernel or version mismatch"
+
+[[construct.cell]]
+package = "kata-provider-firecracker"
+binary = "bin/kata-provider-firecracker"
+test = "tests::l7_proxy_target_parser_handles_connect_and_http_and_refuses_malformed"
+kind = "host-free"
+layer = "L1"
+pins = "the host-side L7 vsock egress proxy parser extracts normalized host:port for CONNECT and absolute-URI HTTP requests and refuses malformed targets"
+
+[[construct.cell]]
+package = "kata-provider-firecracker"
+binary = "bin/kata-provider-firecracker"
+test = "tests::guest_work_path_and_symlink_validators_refuse_escapes"
+kind = "host-free"
+layer = "L1"
+pins = "the host-side vsock /work delta receiver refuses empty, absolute, parent-traversal, and null-byte paths as well as absolute or escaping symlinks"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "lib"
+test = "firecracker_runtime::tests::firecracker_executor_term_is_distinct_from_oci_and_moves_on_every_basis_field"
+kind = "host-free"
+layer = "L1"
+pins = "firecracker_executor_term is deterministic, strictly distinct from the youki OCI executor term, and changes when any basis field (kernel, init, boot_args, firecracker, mkfs.erofs, cpu_template, kvm_api_version) changes"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "lib"
+test = "firecracker_runtime::tests::probe_kvm_device_refuses_non_char_device_path"
+kind = "host-free"
+layer = "L1"
+pins = "probe_kvm_device refuses regular files and non-KVM char devices instead of accepting fake device nodes"
+
+[[construct.cell]]
+package = "kata-node-session"
+binary = "lib"
+test = "protocol::tests::mutual_ed25519_handshake_frames_sign_verify_and_emit_json_schema"
+kind = "host-free"
+layer = "L1"
+pins = "NodeHelloPayload carries NodeIsolationClass (Oci | MicroVm) under the Ed25519 signature so a MicroVm node hello cannot be silently downgraded to Oci"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "firecracker_provider_live"
+test = "firecracker_shell_stage_runs_and_syncs_work_delta_over_vsock_live"
+kind = "live"
+layer = "L1"
+pins = "live on /dev/kvm: boots pinned Firecracker + linux-6.18.53, uploads /work over vsock, runs a shell stage writing and deleting files, captures stdout/stderr to exclusive spools, syncs /work back over vsock without host ext4 mounting, and exits 0"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "firecracker_provider_live"
+test = "firecracker_offline_zero_nic_and_egress_l7_allowlist_live"
+kind = "live"
+layer = "L1"
+pins = "live on /dev/kvm: proves zero hardware NICs (/sys/class/net/*/device empty) in offline and egress modes, allows an allowlisted host through the vsock L7 proxy (ALLOWED_OK), and refuses a non-allowlisted host with 403 Forbidden and zero packets reaching the blocked TCP listener"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "firecracker_provider_live"
+test = "firecracker_abrupt_provider_sigkill_reaps_vmm_via_cgroup_kill_live"
+kind = "live"
+layer = "L1"
+pins = "live on /dev/kvm: observes the real Firecracker VMM PID in /proc, SIGKILLs the provider abruptly, sweeps via cgroup.kill, and confirms /proc/<vmm_pid> vanishes"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "firecracker_provider_live"
+test = "firecracker_agent_toolhost_session_runs_over_vsock_live"
+kind = "live"
+layer = "L1"
+pins = "live on /dev/kvm: boots untouched static musl kata-toolhost inside Firecracker bridged over vsock port 5001, exchanges Hello, WriteFile, Exec (confirming guest kernel 6.18.53), and Shutdown/Bye, and verifies /work/agent_out.txt syncs back to the host"
+
 [[crash_family]]
 family = "transaction"
 

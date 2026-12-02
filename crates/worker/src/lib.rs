@@ -59,6 +59,7 @@ pub mod execution_route;
 /// reuse key so a kata whose rendered fence changed misses every result keyed under
 /// the old one. What it does not cover is the module doc's.
 pub mod executor_term;
+pub mod firecracker_runtime;
 /// The agent capsule's DISPOSABLE GIT VIEW: the history artifact
 /// materialized read-only, the writable scratch git dir configured off it, and
 /// the `/work/.git` gitfile — plus the bounded `scratch_commits` evidence read.

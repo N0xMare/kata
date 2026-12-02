@@ -1,0 +1,1431 @@
+//! `kata-provider-firecracker` — out-of-process, hardware-isolated Firecracker
+//! microVM execution provider (ADR 0006).
+//!
+//! Speaks `kata-firecracker-protocol` over stdin/stdout, launches the Nix-pinned
+//! `firecracker` VMM in single-shot `--no-api --config-file <vm.json>` mode
+//! (built-in seccomp v2 enabled, zero `virtio-net` NIC), caches read-only EROFS
+//! Nix closure rootfs images per `environment_id`, streams `/work` input and
+//! post-run `/work` deltas over Firecracker's userspace `AF_UNIX` vsock mux
+//! (zero host-side ext4 mount or `e2fsprogs` parser), bridges `kata-toolhost`
+//! FIFOs on `AgentToolhost` stages, and enforces cooperative L7 `egress_allow`
+//! rules over vsock port `5002`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kata_firecracker_protocol::{
+    FIRECRACKER_CERTIFICATE_VERSION, FIRECRACKER_GUEST_CID, FIRECRACKER_PROTOCOL_VERSION,
+    FirecrackerMeasuredBasis, FirecrackerVmPlan, GuestVsockFrame, HostVsockFrame,
+    MAX_WORK_CHUNK_BYTES, VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST,
+    VmCaptureSpec, VmProviderCertificate, VmProviderFrame, VmProviderHello, VmStageMode,
+    VmSupervisorFrame, read_frame, write_frame,
+};
+use sha2::{Digest as _, Sha256};
+
+const PROVIDER_NAME: &str = "firecracker";
+const O_NOFOLLOW: i32 = 0x20000;
+
+fn main() -> ExitCode {
+    let basis = match parse_measured_basis_argv() {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("kata-provider-firecracker: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut stdout = io::stdout().lock();
+    let hello = VmProviderFrame::Hello(VmProviderHello {
+        protocol_version: FIRECRACKER_PROTOCOL_VERSION,
+        certificate_version: FIRECRACKER_CERTIFICATE_VERSION,
+        certificate: VmProviderCertificate {
+            provider: PROVIDER_NAME.to_owned(),
+            measured_basis: basis.clone(),
+        },
+    });
+    if let Err(err) = write_frame(&mut stdout, &hello) {
+        eprintln!("kata-provider-firecracker: write Hello failed: {err}");
+        return ExitCode::from(1);
+    }
+    drop(stdout);
+
+    let mut stdin = io::stdin().lock();
+    let assign_frame = match read_frame::<_, VmSupervisorFrame>(&mut stdin) {
+        Ok(frame) => frame,
+        Err(err) => {
+            eprintln!("kata-provider-firecracker: read Assign failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(stdin);
+
+    let VmSupervisorFrame::Assign {
+        protocol_version,
+        assignment_id,
+        plan,
+        capture,
+        lease_until_boottime_ns,
+    } = assign_frame
+    else {
+        eprintln!("kata-provider-firecracker: first supervisor frame must be Assign");
+        return ExitCode::from(1);
+    };
+
+    if protocol_version != FIRECRACKER_PROTOCOL_VERSION {
+        let _ = send_provider_frame(&VmProviderFrame::Refused {
+            assignment_id,
+            code: "protocol_version_mismatch".to_owned(),
+            reason: format!(
+                "expected protocol {FIRECRACKER_PROTOCOL_VERSION}, got {protocol_version}"
+            ),
+        });
+        return ExitCode::SUCCESS;
+    }
+
+    match execute_assignment(
+        &assignment_id,
+        &basis,
+        &plan,
+        &capture,
+        lease_until_boottime_ns,
+    ) {
+        Ok(completed) => {
+            let _ = send_provider_frame(&completed);
+            ExitCode::SUCCESS
+        }
+        Err(Refusal { code, reason }) => {
+            let _ = send_provider_frame(&VmProviderFrame::Refused {
+                assignment_id,
+                code,
+                reason,
+            });
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+struct Refusal {
+    code: String,
+    reason: String,
+}
+
+impl Refusal {
+    fn new(code: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+fn send_provider_frame(frame: &VmProviderFrame) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    write_frame(&mut stdout, frame).map_err(|e| format!("write provider frame: {e}"))
+}
+
+fn parse_measured_basis_argv() -> Result<FirecrackerMeasuredBasis, String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--measured-basis" {
+            let json = args
+                .next()
+                .ok_or_else(|| "--measured-basis requires a JSON argument".to_owned())?;
+            return serde_json::from_str::<FirecrackerMeasuredBasis>(&json)
+                .map_err(|e| format!("parse --measured-basis JSON: {e}"));
+        }
+    }
+    Err("missing required `--measured-basis <json>` argument".to_owned())
+}
+
+fn validate_abs_clean(label: &str, raw: &str) -> Result<PathBuf, Refusal> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(Refusal::new(
+            "plan_refused",
+            format!("{label} must be an absolute path: `{raw}`"),
+        ));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(Refusal::new(
+                "plan_refused",
+                format!("{label} must not contain `..`: `{raw}`"),
+            ));
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+fn sha256_file(path: &Path) -> Result<String, Refusal> {
+    let mut f = File::open(path).map_err(|e| {
+        Refusal::new(
+            "artifact_unreadable",
+            format!("open `{}` for sha256: {e}", path.display()),
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| {
+            Refusal::new(
+                "artifact_unreadable",
+                format!("read `{}` for sha256: {e}", path.display()),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn current_boottime_ns() -> u64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+fn execute_assignment(
+    assignment_id: &str,
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+    capture: &VmCaptureSpec,
+    initial_lease_ns: Option<u64>,
+) -> Result<VmProviderFrame, Refusal> {
+    if &plan.measured_basis != basis {
+        return Err(Refusal::new(
+            "measured_basis_mismatch",
+            "plan measured_basis disagrees with provider certificate basis",
+        ));
+    }
+    if plan.vcpu_count == 0 || plan.mem_size_mib < 64 {
+        return Err(Refusal::new(
+            "plan_refused",
+            format!(
+                "invalid VM dimensions vcpu_count={} mem_size_mib={}",
+                plan.vcpu_count, plan.mem_size_mib
+            ),
+        ));
+    }
+
+    // Check lease before spawning anything.
+    if let Some(deadline) = initial_lease_ns
+        && current_boottime_ns() >= deadline
+    {
+        return Err(Refusal::new(
+            "lease_expired",
+            "CLOCK_BOOTTIME already past assignment lease deadline before VM start",
+        ));
+    }
+
+    let state_root = validate_abs_clean("state_root", &plan.state_root)?;
+    let work_dir = validate_abs_clean("work_dir", &plan.work_dir)?;
+    let env_cache_dir = validate_abs_clean("env_cache_dir", &plan.env_cache_dir)?;
+    let spool_dir = validate_abs_clean("spool_dir", &capture.spool_dir)?;
+    let guest_init_path = validate_abs_clean("guest_init_path", &plan.guest_init_path)?;
+
+    // Re-verify pinned binary & kernel digests right before launch (fail closed).
+    verify_artifact_digest(
+        "firecracker",
+        Path::new(&basis.firecracker.store_path),
+        &basis.firecracker.sha256,
+    )?;
+    verify_artifact_digest(
+        "mkfs_erofs",
+        Path::new(&basis.mkfs_erofs.store_path),
+        &basis.mkfs_erofs.sha256,
+    )?;
+    verify_artifact_digest(
+        "kernel",
+        Path::new(&basis.kernel.store_path),
+        &basis.kernel.sha256,
+    )?;
+    verify_artifact_digest("guest_init", &guest_init_path, &basis.guest_init_sha256)?;
+    let got_boot_sha = sha256_bytes(plan.boot_args.as_bytes());
+    if got_boot_sha != basis.boot_args_sha256 {
+        return Err(Refusal::new(
+            "boot_args_mismatch",
+            format!(
+                "plan boot_args sha256 `{got_boot_sha}` != measured `{}`",
+                basis.boot_args_sha256
+            ),
+        ));
+    }
+
+    if let Some(ref cg_parent) = plan.cgroup_parent {
+        let cg_path = validate_abs_clean("cgroup_parent", cg_parent)?;
+        if !cg_path.is_dir() {
+            return Err(Refusal::new(
+                "cgroup_parent_missing",
+                format!("cgroup_parent `{}` does not exist", cg_path.display()),
+            ));
+        }
+    }
+
+    fs::create_dir_all(&state_root)
+        .map_err(|e| Refusal::new("state_root_io", format!("create state_root: {e}")))?;
+    fs::create_dir_all(&env_cache_dir)
+        .map_err(|e| Refusal::new("env_cache_io", format!("create env_cache_dir: {e}")))?;
+
+    // Build or reuse cached read-only EROFS Nix closure image.
+    let erofs_path = ensure_erofs_image(plan, basis, &env_cache_dir, &guest_init_path)?;
+
+    // Bind Firecracker's host-side AF_UNIX vsock listeners BEFORE launching VMM.
+    let vsock_base = state_root.join("v.sock");
+    let ctrl_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_CONTROL));
+    let _ = fs::remove_file(&vsock_base);
+    let _ = fs::remove_file(&ctrl_sock_path);
+    let ctrl_listener = UnixListener::bind(&ctrl_sock_path).map_err(|e| {
+        Refusal::new(
+            "vsock_bind_failed",
+            format!("bind control vsock `{}`: {e}", ctrl_sock_path.display()),
+        )
+    })?;
+
+    // Optional toolhost FIFO bridge listener (port 5001).
+    let toolhost_stop = Arc::new(AtomicBool::new(false));
+    let toolhost_thread = match &plan.mode {
+        VmStageMode::AgentToolhost {
+            stdin_fifo,
+            stdout_fifo,
+            stderr_fifo,
+            ..
+        } => {
+            let in_fifo = validate_abs_clean("stdin_fifo", stdin_fifo)?;
+            let out_fifo = validate_abs_clean("stdout_fifo", stdout_fifo)?;
+            let _err_fifo = validate_abs_clean("stderr_fifo", stderr_fifo)?;
+            let th_sock_path =
+                PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_TOOLHOST));
+            let _ = fs::remove_file(&th_sock_path);
+            let th_listener = UnixListener::bind(&th_sock_path).map_err(|e| {
+                Refusal::new(
+                    "vsock_bind_failed",
+                    format!("bind toolhost vsock `{}`: {e}", th_sock_path.display()),
+                )
+            })?;
+            Some(spawn_toolhost_bridge(th_listener, in_fifo, out_fifo))
+        }
+        VmStageMode::Shell { .. } => None,
+    };
+
+    // Optional L7 HTTP/HTTPS CONNECT egress allowlist proxy listener (port 5002).
+    let egress_stop = Arc::new(AtomicBool::new(false));
+    let egress_enabled = !plan.egress_allow.is_empty();
+    if egress_enabled {
+        let eg_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_EGRESS));
+        let _ = fs::remove_file(&eg_sock_path);
+        let eg_listener = UnixListener::bind(&eg_sock_path).map_err(|e| {
+            Refusal::new(
+                "vsock_bind_failed",
+                format!("bind egress vsock `{}`: {e}", eg_sock_path.display()),
+            )
+        })?;
+        let allowed: BTreeSet<String> = plan
+            .egress_allow
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        spawn_l7_egress_proxy(eg_listener, allowed, Arc::clone(&egress_stop));
+    }
+
+    // Write single-shot Firecracker `--no-api --config-file <vm.json>` (ZERO virtio-net!).
+    let vm_json_path = state_root.join("vm.json");
+    let vm_log_path = state_root.join("firecracker.log");
+    let vm_cfg = build_firecracker_vm_json(plan, basis, &erofs_path, &vsock_base);
+    fs::write(&vm_json_path, vm_cfg)
+        .map_err(|e| Refusal::new("vm_config_io", format!("write vm.json: {e}")))?;
+
+    let serial_log = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(state_root.join("serial.log"))
+        .map_err(|e| Refusal::new("serial_log_io", format!("open serial.log: {e}")))?;
+    let serial_err = serial_log
+        .try_clone()
+        .map_err(|e| Refusal::new("serial_log_io", format!("clone serial.log: {e}")))?;
+    let _ = File::create(&vm_log_path);
+
+    let child = Command::new(&basis.firecracker.store_path)
+        .args([
+            "--no-api",
+            "--id",
+            &plan.vm_id,
+            "--config-file",
+            vm_json_path.to_str().unwrap_or_default(),
+            "--log-path",
+            vm_log_path.to_str().unwrap_or_default(),
+            "--level",
+            "Warning",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(serial_log))
+        .stderr(Stdio::from(serial_err))
+        .spawn()
+        .map_err(|e| Refusal::new("vmm_spawn_failed", format!("spawn firecracker: {e}")))?;
+
+    let vmm_pid = child.id();
+    let vmm_handle = Arc::new(Mutex::new(Some(child)));
+
+    // Place VMM inside kata's owned cgroup_parent if requested (so cgroup.kill reaps VMM + vCPUs).
+    if let Some(ref cg_parent) = plan.cgroup_parent {
+        let procs_path = Path::new(cg_parent).join("cgroup.procs");
+        let _ = fs::write(&procs_path, format!("{vmm_pid}\n"));
+    }
+
+    // Announce Accepted with real VMM PID so crash/kill proofs can observe it.
+    send_provider_frame(&VmProviderFrame::Accepted {
+        assignment_id: assignment_id.to_owned(),
+        vmm_pid,
+    })
+    .map_err(|e| Refusal::new("protocol_io", e))?;
+
+    // Background stdin watcher for LeaseUntil renewals and supervisor EOF cancel.
+    let lease_deadline_ns = Arc::new(AtomicU64::new(initial_lease_ns.unwrap_or(0)));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    spawn_stdin_lease_watcher(
+        Arc::clone(&lease_deadline_ns),
+        Arc::clone(&cancel_flag),
+        Arc::clone(&vmm_handle),
+    );
+    if initial_lease_ns.is_some() {
+        spawn_lease_enforcer(
+            Arc::clone(&lease_deadline_ns),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&vmm_handle),
+        );
+    }
+
+    // Accept guest PID 1 control connection on `<state_root>/v.sock_5000`.
+    let mut ctrl_stream =
+        accept_with_timeout(&ctrl_listener, Duration::from_secs(15), &cancel_flag).map_err(
+            |e| {
+                kill_vmm(&vmm_handle);
+                Refusal::new("guest_boot_timeout", e)
+            },
+        )?;
+
+    // 1. Handshake Ready -> Configure -> Configured
+    match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+        Ok(GuestVsockFrame::Ready { .. }) => {}
+        other => {
+            kill_vmm(&vmm_handle);
+            return Err(Refusal::new(
+                "guest_handshake_failed",
+                format!("expected GuestVsockFrame::Ready, got {other:?}"),
+            ));
+        }
+    }
+    write_frame(
+        &mut ctrl_stream,
+        &HostVsockFrame::Configure {
+            work_tmpfs_mib: plan.work_tmpfs_mib.max(16),
+            egress_enabled,
+        },
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("guest_io", format!("send Configure: {e}"))
+    })?;
+    match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+        Ok(GuestVsockFrame::Configured) => {}
+        other => {
+            kill_vmm(&vmm_handle);
+            return Err(Refusal::new(
+                "guest_configure_failed",
+                format!("expected Configured, got {other:?}"),
+            ));
+        }
+    }
+
+    // 2. Upload host `/work` directory tree into guest `/work` tmpfs over vsock.
+    if work_dir.is_dir() {
+        upload_work_dir(&mut ctrl_stream, &work_dir, &work_dir).map_err(|e| {
+            kill_vmm(&vmm_handle);
+            Refusal::new("work_upload_failed", e)
+        })?;
+    }
+
+    // 3. Open capture spool files (O_CREAT | O_EXCL | O_NOFOLLOW) for Shell mode.
+    let (mut stdout_file, mut stderr_file) = match &plan.mode {
+        VmStageMode::Shell { .. } => {
+            let out = open_spool_exclusive(&spool_dir.join("stdout"))?;
+            let err = open_spool_exclusive(&spool_dir.join("stderr"))?;
+            (Some(out), Some(err))
+        }
+        VmStageMode::AgentToolhost { .. } => (None, None),
+    };
+
+    // 4. Send RunShell or RunToolhost.
+    let path_env = build_guest_path(&plan.path_prepend);
+    match &plan.mode {
+        VmStageMode::Shell { argv, env, cwd } => {
+            let mut merged_env = env.clone();
+            if !merged_env.iter().any(|(k, _)| k == "PATH") {
+                merged_env.push(("PATH".to_owned(), path_env));
+            }
+            write_frame(
+                &mut ctrl_stream,
+                &HostVsockFrame::RunShell {
+                    argv: argv.clone(),
+                    env: merged_env,
+                    cwd: cwd.clone(),
+                    capture_limit_bytes: capture.limit_bytes,
+                },
+            )
+            .map_err(|e| {
+                kill_vmm(&vmm_handle);
+                Refusal::new("guest_io", format!("send RunShell: {e}"))
+            })?;
+        }
+        VmStageMode::AgentToolhost { env, cwd, .. } => {
+            let mut merged_env = env.clone();
+            if !merged_env.iter().any(|(k, _)| k == "PATH") {
+                merged_env.push(("PATH".to_owned(), path_env));
+            }
+            write_frame(
+                &mut ctrl_stream,
+                &HostVsockFrame::RunToolhost {
+                    env: merged_env,
+                    cwd: cwd.clone(),
+                },
+            )
+            .map_err(|e| {
+                kill_vmm(&vmm_handle);
+                Refusal::new("guest_io", format!("send RunToolhost: {e}"))
+            })?;
+        }
+    }
+
+    // 5. Pump capture frames until StageExited.
+    let mut stdout_bytes = 0u64;
+    let mut stderr_bytes = 0u64;
+    let (exit_code, signal, capture_exceeded) = loop {
+        match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+            Ok(GuestVsockFrame::Stdout { bytes }) => {
+                if let Some(ref mut f) = stdout_file {
+                    f.write_all(&bytes).map_err(|e| {
+                        Refusal::new("spool_io", format!("write stdout spool: {e}"))
+                    })?;
+                    stdout_bytes = stdout_bytes.saturating_add(bytes.len() as u64);
+                }
+            }
+            Ok(GuestVsockFrame::Stderr { bytes }) => {
+                if let Some(ref mut f) = stderr_file {
+                    f.write_all(&bytes).map_err(|e| {
+                        Refusal::new("spool_io", format!("write stderr spool: {e}"))
+                    })?;
+                    stderr_bytes = stderr_bytes.saturating_add(bytes.len() as u64);
+                } else {
+                    let _ = io::stderr().write_all(&bytes);
+                }
+            }
+            Ok(GuestVsockFrame::StageExited {
+                exit_code,
+                signal,
+                capture_exceeded,
+            }) => break (exit_code, signal, capture_exceeded),
+            Ok(GuestVsockFrame::Error { message }) => {
+                kill_vmm(&vmm_handle);
+                return Err(Refusal::new("guest_stage_error", message));
+            }
+            other => {
+                kill_vmm(&vmm_handle);
+                return Err(Refusal::new(
+                    "guest_protocol_error",
+                    format!("unexpected guest frame during stage: {other:?}"),
+                ));
+            }
+        }
+    };
+
+    // 6. Receive post-run `/work` delta over vsock into a staged directory,
+    //    validating paths, symlinks, entry count, and byte budget BEFORE replacing work_dir.
+    let staged_work = state_root.join("work-out-stage");
+    let _ = fs::remove_dir_all(&staged_work);
+    fs::create_dir_all(&staged_work)
+        .map_err(|e| Refusal::new("work_stage_io", format!("create work-out-stage: {e}")))?;
+
+    let (work_files_synced, work_bytes_synced) = receive_work_delta(
+        &mut ctrl_stream,
+        &staged_work,
+        plan.work_max_bytes,
+        plan.work_max_entries,
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("work_delta_refused", e)
+    })?;
+
+    // Sync validated staged tree into host `work_dir` (cleanly reflecting deletions too!).
+    replace_directory_contents(&work_dir, &staged_work)
+        .map_err(|e| Refusal::new("work_sync_io", format!("apply staged /work delta: {e}")))?;
+
+    // 7. AckShutdown -> guest reboots -> Firecracker exits cleanly (code 0).
+    let _ = write_frame(&mut ctrl_stream, &HostVsockFrame::AckShutdown);
+    drop(ctrl_stream);
+
+    egress_stop.store(true, Ordering::SeqCst);
+    toolhost_stop.store(true, Ordering::SeqCst);
+    cancel_flag.store(true, Ordering::SeqCst);
+    if let Some(handle) = toolhost_thread {
+        let _ = handle.join();
+    }
+
+    wait_or_kill_vmm(&vmm_handle, Duration::from_secs(5));
+
+    Ok(VmProviderFrame::Completed {
+        assignment_id: assignment_id.to_owned(),
+        exit_code,
+        signal,
+        stdout_bytes,
+        stderr_bytes,
+        capture_exceeded,
+        work_files_synced,
+        work_bytes_synced,
+    })
+}
+
+fn verify_artifact_digest(name: &str, path: &Path, expected_sha256: &str) -> Result<(), Refusal> {
+    let actual = sha256_file(path)?;
+    if actual != expected_sha256 {
+        return Err(Refusal::new(
+            "pinned_artifact_mismatch",
+            format!(
+                "{name} at `{}` has sha256 `{actual}`, expected `{expected_sha256}`",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_guest_path(path_prepend: &[String]) -> String {
+    let mut parts: Vec<&str> = path_prepend.iter().map(String::as_str).collect();
+    parts.push("/bin");
+    parts.push("/usr/bin");
+    parts.join(":")
+}
+
+fn build_firecracker_vm_json(
+    plan: &FirecrackerVmPlan,
+    basis: &FirecrackerMeasuredBasis,
+    erofs_path: &Path,
+    vsock_base: &Path,
+) -> String {
+    let mut machine = serde_json::json!({
+        "vcpu_count": plan.vcpu_count,
+        "mem_size_mib": plan.mem_size_mib,
+    });
+    if let Some(ref tmpl) = basis.cpu_template {
+        machine["cpu_template"] = serde_json::json!(tmpl);
+    }
+    // Note: ZERO `network-interfaces` key — hardware-level zero-NIC invariant (ADR 0006 §4).
+    let cfg = serde_json::json!({
+        "boot-source": {
+            "kernel_image_path": basis.kernel.store_path,
+            "boot_args": plan.boot_args,
+        },
+        "drives": [
+            {
+                "drive_id": "rootfs",
+                "path_on_host": erofs_path.to_string_lossy(),
+                "is_root_device": true,
+                "is_read_only": true,
+            }
+        ],
+        "machine-config": machine,
+        "vsock": {
+            "guest_cid": FIRECRACKER_GUEST_CID,
+            "uds_path": vsock_base.to_string_lossy(),
+        }
+    });
+    serde_json::to_string_pretty(&cfg).expect("serialize firecracker vm.json")
+}
+
+/// Build and cache a deterministic read-only EROFS rootfs image containing the
+/// declared `/nix/store/...` closure, `/.kata/kata-vm-init`, optional
+/// `/.kata/kata-toolhost`, `/bin/sh` + `/bin/busybox` (when present in closure),
+/// and empty mountpoints (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`, `/work`).
+fn ensure_erofs_image(
+    plan: &FirecrackerVmPlan,
+    basis: &FirecrackerMeasuredBasis,
+    cache_dir: &Path,
+    guest_init_path: &Path,
+) -> Result<PathBuf, Refusal> {
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(plan.environment_id.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(basis.guest_init_sha256.as_bytes());
+    key_hasher.update(b"\0");
+    if let Some(ref th) = plan.toolhost_path {
+        let th_sha = sha256_file(Path::new(th))?;
+        key_hasher.update(th_sha.as_bytes());
+    }
+    key_hasher.update(b"\0");
+    for sp in &plan.closure_store_paths {
+        key_hasher.update(sp.as_bytes());
+        key_hasher.update(b"\0");
+    }
+    let cache_key = hex::encode(key_hasher.finalize());
+    let final_path = cache_dir.join(format!("{}.erofs", &cache_key[..32]));
+    if final_path.is_file() {
+        return Ok(final_path);
+    }
+
+    let stage_dir = cache_dir.join(format!(
+        ".stage-{}-{}",
+        &cache_key[..16],
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&stage_dir);
+    for sub in [
+        "proc",
+        "sys",
+        "dev/pts",
+        "tmp",
+        "work",
+        "bin",
+        "etc",
+        ".kata",
+        "nix/store",
+    ] {
+        fs::create_dir_all(stage_dir.join(sub))
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("mkdir {sub}: {e}")))?;
+    }
+
+    // Install guest PID 1 (`/.kata/kata-vm-init`).
+    let dst_init = stage_dir.join(".kata/kata-vm-init");
+    fs::copy(guest_init_path, &dst_init)
+        .map_err(|e| Refusal::new("erofs_stage_io", format!("copy kata-vm-init: {e}")))?;
+    fs::set_permissions(&dst_init, fs::Permissions::from_mode(0o755))
+        .map_err(|e| Refusal::new("erofs_stage_io", format!("chmod kata-vm-init: {e}")))?;
+
+    // Optional untouched static musl `/.kata/kata-toolhost`.
+    if let Some(ref th) = plan.toolhost_path {
+        let dst_th = stage_dir.join(".kata/kata-toolhost");
+        fs::copy(th, &dst_th)
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("copy kata-toolhost: {e}")))?;
+        fs::set_permissions(&dst_th, fs::Permissions::from_mode(0o755))
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("chmod kata-toolhost: {e}")))?;
+    }
+
+    // Populate declared Nix closure paths into `/nix/store/<basename>`.
+    let mut busybox_guest_path: Option<String> = None;
+    for sp in &plan.closure_store_paths {
+        let src = validate_abs_clean("closure_store_path", sp)?;
+        let Some(rel) = sp.strip_prefix('/') else {
+            continue;
+        };
+        let dst = stage_dir.join(rel);
+        copy_tree_preserving_links(&src, &dst)
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("copy closure `{sp}`: {e}")))?;
+        if busybox_guest_path.is_none() && src.join("bin/busybox").is_file() {
+            busybox_guest_path = Some(format!("{sp}/bin/busybox"));
+        }
+    }
+
+    // Wire `/bin/busybox` and `/bin/sh` symlinks into the closure's busybox if present.
+    if let Some(bb) = busybox_guest_path {
+        let _ = symlink(&bb, stage_dir.join("bin/busybox"));
+        let _ = symlink(&bb, stage_dir.join("bin/sh"));
+    }
+
+    // Minimal `/etc/passwd`, `/etc/group`, `/etc/hosts` for guest tools.
+    let _ = fs::write(
+        stage_dir.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n",
+    );
+    let _ = fs::write(stage_dir.join("etc/group"), "root:x:0:\nnogroup:x:65534:\n");
+    let _ = fs::write(
+        stage_dir.join("etc/hosts"),
+        "127.0.0.1 localhost\n::1 localhost\n",
+    );
+
+    let tmp_img = cache_dir.join(format!(
+        ".{}-{}.erofs.tmp",
+        &cache_key[..16],
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_img);
+    let out = Command::new(&basis.mkfs_erofs.store_path)
+        .args(["-T", "0", "--quiet"])
+        .arg(&tmp_img)
+        .arg(&stage_dir)
+        .output()
+        .map_err(|e| Refusal::new("mkfs_erofs_failed", format!("spawn mkfs.erofs: {e}")))?;
+    let _ = fs::remove_dir_all(&stage_dir);
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_img);
+        return Err(Refusal::new(
+            "mkfs_erofs_failed",
+            format!(
+                "mkfs.erofs exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        ));
+    }
+
+    fs::rename(&tmp_img, &final_path)
+        .map_err(|e| Refusal::new("erofs_cache_io", format!("rename erofs image: {e}")))?;
+    Ok(final_path)
+}
+
+fn copy_tree_preserving_links(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let target = fs::read_link(src)?;
+        let _ = fs::remove_file(dst);
+        symlink(target, dst)?;
+        return Ok(());
+    }
+    if meta.file_type().is_file() {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(src, dst)?;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o777));
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree_preserving_links(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn open_spool_exclusive(path: &Path) -> Result<File, Refusal> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            Refusal::new(
+                "spool_open_refused",
+                format!("open spool `{}` O_EXCL|O_NOFOLLOW: {e}", path.display()),
+            )
+        })
+}
+
+fn accept_with_timeout(
+    listener: &UnixListener,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<UnixStream, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking on vsock listener: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled while awaiting guest Ready".to_owned());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for guest kata-vm-init vsock connect".to_owned());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("accept vsock control stream: {e}")),
+        }
+    }
+}
+
+fn upload_work_dir(stream: &mut UnixStream, root: &Path, dir: &Path) -> Result<(), String> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("read_dir {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .collect();
+    children.sort();
+    for path in children {
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| format!("strip_prefix: {e}"))?
+            .to_string_lossy()
+            .to_string();
+        if meta.file_type().is_dir() {
+            write_frame(stream, &HostVsockFrame::WorkDir { path: rel })
+                .map_err(|e| format!("write WorkDir: {e}"))?;
+            upload_work_dir(stream, root, &path)?;
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)
+                .map_err(|e| format!("readlink: {e}"))?
+                .to_string_lossy()
+                .to_string();
+            write_frame(stream, &HostVsockFrame::WorkSymlink { path: rel, target })
+                .map_err(|e| format!("write WorkSymlink: {e}"))?;
+        } else if meta.file_type().is_file() {
+            let size = meta.len();
+            let mode = meta.mode() & 0o777;
+            write_frame(
+                stream,
+                &HostVsockFrame::WorkFileBegin {
+                    path: rel,
+                    mode,
+                    size,
+                },
+            )
+            .map_err(|e| format!("write WorkFileBegin: {e}"))?;
+            if size > 0 {
+                let mut f =
+                    File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+                let mut buf = vec![0u8; MAX_WORK_CHUNK_BYTES];
+                loop {
+                    let n = f
+                        .read(&mut buf)
+                        .map_err(|e| format!("read {}: {e}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    write_frame(
+                        stream,
+                        &HostVsockFrame::WorkFileChunk {
+                            bytes: buf[..n].to_vec(),
+                        },
+                    )
+                    .map_err(|e| format!("write WorkFileChunk: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate a guest-supplied relative path under `stage_root`.
+/// Refuses empty paths, absolute paths, `..`, `.`, and null bytes.
+fn validate_guest_work_rel_path(stage_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(format!("invalid guest /work relative path `{rel}`"));
+    }
+    let mut out = stage_root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                out.push(seg);
+                depth += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "guest /work path `{rel}` contains forbidden component"
+                ));
+            }
+        }
+    }
+    if depth == 0 {
+        return Err(format!("guest /work path `{rel}` resolved to root"));
+    }
+    Ok(out)
+}
+
+/// Strictly validate a guest-supplied symlink target stays within `/work`
+/// (rejects absolute targets and targets that escape above `/work`).
+fn validate_guest_symlink_target(rel_link: &str, target: &str) -> Result<(), String> {
+    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+        return Err(format!(
+            "refusing guest symlink `{rel_link}` -> `{target}` (absolute or empty target)"
+        ));
+    }
+    let mut depth: isize = Path::new(rel_link)
+        .parent()
+        .map_or(0, |p| p.components().count().cast_signed());
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "refusing escaping guest symlink `{rel_link}` -> `{target}`"
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "refusing absolute guest symlink `{rel_link}` -> `{target}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn receive_work_delta(
+    stream: &mut UnixStream,
+    stage_root: &Path,
+    max_bytes: u64,
+    max_entries: u64,
+) -> Result<(u64, u64), String> {
+    let mut entries = 0u64;
+    let mut bytes_total = 0u64;
+    let mut active_file: Option<(File, u64, u64)> = None;
+
+    loop {
+        let frame: GuestVsockFrame =
+            read_frame(stream).map_err(|e| format!("read work delta frame: {e}"))?;
+        match frame {
+            GuestVsockFrame::WorkDeltaDir { path } => {
+                if active_file.is_some() {
+                    return Err("WorkDeltaDir arrived mid-file".to_owned());
+                }
+                entries = entries.saturating_add(1);
+                if max_entries > 0 && entries > max_entries {
+                    return Err(format!(
+                        "guest /work entries {entries} exceeded limit {max_entries}"
+                    ));
+                }
+                let full = validate_guest_work_rel_path(stage_root, &path)?;
+                fs::create_dir_all(&full).map_err(|e| format!("mkdir {}: {e}", full.display()))?;
+            }
+            GuestVsockFrame::WorkDeltaFileBegin { path, mode, size } => {
+                if active_file.is_some() {
+                    return Err("WorkDeltaFileBegin arrived mid-file".to_owned());
+                }
+                entries = entries.saturating_add(1);
+                if max_entries > 0 && entries > max_entries {
+                    return Err(format!(
+                        "guest /work entries {entries} exceeded limit {max_entries}"
+                    ));
+                }
+                bytes_total = bytes_total.saturating_add(size);
+                if max_bytes > 0 && bytes_total > max_bytes {
+                    return Err(format!(
+                        "guest /work bytes {bytes_total} exceeded limit {max_bytes}"
+                    ));
+                }
+                let full = validate_guest_work_rel_path(stage_root, &path)?;
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).map_err(|e| format!("mkdir parent: {e}"))?;
+                }
+                let f = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .custom_flags(O_NOFOLLOW)
+                    .open(&full)
+                    .map_err(|e| format!("create staged file `{}`: {e}", full.display()))?;
+                let _ = fs::set_permissions(&full, fs::Permissions::from_mode(mode & 0o777));
+                if size > 0 {
+                    active_file = Some((f, size, 0));
+                }
+            }
+            GuestVsockFrame::WorkDeltaFileChunk { bytes } => {
+                let Some((mut f, expected, mut written)) = active_file.take() else {
+                    return Err("WorkDeltaFileChunk without WorkDeltaFileBegin".to_owned());
+                };
+                f.write_all(&bytes)
+                    .map_err(|e| format!("write staged delta chunk: {e}"))?;
+                written = written.saturating_add(bytes.len() as u64);
+                if written > expected {
+                    return Err(format!(
+                        "guest /work file chunk overflow: {written} > {expected}"
+                    ));
+                }
+                if written < expected {
+                    active_file = Some((f, expected, written));
+                }
+            }
+            GuestVsockFrame::WorkDeltaSymlink { path, target } => {
+                if active_file.is_some() {
+                    return Err("WorkDeltaSymlink arrived mid-file".to_owned());
+                }
+                entries = entries.saturating_add(1);
+                if max_entries > 0 && entries > max_entries {
+                    return Err(format!(
+                        "guest /work entries {entries} exceeded limit {max_entries}"
+                    ));
+                }
+                let full = validate_guest_work_rel_path(stage_root, &path)?;
+                validate_guest_symlink_target(&path, &target)?;
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).map_err(|e| format!("mkdir parent: {e}"))?;
+                }
+                symlink(&target, &full).map_err(|e| format!("create staged symlink: {e}"))?;
+            }
+            GuestVsockFrame::WorkDeltaDone { .. } => {
+                if active_file.is_some() {
+                    return Err("incomplete guest /work file at WorkDeltaDone".to_owned());
+                }
+                return Ok((entries, bytes_total));
+            }
+            other => {
+                return Err(format!("unexpected frame during work delta: {other:?}"));
+            }
+        }
+    }
+}
+
+fn replace_directory_contents(dst: &Path, staged: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let p = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&p)?;
+        } else {
+            fs::remove_file(&p)?;
+        }
+    }
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if fs::rename(&from, &to).is_err() {
+            copy_tree_preserving_links(&from, &to)?;
+        }
+    }
+    let _ = fs::remove_dir_all(staged);
+    Ok(())
+}
+
+fn copy_userspace(mut src: impl Read, mut dst: impl Write) {
+    // Explicit userspace read/write loop rather than `std::io::copy`:
+    // on Linux, `std::io::copy` specializes UnixStream <-> FIFO into `splice(2)`,
+    // which holds the destination FIFO's `pipe->mutex` across a blocking socket
+    // read and deadlocks any concurrent FIFO reader (even with O_NONBLOCK).
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = dst.flush();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_toolhost_bridge(
+    listener: UnixListener,
+    stdin_fifo: PathBuf,
+    stdout_fifo: PathBuf,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let Ok((vsock, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(vsock_read) = vsock.try_clone() else {
+            return;
+        };
+        let vsock_write = vsock;
+
+        let _t_in = thread::spawn(move || {
+            if let Ok(fifo_in) = File::open(&stdin_fifo) {
+                copy_userspace(fifo_in, &vsock_write);
+                let _ = vsock_write.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        if let Ok(fifo_out) = OpenOptions::new().write(true).open(&stdout_fifo) {
+            copy_userspace(vsock_read, fifo_out);
+        }
+    })
+}
+
+/// Host-side L7 HTTP/HTTPS CONNECT allowlist proxy bound to Firecracker's
+/// vsock port `5002` (ADR 0006 §4). Refuses every target `host:port` not
+/// explicitly listed in `egress_allow` with `HTTP/1.1 403 Forbidden`.
+fn spawn_l7_egress_proxy(listener: UnixListener, allowed: BTreeSet<String>, stop: Arc<AtomicBool>) {
+    let _ = listener.set_nonblocking(true);
+    let allowed = Arc::new(allowed);
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let allow = Arc::clone(&allowed);
+                    thread::spawn(move || {
+                        let _ = handle_l7_proxy_conn(stream, &allow);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn handle_l7_proxy_conn(mut client: UnixStream, allowed: &BTreeSet<String>) -> io::Result<()> {
+    let mut reader = BufReader::new(client.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        headers.push(line);
+    }
+
+    let Some(parsed) = parse_l7_proxy_target(&request_line) else {
+        client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    };
+
+    if !allowed.contains(&parsed.authority_lower) {
+        let body = format!(
+            "kata microvm egress refused: `{}` is not in egress_allow\n",
+            parsed.authority_lower
+        );
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(resp.as_bytes())?;
+        client.flush()?;
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        return Ok(());
+    }
+
+    let Ok(mut upstream) = TcpStream::connect(&parsed.authority_lower) else {
+        client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        return Ok(());
+    };
+
+    if parsed.is_connect {
+        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        client.flush()?;
+    } else {
+        let forward_line = format!("{} {} {}\r\n", parsed.method, parsed.path, parsed.version);
+        upstream.write_all(forward_line.as_bytes())?;
+        for h in &headers {
+            if !h.to_ascii_lowercase().starts_with("proxy-connection:") {
+                upstream.write_all(h.as_bytes())?;
+            }
+        }
+        upstream.write_all(b"Connection: close\r\n\r\n")?;
+        upstream.flush()?;
+    }
+
+    let mut up_r = upstream.try_clone()?;
+    let mut cl_w = client.try_clone()?;
+    let t = thread::spawn(move || {
+        let _ = io::copy(&mut up_r, &mut cl_w);
+        let _ = cl_w.flush();
+        let _ = cl_w.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = io::copy(&mut reader, &mut upstream);
+    let _ = upstream.flush();
+    let _ = upstream.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedProxyTarget {
+    is_connect: bool,
+    method: String,
+    authority_lower: String,
+    path: String,
+    version: String,
+}
+
+fn parse_l7_proxy_target(request_line: &str) -> Option<ParsedProxyTarget> {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?;
+    let version = parts.next()?.to_owned();
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let authority_lower = target.to_ascii_lowercase();
+        let (host, port) = authority_lower.rsplit_once(':')?;
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return None;
+        }
+        return Some(ParsedProxyTarget {
+            is_connect: true,
+            method,
+            authority_lower,
+            path: String::new(),
+            version,
+        });
+    }
+    let rest = target.strip_prefix("http://")?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let authority_lower = if host_port.contains(':') {
+        host_port.to_ascii_lowercase()
+    } else {
+        format!("{}:80", host_port.to_ascii_lowercase())
+    };
+    let (host, port) = authority_lower.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(ParsedProxyTarget {
+        is_connect: false,
+        method,
+        authority_lower,
+        path: path.to_owned(),
+        version,
+    })
+}
+
+fn spawn_stdin_lease_watcher(
+    lease_deadline_ns: Arc<AtomicU64>,
+    cancel_flag: Arc<AtomicBool>,
+    vmm: Arc<Mutex<Option<Child>>>,
+) {
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        loop {
+            match read_frame::<_, VmSupervisorFrame>(&mut stdin) {
+                Ok(VmSupervisorFrame::LeaseUntil {
+                    lease_until_boottime_ns,
+                }) => {
+                    lease_deadline_ns.store(lease_until_boottime_ns, Ordering::SeqCst);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    kill_vmm(&vmm);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_lease_enforcer(
+    lease_deadline_ns: Arc<AtomicU64>,
+    cancel_flag: Arc<AtomicBool>,
+    vmm: Arc<Mutex<Option<Child>>>,
+) {
+    thread::spawn(move || {
+        while !cancel_flag.load(Ordering::SeqCst) {
+            let deadline = lease_deadline_ns.load(Ordering::SeqCst);
+            if deadline > 0 && current_boottime_ns() >= deadline {
+                cancel_flag.store(true, Ordering::SeqCst);
+                kill_vmm(&vmm);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
+fn kill_vmm(vmm: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut guard) = vmm.lock()
+        && let Some(ref mut child) = *guard
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn wait_or_kill_vmm(vmm: &Arc<Mutex<Option<Child>>>, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Ok(mut guard) = vmm.lock() {
+            let Some(ref mut child) = *guard else { return };
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l7_proxy_target_parser_handles_connect_and_http_and_refuses_malformed() {
+        assert_eq!(
+            parse_l7_proxy_target("CONNECT api.anthropic.com:443 HTTP/1.1\r\n"),
+            Some(ParsedProxyTarget {
+                is_connect: true,
+                method: "CONNECT".into(),
+                authority_lower: "api.anthropic.com:443".into(),
+                path: String::new(),
+                version: "HTTP/1.1".into(),
+            })
+        );
+        assert_eq!(
+            parse_l7_proxy_target("GET http://127.0.0.1:9999/health HTTP/1.1\r\n"),
+            Some(ParsedProxyTarget {
+                is_connect: false,
+                method: "GET".into(),
+                authority_lower: "127.0.0.1:9999".into(),
+                path: "/health".into(),
+                version: "HTTP/1.1".into(),
+            })
+        );
+        assert_eq!(
+            parse_l7_proxy_target("GET http://example.com/a HTTP/1.1\r\n")
+                .unwrap()
+                .authority_lower,
+            "example.com:80"
+        );
+        assert!(parse_l7_proxy_target("CONNECT no-port HTTP/1.1\r\n").is_none());
+        assert!(parse_l7_proxy_target("GET /relative HTTP/1.1\r\n").is_none());
+    }
+
+    #[test]
+    fn guest_work_path_and_symlink_validators_refuse_escapes() {
+        let root = Path::new("/tmp/stage");
+        assert!(validate_guest_work_rel_path(root, "src/main.rs").is_ok());
+        assert!(validate_guest_work_rel_path(root, "../escape").is_err());
+        assert!(validate_guest_work_rel_path(root, "/etc/passwd").is_err());
+        assert!(validate_guest_work_rel_path(root, "").is_err());
+
+        assert!(validate_guest_symlink_target("a/b", "../c").is_ok());
+        assert!(validate_guest_symlink_target("a/b", "../../escape").is_err());
+        assert!(validate_guest_symlink_target("a/b", "/etc/shadow").is_err());
+    }
+}

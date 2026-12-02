@@ -1,0 +1,20 @@
+[package]
+name = "kata-vm-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Minimal static musl guest PID 1 inside Firecracker microVMs (ADR 0006)."
+
+[[bin]]
+name = "kata-vm-init"
+path = "src/main.rs"
+
+[dependencies]
+kata-firecracker-protocol.workspace = true
+rustix = { workspace = true, features = ["fs", "mount", "process", "system"] }
+vsock.workspace = true
+
+[lints]
+workspace = true

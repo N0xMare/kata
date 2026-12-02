@@ -1,0 +1,22 @@
+[package]
+name = "kata-provider-firecracker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Hardware-isolated Firecracker microVM external execution provider (ADR 0006)."
+
+[[bin]]
+name = "kata-provider-firecracker"
+path = "src/main.rs"
+
+[dependencies]
+hex.workspace = true
+kata-firecracker-protocol.workspace = true
+rustix = { workspace = true, features = ["time"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

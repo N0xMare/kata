@@ -25,6 +25,12 @@ members = [
     # setup` provisions into the by-hash provider store it is run from,
     # together with the iproute2 `ip` the package declares by store path.
     "bin/kata-provider-youki",
+    # Hardware-isolated Firecracker microVM execution provider (ADR 0006).
+    "bin/kata-provider-firecracker",
+    # Static musl guest PID 1 inside Firecracker microVMs (ADR 0006): mounts
+    # kernel filesystems and tmpfs /work, streams /work deltas and stage stdio
+    # over virtio-vsock, and bridges kata-toolhost for agent turns.
+    "bin/kata-vm-init",
     # The OCI createContainer hooks — `loopback-up` and the
     # listener-fd handoff an `Egress` capsule's bundle carries. Like the
     # provider it runs BESIDE the container inside its network namespace, not
@@ -40,6 +46,8 @@ members = [
     # `share/kata/provider-source/toolhost/kata-toolhost` (`kataToolhost`).
     "bin/kata-toolhost",
     "crates/provider-protocol",
+    # Leaf wire protocol for kata-provider-firecracker and kata-vm-init (ADR 0006).
+    "crates/firecracker-protocol",
     # The worker <-> kata-toolhost wire: the frames an agent capsule's init
     # speaks. A leaf like the provider protocol, whose codec it reuses.
     "crates/toolhost-protocol",
@@ -132,6 +140,12 @@ default-members = [
     "bin/kata-effects",
     "bin/kata-worker",
     "bin/kata-provider-youki",
+    # Hardware-isolated Firecracker microVM execution provider (ADR 0006).
+    "bin/kata-provider-firecracker",
+    # Static musl guest PID 1 inside Firecracker microVMs (ADR 0006): mounts
+    # kernel filesystems and tmpfs /work, streams /work deltas and stage stdio
+    # over virtio-vsock, and bridges kata-toolhost for agent turns.
+    "bin/kata-vm-init",
     "bin/kata-oci-hook",
 ]
 
@@ -274,6 +288,7 @@ nanocode-code-mode-engine  = { path = "vendor/nanocode-code-mode-engine" }
 # are off so the wasm-only `ffi-sqlite-wasm-rs` backend stays out of the lock.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
 rustix = { version = "1", features = ["fs", "process"] }
+vsock = "0.5"
 dashmap = "6"
 
 # Observability
@@ -422,6 +437,7 @@ oci-spec = { version = "0.8", default-features = false, features = ["runtime"] }
 kata-types = { path = "crates/types" }
 kata-op-contract = { path = "crates/op-contract" }
 kata-provider-protocol = { path = "crates/provider-protocol" }
+kata-firecracker-protocol = { path = "crates/firecracker-protocol" }
 kata-toolhost-protocol = { path = "crates/toolhost-protocol" }
 kata-code-mode-host = { path = "crates/code-mode-host" }
 kata-eval-child = { path = "crates/eval-child" }

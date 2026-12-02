@@ -41,7 +41,7 @@ use crate::intake::{IntakeEntry, settle_open_attempt};
 use crate::protocol::{
     ControlHandshakeResponse, ControlRefusalCode, ControlToNodeFrame, ControlWelcome,
     ControlWelcomePayload, GatewaySliceGrant, HelloMode, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
-    NodeHelloPayload, NodeToControlFrame, SettledAttempt,
+    NodeHelloPayload, NodeIsolationClass, NodeToControlFrame, SettledAttempt,
 };
 
 /// Optional control-plane hook that mints a per-attempt credential-free
@@ -114,6 +114,8 @@ pub struct ConnectedNodeSession {
     pub node: AdmittedNode,
     /// Executor term digest attested in the node's signed `NodeHello`.
     pub executor_term_hex: String,
+    /// Isolation class attested in the node's signed `NodeHello` (`oci` or `microvm`).
+    pub isolation_class: NodeIsolationClass,
     /// Settled verdicts for any open attempts from the node's prior incarnation.
     pub settled_attempts: Vec<SettledAttempt>,
     /// Main-side transport implementing [`WorkerTransport`].
@@ -455,6 +457,7 @@ impl RemoteNodeSessionServer {
                 Ok(ConnectedNodeSession {
                     node,
                     executor_term_hex: hello.payload.executor_term_hex,
+                    isolation_class: hello.payload.isolation_class,
                     settled_attempts,
                     transport,
                 })
@@ -668,6 +671,8 @@ pub struct NodeSessionClientConfig {
     pub release: String,
     /// Node's executor term digest (hex).
     pub executor_term_hex: String,
+    /// Isolation class provided by this node (`oci` or `microvm`).
+    pub isolation_class: NodeIsolationClass,
     /// Whether host containment self-check passed with zero skips.
     pub containment_certified: bool,
     /// Whether the node confirmed its kata cgroup subtree empty before dialing.
@@ -740,6 +745,7 @@ impl RemoteNodeClient {
             incarnation: config.incarnation,
             release: config.release,
             executor_term_hex: config.executor_term_hex,
+            isolation_class: config.isolation_class,
             containment_certified: config.containment_certified,
             subtree_clean: config.subtree_clean,
             slots: config.slots,
