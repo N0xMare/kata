@@ -160,7 +160,7 @@ pub fn harness_identity() -> Result<serde_json::Value, String> {
 /// The nanocode commit kata builds against: the `rev` of the three nanocode
 /// dependencies in the workspace manifest, and the commit `Cargo.lock` must resolve
 /// every nanocode package to.
-pub const NANOCODE_REV: &str = "8ec3b215ed9280219956b4cea9edcd871fd541fb";
+pub const NANOCODE_REV: &str = "1c6b2cec969b2d224c32d494643df40d7326c22b";
 
 /// The blake3 of the Code Mode engine as kata runs it, as this build compiled
 /// it: every file under `vendor/nanocode-code-mode-engine`,

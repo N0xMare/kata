@@ -40,7 +40,7 @@ use quickjs_threads::{interpreters, process_cpu_ticks};
 kata_code_mode_host::interpreter_entry!();
 
 const LIMITS: CodeModeLimits = CodeModeLimits {
-    memory_bytes: 16 * MIB,
+    memory_bytes: 24 * MIB,
     thread_stack_bytes: 8 * MIB,
     cell_wall: Duration::from_secs(2),
     cell_emitted_bytes: MIB,
@@ -233,8 +233,8 @@ async fn run_answering(
 
 /// **A failed tool result whose text the heap cannot hold fails the cell with
 /// the engine's error and the memory report, and the next cell runs.** Under
-/// the 16 MiB heap a cell holds 12 MiB, calls a tool and catches its failure;
-/// the failure's text is a 6 MiB string, which the engine hands the cell's
+/// the 24 MiB heap a cell holds 16 MiB, calls a tool and catches its failure;
+/// the failure's text is an 8 MiB string, which the engine hands the cell's
 /// bootstrap (`Machine::deliver`'s `resolve`, a call the machine makes between
 /// two steps) and djs cannot allocate: the cell fails with `Script stopped: the
 /// cell ran out of memory.` and the memory report before it, as a heap hit
@@ -250,12 +250,12 @@ async fn a_failed_tool_result_past_the_heap_fails_the_cell_with_the_memory_repor
     let first = run(&mut host, 1, TRIVIAL).await;
     assert_eq!(first.error, None);
     let pid = the_interpreter();
-    let failure = serde_json::Value::String("x".repeat(6 * MIB)).to_string();
+    let failure = serde_json::Value::String("x".repeat(8 * MIB)).to_string();
 
     let cell = run_answering(
         &mut host,
         2,
-        "const keep = new Uint8Array(12 << 20).fill(1);
+        "const keep = new Uint8Array(16 << 20).fill(1);
          try { await tools.noop({}); } catch (error) { notify(`caught ${String(error).length}`); }",
         failure,
         false,

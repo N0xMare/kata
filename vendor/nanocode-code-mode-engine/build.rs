@@ -7,19 +7,30 @@ use std::{env, fs, path::PathBuf};
 #[path = "src/setup.rs"]
 mod setup;
 
+#[expect(
+    dead_code,
+    reason = "the build script only packs the image"
+)]
+#[path = "src/image.rs"]
+mod image;
+
 fn main() {
     for source in [
+        "src/image.rs",
         "src/setup.rs",
         "src/bootstrap.js",
         "src/code-tools.mjs",
         "src/code-values.mjs",
+        "src/web.js",
+        "src/node",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }
     let snapshot = setup::per_cell()
         .and_then(|builder| builder.build().map_err(|error| error.to_string()))
         .unwrap_or_else(|error| panic!("the Code Mode bootstrap snapshot did not build: {error}"));
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("code-mode.snap");
-    fs::write(&out, snapshot.to_bytes())
-        .unwrap_or_else(|error| panic!("{}: {error}", out.display()));
+    let packed = image::pack(&snapshot.to_bytes())
+        .unwrap_or_else(|error| panic!("the Code Mode bootstrap snapshot did not pack: {error}"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("code-mode.snap.deflate");
+    fs::write(&out, packed).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
 }

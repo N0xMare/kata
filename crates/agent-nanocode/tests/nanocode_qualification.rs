@@ -4168,13 +4168,16 @@ async fn a_transient_failure_past_the_attempt_budget_is_classed_transient() {
 /// least and at most, per kind, plus two seconds of slack for the mock and the
 /// turn's set-up: on the Responses kind the four waits before the
 /// [`WIRE_ATTEMPTS`]th attempt, nanocode's 1, 2, 4 and 8 s within 10%, each
-/// at most kata's cap (1.1 s × 2ⁿ); on the Messages kind nanocode's 0.5, 1, 2
-/// and 4 s, up to 25% over, and its 8 s wait after the last attempt, before
-/// the request kata refuses.
+/// at most kata's cap (1.1 s × 2ⁿ); on the Messages kind the four waits
+/// before the [`WIRE_ATTEMPTS`]th attempt — 0.5, 1, 2 and 4 s (up to 25%
+/// over) on HTTP 5xx (no dead wait after the final attempt because
+/// `error_answer` ends on budget), ~1.17, 2.34, 4.66 and 9.25 s under
+/// `patient_delay` on HTTP 429, or 0.5..4 s plus the 8 s wait after the last
+/// attempt on a mid-stream cut before the refused 6th request.
 fn budget_backoff(kind: Kind) -> std::ops::Range<Duration> {
     match kind {
         Kind::OpenAi => Duration::from_millis(13_500)..Duration::from_millis(18_500),
-        Kind::Anthropic => Duration::from_millis(15_500)..Duration::from_millis(21_400),
+        Kind::Anthropic => Duration::from_millis(7_500)..Duration::from_millis(21_400),
     }
 }
 

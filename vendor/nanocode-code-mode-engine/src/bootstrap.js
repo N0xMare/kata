@@ -1,4 +1,4 @@
-((createCodeTools, valueHelpers) => {
+((createCodeTools, valueHelpers, installWebGlobals) => {
   const { stringify, storeSnapshot, normalizeImage, normalizeAudio, generatedImageItems } = valueHelpers;
   const native = (name) => {
     const value = globalThis[name];
@@ -6,6 +6,7 @@
     return value;
   };
   const nativeTool = native("__nanocodeTool");
+  const nativeSyncTool = native("__nanocodeSyncTool");
   const nativeContent = native("__nanocodeContent");
   const nativeText = native("__nanocodeText");
   const nativeLoad = native("__nanocodeLoad");
@@ -50,7 +51,7 @@
       random: (length) => nativeBytes.random(length).buffer,
     };
   }
-  for (const name of ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"]) delete globalThis[name];
+  for (const name of ["console"]) delete globalThis[name];
   const OriginalDate = Date;
   const clockNow = () => nativeValue(0);
   function JournaledDate(...args) {
@@ -88,6 +89,14 @@
   const now = typeof globalThis.performance?.now === "function"
     ? () => globalThis.performance.now()
     : () => Date.now();
+  installWebGlobals({
+    random: (length) => nativeBytes.random(length).buffer,
+    digest: (algorithm, buffer, offset, length) => nativeBytes.digest(algorithm, buffer, offset, length).buffer,
+    setTimeout,
+    uncaught,
+    clockNow,
+    monotonicNow: () => nativeValue(1),
+  });
   const timers = new Map();
   let stopCell = () => {};
   let settle = () => {};
@@ -482,6 +491,14 @@
       const encodedInput = input === undefined ? "null" : jsonStringify(input);
       return nativeTool(name, encodedInput, host);
     };
+    const invokeToolSync = (name, input, host) => {
+      const reply = nativeSyncTool(name, input === undefined ? "null" : jsonStringify(input), host);
+      const value = jsonParse(reply.value);
+      if (!reply.ok) throw toolFailure(name, value);
+      return value;
+    };
+    const callHost = (name, input) => invokeTool(name, input, true);
+    const callHostSync = (name, input) => invokeToolSync(name, input, true);
     for (const definition of definitions) {
       declaredTools[definition.name] = (input) => invokeTool(
         definition.tool_name,
@@ -489,6 +506,7 @@
         false,
       );
     }
+    const reader = definitions.find((definition) => typeof definition.image_reader === "string");
     const tools = createCodeTools(
       Object.keys(declaredTools),
       (name, input) => declaredTools[name] ? declaredTools[name](input) : invokeTool(name, input, false),
@@ -507,6 +525,9 @@
     }
 
     function image(value, detail) {
+      if (reader && typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
+        value = invokeToolSync(reader.tool_name, { [reader.image_reader]: value }, false);
+      }
       if (Array.isArray(value?.content)) value = value.content;
       if (!Array.isArray(value)) return nativeContent(jsonStringify(normalizeImage(value, detail)));
       if (!value.length) throw "image expects at least one image item in an array";
@@ -594,16 +615,18 @@
     };
     defineGlobals(cellGlobals);
     if (preludeSource && preludeAtSetup) {
-      defineGlobals(preludeSource(tools, (name, input) => invokeTool(name, input, true)) ?? {});
+      defineGlobals(preludeSource(tools, callHost, callHostSync) ?? {});
       if (!nativeQuiet()) throw new Error("the prelude left work queued");
     }
     return async function runCell(source) {
       pump();
       try {
         if (preludeSource && !preludeAtSetup) {
-          defineGlobals(preludeSource(tools, (name, input) => invokeTool(name, input, true)) ?? {});
+          defineGlobals(preludeSource(tools, callHost, callHostSync) ?? {});
         }
-        const script = new AsyncFunction(source);
+        // Strict, as an ES module is (cells run like one: top-level await works), so
+        // top-level `this` is undefined. On the source's first line, so line numbers hold.
+        const script = new AsyncFunction('"use strict";' + source);
         await finish(script());
         if (threw) throw thrown;
         return terminal();

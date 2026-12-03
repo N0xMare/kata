@@ -86,7 +86,7 @@ them.
 ==============================================================================
 
 Upstream:  https://github.com/nanocodexyz/nanocode
-Revision:  the `rev` of the three nanocode entries in Cargo.toml
+Revision:  the `rev` of the five nanocode entries in Cargo.toml
            (`NANOCODE_REV` in crates/agent-nanocode/src/lib.rs)
 License:   MIT OR Apache-2.0
            (workspace `license` field in the upstream Cargo.toml at that
@@ -107,7 +107,7 @@ that revision, with its Cargo.toml's workspace-inherited fields resolved, and
 Cargo.toml's `[patch]` builds every dependency on that crate from the copy.
 vendor/nanocode-code-mode-engine.patch is authored by kata and is the whole
 of kata's change to it; `just nanocode-vendor-check` refuses a copy that is
-anything else. The patch is described in docs/development/nanocode.md.
+anything else. The patch is described in docs/dev/nanocode.md.
 
 The engine runs JavaScript in djs, nanocode's own engine (its
 crates/patches/djs, fetched from the same repository at the same revision,

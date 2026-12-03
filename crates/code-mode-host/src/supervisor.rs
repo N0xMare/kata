@@ -462,10 +462,17 @@ impl Supervisor {
 
     fn send_start(&mut self, start: StartExecution) {
         let id = start.execution_id;
+        let tools = match start.tools.encoded() {
+            Ok(tools) => tools,
+            Err(error) => {
+                self.fail(id, &error);
+                return;
+            }
+        };
         let frame = ToInterpreter::Start {
             execution_id: id,
             source: start.source,
-            tools: start.tools.encoded().map(str::to_owned),
+            tools,
             prelude: start.prelude.map(|prelude| prelude.to_string()),
         };
         let Some(bytes) = wire::encode(&frame) else {

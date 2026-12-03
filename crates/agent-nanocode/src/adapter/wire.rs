@@ -283,6 +283,21 @@ impl Wire {
         Self::charge(&mut state, charge);
     }
 
+    /// Whether the call's attempt budget is spent: when so, records the last
+    /// real failure as what the call ended on and returns `true`, so the
+    /// Messages wire can end immediately without waiting for nanocode's next
+    /// post-attempt backoff sleep just to hit `Refusal::Budget`.
+    fn finish_on_budget(&self) -> bool {
+        let mut state = self.state();
+        if state.failed < ATTEMPTS {
+            return false;
+        }
+        if let Some(last) = state.last.take() {
+            state.ended = Some(last);
+        }
+        true
+    }
+
     /// Whether the call's last failed attempt is its last: its budget is spent,
     /// or the provider said not to send it again. Then no wait before another
     /// attempt is worth making, and none is sent.
@@ -574,54 +589,59 @@ pub(crate) fn classified(
 pub(crate) fn send_messages<'a>(
     wire: &Arc<Wire>,
     gateway: Option<&super::GatewayAuthConfig>,
-    request: layer::Request,
+    mut request: layer::Request,
     next: layer::Next<'a>,
 ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
-    // The attempt is known by the JSON nanocode prepared for the call, which
-    // it re-sends unchanged: its body decoded, less trailing whitespace. Not
-    // the bytes on the wire, which differ on every attempt to Anthropic's own
-    // host (nanocode gzips that body with fresh random whitespace padding each
-    // time), so a re-send the provider marked not to retry would never match.
-    // The edited body would know the same attempts (the edit is a function of
-    // this body), but this is the form nanocode itself re-sends, read before
-    // kata changes it. Trailing whitespace is not JSON's content.
-    let key = match super::session::decoded_body(&request) {
-        Ok((_, prepared)) => blake3::hash(prepared.trim_ascii_end()).to_hex().to_string(),
-        Err(refusal) => {
-            return Box::pin(async move { Err(layer::Error::new(refusal).unsent(true)) });
+    let wire = Arc::clone(wire);
+    let gateway = gateway.cloned();
+    Box::pin(async move {
+        if request.body.as_bytes().is_none() {
+            let collected = request
+                .body
+                .collect()
+                .await
+                .map_err(|err| err.unsent(true))?;
+            request.body = collected.into();
         }
-    };
-    if let Err(refusal) = wire.admit(&key) {
-        return Box::pin(async move { Err(layer::Error::new(refusal.message()).unsent(true)) });
-    }
-    let mut request = match super::session::without_claude_code_blocks(request) {
-        Ok(request) => request,
-        Err(refusal) => {
-            return Box::pin(async move { Err(layer::Error::new(refusal).unsent(true)) });
+        // The attempt is known by the JSON nanocode prepared for the call, which
+        // it re-sends unchanged: its body decoded, less trailing whitespace. Not
+        // the bytes on the wire, which differ on every attempt to Anthropic's own
+        // host (nanocode gzips that body with fresh random whitespace padding each
+        // time), so a re-send the provider marked not to retry would never match.
+        // The edited body would know the same attempts (the edit is a function of
+        // this body), but this is the form nanocode itself re-sends, read before
+        // kata changes it. Trailing whitespace is not JSON's content.
+        let key = match super::session::decoded_body(&request) {
+            Ok((_, prepared)) => blake3::hash(prepared.trim_ascii_end()).to_hex().to_string(),
+            Err(refusal) => return Err(layer::Error::new(refusal).unsent(true)),
+        };
+        if let Err(refusal) = wire.admit(&key) {
+            return Err(layer::Error::new(refusal.message()).unsent(true));
         }
-    };
-    // Credential-free Model Gateway mode (ADR 0003 §5, ADR 0005 Layer 4):
-    // strip placeholder client auth headers and attach signed Ed25519 node headers.
-    if let Some(gw) = gateway {
-        request.headers.remove("x-api-key");
-        request.headers.remove(nanocode_http::header::AUTHORIZATION);
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
-        for (name, value) in gw.sign_request_headers(
-            kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
-            &request.body,
-            now_ms,
-        ) {
-            if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
-                request
-                    .headers
-                    .insert(nanocode_http::header::HeaderName::from_static(name), hval);
+        let mut request = match super::session::without_claude_code_blocks(request) {
+            Ok(request) => request,
+            Err(refusal) => return Err(layer::Error::new(refusal).unsent(true)),
+        };
+        // Credential-free Model Gateway mode (ADR 0003 §5, ADR 0005 Layer 4):
+        // strip placeholder client auth headers and attach signed Ed25519 node headers.
+        if let Some(gw) = gateway.as_ref() {
+            request.headers.remove("x-api-key");
+            request.headers.remove(nanocode_http::header::AUTHORIZATION);
+            let raw_body = request.body.as_bytes().map_or(&[][..], |b| b.as_ref());
+            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+            for (name, value) in gw.sign_request_headers(
+                kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
+                raw_body,
+                now_ms,
+            ) {
+                if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
+                    request
+                        .headers
+                        .insert(nanocode_http::header::HeaderName::from_static(name), hval);
+                }
             }
         }
-    }
-    let wire = Arc::clone(wire);
-    let sent = next.send(request);
-    Box::pin(async move {
-        match sent.await {
+        match next.send(request).await {
             Err(error) => {
                 let charge = if error.is_unsent() {
                     Charge::Nothing
@@ -648,7 +668,7 @@ pub(crate) fn send_messages<'a>(
                     events,
                 ))
             }
-            Ok(response) => Ok(error_answer(&wire, key, response).await),
+            Ok(response) => error_answer(&wire, key, response).await,
         }
     })
 }
@@ -679,7 +699,11 @@ impl layer::EventHook for EventsHook {
 /// `ClaudeError::Http` of it (charged nothing for a 4xx, unknown for a 5xx),
 /// and hands it on with the same body, a `retry-after` past [`Wire::wait_cap`],
 /// or one kata cannot read, removed.
-async fn error_answer(wire: &Wire, key: Key, response: layer::Response) -> layer::Response {
+async fn error_answer(
+    wire: &Wire,
+    key: Key,
+    response: layer::Response,
+) -> Result<layer::Response, layer::Error> {
     use nanocode_sync::StreamExt as _;
     let (status, mut headers, mut body, events) = response.into_parts();
     let mut bytes = Vec::new();
@@ -714,13 +738,16 @@ async fn error_answer(wire: &Wire, key: Key, response: layer::Response) -> layer
         charge,
         (should_retry == Some(false)).then_some(key),
     );
+    if wire.finish_on_budget() {
+        return Err(layer::Error::new(Refusal::Budget.message()).unsent(true));
+    }
     let stated = headers.contains_key("retry-after") || headers.contains_key("retry-after-ms");
     let cap = wire.wait_cap();
     if stated && layer::retry::retry_after(&headers).is_none_or(|wait| wait > cap) {
         headers.remove("retry-after");
         headers.remove("retry-after-ms");
     }
-    with_events(
+    Ok(with_events(
         layer::Response::new(
             status,
             headers,
@@ -730,7 +757,7 @@ async fn error_answer(wire: &Wire, key: Key, response: layer::Response) -> layer
             }),
         ),
         events,
-    )
+    ))
 }
 
 /// A body read whole: its bytes, then the failure that cut it, if one did.

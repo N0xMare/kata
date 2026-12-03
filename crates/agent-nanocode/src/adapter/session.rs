@@ -291,8 +291,9 @@ pub(super) fn without_claude_code_blocks(
     request.body = if gzip {
         nanocode_http::gzip(&edited, MESSAGES_GZIP_LEVEL)
             .map_err(|error| format!("{UNREADABLE_MESSAGES_BODY}: gzipping it again: {error}"))?
+            .into()
     } else {
-        edited
+        edited.into()
     };
     Ok(request)
 }
@@ -301,13 +302,16 @@ pub(super) fn without_claude_code_blocks(
 /// gzipped: a gzip body (`content-encoding: gzip`, what nanocode sends
 /// `api.anthropic.com`) decoded with nanocode's codec, any other body as it
 /// is. The decoded bytes keep nanocode's trailing whitespace padding. A
-/// `content-encoding` other than gzip, or gzip that does not decode, is `Err`
-/// naming why.
+/// `content-encoding` other than gzip, a non-materialized streaming body, or
+/// gzip that does not decode, is `Err` naming why.
 pub(super) fn decoded_body(request: &layer::Request) -> Result<(bool, Cow<'_, [u8]>), String> {
+    let raw = request.body.as_bytes().ok_or_else(|| {
+        format!("{UNREADABLE_MESSAGES_BODY}: streaming request body was not materialized")
+    })?;
     match request.headers.get(nanocode_http::header::CONTENT_ENCODING) {
-        None => Ok((false, Cow::Borrowed(request.body.as_slice()))),
+        None => Ok((false, Cow::Borrowed(raw.as_ref()))),
         Some(coding) if coding.as_bytes() == b"gzip" => {
-            nanocode_http::decode_body(nanocode_http::FlateCoding::Gzip, &request.body)
+            nanocode_http::decode_body(nanocode_http::FlateCoding::Gzip, raw.as_ref())
                 .map(|decoded| (true, Cow::Owned(decoded)))
                 .map_err(|error| format!("{UNREADABLE_MESSAGES_BODY}: its gzip: {error}"))
         }
@@ -1947,9 +1951,13 @@ mod tests {
             .expect("the turn sent a Messages request")
     }
 
+    fn body_bytes(body: &layer::RequestBody) -> &[u8] {
+        body.as_bytes().expect("in-memory request body").as_ref()
+    }
+
     fn system_of(request: &layer::Request) -> Vec<serde_json::Value> {
         let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("a JSON Messages body");
+            serde_json::from_slice(body_bytes(&request.body)).expect("a JSON Messages body");
         body["system"].as_array().expect("system blocks").clone()
     }
 
@@ -1989,7 +1997,7 @@ mod tests {
                 .expect("a JSON body the edit reads");
             assert_eq!(edited.headers, sent.headers, "{model}");
             let mut expected: serde_json::Value =
-                serde_json::from_slice(&sent.body).expect("a JSON Messages body");
+                serde_json::from_slice(body_bytes(&sent.body)).expect("a JSON Messages body");
             let system = expected["system"].as_array_mut().expect("system blocks");
             assert_eq!(
                 system[0]["text"], identity,
@@ -2008,7 +2016,7 @@ mod tests {
                 "{model}: nanocode's steer"
             );
             let edited: serde_json::Value =
-                serde_json::from_slice(&edited.body).expect("a JSON Messages body");
+                serde_json::from_slice(body_bytes(&edited.body)).expect("a JSON Messages body");
             assert_eq!(edited, expected, "{model}");
         }
         let subscription = api_key_client()
@@ -2023,7 +2031,7 @@ mod tests {
         let edited =
             super::without_claude_code_blocks(sent.clone()).expect("a JSON body the edit reads");
         assert_eq!(edited.headers, sent.headers);
-        assert_eq!(edited.body, sent.body);
+        assert_eq!(body_bytes(&edited.body), body_bytes(&sent.body));
     }
 
     /// What [`MessagesMark`] hands the transport, kept as it would leave and
@@ -2141,19 +2149,12 @@ mod tests {
                 Some("gzip"),
                 "{model}: nanocode gzips a request to Anthropic's own host"
             );
-            let decoded = gunzip(&sent.body);
+            let decoded = gunzip(body_bytes(&sent.body));
             let body: serde_json::Value =
                 serde_json::from_slice(&decoded).expect("a JSON Messages body");
             assert_eq!(body["model"], model);
-            let original = gunzip(
-                &handed
-                    .0
-                    .lock()
-                    .expect("handed")
-                    .take()
-                    .expect("handed")
-                    .body,
-            );
+            let original_req = handed.0.lock().expect("handed").take().expect("handed");
+            let original = gunzip(body_bytes(&original_req.body));
             let padding = |bytes: &[u8]| bytes[bytes.trim_ascii_end().len()..].to_vec();
             assert_eq!(
                 padding(&decoded),
@@ -2355,7 +2356,7 @@ mod tests {
                 method: nanocode_http::Method::POST,
                 url: "https://api.anthropic.com/v1/messages".to_owned(),
                 headers,
-                body,
+                body: body.into(),
             }
         };
         let json = br#"{"model":"claude-sonnet-5-5","messages":[]}"#.to_vec();
@@ -2382,7 +2383,11 @@ mod tests {
         ] {
             let passed = super::without_claude_code_blocks(readable.clone())
                 .unwrap_or_else(|refusal| panic!("{what}: {refusal}"));
-            assert_eq!(passed.body, readable.body, "{what}: byte for byte");
+            assert_eq!(
+                body_bytes(&passed.body),
+                body_bytes(&readable.body),
+                "{what}: byte for byte"
+            );
             assert_eq!(passed.headers, readable.headers, "{what}");
         }
     }

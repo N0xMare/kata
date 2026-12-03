@@ -1136,6 +1136,8 @@ mod tests {
             output_token_budget: None,
             min_wait_ms: None,
             caller: None,
+            session: None,
+            task: None,
         };
         let result =
             ShellExecutor::execute(&seam, command, PathBuf::from(WORKSPACE).as_path()).await;
@@ -1221,6 +1223,8 @@ mod tests {
             output_token_budget: None,
             min_wait_ms: None,
             caller: None,
+            session: None,
+            task: None,
         };
         let workspace = PathBuf::from(WORKSPACE);
         let mut call = ShellExecutor::execute(&seam, command, workspace.as_path());
@@ -1348,6 +1352,8 @@ mod tests {
                 output_token_budget: None,
                 min_wait_ms: None,
                 caller: None,
+                session: None,
+                task: None,
             };
             let result = ShellExecutor::execute(&seam, command, workspace.as_path()).await;
             assert_eq!(result.error, None);
@@ -1419,6 +1425,8 @@ mod tests {
             output_token_budget: None,
             min_wait_ms: None,
             caller: Some("cell-1".to_owned()),
+            session: None,
+            task: None,
         };
         let result = ShellExecutor::execute(&seam, command, workspace.as_path()).await;
         let model_session = result.session_id.expect("still running past its yield");
@@ -1490,6 +1498,8 @@ mod tests {
             output_token_budget: None,
             min_wait_ms,
             caller: None,
+            session: None,
+            task: None,
         }
     }
 

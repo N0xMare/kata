@@ -243,7 +243,7 @@
       # fetchgit's hash of nanocode's tree at the locked rev. `just
       # nanocode-bump` rewrites it (`scripts/nanocode-vendor.py flake-hash`); a
       # stale one fails the fetch and names the right one (`got:`).
-      nanocodeHash = "sha256-ACAFwr5NaWIDJ7nAp2l4zsoll2DouYjLJ7mf4bJJIAI=";
+      nanocodeHash = "sha256-39m+UKn1ljgymmAFCQuTQbryuVCMp3PL2A6a+MX5Rbw=";
       # Cargo.lock's text split at its [[package]] headers: a package's block
       # holds its `source = "…"` line. The count assertion refuses a split that
       # drifted from what the lock parses to.

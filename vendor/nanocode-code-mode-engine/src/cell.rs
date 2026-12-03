@@ -9,7 +9,7 @@ use std::{
 };
 
 use djs_embed::{
-    Builder, CallId, HostCall, HostFn, Instance, Limits, Snapshot, Source, Throw, Value as JsValue,
+    Builder, CallId, HostCall, Instance, Limits, Snapshot, Source, Throw, Value as JsValue,
 };
 use nanocode_platform::Instant;
 use nanocode_sync::{Atom, Slot};
@@ -22,7 +22,7 @@ use crate::journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
 use crate::setup::{
     CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, PREPARE_CELL, SET_TIMEOUT,
-    SETTLE, SETTLED, STORE, TEXT, TOOL, VALUE, YIELD,
+    SETTLE, SETTLED, STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
 };
 
 pub enum RuntimeEvent {
@@ -85,7 +85,7 @@ impl RuntimeEvent {
     }
 }
 
-static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap"));
+static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap.deflate"));
 
 const PRELUDE_SCRIPT: &str = "nanocode:prelude";
 
@@ -107,14 +107,7 @@ fn build(
     runs: PreludeRuns,
 ) -> Result<Snapshot, Unprepared> {
     let Some(source) = prelude else {
-        let builder = crate::setup::per_cell().map_err(bootstrap_error)?;
-        let shared = match Snapshot::from_static(builder.clone(), PER_CELL_IMAGE) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                nanocode_trace::warn!(%error, "the build-time Code Mode snapshot did not load; building it");
-                stored(builder)?
-            }
-        };
+        let shared = per_cell_snapshot()?;
         let limits = Limits {
             memory: CELL_MEMORY.load(Ordering::Relaxed),
             fuel: u64::MAX,
@@ -139,17 +132,49 @@ fn build(
             .map_err(|error| bootstrap_error(error.to_string()));
     };
     let definitions = Definitions::AtSetup(&tools.definitions);
-    let mut builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup);
-    for (id, name) in crate::bytes::HOST_FNS {
-        builder = builder.host_fn(HostFn::sync(id, name));
-    }
-    let builder = builder
+    let builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup)
         .source(Source::script(
             PRELUDE_SCRIPT,
-            format!("globalThis.__nanocodePrelude = function (tools, call) {{\n{source}\n}};\n"),
+            format!("globalThis.__nanocodePrelude = function (tools, call, callSync) {{\n{source}\n}};\n"),
         ))
         .source(crate::setup::bootstrap(&definitions).map_err(bootstrap_error)?);
-    stored(builder)
+    stored(crate::setup::node(builder))
+}
+
+fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
+    static SHARED: OnceLock<Snapshot> = OnceLock::new();
+    if let Some(snapshot) = SHARED.get() {
+        return Ok(snapshot.clone());
+    }
+    let builder = crate::setup::per_cell().map_err(bootstrap_error)?;
+    let snapshot = match embedded(builder.clone()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            nanocode_trace::warn!(%error, "the build-time Code Mode snapshot did not load; building it");
+            stored(builder)?
+        }
+    };
+    Ok(SHARED.get_or_init(|| snapshot).clone())
+}
+
+fn per_cell_image() -> Result<&'static [u8], String> {
+    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
+    if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
+        return Ok(PER_CELL_IMAGE);
+    }
+    if let Some(image) = IMAGE.get() {
+        return Ok(image);
+    }
+    let image = crate::image::unpack(PER_CELL_IMAGE)?;
+    Ok(IMAGE.get_or_init(|| image.into_boxed_slice()))
+}
+
+fn embedded(builder: Builder) -> Result<Snapshot, String> {
+    Snapshot::from_static(builder, per_cell_image()?).map_err(|error| error.to_string())
+}
+
+pub fn embedded_snapshot_loads() -> Result<(), String> {
+    embedded(crate::setup::per_cell()?).map(drop)
 }
 
 fn bootstrap_error(message: String) -> Unprepared {
@@ -191,6 +216,7 @@ fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
 
 pub(crate) struct Prepared {
     tools: Weak<CellTools>,
+    definitions: Box<str>,
     prelude: Option<Arc<str>>,
     snapshot: Snapshot,
     spares: Box<[Slot<Instance>]>,
@@ -287,29 +313,47 @@ pub(crate) fn prepared(
     static SNAPSHOTS: OnceLock<Atom<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(Atom::default);
     let find = |list: &Snapshots| {
-        list.iter()
-            .find(|prepared| {
-                std::ptr::eq(prepared.tools.as_ptr(), Arc::as_ptr(tools))
-                    && prepared.prelude.as_deref() == prelude.map(|prelude| &**prelude)
-            })
-            .cloned()
+        list.iter().position(|prepared| {
+            (std::ptr::eq(prepared.tools.as_ptr(), Arc::as_ptr(tools))
+                || *prepared.definitions == *tools.definitions)
+                && prepared.prelude.as_deref() == prelude.map(|prelude| &**prelude)
+        })
     };
-    if let Some(prepared) = snapshots.read(find) {
-        return Ok(prepared);
+    let found =
+        snapshots.read(|list| find(list).map(|at| (at + 1 == list.len(), Arc::clone(&list[at]))));
+    match found {
+        Some((true, prepared)) => return Ok(prepared),
+        Some((false, _)) => {
+            let recent = snapshots.update(|list| {
+                find(list).map(|at| {
+                    let prepared = list.remove(at);
+                    list.push(Arc::clone(&prepared));
+                    prepared
+                })
+            });
+            if let Some(prepared) = recent {
+                return Ok(prepared);
+            }
+        }
+        None => {}
     }
     let spares = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let prepared = Arc::new(Prepared {
         tools: Arc::downgrade(tools),
+        definitions: tools.definitions.clone().into_boxed_str(),
         prelude: prelude.cloned(),
         snapshot: with_prelude(tools, prelude)?,
         spares: (0..spares).map(|_| Slot::default()).collect(),
     });
-    Ok(snapshots.update(|list| {
-        find(list).unwrap_or_else(|| {
+    Ok(snapshots.update(|list| match find(list) {
+        Some(at) => Arc::clone(&list[at]),
+        None => {
+            let recent = list.pop();
             list.retain(|prepared| prepared.tools.strong_count() > 0);
+            list.extend(recent);
             list.push(Arc::clone(&prepared));
             Arc::clone(&prepared)
-        })
+        }
     }))
 }
 
@@ -320,6 +364,7 @@ pub(crate) enum Reply<'a> {
     Lossy(Vec<u8>),
     Bytes(Vec<u8>),
     Promise(u64),
+    Block(u64),
     Settle {
         call: CallId,
         fulfilled: bool,
@@ -650,6 +695,12 @@ impl ExecutionState {
                 let host = call.arg(2).as_bool().unwrap_or(false);
                 self.tool(name, &input_json, host).map(Reply::Promise)
             }
+            SYNC_TOOL => {
+                let name = text(call, 0)?;
+                let input_json = text(call, 1)?;
+                let host = call.arg(2).as_bool().unwrap_or(false);
+                self.tool(name, &input_json, host).map(Reply::Block)
+            }
             CONTENT => self.content(&text(call, 0)?).map(|()| Reply::Nothing),
             TEXT => {
                 self.push_text(text(call, 0)?);
@@ -711,7 +762,10 @@ impl ExecutionState {
                 let kind = call.arg(0).as_number().unwrap_or(0.0) as u8;
                 let live = match kind {
                     0 => wall_ms() as f64,
-                    1 => self.monotonic_base + nanocode_platform::elapsed(self.started).as_secs_f64() * 1000.0,
+                    1 => {
+                        self.monotonic_base
+                            + nanocode_platform::elapsed(self.started).as_secs_f64() * 1000.0
+                    }
                     _ => call.arg(1).as_number().unwrap_or(0.0),
                 };
                 Ok(Reply::Number(self.value(kind, live)))
@@ -738,13 +792,15 @@ impl ExecutionState {
             }
             CATALOG => {
                 let schemas = call.arg(0).as_number().is_some_and(|kind| kind != 0.0);
-                Ok(self.tools.as_ref().map_or(Reply::Nothing, |tools| {
-                    Reply::Text(Cow::Borrowed(if schemas {
-                        &tools.schemas
-                    } else {
-                        &tools.descriptions
-                    }))
-                }))
+                let Some(tools) = self.tools.as_ref() else {
+                    return Ok(Reply::Nothing);
+                };
+                let encoded = if schemas {
+                    tools.schemas()
+                } else {
+                    tools.descriptions()
+                };
+                Ok(Reply::Text(Cow::Owned(encoded.map_err(Throw::type_error)?)))
             }
             _ => crate::bytes::host_call(self, call),
         }
@@ -1107,10 +1163,14 @@ struct ExecutionTerminal {
     message: Option<String>,
 }
 
+enum ToolDetails {
+    Raw(Arc<[Arc<Value>]>),
+    Encoded { descriptions: String, schemas: String },
+}
+
 pub struct CellTools {
     definitions: String,
-    descriptions: String,
-    schemas: String,
+    details: ToolDetails,
 }
 
 const DESCRIPTION_FIELD: &str = "description";
@@ -1119,20 +1179,30 @@ const SCHEMA_FIELDS: [&str; 2] = ["input_schema", "output_schema"];
 impl CellTools {
     /// The three encodings [`CellTools::encode`] made: the definitions, the
     /// descriptions and the schemas, for a backend that carries them elsewhere.
-    pub fn encoded(&self) -> [&str; 3] {
-        [&self.definitions, &self.descriptions, &self.schemas]
+    pub fn encoded(&self) -> Result<[String; 3], String> {
+        Ok([
+            self.definitions.clone(),
+            self.descriptions()?,
+            self.schemas()?,
+        ])
     }
 
     /// The tools [`CellTools::encoded`] read, rebuilt from its three parts.
     pub const fn from_encoded(definitions: String, descriptions: String, schemas: String) -> Self {
         Self {
             definitions,
-            descriptions,
-            schemas,
+            details: ToolDetails::Encoded {
+                descriptions,
+                schemas,
+            },
         }
     }
 
     pub fn encode(tools: &[Value]) -> Result<Self, String> {
+        Self::shared(tools.iter().cloned().map(Arc::new).collect())
+    }
+
+    pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
         struct Definition<'a>(&'a Value);
 
         impl Serialize for Definition<'_> {
@@ -1148,27 +1218,43 @@ impl CellTools {
             }
         }
 
-        let definitions = serde_json::to_string(&tools.iter().map(Definition).collect::<Vec<_>>())
-            .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
-        let descriptions = serde_json::to_string(
+        let definitions = serde_json::to_string(
             &tools
                 .iter()
-                .map(|tool| tool.get(DESCRIPTION_FIELD).unwrap_or(&Value::Null))
+                .map(|tool| Definition(tool))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}"))?;
-        let schemas = serde_json::to_string(
-            &tools
-                .iter()
-                .map(|tool| SCHEMA_FIELDS.map(|field| tool.get(field).unwrap_or(&Value::Null)))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| format!("failed to encode Code Mode tool schemas: {error}"))?;
+        .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
         Ok(Self {
             definitions,
-            descriptions,
-            schemas,
+            details: ToolDetails::Raw(tools),
         })
+    }
+
+    fn descriptions(&self) -> Result<String, String> {
+        match &self.details {
+            ToolDetails::Encoded { descriptions, .. } => Ok(descriptions.clone()),
+            ToolDetails::Raw(tools) => serde_json::to_string(
+                &tools
+                    .iter()
+                    .map(|tool| tool.get(DESCRIPTION_FIELD).unwrap_or(&Value::Null))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}")),
+        }
+    }
+
+    fn schemas(&self) -> Result<String, String> {
+        match &self.details {
+            ToolDetails::Encoded { schemas, .. } => Ok(schemas.clone()),
+            ToolDetails::Raw(tools) => serde_json::to_string(
+                &tools
+                    .iter()
+                    .map(|tool| SCHEMA_FIELDS.map(|field| tool.get(field).unwrap_or(&Value::Null)))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|error| format!("failed to encode Code Mode tool schemas: {error}")),
+        }
     }
 }
 

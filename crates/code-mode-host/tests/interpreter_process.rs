@@ -56,12 +56,14 @@ async fn cells_run_in_one_child_and_burn_no_cpu_here() {
         &mut host,
         2,
         "const t0 = Date.now(); while (Date.now() - t0 < 500) {}\n\
-         notify(String(typeof process) + ' ' + String(typeof require));",
+         let cpErr = 'allowed';\n\
+         try { require('node:child_process').execSync('id'); } catch (e) { cpErr = e.code; }\n\
+         notify(cpErr + ' ' + String(process.env.PATH === ''));",
     )
     .await;
     assert_eq!(
         (second.error, second.notified),
-        (None, vec!["undefined undefined".to_owned()])
+        (None, vec!["ENOSYS true".to_owned()])
     );
     let (this_spent, child_spent) = (
         cpu_ticks("self").expect("this process's ticks") - this_before,

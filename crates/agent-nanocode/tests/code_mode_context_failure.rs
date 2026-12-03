@@ -38,11 +38,11 @@ const MEMORY_ENV: &str = "KATA_TEST_CODE_MODE_MEMORY_BYTES";
 const CELL: &str =
     "every_cell_under_a_heap_too_small_for_its_bootstrap_fails_and_the_next_is_answered";
 
-/// The limits the children sweep beside one byte: every 8 KiB up to 512 KiB.
-/// What a cell's bootstrap takes lies inside it (MEASURED: a cell fails at
-/// 352 KiB and runs from 360 KiB), so the sweep crosses it.
+/// The limits the children sweep beside one byte: every 64 KiB up to 4 MiB.
+/// What a cell's bootstrap snapshot (including virtual `node:*` / `web.js` shims)
+/// takes lies inside it, so the sweep crosses it.
 const SWEEP: std::ops::RangeInclusive<usize> = 1..=64;
-const SWEEP_STEP: usize = 8 << 10;
+const SWEEP_STEP: usize = 64 << 10;
 
 /// The engine's refusal of a cell whose bootstrap does not fit its heap.
 const BOOTSTRAP_OUT_OF_MEMORY: &str =
