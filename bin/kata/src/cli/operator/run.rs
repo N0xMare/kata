@@ -207,6 +207,17 @@ pub(crate) fn run_run_cmd(api_url: &str, cmd: RunCmd, format: OutputFormat) -> R
                     child_executions_cancelled: outcome.child_executions_cancelled,
                 })
             }
+            RunCmd::Pause {
+                execution_id,
+                reason,
+            } => {
+                let outcome = client.pause(&execution_id, reason.as_deref()).await?;
+                emit(&outcome)
+            }
+            RunCmd::Resume { execution_id } => {
+                let outcome = client.resume(&execution_id).await?;
+                emit(&outcome)
+            }
             RunCmd::Promote { execution_id } => {
                 client.promote(&execution_id).await?;
                 emit(&ActionAck {

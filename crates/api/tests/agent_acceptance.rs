@@ -830,6 +830,230 @@ async fn row_j_forge_reconcile_is_invocable_and_refuses_honestly() {
 }
 
 // ===========================================================================
+// ROW K — Durable stage-boundary `pause` + `resume`, and `cancel` while paused.
+// ===========================================================================
+#[kata_test_utils::kata_timeout(secs = 30)]
+#[tokio::test]
+async fn row_k_pause_resume_and_cancel_while_paused() {
+    let lib = write_workflow_lib();
+    let two_stage = r#"
+s0 = stage(id = "before_pause", agent = "default", prompt = "start before pause", approval = True)
+s1 = stage(id = "after_pause", agent = "default", prompt = "finish after resume", depends_on = [s0])
+workflow("pause-resume-smoke", root = [s0])
+"#;
+    std::fs::write(lib.path().join("pause-resume-smoke.star"), two_stage).unwrap();
+    let engine = boot_engine(lib.path());
+
+    // 1. Submit: s0 parks on its human gate, giving a deterministic pause point.
+    let id = run_workflow(&engine.executor, "pause-resume-smoke").await;
+    let wait_parked = |exec_id: &str| {
+        let executor = Arc::clone(&engine.executor);
+        let exec_id = exec_id.to_owned();
+        async move {
+            for _ in 0..600 {
+                if executor
+                    .pending_approvals()
+                    .expect("pending approvals")
+                    .iter()
+                    .any(|p| p.execution_id == exec_id)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("approval stage never parked for {exec_id}");
+        }
+    };
+    wait_parked(&id).await;
+
+    // Latch durable pause before approving s0.
+    let paused = op(
+        &engine.executor,
+        Operation::Pause,
+        json!({ "execution_id": id, "reason": "operator inspection" }),
+    )
+    .await;
+    assert_eq!(paused["ok"], true, "{paused}");
+    assert_eq!(paused["data"]["paused"], true, "{paused}");
+    assert_eq!(paused["data"]["already_paused"], false, "{paused}");
+
+    // Idempotent second pause reports already_paused = true.
+    let paused_again = op(
+        &engine.executor,
+        Operation::Pause,
+        json!({ "execution_id": id }),
+    )
+    .await;
+    assert_eq!(paused_again["ok"], true, "{paused_again}");
+    assert_eq!(
+        paused_again["data"]["already_paused"], true,
+        "{paused_again}"
+    );
+
+    // Approve s0: s0 completes cleanly (calls == 1), then the stage-boundary
+    // pause gate MUST hold s1 undispatched until resume.
+    let approved = op_as(
+        &engine.executor,
+        Operation::Approve,
+        json!({ "execution_id": id }),
+    )
+    .await;
+    assert_eq!(approved["ok"], true, "{approved}");
+
+    // Wait for s0 to execute, then verify s1 does NOT dispatch while paused.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while engine.calls.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "s0 never executed after approve"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let obs = op(
+        &engine.executor,
+        Operation::Observe,
+        json!({ "execution_id": id, "compact": true }),
+    )
+    .await;
+    assert_eq!(obs["ok"], true, "{obs}");
+    assert_eq!(obs["data"]["status"], "paused", "{obs}");
+    assert_eq!(obs["data"]["paused"], true, "{obs}");
+    assert_eq!(obs["data"]["pause_reason"], "operator inspection", "{obs}");
+    assert_eq!(obs["data"]["terminal"], false, "{obs}");
+    assert_eq!(
+        engine.calls.load(Ordering::SeqCst),
+        1,
+        "paused execution must not dispatch stage `after_pause` before resume"
+    );
+
+    // Resume wakes the runner immediately and lets `after_pause` run to completion.
+    let resumed = op(
+        &engine.executor,
+        Operation::Resume,
+        json!({ "execution_id": id }),
+    )
+    .await;
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["data"]["resumed"], true, "{resumed}");
+
+    let final_obs = observe_until_terminal(&engine.executor, &id).await;
+    assert_eq!(final_obs["data"]["status"], "completed", "{final_obs}");
+    assert_eq!(
+        engine.calls.load(Ordering::SeqCst),
+        2,
+        "both `before_pause` and `after_pause` must have run after resume"
+    );
+
+    // Pausing a terminal execution is refused with `conflict`.
+    let terminal_pause = op(
+        &engine.executor,
+        Operation::Pause,
+        json!({ "execution_id": id }),
+    )
+    .await;
+    assert_eq!(terminal_pause["ok"], false, "{terminal_pause}");
+    assert_eq!(
+        terminal_pause["error"]["code"], "conflict",
+        "{terminal_pause}"
+    );
+
+    // 2. Cancelling a paused execution clears the pause latch and terminates
+    // Cancelled without ever dispatching `after_pause`.
+    let id2 = run_workflow(&engine.executor, "pause-resume-smoke").await;
+    wait_parked(&id2).await;
+    let p2 = op(
+        &engine.executor,
+        Operation::Pause,
+        json!({ "execution_id": id2, "reason": "cancel test" }),
+    )
+    .await;
+    assert_eq!(p2["ok"], true, "{p2}");
+    let c2 = op(
+        &engine.executor,
+        Operation::Cancel,
+        json!({ "execution_id": id2 }),
+    )
+    .await;
+    assert_eq!(c2["ok"], true, "{c2}");
+    let final2 = observe_until_terminal(&engine.executor, &id2).await;
+    assert_eq!(final2["data"]["status"], "cancelled", "{final2}");
+    assert_eq!(
+        engine.calls.load(Ordering::SeqCst),
+        2,
+        "cancelling while paused must never invoke any further stage"
+    );
+}
+
+// ===========================================================================
+// ROW L — Bounded `stage_output`, `observe(compact=true)`, and `cluster_status`.
+// ===========================================================================
+#[kata_test_utils::kata_timeout(secs = 30)]
+#[tokio::test]
+async fn row_l_stage_output_compact_observe_and_cluster_status() {
+    let lib = write_workflow_lib();
+    let engine = boot_engine(lib.path());
+
+    // Cluster status sees live workers and the workflow library.
+    let status = op(&engine.executor, Operation::ClusterStatus, json!({})).await;
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(
+        status["data"]["workers_alive"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one alive worker: {status}"
+    );
+    assert!(
+        status["data"]["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str() == Some("agent-accept-smoke")),
+        "expected agent-accept-smoke in library: {status}"
+    );
+
+    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    observe_until_terminal(&engine.executor, &id).await;
+
+    // Compact observe omits stage_outputs but lists completed_stages.
+    let compact = op(
+        &engine.executor,
+        Operation::Observe,
+        json!({ "execution_id": id, "compact": true }),
+    )
+    .await;
+    assert_eq!(compact["ok"], true, "{compact}");
+    assert!(
+        compact["data"].get("stage_outputs").is_none()
+            || compact["data"]["stage_outputs"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty),
+        "compact observe must omit stage_outputs: {compact}"
+    );
+    assert!(
+        !compact["data"]["completed_stages"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "compact observe must still list completed_stages: {compact}"
+    );
+
+    // Bounded stage_output with tiny tail_bytes truncates cleanly.
+    let out = op(
+        &engine.executor,
+        Operation::StageOutput,
+        json!({ "execution_id": id, "tail_bytes": 16 }),
+    )
+    .await;
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["data"]["status"], "completed", "{out}");
+    assert!(
+        out["data"]["output"].as_str().unwrap().len() <= 16,
+        "stage_output must honor tail_bytes bound: {out}"
+    );
+    assert_eq!(out["data"]["truncated"], true, "{out}");
+}
+
+// ===========================================================================
 // Full-surface guard — the runtime companion to the exhaustive dispatch match.
 //
 // Iterate `Operation::ALL`: every op must map (via an exhaustive match, so
@@ -850,9 +1074,13 @@ fn covering_row(op: Operation) -> &'static str {
         Operation::Run => "row_a / row_b / row_c / row_e (submit + observe to terminal)",
         Operation::Observe => "row_a..row_e (observe_until_terminal / durable recovery)",
         Operation::List => "row_g (list recovers a lost execution_id)",
+        Operation::Pause => "row_k (durable stage-boundary pause + terminal conflict)",
+        Operation::Resume => "row_k (resume wakes paused execution to completion)",
+        Operation::StageOutput => "row_l (tail-bounded stage_output retrieval)",
+        Operation::ClusterStatus => "row_l (compact worker/run/workflow cluster snapshot)",
         Operation::Approve => "row_b (park → approve → terminal)",
         Operation::Reject => "row_c (park → reject → terminal failed)",
-        Operation::Cancel => "row_a (idempotent cancel on a terminal execution)",
+        Operation::Cancel => "row_a + row_k (idempotent terminal cancel + cancel while paused)",
         Operation::Promote => "row_f (deterministic + idempotent promote)",
         Operation::DischargeStop => "row_i (discharge_stop is invocable and refuses honestly)",
         Operation::ForgeReconcile => "row_j (forge_reconcile is invocable and refuses honestly)",
@@ -871,7 +1099,7 @@ async fn every_operation_has_a_driver_row() {
     }
     // Belt-and-braces: the count must match so a variant removed from ALL (but
     // still matched above) is also caught.
-    assert_eq!(Operation::ALL.len(), 11, "expected 11 class-A operations");
+    assert_eq!(Operation::ALL.len(), 15, "expected 15 class-A operations");
 }
 
 // ===========================================================================

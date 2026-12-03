@@ -2578,6 +2578,23 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
              pass leaves exactly the settled pair), read through a raw handle",
         ),
     },
+    // -- the durable stage-boundary pause/resume writers ----------------------
+    WriterTxn {
+        scope: "operational/repo.rs::OperationalDb::pause_execution",
+        standing: Standing::NoCell(
+            "Single-statement INSERT OR IGNORE into `execution_pauses` after reading \
+             `execution_lifecycle` — no companion write a crash can split; SQLite \
+             commit atomicity leaves the pause latch either present or absent",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/repo.rs::OperationalDb::resume_execution",
+        standing: Standing::NoCell(
+            "Single-statement DELETE from `execution_pauses` after reading \
+             `execution_lifecycle` — no companion write a crash can split; SQLite \
+             commit atomicity leaves the pause latch either cleared or still held",
+        ),
+    },
     // -- the durable stop-ack writers ------------------------------------------
     //
     // Writers like these could land with no standing on this axis at all, and nothing

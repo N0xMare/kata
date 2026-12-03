@@ -33,6 +33,14 @@ pub enum Operation {
     Reject,
     /// Cancel an in-flight execution.
     Cancel,
+    /// Pause a non-terminal execution at its next stage boundary.
+    Pause,
+    /// Resume a paused execution.
+    Resume,
+    /// Fetch bounded output/logs for one stage (defaults to the failed or last-active stage).
+    StageOutput,
+    /// Read a compact cluster snapshot: workers, active/paused runs, pending approvals, workflows.
+    ClusterStatus,
     /// Promote a candidate execution's workspace.
     Promote,
     /// DISCHARGE an outstanding worker stop on an
@@ -68,6 +76,10 @@ impl Operation {
         Operation::Run,
         Operation::Observe,
         Operation::List,
+        Operation::Pause,
+        Operation::Resume,
+        Operation::StageOutput,
+        Operation::ClusterStatus,
         Operation::Approve,
         Operation::Reject,
         Operation::Cancel,
@@ -86,12 +98,56 @@ impl Operation {
             Operation::Run => "run",
             Operation::Observe => "observe",
             Operation::List => "list",
+            Operation::Pause => "pause",
+            Operation::Resume => "resume",
+            Operation::StageOutput => "stage_output",
+            Operation::ClusterStatus => "cluster_status",
             Operation::Approve => "approve",
             Operation::Reject => "reject",
             Operation::Cancel => "cancel",
             Operation::Promote => "promote",
             Operation::DischargeStop => "discharge_stop",
             Operation::ForgeReconcile => "forge_reconcile",
+        }
+    }
+
+    /// Concise, token-efficient one-line summary for MCP `tools/list`.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Operation::Author => "Scaffold project-local .kata/kata.toml and starter workflows.",
+            Operation::Check => {
+                "Compile and verify a .star workflow (or all=true) with structured diagnostics."
+            }
+            Operation::Run => {
+                "Submit a workflow by name, .star path, or inline workflow_starlark; optional bounded wait."
+            }
+            Operation::Observe => {
+                "Inspect an execution's status, active/failed stage, pause/approval state, and cost (set compact=true to omit stage_outputs)."
+            }
+            Operation::List => "List recent executions (id, workflow, status, submitted_at_ms).",
+            Operation::Pause => {
+                "Durably pause a running execution at its next stage boundary (in-flight stage finishes cleanly)."
+            }
+            Operation::Resume => "Resume a paused execution immediately.",
+            Operation::StageOutput => {
+                "Fetch tail-bounded JSON/text output for one stage (defaults to the failed or last-active stage)."
+            }
+            Operation::ClusterStatus => {
+                "Compact snapshot of live workers, active/paused run counts, pending approvals, and available workflows."
+            }
+            Operation::Approve => "Approve a parked human gate (Approve scope).",
+            Operation::Reject => "Reject a parked human gate (Approve scope).",
+            Operation::Cancel => {
+                "Durably latch cancel on a running or paused execution and ask live workers to stop."
+            }
+            Operation::Promote => "Promote a parked candidate branch onto trunk (Approve scope).",
+            Operation::DischargeStop => {
+                "Discharge an unacknowledged worker stop on attributed operator assertion (Approve scope)."
+            }
+            Operation::ForgeReconcile => {
+                "Reconcile pending forge_export intents now (Approve scope)."
+            }
         }
     }
 }
@@ -120,6 +176,10 @@ mod tests {
                 | Operation::Run
                 | Operation::Observe
                 | Operation::List
+                | Operation::Pause
+                | Operation::Resume
+                | Operation::StageOutput
+                | Operation::ClusterStatus
                 | Operation::Approve
                 | Operation::Reject
                 | Operation::Cancel
@@ -129,12 +189,12 @@ mod tests {
             };
             assert!(covered);
         }
-        assert_eq!(Operation::ALL.len(), 11);
+        assert_eq!(Operation::ALL.len(), 15);
 
         let mut names: Vec<&str> = Operation::ALL.iter().map(|op| op.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 11, "operation wire names must be unique");
+        assert_eq!(names.len(), 15, "operation wire names must be unique");
     }
 
     #[test]

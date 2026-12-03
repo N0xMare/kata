@@ -306,12 +306,14 @@ pub(super) fn build_diff(
                  evidence is limited to what survived on the record."
                     .to_string(),
             ),
-            ExecutionStatus::Pending | ExecutionStatus::Running => narrowings.push(
-                "execution is not yet terminal; the aggregate stage-outputs map is only surfaced \
-                 on success, so upstream INPUT evidence is limited mid-run (an empty INPUT here \
-                 means the map is not yet available, not that the stage consumed nothing)."
-                    .to_string(),
-            ),
+            ExecutionStatus::Pending | ExecutionStatus::Running | ExecutionStatus::Paused => {
+                narrowings.push(
+                    "execution is not yet terminal; the aggregate stage-outputs map is only surfaced \
+                     on success, so upstream INPUT evidence is limited mid-run (an empty INPUT here \
+                     means the map is not yet available, not that the stage consumed nothing)."
+                        .to_string(),
+                );
+            }
             ExecutionStatus::Completed => {}
         }
     }

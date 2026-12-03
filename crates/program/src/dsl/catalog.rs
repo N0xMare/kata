@@ -250,6 +250,88 @@ pub fn dsl_catalog() -> DslCatalog {
     }
 }
 
+/// Render a token-efficient Markdown cheat-sheet derived directly from
+/// [`dsl_catalog`].
+///
+/// Designed for LLM/agent context windows (~4-6 KB instead of the full ~91 KB
+/// JSON catalog): lists every builtin signature, every closed enum domain, and
+/// directs callers to `kata://dsl/symbol/<name>` for full parameter docs.
+#[must_use]
+pub fn dsl_summary_markdown() -> String {
+    use std::fmt::Write as _;
+
+    let catalog = dsl_catalog();
+    let mut out = String::with_capacity(6 * 1024);
+    let _ = writeln!(out, "# kata Starlark DSL Summary (v{})\n", catalog.version);
+    let _ = writeln!(
+        out,
+        "Minimal pack:\n```python\ns = stage(id=\"step\", agent=\"shell\", run=\"echo hi\")\nworkflow(\"demo\", root=[s])\n```\n"
+    );
+
+    let write_family = |out: &mut String, title: &str, family: DslFamily| {
+        let _ = writeln!(out, "## {title}");
+        for b in catalog.builtins.iter().filter(|b| b.family == family) {
+            let mut req = Vec::new();
+            let mut opt = Vec::new();
+            for p in &b.params {
+                let sigil = match p.kind {
+                    DslParamKind::Args => format!("*{}", p.name),
+                    DslParamKind::Kwargs => format!("**{}", p.name),
+                    _ => p.name.clone(),
+                };
+                if p.required {
+                    req.push(sigil);
+                } else {
+                    opt.push(sigil);
+                }
+            }
+            let sig = match (req.is_empty(), opt.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => req.join(", "),
+                (true, false) => format!("[{}]", opt.join(", ")),
+                (false, false) => format!("{}, [{}]", req.join(", "), opt.join(", ")),
+            };
+            let _ = writeln!(out, "- `{}({sig})` — {}", b.name, b.summary);
+        }
+        let _ = writeln!(out);
+    };
+
+    write_family(&mut out, "Graph Builtins", DslFamily::Graph);
+    write_family(&mut out, "Contract Builtins", DslFamily::Contract);
+
+    let _ = writeln!(out, "## Enum Domains");
+    for domain in &catalog.enum_domains {
+        let _ = writeln!(out, "- `{}`: {}", domain.name, domain.values.join(" | "));
+    }
+    let _ = writeln!(
+        out,
+        "\nInspect any builtin's full param types/defaults via resource `kata://dsl/symbol/<name>`."
+    );
+    out
+}
+
+/// Look up one registered DSL builtin by exact name, paired with any closed
+/// enum domains whose names match its parameters.
+#[must_use]
+pub fn dsl_symbol_json(name: &str) -> Option<serde_json::Value> {
+    let catalog = dsl_catalog();
+    let builtin = catalog.builtins.into_iter().find(|b| b.name == name)?;
+    let param_names: std::collections::BTreeSet<&str> =
+        builtin.params.iter().map(|p| p.name.as_str()).collect();
+    let relevant_domains: Vec<DslEnumDomain> = catalog
+        .enum_domains
+        .into_iter()
+        .filter(|d| {
+            param_names.contains(d.name.as_str())
+                || param_names.iter().any(|p| d.name.starts_with(p))
+        })
+        .collect();
+    Some(serde_json::json!({
+        "builtin": builtin,
+        "enum_domains": relevant_domains,
+    }))
+}
+
 /// Reflect the closed enum domains from their typed authorities. Each domain's
 /// `values` come from the authority the builtin parses through — a variant list
 /// (derived where the type allows it) or the declared spelling table — so a new

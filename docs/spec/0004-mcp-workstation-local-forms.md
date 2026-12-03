@@ -26,8 +26,9 @@ same code the CLI runs (`kata::cli::mcp::tools::invoke`), on every binding:
   `usage`, "a workstation-local operation");
 - `check` of a `.star` path, the caller's own file (the API resolves `workflow` only as
   a library name, so it answers a path `not_found`);
-- the resource `kata://workflows/dsl-catalog`, the document `kata workflows schema`
-  prints (the API has no resource routes).
+- the resources `kata://dsl/summary` (compact Markdown summary, `kata workflows schema --compact`),
+  `kata://dsl/symbol/{name}` (per-builtin lookup, `kata workflows schema --symbol <name>`), and
+  `kata://dsl/catalog` (full JSON catalog, `kata workflows schema`) — the API has no resource routes.
 
 ## Problem
 
@@ -59,7 +60,9 @@ Serving them from the API cannot work: the API runs where the main runs.
    | tool | `author` | `kata init` |
    | form | `check` with `all = true` | `kata check --all` |
    | form | `check` whose `workflow` is a `.star` path | `kata check <path>` |
-   | resource | `kata://workflows/dsl-catalog` | `kata workflows schema` |
+   | resource | `kata://dsl/summary` | `kata workflows schema --compact` |
+   | resource template | `kata://dsl/symbol/{name}` | `kata workflows schema --symbol <name>` |
+   | resource | `kata://dsl/catalog` | `kata workflows schema` |
 
    Adding a form means a new ADR or an amendment to this one, plus the row and the count
    in the same change.

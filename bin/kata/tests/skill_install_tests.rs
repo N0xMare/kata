@@ -160,13 +160,30 @@ fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for expected in ["author", "check", "run", "observe", "list"] {
+    for expected in [
+        "author",
+        "check",
+        "run",
+        "observe",
+        "list",
+        "pause",
+        "resume",
+        "cancel",
+        "stage_output",
+        "cluster_status",
+    ] {
         assert!(
             tools.contains(&expected),
             "missing tool {expected}: {tools:?}"
         );
     }
-    for forbidden in ["approve", "reject", "cancel", "promote", "forge_reconcile"] {
+    for forbidden in [
+        "approve",
+        "reject",
+        "promote",
+        "discharge_stop",
+        "forge_reconcile",
+    ] {
         assert!(
             !tools.contains(&forbidden),
             "OPERATE-only MCP must not expose {forbidden}: {tools:?}"

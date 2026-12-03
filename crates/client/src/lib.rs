@@ -83,7 +83,9 @@ pub mod execution;
 pub mod operator_projection;
 pub mod types;
 
-pub use client::{CancelOutcome, CurrentExecution, KataClient, VersionInfo};
+pub use client::{
+    CancelOutcome, CurrentExecution, KataClient, PauseOutcome, ResumeOutcome, VersionInfo,
+};
 pub use error::KataClientError;
 pub use events::{EventFrame, EventFrameStream, EventStream};
 pub use execution::Execution;

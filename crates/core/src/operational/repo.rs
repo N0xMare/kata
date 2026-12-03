@@ -45,6 +45,40 @@ use super::{
     WORKER_ATTRIBUTED_ATTEMPT_STATES, now_ms, record_transition, ulid_from_bytes,
 };
 
+/// Durable pause metadata for an execution parked by an operator/agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionPauseRow {
+    pub execution_id: Ulid,
+    pub paused_at_ms: i64,
+    pub reason: Option<String>,
+}
+
+/// Result of [`OperationalDb::pause_execution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionPauseOutcome {
+    /// Pause latch recorded durably.
+    Paused,
+    /// Execution already held a pause latch (idempotent).
+    AlreadyPaused,
+    /// Execution is already terminal or terminalizing; cannot pause.
+    AlreadyTerminal,
+    /// No durable lifecycle row exists for the execution.
+    NotFound,
+}
+
+/// Result of [`OperationalDb::resume_execution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionResumeOutcome {
+    /// Pause latch cleared durably; runner wake fired.
+    Resumed,
+    /// Execution was not paused (idempotent).
+    NotPaused,
+    /// Execution is already terminal or terminalizing; cannot resume.
+    AlreadyTerminal,
+    /// No durable lifecycle row exists for the execution.
+    NotFound,
+}
+
 /// Event-specific facts that are not represented by the attempt row.
 /// The transaction adds its adjudicated `delivery` snapshot after updating the
 /// row. A null output is preserved as a value; an absent output is omitted.
@@ -515,6 +549,93 @@ impl OperationalDb {
     /// Materializes every field, `terminal_started_at_ms` included.
     pub fn execution_lifecycle(&self, execution_id: Ulid) -> KataResult<Option<LifecycleRow>> {
         self.with_read(|conn| read_lifecycle(conn, execution_id))
+    }
+
+    /// Pause a non-terminal execution at its next stage boundary.
+    ///
+    /// Durable across process restarts: any in-flight stage completes cleanly and
+    /// applies its workspace delta, then the runner parks without dispatching new
+    /// stages or retries until [`Self::resume_execution`] or [`Self::latch_execution_cancel`]
+    /// commits.
+    pub fn pause_execution(
+        &self,
+        execution_id: Ulid,
+        reason: Option<&str>,
+    ) -> KataResult<ExecutionPauseOutcome> {
+        let now_ms = super::now_ms();
+        self.in_writer_txn(|tx| {
+            let Some(existing) = read_lifecycle(tx, execution_id)? else {
+                return Ok(ExecutionPauseOutcome::NotFound);
+            };
+            if !matches!(
+                existing.state,
+                LifecycleState::Admitting | LifecycleState::Running
+            ) {
+                return Ok(ExecutionPauseOutcome::AlreadyTerminal);
+            }
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO execution_pauses (execution_id, paused_at_ms, reason)
+                     VALUES (?1, ?2, ?3)",
+                    params![execution_id.to_bytes().as_ref(), now_ms, reason],
+                )
+                .map_err(|e| KataError::Storage(format!("operational.db pause execution: {e}")))?;
+            if changed == 0 {
+                Ok(ExecutionPauseOutcome::AlreadyPaused)
+            } else {
+                Ok(ExecutionPauseOutcome::Paused)
+            }
+        })
+    }
+
+    /// Clear a durable pause latch so the runner resumes dispatching stages.
+    pub fn resume_execution(&self, execution_id: Ulid) -> KataResult<ExecutionResumeOutcome> {
+        self.in_writer_txn(|tx| {
+            let Some(existing) = read_lifecycle(tx, execution_id)? else {
+                return Ok(ExecutionResumeOutcome::NotFound);
+            };
+            if !matches!(
+                existing.state,
+                LifecycleState::Admitting | LifecycleState::Running
+            ) {
+                return Ok(ExecutionResumeOutcome::AlreadyTerminal);
+            }
+            let changed = tx
+                .execute(
+                    "DELETE FROM execution_pauses WHERE execution_id = ?1",
+                    params![execution_id.to_bytes().as_ref()],
+                )
+                .map_err(|e| KataError::Storage(format!("operational.db resume execution: {e}")))?;
+            if changed == 0 {
+                Ok(ExecutionResumeOutcome::NotPaused)
+            } else {
+                Ok(ExecutionResumeOutcome::Resumed)
+            }
+        })
+    }
+
+    /// Read the durable pause row for `execution_id`, if currently paused.
+    pub fn execution_pause(&self, execution_id: Ulid) -> KataResult<Option<ExecutionPauseRow>> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT paused_at_ms, reason FROM execution_pauses WHERE execution_id = ?1",
+                params![execution_id.to_bytes().as_ref()],
+                |row| {
+                    Ok(ExecutionPauseRow {
+                        execution_id,
+                        paused_at_ms: row.get(0)?,
+                        reason: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| KataError::Storage(format!("operational.db read execution pause: {e}")))
+        })
+    }
+
+    /// Whether `execution_id` currently holds a durable pause latch.
+    pub fn is_execution_paused(&self, execution_id: Ulid) -> KataResult<bool> {
+        Ok(self.execution_pause(execution_id)?.is_some())
     }
 
     /// Authorize dispatch: move an `admitting` lifecycle to `running`, folding the

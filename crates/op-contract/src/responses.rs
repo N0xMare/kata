@@ -24,6 +24,28 @@ pub struct AuthorResponse {
     pub created: bool,
 }
 
+/// One structured diagnostic emitted by `Operation::Check` (Starlark parse/eval
+/// failure or static verifier finding).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckDiagnostic {
+    /// Severity label (`error` / `warning` / `info`).
+    pub severity: String,
+    /// Stable diagnostic code when available (e.g. `V001`, `parse`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Stage name the diagnostic pertains to, if stage-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// 1-based source line number when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Concise actionable diagnostic message.
+    pub message: String,
+    /// Suggested remediation, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
 /// Response for `Operation::Check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckResponse {
@@ -40,6 +62,9 @@ pub struct CheckResponse {
     pub warning_count: usize,
     /// Verifier info-diagnostic count.
     pub info_count: usize,
+    /// Structured error/warning diagnostics for single-turn debugging.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CheckDiagnostic>,
     /// The node-dependent fact classes this check DEFERRED — exactly the
     /// classes it did not judge: `agents` (`[agents]` declarations, credential
     /// pairings), `ceilings` (`[node] *_ceiling`) and `egress` (`[node]
@@ -103,6 +128,16 @@ pub struct RunResponse {
     pub wait_timed_out: bool,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Response for `Operation::Observe`.
 ///
 /// Projects the engine's rich `ExecutionRecord` so a failed run's
@@ -120,6 +155,12 @@ pub struct ObserveResponse {
     pub status: String,
     /// Whether the execution has reached a terminal state.
     pub terminal: bool,
+    /// Whether the execution currently holds a durable stage-boundary pause latch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    /// Operator/agent reason attached to an active pause latch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     /// Name of the stage currently dispatched/running, if any. `None` once
     /// the execution is terminal or before any stage has been observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,10 +174,25 @@ pub struct ObserveResponse {
     /// success or while running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Stage names whose outputs are available (always populated even under
+    /// `compact = true` so callers know which stages can be inspected via
+    /// `stage_output`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_stages: Vec<String>,
     /// Stage outputs recorded so far, keyed by stage name. Populated on a
-    /// successful terminal execution; empty on failure or while running.
+    /// successful terminal execution unless `compact = true` was requested;
+    /// empty on failure or while running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_outputs: BTreeMap<String, serde_json::Value>,
+    /// Pending human-approval gate stage names blocking this execution, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<String>,
+    /// Known cumulative spend in micro-USD (lower bound when unmetered stages exist).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub running_cost_micro_usd: u64,
+    /// Elapsed milliseconds from start (or submit) to finish (or now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     /// The wave id of the latest recorded controller decision, when this
     /// execution is part of an autonomous factory sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +210,80 @@ pub struct ObserveResponse {
     /// a capsule is declared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capsule_networks: Vec<StageCapsuleNetwork>,
+}
+
+/// Response for `Operation::Pause`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PauseResponse {
+    /// Execution id paused.
+    pub execution_id: String,
+    /// `true` once the execution holds a durable pause latch.
+    pub paused: bool,
+    /// `true` if the execution was already paused prior to this call.
+    pub already_paused: bool,
+}
+
+/// Response for `Operation::Resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeResponse {
+    /// Execution id resumed.
+    pub execution_id: String,
+    /// `true` if an active pause latch was cleared (`false` if already running).
+    pub resumed: bool,
+}
+
+/// Response for `Operation::StageOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageOutputResponse {
+    /// Execution id.
+    pub execution_id: String,
+    /// Stage name inspected.
+    pub stage: String,
+    /// Stage outcome status (`completed` / `failed` / `running` / `not_ready`).
+    pub status: String,
+    /// `true` when `output` was tail-truncated to `tail_bytes`.
+    pub truncated: bool,
+    /// Total byte length of the full serialized stage output before truncation.
+    pub total_bytes: usize,
+    /// Serialized stage output (or tail slice when `truncated == true`).
+    pub output: String,
+}
+
+/// Compact summary of one connected worker for [`ClusterStatusResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerBrief {
+    /// Worker identifier.
+    pub worker_id: String,
+    /// Transport / provider label (e.g. `local_socket`, `in_process`).
+    pub transport: String,
+    /// Sorted worker capability labels (e.g. `firecracker`, `oci`, `shell`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Whether the worker's heartbeat is live.
+    pub alive: bool,
+    /// Currently executing assignments on this worker.
+    pub active_assignments: u32,
+}
+
+/// Response for `Operation::ClusterStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClusterStatusResponse {
+    /// Number of non-terminal running/pending executions.
+    pub active_executions: usize,
+    /// Number of currently paused executions.
+    pub paused_executions: usize,
+    /// Number of pending human-approval gates across all executions.
+    pub pending_approvals: usize,
+    /// Total registered workers.
+    pub workers_total: usize,
+    /// Live workers with active heartbeats.
+    pub workers_alive: usize,
+    /// Per-worker brief summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<WorkerBrief>,
+    /// Workflow names currently available in the node's library.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<String>,
 }
 
 /// One row of `Operation::List`'s enumeration — enough for an agent that lost

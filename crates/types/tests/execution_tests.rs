@@ -260,6 +260,7 @@ fn execution_record_roundtrips_json() {
         worker_id: "ls-worker-1".to_string(),
         outputs: None,
         error: None,
+        pause_reason: None,
         running_cost_micro_usd: 0,
         child_cost_micro_usd: 0,
         metering: kata_types::metering::MeteringSummary::default(),

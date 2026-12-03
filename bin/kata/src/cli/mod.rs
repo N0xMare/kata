@@ -160,6 +160,9 @@ pub enum Command {
         execution_id: String,
         /// Optional specific stage name (shows all stages when omitted).
         stage: Option<String>,
+        /// Tail-truncate output to at most this many UTF-8 bytes (token-bounded mode for agents).
+        #[arg(long, value_name = "BYTES")]
+        tail_bytes: Option<usize>,
     },
     /// Stream live SSE events for an execution until terminal.
     Watch {
@@ -299,12 +302,20 @@ pub enum Command {
     ExecutionWorkspace { execution_id: String },
     /// Show a single execution record by id.
     Show { execution_id: String },
-    /// Cancel a running execution by id.
+    /// Cancel a running or paused execution by id.
     Cancel {
         execution_id: String,
         #[arg(long, default_value = "cancelled via kata")]
         reason: String,
     },
+    /// Durably pause a running execution at its next stage boundary.
+    Pause {
+        execution_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Resume a paused execution immediately.
+    Resume { execution_id: String },
     /// Approve a parked execution gate.
     Approve {
         execution_id: String,
@@ -699,11 +710,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Logs {
             execution_id,
             stage,
+            tail_bytes,
         } => block_on(run_logs_cmd(
             api_url_opt,
             context_opt,
             execution_id,
             stage,
+            tail_bytes,
             format,
         )),
         Command::Promote { execution_id } => block_on(async {
@@ -788,6 +801,39 @@ fn dispatch(cli: Cli) -> Result<()> {
             let client = build_client(api_url_opt, context_opt)?;
             client.cancel(&execution_id, &reason).await?;
             println!("cancelled {execution_id}");
+            Ok(())
+        }),
+        Command::Pause {
+            execution_id,
+            reason,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            let out = client.pause(&execution_id, reason.as_deref()).await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+                OutputFormat::Human => {
+                    if out.already_paused {
+                        println!("already paused {execution_id}");
+                    } else {
+                        println!("paused {execution_id}");
+                    }
+                }
+            }
+            Ok(())
+        }),
+        Command::Resume { execution_id } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            let out = client.resume(&execution_id).await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
+                OutputFormat::Human => {
+                    if out.resumed {
+                        println!("resumed {execution_id}");
+                    } else {
+                        println!("not paused {execution_id}");
+                    }
+                }
+            }
             Ok(())
         }),
         Command::Approve {
@@ -933,9 +979,18 @@ fn run_workflows_cmd(cmd: WorkflowsCmd, format: OutputFormat) -> Result<()> {
                 );
             }
         }
-        WorkflowsCmd::Schema => {
-            let catalog = kata_program::dsl_catalog::dsl_catalog();
-            println!("{}", serde_json::to_string_pretty(&catalog)?);
+        WorkflowsCmd::Schema { compact, symbol } => {
+            if let Some(name) = symbol {
+                let Some(val) = kata_program::dsl_catalog::dsl_symbol_json(&name) else {
+                    bail!("unknown DSL builtin symbol: {name}");
+                };
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else if compact {
+                print!("{}", kata_program::dsl_catalog::dsl_summary_markdown());
+            } else {
+                let catalog = kata_program::dsl_catalog::dsl_catalog();
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            }
             Ok(())
         }
     }
@@ -1064,6 +1119,20 @@ async fn run_check_cmd(
                 kata_program::execution_program::VerifierStatus::Warn => "warn",
                 kata_program::execution_program::VerifierStatus::Error => "error",
             };
+            let diagnostics = artifact
+                .execution_program
+                .verifier
+                .diagnostics
+                .iter()
+                .map(|d| kata_op_contract::responses::CheckDiagnostic {
+                    severity: d.severity.label().to_owned(),
+                    code: Some(d.code.to_string()),
+                    stage: d.stage.as_ref().map(|s| s.0.to_string()),
+                    line: d.span.as_ref().map(|s| s.line),
+                    message: d.message.clone(),
+                    hint: None,
+                })
+                .collect();
             let resp = kata_op_contract::responses::CheckResponse {
                 name: artifact.name.clone(),
                 passed,
@@ -1071,6 +1140,7 @@ async fn run_check_cmd(
                 error_count,
                 warning_count,
                 info_count,
+                diagnostics,
                 deferred_node_facts: artifact.deferred_node_facts.clone(),
                 capsule_networks: Vec::new(),
             };
@@ -1252,16 +1322,53 @@ async fn run_ps_cmd(
     Ok(())
 }
 
+fn truncate_tail_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    (&s[start..], true)
+}
+
 async fn run_logs_cmd(
     api_url_opt: Option<&str>,
     context_opt: Option<&str>,
     execution_id: String,
     stage: Option<String>,
+    tail_bytes: Option<usize>,
     format: OutputFormat,
 ) -> Result<()> {
     let client = build_client(api_url_opt, context_opt)?;
     if let Some(stage_name) = stage {
         let out = client.get_stage_output(&execution_id, &stage_name).await?;
+        if let Some(limit) = tail_bytes {
+            let raw = serde_json::to_string(&out)?;
+            let (slice, truncated) = truncate_tail_utf8(&raw, limit);
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "execution_id": execution_id,
+                        "stage": stage_name,
+                        "truncated": truncated,
+                        "total_bytes": raw.len(),
+                        "output": slice,
+                    }))?
+                ),
+                OutputFormat::Human => {
+                    if truncated {
+                        println!("=== {stage_name} (tail {}/{}) ===", slice.len(), raw.len());
+                    } else {
+                        println!("=== {stage_name} ===");
+                    }
+                    println!("{slice}");
+                }
+            }
+            return Ok(());
+        }
         match format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&out)?),
             OutputFormat::Human => print_stage_output_human(&stage_name, &out),
@@ -1271,20 +1378,35 @@ async fn run_logs_cmd(
     let rec = client.observe(&execution_id).await?;
     match format {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "id": rec.id,
-                    "status": rec.status,
-                    "outputs": rec.outputs,
-                    "error": rec.error,
-                }))?
-            );
+            let payload = serde_json::json!({
+                "id": rec.id,
+                "status": rec.status,
+                "outputs": rec.outputs,
+                "error": rec.error,
+            });
+            let rendered = serde_json::to_string_pretty(&payload)?;
+            if let Some(limit) = tail_bytes {
+                let (slice, _) = truncate_tail_utf8(&rendered, limit);
+                println!("{slice}");
+            } else {
+                println!("{rendered}");
+            }
         }
         OutputFormat::Human => {
             if let Some(outputs) = &rec.outputs {
                 for (name, val) in outputs {
-                    print_stage_output_human(name, val);
+                    if let Some(limit) = tail_bytes {
+                        let raw = serde_json::to_string(val)?;
+                        let (slice, truncated) = truncate_tail_utf8(&raw, limit);
+                        if truncated {
+                            println!("=== {name} (tail {}/{}) ===", slice.len(), raw.len());
+                        } else {
+                            println!("=== {name} ===");
+                        }
+                        println!("{slice}");
+                    } else {
+                        print_stage_output_human(name, val);
+                    }
                 }
             } else {
                 println!(

@@ -39,14 +39,17 @@
 use std::sync::Arc;
 
 use kata_op_contract::requests::{
-    ApproveRequest, CancelRequest, CheckRequest, DEFAULT_RUN_WAIT_SECS, DischargeStopRequest,
-    ForgeReconcileRequest, ListRequest, MAX_RUN_WAIT_SECS, ObserveRequest, PromoteRequest,
-    RejectRequest, RunRequest,
+    ApproveRequest, CancelRequest, CheckRequest, ClusterStatusRequest, DEFAULT_RUN_WAIT_SECS,
+    DEFAULT_STAGE_OUTPUT_TAIL_BYTES, DischargeStopRequest, ForgeReconcileRequest, ListRequest,
+    MAX_RUN_WAIT_SECS, MAX_STAGE_OUTPUT_TAIL_BYTES, ObserveRequest, PauseRequest, PromoteRequest,
+    RejectRequest, ResumeRequest, RunRequest, StageOutputRequest,
 };
 use kata_op_contract::responses::{
-    ApproveResponse, CancelResponse, CheckResponse, DEFAULT_LIST_LIMIT, DischargeStopResponse,
-    ExecutionSummary, ForgeReconcileResponse, ListResponse, ObserveResponse, PromoteResponse,
-    ReconciledForgeExport, ReconciledForgeIntent, RejectResponse, RunResponse, StageCapsuleNetwork,
+    ApproveResponse, CancelResponse, CheckDiagnostic, CheckResponse, ClusterStatusResponse,
+    DEFAULT_LIST_LIMIT, DischargeStopResponse, ExecutionSummary, ForgeReconcileResponse,
+    ListResponse, ObserveResponse, PauseResponse, PromoteResponse, ReconciledForgeExport,
+    ReconciledForgeIntent, RejectResponse, ResumeResponse, RunResponse, StageCapsuleNetwork,
+    StageOutputResponse, WorkerBrief,
 };
 use kata_op_contract::{OpEnvelope, OpError, Operation};
 use kata_program::execution_program::{
@@ -120,6 +123,10 @@ async fn invoke_operation_as(
         Operation::Run => run(engine, arguments).await,
         Operation::Observe => observe(engine, arguments),
         Operation::List => list(engine, arguments),
+        Operation::Pause => pause(engine, arguments),
+        Operation::Resume => resume(engine, arguments),
+        Operation::StageOutput => stage_output(engine, arguments),
+        Operation::ClusterStatus => cluster_status(engine, arguments),
         Operation::Approve => approve(engine, arguments, principal).await,
         Operation::Reject => reject(engine, arguments, principal),
         Operation::Cancel => cancel(engine, arguments).await,
@@ -136,24 +143,30 @@ async fn invoke_operation_as(
 ///
 /// The `match` is exhaustive over [`Operation`]: adding a variant fails to
 /// compile until its scope is declared here — the same anti-drift guarantee
-/// [`invoke_operation`] gives for the executor binding. Read/scaffold/submit
-/// operations are `Operate`; the human-gate mutations are `Approve`.
+/// [`invoke_operation`] gives for the executor binding. Read, scaffold, submit,
+/// and runtime lifecycle controls (`pause` / `resume` / `cancel`) are `Operate`;
+/// human-gate and destructive landing mutations stay `Approve`.
 #[must_use]
 pub const fn operation_required_scope(op: Operation) -> ApiScope {
     match op {
-        // Workstation scaffolding, compile, submit-for-execution, and read.
-        // An agent legitimately drives all of these.
+        // Workstation scaffolding, compile, submit, inspect, and operational
+        // lifecycle controls (pause / resume / cancel). An orchestrator agent
+        // legitimately drives all of these without being able to self-approve
+        // human gates or promote onto trunk.
         Operation::Author
         | Operation::Check
         | Operation::Run
         | Operation::Observe
-        | Operation::List => ApiScope::Operate,
-        // Human-gate mutations: resolving a parked gate, cancelling an
-        // in-flight execution, or promoting a candidate workspace. The workload
-        // must never authorize these for itself.
+        | Operation::List
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::Cancel
+        | Operation::StageOutput
+        | Operation::ClusterStatus => ApiScope::Operate,
+        // Human-gate mutations: resolving a parked gate or promoting a
+        // candidate workspace. The workload must never authorize these for itself.
         Operation::Approve
         | Operation::Reject
-        | Operation::Cancel
         | Operation::Promote
         // `DischargeStop` belongs here: it DISCHARGES a safety latch that
         // refuses a destructive workspace reclaim, on nothing but the caller's
@@ -252,6 +265,7 @@ fn check(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpEr
                 .map_err(executor_error_to_op_error)?;
             let summary =
                 summarize_verifier(&artifact.execution_program.verifier, req.deny_warnings);
+            let diagnostics = verifier_diagnostics(&artifact.execution_program.verifier);
             to_value(CheckResponse {
                 deferred_node_facts: artifact.deferred_node_facts.clone(),
                 capsule_networks: checked_capsule_networks(&artifact),
@@ -261,6 +275,7 @@ fn check(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpEr
                 error_count: summary.error_count,
                 warning_count: summary.warning_count,
                 info_count: summary.info_count,
+                diagnostics,
             })
         }
     }
@@ -482,7 +497,23 @@ fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, Op
         .map_err(executor_error_to_op_error)?;
     let iterations = capsule_loop_iterations(engine, req_id, &attempts, &program)
         .map_err(executor_error_to_op_error)?;
-    to_value(observe_response(record, &attempts, &iterations))
+    let pending_approvals = engine
+        .pending_approvals()
+        .map(|gates| {
+            gates
+                .into_iter()
+                .filter(|g| g.execution_id == req.execution_id)
+                .map(|g| g.stage_name)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    to_value(observe_response(
+        record,
+        &attempts,
+        &iterations,
+        pending_approvals,
+        req.compact,
+    ))
 }
 
 /// The loop iteration each capsule attempt's occurrence path belongs to —
@@ -561,6 +592,8 @@ fn observe_response(
     record: ExecutionRecord,
     attempts: &[kata_core::operational::RecoveredAttempt],
     iterations: &std::collections::BTreeMap<Ulid, u32>,
+    pending_approvals: Vec<String>,
+    compact: bool,
 ) -> ObserveResponse {
     let terminal = record.status.is_terminal();
     let status = status_label(&record.status);
@@ -712,7 +745,26 @@ fn observe_response(
         .and_then(|decision| decision.wave_id.clone());
 
     let failure_reason = record.error.clone();
-    let stage_outputs = record.outputs.clone().unwrap_or_default();
+    let all_outputs = record.outputs.clone().unwrap_or_default();
+    let completed_stages: Vec<String> = all_outputs.keys().cloned().collect();
+    let stage_outputs = if compact {
+        std::collections::BTreeMap::new()
+    } else {
+        all_outputs
+    };
+    let paused = matches!(record.status, ExecutionStatus::Paused);
+    let pause_reason = record.pause_reason.clone();
+    let running_cost_micro_usd = record.running_cost_micro_usd;
+    let start_ms = record.started_at_ms.unwrap_or(record.submitted_at_ms);
+    let end_ms = record.finished_at_ms.unwrap_or_else(|| {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(start_ms)
+    });
+    let elapsed_ms = Some(end_ms.saturating_sub(start_ms));
 
     let terminal_detail = terminal.then(|| match &record.status {
         ExecutionStatus::Failed => format!(
@@ -724,7 +776,7 @@ fn observe_response(
         ),
         ExecutionStatus::Completed => format!(
             "completed with {} stage output(s){}",
-            stage_outputs.len(),
+            completed_stages.len(),
             if record.warnings.is_empty() {
                 String::new()
             } else {
@@ -735,10 +787,12 @@ fn observe_response(
             Some(reason) => format!("cancelled: {reason}"),
             None => "cancelled".to_string(),
         },
-        ExecutionStatus::Pending | ExecutionStatus::Running => unreachable!(
-            "terminal_detail is only computed when `terminal` is true, and \
-             Pending/Running are never terminal"
-        ),
+        ExecutionStatus::Pending | ExecutionStatus::Running | ExecutionStatus::Paused => {
+            unreachable!(
+                "terminal_detail is only computed when `terminal` is true, and \
+                 Pending/Running/Paused are never terminal"
+            )
+        }
     });
 
     let mut capsule_networks: Vec<StageCapsuleNetwork> = Vec::new();
@@ -754,15 +808,249 @@ fn observe_response(
         workflow_name: record.workflow_name,
         status,
         terminal,
+        paused,
+        pause_reason,
         current_stage,
         last_stage,
         failure_reason,
+        completed_stages,
         stage_outputs,
+        pending_approvals,
+        running_cost_micro_usd,
+        elapsed_ms,
         wave,
         iteration,
         terminal_detail,
         capsule_networks,
     }
+}
+
+fn pause(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+    let req: PauseRequest = deserialize(arguments)?;
+    let execution = parse_execution_id(&req.execution_id)?;
+    match engine
+        .pause(execution, req.reason)
+        .map_err(executor_error_to_op_error)?
+    {
+        kata_core::operational::ExecutionPauseOutcome::Paused => to_value(PauseResponse {
+            execution_id: req.execution_id,
+            paused: true,
+            already_paused: false,
+        }),
+        kata_core::operational::ExecutionPauseOutcome::AlreadyPaused => to_value(PauseResponse {
+            execution_id: req.execution_id,
+            paused: true,
+            already_paused: true,
+        }),
+        kata_core::operational::ExecutionPauseOutcome::NotFound => Err(OpError::not_found(
+            format!("execution {} not found", req.execution_id),
+        )),
+        kata_core::operational::ExecutionPauseOutcome::AlreadyTerminal => {
+            Err(OpError::conflict(format!(
+                "execution {} is already terminal and cannot be paused",
+                req.execution_id
+            )))
+        }
+    }
+}
+
+fn resume(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+    let req: ResumeRequest = deserialize(arguments)?;
+    let execution = parse_execution_id(&req.execution_id)?;
+    match engine
+        .resume(execution)
+        .map_err(executor_error_to_op_error)?
+    {
+        kata_core::operational::ExecutionResumeOutcome::Resumed => to_value(ResumeResponse {
+            execution_id: req.execution_id,
+            resumed: true,
+        }),
+        kata_core::operational::ExecutionResumeOutcome::NotPaused => to_value(ResumeResponse {
+            execution_id: req.execution_id,
+            resumed: false,
+        }),
+        kata_core::operational::ExecutionResumeOutcome::NotFound => Err(OpError::not_found(
+            format!("execution {} not found", req.execution_id),
+        )),
+        kata_core::operational::ExecutionResumeOutcome::AlreadyTerminal => {
+            Err(OpError::conflict(format!(
+                "execution {} is already terminal and cannot be resumed",
+                req.execution_id
+            )))
+        }
+    }
+}
+
+fn tail_utf8(input: &str, max_bytes: usize) -> (String, bool, usize) {
+    let total = input.len();
+    if total <= max_bytes {
+        return (input.to_owned(), false, total);
+    }
+    let mut start = total - max_bytes;
+    while start < total && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    (input[start..].to_owned(), true, total)
+}
+
+fn stage_output(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+    let req: StageOutputRequest = deserialize(arguments)?;
+    let tail_bytes = match req.tail_bytes {
+        None => DEFAULT_STAGE_OUTPUT_TAIL_BYTES as usize,
+        Some(0) => {
+            return Err(OpError::usage(
+                "tail_bytes must be >= 1 (or omitted for the 8192-byte default)",
+            ));
+        }
+        Some(n) if n > MAX_STAGE_OUTPUT_TAIL_BYTES => {
+            return Err(OpError::usage(format!(
+                "tail_bytes {n} exceeds maximum {MAX_STAGE_OUTPUT_TAIL_BYTES}"
+            )));
+        }
+        Some(n) => n as usize,
+    };
+    let req_id = parse_execution_id(&req.execution_id)?;
+    let record = engine
+        .try_get_execution(&req.execution_id)
+        .map_err(executor_error_to_op_error)?
+        .ok_or_else(|| OpError::not_found(format!("execution {} not found", req.execution_id)))?;
+
+    let stage_name = match req.stage {
+        Some(stage) if !stage.trim().is_empty() => stage,
+        _ => {
+            let attempts = engine
+                .execution_lifecycle()
+                .db()
+                .attempts_for_execution(req_id)
+                .map_err(|error| OpError::engine(format!("read attempts for {req_id}: {error}")))?;
+            // Prefer the most recent failed attempt, else the most recent attempt,
+            // else the last completed output key.
+            attempts
+                .iter()
+                .rev()
+                .find(|a| a.state.as_deref() == Some("failed"))
+                .or_else(|| attempts.last())
+                .map(|a| a.row.stage_id.clone())
+                .or_else(|| {
+                    record
+                        .outputs
+                        .as_ref()
+                        .and_then(|o| o.keys().next_back().cloned())
+                })
+                .ok_or_else(|| {
+                    OpError::not_found(format!(
+                        "execution {} has no recorded stages yet",
+                        req.execution_id
+                    ))
+                })?
+        }
+    };
+
+    match engine
+        .try_get_stage_output(&req.execution_id, &stage_name)
+        .map_err(executor_error_to_op_error)?
+    {
+        crate::executor::StageOutputResult::ExecutionNotFound => Err(OpError::not_found(format!(
+            "execution {} not found",
+            req.execution_id
+        ))),
+        crate::executor::StageOutputResult::StageNotFound => Err(OpError::not_found(format!(
+            "stage {stage_name:?} not found in execution {}",
+            req.execution_id
+        ))),
+        crate::executor::StageOutputResult::NotYetComplete => {
+            let text = record.error.as_deref().unwrap_or("");
+            let (output, truncated, total_bytes) = tail_utf8(text, tail_bytes);
+            let status = if matches!(record.status, ExecutionStatus::Failed) {
+                "failed"
+            } else {
+                "not_ready"
+            };
+            to_value(StageOutputResponse {
+                execution_id: req.execution_id,
+                stage: stage_name,
+                status: status.to_owned(),
+                truncated,
+                total_bytes,
+                output,
+            })
+        }
+        crate::executor::StageOutputResult::Completed(val) => {
+            let raw = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
+            let (output, truncated, total_bytes) = tail_utf8(&raw, tail_bytes);
+            to_value(StageOutputResponse {
+                execution_id: req.execution_id,
+                stage: stage_name,
+                status: "completed".to_owned(),
+                truncated,
+                total_bytes,
+                output,
+            })
+        }
+    }
+}
+
+fn cluster_status(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+    let _req: ClusterStatusRequest = deserialize(arguments)?;
+    let executions = engine
+        .try_list_executions()
+        .map_err(executor_error_to_op_error)?;
+    let mut active_executions = 0usize;
+    let mut paused_executions = 0usize;
+    for rec in &executions {
+        match rec.status {
+            ExecutionStatus::Pending | ExecutionStatus::Running => active_executions += 1,
+            ExecutionStatus::Paused => paused_executions += 1,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled => {}
+        }
+    }
+    let pending_approvals = engine
+        .pending_approvals()
+        .map_err(|error| OpError::engine(error.to_string()))?
+        .len();
+    let inventory = engine.list_workers();
+    let workers_total = inventory.len();
+    let workers_alive = inventory.iter().filter(|w| w.alive).count();
+    let workers = inventory
+        .into_iter()
+        .map(|w| WorkerBrief {
+            worker_id: w.id,
+            transport: w.transport,
+            capabilities: w.capabilities,
+            alive: w.alive,
+            active_assignments: w.active_assignment_count,
+        })
+        .collect();
+    let workflows = engine
+        .library()
+        .list_effective()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    to_value(ClusterStatusResponse {
+        active_executions,
+        paused_executions,
+        pending_approvals,
+        workers_total,
+        workers_alive,
+        workers,
+        workflows,
+    })
+}
+
+fn verifier_diagnostics(report: &VerifierReport) -> Vec<CheckDiagnostic> {
+    report
+        .diagnostics
+        .iter()
+        .map(|d| CheckDiagnostic {
+            severity: d.severity.label().to_owned(),
+            code: Some(d.code.to_string()),
+            stage: d.stage.as_ref().map(|s| s.0.to_string()),
+            line: d.span.as_ref().map(|s| s.line),
+            message: d.message.clone(),
+            hint: None,
+        })
+        .collect()
 }
 
 async fn approve(
@@ -1045,6 +1333,7 @@ fn status_label(status: &ExecutionStatus) -> String {
     match status {
         ExecutionStatus::Pending => "pending",
         ExecutionStatus::Running => "running",
+        ExecutionStatus::Paused => "paused",
         ExecutionStatus::Completed => "completed",
         ExecutionStatus::Failed => "failed",
         ExecutionStatus::Cancelled => "cancelled",
@@ -1233,6 +1522,7 @@ mod tests {
         for status in [
             ExecutionStatus::Pending,
             ExecutionStatus::Running,
+            ExecutionStatus::Paused,
             ExecutionStatus::Completed,
             ExecutionStatus::Failed,
             ExecutionStatus::Cancelled,

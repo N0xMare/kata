@@ -11,16 +11,22 @@ use std::path::Path;
 use anyhow::Result;
 use kata_client::{KataClient, KataClientError};
 use kata_op_contract::requests::{AuthorRequest, CheckRequest, RunRequest};
-use kata_op_contract::responses::{AuthorResponse, CheckResponse};
+use kata_op_contract::responses::{AuthorResponse, CheckDiagnostic, CheckResponse};
 use kata_op_contract::{OpEnvelope, OpError, Operation, descriptors};
-use kata_program::dsl_catalog::dsl_catalog;
+use kata_program::dsl_catalog::{dsl_catalog, dsl_summary_markdown, dsl_symbol_json};
 use kata_program::library::WorkflowLibrary;
 use kata_program::preflight::build_workflow_compiled_artifact_from_file_with_facts;
 use kata_types::identity::ApiScope;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-/// Stable MCP resource URI exposing the machine-readable Starlark DSL catalog.
+/// Compact token-efficient Markdown summary of the Starlark DSL (~1.5k tokens).
+pub const DSL_SUMMARY_RESOURCE_URI: &str = "kata://dsl/summary";
+/// Resource URI prefix for on-demand per-builtin DSL documentation (`kata://dsl/symbol/<name>`).
+pub const DSL_SYMBOL_RESOURCE_PREFIX: &str = "kata://dsl/symbol/";
+/// Resource template URI advertised via `resources/templates/list`.
+pub const DSL_SYMBOL_RESOURCE_TEMPLATE: &str = "kata://dsl/symbol/{name}";
+/// Stable MCP resource URI exposing the full machine-readable Starlark DSL catalog.
 pub const DSL_CATALOG_RESOURCE_URI: &str = "kata://dsl/catalog";
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -31,10 +37,14 @@ const fn operation_required_scope(op: Operation) -> ApiScope {
         | Operation::Check
         | Operation::Run
         | Operation::Observe
-        | Operation::List => ApiScope::Operate,
+        | Operation::List
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::Cancel
+        | Operation::StageOutput
+        | Operation::ClusterStatus => ApiScope::Operate,
         Operation::Approve
         | Operation::Reject
-        | Operation::Cancel
         | Operation::Promote
         | Operation::DischargeStop
         | Operation::ForgeReconcile => ApiScope::Approve,
@@ -98,6 +108,40 @@ impl ThinMcpBinding {
     }
 }
 
+/// Trim verbose multi-paragraph `schemars` descriptions down to their concise
+/// first sentence and drop `$schema`/`title` boilerplate so `tools/list` stays
+/// ultra-compact in agent context windows.
+fn compact_input_schema(mut schema: Value) -> Value {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+        obj.remove("description");
+        if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+            for prop in props.values_mut() {
+                if let Some(pobj) = prop.as_object_mut()
+                    && let Some(desc) = pobj.get("description").and_then(Value::as_str)
+                {
+                    let first_para = desc.split("\n\n").next().unwrap_or(desc);
+                    let one_line = first_para.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let trimmed = match one_line.find(". ") {
+                        Some(idx) if idx < 160 => one_line[..=idx].to_owned(),
+                        _ if one_line.len() > 160 => {
+                            let mut end = 157;
+                            while !one_line.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!("{}...", &one_line[..end])
+                        }
+                        _ => one_line,
+                    };
+                    pobj.insert("description".to_owned(), Value::String(trimmed));
+                }
+            }
+        }
+    }
+    schema
+}
+
 fn tools_list() -> Vec<Value> {
     descriptors()
         .into_iter()
@@ -105,8 +149,8 @@ fn tools_list() -> Vec<Value> {
         .map(|d| {
             json!({
                 "name": d.name,
-                "description": format!("kata `{}` operation", d.name),
-                "inputSchema": d.request_schema,
+                "description": d.op.summary(),
+                "inputSchema": compact_input_schema(d.request_schema),
             })
         })
         .collect()
@@ -131,6 +175,10 @@ fn invoke_local(op: Operation, arguments: Value) -> Result<Value, OpError> {
         Operation::Run
         | Operation::Observe
         | Operation::List
+        | Operation::Pause
+        | Operation::Resume
+        | Operation::StageOutput
+        | Operation::ClusterStatus
         | Operation::Approve
         | Operation::Reject
         | Operation::Cancel
@@ -251,6 +299,8 @@ fn check_local(
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
+    let mut info_count = 0usize;
+    let mut diagnostics = Vec::new();
     let mut deferred_node_facts = Vec::new();
     let mut last_name = if req.all {
         "all".to_owned()
@@ -272,10 +322,41 @@ fn check_local(
                     last_name = artifact.name;
                     deferred_node_facts = artifact.deferred_node_facts;
                 }
-                warning_count += artifact.preflight.warnings.len();
+                for d in &artifact.execution_program.verifier.diagnostics {
+                    match d.severity {
+                        kata_program::execution_program::VerifierSeverity::Error => {
+                            error_count += 1;
+                        }
+                        kata_program::execution_program::VerifierSeverity::Warning => {
+                            warning_count += 1;
+                        }
+                        kata_program::execution_program::VerifierSeverity::Info => {
+                            info_count += 1;
+                        }
+                    }
+                    diagnostics.push(CheckDiagnostic {
+                        severity: d.severity.label().to_owned(),
+                        code: Some(d.code.to_string()),
+                        stage: d.stage.as_ref().map(|s| s.0.to_string()),
+                        line: d.span.as_ref().map(|s| s.line),
+                        message: d.message.clone(),
+                        hint: None,
+                    });
+                }
             }
-            Err(_) => {
+            Err(err) => {
                 error_count += 1;
+                diagnostics.push(CheckDiagnostic {
+                    severity: "error".to_owned(),
+                    code: Some("compile".to_owned()),
+                    stage: None,
+                    line: None,
+                    message: format!("{}: {err}", path.display()),
+                    hint: Some(
+                        "Inspect builtin signatures via resource `kata://dsl/summary` or `kata://dsl/symbol/<name>`."
+                            .to_owned(),
+                    ),
+                });
             }
         }
     }
@@ -296,7 +377,8 @@ fn check_local(
         status,
         error_count,
         warning_count,
-        info_count: 0,
+        info_count,
+        diagnostics,
         deferred_node_facts,
         capsule_networks: Vec::new(),
     };
@@ -362,9 +444,26 @@ pub async fn handle_rpc_line(binding: &ThinMcpBinding, line: &str) -> Option<Val
             }
         }
         "resources/list" => Ok(json!({
-            "resources": [{
-                "uri": DSL_CATALOG_RESOURCE_URI,
-                "name": "kata Starlark DSL catalog",
+            "resources": [
+                {
+                    "uri": DSL_SUMMARY_RESOURCE_URI,
+                    "name": "kata Starlark DSL summary (compact)",
+                    "description": "Token-efficient Markdown cheat-sheet of all DSL builtins and enum domains (~1.5k tokens).",
+                    "mimeType": "text/markdown",
+                },
+                {
+                    "uri": DSL_CATALOG_RESOURCE_URI,
+                    "name": "kata Starlark DSL catalog (full JSON)",
+                    "description": "Complete machine-readable JSON catalog of every DSL builtin (~91 KB).",
+                    "mimeType": "application/json",
+                }
+            ]
+        })),
+        "resources/templates/list" => Ok(json!({
+            "resourceTemplates": [{
+                "uriTemplate": DSL_SYMBOL_RESOURCE_TEMPLATE,
+                "name": "kata Starlark DSL builtin lookup",
+                "description": "Full param types, defaults, docs, and enum domains for a single DSL builtin (e.g. kata://dsl/symbol/stage).",
                 "mimeType": "application/json",
             }]
         })),
@@ -373,7 +472,15 @@ pub async fn handle_rpc_line(binding: &ThinMcpBinding, line: &str) -> Option<Val
                 .get("uri")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if uri == DSL_CATALOG_RESOURCE_URI {
+            if uri == DSL_SUMMARY_RESOURCE_URI {
+                Ok(json!({
+                    "contents": [{
+                        "uri": DSL_SUMMARY_RESOURCE_URI,
+                        "mimeType": "text/markdown",
+                        "text": dsl_summary_markdown(),
+                    }]
+                }))
+            } else if uri == DSL_CATALOG_RESOURCE_URI {
                 let text = serde_json::to_string_pretty(&dsl_catalog())
                     .unwrap_or_else(|_| "{}".to_owned());
                 Ok(json!({
@@ -383,6 +490,20 @@ pub async fn handle_rpc_line(binding: &ThinMcpBinding, line: &str) -> Option<Val
                         "text": text,
                     }]
                 }))
+            } else if let Some(symbol) = uri.strip_prefix(DSL_SYMBOL_RESOURCE_PREFIX) {
+                match dsl_symbol_json(symbol) {
+                    Some(val) => {
+                        let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                        Ok(json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": text,
+                            }]
+                        }))
+                    }
+                    None => Err((-32602, format!("unknown DSL builtin symbol: {symbol}"))),
+                }
             } else {
                 Err((-32602, format!("unknown resource URI: {uri}")))
             }
@@ -459,9 +580,24 @@ mod tests {
         assert!(names.contains(&"check"));
         assert!(names.contains(&"run"));
         assert!(names.contains(&"observe"));
+        assert!(names.contains(&"pause"));
+        assert!(names.contains(&"resume"));
+        assert!(names.contains(&"cancel"));
+        assert!(names.contains(&"stage_output"));
+        assert!(names.contains(&"cluster_status"));
         assert!(!names.contains(&"approve"));
+        assert!(!names.contains(&"reject"));
         assert!(!names.contains(&"promote"));
-        assert!(!names.contains(&"cancel"));
+        assert!(!names.contains(&"discharge_stop"));
+        assert!(!names.contains(&"forge_reconcile"));
+
+        // Token-efficiency guard: compacted tools/list must stay compact (< 10 KiB).
+        let tools_json = serde_json::to_string(&list_reply["result"]["tools"]).unwrap();
+        assert!(
+            tools_json.len() < 10_240,
+            "tools/list payload regressed to {} bytes (budget < 10240)",
+            tools_json.len()
+        );
 
         let approve_reply = handle_rpc_line(
             &binding,
@@ -478,13 +614,80 @@ mod tests {
             "expected ceiling error: {text}"
         );
 
+        // Compact DSL summary resource must be < 10 KiB (vs ~91 KiB full catalog).
+        let summary_reply = handle_rpc_line(
+            &binding,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"kata://dsl/summary"}}"#,
+        )
+        .await
+        .unwrap();
+        let summary_text = summary_reply["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(summary_text.contains("`stage("));
+        assert!(
+            summary_text.len() < 10_240,
+            "kata://dsl/summary regressed to {} bytes (budget < 10240)",
+            summary_text.len()
+        );
+
+        // Per-symbol lookup resource.
+        let sym_reply = handle_rpc_line(
+            &binding,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"kata://dsl/symbol/stage"}}"#,
+        )
+        .await
+        .unwrap();
+        let sym_text = sym_reply["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(sym_text.contains("\"name\":\"stage\""));
+        assert!(sym_text.contains("enum_domains"));
+
+        // Full catalog still works.
         let res_reply = handle_rpc_line(
             &binding,
-            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"kata://dsl/catalog"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"kata://dsl/catalog"}}"#,
         )
         .await
         .unwrap();
         let catalog_text = res_reply["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(catalog_text.contains("stage"));
+    }
+
+    #[tokio::test]
+    async fn check_local_returns_structured_diagnostics_on_starlark_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("broken.star");
+        std::fs::write(
+            &bad,
+            "workflow(\"broken\", stages=[stage(unknown_kwarg=1)])\n",
+        )
+        .unwrap();
+
+        let binding = ThinMcpBinding::LocalOnly;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "check",
+                "arguments": { "workflow": bad.display().to_string() }
+            }
+        });
+        let reply = handle_rpc_line(&binding, &req.to_string()).await.unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        let env: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["data"]["passed"], false);
+        assert_eq!(env["data"]["error_count"], 1);
+        let diags = env["data"]["diagnostics"].as_array().unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0]["severity"], "error");
+        assert!(
+            diags[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("broken.star"),
+            "diagnostic should explain the compile failure: {diags:?}"
+        );
     }
 }

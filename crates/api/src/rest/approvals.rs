@@ -60,6 +60,8 @@ pub fn router() -> Router<AppState> {
         .route("/executions/{id}/approve", post(approve_execution))
         .route("/executions/{id}/reject", post(reject_execution))
         .route("/executions/{id}/cancel", post(cancel_execution))
+        .route("/executions/{id}/pause", post(pause_execution))
+        .route("/executions/{id}/resume", post(resume_execution))
         .route("/executions/{id}/promote", post(promote_execution))
         .route("/executions/{id}/park", post(park_execution))
         .route(
@@ -271,6 +273,87 @@ async fn cancel_execution(
             })),
         )
             .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Body of `POST /executions/{id}/pause`. `reason` is optional.
+#[derive(Debug, Deserialize)]
+struct PauseBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /executions/{id}/pause` — durably pause a non-terminal execution at
+/// its next stage boundary.
+async fn pause_execution(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PauseBody>>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow executor unavailable") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let execution_id = match parse_execution_id(&id) {
+        Ok(execution_id) => execution_id,
+        Err(response) => return response,
+    };
+    let reason = body.and_then(|Json(b)| b.reason);
+    match executor.pause(execution_id, reason) {
+        Ok(kata_core::operational::ExecutionPauseOutcome::Paused) => (
+            StatusCode::OK,
+            Json(json!({ "status": "paused", "paused": true, "already_paused": false })),
+        )
+            .into_response(),
+        Ok(kata_core::operational::ExecutionPauseOutcome::AlreadyPaused) => (
+            StatusCode::OK,
+            Json(json!({ "status": "paused", "paused": true, "already_paused": true })),
+        )
+            .into_response(),
+        Ok(kata_core::operational::ExecutionPauseOutcome::NotFound) => {
+            err_json(StatusCode::NOT_FOUND, format!("execution {id} not found"))
+        }
+        Ok(kata_core::operational::ExecutionPauseOutcome::AlreadyTerminal) => err_json(
+            StatusCode::CONFLICT,
+            format!("execution {id} is already terminal and cannot be paused"),
+        ),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /executions/{id}/resume` — clear a durable pause latch so the runner
+/// resumes dispatching stages immediately.
+async fn resume_execution(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow executor unavailable") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let execution_id = match parse_execution_id(&id) {
+        Ok(execution_id) => execution_id,
+        Err(response) => return response,
+    };
+    match executor.resume(execution_id) {
+        Ok(kata_core::operational::ExecutionResumeOutcome::Resumed) => (
+            StatusCode::OK,
+            Json(json!({ "status": "running", "resumed": true })),
+        )
+            .into_response(),
+        Ok(kata_core::operational::ExecutionResumeOutcome::NotPaused) => (
+            StatusCode::OK,
+            Json(json!({ "status": "running", "resumed": false })),
+        )
+            .into_response(),
+        Ok(kata_core::operational::ExecutionResumeOutcome::NotFound) => {
+            err_json(StatusCode::NOT_FOUND, format!("execution {id} not found"))
+        }
+        Ok(kata_core::operational::ExecutionResumeOutcome::AlreadyTerminal) => err_json(
+            StatusCode::CONFLICT,
+            format!("execution {id} is already terminal and cannot be resumed"),
+        ),
         Err(e) => e.into_response(),
     }
 }

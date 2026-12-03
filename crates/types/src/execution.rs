@@ -129,6 +129,9 @@ pub enum ExecutionStatus {
     Pending,
     /// `WorkflowRunner::run()` is executing.
     Running,
+    /// Paused at a stage boundary by an operator or agent; non-terminal and
+    /// durable across restarts until resumed or cancelled.
+    Paused,
     /// All stages reached a terminal state successfully.
     Completed,
     /// One or more stages failed, or the runner returned an error.
@@ -150,7 +153,7 @@ impl ExecutionStatus {
         )
     }
 
-    /// Wire string for this status (`pending` / `running` / `completed`
+    /// Wire string for this status (`pending` / `running` / `paused` / `completed`
     /// / `failed` / `cancelled`) — the `snake_case` serde tag, projected
     /// without round-tripping through serde for one field.
     #[must_use]
@@ -158,6 +161,7 @@ impl ExecutionStatus {
         match self {
             ExecutionStatus::Pending => "pending",
             ExecutionStatus::Running => "running",
+            ExecutionStatus::Paused => "paused",
             ExecutionStatus::Completed => "completed",
             ExecutionStatus::Failed => "failed",
             ExecutionStatus::Cancelled => "cancelled",
@@ -201,6 +205,10 @@ pub struct ExecutionRecord {
     pub outputs: Option<BTreeMap<String, serde_json::Value>>,
     /// Error message on failure; `None` on success or while running.
     pub error: Option<String>,
+    /// Operator- or agent-supplied pause reason while [`Self::status`] is
+    /// [`ExecutionStatus::Paused`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     /// Cumulative cost in micro-USD across all assignments that have
     /// reached `Completed`. In-flight assignments don't contribute (their
     /// cost isn't known until the worker reports `Completed`).

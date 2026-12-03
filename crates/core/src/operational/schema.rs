@@ -355,7 +355,7 @@ use crate::store::sqlite_backed::{self, apply_wal_pragmas};
 ///
 /// A stamp ABOVE this is a newer binary's database and is refused before SQLite
 /// is opened at all.
-pub const OPERATIONAL_SCHEMA_VERSION: i64 = 50;
+pub const OPERATIONAL_SCHEMA_VERSION: i64 = 51;
 
 /// Milliseconds a blocked writer/reader waits on a held SQLite lock before it
 /// surfaces `SQLITE_BUSY`. Mirrors the workspace-wide 5s posture so the single
@@ -450,6 +450,12 @@ CREATE TABLE IF NOT EXISTS execution_lifecycle (
 CREATE INDEX IF NOT EXISTS idx_execution_lifecycle_active
     ON execution_lifecycle (execution_id)
     WHERE state IN ('admitting', 'running', 'terminalizing');
+CREATE TABLE IF NOT EXISTS execution_pauses (
+    execution_id       BLOB    NOT NULL PRIMARY KEY,
+    paused_at_ms       INTEGER NOT NULL,
+    reason             TEXT,
+    FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS execution_cleanup_obligations (
     execution_id       BLOB    NOT NULL PRIMARY KEY,
     disposition        TEXT    NOT NULL,
@@ -1726,6 +1732,7 @@ pub const OPERATIONAL_TABLES: &[&str] = &[
     "programs",
     "invocations",
     "execution_lifecycle",
+    "execution_pauses",
     "execution_cleanup_obligations",
     "transitions",
     "transition_sequence",
@@ -1814,6 +1821,10 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "terminal_started_at_ms",
             "finished_at_ms",
         ],
+    ),
+    (
+        "execution_pauses",
+        &["execution_id", "paused_at_ms", "reason"],
     ),
     (
         "execution_cleanup_obligations",

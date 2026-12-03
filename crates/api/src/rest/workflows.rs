@@ -60,7 +60,14 @@ use crate::executor::{ExecutorError, StageOutputResult};
 /// Serde status tags a listed [`kata_types::execution::ExecutionRecord`] can
 /// carry — the whitelist the `GET /executions?status=` filter validates against.
 /// Kept in lockstep with [`kata_types::execution::ExecutionStatus::as_tag`].
-const EXECUTION_STATUS_TAGS: &[&str] = &["pending", "running", "completed", "failed", "cancelled"];
+const EXECUTION_STATUS_TAGS: &[&str] = &[
+    "pending",
+    "running",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+];
 use crate::state::AppState;
 
 /// Build the workflow + execution sub-router.

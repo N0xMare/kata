@@ -224,7 +224,7 @@ pub(super) fn workspace_execution_summary(
     for record in executions {
         match &record.status {
             ExecutionStatus::Pending => summary.pending += 1,
-            ExecutionStatus::Running => summary.running += 1,
+            ExecutionStatus::Running | ExecutionStatus::Paused => summary.running += 1,
             ExecutionStatus::Completed => summary.completed += 1,
             ExecutionStatus::Failed => summary.failed += 1,
             ExecutionStatus::Cancelled => summary.cancelled += 1,

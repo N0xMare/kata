@@ -86,6 +86,7 @@ fn record_with_operator_evidence() -> ExecutionRecord {
         worker_id: "worker-a".to_string(),
         outputs: None,
         error: None,
+        pause_reason: None,
         running_cost_micro_usd: 0,
         child_cost_micro_usd: 0,
         metering: kata_types::metering::MeteringSummary::default(),

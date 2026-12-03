@@ -149,7 +149,52 @@ pub struct RunRequest {
 pub struct ObserveRequest {
     /// Execution id (Ulid as a string).
     pub execution_id: String,
+    /// When `true`, omit `stage_outputs` to keep the response token-bounded
+    /// (use `stage_output` to inspect a specific stage on demand).
+    #[serde(default)]
+    pub compact: bool,
 }
+
+/// Default byte ceiling on [`StageOutputRequest::tail_bytes`].
+pub const DEFAULT_STAGE_OUTPUT_TAIL_BYTES: u32 = 8_192;
+
+/// Hard maximum on [`StageOutputRequest::tail_bytes`].
+pub const MAX_STAGE_OUTPUT_TAIL_BYTES: u32 = 65_536;
+
+/// `Operation::Pause` — pause a non-terminal execution at its next stage boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PauseRequest {
+    /// Execution id to pause.
+    pub execution_id: String,
+    /// Optional human/agent reason recorded on the pause row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `Operation::Resume` — resume a paused execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeRequest {
+    /// Execution id to resume.
+    pub execution_id: String,
+}
+
+/// `Operation::StageOutput` — read bounded output for a single stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageOutputRequest {
+    /// Execution id (Ulid as a string).
+    pub execution_id: String,
+    /// Stage name; when omitted, selects the failed or most-recently-active stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Maximum UTF-8 bytes returned from the tail of the serialized output
+    /// (`1..=65536`, default `8192`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_bytes: Option<u32>,
+}
+
+/// `Operation::ClusterStatus` — read a compact cluster health & inventory snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClusterStatusRequest {}
 
 /// `Operation::List` — enumerate recent executions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

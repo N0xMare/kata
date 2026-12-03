@@ -211,6 +211,9 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
         | (
             &Method::POST,
             "/api/v1/executions"
+            | "/api/v1/executions/{id}/cancel"
+            | "/api/v1/executions/{id}/pause"
+            | "/api/v1/executions/{id}/resume"
             | "/api/v1/executions/{id}/external-inputs"
             | "/api/v1/agents/run"
             | "/api/v1/memory",
@@ -221,7 +224,6 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             &Method::POST,
             "/api/v1/executions/{id}/approve"
             | "/api/v1/executions/{id}/reject"
-            | "/api/v1/executions/{id}/cancel"
             | "/api/v1/executions/{id}/promote"
             | "/api/v1/executions/{id}/park"
             | "/api/v1/executions/{id}/human-request-answer"
@@ -360,6 +362,17 @@ mod tests {
             ),
             ApiScope::Operate
         );
+        for tmpl in [
+            "/api/v1/executions/{id}/cancel",
+            "/api/v1/executions/{id}/pause",
+            "/api/v1/executions/{id}/resume",
+        ] {
+            assert_eq!(
+                required_scope(&Method::POST, Some(tmpl), "/api/v1/executions/01H/x"),
+                ApiScope::Operate,
+                "{tmpl} must require Operate"
+            );
+        }
     }
 
     #[test]
@@ -367,7 +380,6 @@ mod tests {
         for tmpl in [
             "/api/v1/executions/{id}/approve",
             "/api/v1/executions/{id}/reject",
-            "/api/v1/executions/{id}/cancel",
             "/api/v1/executions/{id}/promote",
             "/api/v1/executions/{id}/park",
             "/api/v1/executions/{id}/human-request-answer",
@@ -402,7 +414,18 @@ mod tests {
     fn ops_route_scope_is_per_operation() {
         let tmpl = Some("/api/v1/ops/{operation}");
         // Operate-class operations.
-        for op in ["run", "observe", "check", "author"] {
+        for op in [
+            "run",
+            "observe",
+            "check",
+            "author",
+            "list",
+            "pause",
+            "resume",
+            "cancel",
+            "stage_output",
+            "cluster_status",
+        ] {
             assert_eq!(
                 required_scope(&Method::POST, tmpl, &format!("/api/v1/ops/{op}")),
                 ApiScope::Operate,
@@ -412,7 +435,13 @@ mod tests {
         // Approve-class operations funnel through the SAME route yet demand
         // Approve — closing the hole where an Operate token could POST
         // /ops/approve to resolve its own gate.
-        for op in ["approve", "reject", "cancel", "promote"] {
+        for op in [
+            "approve",
+            "reject",
+            "promote",
+            "discharge_stop",
+            "forge_reconcile",
+        ] {
             assert_eq!(
                 required_scope(&Method::POST, tmpl, &format!("/api/v1/ops/{op}")),
                 ApiScope::Approve,

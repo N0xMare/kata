@@ -170,6 +170,22 @@ pub struct CancelOutcome {
     pub child_executions_cancelled: usize,
 }
 
+/// Server response shape for `POST /api/v1/executions/{id}/pause`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PauseOutcome {
+    /// Whether the execution holds a durable pause latch.
+    pub paused: bool,
+    /// Whether the execution was already paused prior to this call.
+    pub already_paused: bool,
+}
+
+/// Server response shape for `POST /api/v1/executions/{id}/resume`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ResumeOutcome {
+    /// Whether an active pause latch was cleared (`false` if already running).
+    pub resumed: bool,
+}
+
 /// Typed shape returned by `kata run current` /
 /// [`KataClient::current_execution`]. A trimmed
 /// [`crate::types::ExecutionRecord`] (just the fields the CLI shows
@@ -968,6 +984,42 @@ impl KataClient {
             .http
             .post(self.url(&format!("/executions/{exec}/cancel")))
             .json(&body)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// `POST /api/v1/executions/{id}/pause` — durably pause an execution at its
+    /// next stage boundary.
+    pub async fn pause(
+        &self,
+        execution_id: impl AsRef<str>,
+        reason: Option<&str>,
+    ) -> Result<PauseOutcome, KataClientError> {
+        let exec = execution_id.as_ref();
+        let body = serde_json::json!({ "reason": reason });
+        let resp = self
+            .inner
+            .http
+            .post(self.url(&format!("/executions/{exec}/pause")))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// `POST /api/v1/executions/{id}/resume` — clear a durable pause latch.
+    pub async fn resume(
+        &self,
+        execution_id: impl AsRef<str>,
+    ) -> Result<ResumeOutcome, KataClientError> {
+        let exec = execution_id.as_ref();
+        let resp = self
+            .inner
+            .http
+            .post(self.url(&format!("/executions/{exec}/resume")))
             .send()
             .await?;
         let resp = ok_or_status(resp).await?;

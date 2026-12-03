@@ -795,6 +795,11 @@ pub(super) fn latch_cancel_in_tx(
         "code": CANCEL_LATCH_REASON_CODE,
         "message": bounded_reason_message(message),
     }));
+    tx.execute(
+        "DELETE FROM execution_pauses WHERE execution_id = ?1",
+        params![execution_id.to_bytes().as_ref()],
+    )
+    .map_err(|e| KataError::Storage(format!("operational.db clear pause on cancel: {e}")))?;
     latch_terminal_intent_in_tx(
         tx,
         execution_id,

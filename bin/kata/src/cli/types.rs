@@ -361,6 +361,14 @@ pub enum RunCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Durably pause a non-terminal execution at its next stage boundary.
+    Pause {
+        execution_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Resume a paused execution immediately.
+    Resume { execution_id: String },
     /// Promote a completed execution's candidate workspace onto the base branch.
     Promote { execution_id: String },
     /// Ask a pending forge export's remote and forge again, now.
@@ -418,8 +426,15 @@ pub enum WorkflowsCmd {
         #[arg(long)]
         show_rendered: bool,
     },
-    /// Print the machine-readable catalog of the native Starlark DSL surface.
-    Schema,
+    /// Print the Starlark DSL catalog (full JSON, `--compact` Markdown summary, or `--symbol <name>`).
+    Schema {
+        /// Print a compact token-efficient Markdown summary (~1.5k tokens) instead of full JSON.
+        #[arg(long, conflicts_with = "symbol")]
+        compact: bool,
+        /// Print full docs and enum domains for a single DSL builtin (e.g. `stage`, `loop`).
+        #[arg(long, value_name = "NAME")]
+        symbol: Option<String>,
+    },
 }
 
 /// Subcommands for `kata skill` — wire kata into a host coding agent.

@@ -261,6 +261,19 @@ impl WorkflowRunner {
                 // than letting them map a head that has not advanced.
                 self.drive_pending_work_applies()?;
                 self.drive_pending_workspace_effects()?;
+                // Stage-boundary pause gate: any in-flight stage finishes cleanly
+                // and its `/work` delta applies above, then while paused we stop
+                // dispatching retries, expansions, or newly ready stages until
+                // `resume_execution` or `latch_execution_cancel` wakes the loop.
+                if self
+                    .dispatcher
+                    .execution_lifecycle()
+                    .db()
+                    .is_execution_paused(self.execution_id)?
+                {
+                    self.fold_to_head(&mut applied, &mut outputs)?;
+                    break;
+                }
                 // A validation retry rides AFTER the apply drive:
                 // its capsule maps the stage's `/work` head, and the invalid
                 // attempt's delta must have landed for the retry to "start from
@@ -353,9 +366,15 @@ impl WorkflowRunner {
             // durable still reads as in-flight here (it stays `Ready` until its
             // Completed event is folded), so the DashMap-leads-durable-head
             // window that produced the ~5% flake is invisible to this check.
-            if self.orchestrator.has_in_flight_stage() {
-                // In-flight work exists; park until the AUTHORITY PLANE commits
-                // something, then re-fold.
+            let is_paused = self
+                .dispatcher
+                .execution_lifecycle()
+                .db()
+                .is_execution_paused(self.execution_id)?;
+            if self.orchestrator.has_in_flight_stage() || is_paused {
+                // In-flight work exists — or the execution holds a durable
+                // stage-boundary pause latch; park until the AUTHORITY PLANE commits
+                // something (a stage terminal, a resume, or a cancel), then re-fold.
                 //
                 // BOTH DIRECTIONS TERMINATE. The tail-reached-and-nothing-in-flight case never
                 // gets here: it falls through to the stuck verdict below and
@@ -402,7 +421,9 @@ impl WorkflowRunner {
                 // which is the property the restart half of that same smoke asserts.
                 // `AdmissionClosed` is the state's existing name and its own docs
                 // already forbid reading it as a failed occurrence.
-                if self.dispatcher.graceful_shutdown_began() && self.detach_loses_nothing() {
+                let detach_ok = (is_paused && !self.orchestrator.has_in_flight_stage())
+                    || self.detach_loses_nothing();
+                if self.dispatcher.graceful_shutdown_began() && detach_ok {
                     info!(
                         execution_id = %self.execution_id,
                         applied,

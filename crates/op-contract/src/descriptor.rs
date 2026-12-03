@@ -9,13 +9,14 @@
 use crate::envelope::OpResponse;
 use crate::operation::Operation;
 use crate::requests::{
-    ApproveRequest, AuthorRequest, CancelRequest, CheckRequest, DischargeStopRequest,
-    ForgeReconcileRequest, ListRequest, ObserveRequest, PromoteRequest, RejectRequest, RunRequest,
+    ApproveRequest, AuthorRequest, CancelRequest, CheckRequest, ClusterStatusRequest,
+    DischargeStopRequest, ForgeReconcileRequest, ListRequest, ObserveRequest, PauseRequest,
+    PromoteRequest, RejectRequest, ResumeRequest, RunRequest, StageOutputRequest,
 };
 use crate::responses::{
-    ApproveResponse, AuthorResponse, CancelResponse, CheckResponse, DischargeStopResponse,
-    ForgeReconcileResponse, ListResponse, ObserveResponse, PromoteResponse, RejectResponse,
-    RunResponse,
+    ApproveResponse, AuthorResponse, CancelResponse, CheckResponse, ClusterStatusResponse,
+    DischargeStopResponse, ForgeReconcileResponse, ListResponse, ObserveResponse, PauseResponse,
+    PromoteResponse, RejectResponse, ResumeResponse, RunResponse, StageOutputResponse,
 };
 
 /// The published contract for one operation: its stable name plus the derived
@@ -57,6 +58,10 @@ macro_rules! operation_table {
             (Operation::Run, RunRequest, RunResponse),
             (Operation::Observe, ObserveRequest, ObserveResponse),
             (Operation::List, ListRequest, ListResponse),
+            (Operation::Pause, PauseRequest, PauseResponse),
+            (Operation::Resume, ResumeRequest, ResumeResponse),
+            (Operation::StageOutput, StageOutputRequest, StageOutputResponse),
+            (Operation::ClusterStatus, ClusterStatusRequest, ClusterStatusResponse),
             (Operation::Approve, ApproveRequest, ApproveResponse),
             (Operation::Reject, RejectRequest, RejectResponse),
             (Operation::Cancel, CancelRequest, CancelResponse),
@@ -112,6 +117,10 @@ mod tests {
         assert!(published_by::<RunResponse>());
         assert!(published_by::<ObserveResponse>());
         assert!(published_by::<ListResponse>());
+        assert!(published_by::<PauseResponse>());
+        assert!(published_by::<ResumeResponse>());
+        assert!(published_by::<StageOutputResponse>());
+        assert!(published_by::<ClusterStatusResponse>());
         assert!(published_by::<ApproveResponse>());
         assert!(published_by::<RejectResponse>());
         assert!(published_by::<CancelResponse>());
@@ -214,10 +223,33 @@ mod tests {
         rt_req!(
             req::ObserveRequest,
             req::ObserveRequest {
-                execution_id: "01H".into()
+                execution_id: "01H".into(),
+                compact: true,
             }
         );
         rt_req!(req::ListRequest, req::ListRequest { limit: Some(10) });
+        rt_req!(
+            req::PauseRequest,
+            req::PauseRequest {
+                execution_id: "01H".into(),
+                reason: Some("inspecting candidate".into()),
+            }
+        );
+        rt_req!(
+            req::ResumeRequest,
+            req::ResumeRequest {
+                execution_id: "01H".into(),
+            }
+        );
+        rt_req!(
+            req::StageOutputRequest,
+            req::StageOutputRequest {
+                execution_id: "01H".into(),
+                stage: Some("build".into()),
+                tail_bytes: Some(4096),
+            }
+        );
+        rt_req!(req::ClusterStatusRequest, req::ClusterStatusRequest {});
         rt_req!(
             req::ApproveRequest,
             req::ApproveRequest {
@@ -282,6 +314,7 @@ mod tests {
                     error_count: 0,
                     warning_count: 0,
                     info_count: 0,
+                    diagnostics: Vec::new(),
                     deferred_node_facts: Vec::new(),
                     capsule_networks: Vec::new(),
                 },
@@ -304,10 +337,16 @@ mod tests {
                     workflow_name: "kata-loop".into(),
                     status: "running".into(),
                     terminal: false,
+                    paused: false,
+                    pause_reason: None,
                     current_stage: Some("plan".into()),
                     last_stage: Some("plan".into()),
                     failure_reason: None,
+                    completed_stages: Vec::new(),
                     stage_outputs: std::collections::BTreeMap::new(),
+                    pending_approvals: Vec::new(),
+                    running_cost_micro_usd: 0,
+                    elapsed_ms: Some(1200),
                     wave: None,
                     iteration: Some(0),
                     terminal_detail: None,
@@ -324,6 +363,54 @@ mod tests {
                         status: "running".into(),
                         submitted_at_ms: 0,
                     }],
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::Pause,
+                resp::PauseResponse {
+                    execution_id: "01H".into(),
+                    paused: true,
+                    already_paused: false,
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::Resume,
+                resp::ResumeResponse {
+                    execution_id: "01H".into(),
+                    resumed: true,
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::StageOutput,
+                resp::StageOutputResponse {
+                    execution_id: "01H".into(),
+                    stage: "build".into(),
+                    status: "completed".into(),
+                    truncated: false,
+                    total_bytes: 12,
+                    output: "{\"ok\":true}".into(),
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::ClusterStatus,
+                resp::ClusterStatusResponse {
+                    active_executions: 1,
+                    paused_executions: 0,
+                    pending_approvals: 0,
+                    workers_total: 1,
+                    workers_alive: 1,
+                    workers: vec![resp::WorkerBrief {
+                        worker_id: "w1".into(),
+                        transport: "local_socket".into(),
+                        capabilities: vec!["oci".into()],
+                        alive: true,
+                        active_assignments: 1,
+                    }],
+                    workflows: vec!["hello-workflow".into()],
                 },
             ))
             .unwrap(),

@@ -147,7 +147,6 @@ fn human_gate_routes() -> Vec<(Method, String)> {
     vec![
         (Method::POST, format!("/api/v1/executions/{EID}/approve")),
         (Method::POST, format!("/api/v1/executions/{EID}/reject")),
-        (Method::POST, format!("/api/v1/executions/{EID}/cancel")),
         (Method::POST, format!("/api/v1/executions/{EID}/promote")),
         (
             Method::POST,
@@ -195,7 +194,13 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
     let cfg = signed_config();
     let operate = bearer(ApiScope::Operate);
 
-    for op in ["approve", "reject", "cancel", "promote"] {
+    for op in [
+        "approve",
+        "reject",
+        "promote",
+        "discharge_stop",
+        "forge_reconcile",
+    ] {
         let got = status(
             &cfg,
             Method::POST,
@@ -210,14 +215,29 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
         );
     }
 
-    // An operate-class operation over the SAME route is allowed through.
-    let got = status(&cfg, Method::POST, "/api/v1/ops/run", Some(&operate)).await;
-    assert_ne!(
-        got,
-        StatusCode::FORBIDDEN,
-        "/ops/run must not 403 for Operate"
-    );
-    assert_ne!(got, StatusCode::UNAUTHORIZED);
+    // Operate-class operations over the SAME route are allowed through.
+    for op in [
+        "run",
+        "pause",
+        "resume",
+        "cancel",
+        "stage_output",
+        "cluster_status",
+    ] {
+        let got = status(
+            &cfg,
+            Method::POST,
+            &format!("/api/v1/ops/{op}"),
+            Some(&operate),
+        )
+        .await;
+        assert_ne!(
+            got,
+            StatusCode::FORBIDDEN,
+            "/ops/{op} must not 403 for Operate"
+        );
+        assert_ne!(got, StatusCode::UNAUTHORIZED);
+    }
 }
 
 // (b) An OPERATE token is ACCEPTED on operate routes. `/api/v1/system/status` is not

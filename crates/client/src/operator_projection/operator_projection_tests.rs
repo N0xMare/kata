@@ -157,6 +157,7 @@ fn completed_record_for_report() -> ExecutionRecord {
             serde_json::json!({"summary": "done"}),
         )])),
         error: None,
+        pause_reason: None,
         running_cost_micro_usd: 0,
         child_cost_micro_usd: 0,
         metering: kata_types::metering::MeteringSummary::default(),

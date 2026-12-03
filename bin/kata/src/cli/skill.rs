@@ -215,35 +215,44 @@ through MCP tools — no shell required for the core loop.
 Workflows are written in **Starlark** (`.star`). TOML is only the node config
 (`kata.toml`); there is no TOML or Markdown workflow format.
 
-## The loop: author → check → run → observe
+## The loop: cluster_status → author → check → run → observe → control
 
-Use these kata MCP tools, in order:
+Use these kata MCP tools:
 
-1. **`author`** — scaffold a project-local kata config and workflow library
+1. **`cluster_status`** — compact snapshot of live workers, active/paused runs,
+   pending human gates, and available workflow names. Call once before submitting
+   to verify workers are online.
+2. **`author`** — scaffold a project-local kata config and workflow library
    (equivalent to `kata init`). Run once per project.
-2. **`check`** — compile and verify a workflow into the checked execution IR
+3. **`check`** — compile and verify a workflow into the checked execution IR
    WITHOUT running it. Pass `{ "workflow": "<name-or-path>" }`, or
-   `{ "all": true }` to check every effective workflow. A library name is checked
-   by the main, against the library a `run` by that name compiles from; a `.star`
-   path and `all` are checked here, on your machine, and name the node facts they
-   could not judge in `deferred_node_facts`. Fix every diagnostic it reports
-   before running — `check` is your fast, model-free feedback loop.
-3. **`run`** — submit a workflow for execution on the installed kata main. Pass a
+   `{ "all": true }` to check every effective workflow. Returns structured
+   `diagnostics` (severity, code, stage, line, message, hint) so you can fix
+   errors in one turn.
+4. **`run`** — submit a workflow for execution on the installed kata main. Pass a
    library `{ "workflow": "<name>" }`, a `.star` path (read here and submitted
-   as its source), or an inline `{ "workflow_starlark": "<source>" }` body to
-   author-and-submit in one call.
-   It returns an `execution_id`.
-4. **`observe`** — read an execution's state. Pass `{ "execution_id": "<id>" }`
-   and poll until `data.terminal == true`; the terminal `data.status` is
-   `completed` / `failed` / `cancelled`.
-5. **`list`** — enumerate recent executions (id, status, workflow, started) when
+   as its source), or an inline `{ "workflow_starlark": "<source>" }` body.
+   Set `wait: true` (bounded) to avoid extra poll rounds on fast runs.
+5. **`observe`** — read an execution's state (`{ "execution_id": "<id>", "compact": true }`).
+   Poll until `data.terminal == true` (`completed` / `failed` / `cancelled`) or
+   inspect `data.paused`, `data.pending_approvals`, `data.failure_reason`, and
+   `data.completed_stages`.
+6. **`stage_output`** — fetch tail-bounded output (`tail_bytes`, default 8192)
+   for one stage (omit `stage` to inspect the failed or last-active stage).
+7. **`pause`** / **`resume`** / **`cancel`** — full operational lifecycle control:
+   `pause` halts cleanly at the next stage boundary (durable across restarts),
+   `resume` unparks it immediately, and `cancel` latches terminal stop and asks
+   live workers to terminate.
+8. **`list`** — enumerate recent executions (id, status, workflow, started) when
    you need to find a run you did not just submit.
 
-## Discovering the DSL
+## Discovering the DSL (token-efficient)
 
-- The MCP resource `kata://workflows/dsl-catalog` (via `resources/read`) is the
-  machine-readable catalog of every workflow builtin — its kwargs, types, and
-  defaults. Read it instead of guessing the DSL.
+- Read **`kata://dsl/summary`** first (~1.5k-token Markdown cheat-sheet of every
+  builtin signature and enum domain).
+- Read **`kata://dsl/symbol/<name>`** (e.g. `kata://dsl/symbol/stage`) when you
+  need full parameter types and defaults for one builtin.
+- Only read `kata://dsl/catalog` (~91 KB full JSON) if you need raw schema export.
 - Curated starting points live under `workflows/examples/` in the kata
   distribution; copy-adapt one rather than writing from scratch.
 

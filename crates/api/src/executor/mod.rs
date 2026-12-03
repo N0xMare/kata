@@ -5843,6 +5843,20 @@ impl WorkflowExecutor {
                 }
             };
         }
+        if !record.status.is_terminal()
+            && let Some(pause) = self
+                .execution_lifecycle
+                .db()
+                .execution_pause(execution_id)
+                .map_err(|error| {
+                    ExecutorError::DurabilityFailed(format!(
+                        "read durable pause row for execution {execution_id}: {error}"
+                    ))
+                })?
+        {
+            record.status = ExecutionStatus::Paused;
+            record.pause_reason = pause.reason;
+        }
         // A MAIN-RESOLVED failure lives on the `main_resolved` transition
         // (`work_fanin_conflict`, a `WorkApply`/`WorkspaceEffect` failure, a
         // scope refusal) and never in the attempt fold, so without this fill
@@ -6821,6 +6835,35 @@ impl WorkflowExecutor {
             pending.extend(children);
         }
         Ok(outcome)
+    }
+
+    /// Durably pause a non-terminal execution at its next stage boundary.
+    pub fn pause(
+        &self,
+        execution_id: Ulid,
+        reason: Option<String>,
+    ) -> Result<kata_core::operational::ExecutionPauseOutcome, ExecutorError> {
+        let _admission = self.enter_admission()?;
+        self.execution_lifecycle
+            .db()
+            .pause_execution(execution_id, reason.as_deref())
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!("pause execution {execution_id}: {error}"))
+            })
+    }
+
+    /// Clear a durable pause latch so the runner resumes dispatching stages immediately.
+    pub fn resume(
+        &self,
+        execution_id: Ulid,
+    ) -> Result<kata_core::operational::ExecutionResumeOutcome, ExecutorError> {
+        let _admission = self.enter_admission()?;
+        self.execution_lifecycle
+            .db()
+            .resume_execution(execution_id)
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!("resume execution {execution_id}: {error}"))
+            })
     }
 
     /// The children every live `Invoke` attempt of `execution_id`
