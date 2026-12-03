@@ -241,7 +241,14 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
                 argv: vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "for d in /sys/class/net/*; do [ -e \"$d/device\" ] && basename \"$d\"; done; true".into(),
+                    "for d in /sys/class/net/*; do [ -e \"$d/device\" ] && printf 'NIC=%s\\n' \"$(basename \"$d\")\"; done; \
+                     printf 'LO_FLAGS=%s\\n' \"$(cat /sys/class/net/lo/flags)\"; \
+                     (printf 'LOOPBACK_OK\\n' | nc -l -p 18999 >/dev/null 2>&1) & \
+                     srv=$!; sleep 0.1; \
+                     resp=$(nc 127.0.0.1 18999 2>&1 || true); \
+                     kill \"$srv\" 2>/dev/null || true; \
+                     wait \"$srv\" 2>/dev/null || true; \
+                     printf 'LO_TCP=%s\\n' \"$resp\"".into(),
                 ],
                 env: Vec::new(),
                 cwd: "/work".into(),
@@ -261,16 +268,18 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             .unwrap();
         let out = h.wait_completed("assign-offline-1", pid).unwrap();
         assert_eq!(out.exit_code, Some(0));
-        let hw_nics: Vec<String> = fs::read_to_string(spool_dir.join("stdout"))
-            .unwrap()
+        let stdout = fs::read_to_string(spool_dir.join("stdout")).unwrap();
+        let hw_nics: Vec<&str> = stdout
             .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+            .filter_map(|l| l.strip_prefix("NIC="))
             .collect();
         assert!(
             hw_nics.is_empty(),
-            "offline Firecracker microVM must have ZERO hardware/virtio NICs: {hw_nics:?}"
+            "offline Firecracker microVM must have ZERO hardware/virtio NICs: {hw_nics:?}\nstdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("LO_TCP=LOOPBACK_OK"),
+            "offline Firecracker microVM must bring `lo` UP so 127.0.0.1 loopback TCP works hermetically inside the VM!\nstdout:\n{stdout}"
         );
     }
 

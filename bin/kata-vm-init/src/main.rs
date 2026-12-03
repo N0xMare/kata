@@ -5,9 +5,10 @@
 //! 1. Mount kernel pseudo-filesystems (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`).
 //! 2. Connect over `AF_VSOCK` to the host (`VMADDR_CID_HOST`, port `5000`) and
 //!    announce `GuestVsockFrame::Ready { kernel_release }`.
-//! 3. Mount a size-bounded `tmpfs` at `/work`, optionally bring up `lo` and
-//!    start the L7 loopback-to-vsock egress relay (`127.0.0.1:18080` -> host
-//!    vsock port `5002`).
+//! 3. Mount a size-bounded `tmpfs` at `/work`, bring up guest loopback (`lo`,
+//!    `127.0.0.1/8`) unconditionally via `NETLINK_ROUTE`, and optionally start
+//!    the L7 loopback-to-vsock egress relay (`127.0.0.1:18080` -> host vsock
+//!    port `5002`).
 //! 4. Receive materialized `/work` input files over strict length-prefixed
 //!    vsock frames (zero host-side ext4 mount or parser).
 //! 5. Run either a one-shot shell stage (capturing stdout/stderr up to the
@@ -100,6 +101,7 @@ mod linux_vm_init {
         };
 
         mount_work_tmpfs(work_tmpfs_mib)?;
+        bring_loopback_up()?;
         if egress_enabled {
             start_loopback_egress_relay()?;
         }
@@ -218,28 +220,96 @@ mod linux_vm_init {
         }
     }
 
-    fn bring_loopback_up() {
-        let attempts: &[(&str, &[&str])] = &[
-            (
-                "/bin/busybox",
-                &["ip", "addr", "add", "127.0.0.1/8", "dev", "lo"],
-            ),
-            ("/bin/busybox", &["ip", "link", "set", "lo", "up"]),
-            ("/bin/busybox", &["ifconfig", "lo", "127.0.0.1", "up"]),
-            ("ip", &["addr", "add", "127.0.0.1/8", "dev", "lo"]),
-            ("ip", &["link", "set", "lo", "up"]),
-        ];
-        for &(bin, args) in attempts {
-            let _ = Command::new(bin)
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+    /// Bring guest loopback (`lo`) UP with `127.0.0.1/8` via pure-Rust
+    /// `NETLINK_ROUTE` (`RTM_NEWLINK` + `RTM_NEWADDR`) so offline microVMs
+    /// support hermetic `127.0.0.1` loopback tests without needing `ip` or
+    /// `busybox` in the Nix environment closure.
+    fn bring_loopback_up() -> Result<(), String> {
+        use rustix::net::netlink::SocketAddrNetlink;
+        use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketType, recv, sendto, socket};
+
+        const NLMSG_ERROR: u16 = 2;
+        const RTM_NEWLINK: u16 = 16;
+        const RTM_NEWADDR: u16 = 20;
+        const NLM_F_REQUEST: u16 = 0x0001;
+        const NLM_F_ACK: u16 = 0x0004;
+        const NLM_F_EXCL: u16 = 0x0200;
+        const NLM_F_CREATE: u16 = 0x0400;
+        const IFF_UP: u32 = 0x1;
+        const AF_INET: u8 = 2;
+        const RT_SCOPE_HOST: u8 = 254;
+        const IFA_LOCAL: u16 = 2;
+        const IFA_ADDRESS: u16 = 1;
+        const EEXIST_NEG: i32 = -17;
+
+        let lo_ifindex: u32 = fs::read_to_string("/sys/class/net/lo/ifindex")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1);
+
+        // Protocol 0 on AF_NETLINK is NETLINK_ROUTE (Linux netlink(7)).
+        let sock = socket(AddressFamily::NETLINK, SocketType::RAW, None)
+            .map_err(|e| format!("open NETLINK_ROUTE socket: {e}"))?;
+        let kernel_addr = SocketAddrNetlink::new(0, 0);
+
+        let send_and_check = |msg: &[u8], allow_eexist: bool, label: &str| -> Result<(), String> {
+            sendto(&sock, msg, SendFlags::empty(), &kernel_addr)
+                .map_err(|e| format!("netlink send {label}: {e}"))?;
+            let mut reply = [0u8; 1024];
+            let (n, _) = recv(&sock, &mut reply, RecvFlags::empty())
+                .map_err(|e| format!("netlink recv {label}: {e}"))?;
+            if n < 20 {
+                return Err(format!("netlink {label}: truncated reply ({n} bytes)"));
+            }
+            let nl_type = u16::from_ne_bytes([reply[4], reply[5]]);
+            if nl_type == NLMSG_ERROR {
+                let err_code = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+                if err_code != 0 && !(allow_eexist && err_code == EEXIST_NEG) {
+                    return Err(format!("netlink {label} failed with errno {}", -err_code));
+                }
+            }
+            Ok(())
+        };
+
+        // 1. RTM_NEWLINK: set IFF_UP on `lo` (16-byte nlmsghdr + 16-byte ifinfomsg = 32 bytes).
+        let mut link_msg = [0u8; 32];
+        link_msg[0..4].copy_from_slice(&32u32.to_ne_bytes());
+        link_msg[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());
+        link_msg[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+        link_msg[8..12].copy_from_slice(&1u32.to_ne_bytes()); // seq=1
+        link_msg[20..24].copy_from_slice(&lo_ifindex.cast_signed().to_ne_bytes());
+        link_msg[24..28].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_flags
+        link_msg[28..32].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_change
+        send_and_check(&link_msg, false, "RTM_NEWLINK lo up")?;
+
+        // 2. RTM_NEWADDR: ensure 127.0.0.1/8 is bound on `lo` (ignore EEXIST if kernel auto-bound).
+        // 16-byte nlmsghdr + 8-byte ifaddrmsg + 2 * (4-byte rta + 4-byte IPv4) = 40 bytes.
+        let mut addr_msg = [0u8; 40];
+        addr_msg[0..4].copy_from_slice(&40u32.to_ne_bytes());
+        addr_msg[4..6].copy_from_slice(&RTM_NEWADDR.to_ne_bytes());
+        addr_msg[6..8].copy_from_slice(
+            &(NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK).to_ne_bytes(),
+        );
+        addr_msg[8..12].copy_from_slice(&2u32.to_ne_bytes()); // seq=2
+        addr_msg[16] = AF_INET;
+        addr_msg[17] = 8; // prefixlen /8
+        addr_msg[18] = 0; // ifa_flags
+        addr_msg[19] = RT_SCOPE_HOST;
+        addr_msg[20..24].copy_from_slice(&lo_ifindex.to_ne_bytes());
+        // RTA 1: IFA_LOCAL = 127.0.0.1
+        addr_msg[24..26].copy_from_slice(&8u16.to_ne_bytes());
+        addr_msg[26..28].copy_from_slice(&IFA_LOCAL.to_ne_bytes());
+        addr_msg[28..32].copy_from_slice(&[127, 0, 0, 1]);
+        // RTA 2: IFA_ADDRESS = 127.0.0.1
+        addr_msg[32..34].copy_from_slice(&8u16.to_ne_bytes());
+        addr_msg[34..36].copy_from_slice(&IFA_ADDRESS.to_ne_bytes());
+        addr_msg[36..40].copy_from_slice(&[127, 0, 0, 1]);
+        send_and_check(&addr_msg, true, "RTM_NEWADDR 127.0.0.1/8")?;
+
+        Ok(())
     }
 
     fn start_loopback_egress_relay() -> Result<(), String> {
-        bring_loopback_up();
         let listener = TcpListener::bind(GUEST_EGRESS_LISTEN)
             .map_err(|e| format!("bind guest egress loopback {GUEST_EGRESS_LISTEN}: {e}"))?;
         thread::spawn(move || {

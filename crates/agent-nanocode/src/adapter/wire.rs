@@ -788,6 +788,13 @@ impl nanocode_sync::Stream for MessagesStream {
         match nanocode_sync::Stream::poll_next(this.body.as_mut(), context) {
             Poll::Ready(Some(Ok(chunk))) => {
                 this.sse.feed(&chunk);
+                // Commit usage immediately once `message_stop` is parsed, before
+                // handing the chunk up to nanocode: on streaming proxies the HTTP
+                // body may close (or `MessagesStream` drop) slightly after
+                // nanocode finishes the turn and reads `Wire::usage()`.
+                if this.sse.stopped {
+                    this.end(None);
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
@@ -795,6 +802,7 @@ impl nanocode_sync::Stream for MessagesStream {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
+                this.sse.finish();
                 this.end(None);
                 Poll::Ready(None)
             }
@@ -827,6 +835,16 @@ impl Sse {
         self.pending.extend_from_slice(chunk);
         while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
+                self.event(data.trim_start());
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
             let line = String::from_utf8_lossy(&line);
             if let Some(data) = line.trim_end().strip_prefix("data:") {
                 self.event(data.trim_start());
@@ -891,5 +909,72 @@ impl Sse {
             cache_read: count("cache_read_input_tokens"),
             cache_write: count("cache_creation_input_tokens"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stream that yields a single chunk and then stays `Pending` indefinitely,
+    /// modeling a streaming proxy (e.g. Cloudflare Workers) that has flushed
+    /// `message_stop` before closing the HTTP body.
+    struct YieldThenPending(Option<Vec<u8>>);
+
+    impl nanocode_sync::Stream for YieldThenPending {
+        type Item = Result<Vec<u8>, layer::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            match self.0.take() {
+                Some(bytes) => Poll::Ready(Some(Ok(bytes))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_stream_records_usage_on_message_stop_before_eof_or_drop() {
+        use nanocode_sync::StreamExt as _;
+
+        let wire = Arc::new(Wire::default());
+        let sse_payload = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"cache_creation_input_tokens\":8984,\"cache_read_input_tokens\":8782,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":964}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let mut stream = MessagesStream {
+            body: Box::pin(YieldThenPending(Some(sse_payload))),
+            sse: Sse::default(),
+            wire: Arc::clone(&wire),
+            ended: false,
+        };
+
+        // Read the chunk carrying `message_stop`, keeping `stream` alive and
+        // un-polled for EOF (matching nanocode returning TurnResult right on
+        // `message_stop` while the proxy body hasn't sent EOF yet).
+        let chunk = stream.next().await.expect("first chunk").expect("ok chunk");
+        assert!(!chunk.is_empty());
+
+        let usage = wire.usage().expect(
+            "usage must already be committed to Wire as soon as message_stop arrives, before EOF or Drop",
+        );
+        assert_eq!(usage.input, 4);
+        assert_eq!(usage.cache_write, 8984);
+        assert_eq!(usage.cache_read, 8782);
+        assert_eq!(usage.output, 964);
+
+        // Dropping later must be idempotent and NOT double-count!
+        drop(stream);
+        let usage_after_drop = wire.usage().expect("usage after drop");
+        assert_eq!(usage_after_drop, usage);
     }
 }
