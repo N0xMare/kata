@@ -129,7 +129,7 @@ fn guide_toml_blocks(guide: &str) -> Vec<String> {
 /// block, this cell named it.
 #[test]
 fn every_operator_guide_toml_block_parses_through_the_closed_door() {
-    let guide_path = repo_path("docs/product/operator-guide.md");
+    let guide_path = repo_path("docs/user-guide.md");
     let guide = std::fs::read_to_string(&guide_path).unwrap();
     let main_base: toml::Table = toml::from_str(
         &std::fs::read_to_string(

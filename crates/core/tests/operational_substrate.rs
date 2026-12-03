@@ -2089,14 +2089,14 @@ fn a_schema_49_data_directory_is_refused_at_open() {
 fn the_operator_guide_quotes_the_operational_schema_refusal_this_build_prints() {
     let guide = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/product/operator-guide.md"
+        "/../../docs/user-guide.md"
     ))
-    .expect("the operator guide is readable");
+    .expect("the user guide is readable");
     let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
     let stated = format!("**The operational database is at schema {OPERATIONAL_SCHEMA_VERSION}**");
     assert!(
         guide.contains(&stated),
-        "docs/product/operator-guide.md does not state {stated:?}"
+        "docs/user-guide.md does not state {stated:?}"
     );
 
     let behind = OPERATIONAL_SCHEMA_VERSION - 1;
@@ -2116,7 +2116,7 @@ fn the_operator_guide_quotes_the_operational_schema_refusal_this_build_prints() 
     );
     assert!(
         guide.contains(&quoted),
-        "docs/product/operator-guide.md does not quote the refusal this build prints, {quoted}"
+        "docs/user-guide.md does not quote the refusal this build prints, {quoted}"
     );
 }
 

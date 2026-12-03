@@ -13,7 +13,7 @@
 # steps only under IO the guards did not see.
 [Unit]
 Description=kata L2 nightly deep tier (@ROOT@/scripts/nightly.sh)
-Documentation=file://@ROOT@/docs/development/verification.md
+Documentation=file://@ROOT@/docs/dev/verification.md
 
 [Service]
 Type=oneshot

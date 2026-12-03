@@ -1,0 +1,129 @@
+# Quickstart
+
+Get kata running locally in a few minutes with split-plane daemons (`kata-control`, `kata-effects`, `kata-worker`) and your choice of rootless OCI (`youki`) or Firecracker KVM (`microvm`) isolation.
+
+## 1. Prerequisites
+
+- **Linux x86-64** with systemd user session (delegated cgroup v2) and `git` (`user.name` and `user.email` configured).
+- **[Nix](https://nixos.org/download/)** with `experimental-features = nix-command flakes`.
+- **[Rust](https://rustup.rs/)** (`rust-toolchain.toml` auto-installs stable + `x86_64-unknown-linux-musl`).
+- **For OCI isolation:** unprivileged user namespaces + AppArmor profile for pinned `youki`.
+- **For Firecracker microVM isolation:** read/write access to `/dev/kvm`.
+
+## 2. Build the Binaries
+
+```sh
+git clone https://github.com/N0xMare/kata && cd kata
+cargo build --release --locked
+cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolhost -p kata-vm-init
+```
+
+Build the pinned containment runtime(s) via Nix:
+
+```sh
+# Rootless OCI (youki 0.7.0 with seccomp + patches):
+nix build -o .kata/youki-root -f nix/youki.nix
+
+# Optional Firecracker KVM microVM (VMM 1.16.1 + PVH kernel 6.18.53):
+nix build -o .kata/firecracker-root -f nix/firecracker.nix
+nix build -o .kata/firecracker-kernel-root -f nix/firecracker-kernel.nix
+```
+
+Verify your worker host before starting daemons:
+
+```sh
+./target/release/kata-worker certify --isolation oci
+# and/or:
+./target/release/kata-worker certify --isolation microvm
+```
+
+## 3. Deploy with systemd (Fastest Path)
+
+Install the 4-daemon split-plane stack (`kata-control`, `kata-effects`, `kata-gateway`, `kata-worker`) under your user systemd session:
+
+```sh
+./deploy/install-linux.sh --user --repo /path/to/your/repo
+```
+
+Pass `--isolation microvm` to enroll the worker as a Firecracker KVM node instead of rootless OCI. See [deploy/systemd/README.md](../deploy/systemd/README.md) for `--system` installation and unit hardening details.
+
+## 4. Manual 4-Terminal Bring-Up (Development)
+
+Generate Ed25519 keys and admit a worker node:
+
+```sh
+./target/release/kata-control keygen --out-dir ./data/control
+./target/release/kata-worker keygen --out-dir ./data/worker
+
+./target/release/kata-control node token-create \
+  --config kata.toml --name node-1 --slots 2 --out ./data/node-1.token.json
+./target/release/kata-control node admit \
+  --config kata.toml --token-file ./data/node-1.token.json \
+  --pubkey "$(cat ./data/worker/node.ed25519.pub)"
+```
+
+Start the isolated services:
+
+```sh
+# Terminal 1: VCS/forge effects daemon
+./target/release/kata-effects \
+  --repo /path/to/your/repo \
+  --socket ./data/effects.sock \
+  --control-pubkey "$(cat ./data/control/control.ed25519.pub)"
+
+# Terminal 2: Control plane (add --gateway-url and --r2-* for Topology B)
+./target/release/kata-control serve \
+  --config kata.toml \
+  --effects-socket ./data/effects.sock \
+  --content-plane-listen 127.0.0.1:8401 \
+  --content-plane-token dev-cp-token \
+  --node-session-listen 127.0.0.1:8402
+
+# Terminal 3: Execution worker inside delegated cgroup v2 (`oci` or `microvm`)
+systemd-run --user --scope -p Delegate=yes -- \
+  ./target/release/kata-worker connect \
+  --isolation microvm \
+  --control-url ws://127.0.0.1:8402/ws \
+  --control-pubkey "$(cat ./data/control/control.ed25519.pub)" \
+  --state-dir ./data/worker \
+  --content-plane-url http://127.0.0.1:8401 \
+  --content-plane-token dev-cp-token
+```
+
+## 5. Run Your First Workflow
+
+Save a minimal Starlark workflow as `hello-microvm.star`:
+
+```python
+fc_rw = sandbox_profile(workspace = "rw", net = "offline", isolation = "microvm")
+
+hello = stage(
+    id = "hello",
+    agent = "shell",
+    sandbox = fc_rw,
+    produces_files = ["hello.txt"],
+    run = """
+printf 'kernel=%s\n' "$(uname -r)" > /work/hello.txt
+printf '{"ok":true}\n'
+""",
+    outputs = {"ok": "boolean"},
+)
+
+workflow(
+    "hello-microvm",
+    description = "Minimal Firecracker microVM workflow",
+    worktree_isolated = True,
+    root = [hello],
+)
+```
+
+Check, run, inspect, and promote to your repository's trunk:
+
+```sh
+./target/release/kata check ./hello-microvm.star
+./target/release/kata run ./hello-microvm.star --watch
+./target/release/kata ps
+./target/release/kata promote <execution-id>
+```
+
+Next: read the [User Guide](user-guide.md) for agent configuration, loops/branches, Cloudflare R2 + Workers Model Gateway (Topology B), and operational management.

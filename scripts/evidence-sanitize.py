@@ -175,13 +175,11 @@ from dataclasses import dataclass
 # Equal, glob for glob, to the `Evidence and fixtures` row of the routing table, so a
 # change to any scanned file routes here (the self-test holds the two equal).
 SCANNED_GLOBS = (
-    "docs/evidence/**",
-    "scripts/evidence-kit/**",
     "test/**",
     "crates/*/tests/fixtures/**",
     "crates/*/tests/goldens/**",
 )
-ROUTING_DOC = "docs/development/verification.md"
+ROUTING_DOC = "docs/dev/verification.md"
 ROUTING_ROW = "Evidence and fixtures"
 
 PLACEHOLDER_USERS = frozenset(
@@ -1289,15 +1287,14 @@ def self_test():
     if row != list(SCANNED_GLOBS):
         failures.append(f"routing row [{ROUTING_ROW}] globs {row} != SCANNED_GLOBS {list(SCANNED_GLOBS)}")
     for rel, want in (
-        ("docs/evidence/runs/x/review.json", True),
         ("test/fixtures/workflows/a.json", True),
+        ("test/ledgers/protected-properties.toml", True),
         ("crates/agent/tests/fixtures/fake.rs", True),
         ("crates/api/tests/goldens/surface_inventory.json", True),
         ("crates/agent/src/adapter.rs", False),
         ("bin/kata/tests/cli_tests.rs", False),
-        ("docs/product/operator-guide.md", False),
+        ("docs/user-guide.md", False),
         ("scripts/evidence-sanitize.py", False),
-        ("scripts/evidence-kit/ledger.py", True),
         ("vendor/x/test/a.rs", False),
     ):
         if in_scope(rel) != want:

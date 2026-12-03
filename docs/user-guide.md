@@ -1,0 +1,239 @@
+# kata User & Operator Guide
+
+This guide covers authoring Starlark workflows, configuring `kata-control` and `kata-worker`, running Topology A (all-Linux) and Topology B (Cloudflare R2 + Workers Model Gateway), choosing between rootless OCI and Firecracker KVM isolation, and managing durable state.
+
+---
+
+## 1. Execution Model & Topologies
+
+Every kata deployment separates four concerns:
+
+1. **Control Plane (`kata-control`)** — holds all durable SQLite state, compiles Starlark packs into content-hashed IR, schedules capsules strictly by isolation class, mints short-lived spend slices, and orchestrates recovery on restart.
+2. **Effects Plane (`kata-effects`)** — owns the `jj`/git repository and forge (`gh`) operations. Executes signed RPCs from `kata-control` using idempotent `forge_intents` permits ([ADR 0002](spec/0002-effect-permits.md)).
+3. **Model Gateway (`kata-gateway` or `cloudflare/gateway/`)** — holds all LLM provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), verifies per-request Ed25519 worker signatures, enforces slice budgets, and records authoritative per-request marks that `kata-control` adopts into `operational.db`.
+4. **Execution Workers (`kata-worker`)** — stateless, credential-free Linux nodes that execute capsules under delegated cgroup v2 (`kata-capsules.slice`) using either:
+   - **Rootless OCI (`--isolation oci`)**: pinned `youki` 0.7.0 + seccomp filter + AppArmor profile.
+   - **Firecracker KVM (`--isolation microvm`)**: pinned Firecracker 1.16.1 + PVH Linux 6.18.53 + cached read-only Nix `erofs` rootfs + `virtio-vsock` transport (zero hardware NICs on `net = "offline"`, loopback `lo` up via `NETLINK_ROUTE` for hermetic `127.0.0.1` tests).
+
+### Topology A vs. Topology B ([ADR 0005](spec/0005-two-topology-protocols.md))
+
+| Plane | Topology A (All-Linux Native) | Topology B (Cloudflare Hybrid) |
+|---|---|---|
+| **Control & Effects** | `kata-control` + `kata-effects` | `kata-control` + `kata-effects` |
+| **Content Plane (CAS)** | Local HTTP/h2 CAS broker (`--content-plane-listen`) | Direct worker SigV4 presigned GET/PUT to Cloudflare R2 (`--r2-endpoint`, `--r2-bucket`) |
+| **Model Gateway** | Local `kata-gateway` binary (`--gateway-url`) | Cloudflare Worker + SQLite `GatewayDO` (`cloudflare/gateway/deploy.mjs`) |
+| **Secrets on Workers** | Zero vendor keys, zero repo/forge keys | Zero vendor keys, zero R2 keys, zero repo/forge keys |
+
+---
+
+## 2. Configuration (`kata.toml`)
+
+`kata.toml` uses strict closed-door parsing (`deny_unknown_fields`): unknown keys or misspelled sections fail at load with an actionable error. See [config/kata.example.toml](../config/kata.example.toml) for a fully annotated reference.
+
+### Node Identity & Nix Environment
+
+Every capsule runs inside the exact Nix store closure declared under `[node.environment]`. kata never invents a toolchain or falls back to host `PATH`:
+
+```toml
+[node]
+id = "kata-control-01"
+data_dir = "~/.kata/data"
+egress_allow = ["index.crates.io:443", "static.crates.io:443"]
+capsule_memory_bytes_ceiling = 1610612736
+capsule_process_count_ceiling = 512
+
+[node.environment]
+label = "kata-env"
+system = "x86_64-linux"
+nixpkgs_attribute = "nixpkgs#busybox"
+store_paths = [
+  "/nix/store/00000000000000000000000000000000-busybox-static-1.37.0"
+]
+path_prepend = [
+  "/nix/store/00000000000000000000000000000000-busybox-static-1.37.0/bin"
+]
+
+[node.environment.integrity_policy]
+verify = "nar_hash_only"
+sigs_needed = 0
+required_signers = []
+allow_unsigned_content_addressed = true
+verify_contents_at_declare = true
+```
+
+### API Server & Signed Token Auth
+
+Loopback binds may use `type = "disabled"` for single-operator local use; enable Ed25519 scoped bearer tokens (`operate`, `approve`, `admin`) whenever exposing the API behind a tunnel:
+
+```toml
+[api]
+bind = "127.0.0.1:8400"
+
+[api.auth]
+type = "signed_token"
+verifying_key_env = "API_VERIFYING_KEY"
+```
+
+### Agents, Models & Credentials
+
+kata's embedded agent harness is `nanocode` (`nanocode_anthropic` for Anthropic Messages API, `nanocode_openai` for OpenAI Responses API). Role names (`default`, `reviewer`, `gate`) map directly to `agent = "..."` in Starlark stages:
+
+```toml
+[agents.default]
+adapter = "nanocode_anthropic"
+credential = { mode = "api_key", source = "env:ANTHROPIC_API_KEY" }
+model = "claude-sonnet-5-5"
+reasoning_effort = "medium"
+
+[agents.reviewer]
+adapter = "nanocode_anthropic"
+credential = { mode = "api_key", source = "env:ANTHROPIC_API_KEY" }
+model = "claude-haiku-5-5"
+reasoning_effort = "medium"
+
+[agents.shell]
+```
+
+- When `kata-control` runs with `--gateway-url`, remote workers receive per-attempt Ed25519 `GatewaySliceGrant` leases and authenticate directly to the Model Gateway — **no `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is needed on `kata-control` or `kata-worker`**.
+- For standalone local logins without a gateway, use `kata-worker login openai` (`credential = { mode = "subscription", source = "kata_login" }`) or `kata-worker login anthropic --api-key`.
+- Custom per-model pricing rows can be declared under `[[pricing.models]]` when a model is not in the built-in Anthropic table.
+
+### VCS, Runtime & Containment
+
+```toml
+[runtime]
+max_concurrent_dispatches = 256
+max_active_executions = 1024
+max_active_execution_bytes = 536870912
+model_reuse_max_age_secs = 604800
+
+[workers]
+dispatch_deadline_ms = 30000
+assignment_start_deadline_ms = 900000
+heartbeat_interval_ms = 10000
+heartbeat_grace_ms = 30000
+max_workers = 4
+
+[vcs]
+jj_repo = ".."
+trunk = "main"
+
+[containment]
+require_contained_model_stages = true
+```
+
+### Legacy Standalone Worker Config
+
+A standalone local-socket worker daemon reads its main's `cas.db` read-only via `main_data_dir`:
+
+```toml
+# kata-worker config
+main_data_dir = "/home/you/.local/share/kata"
+```
+
+---
+
+## 3. Authoring Starlark Workflows
+
+Workflows are pure, machine-independent Starlark files (no host paths, no branch literals).
+
+### Sandbox Profiles & Isolation Classes
+
+Every stage declares a workspace view (`"ro"` default, or `"rw"`), network posture (`"offline"` default, or `"host"` restricted to `[node] egress_allow`), and optional isolation class (`"oci"` default, or `"microvm"`):
+
+```python
+fc_rw = sandbox_profile(
+    workspace = "rw",
+    net = "offline",
+    isolation = "microvm",
+    memory_mb = 512,
+)
+
+fc_ro = sandbox_profile(
+    workspace = "ro",
+    net = "offline",
+    isolation = "microvm",
+)
+```
+
+- **Zero weaker fallback:** A stage declaring `isolation = "microvm"` is strictly routed to workers advertising `isolation:microvm`. If only OCI workers are enrolled, dispatch refuses fail-closed with `isolation_class_unavailable`.
+- **Read-only enforcement:** A `workspace = "ro"` stage that mutates `/work` (outside `.gitignore`) fails cleanly and applies nothing. (For Python test runs in `ro` stages, pass `PYTHONDONTWRITEBYTECODE=1 python3 -B`.)
+
+### Stages, Contracts, Loops & Validation Criteria
+
+- **Deterministic shell stages:** `agent = "shell"` with `run = "..."`. Structured JSON printed to stdout populates `outputs` / `produces` contracts; artifacts written to `/out` are captured into CAS.
+- **Agent turns:** `agent = "default"` (or `"reviewer"`, `"gate"`) with `prompt = "..."`. The agent loop runs in the worker while all file/shell tools execute inside the isolated capsule via static `kata-toolhost`.
+- **Loops:** `loop(body = sequence(implement, verify), gate = review, max_iterations = 3, on_exhaustion = "escalate")`. Inside prompts, use `{{ review.iteration }}`, `{{ review.feedback }}`, `{{ stages.<id>.parsed.<field> }}`, and `{{ workspace.changed_files }}`.
+- **Required validation criteria:** Attach `validation_criteria = [validation_criterion(..., required = True)]` to `workflow(...)`; `kata promote` refuses to land an execution unless every required criterion passed.
+
+Browse [workflows/examples/](../workflows/examples/README.md) for complete patterns (`gate-fix-loop.star`, `code-review-loop.star`, `branch-routing.star`, `human-gate-approval.star`, `fanout-merge.star`).
+
+---
+
+## 4. Deploying Topology B (Cloudflare R2 + Workers Model Gateway)
+
+### Deploy the Edge Model Gateway
+
+With `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEY`, and `ANTHROPIC_API_KEY` (and/or `OPENAI_API_KEY`) in `.env`:
+
+```sh
+node cloudflare/gateway/deploy.mjs
+```
+
+This compiles `cloudflare/gateway/src/*.ts` using Node's built-in TypeScript stripping (zero `wrangler` or `npm install`), deploys the Worker + SQLite `GatewayDO`, writes an owner-only control bearer token to `~/.config/kata/gateway-control.token`, and verifies `/healthz` and `/control/v1/marks`.
+
+### Wire `kata-control` to R2 + Cloudflare Gateway
+
+Start `kata-control` with R2 SigV4 credentials (held **only** by `kata-control`, never sent to workers):
+
+```sh
+export KATA_GATEWAY_CONTROL_TOKEN="$(cat ~/.config/kata/gateway-control.token)"
+export KATA_R2_ACCESS_KEY_ID="<r2-access-key-id>"
+export KATA_R2_SECRET_ACCESS_KEY="<r2-secret-access-key>"
+
+kata-control serve \
+  --config kata.toml \
+  --effects-socket /run/kata/effects.sock \
+  --gateway-url https://kata-gateway.<subdomain>.workers.dev \
+  --content-plane-listen 0.0.0.0:8401 \
+  --content-plane-token "$CP_TOKEN" \
+  --r2-endpoint "https://<account-id>.r2.cloudflarestorage.com" \
+  --r2-bucket kata-e2e-cas \
+  --node-session-listen 0.0.0.0:8402
+```
+
+Enrolled `kata-worker` nodes automatically upload/download CAS objects directly via short-lived R2 SigV4 presigned URLs (with R2 enforcing exact `content-length` and `x-amz-content-sha256`), and sign model requests with their own Ed25519 node keys.
+
+---
+
+## 5. Operating kata (`kata` CLI)
+
+Common operator commands against `--api-url` (or `KATA_API_URL`):
+
+| Command | Action |
+|---|---|
+| `kata check <pack.star>` | Statically compile and validate a workflow pack without running it |
+| `kata run <pack.star> --watch` | Submit a SourceBundle and stream live stage transitions until terminal |
+| `kata ps` | List executions, status, worker assignment, and metered cost |
+| `kata show <id>` | Inspect full execution state, stage outputs, token usage, and capsule network posture |
+| `kata approve <id>` / `kata reject <id>` | Resolve a pending human gate or escalated review loop |
+| `kata cancel <id>` | Cancel an in-flight execution and fence active worker attempts |
+| `kata promote <id>` | Land a completed, validated execution onto trunk via `kata-effects` |
+| `kata mcp` | Run the MCP server (API-derived tools + workstation-local `check`/`author`/catalog forms per [ADR 0004](spec/0004-mcp-workstation-local-forms.md)) |
+
+Worker administration:
+- `kata-worker certify --isolation oci|microvm` — verify kernel/runtime preconditions and print `executor_term`.
+- `kata-control node list|admit|revoke` — manage enrolled execution nodes.
+
+---
+
+## 6. Durable Formats & Upgrades
+
+kata refuses to boot against an older durable schema rather than running silent migrations. Use `kata-control upgrade --dry-run --data-dir <dir>` to inspect a directory before upgrading.
+
+- **The operational database is at schema 50** (stores execution lifecycles, transitions, attempts, `forge_intents` per-effect permits, and `adopted_gateway_marks` keyed idempotently by `(gateway_generation, mark_seq)`). A data directory at any other schema is refused at boot: `operational.db schema version <n> is not the clean runtime version 50; use a new empty data directory and preserve this directory offline`.
+- **The delivery event log (`ledger_events.db`) is at schema 4.** Any other version is refused at boot: `event log schema version <n> is not the clean runtime version 4; use a new empty data directory and preserve this directory offline`.
+- **The worker membrane store (`idempotency.db`) is at schema 2.**
+- **The native memory store (`memory.db`) is at schema 3.** Any other version is refused at boot: `memory.db schema version <n> is not the clean runtime version 3; use a new empty data directory and preserve this directory offline`.
+- **Checked programs are at schema 11** (every checked-program schema bump also bumps the operational schema).
+- **The execution contract is at version 14** (forbids proxy env vars and `XDG_RUNTIME_DIR` inside agent turns; binds `nanocode_openai` / `nanocode_anthropic`, `kata_login` / `env:` credentials, and frozen git branch views).

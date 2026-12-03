@@ -297,7 +297,7 @@ class CrateRoutingTests(unittest.TestCase):
         # The territory refusal must be scoped to `crates/**` and `bin/**`; a path a
         # row claims outside them has no crate and needs none.
         row = MODULE["Row"]("Docs", ["docs/**"], ["dev-loop-check"], "why")
-        recipes, unrouted, _, route = self.plan(["docs/development/verification.md"], [row])
+        recipes, unrouted, _, route = self.plan(["docs/dev/verification.md"], [row])
         self.assertEqual(unrouted, [])
         self.assertEqual(route.changed, [])
         self.assertEqual(recipes, ["fmt", "dev-loop-check"])

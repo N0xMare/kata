@@ -49,7 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crate_graph  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLE_DOC = "docs/development/verification.md"
+TABLE_DOC = "docs/dev/verification.md"
 BEGIN = "<!-- routing:begin -->"
 END = "<!-- routing:end -->"
 
@@ -513,7 +513,7 @@ def cmd_route(args: argparse.Namespace, run: bool) -> int:
         for p in unrouted:
             print(f"    {p}")
         print(
-            "\n  Add an explicit verification row to docs/development/verification.md.\n"
+            "\n  Add an explicit verification row to docs/dev/verification.md.\n"
             "  This refuses rather than reporting a clean plan\n"
             "  for a change nobody thought about."
         )

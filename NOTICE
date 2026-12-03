@@ -196,9 +196,26 @@ Linked dynamically into the kata binaries themselves:
     Runtime Library Exception
 
 ==============================================================================
-6. Other material
+6. Firecracker microVM execution provider (optional hardware isolation)
+==============================================================================
+
+When a node enrolls with `kata-worker connect --isolation microvm`, kata runs
+stages inside ephemeral KVM microVMs booted by a pinned Firecracker VMM and a
+pinned PVH Linux kernel (config/firecracker-pin.toml, nix/firecracker.nix,
+nix/firecracker-kernel.nix). No kata binary links any of these components; they
+are executed as separate host programs or booted as a guest kernel:
+
+  Component                         Version   License
+  --------------------------------  --------  ---------------------------------
+  Firecracker VMM                   1.16.1    Apache-2.0
+  Linux guest kernel (PVH vmlinux)  6.18.53   GPL-2.0-only
+  erofs-utils (`mkfs.erofs`)        1.8.10    GPL-2.0-or-later OR Apache-2.0
+
+==============================================================================
+7. Other material
 ==============================================================================
 
 The rest of the repository is written by kata's contributors: the Starlark
-workflow packs under workflows/ and the Nix expressions under nix/ apart
-from the third-party sources they fetch.
+workflow packs under workflows/, the Cloudflare edge gateway under cloudflare/,
+the Linux deployment units under deploy/, and the Nix expressions under nix/
+apart from the third-party sources they fetch.

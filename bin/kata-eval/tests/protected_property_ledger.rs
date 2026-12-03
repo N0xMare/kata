@@ -73,8 +73,8 @@ use common::{LIVE_CAPABILITY_MARKERS, repo_root};
 use kata_core::fault_inject::{OPERATIONAL_CRASH_BOUNDARIES, OperationalBoundaryFamily};
 use serde::Deserialize;
 
-const LEDGER_PATH: &str = "docs/architecture/protected-properties.toml";
-const PROPERTIES_DOC_PATH: &str = "docs/architecture/protected-properties.md";
+const LEDGER_PATH: &str = "test/ledgers/protected-properties.toml";
+const PROPERTIES_DOC_PATH: &str = "docs/spec/protected-properties.md";
 const NEXTEST_CONFIG_PATH: &str = ".config/nextest.toml";
 const PROTECTED_PROPERTIES_HEADING: &str = "## Protected properties";
 const CONSTRUCT_TABLE_BEGIN: &str = "<!-- oci-constructs:begin -->";

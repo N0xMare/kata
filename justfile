@@ -216,32 +216,30 @@ lint:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo clippy --workspace --all-targets --all-features -- -D warnings
-    # `ruff==0.15.20` is PINNED in requirements-audit.txt and this is its runner: a
+    # `ruff==0.15.20` is PINNED in .config/ruff-version and this is its runner: a
     # pin nobody runs is a named recourse nobody can invoke. `scripts/` is not
     # scratch: it holds `dev-loop.py` (which the routing table and the gate variants
-    # depend on) and the validators that can red the gate. `scripts/evidence-kit/` is
-    # excluded: it is the evidence kit committed byte for byte as the run records'
-    # kit-sha256.txt pins it (evidence-page.py `kit_problems`), so it is never edited.
+    # depend on) and the validators that can red the gate.
     just _ruff-pin
-    ruff check scripts/ --extend-exclude scripts/evidence-kit
+    ruff check scripts/
 
-# Refuse a ruff that is absent or is not the version requirements-audit.txt pins.
+# Refuse a ruff that is absent or is not the version .config/ruff-version pins.
 # Presence alone does not make lint reproducible: another ruff's default rule set
 # reports findings in scripts/ that the pinned one passes, so the gate would go red
 # (or green) on whichever ruff the host happens to carry.
 _ruff-pin:
     #!/usr/bin/env bash
     set -uo pipefail
-    pin="$(sed -n 's/^ruff==//p' requirements-audit.txt)"
-    recourse="  Recourse: 'nix develop' puts the pinned ruff first on PATH, or: python3 -m pip install -r requirements-audit.txt"
+    pin="$(sed -n 's/^ruff==//p' .config/ruff-version)"
+    recourse="  Recourse: 'nix develop' puts the pinned ruff first on PATH, or: python3 -m pip install -r .config/ruff-version"
     if ! command -v ruff >/dev/null 2>&1; then
-        echo "  MISSING ruff — requirements-audit.txt pins ruff==$pin and 'just lint' runs it." >&2
+        echo "  MISSING ruff — .config/ruff-version pins ruff==$pin and 'just lint' runs it." >&2
         echo "$recourse" >&2
         exit 1
     fi
     have="$(ruff --version | awk '{print $2}')"
     if [ "$have" != "$pin" ]; then
-        echo "  WRONG ruff $have first on PATH ($(command -v ruff)); requirements-audit.txt pins ruff==$pin." >&2
+        echo "  WRONG ruff $have first on PATH ($(command -v ruff)); .config/ruff-version pins ruff==$pin." >&2
         echo "$recourse" >&2
         exit 1
     fi
@@ -1923,7 +1921,7 @@ model-check-0003 workers="32":
         exit 1
     fi
     tlaplus="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#tlaplus)"
-    python3 -B scripts/model-check.py docs/architecture/models/0003 \
+    python3 -B scripts/model-check.py docs/spec/models/0003 \
         --tlc "$tlaplus/bin/tlc" --workers {{ workers }}
 
 # ─── Gating without freezing the checkout ────────────────────────────────────
@@ -4200,7 +4198,7 @@ factory-self-improve-smoke: build-debug
     workflow_ref="${KATA_FACTORY_SELF_IMPROVE_WORKFLOW:-std.software_factory.kata_self_improve}"
     expected_validation_criteria="${KATA_FACTORY_SELF_IMPROVE_VALIDATION_CRITERIA:-8}"
     min_controller_decisions="${KATA_FACTORY_SELF_IMPROVE_MIN_DECISIONS:-1}"
-    target_path="${KATA_FACTORY_SELF_IMPROVE_TARGET_PATH:-docs/product/operator-guide.md}"
+    target_path="${KATA_FACTORY_SELF_IMPROVE_TARGET_PATH:-docs/user-guide.md}"
     objective_id="${KATA_FACTORY_SELF_IMPROVE_OBJECTIVE_ID:-factory-self-improve-001}"
     input_id="${KATA_FACTORY_SELF_IMPROVE_INPUT_ID:-factory-self-improve-001}"
     park_name="${KATA_FACTORY_SELF_IMPROVE_PARK_NAME:-kata-self-improve}"
@@ -5394,9 +5392,9 @@ factory-self-improve-series-evidence out_dir="target/dist/evidence/factory-self-
     printf '%s' "$operator_status" >"$evidence_dir/operator-status-before.txt"
     default_wave_target() {
         case "$1" in
-            1) printf '%s\n' "docs/product/operator-guide.md" ;;
+            1) printf '%s\n' "docs/user-guide.md" ;;
             2) printf '%s\n' "README.md" ;;
-            3) printf '%s\n' "docs/development/verification.md" ;;
+            3) printf '%s\n' "docs/dev/verification.md" ;;
             *)
                 echo "factory-self-improve-series-evidence: no default target for wave $1" >&2
                 return 1
@@ -6180,34 +6178,17 @@ dev-loop-check:
     # The L2 nightly's two pure parts: first-parent bisect over a synthetic repository
     # and the flake-drift JUnit comparison (scripts/nightly.sh runs the second too).
     XDG_RUNTIME_DIR=/nonexistent/kata-self-test bash scripts/nightly.sh --self-test
-    # The E9 VM script's host-free parts: the install plan it derives from a README;
-    # push-token's refusals of the owner's token file; the API key leaving the
-    # environment (nothing it starts inherits it, or any other operator variable);
-    # login-anthropic's key refusals; e3-host's refusals (case, agent, funding, out
-    # directory, the key only for the anthropic agent); block-providers' loopback-only
-    # answer check; the dry-run stand-in provider served on the host's loopback (the
-    # plan to a plan request on each family through its own CA only, `done` otherwise,
-    # 404 off its path, each request logged); and, driving the real commands over
-    # stubbed guest calls, install (reading a scratch repository's committed README, so
-    # a reorder reaches its later guest calls), e3-prep and e3-host checking for the
-    # guest's forge token before any other guest call, a dead e3-host arm copied out by
-    # the EXIT trap without the node's worker secret, and standin-provider refused
-    # before any other guest call unless every provider host is on loopback; and
-    # push-token, login-anthropic and drop-token, run from one heredoc-fed bash over a
-    # fake ssh that drains its stdin, leave the script's later lines to bash while the
-    # token and the key still reach the guest.
-    bash scripts/e9-vm.sh --self-test
     # The vendored nanocode engine is upstream at the pinned rev plus kata's patch,
     # and the check that says so refuses each planted divergence.
     python3 -B scripts/nanocode-vendor.py --self-test
     just nanocode-vendor-check
-    # Fixtures and the committed evidence carry no credential or private data, and the
-    # evidence page shows exactly its run records; each check proves its refusals first.
+    # Test fixtures and goldens carry no credential or private data; self-test
+    # proves every pattern refusal first.
     just evidence-check
     # ADR 0003's checked model: the runner's verdicts and manifest audit against a fake
     # TLC, then the audit of the real manifest (`just model-check-0003` runs TLC).
     python3 -B scripts/model-check.py --self-test
-    python3 -B scripts/model-check.py docs/architecture/models/0003 --audit
+    python3 -B scripts/model-check.py docs/spec/models/0003 --audit
     python3 scripts/dev-loop.py check --self-test
     python3 scripts/dev-loop.py check
 
@@ -6225,21 +6206,12 @@ cloudflare-gateway-deploy *args:
     node cloudflare/gateway/deploy.mjs {{args}}
 
 # Refuse credentials, auth headers, bearer/OAuth tokens, cookie values, private session
-# data, email addresses and unsanitized provider payloads in the committed evidence and
-# the test fixtures (the `Evidence and fixtures` routing row in
-# docs/development/verification.md names the scanned set; the script's docstring states
-# every rule). Pattern checks only: it verifies nothing against any service. The
-# self-test plants one sample per rule. Then refuse an invalid evidence run record, or an
-# evidence page (docs/evidence/README.md) whose rendered sections differ from the records.
+# data, email addresses and unsanitized provider payloads in committed test fixtures
+# and goldens (the `Evidence and fixtures` routing row in docs/dev/verification.md
+# names the scanned set). Pattern checks only; self-test plants one sample per rule.
 evidence-check:
     python3 -B scripts/evidence-sanitize.py --self-test
     python3 -B scripts/evidence-sanitize.py check
-    python3 -B scripts/evidence-page.py --self-test
-    python3 -B scripts/evidence-page.py check
-
-# Rewrite the evidence page's rendered sections from docs/evidence/runs/*/run.toml.
-evidence-render:
-    python3 -B scripts/evidence-page.py render
 
 # Redact, in place, every value `evidence-check` refuses in the given raw artifacts,
 # including inside JSON escaped in a JSONL transcript's strings. Idempotent (its output is

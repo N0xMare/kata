@@ -1,38 +1,30 @@
-# kata documentation
+# kata Documentation
 
-## Start here
+## Users & Operators
 
-| Document | For |
+| Document | Purpose |
 |---|---|
-| [Getting started](getting-started.md) | Install kata, run a shipped example, write your first workflow. |
-| [Operator guide](product/operator-guide.md) | Running kata: host preparation, `kata host setup`, the `oci` engine, agents and credentials, caches, approvals, cancelling, run output, upgrades. |
-| [Architecture](architecture/0001-replacement-architecture.md) | How kata is designed, and the properties the design protects. |
-| [Evidence](evidence/README.md) | The real-model runs kata's claims rest on (review, change, crash and restart, clean machine), each with its record and artifacts, or "not yet run". |
+| [Quickstart](quickstart.md) | Build or install kata, certify an OCI or Firecracker worker, and run a workflow end-to-end. |
+| [User Guide](user-guide.md) | Complete guide to Starlark authoring, `kata.toml`, Topologies A & B (local vs Cloudflare R2 + Workers Gateway), operations, and durable schemas. |
+| [Workflow Examples](../workflows/examples/README.md) | Runnable Starlark packs demonstrating loops, branches, approvals, and hermetic builds. |
 
-Outside this directory:
+## Specification & Architecture
 
-- [README](../README.md): what kata is, requirements, quickstart
-- [workflows/examples](../workflows/examples/README.md): the example workflows,
-  each with a header that says what it demonstrates and how to run it
-- [CHANGELOG](../CHANGELOG.md)
-- [CONTRIBUTING](../CONTRIBUTING.md) and [SECURITY](../SECURITY.md)
-
-## For contributors
-
-These describe how kata is developed and tested. You do not need them to use
-kata. Start with [CONTRIBUTING](../CONTRIBUTING.md) and
-[AGENTS.md](../AGENTS.md), the working agreements for human and coding-agent
-contributors.
-
-| Document | Contents |
+| Document | Purpose |
 |---|---|
-| [development/verification.md](development/verification.md) | Which checks a change needs. Its routing table is read by `just verify`, so keep its format. |
-| [development/evaluation.md](development/evaluation.md) | The `kata-eval` task harness behind `just eval` and `just eval-live`. |
-| [development/nanocode.md](development/nanocode.md) | How kata pins nanocode, the vendored Code Mode engine and its patch, and the check that keeps the copy exact. |
-| [development/feasibility-probes.md](development/feasibility-probes.md) | What `just feasibility-probes` reports, and what each result means. |
-| [architecture/0002-effect-permits.md](architecture/0002-effect-permits.md) | Proposed: per-effect permits at the main's effect doors, planned after 0.0.1; implemented so far for the forge export's push and pull request (ADR 0003's stage E1). |
-| [architecture/0003-process-topology.md](architecture/0003-process-topology.md) | Proposed: kata's process topology after 0.0.1 — control plane, model gateway, effects worker and execution nodes, what each holds and refuses, and the links between them. |
-| [architecture/0004-mcp-workstation-local-forms.md](architecture/0004-mcp-workstation-local-forms.md) | Accepted: the closed list of workstation-local forms `kata mcp` serves outside its principal, the HTTP API, and the check that refuses any other form within its stated bounds. |
-| [architecture/0005-two-topology-protocols.md](architecture/0005-two-topology-protocols.md) | Proposed: two-topology protocol seams (All-Linux Native, Linux + R2, Cloudflare-Hybrid), `sha2::Sha256` content plane, NixOS-first nodes, Nix-only repo environments, and bounded `cloudflare/` edge runtime. |
-| [architecture/protected-properties.md](architecture/protected-properties.md) | The properties the engine must preserve and the constructs it ships, each with how it runs. |
-| [architecture/protected-properties.toml](architecture/protected-properties.toml) | The machine-read ledger mapping each property, construct and crash boundary to the tests that prove it. A test checks it against the document above on every `just test`. |
+| [ADR 0001: Replacement Architecture](spec/0001-replacement-architecture.md) | Core engine design, content-hashed IR, capsules, and trust boundaries. |
+| [ADR 0002: Effect Permits](spec/0002-effect-permits.md) | Accepted: idempotent forge intents (`forge_intents`) and Model Gateway mark adoption (`adopted_gateway_marks`). |
+| [ADR 0003: Process Topology](spec/0003-process-topology.md) | Split-plane control, effects, gateway, and worker processes plus [TLA+ models](spec/models/0003/README.md). |
+| [ADR 0004: MCP Workstation-Local Forms](spec/0004-mcp-workstation-local-forms.md) | Accepted: closed list of local `kata mcp` forms outside the HTTP API. |
+| [ADR 0005: Two-Topology Protocols](spec/0005-two-topology-protocols.md) | Backend-neutral SHA-256 Content Plane (local CAS & Cloudflare R2 SigV4), NixOS nodes, and Cloudflare Gateway. |
+| [ADR 0006: MicroVM Execution Provider](spec/0006-microvm-execution-provider.md) | Accepted: hardware-isolated Firecracker KVM microVMs, virtio-vsock transport, and zero-fallback `isolation = "microvm"` routing. |
+| [Protected Properties](spec/protected-properties.md) | Every security/correctness property and shipped construct, checked against [test/ledgers/protected-properties.toml](../test/ledgers/protected-properties.toml). |
+
+## Contributors
+
+Start with [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).
+
+| Document | Purpose |
+|---|---|
+| [Verification](dev/verification.md) | L0/L1/L2/L3 gates, `kata-eval`, feasibility probes, and the diff-routing table read by `just verify`. |
+| [Nanocode Harness](dev/nanocode.md) | How kata pins nanocode, patches vendored Code Mode (`vendor/`), and verifies byte-for-byte parity. |

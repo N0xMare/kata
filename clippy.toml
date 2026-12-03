@@ -1,2 +1,8 @@
 too-many-arguments-threshold = 12
 cognitive-complexity-threshold = 30
+# Targeted BeautifulRust test exemptions: keep panic/print helpers ergonomics-friendly
+# inside `#[cfg(test)]` while production lints stay strict.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true

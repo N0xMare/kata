@@ -17,16 +17,19 @@ carry the contract: the Starlark frontend, the `kata` CLI, the API server, the R
 
 ## First reading
 
-1. [`docs/architecture/0001-replacement-architecture.md`](docs/architecture/0001-replacement-architecture.md)
+1. [`docs/spec/0001-replacement-architecture.md`](docs/spec/0001-replacement-architecture.md)
    — the accepted architecture and its trust boundaries.
-   [`docs/architecture/0002-effect-permits.md`](docs/architecture/0002-effect-permits.md)
+   [`docs/spec/0002-effect-permits.md`](docs/spec/0002-effect-permits.md)
    is the accepted effect-permits ADR (as amended by ADR 0003), covering the forge
    export's push and pull request (`forge_intents`, stage E1) and the Model Gateway's
    per-request marks (`adopted_gateway_marks`, stage S3).
-2. [`docs/architecture/protected-properties.md`](docs/architecture/protected-properties.md)
+   [`docs/spec/0005-two-topology-protocols.md`](docs/spec/0005-two-topology-protocols.md)
+   and [`docs/spec/0006-microvm-execution-provider.md`](docs/spec/0006-microvm-execution-provider.md)
+   define the split-plane content/gateway protocols and Firecracker microVM provider.
+2. [`docs/spec/protected-properties.md`](docs/spec/protected-properties.md)
    — the properties the engine preserves and the constructs it ships, each checked
-   against the ledger of tests that prove it.
-3. [`docs/development/verification.md`](docs/development/verification.md) — the routing
+   against [`test/ledgers/protected-properties.toml`](test/ledgers/protected-properties.toml).
+3. [`docs/dev/verification.md`](docs/dev/verification.md) — the routing
    authority read by `just verify` and the required verification layers.
 
 ## Dev
@@ -154,7 +157,7 @@ file while its scan is in flight.
   differential — is a maintainer review at every release boundary. A live cell leaves
   L1 for L2 only when it is timer- or load-bound AND a host-free twin pins its logic
   (`NIGHTLY_CELLS` in `bin/kata-eval/tests/gate_exclusion.rs` refuses any other move
-  in the forms `docs/development/verification.md` states);
+  in the forms `docs/dev/verification.md` states);
   every containment and adversarial proof stays in L1. Inside containment a capability
   SKIP is a FAILURE — a host that cannot prove containment cannot produce a green.
 - **OS-specific behavior targets Linux.** macOS is not supported today; it is

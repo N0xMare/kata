@@ -63,7 +63,7 @@
           };
 
       # The ruff `just lint` runs over scripts/, at the ONE version
-      # requirements-audit.txt pins: nixpkgs at this revision carries
+      # .config/ruff-version pins: nixpkgs at this revision carries
       # 0.16.8, whose default rule set reds 62 findings scripts/ passes clean
       # under 0.15.20. This is upstream's static musl release binary of the
       # pinned version. The fetch is NAMED by that version, so bumping the pin
@@ -73,8 +73,8 @@
       # the pin.
       ruffVersion =
         lib.removePrefix "ruff==" (
-          lib.findFirst (lib.hasPrefix "ruff==") (throw "requirements-audit.txt pins no ruff") (
-            lib.splitString "\n" (builtins.readFile ./requirements-audit.txt)
+          lib.findFirst (lib.hasPrefix "ruff==") (throw ".config/ruff-version pins no ruff") (
+            lib.splitString "\n" (builtins.readFile ./.config/ruff-version)
           )
         );
       ruffPinned =

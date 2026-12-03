@@ -1,3 +1,0 @@
-refined = "no"
-iterations = 1
-final_test = "passed"
