@@ -282,20 +282,6 @@ const CHILD_INVOCATION_STAGES: &[(&str, &str)] = &[
         "std/std.software_factory.kata_self_improve_inloop.star",
         "review",
     ),
-    (
-        "std/std.software_factory.kata_self_improve_inloop_gatesplit.star",
-        "context",
-    ),
-    (
-        "std/std.software_factory.kata_self_improve_inloop_gatesplit.star",
-        "review",
-    ),
-    // `factory_preflight_review_stage`: `reviewers = [...]`. Its preflight CONTEXT stage
-    // declares no role list, and is not here.
-    (
-        "std/std.software_factory.kata_self_improve_preflight.star",
-        "review",
-    ),
 ];
 
 /// A corpus pack's key in [`CHILD_INVOCATION_STAGES`]: its path under `workflows/`.

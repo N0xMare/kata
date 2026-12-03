@@ -7367,8 +7367,12 @@ fn shipped_once_host_sandbox_packs_check_under_oci() {
     let cases: &[&str] = &[
         // Each stage declares the confined workspace profile it needs.
         "examples/gate-fix-loop.star",
+        "std/ci-gate.star",
+        "std/implement.star",
+        "std/review-fix.star",
+        "std/debug-fix.star",
+        "std/sweep.star",
         "std/kata-work-item.star",
-        "std/kata-gate-fix-loop.star",
         "smoke/std.software_factory.smoke.star",
         "smoke/std.software_factory.kata_self_improve_implementation_smoke.star",
         // The memory-context smoke's constructs, CHECK-admitted beside them.
@@ -7378,12 +7382,10 @@ fn shipped_once_host_sandbox_packs_check_under_oci() {
         "std/kata-loop-lite.star",
         "std/kata-loop-plan-check-std.star",
         "std/std.software_factory.kata_self_improve.star",
-        "std/std.software_factory.kata_self_improve_preflight.star",
-        // The in-loop factory packs author a `time_bound` alone (a std pack
+        // The in-loop factory pack authors a `time_bound` alone (a std pack
         // authors no dollar limit), so the subscription-credentialed agents this
-        // audit installs trip nothing, and they declare no host-bound stage.
+        // audit installs trip nothing, and it declares no host-bound stage.
         "std/std.software_factory.kata_self_improve_inloop.star",
-        "std/std.software_factory.kata_self_improve_inloop_gatesplit.star",
     ];
     let mut outcomes = Vec::new();
     for rel in cases {
@@ -7459,7 +7461,7 @@ fn the_gate_fix_loop_pack_checks_on_every_adapter_and_credential_mode() {
         .and_then(Path::parent)
         .expect("crate lives under <repo>/crates/workflow")
         .join("workflows");
-    let pack = root.join("std/kata-gate-fix-loop.star");
+    let pack = root.join("std/implement.star");
     let roots = [
         root.join("std"),
         root.join("kata-factory"),

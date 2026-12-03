@@ -102,17 +102,21 @@ def _declared_reads(reads):
         fail("reads is required: use a list of repo-relative globs or \"whole-tree\"")
     return reads
 
-def shell_json_stage(id, run, outputs, reads = None, depends_on = None, timeout_ms = 0):
-    return stage(
-        id = id,
-        agent = "shell",
-        run = "set -eu\n" + run,
-        outputs = outputs,
-        reads = _declared_reads(reads),
-        depends_on = depends_on or [],
-        timeout_ms = timeout_ms,
-        progress_visibility = "summary",
-    )
+def shell_json_stage(id, run, outputs = None, produces = None, reads = None, depends_on = None, timeout_ms = 0):
+    kwargs = {
+        "id": id,
+        "agent": "shell",
+        "run": "set -eu\n" + run,
+        "reads": _declared_reads(reads),
+        "depends_on": depends_on or [],
+        "timeout_ms": timeout_ms,
+        "progress_visibility": "summary",
+    }
+    if outputs != None:
+        kwargs["outputs"] = outputs
+    if produces != None:
+        kwargs["produces"] = produces
+    return stage(**kwargs)
 
 def workspace_write_stage(id, run, outputs, reads = None, produces_files = None, depends_on = None, timeout_ms = 0):
     read_closure = _declared_reads(reads)
@@ -155,3 +159,39 @@ def effect_stage(id, op, depends_on = None, label = None, approval = False, appr
         body = body or "",
         progress_visibility = "summary",
     )
+
+def agent_stage(
+    id,
+    prompt,
+    agent = "default",
+    outputs = None,
+    produces = None,
+    reads = "whole-tree",
+    produces_files = None,
+    depends_on = None,
+    writable = True,
+    approval = False,
+    approval_reason = "",
+    timeout_ms = 0,
+):
+    read_closure = _declared_reads(reads)
+    ws = "rw" if writable else "ro"
+    kwargs = {
+        "id": id,
+        "agent": agent,
+        "prompt": prompt,
+        "sandbox": sandbox_profile(workspace = ws),
+        "reads": read_closure,
+        "depends_on": depends_on or [],
+        "approval": approval,
+        "approval_reason": approval_reason,
+        "timeout_ms": timeout_ms,
+        "progress_visibility": "summary",
+    }
+    if outputs != None:
+        kwargs["outputs"] = outputs
+    if produces != None:
+        kwargs["produces"] = produces
+    if produces_files != None:
+        kwargs["produces_files"] = produces_files
+    return stage(**kwargs)

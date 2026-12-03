@@ -196,8 +196,11 @@ mod tests {
         let library = WorkflowLibrary::new(roots.to_vec());
         for name in [
             "hello-workflow",
-            "change",
-            "review",
+            "ci-gate",
+            "implement",
+            "review-fix",
+            "debug-fix",
+            "sweep",
             "std.software_factory.kata_self_improve",
         ] {
             let path = library

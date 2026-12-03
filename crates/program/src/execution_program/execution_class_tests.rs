@@ -822,11 +822,11 @@ fn derived_predicates_bridge_the_stage_predicates_on_every_shipped_pack() {
          confinement bridge above is satisfied by observing nothing"
     );
     assert_eq!(
-        forge_export_count, 3,
-        "exactly the agent-change, checked-command and change packs ship a \
-         `forge_export` stage — the bridge exception they exercise is `ForgeLand`'s \
-         ADMISSION_ADAPTER_ISSUANCE, which is non-mutating although it is a workspace \
-         effect: the candidate binds as an immutable tree-id input"
+        forge_export_count, 1,
+        "agent-change ships a `forge_export` stage — the bridge exception it \
+         exercises is `ForgeLand`'s ADMISSION_ADAPTER_ISSUANCE, which is \
+         non-mutating although it is a workspace effect: the candidate binds as \
+         an immutable tree-id input"
     );
     // The reclassification is non-empty: at least the net=host shell smoke.
     assert!(
