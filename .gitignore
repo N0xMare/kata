@@ -22,6 +22,8 @@ result-*
 # Node dependency dirs (local JS tooling)
 node_modules
 node_modules/
+web/dist/
+deploy/alchemy/.alchemy/
 
 # Editor / OS scratch files
 *.swp

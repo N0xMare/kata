@@ -77,6 +77,7 @@ pub fn router() -> Router<AppState> {
         .route("/workflows/{name}", get(get_workflow))
         .route("/executions", get(list_executions).post(create_execution))
         .route("/executions/{id}", get(get_execution))
+        .route("/executions/{id}/graph", get(get_execution_graph))
         .route("/executions/{id}/workspace", get(get_execution_workspace))
         .route(
             "/executions/{id}/human-request-answer",
@@ -555,4 +556,309 @@ async fn get_stage_output(
         Ok(StageOutputResult::Completed(output)) => Json(output).into_response(),
         Err(error) => err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GET /executions/{id}/graph — live DAG + cyclic loop topology projection
+// ---------------------------------------------------------------------------
+
+async fn get_execution_graph(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow execution not available on this node") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let execution_id = match parse_execution_id(&id) {
+        Ok(execution_id) => execution_id,
+        Err(response) => return response,
+    };
+    let record = match executor.try_get_execution(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, format!("execution {id} not found")),
+        Err(error) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let program = match executor.execution_program_for_execution(execution_id) {
+        Ok(program) => program,
+        Err(error) => return error.into_response(),
+    };
+    let attempts = match executor
+        .execution_lifecycle()
+        .db()
+        .attempts_for_execution(execution_id)
+    {
+        Ok(attempts) => attempts,
+        Err(error) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let pending_approvals = executor
+        .pending_approvals()
+        .map(|list| {
+            list.into_iter()
+                .filter(|a| a.execution_id == id)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let workers = executor.list_workers();
+
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(record.submitted_at_ms);
+
+    // Group durable attempts by stage_id so cyclic loops accurately count
+    // iterations, durations, and latest state.
+    let mut attempts_by_stage: std::collections::BTreeMap<
+        &str,
+        Vec<&kata_core::operational::RecoveredAttempt>,
+    > = std::collections::BTreeMap::new();
+    for attempt in &attempts {
+        attempts_by_stage
+            .entry(attempt.row.stage_id.as_str())
+            .or_default()
+            .push(attempt);
+    }
+
+    let approval_by_stage: std::collections::BTreeMap<
+        &str,
+        &kata_types::approval::PendingApproval,
+    > = pending_approvals
+        .iter()
+        .map(|a| (a.stage_name.as_str(), a))
+        .collect();
+
+    let sandbox_by_stage: std::collections::BTreeMap<&str, &str> = record
+        .capsule_networks
+        .iter()
+        .map(|n| (n.stage.as_str(), n.network.label()))
+        .collect();
+
+    // Map stage_id -> loop id for visual grouping in dashboards.
+    let mut loop_for_stage: std::collections::BTreeMap<&str, String> =
+        std::collections::BTreeMap::new();
+    let mut loops_json = Vec::with_capacity(program.review_loops.len());
+    for rl in &program.review_loops {
+        let loop_id = format!("{}..{}", rl.worker_stage, rl.reviewer_stage);
+        loop_for_stage.insert(rl.worker_stage.as_str(), loop_id.clone());
+        loop_for_stage.insert(rl.reviewer_stage.as_str(), loop_id.clone());
+        let worker_count = attempts_by_stage
+            .get(rl.worker_stage.as_str())
+            .map_or(0, Vec::len);
+        let reviewer_count = attempts_by_stage
+            .get(rl.reviewer_stage.as_str())
+            .map_or(0, Vec::len);
+        let current_iteration = worker_count.max(reviewer_count);
+        let loop_active = attempts_by_stage
+            .get(rl.worker_stage.as_str())
+            .into_iter()
+            .chain(attempts_by_stage.get(rl.reviewer_stage.as_str()))
+            .flat_map(|v| v.iter())
+            .any(|a| {
+                !a.state
+                    .as_deref()
+                    .is_some_and(|s| kata_core::operational::ATTEMPT_TERMINAL_STATES.contains(&s))
+            });
+        loops_json.push(json!({
+            "id": loop_id,
+            "worker_stage": rl.worker_stage,
+            "reviewer_stage": rl.reviewer_stage,
+            "current_iteration": current_iteration,
+            "max_iterations": rl.max_iterations,
+            "active": loop_active,
+        }));
+    }
+
+    let mut active_stages = 0usize;
+    let mut completed_stages = 0usize;
+    let mut failed_stages = 0usize;
+    let mut stage_state_map: std::collections::BTreeMap<&str, &'static str> =
+        std::collections::BTreeMap::new();
+    let mut nodes_json = Vec::with_capacity(program.stages.len());
+
+    for (stage_id, stage) in &program.stages {
+        let sid = stage_id.0.as_str();
+        let stage_attempts = attempts_by_stage.get(sid).map_or(&[][..], Vec::as_slice);
+        let latest = stage_attempts.last().copied();
+        let iterations = stage_attempts.len();
+
+        let state_str: &'static str = if approval_by_stage.contains_key(sid) {
+            "awaiting_approval"
+        } else if let Some(att) = latest {
+            match att.state.as_deref() {
+                Some("completed") => "completed",
+                Some("failed" | "orphaned") => "failed",
+                Some("cancelled") => "cancelled",
+                Some("skipped") => "skipped",
+                Some("awaiting_approval") => "awaiting_approval",
+                Some(_) => "running",
+                None => "pending",
+            }
+        } else if record.outputs.as_ref().is_some_and(|o| o.contains_key(sid)) {
+            "completed"
+        } else {
+            "pending"
+        };
+
+        match state_str {
+            "running" | "awaiting_approval" => active_stages += 1,
+            "completed" => completed_stages += 1,
+            "failed" => failed_stages += 1,
+            _ => {}
+        }
+        stage_state_map.insert(sid, state_str);
+
+        let kind =
+            if stage.synthesized == Some(kata_types::workflow::SynthesizedStage::ParallelJoin) {
+                "join"
+            } else {
+                match stage.op.agent.as_str() {
+                    "shell" => "shell",
+                    "workspace_effect" => "effect",
+                    "sleep" => "sleep",
+                    "subworkflow" => "subworkflow",
+                    "memory_snapshot" => "memory",
+                    _ => "agent",
+                }
+            };
+
+        let duration_ms: Option<u64> = latest.and_then(|att| {
+            let start = att
+                .row
+                .started_at_ms
+                .or(att.row.dispatched_at_ms)
+                .and_then(|v| u64::try_from(v).ok())?;
+            let end = att
+                .row
+                .finished_at_ms
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(now_ms);
+            Some(end.saturating_sub(start))
+        });
+
+        let worker_id = latest.and_then(|att| att.row.worker_id.clone());
+
+        nodes_json.push(json!({
+            "id": sid,
+            "kind": kind,
+            "agent": stage.op.agent_label.as_deref().unwrap_or(stage.op.agent.as_str()),
+            "state": state_str,
+            "iterations": iterations,
+            "duration_ms": duration_ms,
+            "worker_id": worker_id,
+            "sandbox": sandbox_by_stage.get(sid).copied(),
+            "approval_required": stage.policies.approval_required,
+            "in_loop": loop_for_stage.get(sid),
+        }));
+    }
+
+    // Build branch label lookup `(from, to) -> tag`.
+    let mut branch_labels: std::collections::BTreeMap<(&str, &str), &str> =
+        std::collections::BTreeMap::new();
+    for br in &program.branch_routes {
+        for arm in &br.arms {
+            for target in &arm.targets {
+                branch_labels.insert(
+                    (br.condition_stage.0.as_str(), target.0.as_str()),
+                    arm.tag.as_str(),
+                );
+            }
+        }
+    }
+
+    let mut edges_json = Vec::with_capacity(program.edges.len() + program.review_loops.len());
+    for edge in &program.edges {
+        let from = edge.from.0.as_str();
+        let to = edge.to.0.as_str();
+        let branch_tag = branch_labels.get(&(from, to)).copied();
+        let edge_kind = if branch_tag.is_some() {
+            "branch"
+        } else {
+            "normal"
+        };
+        let from_state = stage_state_map.get(from).copied().unwrap_or("pending");
+        let to_state = stage_state_map.get(to).copied().unwrap_or("pending");
+        let active =
+            from_state == "completed" && matches!(to_state, "running" | "awaiting_approval");
+        let traversed_count = attempts_by_stage.get(to).map_or(0, Vec::len);
+        edges_json.push(json!({
+            "from": from,
+            "to": to,
+            "kind": edge_kind,
+            "label": branch_tag,
+            "active": active,
+            "traversed_count": traversed_count,
+        }));
+    }
+
+    // Emit explicit cyclic back-edges for every declared review_loop so
+    // visualizers render looping topologies cleanly.
+    for rl in &program.review_loops {
+        let reviewer_count = attempts_by_stage
+            .get(rl.reviewer_stage.as_str())
+            .map_or(0, Vec::len);
+        let worker_count = attempts_by_stage
+            .get(rl.worker_stage.as_str())
+            .map_or(0, Vec::len);
+        let back_traversals = worker_count.saturating_sub(1);
+        let worker_running = stage_state_map
+            .get(rl.worker_stage.as_str())
+            .copied()
+            .is_some_and(|s| s == "running")
+            && worker_count > 1;
+        edges_json.push(json!({
+            "from": rl.reviewer_stage,
+            "to": rl.worker_stage,
+            "kind": "loop_back",
+            "label": format!("refine (max {})", rl.max_iterations),
+            "active": worker_running,
+            "traversed_count": back_traversals.min(reviewer_count),
+        }));
+    }
+
+    let start_ms = record.started_at_ms.unwrap_or(record.submitted_at_ms);
+    let end_ms = record.finished_at_ms.unwrap_or(now_ms);
+    let elapsed_ms = end_ms.saturating_sub(start_ms);
+    let workers_alive = workers.iter().filter(|w| w.alive).count();
+    let active_assignments: u32 = workers.iter().map(|w| w.active_assignment_count).sum();
+
+    let approvals_json: Vec<serde_json::Value> = pending_approvals
+        .iter()
+        .map(|a| {
+            json!({
+                "assignment_id": a.assignment_id,
+                "stage_name": a.stage_name,
+                "reason": a.reason,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "execution_id": record.id,
+        "workflow_name": record.workflow_name,
+        "status": record.status.as_tag(),
+        "paused": matches!(record.status, kata_types::execution::ExecutionStatus::Paused),
+        "pause_reason": record.pause_reason,
+        "submitted_at_ms": record.submitted_at_ms,
+        "started_at_ms": record.started_at_ms,
+        "finished_at_ms": record.finished_at_ms,
+        "elapsed_ms": elapsed_ms,
+        "running_cost_micro_usd": record.running_cost_micro_usd,
+        "error": record.error,
+        "is_cyclic": !program.review_loops.is_empty(),
+        "nodes": nodes_json,
+        "edges": edges_json,
+        "loops": loops_json,
+        "pending_approvals": approvals_json,
+        "stats": {
+            "total_stages": program.stages.len(),
+            "active_stages": active_stages,
+            "completed_stages": completed_stages,
+            "failed_stages": failed_stages,
+            "workers_alive": workers_alive,
+            "active_assignments": active_assignments,
+        },
+    }))
+    .into_response()
 }

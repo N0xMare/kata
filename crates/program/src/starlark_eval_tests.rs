@@ -979,8 +979,12 @@ fn starlark_eval_canonical_std_packs_build() {
     ] {
         let source =
             std::fs::read_to_string(stdlib_root.join(file)).expect("read canonical std pack");
-        let checked = evaluate_starlark_with_loader_checked(&source, file, &[stdlib_root.clone()])
-            .unwrap_or_else(|e| panic!("canonical std pack {file} must build: {e}"));
+        let checked = evaluate_starlark_with_loader_checked(
+            &source,
+            file,
+            std::slice::from_ref(&stdlib_root),
+        )
+        .unwrap_or_else(|e| panic!("canonical std pack {file} must build: {e}"));
         assert_eq!(checked.definition().name.as_str(), expected_name);
     }
 }

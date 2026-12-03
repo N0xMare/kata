@@ -195,6 +195,7 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/workflows/{name}"
             | "/api/v1/executions"
             | "/api/v1/executions/{id}"
+            | "/api/v1/executions/{id}/graph"
             | "/api/v1/executions/{id}/workspace"
             | "/api/v1/executions/{id}/stages/{stage}/output"
             | "/api/v1/approvals"

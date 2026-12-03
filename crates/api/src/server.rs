@@ -9,7 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::middleware;
+use axum::extract::Request;
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, HeaderValue, ORIGIN, VARY,
+};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use kata_types::config::{ApiAuthConfig, ApiConfig};
 use kata_types::error::{KataError, KataResult};
@@ -21,6 +28,86 @@ use crate::health::health_handler;
 use crate::metrics::track_request_duration;
 use crate::rest;
 use crate::state::{AppState, RuntimeStatus};
+
+/// Opt-in CORS configuration parsed from `KATA_CORS_ORIGIN` (comma-separated
+/// exact origins such as `http://localhost:5173,https://kata.tailnet.ts.net`,
+/// or `*`). Empty by default — zero CORS headers are sent unless configured.
+#[derive(Clone, Debug, Default)]
+struct CorsAllowlist {
+    origins: Arc<Vec<String>>,
+}
+
+impl CorsAllowlist {
+    fn from_env() -> Self {
+        let raw = std::env::var("KATA_CORS_ORIGIN").unwrap_or_default();
+        Self::parse(&raw)
+    }
+
+    fn parse(raw: &str) -> Self {
+        let origins = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            origins: Arc::new(origins),
+        }
+    }
+
+    fn allowed_header(&self, origin: &str) -> Option<HeaderValue> {
+        if self.origins.is_empty() {
+            return None;
+        }
+        if self.origins.iter().any(|allowed| allowed == "*") {
+            return Some(HeaderValue::from_static("*"));
+        }
+        if self.origins.iter().any(|allowed| allowed == origin) {
+            return HeaderValue::from_str(origin).ok();
+        }
+        None
+    }
+}
+
+async fn opt_in_cors_middleware(
+    axum::extract::State(allowlist): axum::extract::State<CorsAllowlist>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let matched = origin.as_deref().and_then(|o| allowlist.allowed_header(o));
+
+    if req.method() == Method::OPTIONS
+        && let Some(allow_origin) = matched
+    {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let headers = resp.headers_mut();
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type, Accept"),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(allow_origin) = matched {
+        let headers = resp.headers_mut();
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
 
 /// The API server: holds the assembled router and bind address.
 pub struct ApiServer {
@@ -181,6 +268,7 @@ impl ApiServer {
             }
         };
 
+        let cors = CorsAllowlist::from_env();
         let router = Router::new()
             .merge(public_routes)
             .merge(protected)
@@ -190,6 +278,7 @@ impl ApiServer {
             // so axum's `MatchedPath` extension is populated — see
             // `metrics::track_request_duration`'s doc.
             .layer(middleware::from_fn(track_request_duration))
+            .layer(middleware::from_fn_with_state(cors, opt_in_cors_middleware))
             .with_state(state.clone());
 
         Ok(Self {
@@ -239,5 +328,51 @@ impl ApiServer {
     /// `axum::test` utilities without opening a real socket).
     pub fn into_router(self) -> Router {
         self.router
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::CorsAllowlist;
+
+    #[test]
+    fn empty_cors_allowlist_permits_nothing() {
+        let allow = CorsAllowlist::parse("");
+        assert!(allow.allowed_header("http://localhost:5173").is_none());
+    }
+
+    #[test]
+    fn explicit_origin_list_matches_exact_origins_only() {
+        let allow = CorsAllowlist::parse("https://kata.tailnet.ts.net, http://localhost:5173");
+        assert_eq!(
+            allow
+                .allowed_header("https://kata.tailnet.ts.net")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "https://kata.tailnet.ts.net"
+        );
+        assert_eq!(
+            allow
+                .allowed_header("http://localhost:5173")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://localhost:5173"
+        );
+        assert!(allow.allowed_header("https://evil.example.com").is_none());
+    }
+
+    #[test]
+    fn wildcard_cors_emits_star() {
+        let allow = CorsAllowlist::parse("*");
+        assert_eq!(
+            allow
+                .allowed_header("https://anything.example")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "*"
+        );
     }
 }

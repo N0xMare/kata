@@ -1054,6 +1054,103 @@ async fn row_l_stage_output_compact_observe_and_cluster_status() {
 }
 
 // ===========================================================================
+// ROW M — `GET /api/v1/executions/{id}/graph` projects both acyclic DAGs and
+// cyclic loops accurately for stateless UI visualizers.
+// ===========================================================================
+#[kata_test_utils::kata_timeout(secs = 30)]
+#[tokio::test]
+async fn row_m_execution_graph_projects_dag_and_cyclic_loop() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    let lib = write_workflow_lib();
+    let cyclic_pack = r#"
+body = stage(id = "work", agent = "default", prompt = "do work")
+gate = stage(
+    id = "gate",
+    agent = "default",
+    prompt = "review work",
+    depends_on = [body],
+    outputs = { "verdict": "string", "feedback": "string" },
+)
+loop(body = body, gate = gate, max_iterations = 3, on_exhaustion = "accept")
+workflow("graph-loop-smoke", root = [body])
+"#;
+    std::fs::write(lib.path().join("graph-loop-smoke.star"), cyclic_pack).unwrap();
+    let engine = boot_engine(lib.path());
+
+    // 1. Acyclic execution graph
+    let dag_id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    observe_until_terminal(&engine.executor, &dag_id).await;
+
+    let health = Arc::new(kata_core::SystemHealth::new());
+    health.report(
+        kata_core::SubsystemId::Api,
+        kata_core::SubsystemHealth::Healthy,
+    );
+    let state = kata_api::state::AppState::with_executor(health, Arc::clone(&engine.executor))
+        .with_runtime_status("graph-test");
+    let cfg = kata_types::config::ApiConfig {
+        bind: "127.0.0.1:0".into(),
+        auth: kata_types::config::ApiAuthConfig::Disabled {},
+    };
+    let router = kata_api::server::ApiServer::build(&cfg, state)
+        .expect("api server")
+        .into_router();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/executions/{dag_id}/graph"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let dag_graph: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(dag_graph["execution_id"], dag_id);
+    assert_eq!(dag_graph["is_cyclic"], false, "{dag_graph}");
+    assert_eq!(dag_graph["status"], "completed", "{dag_graph}");
+    assert_eq!(dag_graph["nodes"][0]["id"], "only");
+    assert_eq!(dag_graph["nodes"][0]["state"], "completed");
+
+    // 2. Cyclic review_loop graph
+    let loop_id = run_workflow(&engine.executor, "graph-loop-smoke").await;
+    let resp2 = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/executions/{loop_id}/graph"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let bytes2 = axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let loop_graph: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(loop_graph["is_cyclic"], true, "{loop_graph}");
+    assert_eq!(loop_graph["loops"].as_array().unwrap().len(), 1);
+    assert_eq!(loop_graph["loops"][0]["worker_stage"], "work");
+    assert_eq!(loop_graph["loops"][0]["reviewer_stage"], "gate");
+    assert!(
+        loop_graph["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "loop_back" && e["from"] == "gate" && e["to"] == "work"),
+        "cyclic graph must emit a loop_back edge from gate -> work: {loop_graph}"
+    );
+}
+
+// ===========================================================================
 // Full-surface guard — the runtime companion to the exhaustive dispatch match.
 //
 // Iterate `Operation::ALL`: every op must map (via an exhaustive match, so
