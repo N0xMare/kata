@@ -1484,6 +1484,7 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = "")] toolchain: &str,
         #[starlark(require = named, default = "")] rootfs: &str,
         #[starlark(require = named)] requires: Option<Value<'v>>,
+        #[starlark(require = named, default = "")] isolation: &str,
     ) -> starlark::Result<SandboxProfileValue> {
         let mut obj = serde_json::Map::new();
         if let Some(net) = net {
@@ -1504,6 +1505,7 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
         if let Some(requires) = requires {
             obj.insert("requires".to_owned(), value_to_json(requires, "requires")?);
         }
+        insert_opt_str(&mut obj, "isolation", isolation);
         Ok(SandboxProfileValue {
             json: JsonValue::Object(obj),
         })

@@ -2323,6 +2323,7 @@ fn agent_run_sandbox_ref(request: &ByoSandboxRequest) -> SandboxRef {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     }))
 }
 

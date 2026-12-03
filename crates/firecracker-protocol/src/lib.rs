@@ -270,6 +270,10 @@ pub struct FirecrackerVmPlan {
     pub env_cache_dir: String,
     /// Attempt-local host `/work` directory (materialized before launch, updated on clean exit).
     pub work_dir: String,
+    /// Optional attempt-local host `/out` directory; when set, files written to guest `/out`
+    /// are streamed back over vsock and applied here before clean shutdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<String>,
     /// Maximum aggregate bytes accepted back from guest `/work` delta.
     pub work_max_bytes: u64,
     /// Maximum file/dir entries accepted back from guest `/work` delta.

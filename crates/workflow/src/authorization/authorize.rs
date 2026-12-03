@@ -88,6 +88,10 @@ pub struct AuthorizeInput<'a> {
     /// `dispatched` is a worker-attributed state with no shape for an absent placement —
     /// so the dispatching arm always names one. Production passes
     /// `Dispatcher::select_capsule_worker`.
+    /// Optional explicit isolation class required by the stage (`sandbox_profile(isolation = ...)`,
+    /// ADR 0006), stamped into the durable at-rest `CapsuleAssignment` so recovery and approval-gate
+    /// placement enforce the exact same zero-fallback requirement.
+    pub isolation: Option<kata_types::sandbox::IsolationClass>,
     pub place: &'a dyn Fn() -> KataResult<smol_str::SmolStr>,
 }
 
@@ -250,6 +254,7 @@ pub(crate) fn authorize_attempt_reporting_claim(
         environment,
         work_head,
         programs,
+        isolation,
         place,
     } = input;
     let early = |error| AuthorizationFailed { error, claim: None };
@@ -323,6 +328,7 @@ pub(crate) fn authorize_attempt_reporting_claim(
         durable: &durable,
         attempt_id,
         progress_visibility: checked_stage.policies.progress_visibility,
+        isolation,
         adopted: adopted.is_some(),
     };
     match (gate, placement) {
@@ -370,6 +376,7 @@ fn park_the_gate(
         durable,
         attempt_id,
         progress_visibility,
+        isolation,
         adopted,
     } = input;
     if !adopted {
@@ -380,6 +387,7 @@ fn park_the_gate(
             capsule,
             durable,
             progress_visibility,
+            isolation,
         );
         let assignment_json = assignment_blob_for_the_chain(
             &DispatchFrame::Capsule(Box::new(frame)),
@@ -522,6 +530,8 @@ struct ClaimInput<'a> {
     /// not a per-dispatch one, so it belongs in the durable blob and never in
     /// `frame_for_dispatch`'s stamp list.
     progress_visibility: kata_types::workflow::ProgressVisibility,
+    /// Optional explicit isolation class required by the stage (ADR 0006).
+    isolation: Option<kata_types::sandbox::IsolationClass>,
     /// Whether `attempt_id` is an ADOPTED (or, gated, re-presented) claim rather than a
     /// fresh one to claim.
     adopted: bool,
@@ -543,6 +553,7 @@ fn claim_and_dispatch(
         durable,
         attempt_id,
         progress_visibility,
+        isolation,
         adopted,
     } = input;
     let frame = at_rest_frame(
@@ -552,6 +563,7 @@ fn claim_and_dispatch(
         capsule,
         durable,
         progress_visibility,
+        isolation,
     );
     if !adopted {
         let assignment_json = assignment_blob_for_the_chain(
@@ -970,6 +982,7 @@ fn at_rest_frame(
     capsule: &Capsule,
     durable: &kata_core::store::cas::DurableObject,
     progress_visibility: kata_types::workflow::ProgressVisibility,
+    isolation: Option<kata_types::sandbox::IsolationClass>,
 ) -> CapsuleAssignment {
     CapsuleAssignment {
         attempt_id,
@@ -987,6 +1000,7 @@ fn at_rest_frame(
         start_deadline_ms: None,
         progress_visibility,
         trace: TraceContext::default(),
+        isolation,
     }
 }
 

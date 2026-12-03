@@ -345,6 +345,15 @@ fn enum_domains() -> Vec<DslEnumDomain> {
                 .collect(),
         },
         DslEnumDomain {
+            name: "sandbox_profile_isolation".to_owned(),
+            values: vec![
+                kata_types::sandbox::IsolationClass::Oci.as_str().to_owned(),
+                kata_types::sandbox::IsolationClass::MicroVm
+                    .as_str()
+                    .to_owned(),
+            ],
+        },
+        DslEnumDomain {
             name: "stage_op".to_owned(),
             values: WorkspaceEffectOp::variants()
                 .iter()
@@ -981,6 +990,11 @@ mod tests {
                 "sandbox_profile_workspace",
                 "workspace",
                 Box::new(|v| lowered(format!("workspace = \"{v}\""))),
+            ),
+            (
+                "sandbox_profile_isolation",
+                "isolation",
+                Box::new(|v| lowered(format!("isolation = \"{v}\""))),
             ),
             (
                 "cost_budget_mode",

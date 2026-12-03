@@ -246,6 +246,22 @@ pub fn stage_requirements<'a>(
     }
 }
 
+/// Optional explicit isolation class required by `stage` (`sandbox_profile(isolation = ...)`),
+/// resolved across both inline and named workflow profiles (ADR 0006).
+#[must_use]
+pub fn stage_isolation(
+    stage: &ExecutionProgramStage,
+    profiles: &std::collections::BTreeMap<String, kata_types::sandbox::SandboxProfile>,
+) -> Option<kata_types::sandbox::IsolationClass> {
+    match stage.policies.sandbox.as_ref() {
+        Some(kata_types::sandbox::SandboxRef::Inline(profile)) => profile.isolation,
+        Some(kata_types::sandbox::SandboxRef::Named(name)) => profiles
+            .get(name.as_str())
+            .and_then(|profile| profile.isolation),
+        None => None,
+    }
+}
+
 /// Does `stage`'s capsule carry the execution's disposable GIT VIEW at `/work`?
 /// Every AGENT stage, and a stage whose
 /// profile `requires` the `git` program: a shell stage that runs `git` needs a

@@ -43,6 +43,7 @@ pub fn sample_capsule_assignment() -> CapsuleAssignment {
         start_deadline_ms: None,
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: kata_transport::types::TraceContext::default(),
+        isolation: None,
     }
 }
 

@@ -2313,6 +2313,7 @@ async fn a_work_tree_that_is_not_the_recorded_head_is_refused() {
                 .stages
                 .get(&StageId(SmolStr::new(SHIPPED_STAGE)))
                 .expect("the shipped stage"),
+            isolation: None,
             place: &|| Ok(WORKER.into()),
             approval_bypass_reason: None,
         },

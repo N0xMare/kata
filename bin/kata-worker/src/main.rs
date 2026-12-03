@@ -116,12 +116,19 @@ enum Command {
         #[command(subcommand)]
         cmd: HostCmd,
     },
-    /// Run rootless-OCI certification (`youki` pin, AppArmor posture, cgroup v2 delegation,
-    /// and functional container probe) on this host and exit non-zero on refusal.
+    /// Run containment certification on this host (`--isolation oci` for pinned `youki`,
+    /// or `--isolation microvm` for `/dev/kvm` + pinned Firecracker/kernel/init) and exit
+    /// non-zero on refusal.
     Certify {
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Isolation backend to certify (`oci` or `microvm`).
+        #[arg(long, value_enum, default_value_t = IsolationClassArg::Oci)]
+        isolation: IsolationClassArg,
+        /// Optional path to static musl `kata-vm-init` (for `--isolation microvm`).
+        #[arg(long, env = "KATA_FIRECRACKER_INIT_BIN")]
+        firecracker_init_bin: Option<PathBuf>,
     },
     /// Inspect or certify this build's and host's execution providers (`list`, `inspect`, `certify`).
     ExecutionProvider {
@@ -157,6 +164,21 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum IsolationClassArg {
+    Oci,
+    Microvm,
+}
+
+impl From<IsolationClassArg> for kata_types::sandbox::IsolationClass {
+    fn from(value: IsolationClassArg) -> Self {
+        match value {
+            IsolationClassArg::Oci => Self::Oci,
+            IsolationClassArg::Microvm => Self::MicroVm,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct ConnectArgs {
     /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
@@ -188,6 +210,23 @@ struct ConnectArgs {
     /// Heartbeat period in milliseconds sent over the WebSocket session.
     #[arg(long, default_value_t = 1000)]
     heartbeat_ms: u64,
+    /// Isolation backend this worker node certifies, executes, and advertises (`oci` or `microvm`, ADR 0006).
+    #[arg(
+        long,
+        env = "KATA_ISOLATION_CLASS",
+        value_enum,
+        default_value_t = IsolationClassArg::Oci
+    )]
+    isolation: IsolationClassArg,
+    /// Optional path to `kata-provider-firecracker` (for `--isolation microvm`).
+    #[arg(long, env = "KATA_FIRECRACKER_PROVIDER_BIN")]
+    firecracker_provider_bin: Option<PathBuf>,
+    /// Optional path to static musl `kata-vm-init` (for `--isolation microvm`).
+    #[arg(long, env = "KATA_FIRECRACKER_INIT_BIN")]
+    firecracker_init_bin: Option<PathBuf>,
+    /// Optional path to static musl `kata-toolhost` (for `--isolation microvm` agent turns).
+    #[arg(long, env = "KATA_FIRECRACKER_TOOLHOST_BIN")]
+    firecracker_toolhost_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -273,6 +312,10 @@ fn main() -> Result<()> {
                 content_plane_token,
                 slots,
                 heartbeat_ms,
+                isolation,
+                firecracker_provider_bin,
+                firecracker_init_bin,
+                firecracker_toolhost_bin,
             } = *args;
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
@@ -289,6 +332,17 @@ fn main() -> Result<()> {
                     "specify either --content-plane-url (zero shared filesystem) or --main-data-dir"
                 ),
             };
+            let isolation_class: kata_types::sandbox::IsolationClass = isolation.into();
+            let firecracker_binaries = match isolation_class {
+                kata_types::sandbox::IsolationClass::Oci => None,
+                kata_types::sandbox::IsolationClass::MicroVm => Some(
+                    kata_worker::firecracker_driver::FirecrackerBinaries::resolve(
+                        firecracker_provider_bin,
+                        firecracker_init_bin,
+                        firecracker_toolhost_bin,
+                    )?,
+                ),
+            };
             let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
                 control_url,
                 control_public_key,
@@ -298,6 +352,8 @@ fn main() -> Result<()> {
                 slots,
                 heartbeat_period: std::time::Duration::from_millis(heartbeat_ms.max(100)),
                 logins_dir: kata_worker::owner_home::KataLoginsDir::resolve(),
+                isolation_class,
+                firecracker_binaries,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
         }
@@ -334,7 +390,14 @@ fn main() -> Result<()> {
         Command::Host { cmd } => match cmd {
             HostCmd::ApparmorInstall { format } => run_host_apparmor_install(format),
         },
-        Command::Certify { format } => run_certify(format),
+        Command::Certify {
+            format,
+            isolation,
+            firecracker_init_bin,
+        } => match isolation {
+            IsolationClassArg::Oci => run_certify(format),
+            IsolationClassArg::Microvm => run_certify_firecracker(format, firecracker_init_bin),
+        },
         Command::ExecutionProvider { format, cmd } => {
             let (report, refusal) = match cmd {
                 ExecutionProviderCmd::List => {
@@ -525,6 +588,88 @@ fn run_certify(format: OutputFormat) -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).context("serialize CertifyReport")?
+                );
+            }
+            Err(anyhow::anyhow!("{refusal}"))
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct FirecrackerCertifyReport {
+    certified: bool,
+    isolation_class: &'static str,
+    firecracker_store_path: Option<String>,
+    kernel_store_path: Option<String>,
+    kvm_api_version: Option<u32>,
+    executor_term_hex: Option<String>,
+    refusal: Option<String>,
+}
+
+fn run_certify_firecracker(format: OutputFormat, init_override: Option<PathBuf>) -> Result<()> {
+    let resolved_init = kata_worker::firecracker_driver::FirecrackerBinaries::resolve(
+        None,
+        init_override.clone(),
+        None,
+    )
+    .map(|b| b.guest_init_bin)
+    .or_else(|err| match init_override {
+        Some(p) if p.is_file() => Ok(p),
+        _ => Err(err),
+    });
+
+    let cert_res = resolved_init.and_then(|init_bin| {
+        let basis = kata_worker::firecracker_runtime::certify_firecracker(&init_bin, None)?;
+        let term = kata_worker::firecracker_runtime::firecracker_executor_term(&basis)?;
+        Ok((basis, hex::encode(term.digest().as_bytes())))
+    });
+
+    match cert_res {
+        Ok((basis, term_hex)) => {
+            let report = FirecrackerCertifyReport {
+                certified: true,
+                isolation_class: "microvm",
+                firecracker_store_path: Some(basis.firecracker.store_path.clone()),
+                kernel_store_path: Some(basis.kernel.store_path.clone()),
+                kvm_api_version: Some(basis.kvm_api_version),
+                executor_term_hex: Some(term_hex.clone()),
+                refusal: None,
+            };
+            match format {
+                OutputFormat::Text => {
+                    println!(
+                        "certified: isolation=microvm firecracker={} kernel={} kvm_api={} executor_term={}",
+                        basis.firecracker.store_path,
+                        basis.kernel.store_path,
+                        basis.kvm_api_version,
+                        term_hex
+                    );
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .context("serialize FirecrackerCertifyReport")?
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(refusal) => {
+            let report = FirecrackerCertifyReport {
+                certified: false,
+                isolation_class: "microvm",
+                firecracker_store_path: None,
+                kernel_store_path: None,
+                kvm_api_version: None,
+                executor_term_hex: None,
+                refusal: Some(refusal.to_string()),
+            };
+            if matches!(format, OutputFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .context("serialize FirecrackerCertifyReport")?
                 );
             }
             Err(anyhow::anyhow!("{refusal}"))

@@ -948,6 +948,7 @@ fn every_resolved_sandbox() -> Vec<(String, Option<SandboxRef>)> {
                     toolchain: None,
                     rootfs: None,
                     requires: Vec::new(),
+                    isolation: None,
                 };
                 out.push((
                     format!("exec={exec:?} fs={fs:?} net={net:?}"),
@@ -1563,6 +1564,7 @@ fn a_custom_mount_is_host_state_and_never_derives_deterministic() {
             toolchain: None,
             rootfs: None,
             requires: Vec::new(),
+            isolation: None,
         };
         let class = derive_process_class(
             Executor::Shell,

@@ -1224,16 +1224,26 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                         };
                         let executor_term =
                             parse_or_hash_executor_term(&connected.executor_term_hex);
+                        let (isolation_cap, isolation_desc) = match connected.isolation_class {
+                            kata_node_session::NodeIsolationClass::Oci => (
+                                kata_workflow::dispatcher::ISOLATION_OCI_CAPABILITY,
+                                "rootless-OCI",
+                            ),
+                            kata_node_session::NodeIsolationClass::MicroVm => (
+                                kata_workflow::dispatcher::ISOLATION_MICROVM_CAPABILITY,
+                                "Firecracker microVM",
+                            ),
+                        };
                         let containment = ClaimedContainment::Available {
                             evidence: format!(
-                                "remote node {node_name} ({node_id}) attested certified rootless-OCI containment in signed NodeHello"
+                                "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
                             ),
                         };
                         let transport: Arc<dyn WorkerTransport> = connected.transport;
                         let _recovery_peer = accept_supervisor.register_worker_with_effect_domain(
                             worker_id.clone(),
                             Arc::clone(&transport),
-                            vec!["agent:shell".to_owned()],
+                            vec!["agent:shell".to_owned(), isolation_cap.to_owned()],
                             containment,
                             executor_term,
                             domain,

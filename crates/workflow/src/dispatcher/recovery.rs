@@ -299,7 +299,7 @@ impl Dispatcher {
                     "capsule attempt {attempt_id}'s stored frame does not decode: {error}"
                 ))
             })?;
-        let worker = self.select_capsule_worker()?;
+        let worker = self.select_capsule_worker_for(frame.isolation)?;
         self.execution_lifecycle().db().dispatch_claimed_attempt(
             attempt_id,
             worker.as_str(),

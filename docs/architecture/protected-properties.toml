@@ -17214,6 +17214,30 @@ kind = "live"
 layer = "L1"
 pins = "live on /dev/kvm: boots untouched static musl kata-toolhost inside Firecracker bridged over vsock port 5001, exchanges Hello, WriteFile, Exec (confirming guest kernel 6.18.53), and Shutdown/Bye, and verifies /work/agent_out.txt syncs back to the host"
 
+[[construct.cell]]
+package = "kata-program"
+binary = "lib"
+test = "dsl::tests::sandbox_profile_isolation_class_parses_rotates_hash_and_refuses_unknown"
+kind = "host-free"
+layer = "L1"
+pins = "Starlark sandbox_profile(isolation = \"microvm\" | \"oci\") parses, rotates checked program_hash as a hashed contract field, and refuses unknown isolation values at load"
+
+[[construct.cell]]
+package = "kata-workflow"
+binary = "lib"
+test = "dispatcher::queue_plane_metrics_tests::select_capsule_worker_for_microvm_refuses_oci_only_pool_and_routes_strictly_to_microvm"
+kind = "host-free"
+layer = "L1"
+pins = "Dispatcher::select_capsule_worker_for(Some(IsolationClass::MicroVm)) refuses isolation_class_unavailable when only OCI workers are enrolled (zero weaker fallback) and routes strictly to a certified isolation:microvm worker once enrolled"
+
+[[construct.cell]]
+package = "kata-control"
+binary = "split_plane_oci_live"
+test = "split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git_live"
+kind = "live"
+layer = "L1"
+pins = "live end-to-end across kata-effects + kata-control + kata-worker connect (--isolation oci and --isolation microvm) + thin kata CLI: refuses isolation_class_unavailable on an OCI-only pool, then routes a 2-stage Starlark isolation=microvm workflow to the Firecracker KVM node, verifies kernel=6.18.53 and hw_nics=0 plus /out validation_criterion evidence, and confirms the promoted commit in raw git"
+
 [[crash_family]]
 family = "transaction"
 

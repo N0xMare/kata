@@ -122,6 +122,7 @@ fn placement_golden_program_with(
                         toolchain: None,
                         rootfs: None,
                         requires: Vec::new(),
+                        isolation: None,
                     },
                 ))),
                 validate_retries: 0,

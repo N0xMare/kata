@@ -62,6 +62,7 @@ fn capsule_frame() -> CapsuleAssignment {
         effect_domain: None,
         start_deadline_ms: Some(1_700_000_000_000),
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+        isolation: None,
         trace: TraceContext {
             traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
             trace_state: "kata=1".to_string(),

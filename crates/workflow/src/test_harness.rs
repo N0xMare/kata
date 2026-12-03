@@ -380,6 +380,7 @@ pub fn seed_claimed_capsule_attempt_at(
             start_deadline_ms: None,
             progress_visibility: kata_types::workflow::ProgressVisibility::Off,
             trace: kata_transport::types::TraceContext::default(),
+            isolation: None,
         },
     ));
     let assignment_json = serde_json::to_vec(&frame).expect("the at-rest frame");

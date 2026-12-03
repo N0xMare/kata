@@ -1220,6 +1220,77 @@ workflow(
     );
 }
 
+#[test]
+fn sandbox_profile_isolation_class_parses_rotates_hash_and_refuses_unknown() {
+    let default_prog = crate::execution_program::compile_starlark_execution_program(
+        r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(workspace = "rw"))
+workflow("iso-test", root = s)
+"#,
+        "iso-default.star",
+        &[],
+    )
+    .expect("default profile compiles");
+
+    let microvm_prog = crate::execution_program::compile_starlark_execution_program(
+        r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(workspace = "rw", isolation = "microvm"))
+workflow("iso-test", root = s)
+"#,
+        "iso-microvm.star",
+        &[],
+    )
+    .expect("microvm profile compiles");
+
+    let oci_prog = crate::execution_program::compile_starlark_execution_program(
+        r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(workspace = "rw", isolation = "oci"))
+workflow("iso-test", root = s)
+"#,
+        "iso-oci.star",
+        &[],
+    )
+    .expect("oci profile compiles");
+
+    assert_ne!(
+        default_prog.program_hash, microvm_prog.program_hash,
+        "requiring isolation = \"microvm\" must rotate the checked program hash"
+    );
+    assert_ne!(
+        oci_prog.program_hash, microvm_prog.program_hash,
+        "isolation = \"oci\" and isolation = \"microvm\" must produce distinct program hashes"
+    );
+    let stage_s = microvm_prog
+        .stages
+        .values()
+        .next()
+        .expect("stage s present");
+    match stage_s.policies.sandbox.as_ref() {
+        Some(kata_types::sandbox::SandboxRef::Inline(p)) => {
+            assert_eq!(
+                p.isolation,
+                Some(kata_types::sandbox::IsolationClass::MicroVm)
+            );
+        }
+        other => panic!("expected inline microvm profile, got {other:?}"),
+    }
+
+    let err = crate::execution_program::compile_starlark_execution_program(
+        r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(isolation = "gvisor"))
+workflow("iso-bad", root = s)
+"#,
+        "iso-bad.star",
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("not a valid isolation class") && err.contains("microvm"),
+        "unexpected invalid isolation error: {err}"
+    );
+}
+
 // ── `reads=` / `produces_files=` closures are checked at LOAD ─────────────
 //
 // Both are documented as "repo-relative globs". An absolute path or a `..`

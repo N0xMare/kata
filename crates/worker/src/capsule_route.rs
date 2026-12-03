@@ -112,6 +112,7 @@ pub struct CapsuleRoute {
 
 enum Backing {
     Oci(Box<OciBacking>),
+    Firecracker(Box<FirecrackerBacking>),
     /// A rig's stand-in for the whole execution, so `worker_loop`'s capsule-arm WIRING
     /// (start checkpoint, fenced stop, cancellation, carried verdict) is observable on a
     /// host that starts no container. Unreachable in production.
@@ -131,15 +132,15 @@ enum PlaneBacking {
 struct OciBacking {
     driver: OciStageDriver,
     planes: PlaneBacking,
-    /// The adapter registry an `Agent` turn's declared kind dispatches through —
-    /// built once for the route's life, and generic so a kind gaining its tier
-    /// lands an adapter here, not a dispatch shape there.
     adapters: kata_agent::adapter::capsule_registry::StaticAgentAdapterRegistry,
-    /// Where an `Agent` turn's declared credential REFERENCE resolves — the
-    /// process env, captured at route admit, and kata's own logins directory.
-    /// The env snapshot is the honest reading of "the worker's declared
-    /// environment": a variable exported after the daemon started was never
-    /// part of the environment the operator admitted.
+    credentials: crate::agent_credential::AgentCredentialSource,
+    data_dir: PathBuf,
+}
+
+struct FirecrackerBacking {
+    driver: crate::firecracker_driver::FirecrackerStageDriver,
+    planes: PlaneBacking,
+    adapters: kata_agent::adapter::capsule_registry::StaticAgentAdapterRegistry,
     credentials: crate::agent_credential::AgentCredentialSource,
     data_dir: PathBuf,
 }
@@ -167,6 +168,11 @@ impl std::fmt::Debug for CapsuleRoute {
                 .debug_struct("CapsuleRoute")
                 .field("data_dir", &oci.data_dir)
                 .field("route", oci.driver.route())
+                .finish_non_exhaustive(),
+            Backing::Firecracker(fc) => formatter
+                .debug_struct("CapsuleRoute")
+                .field("data_dir", &fc.data_dir)
+                .field("driver", &fc.driver)
                 .finish_non_exhaustive(),
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(_) => formatter.write_str("CapsuleRoute(stand-in)"),
@@ -325,6 +331,91 @@ impl CapsuleRoute {
         }))
     }
 
+    /// ADMIT a Firecracker microVM capsule route backed by a local `data_dir`
+    /// (`cas.db`/`operational.db`), certifying `/dev/kvm` and all pinned
+    /// Firecracker/kernel/init artifacts fail-closed before returning (ADR 0006).
+    pub fn admit_firecracker_local(
+        data_dir: &Path,
+        binaries: crate::firecracker_driver::FirecrackerBinaries,
+        logins_dir: crate::owner_home::KataLoginsDir,
+    ) -> KataResult<std::sync::Arc<Self>> {
+        let credentials =
+            crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        let planes = LocalPlaneIndex::open(data_dir).map_err(|error| {
+            refused(&format!(
+                "{CAPSULE_PLANES_UNREADABLE}: {error}. A capsule names its environment and \
+                 its inputs by id, and this worker resolves both through the node's own \
+                 planes"
+            ))
+        })?;
+        let store = kata_core::store::cas::CasStore::open(
+            data_dir.join("cas.db"),
+            data_dir.join("cas"),
+        )
+        .map_err(|error| {
+            refused(&format!(
+                "{CAPSULE_PLANES_UNREADABLE}: the result store under {} did not open for writing: \
+                 {error}",
+                data_dir.display()
+            ))
+        })?;
+        let worker_state = capsule_worker_state(data_dir);
+        let driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
+            worker_state,
+            binaries,
+        )?;
+        Ok(std::sync::Arc::new(Self {
+            backing: Backing::Firecracker(Box::new(FirecrackerBacking {
+                driver,
+                planes: PlaneBacking::Local {
+                    planes: Box::new(planes),
+                    store,
+                },
+                adapters: crate::adapter_registry::production(),
+                credentials,
+                data_dir: data_dir.to_path_buf(),
+            })),
+        }))
+    }
+
+    /// ADMIT a zero-shared-filesystem Firecracker microVM capsule route backed by
+    /// `remote_planes`, certifying `/dev/kvm` and all pinned Firecracker/kernel/init
+    /// artifacts fail-closed before dialing `kata-control` (ADR 0006).
+    pub fn admit_firecracker_remote(
+        state_dir: &Path,
+        remote_planes: std::sync::Arc<crate::remote_planes::RemotePlaneBackend>,
+        binaries: crate::firecracker_driver::FirecrackerBinaries,
+        logins_dir: crate::owner_home::KataLoginsDir,
+    ) -> KataResult<std::sync::Arc<Self>> {
+        let credentials =
+            crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        let worker_state = capsule_worker_state(state_dir);
+        let driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
+            worker_state,
+            binaries,
+        )?;
+        Ok(std::sync::Arc::new(Self {
+            backing: Backing::Firecracker(Box::new(FirecrackerBacking {
+                driver,
+                planes: PlaneBacking::Remote(remote_planes),
+                adapters: crate::adapter_registry::production(),
+                credentials,
+                data_dir: state_dir.to_path_buf(),
+            })),
+        }))
+    }
+
+    /// Certified Firecracker measured basis when this route is backed by Firecracker.
+    #[must_use]
+    pub fn firecracker_measured_basis(
+        &self,
+    ) -> Option<&kata_firecracker_protocol::FirecrackerMeasuredBasis> {
+        match &self.backing {
+            Backing::Firecracker(fc) => Some(fc.driver.measured_basis()),
+            _ => None,
+        }
+    }
+
     /// ADMIT the route over the planes of the main data directory `data_dir`
     /// ([`Self::admit_for_daemon`]'s door, which every `kata-worker` takes).
     ///
@@ -392,6 +483,7 @@ impl CapsuleRoute {
     pub fn bind_remote_gateway(&self, ctx: crate::agent_credential::RemoteGatewayContext) {
         match &self.backing {
             Backing::Oci(oci) => oci.credentials.bind_remote_gateway(ctx),
+            Backing::Firecracker(fc) => fc.credentials.bind_remote_gateway(ctx),
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(_) => {}
         }
@@ -402,6 +494,9 @@ impl CapsuleRoute {
     pub(crate) fn describe(&self) -> String {
         match &self.backing {
             Backing::Oci(oci) => oci.driver.route().describe(),
+            Backing::Firecracker(fc) => {
+                crate::oci_driver::CapsuleDriver::describe_driver(&fc.driver)
+            }
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(_) => "stand-in capsule route (test)".to_owned(),
         }
@@ -421,7 +516,7 @@ impl CapsuleRoute {
     pub(crate) fn claimed_containment(&self) -> kata_types::containment_claim::ClaimedContainment {
         use kata_types::containment_claim::ClaimedContainment;
         match &self.backing {
-            Backing::Oci(_) => ClaimedContainment::Available {
+            Backing::Oci(_) | Backing::Firecracker(_) => ClaimedContainment::Available {
                 evidence: self.describe(),
             },
             // A stand-in is a rig's route: its claim is a property of the
@@ -448,8 +543,61 @@ impl CapsuleRoute {
     ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
         match &self.backing {
             Backing::Oci(oci) => oci.execute(frame, started, cancel, progress).await,
+            Backing::Firecracker(fc) => fc.execute(frame, started, cancel, progress).await,
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(stand_in) => stand_in.execute(frame, cancel, progress).await,
+        }
+    }
+}
+
+impl FirecrackerBacking {
+    async fn execute(
+        &self,
+        frame: &CapsuleAssignment,
+        started: std::time::Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+        progress: Option<&crate::capsule_progress::CapsuleProgress>,
+    ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
+        match &self.planes {
+            PlaneBacking::Local { planes, store } => {
+                let sink = crate::result_publication::CasBlobSink(store);
+                execute_capsule_frame(
+                    &CapsuleExecution {
+                        driver: &self.driver,
+                        environments: planes.as_ref(),
+                        trees: planes.as_ref(),
+                        source: planes.as_ref(),
+                        probe: &LocalStorePathProbe,
+                        sink: &sink,
+                        adapters: &self.adapters,
+                        credentials: &self.credentials,
+                    },
+                    frame,
+                    started,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
+            PlaneBacking::Remote(remote) => {
+                execute_capsule_frame(
+                    &CapsuleExecution {
+                        driver: &self.driver,
+                        environments: remote.as_ref(),
+                        trees: remote.as_ref(),
+                        source: remote.as_ref(),
+                        probe: &LocalStorePathProbe,
+                        sink: remote.as_ref(),
+                        adapters: &self.adapters,
+                        credentials: &self.credentials,
+                    },
+                    frame,
+                    started,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
         }
     }
 }

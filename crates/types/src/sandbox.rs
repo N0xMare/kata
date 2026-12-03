@@ -50,10 +50,10 @@ impl IsolationClass {
         }
     }
 
-    /// Parse a canonical isolation class token.
+    /// Parse a canonical isolation class token (exact match, no whitespace tolerance).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
+        match raw {
             "oci" => Some(Self::Oci),
             "microvm" => Some(Self::MicroVm),
             _ => None,
@@ -496,6 +496,15 @@ pub struct SandboxProfile {
     /// profile's hash rotates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    /// Optional explicit hardware/kernel isolation tier required by this
+    /// profile (`sandbox_profile(isolation = "microvm")` or `"oci"`, ADR 0006).
+    ///
+    /// CONTRACT, hashed with the profile: requiring hardware KVM virtualization
+    /// is a declared containment boundary, never a silent placement hint. `None`
+    /// (the default) serializes to nothing, so existing profiles keep their
+    /// exact hashes and run on any certified containment worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationClass>,
 }
 
 /// The RESERVED SPELLING of the one explicit opt-out from
@@ -529,6 +538,7 @@ impl SandboxProfile {
             toolchain: None,
             rootfs: None,
             requires: Vec::new(),
+            isolation: None,
         }
     }
 
@@ -548,6 +558,7 @@ impl SandboxProfile {
             toolchain: None,
             rootfs: None,
             requires: Vec::new(),
+            isolation: None,
         }
     }
 }

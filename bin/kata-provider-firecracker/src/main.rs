@@ -291,7 +291,10 @@ fn execute_assignment(
     let erofs_path = ensure_erofs_image(plan, basis, &env_cache_dir, &guest_init_path)?;
 
     // Bind Firecracker's host-side AF_UNIX vsock listeners BEFORE launching VMM.
-    let vsock_base = state_root.join("v.sock");
+    // Linux `sockaddr_un.sun_path` is capped at 108 bytes (`SUN_LEN`). When
+    // `<state_root>/v.sock_5002` would approach that ceiling, place the vsock
+    // sockets inside an owner-only (`0700`) short directory cleaned up on exit.
+    let (vsock_base, _vsock_dir_guard) = prepare_vsock_base(&state_root)?;
     let ctrl_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_CONTROL));
     let _ = fs::remove_file(&vsock_base);
     let _ = fs::remove_file(&ctrl_sock_path);
@@ -303,8 +306,11 @@ fn execute_assignment(
     })?;
 
     // Optional toolhost FIFO bridge listener (port 5001).
+    // Open `stdout_fifo` (and non-blocking `stderr_fifo`) BEFORE sending `Accepted`
+    // so a worker opening its read ends `O_RDONLY | O_NONBLOCK` never observes a
+    // premature EOF before the guest connects on vsock port 5001.
     let toolhost_stop = Arc::new(AtomicBool::new(false));
-    let toolhost_thread = match &plan.mode {
+    let (toolhost_thread, mut toolhost_stderr_fifo) = match &plan.mode {
         VmStageMode::AgentToolhost {
             stdin_fifo,
             stdout_fifo,
@@ -313,7 +319,21 @@ fn execute_assignment(
         } => {
             let in_fifo = validate_abs_clean("stdin_fifo", stdin_fifo)?;
             let out_fifo = validate_abs_clean("stdout_fifo", stdout_fifo)?;
-            let _err_fifo = validate_abs_clean("stderr_fifo", stderr_fifo)?;
+            let err_fifo = validate_abs_clean("stderr_fifo", stderr_fifo)?;
+            let fifo_out_file = OpenOptions::new()
+                .write(true)
+                .open(&out_fifo)
+                .map_err(|e| {
+                    Refusal::new(
+                        "fifo_open_failed",
+                        format!("open stdout_fifo `{}` for write: {e}", out_fifo.display()),
+                    )
+                })?;
+            let fifo_err_file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc_o_nonblock())
+                .open(&err_fifo)
+                .ok();
             let th_sock_path =
                 PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_TOOLHOST));
             let _ = fs::remove_file(&th_sock_path);
@@ -323,9 +343,12 @@ fn execute_assignment(
                     format!("bind toolhost vsock `{}`: {e}", th_sock_path.display()),
                 )
             })?;
-            Some(spawn_toolhost_bridge(th_listener, in_fifo, out_fifo))
+            (
+                Some(spawn_toolhost_bridge(th_listener, in_fifo, fifo_out_file)),
+                fifo_err_file,
+            )
         }
-        VmStageMode::Shell { .. } => None,
+        VmStageMode::Shell { .. } => (None, None),
     };
 
     // Optional L7 HTTP/HTTPS CONNECT egress allowlist proxy listener (port 5002).
@@ -417,12 +440,34 @@ fn execute_assignment(
         );
     }
 
-    // Accept guest PID 1 control connection on `<state_root>/v.sock_5000`.
+    // Accept guest PID 1 control connection on `<vsock_base>_5000`.
     let mut ctrl_stream =
         accept_with_timeout(&ctrl_listener, Duration::from_secs(15), &cancel_flag).map_err(
             |e| {
                 kill_vmm(&vmm_handle);
-                Refusal::new("guest_boot_timeout", e)
+                let serial_raw =
+                    fs::read_to_string(state_root.join("serial.log")).unwrap_or_default();
+                let serial_tail: String = serial_raw
+                    .chars()
+                    .rev()
+                    .take(1024)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let vmlog_raw = fs::read_to_string(&vm_log_path).unwrap_or_default();
+                let vmlog_tail: String = vmlog_raw
+                    .chars()
+                    .rev()
+                    .take(512)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                Refusal::new(
+                    "guest_boot_timeout",
+                    format!("{e} (serial={serial_tail:?}, vmlog={vmlog_tail:?})"),
+                )
             },
         )?;
 
@@ -537,6 +582,9 @@ fn execute_assignment(
                         Refusal::new("spool_io", format!("write stderr spool: {e}"))
                     })?;
                     stderr_bytes = stderr_bytes.saturating_add(bytes.len() as u64);
+                } else if let Some(ref mut f) = toolhost_stderr_fifo {
+                    let _ = f.write_all(&bytes);
+                    let _ = f.flush();
                 } else {
                     let _ = io::stderr().write_all(&bytes);
                 }
@@ -581,6 +629,29 @@ fn execute_assignment(
     // Sync validated staged tree into host `work_dir` (cleanly reflecting deletions too!).
     replace_directory_contents(&work_dir, &staged_work)
         .map_err(|e| Refusal::new("work_sync_io", format!("apply staged /work delta: {e}")))?;
+
+    // 6b. Receive post-run `/out` delta over vsock (always emitted by kata-vm-init).
+    let staged_out = state_root.join("out-stage");
+    let _ = fs::remove_dir_all(&staged_out);
+    fs::create_dir_all(&staged_out)
+        .map_err(|e| Refusal::new("out_stage_io", format!("create out-stage: {e}")))?;
+    let _ = receive_work_delta(
+        &mut ctrl_stream,
+        &staged_out,
+        plan.work_max_bytes,
+        plan.work_max_entries,
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("out_delta_refused", e)
+    })?;
+    if let Some(ref out_raw) = plan.out_dir {
+        let out_dir = validate_abs_clean("out_dir", out_raw)?;
+        replace_directory_contents(&out_dir, &staged_out)
+            .map_err(|e| Refusal::new("out_sync_io", format!("apply staged /out delta: {e}")))?;
+    } else {
+        let _ = fs::remove_dir_all(&staged_out);
+    }
 
     // 7. AckShutdown -> guest reboots -> Firecracker exits cleanly (code 0).
     let _ = write_frame(&mut ctrl_stream, &HostVsockFrame::AckShutdown);
@@ -675,6 +746,7 @@ fn ensure_erofs_image(
     guest_init_path: &Path,
 ) -> Result<PathBuf, Refusal> {
     let mut key_hasher = Sha256::new();
+    key_hasher.update(b"erofs-layout-v2\0");
     key_hasher.update(plan.environment_id.as_bytes());
     key_hasher.update(b"\0");
     key_hasher.update(basis.guest_init_sha256.as_bytes());
@@ -706,6 +778,7 @@ fn ensure_erofs_image(
         "dev/pts",
         "tmp",
         "work",
+        "out",
         "bin",
         "etc",
         ".kata",
@@ -1135,10 +1208,48 @@ fn copy_userspace(mut src: impl Read, mut dst: impl Write) {
     }
 }
 
+struct VsockDirGuard(Option<PathBuf>);
+
+impl Drop for VsockDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn prepare_vsock_base(state_root: &Path) -> Result<(PathBuf, VsockDirGuard), Refusal> {
+    let direct = state_root.join("v.sock");
+    let probe_len = format!("{}_{}", direct.display(), VSOCK_PORT_EGRESS).len();
+    if probe_len < 96 {
+        return Ok((direct, VsockDirGuard(None)));
+    }
+    let short_dir = PathBuf::from(format!("/tmp/kfc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short_dir);
+    fs::create_dir(&short_dir).map_err(|e| {
+        Refusal::new(
+            "vsock_dir_io",
+            format!("create short vsock dir `{}`: {e}", short_dir.display()),
+        )
+    })?;
+    fs::set_permissions(&short_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        let _ = fs::remove_dir_all(&short_dir);
+        Refusal::new(
+            "vsock_dir_io",
+            format!("chmod 0700 `{}`: {e}", short_dir.display()),
+        )
+    })?;
+    Ok((short_dir.join("v.sock"), VsockDirGuard(Some(short_dir))))
+}
+
+const fn libc_o_nonblock() -> i32 {
+    0o4000
+}
+
 fn spawn_toolhost_bridge(
     listener: UnixListener,
     stdin_fifo: PathBuf,
-    stdout_fifo: PathBuf,
+    fifo_out: File,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let Ok((vsock, _)) = listener.accept() else {
@@ -1155,9 +1266,7 @@ fn spawn_toolhost_bridge(
                 let _ = vsock_write.shutdown(std::net::Shutdown::Write);
             }
         });
-        if let Ok(fifo_out) = OpenOptions::new().write(true).open(&stdout_fifo) {
-            copy_userspace(vsock_read, fifo_out);
-        }
+        copy_userspace(vsock_read, fifo_out);
     })
 }
 

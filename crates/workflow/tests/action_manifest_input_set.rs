@@ -36,6 +36,7 @@ fn hermetic_profile() -> SandboxProfile {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     }
 }
 

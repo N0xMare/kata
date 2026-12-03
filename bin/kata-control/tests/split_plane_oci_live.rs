@@ -576,3 +576,416 @@ workflow(
         "promoted commit must carry kata-effects explicit commit identity"
     );
 }
+
+#[test]
+#[ignore = "live split-plane Starlark-to-Firecracker KVM E2E proof"]
+fn split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git_live() {
+    let control_bin = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
+    let effects_bin = sibling_bin("kata-effects");
+    let worker_bin = sibling_bin("kata-worker");
+    let cli_bin = thin_cli_bin();
+
+    assert!(
+        Path::new(BUSYBOX).is_dir() && Path::new(GETENT).is_dir(),
+        "pinned busybox/getent Nix store paths required for split-plane live test"
+    );
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_fixture_repo(&repo);
+
+    let control_data = root.path().join("control-data");
+    let oci_node_state = root.path().join("oci-node-state");
+    let fc_node_state = root.path().join("fc-node-state");
+    std::fs::create_dir_all(&control_data).unwrap();
+    std::fs::create_dir_all(&oci_node_state).unwrap();
+    std::fs::create_dir_all(&fc_node_state).unwrap();
+
+    // Provision rootless-OCI provider for the co-enrolled OCI worker (used to prove
+    // strict zero-fallback routing between OCI and Firecracker nodes).
+    let (provider_env, _unseal) = provision_youki_provider(root.path(), &worker_bin);
+
+    let cfg_path = root.path().join("kata.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[node]\n\
+             id = \"split-plane-fc-live\"\n\
+             data_dir = {:?}\n\
+             environment = {{ label = \"busybox-getent\", system = \"x86_64-linux\", \
+             nixpkgs_attribute = \"nixpkgs#pkgsStatic.busybox\", \
+             store_paths = [{BUSYBOX:?}, {GETENT:?}], \
+             path_prepend = [\"{BUSYBOX}/bin\", \"{GETENT}/bin\"], \
+             integrity_policy = {{ verify = \"nar_hash_only\", sigs_needed = 0, \
+             required_signers = [], allow_unsigned_content_addressed = true, \
+             verify_contents_at_declare = true }} }}\n\n\
+             [workers]\n\
+             dispatch_deadline_ms = 30000\n\
+             heartbeat_interval_ms = 1000\n\
+             heartbeat_grace_ms = 10000\n\
+             max_workers = 4\n\
+             transports = [{{ type = \"supervised_node\" }}]\n\n\
+             [api]\n\
+             bind = \"127.0.0.1:0\"\n\
+             [api.auth]\n\
+             type = \"disabled\"\n\n\
+             [agents.shell]\n",
+            control_data.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    // Keygen control plane + both nodes; admit both nodes into node_registry.db.
+    let ctrl_kg = Command::new(&control_bin)
+        .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+        .output()
+        .expect("kata-control keygen");
+    assert!(ctrl_kg.status.success());
+    let ctrl_pub_hex = String::from_utf8(ctrl_kg.stdout).unwrap().trim().to_owned();
+
+    for (name, state_dir, tok_file) in [
+        (
+            "oci-node-1",
+            &oci_node_state,
+            root.path().join("tok-oci.json"),
+        ),
+        ("fc-node-1", &fc_node_state, root.path().join("tok-fc.json")),
+    ] {
+        let kg = Command::new(&worker_bin)
+            .args(["keygen", "--out-dir", state_dir.to_str().unwrap()])
+            .output()
+            .expect("kata-worker keygen");
+        assert!(kg.status.success());
+        let pub_hex = String::from_utf8(kg.stdout).unwrap().trim().to_owned();
+
+        let tok = Command::new(&control_bin)
+            .args([
+                "node",
+                "token-create",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--name",
+                name,
+                "--slots",
+                "2",
+                "--out",
+                tok_file.to_str().unwrap(),
+            ])
+            .output()
+            .expect("node token-create");
+        assert!(tok.status.success());
+
+        let admit = Command::new(&control_bin)
+            .args([
+                "node",
+                "admit",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--token-file",
+                tok_file.to_str().unwrap(),
+                "--pubkey",
+                &pub_hex,
+            ])
+            .output()
+            .expect("node admit");
+        assert!(admit.status.success());
+    }
+
+    // Start isolated kata-effects.
+    let effects_sock = root.path().join("effects.sock");
+    let mut effects_child = Command::new(&effects_bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--socket",
+            effects_sock.to_str().unwrap(),
+            "--control-pubkey",
+            &ctrl_pub_hex,
+            "--commit-name",
+            "Firecracker Split Bot",
+            "--commit-email",
+            "fc-split-bot@example.invalid",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-effects");
+    wait_stderr_markers(
+        &mut effects_child,
+        "kata-effects",
+        &["KATA_EFFECTS_LISTENING="],
+    );
+    let _effects = ChildGuard(effects_child);
+
+    // Start kata-control with Content Plane + WebSocket node session.
+    let cp_token = "split-plane-fc-live-cp-token";
+    let mut control_child = Command::new(&control_bin)
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--effects-socket",
+            effects_sock.to_str().unwrap(),
+            "--content-plane-listen",
+            "127.0.0.1:0",
+            "--content-plane-token",
+            cp_token,
+            "--node-session-listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata-control serve");
+    let ctrl_markers = wait_stderr_markers(
+        &mut control_child,
+        "kata-control",
+        &[
+            "KATA_CONTENT_PLANE_LISTENING=",
+            "KATA_NODE_SESSION_LISTENING=",
+            "KATA_CONTROL_LISTENING=",
+        ],
+    );
+    let cp_addr = ctrl_markers[0].1.clone();
+    let ws_addr = ctrl_markers[1].1.clone();
+    let api_addr = ctrl_markers[2].1.clone();
+    let api_url = format!("http://{api_addr}");
+    let _control = ChildGuard(control_child);
+
+    // Enroll OCI worker FIRST (so a buggy scheduler without isolation filtering would pick it!).
+    let mut oci_worker_child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"])
+        .arg(&worker_bin)
+        .args([
+            "connect",
+            "--isolation",
+            "oci",
+            "--control-url",
+            &format!("ws://{ws_addr}/ws"),
+            "--control-pubkey",
+            &ctrl_pub_hex,
+            "--state-dir",
+            oci_node_state.to_str().unwrap(),
+            "--content-plane-url",
+            &format!("http://{cp_addr}"),
+            "--content-plane-token",
+            cp_token,
+            "--slots",
+            "2",
+            "--heartbeat-ms",
+            "500",
+        ])
+        .envs(provider_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn OCI kata-worker connect");
+    wait_stderr_markers(
+        &mut oci_worker_child,
+        "oci kata-worker connect",
+        &["KATA_WORKER_CONNECTED="],
+    );
+    let _oci_worker = ChildGuard(oci_worker_child);
+
+    // Author a Starlark workflow requiring `isolation = "microvm"`.
+    let pack = root.path().join("split_microvm_write.star");
+    std::fs::write(
+        &pack,
+        r#"
+_CRITERION_RESULT = contract("CriterionResult", {
+    "criterion_id": field("string"),
+    "status": field(enum("passed", "failed")),
+    "evidence": field(list_of("string")),
+})
+
+_VERIFY_REPORT = contract("VerifyReport", {
+    "status": field(enum("passed", "failed")),
+    "commands": field(list_of("string")),
+    "evidence": field(list_of("string")),
+    "criteria": field(list_of(_CRITERION_RESULT)),
+})
+
+fc_rw = sandbox_profile(
+    workspace = "rw",
+    net = "offline",
+    isolation = "microvm",
+)
+
+fc_ro = sandbox_profile(
+    workspace = "ro",
+    net = "offline",
+    isolation = "microvm",
+)
+
+mutate = stage(
+    id = "mutate",
+    agent = "shell",
+    sandbox = fc_rw,
+    produces_files = ["firecracker-proof.txt"],
+    run = """
+hw_nics=$(ls -d /sys/class/net/*/device 2>/dev/null | wc -l)
+printf 'kernel=%s hw_nics=%s\n' "$(uname -r)" "$hw_nics" > /work/firecracker-proof.txt
+printf '{"proof":"split-plane-microvm-ok"}\n'
+""",
+    outputs = {
+        "proof": "string",
+    },
+)
+
+verify = stage(
+    id = "verify",
+    agent = "shell",
+    sandbox = fc_ro,
+    depends_on = [mutate],
+    run = """
+grep -q 'kernel=6.18.53' /work/firecracker-proof.txt
+cat /work/firecracker-proof.txt > /out/proof.log
+printf '{"status":"passed","commands":["grep"],"evidence":["proof.log"],"criteria":[{"criterion_id":"kvm-proof","status":"passed","evidence":["proof.log"]}]}\n'
+""",
+    produces = _VERIFY_REPORT,
+)
+
+workflow(
+    "split-microvm-write",
+    description = "Live split-plane Starlark isolation=microvm Firecracker KVM proof",
+    worktree_isolated = True,
+    validation_criteria = [
+        validation_criterion(
+            "kvm-proof",
+            description = "firecracker-proof.txt records pinned guest kernel 6.18.53",
+            stage = "verify",
+            commands = ["grep"],
+            evidence = ["proof.log"],
+            required = True,
+        ),
+    ],
+    root = [mutate, verify],
+)
+"#,
+    )
+    .unwrap();
+
+    // 1. ZERO WEAKER FALLBACK: With ONLY the OCI worker enrolled, running the
+    //    `isolation = "microvm"` workflow MUST fail closed naming `isolation_class_unavailable`.
+    let refused_run = Command::new(&cli_bin)
+        .args([
+            "--api-url",
+            &api_url,
+            "run",
+            pack.to_str().unwrap(),
+            "--watch",
+        ])
+        .output()
+        .expect("run microvm pack on oci-only pool");
+    let refused_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&refused_run.stdout),
+        String::from_utf8_lossy(&refused_run.stderr)
+    );
+    assert!(
+        !refused_run.status.success(),
+        "microvm workflow MUST NOT succeed when only an OCI worker is enrolled:\n{refused_combined}"
+    );
+    assert!(
+        refused_combined.contains("isolation_class_unavailable"),
+        "expected isolation_class_unavailable refusal on OCI-only pool:\n{refused_combined}"
+    );
+
+    // 2. Now enroll the certified Firecracker microVM worker alongside the OCI worker.
+    let mut fc_worker_child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "-p", "Delegate=yes", "--"])
+        .arg(&worker_bin)
+        .args([
+            "connect",
+            "--isolation",
+            "microvm",
+            "--control-url",
+            &format!("ws://{ws_addr}/ws"),
+            "--control-pubkey",
+            &ctrl_pub_hex,
+            "--state-dir",
+            fc_node_state.to_str().unwrap(),
+            "--content-plane-url",
+            &format!("http://{cp_addr}"),
+            "--content-plane-token",
+            cp_token,
+            "--slots",
+            "2",
+            "--heartbeat-ms",
+            "500",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn Firecracker kata-worker connect");
+    wait_stderr_markers(
+        &mut fc_worker_child,
+        "firecracker kata-worker connect",
+        &["KATA_WORKER_CONNECTED="],
+    );
+    let _fc_worker = ChildGuard(fc_worker_child);
+
+    // 3. Re-submit the exact same Starlark workflow — MUST route to the Firecracker node,
+    //    execute inside the KVM microVM, sync /work + /out over vsock, and complete.
+    let run_out = Command::new(&cli_bin)
+        .args([
+            "--api-url",
+            &api_url,
+            "run",
+            pack.to_str().unwrap(),
+            "--watch",
+        ])
+        .output()
+        .expect("run microvm pack with firecracker node enrolled");
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_out.status.success(),
+        "microvm kata run --watch failed!\nstdout:\n{run_stdout}\nstderr:\n{run_stderr}"
+    );
+
+    // Find the completed execution id and promote onto git main.
+    let ps_out = Command::new(&cli_bin)
+        .args(["--api-url", &api_url, "--format", "json", "ps"])
+        .output()
+        .expect("kata ps --format json");
+    assert!(ps_out.status.success());
+    let ps_val: serde_json::Value = serde_json::from_slice(&ps_out.stdout).expect("parse ps JSON");
+    let execs = ps_val["executions"]
+        .as_array()
+        .or_else(|| ps_val.as_array())
+        .expect("executions array");
+    let completed = execs
+        .iter()
+        .find(|e| e["status"].as_str() == Some("completed"))
+        .unwrap_or_else(|| panic!("expected a completed microvm execution in ps: {ps_val}"));
+    let exec_id = completed["id"].as_str().expect("execution id").to_owned();
+
+    let promote_out = Command::new(&cli_bin)
+        .args(["--api-url", &api_url, "promote", &exec_id])
+        .output()
+        .expect("kata promote");
+    assert!(
+        promote_out.status.success(),
+        "kata promote failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&promote_out.stdout),
+        String::from_utf8_lossy(&promote_out.stderr)
+    );
+
+    // 4. External observer (raw git): confirm the landed file proves execution inside the
+    //    pinned Firecracker PVH linux-6.18.53 kernel with zero hardware NICs!
+    let git_show = hermetic_git_in(&repo)
+        .args(["show", "main:firecracker-proof.txt"])
+        .output()
+        .expect("git show main:firecracker-proof.txt");
+    assert!(
+        git_show.status.success(),
+        "promoted firecracker-proof.txt missing on git main: {}",
+        String::from_utf8_lossy(&git_show.stderr)
+    );
+    let proof_text = String::from_utf8_lossy(&git_show.stdout);
+    assert!(
+        proof_text.contains("kernel=6.18.53") && proof_text.contains("hw_nics=0"),
+        "expected guest Firecracker kernel=6.18.53 and hw_nics=0 in git main, got: {proof_text:?}"
+    );
+}

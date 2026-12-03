@@ -789,6 +789,9 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         /// Program names the node environment must provide.
         #[serde(default)]
         requires: Vec<String>,
+        /// Optional explicit isolation tier (`"oci"` or `"microvm"`, ADR 0006).
+        #[serde(default)]
+        isolation: Option<String>,
     }
 
     #[derive(serde::Deserialize)]
@@ -881,6 +884,15 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         }
     }
     requires.sort();
+    let isolation = match raw.isolation.as_deref() {
+        None | Some("") => None,
+        Some(spec) => Some(kata_types::sandbox::IsolationClass::parse(spec).ok_or_else(|| {
+            KataError::Validation(format!(
+                "starlark: sandbox_profile(isolation = {spec:?}) is not a valid isolation class. \
+                 Accepted values: \"oci\", \"microvm\""
+            ))
+        })?),
+    };
     Ok(SandboxProfile {
         exec,
         fs,
@@ -891,6 +903,7 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         toolchain,
         rootfs,
         requires,
+        isolation,
     })
 }
 

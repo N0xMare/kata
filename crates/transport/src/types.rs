@@ -295,6 +295,11 @@ pub struct CapsuleAssignment {
     /// The trace context to continue under. Empty when the dispatcher is not inside
     /// an exporting span.
     pub trace: TraceContext,
+    /// Optional explicit isolation class required by this stage (`oci` or `microvm`,
+    /// ADR 0006). Carried on the frame so recovery and approval-gate placement enforce
+    /// the exact same zero-fallback isolation requirement as initial submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<kata_types::sandbox::IsolationClass>,
 }
 
 impl CapsuleAssignment {
@@ -334,6 +339,8 @@ impl CapsuleAssignment {
             progress_visibility: _,
             // Opaque W3C header values, never paths.
             trace: _,
+            // An authored enum (`oci` | `microvm`), never a path.
+            isolation: _,
         } = self;
         Vec::new()
     }

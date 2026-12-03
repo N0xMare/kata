@@ -59,6 +59,8 @@ pub mod execution_route;
 /// reuse key so a kata whose rendered fence changed misses every result keyed under
 /// the old one. What it does not cover is the module doc's.
 pub mod executor_term;
+/// Hardware-isolated Firecracker microVM [`oci_driver::CapsuleDriver`] implementation (ADR 0006).
+pub mod firecracker_driver;
 pub mod firecracker_runtime;
 /// The agent capsule's DISPOSABLE GIT VIEW: the history artifact
 /// materialized read-only, the writable scratch git dir configured off it, and

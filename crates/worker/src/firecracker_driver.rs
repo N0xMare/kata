@@ -1,0 +1,975 @@
+//! Hardware-isolated Firecracker microVM [`CapsuleDriver`] implementation
+//! (ADR 0006).
+//!
+//! Plugs `kata-provider-firecracker` + `kata-vm-init` directly into kata's
+//! existing `execute_capsule_frame` pipeline so CAS input resolution,
+//! `/work` `TreeDelta` publication, capture spools, cancellation, and
+//! untouched `kata-toolhost` agent turns work identically across OCI and
+//! Firecracker workers.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use kata_agent::adapter::{InteractiveProcess, Signal};
+use kata_agent::resource_bounds::{AmbiguousTeardown, TeardownOutcome, TeardownProbe};
+use kata_firecracker_protocol::{
+    FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
+};
+use kata_types::error::{KataError, KataResult};
+use kata_types::execution_contract::{CapsuleNetwork, CapsuleProcess};
+use kata_types::firecracker_pin::FirecrackerPin;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::unix::pipe;
+
+use crate::attempt_root::OwnedAttemptRoot;
+use crate::firecracker_runtime::{FirecrackerProviderHandle, certify_firecracker};
+use crate::interactive_capsule::{
+    ATTEMPT_IO_DIRECTORY, InteractiveLaunchRefusal, InteractivePlacement, InteractiveTeardown,
+};
+use crate::oci_driver::{
+    ATTEMPT_SPOOL_DIRECTORY, CapsuleDriver, OciDriveRefusal, OciEgressOutcome, OciStageOutput,
+    OciStageRequest,
+};
+
+/// Environment variable overriding the `kata-provider-firecracker` binary path.
+pub const ENV_FIRECRACKER_PROVIDER_BIN: &str = "KATA_FIRECRACKER_PROVIDER_BIN";
+/// Environment variable overriding the static musl `kata-vm-init` binary path.
+pub const ENV_FIRECRACKER_INIT_BIN: &str = "KATA_FIRECRACKER_INIT_BIN";
+/// Environment variable overriding the static musl `kata-toolhost` binary path.
+pub const ENV_FIRECRACKER_TOOLHOST_BIN: &str = "KATA_FIRECRACKER_TOOLHOST_BIN";
+
+/// Resolved host paths to the three binaries a Firecracker worker invokes.
+#[derive(Clone, Debug)]
+pub struct FirecrackerBinaries {
+    pub provider_bin: PathBuf,
+    pub guest_init_bin: PathBuf,
+    pub toolhost_bin: Option<PathBuf>,
+}
+
+impl FirecrackerBinaries {
+    /// Resolve `kata-provider-firecracker`, static musl `kata-vm-init`, and optional
+    /// static musl `kata-toolhost` from explicit overrides, environment variables, or
+    /// sibling/target paths. Refuses fail-closed if provider or guest init is missing.
+    pub fn resolve(
+        provider_override: Option<PathBuf>,
+        init_override: Option<PathBuf>,
+        toolhost_override: Option<PathBuf>,
+    ) -> KataResult<Self> {
+        let provider_bin = resolve_required_bin(
+            "kata-provider-firecracker",
+            provider_override,
+            ENV_FIRECRACKER_PROVIDER_BIN,
+            false,
+        )?;
+        let guest_init_bin = resolve_required_bin(
+            "kata-vm-init",
+            init_override,
+            ENV_FIRECRACKER_INIT_BIN,
+            true,
+        )?;
+        let toolhost_bin = resolve_optional_bin(
+            "kata-toolhost",
+            toolhost_override,
+            ENV_FIRECRACKER_TOOLHOST_BIN,
+            true,
+        );
+        Ok(Self {
+            provider_bin,
+            guest_init_bin,
+            toolhost_bin,
+        })
+    }
+}
+
+fn resolve_required_bin(
+    name: &str,
+    explicit: Option<PathBuf>,
+    env_var: &str,
+    prefer_musl: bool,
+) -> KataResult<PathBuf> {
+    if let Some(p) = resolve_optional_bin(name, explicit, env_var, prefer_musl) {
+        return Ok(p);
+    }
+    Err(KataError::Validation(format!(
+        "firecracker_binary_missing: required binary `{name}` was not found (set `{env_var}` \
+         or install `{name}` beside `kata-worker`)"
+    )))
+}
+
+fn resolve_optional_bin(
+    name: &str,
+    explicit: Option<PathBuf>,
+    env_var: &str,
+    prefer_musl: bool,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    if let Ok(raw) = std::env::var(env_var) {
+        let p = PathBuf::from(raw.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        if prefer_musl {
+            // In cargo builds (`target/debug/kata-worker` or `target/release/kata-worker`),
+            // ALWAYS prefer the static musl guest binary under
+            // `target/x86_64-unknown-linux-musl/<profile>/` over any dynamically-linked
+            // host glibc binary sitting beside `kata-worker`.
+            if let Some(target_dir) = dir.parent() {
+                let own_profile = dir.file_name().and_then(|s| s.to_str());
+                let profiles: [&str; 2] = match own_profile {
+                    Some("release") => ["release", "debug"],
+                    _ => ["debug", "release"],
+                };
+                for profile in profiles {
+                    let cand = target_dir
+                        .join("x86_64-unknown-linux-musl")
+                        .join(profile)
+                        .join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+/// Production Firecracker microVM driver implementing [`CapsuleDriver`].
+#[derive(Clone, Debug)]
+pub struct FirecrackerStageDriver {
+    basis: FirecrackerMeasuredBasis,
+    binaries: FirecrackerBinaries,
+    worker_state: PathBuf,
+    boot_args: String,
+}
+
+impl FirecrackerStageDriver {
+    /// Certify `/dev/kvm` and all pinned Firecracker/kernel/init artifacts and
+    /// construct a ready microVM driver rooted at `worker_state`.
+    pub fn certify_and_new(
+        worker_state: PathBuf,
+        binaries: FirecrackerBinaries,
+    ) -> KataResult<Self> {
+        let basis = certify_firecracker(&binaries.guest_init_bin, None)?;
+        let boot_args = FirecrackerPin::embedded().kernel().boot_args().to_owned();
+        Ok(Self {
+            basis,
+            binaries,
+            worker_state,
+            boot_args,
+        })
+    }
+
+    #[must_use]
+    pub const fn measured_basis(&self) -> &FirecrackerMeasuredBasis {
+        &self.basis
+    }
+
+    #[must_use]
+    pub fn attempt_root(&self, attempt_tag: &str) -> PathBuf {
+        self.worker_state.join("attempts").join(attempt_tag)
+    }
+
+    fn erofs_cache_dir(&self) -> PathBuf {
+        self.worker_state.join("firecracker-erofs-cache")
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "Firecracker microVM (vmm={}, kernel={}, kvm_api={}, init={}..)",
+            self.basis.firecracker.store_path,
+            self.basis.kernel.store_path,
+            self.basis.kvm_api_version,
+            &self.basis.guest_init_sha256[..12.min(self.basis.guest_init_sha256.len())]
+        )
+    }
+
+    fn build_plan(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        work_dir: &Path,
+        out_dir: &Path,
+        state_root: &Path,
+        cgroup_parent: Option<String>,
+        mode: VmStageMode,
+    ) -> FirecrackerVmPlan {
+        let budgets = request.capsule.budgets();
+        let mem_mib_u64 = (budgets.memory_bytes / (1024 * 1024)).clamp(128, 4096);
+        let mem_size_mib = u32::try_from(mem_mib_u64).unwrap_or(512);
+        let work_tmpfs_mib = (mem_size_mib / 4).clamp(32, 512);
+        let closure_store_paths = request
+            .environment
+            .closure()
+            .iter()
+            .map(|entry| entry.store_path.as_str().to_owned())
+            .collect();
+        let path_prepend = request
+            .environment
+            .path_prepend()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        let egress_allow = match request.capsule.network() {
+            CapsuleNetwork::Offline => Vec::new(),
+            CapsuleNetwork::Egress { allowlist } => allowlist
+                .iter()
+                .map(|auth| format!("{}:{}", auth.host(), auth.port()))
+                .collect(),
+        };
+        let environment_id = hex::encode(request.capsule.environment().0.as_bytes());
+        let toolhost_path = match &mode {
+            VmStageMode::AgentToolhost { .. } => self
+                .binaries
+                .toolhost_bin
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            VmStageMode::Shell { .. } => None,
+        };
+
+        FirecrackerVmPlan {
+            vm_id: sanitize_vm_id(attempt_tag),
+            vcpu_count: 1,
+            mem_size_mib,
+            work_tmpfs_mib,
+            environment_id,
+            closure_store_paths,
+            path_prepend,
+            guest_init_path: self.binaries.guest_init_bin.to_string_lossy().into_owned(),
+            toolhost_path,
+            env_cache_dir: self.erofs_cache_dir().to_string_lossy().into_owned(),
+            work_dir: work_dir.to_string_lossy().into_owned(),
+            out_dir: Some(out_dir.to_string_lossy().into_owned()),
+            work_max_bytes: budgets.work_delta_bytes.max(16 * 1024 * 1024),
+            work_max_entries: u64::from(budgets.work_delta_entries.max(4096)),
+            state_root: state_root.to_string_lossy().into_owned(),
+            cgroup_parent,
+            boot_args: self.boot_args.clone(),
+            egress_allow,
+            measured_basis: self.basis.clone(),
+            mode,
+        }
+    }
+}
+
+fn sanitize_vm_id(tag: &str) -> String {
+    let clean: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "kata-fc".to_owned()
+    } else {
+        format!("fc-{clean}")
+    }
+}
+
+fn try_create_vm_cgroup(attempt_tag: &str) -> Option<PathBuf> {
+    let self_cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = self_cg
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .trim()
+        .trim_start_matches('/');
+    let parent = PathBuf::from("/sys/fs/cgroup").join(rel);
+    let leaf = parent.join(format!("kata-{}", sanitize_vm_id(attempt_tag)));
+    fs::create_dir(&leaf).ok()?;
+    Some(leaf)
+}
+
+fn sweep_and_remove_vm_cgroup(cg: Option<&Path>, vmm_pid: u32) -> TeardownOutcome {
+    let start = Instant::now();
+    if let Some(dir) = cg {
+        let _ = fs::write(dir.join("cgroup.kill"), b"1");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let procs = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+            if procs.trim().is_empty() && !Path::new(&format!("/proc/{vmm_pid}")).exists() {
+                let _ = fs::remove_dir(dir);
+                return TeardownOutcome::Confirmed {
+                    probe: TeardownProbe::CgroupPopulation,
+                    elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                };
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = fs::remove_dir(dir);
+        return TeardownOutcome::Ambiguous {
+            reason: AmbiguousTeardown::StillPresentAtDeadline {
+                observed: format!("firecracker VMM pid={vmm_pid} or cgroup procs still present"),
+            },
+            elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !Path::new(&format!("/proc/{vmm_pid}")).exists() {
+            return TeardownOutcome::Confirmed {
+                probe: TeardownProbe::SignalProbe,
+                elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    TeardownOutcome::Ambiguous {
+        reason: AmbiguousTeardown::StillPresentAtDeadline {
+            observed: format!("firecracker VMM pid={vmm_pid} still listed in /proc"),
+        },
+        elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+fn compute_lease_deadline_ns(wall_time_ms: u64) -> Option<u64> {
+    if wall_time_ms == 0 {
+        return None;
+    }
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let now_ns = u64::try_from(ts.tv_sec)
+        .ok()?
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(ts.tv_nsec).ok()?);
+    // Add 10s grace for kernel boot + vsock /work sync beyond the stage's wall-time budget.
+    let budget_ns = wall_time_ms
+        .saturating_add(10_000)
+        .saturating_mul(1_000_000);
+    Some(now_ns.saturating_add(budget_ns))
+}
+
+#[async_trait]
+impl CapsuleDriver for FirecrackerStageDriver {
+    async fn drive_capsule(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: Instant,
+        mut cancel: tokio::sync::oneshot::Receiver<String>,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
+        let attempt_root = OwnedAttemptRoot::acquire(&self.attempt_root(attempt_tag))
+            .map_err(OciDriveRefusal::AttemptRootUnavailable)?;
+        match fs::read_dir(attempt_root.path()).map(|mut e| e.next().is_some()) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(OciDriveRefusal::AttemptRootUnavailable(format!(
+                    "attempt root {} already holds files from a previous drive",
+                    attempt_root.path().display()
+                )));
+            }
+            Err(err) => {
+                return Err(OciDriveRefusal::AttemptRootUnavailable(format!(
+                    "list attempt root {}: {err}",
+                    attempt_root.path().display()
+                )));
+            }
+        }
+
+        let argv: Vec<String> = match request.capsule.process() {
+            CapsuleProcess::Command { argv } => argv.iter().map(ToString::to_string).collect(),
+            CapsuleProcess::Agent(_) => {
+                attempt_root.remove(attempt_tag, "plan_refused");
+                return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                    "FirecrackerStageDriver::drive_capsule expects Command; Agent turns use launch_interactive"
+                        .to_owned(),
+                )));
+            }
+        };
+
+        let roots = match crate::materialize::materialize(
+            request.capsule,
+            request.environment,
+            request.trees,
+            request.source,
+            request.probe,
+            attempt_root.path(),
+            request.execution_id,
+        ) {
+            Ok(roots) => roots,
+            Err(err) => {
+                attempt_root.remove(attempt_tag, "materialization_refused");
+                return Err(OciDriveRefusal::MaterializationRefused(err));
+            }
+        };
+
+        let now = Instant::now();
+        if now > assign_by {
+            attempt_root.remove(attempt_tag, "prepare_budget_elapsed");
+            return Err(OciDriveRefusal::PrepareBudgetElapsed {
+                over_by: now.duration_since(assign_by),
+            });
+        }
+
+        let spool_dir = attempt_root.path().join(ATTEMPT_SPOOL_DIRECTORY);
+        let state_root = attempt_root.path().join("fc-state");
+        if let Err(err) =
+            fs::create_dir_all(&spool_dir).and_then(|()| fs::create_dir_all(&state_root))
+        {
+            attempt_root.remove(attempt_tag, "plan_refused");
+            return Err(OciDriveRefusal::PlanRefused(KataError::Internal(format!(
+                "create firecracker attempt dirs: {err}"
+            ))));
+        }
+
+        let vm_cgroup = try_create_vm_cgroup(attempt_tag);
+        let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
+        let plan = self.build_plan(
+            attempt_tag,
+            request,
+            &roots.work,
+            &roots.out,
+            &state_root,
+            cgroup_str,
+            VmStageMode::Shell {
+                argv,
+                env: Vec::new(),
+                cwd: "/work".to_owned(),
+            },
+        );
+        let capture = VmCaptureSpec {
+            spool_dir: spool_dir.to_string_lossy().into_owned(),
+            limit_bytes: request.capsule.budgets().output_bytes,
+        };
+        let lease_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
+        let assignment_id = format!("fc-assign-{attempt_tag}");
+
+        let provider_bin = self.binaries.provider_bin.clone();
+        let basis = self.basis.clone();
+        let assign_id_clone = assignment_id.clone();
+
+        let launched_join = tokio::task::spawn_blocking(move || {
+            let mut handle = FirecrackerProviderHandle::spawn(&provider_bin, basis)?;
+            let vmm_pid =
+                handle.assign_and_wait_accepted(&assign_id_clone, plan, capture, lease_ns)?;
+            Ok::<_, KataError>((handle, vmm_pid))
+        })
+        .await;
+        let launched = match launched_join {
+            Ok(res) => res,
+            Err(e) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                attempt_root.remove(attempt_tag, "provider_launch_refused");
+                return Err(OciDriveRefusal::ProviderLaunchRefused(KataError::Internal(
+                    format!("join firecracker launch task: {e}"),
+                )));
+            }
+        };
+
+        let (handle, vmm_pid) = match launched {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                attempt_root.remove(attempt_tag, "provider_launch_refused");
+                return Err(OciDriveRefusal::ProviderLaunchRefused(err));
+            }
+        };
+
+        let provider_pid = handle.provider_pid();
+        let wait_id = assignment_id.clone();
+        let mut wait_task =
+            tokio::task::spawn_blocking(move || handle.wait_completed(&wait_id, vmm_pid));
+
+        tokio::select! {
+            res = &mut wait_task => {
+                let outcome = match res {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(err)) => {
+                        let _ = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
+                        attempt_root.remove(attempt_tag, "provider_refused_stage");
+                        return Err(OciDriveRefusal::ProviderRefusedStage(err.to_string()));
+                    }
+                    Err(err) => {
+                        let _ = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
+                        attempt_root.remove(attempt_tag, "provider_refused_stage");
+                        return Err(OciDriveRefusal::ProviderRefusedStage(format!(
+                            "join firecracker wait task: {err}"
+                        )));
+                    }
+                };
+                let teardown = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
+                if !teardown.is_confirmed() {
+                    attempt_root.retain_ambiguous(attempt_tag, &format!("{teardown:?}"));
+                    return Err(OciDriveRefusal::TeardownAmbiguous {
+                        outcome: teardown,
+                        exit_code: outcome.exit_code,
+                    });
+                }
+                let egress = is_egress.then_some(OciEgressOutcome {
+                    refusals: Vec::new(),
+                    refusals_dropped: 0,
+                    opened_tunnels: 0,
+                    relayed_bytes: 0,
+                    close: TeardownOutcome::Confirmed {
+                        probe: TeardownProbe::EgressTunnelRegistry,
+                        elapsed_ms: 0,
+                    },
+                });
+                Ok(OciStageOutput {
+                    exit_code: outcome.exit_code,
+                    stdout_bytes: outcome.stdout_bytes,
+                    stderr_bytes: outcome.stderr_bytes,
+                    capture_exceeded: outcome.capture_exceeded,
+                    teardown,
+                    attempt_root,
+                    container_id: sanitize_vm_id(attempt_tag),
+                    work_snapshot: roots.work_snapshot,
+                    work_overlay: None,
+                    egress,
+                })
+            }
+            cancel_res = &mut cancel => {
+                let reason = cancel_res.unwrap_or_else(|_| "cancelled".to_owned());
+                if let Some(pid) = rustix::process::Pid::from_raw(provider_pid.cast_signed()) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+                if let Some(pid) = rustix::process::Pid::from_raw(vmm_pid.cast_signed()) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+                let teardown = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
+                let _ = wait_task.await;
+                if teardown.is_confirmed() {
+                    attempt_root.remove(attempt_tag, "stopped");
+                } else {
+                    attempt_root.retain_ambiguous(attempt_tag, &format!("{teardown:?}"));
+                }
+                Err(OciDriveRefusal::Stopped {
+                    reason,
+                    report: format!(
+                        "firecracker VMM pid={vmm_pid} stopped; teardown={}",
+                        teardown.label()
+                    ),
+                })
+            }
+        }
+    }
+
+    async fn launch_interactive(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+    ) -> Result<Box<dyn InteractivePlacement>, InteractiveLaunchRefusal> {
+        let attempt_root_path = self.attempt_root(attempt_tag);
+        let owned_root = OwnedAttemptRoot::acquire(&attempt_root_path).map_err(|err| {
+            InteractiveLaunchRefusal::Placement(OciDriveRefusal::AttemptRootUnavailable(err))
+        })?;
+        match fs::read_dir(owned_root.path()).map(|mut e| e.next().is_some()) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(InteractiveLaunchRefusal::Placement(
+                    OciDriveRefusal::AttemptRootUnavailable(format!(
+                        "attempt root {} already holds files from a previous drive",
+                        owned_root.path().display()
+                    )),
+                ));
+            }
+            Err(err) => {
+                return Err(InteractiveLaunchRefusal::Placement(
+                    OciDriveRefusal::AttemptRootUnavailable(format!(
+                        "list attempt root {}: {err}",
+                        owned_root.path().display()
+                    )),
+                ));
+            }
+        }
+
+        let turn_env: Vec<(String, String)> = match request.capsule.process() {
+            CapsuleProcess::Agent(turn) => turn
+                .env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            CapsuleProcess::Command { .. } => {
+                owned_root.remove(attempt_tag, "plan_refused");
+                return Err(InteractiveLaunchRefusal::Placement(
+                    OciDriveRefusal::PlanRefused(KataError::Validation(
+                        "FirecrackerStageDriver::launch_interactive expects Agent capsule"
+                            .to_owned(),
+                    )),
+                ));
+            }
+        };
+
+        if self.binaries.toolhost_bin.is_none() {
+            owned_root.remove(attempt_tag, "provider_unresolved");
+            return Err(InteractiveLaunchRefusal::Placement(
+                OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
+                    "firecracker_toolhost_missing: Agent turns inside Firecracker require static \
+                     musl `kata-toolhost` (set `{ENV_FIRECRACKER_TOOLHOST_BIN}`)"
+                ))),
+            ));
+        }
+
+        let roots = match crate::materialize::materialize(
+            request.capsule,
+            request.environment,
+            request.trees,
+            request.source,
+            request.probe,
+            owned_root.path(),
+            request.execution_id,
+        ) {
+            Ok(roots) => roots,
+            Err(err) => {
+                owned_root.remove(attempt_tag, "materialization_refused");
+                return Err(InteractiveLaunchRefusal::Placement(
+                    OciDriveRefusal::MaterializationRefused(err),
+                ));
+            }
+        };
+
+        let io_dir = owned_root.path().join(ATTEMPT_IO_DIRECTORY);
+        let spool_dir = owned_root.path().join(ATTEMPT_SPOOL_DIRECTORY);
+        let state_root = owned_root.path().join("fc-state");
+        if let Err(err) = fs::create_dir_all(&io_dir)
+            .and_then(|()| fs::create_dir_all(&spool_dir))
+            .and_then(|()| fs::create_dir_all(&state_root))
+        {
+            owned_root.remove(attempt_tag, "stdio_unavailable");
+            return Err(InteractiveLaunchRefusal::StdioUnavailable {
+                path: io_dir,
+                error: err.to_string(),
+            });
+        }
+
+        let stdin_path = io_dir.join("stdin");
+        let stdout_path = io_dir.join("stdout");
+        let stderr_path = io_dir.join("stderr");
+        for path in [&stdin_path, &stdout_path, &stderr_path] {
+            if let Err(err) = nix::unistd::mkfifo(
+                path.as_path(),
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+            ) {
+                owned_root.remove(attempt_tag, "stdio_unavailable");
+                return Err(InteractiveLaunchRefusal::StdioUnavailable {
+                    path: path.clone(),
+                    error: format!("mkfifo: {err}"),
+                });
+            }
+        }
+
+        // Open kata's FIFO ends BEFORE sending Assign to the provider.
+        let stdin = match pipe::OpenOptions::new()
+            .read_write(true)
+            .open_sender(&stdin_path)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                owned_root.remove(attempt_tag, "stdio_unavailable");
+                return Err(InteractiveLaunchRefusal::StdioUnavailable {
+                    path: stdin_path,
+                    error: err.to_string(),
+                });
+            }
+        };
+        let stdout = match pipe::OpenOptions::new().open_receiver(&stdout_path) {
+            Ok(r) => r,
+            Err(err) => {
+                owned_root.remove(attempt_tag, "stdio_unavailable");
+                return Err(InteractiveLaunchRefusal::StdioUnavailable {
+                    path: stdout_path,
+                    error: err.to_string(),
+                });
+            }
+        };
+        let stderr = match pipe::OpenOptions::new().open_receiver(&stderr_path) {
+            Ok(r) => r,
+            Err(err) => {
+                owned_root.remove(attempt_tag, "stdio_unavailable");
+                return Err(InteractiveLaunchRefusal::StdioUnavailable {
+                    path: stderr_path,
+                    error: err.to_string(),
+                });
+            }
+        };
+
+        let vm_cgroup = try_create_vm_cgroup(attempt_tag);
+        let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let plan = self.build_plan(
+            attempt_tag,
+            request,
+            &roots.work,
+            &roots.out,
+            &state_root,
+            cgroup_str,
+            VmStageMode::AgentToolhost {
+                env: turn_env,
+                cwd: "/work".to_owned(),
+                stdin_fifo: stdin_path.to_string_lossy().into_owned(),
+                stdout_fifo: stdout_path.to_string_lossy().into_owned(),
+                stderr_fifo: stderr_path.to_string_lossy().into_owned(),
+            },
+        );
+        let capture = VmCaptureSpec {
+            spool_dir: spool_dir.to_string_lossy().into_owned(),
+            limit_bytes: request.capsule.budgets().output_bytes,
+        };
+        let lease_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
+        let assignment_id = format!("fc-agent-{attempt_tag}");
+        let provider_bin = self.binaries.provider_bin.clone();
+        let basis = self.basis.clone();
+        let assign_id_clone = assignment_id.clone();
+
+        let launched_join = tokio::task::spawn_blocking(move || {
+            let mut handle = FirecrackerProviderHandle::spawn(&provider_bin, basis)?;
+            let vmm_pid =
+                handle.assign_and_wait_accepted(&assign_id_clone, plan, capture, lease_ns)?;
+            Ok::<_, KataError>((handle, vmm_pid))
+        })
+        .await;
+        let launched = match launched_join {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                owned_root.remove(attempt_tag, "assignment_refused");
+                return Err(InteractiveLaunchRefusal::AssignmentRefused(format!(
+                    "join launch task: {err}"
+                )));
+            }
+        };
+
+        let (handle, vmm_pid) = match launched {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                owned_root.remove(attempt_tag, "assignment_refused");
+                return Err(InteractiveLaunchRefusal::AssignmentRefused(err.to_string()));
+            }
+        };
+
+        let provider_pid = handle.provider_pid();
+        Ok(Box::new(FirecrackerInteractivePlacement {
+            handle: Arc::new(tokio::sync::Mutex::new(Some(handle))),
+            assignment_id,
+            container_id: sanitize_vm_id(attempt_tag),
+            attempt_root: owned_root.path().to_path_buf(),
+            owned_root: Some(owned_root),
+            work_snapshot: roots.work_snapshot,
+            vm_cgroup,
+            provider_pid,
+            vmm_pid,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        }))
+    }
+
+    fn attempt_root(&self, attempt_tag: &str) -> PathBuf {
+        self.attempt_root(attempt_tag)
+    }
+
+    fn describe_driver(&self) -> String {
+        self.describe()
+    }
+}
+
+struct FirecrackerInteractivePlacement {
+    handle: Arc<tokio::sync::Mutex<Option<FirecrackerProviderHandle>>>,
+    assignment_id: String,
+    container_id: String,
+    attempt_root: PathBuf,
+    owned_root: Option<OwnedAttemptRoot>,
+    work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    vm_cgroup: Option<PathBuf>,
+    provider_pid: u32,
+    vmm_pid: u32,
+    stdin: Option<pipe::Sender>,
+    stdout: Option<pipe::Receiver>,
+    stderr: Option<pipe::Receiver>,
+}
+
+impl InteractivePlacement for FirecrackerInteractivePlacement {
+    fn attempt_root(&self) -> &Path {
+        &self.attempt_root
+    }
+
+    fn container_id(&self) -> &str {
+        &self.container_id
+    }
+
+    fn into_halves(self: Box<Self>) -> (Box<dyn InteractiveProcess>, Box<dyn InteractiveTeardown>) {
+        let proc_half = FirecrackerInteractiveProcess {
+            handle: Arc::clone(&self.handle),
+            assignment_id: self.assignment_id,
+            provider_pid: self.provider_pid,
+            vmm_pid: self.vmm_pid,
+            stdin: self.stdin,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            exit: None,
+        };
+        let td_half = FirecrackerInteractiveTeardown {
+            handle: self.handle,
+            attempt_root: self.attempt_root,
+            container_id: self.container_id,
+            owned_root: self.owned_root,
+            work_snapshot: self.work_snapshot,
+            vm_cgroup: self.vm_cgroup,
+            provider_pid: self.provider_pid,
+            vmm_pid: self.vmm_pid,
+        };
+        (Box::new(proc_half), Box::new(td_half))
+    }
+}
+
+struct FirecrackerInteractiveProcess {
+    handle: Arc<tokio::sync::Mutex<Option<FirecrackerProviderHandle>>>,
+    assignment_id: String,
+    provider_pid: u32,
+    vmm_pid: u32,
+    stdin: Option<pipe::Sender>,
+    stdout: Option<pipe::Receiver>,
+    stderr: Option<pipe::Receiver>,
+    exit: Option<ExitStatus>,
+}
+
+#[async_trait]
+impl InteractiveProcess for FirecrackerInteractiveProcess {
+    fn take_stdin(&mut self) -> Option<Box<dyn AsyncWrite + Send + Unpin>> {
+        self.stdin
+            .take()
+            .map(|s| Box::new(s) as Box<dyn AsyncWrite + Send + Unpin>)
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn AsyncRead + Send + Unpin>)
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn AsyncRead + Send + Unpin>)
+    }
+
+    async fn signal(&mut self, signal: Signal) -> KataResult<()> {
+        let sig = match signal {
+            Signal::Interrupt => rustix::process::Signal::INT,
+            Signal::Terminate => rustix::process::Signal::TERM,
+            Signal::Kill => rustix::process::Signal::KILL,
+        };
+        if let Some(pid) = rustix::process::Pid::from_raw(self.vmm_pid.cast_signed()) {
+            let _ = rustix::process::kill_process(pid, sig);
+        }
+        if matches!(signal, Signal::Kill)
+            && let Some(pid) = rustix::process::Pid::from_raw(self.provider_pid.cast_signed())
+        {
+            let _ = rustix::process::kill_process(pid, sig);
+        }
+        Ok(())
+    }
+
+    async fn wait(&mut self) -> KataResult<ExitStatus> {
+        if let Some(status) = self.exit {
+            return Ok(status);
+        }
+        let maybe_handle = self.handle.lock().await.take();
+        let Some(handle) = maybe_handle else {
+            let status = ExitStatus::from_raw(0);
+            self.exit = Some(status);
+            return Ok(status);
+        };
+        let assign_id = self.assignment_id.clone();
+        let vmm_pid = self.vmm_pid;
+        let outcome =
+            tokio::task::spawn_blocking(move || handle.wait_completed(&assign_id, vmm_pid))
+                .await
+                .map_err(|e| {
+                    KataError::Internal(format!("join firecracker interactive wait: {e}"))
+                })??;
+        let raw = if let Some(sig) = outcome.signal {
+            sig & 0x7f
+        } else {
+            (outcome.exit_code.unwrap_or(1) & 0xff) << 8
+        };
+        let status = ExitStatus::from_raw(raw);
+        self.exit = Some(status);
+        Ok(status)
+    }
+}
+
+struct FirecrackerInteractiveTeardown {
+    handle: Arc<tokio::sync::Mutex<Option<FirecrackerProviderHandle>>>,
+    attempt_root: PathBuf,
+    container_id: String,
+    owned_root: Option<OwnedAttemptRoot>,
+    work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
+    vm_cgroup: Option<PathBuf>,
+    provider_pid: u32,
+    vmm_pid: u32,
+}
+
+#[async_trait]
+impl InteractiveTeardown for FirecrackerInteractiveTeardown {
+    fn attempt_root(&self) -> &Path {
+        &self.attempt_root
+    }
+
+    fn container_id(&self) -> &str {
+        &self.container_id
+    }
+
+    fn work_snapshot(&self) -> Option<&crate::work_delta::MaterializationSnapshot> {
+        self.work_snapshot.as_ref()
+    }
+
+    fn take_attempt_root(&mut self) -> Option<OwnedAttemptRoot> {
+        self.owned_root.take()
+    }
+
+    async fn teardown(self: Box<Self>) -> TeardownOutcome {
+        if let Some(mut handle) = self.handle.lock().await.take() {
+            handle.kill_provider_now();
+        } else {
+            if let Some(pid) = rustix::process::Pid::from_raw(self.provider_pid.cast_signed()) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            if let Some(pid) = rustix::process::Pid::from_raw(self.vmm_pid.cast_signed()) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+        let vm_cgroup = self.vm_cgroup;
+        let vmm_pid = self.vmm_pid;
+        tokio::task::spawn_blocking(move || {
+            sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid)
+        })
+        .await
+        .unwrap_or(TeardownOutcome::Ambiguous {
+            reason: AmbiguousTeardown::Unobservable("join teardown task failed".to_owned()),
+            elapsed_ms: 0,
+        })
+    }
+}

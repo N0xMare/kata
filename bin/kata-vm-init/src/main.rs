@@ -132,8 +132,9 @@ mod linux_vm_init {
             },
         )?;
 
-        // Stream post-run `/work` contents deterministically back to the host.
+        // Stream post-run `/work` contents, then `/out` contents, deterministically back to the host.
         stream_work_delta(&writer, Path::new("/work"))?;
+        stream_work_delta(&writer, Path::new("/out"))?;
 
         // Wait for host AckShutdown before restarting/exiting the microVM.
         match read_frame::<_, HostVsockFrame>(&mut reader)
@@ -172,6 +173,7 @@ mod linux_vm_init {
             ("devtmpfs", "/dev", "devtmpfs", None),
             ("devpts", "/dev/pts", "devpts", None),
             ("tmpfs", "/tmp", "tmpfs", Some(c"mode=1777")),
+            ("tmpfs", "/out", "tmpfs", Some(c"size=16m,mode=0755")),
         ];
         for &(source, target, fstype, data) in specs {
             let _ = fs::create_dir_all(target);

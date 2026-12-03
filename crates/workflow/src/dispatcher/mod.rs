@@ -371,6 +371,16 @@ mod workspace_effect;
 /// containment.
 pub const NO_OCI_WORKER_AVAILABLE: &str = "no_oci_worker_available";
 
+/// The refusal when a stage declares an explicit isolation class (`microvm` or `oci`,
+/// ADR 0006) and no live certified worker satisfies it — zero weaker fallback.
+pub const ISOLATION_CLASS_UNAVAILABLE: &str = "isolation_class_unavailable";
+
+/// Scheduler capability advertised by a certified Firecracker microVM node (ADR 0006).
+pub const ISOLATION_MICROVM_CAPABILITY: &str = "isolation:microvm";
+
+/// Scheduler capability advertised by a certified rootless-OCI (`youki`) node.
+pub const ISOLATION_OCI_CAPABILITY: &str = "isolation:oci";
+
 /// What a capsule asks of the worker it is placed on, as the scheduler's two arguments: NO
 /// capability, and a CERTIFIED container.
 ///
@@ -640,6 +650,41 @@ impl Dispatcher {
                 KataError::Validation(format!(
                     "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with certified \
                      containment, and none is registered. The scheduler's refusal: {refusal}"
+                ))
+            })
+    }
+
+    /// SELECT a worker satisfying an optional explicit [`IsolationClass`](kata_types::sandbox::IsolationClass)
+    /// (ADR 0006).
+    ///
+    /// When `isolation` is `None`, delegates to [`Self::select_capsule_worker`] (any certified
+    /// containment backend). When `Some(IsolationClass::MicroVm)` or `Some(IsolationClass::Oci)`,
+    /// routes strictly to a live certified worker advertising the matching capability and refuses
+    /// [`ISOLATION_CLASS_UNAVAILABLE`] with **zero weaker fallback**.
+    pub fn select_capsule_worker_for(
+        &self,
+        isolation: Option<kata_types::sandbox::IsolationClass>,
+    ) -> KataResult<SmolStr> {
+        let Some(class) = isolation else {
+            return self.select_capsule_worker();
+        };
+        let cap = match class {
+            kata_types::sandbox::IsolationClass::Oci => ISOLATION_OCI_CAPABILITY,
+            kata_types::sandbox::IsolationClass::MicroVm => ISOLATION_MICROVM_CAPABILITY,
+        };
+        let requirements = [cap.to_owned()];
+        self.scheduler
+            .select_worker_excluding(
+                &requirements,
+                &[],
+                kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired,
+            )
+            .map_err(|refusal| {
+                KataError::Validation(format!(
+                    "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `{}` \
+                     (capability `{cap}`), and no live certified worker advertises it \
+                     (zero weaker fallback). The scheduler's refusal: {refusal}",
+                    class.as_str(),
                 ))
             })
     }
@@ -2212,6 +2257,93 @@ mod queue_plane_metrics_tests {
             gauge_value(&snapshotter, "kata_worker_queue_depth"),
             Some(0.0),
             "and it is not back on the queue either"
+        );
+    }
+
+    #[test]
+    fn select_capsule_worker_for_microvm_refuses_oci_only_pool_and_routes_strictly_to_microvm() {
+        let dispatcher = dispatcher();
+        let (oci_home, _oci_worker) = kata_transport::InProcessTransport::pair(16);
+        let oci_domain = dispatcher
+            .enroll_worker_membrane(
+                "oci-node-1",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("oci-node-1"),
+            Arc::new(oci_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_OCI_CAPABILITY.to_owned(),
+            ],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "certified rootless-OCI".to_owned(),
+            },
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            oci_domain,
+        );
+
+        // Unpinned stage (None) and explicit Oci stage both select oci-node-1.
+        assert_eq!(
+            dispatcher.select_capsule_worker_for(None).unwrap().as_str(),
+            "oci-node-1"
+        );
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for(Some(kata_types::sandbox::IsolationClass::Oci))
+                .unwrap()
+                .as_str(),
+            "oci-node-1"
+        );
+
+        // Explicit MicroVm stage MUST refuse with isolation_class_unavailable — zero weaker fallback!
+        let err = dispatcher
+            .select_capsule_worker_for(Some(kata_types::sandbox::IsolationClass::MicroVm))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(super::ISOLATION_CLASS_UNAVAILABLE)
+                && err.contains("microvm")
+                && err.contains(super::ISOLATION_MICROVM_CAPABILITY),
+            "expected fail-closed isolation_class_unavailable, got: {err}"
+        );
+
+        // Enrolling a certified Firecracker microVM node unblocks MicroVm placement strictly onto it.
+        let (fc_home, _fc_worker) = kata_transport::InProcessTransport::pair(16);
+        let fc_domain = dispatcher
+            .enroll_worker_membrane(
+                "fc-node-1",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("fc-node-1"),
+            Arc::new(fc_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_MICROVM_CAPABILITY.to_owned(),
+            ],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "certified Firecracker microVM".to_owned(),
+            },
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            fc_domain,
+        );
+
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for(Some(kata_types::sandbox::IsolationClass::MicroVm))
+                .unwrap()
+                .as_str(),
+            "fc-node-1"
+        );
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for(Some(kata_types::sandbox::IsolationClass::Oci))
+                .unwrap()
+                .as_str(),
+            "oci-node-1"
         );
     }
 }

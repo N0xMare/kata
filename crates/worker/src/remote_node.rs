@@ -59,6 +59,11 @@ pub struct RemoteNodeConnectConfig {
     pub heartbeat_period: Duration,
     /// Kata logins directory for `credential.source = "kata_login"` turns.
     pub logins_dir: KataLoginsDir,
+    /// Isolation class this node executes and advertises in `NodeHello` (ADR 0006).
+    pub isolation_class: kata_types::sandbox::IsolationClass,
+    /// Resolved Firecracker provider/init/toolhost binaries (required when
+    /// `isolation_class == IsolationClass::MicroVm`).
+    pub firecracker_binaries: Option<crate::firecracker_driver::FirecrackerBinaries>,
 }
 
 /// Load an existing owner-only Ed25519 node signing key or generate a new one
@@ -174,28 +179,65 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         );
     }
 
-    // Fail closed BEFORE dialing if this host cannot certify rootless OCI on pinned youki.
-    let capsule_route = match &cfg.planes {
-        RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
-            CapsuleRoute::admit_for(main_data_dir, cfg.logins_dir)?
-        }
-        RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
-            let cache_dir = cfg.state_dir.join("content-cache");
-            let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
-                url.clone(),
-                bearer_token.clone(),
-                &cache_dir,
-            )?);
-            CapsuleRoute::admit_remote(&cfg.state_dir, remote_planes, cfg.logins_dir)?
+    // Fail closed BEFORE dialing if this host cannot certify its declared isolation class.
+    let capsule_route = match cfg.isolation_class {
+        kata_types::sandbox::IsolationClass::Oci => match &cfg.planes {
+            RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
+                CapsuleRoute::admit_for(main_data_dir, cfg.logins_dir)?
+            }
+            RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
+                let cache_dir = cfg.state_dir.join("content-cache");
+                let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
+                    url.clone(),
+                    bearer_token.clone(),
+                    &cache_dir,
+                )?);
+                CapsuleRoute::admit_remote(&cfg.state_dir, remote_planes, cfg.logins_dir)?
+            }
+        },
+        kata_types::sandbox::IsolationClass::MicroVm => {
+            let binaries = match cfg.firecracker_binaries {
+                Some(b) => b,
+                None => crate::firecracker_driver::FirecrackerBinaries::resolve(None, None, None)?,
+            };
+            match &cfg.planes {
+                RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
+                    CapsuleRoute::admit_firecracker_local(main_data_dir, binaries, cfg.logins_dir)?
+                }
+                RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
+                    let cache_dir = cfg.state_dir.join("content-cache");
+                    let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
+                        url.clone(),
+                        bearer_token.clone(),
+                        &cache_dir,
+                    )?);
+                    CapsuleRoute::admit_firecracker_remote(
+                        &cfg.state_dir,
+                        remote_planes,
+                        binaries,
+                        cfg.logins_dir,
+                    )?
+                }
+            }
         }
     };
     info!(
         route = %capsule_route.describe(),
-        "rootless OCI prerequisite certified; dialing kata-control outbound"
+        isolation = cfg.isolation_class.as_str(),
+        "containment prerequisite certified; dialing kata-control outbound"
     );
 
-    let executor_term = crate::executor_term::node_executor_term()
-        .context("derive build executor term for remote node")?;
+    let executor_term = match cfg.isolation_class {
+        kata_types::sandbox::IsolationClass::Oci => crate::executor_term::node_executor_term()
+            .context("derive OCI executor term for remote node")?,
+        kata_types::sandbox::IsolationClass::MicroVm => {
+            let basis = capsule_route.firecracker_measured_basis().ok_or_else(|| {
+                anyhow::anyhow!("microvm capsule route missing certified FirecrackerMeasuredBasis")
+            })?;
+            crate::firecracker_runtime::firecracker_executor_term(basis)
+                .context("derive Firecracker microVM executor term for remote node")?
+        }
+    };
     let executor_term_hex = hex::encode(executor_term.digest().as_bytes());
 
     let node_signing_key = load_or_create_node_key(&cfg.node_key_file)?;
@@ -214,7 +256,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         incarnation,
         release: env!("CARGO_PKG_VERSION").to_owned(),
         executor_term_hex,
-        isolation_class: kata_node_session::NodeIsolationClass::Oci,
+        isolation_class: cfg.isolation_class.into(),
         containment_certified: true,
         subtree_clean: true,
         slots: cfg.slots.max(1),

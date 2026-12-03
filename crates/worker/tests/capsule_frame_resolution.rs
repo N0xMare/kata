@@ -115,6 +115,7 @@ fn publish(rig: &Rig, capsule: &Capsule) -> CapsuleAssignment {
         start_deadline_ms: None,
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: TraceContext::default(),
+        isolation: None,
     }
 }
 

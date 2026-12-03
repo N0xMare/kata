@@ -764,6 +764,13 @@
           "type": "typing.Any",
           "required": false,
           "kind": "named_only"
+        },
+        {
+          "name": "isolation",
+          "type": "str",
+          "required": false,
+          "default": "\"\"",
+          "kind": "named_only"
         }
       ],
       "returns": "kata.sandbox_profile"
@@ -1708,6 +1715,13 @@
         "off",
         "summary",
         "full"
+      ]
+    },
+    {
+      "name": "sandbox_profile_isolation",
+      "values": [
+        "oci",
+        "microvm"
       ]
     },
     {

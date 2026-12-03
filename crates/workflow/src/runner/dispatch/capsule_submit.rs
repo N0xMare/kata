@@ -440,7 +440,11 @@ impl WorkflowRunner {
         // chosen when an operator approves it. A capsule demands a certified container of
         // the worker it lands on — that is the whole of the `oci` profile — so the
         // containment filter is not `Unconstrained`.
-        let place = || self.dispatcher.select_capsule_worker();
+        let isolation = crate::capsule_assembly::stage_isolation(
+            checked_stage,
+            &self.execution_program.sandbox_profiles,
+        );
+        let place = || self.dispatcher.select_capsule_worker_for(isolation);
         // The stage's authored `requires`, judged against the bound
         // environment before anything is claimed or published.
         crate::authorization::refuse_requirements_not_in_the_environment(
@@ -469,6 +473,7 @@ impl WorkflowRunner {
                 environment,
                 work_head: head.as_ref(),
                 programs: self.dispatcher.program_probe(),
+                isolation,
                 place: &place,
             },
         ) {

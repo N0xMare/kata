@@ -442,6 +442,7 @@ mod tests {
             start_deadline_ms: None,
             progress_visibility: kata_types::workflow::ProgressVisibility::Off,
             trace: crate::types::TraceContext::default(),
+            isolation: None,
         }
     }
 

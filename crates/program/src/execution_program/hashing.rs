@@ -279,6 +279,7 @@ mod tests {
         "toolchain",
         "rootfs",
         "requires",
+        "isolation",
     ];
 
     /// A `SandboxProfile` with EVERY field populated, built as a struct literal
@@ -332,6 +333,8 @@ mod tests {
             // skipped on serialization and the completeness check would never
             // see the field.
             requires: vec!["cargo".to_owned()],
+            // `Some` for the same reason (`skip_serializing_if = "Option::is_none"`).
+            isolation: Some(kata_types::sandbox::IsolationClass::MicroVm),
         };
         serde_json::to_value(profile).expect("a sandbox profile serializes")
     }
@@ -451,6 +454,7 @@ workflow("policies-field-coverage", root = s)
             toolchain: None,
             rootfs: None,
             requires: Vec::new(),
+            isolation: None,
         }))
     }
 

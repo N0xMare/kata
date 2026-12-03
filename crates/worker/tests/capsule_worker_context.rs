@@ -266,6 +266,7 @@ fn frame_for(capsule: CapsuleRef, occurrence: OccurrenceId) -> CapsuleAssignment
         start_deadline_ms: None,
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: TraceContext::default(),
+        isolation: None,
     }
 }
 

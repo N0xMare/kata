@@ -98,6 +98,7 @@ fn sandbox_ref_serde_roundtrip() {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     }));
     json_roundtrip(inline);
 }
@@ -123,6 +124,7 @@ fn sandbox_profile_full_roundtrip() {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     };
     json_roundtrip(profile);
 }
@@ -175,6 +177,7 @@ fn sandbox_profile_toml_roundtrip() {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     };
     let s = toml::to_string(&profile).expect("toml serialize");
     let back: SandboxProfile = toml::from_str(&s).expect("toml deserialize");
@@ -197,6 +200,7 @@ fn sandbox_profile_with_image_toml_roundtrip() {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     };
     let s = toml::to_string(&profile).expect("toml serialize");
     let back: SandboxProfile = toml::from_str(&s).expect("toml deserialize");
@@ -372,6 +376,7 @@ fn a_profile_without_a_toolchain_encodes_no_toolchain_key() {
         toolchain: None,
         rootfs: None,
         requires: Vec::new(),
+        isolation: None,
     };
     assert_eq!(
         serde_json::to_value(&profile).expect("a profile encodes"),

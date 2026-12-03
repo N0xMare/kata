@@ -117,7 +117,7 @@ impl Dispatcher {
     ) -> KataResult<CapsuleApprovalOutcome> {
         let subject = self.capsule_gate_subject(attempt_id)?;
         let choose = || {
-            let worker = self.select_capsule_worker()?;
+            let worker = self.select_capsule_worker_for(subject.frame.isolation)?;
             Ok(ApprovedDispatch {
                 command: crate::authorization::capsule_dispatch_command(&subject.frame, &worker)?,
                 worker_id: worker.to_string(),

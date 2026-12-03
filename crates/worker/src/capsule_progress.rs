@@ -795,6 +795,7 @@ mod tests {
             start_deadline_ms: None,
             progress_visibility: visibility,
             trace: TraceContext::default(),
+            isolation: None,
         }
     }
 
