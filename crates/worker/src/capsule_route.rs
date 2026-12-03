@@ -338,6 +338,8 @@ impl CapsuleRoute {
         data_dir: &Path,
         binaries: crate::firecracker_driver::FirecrackerBinaries,
         logins_dir: crate::owner_home::KataLoginsDir,
+        env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
+        erofs_cache_dir: Option<PathBuf>,
     ) -> KataResult<std::sync::Arc<Self>> {
         let credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
@@ -360,10 +362,16 @@ impl CapsuleRoute {
             ))
         })?;
         let worker_state = capsule_worker_state(data_dir);
-        let driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
+        let mut driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
             worker_state,
             binaries,
         )?;
+        if let Some(env_img) = env_erofs {
+            driver = driver.with_env_erofs(env_img);
+        }
+        if let Some(cache_dir) = erofs_cache_dir {
+            driver = driver.with_erofs_cache_dir(cache_dir);
+        }
         Ok(std::sync::Arc::new(Self {
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
                 driver,
@@ -386,14 +394,22 @@ impl CapsuleRoute {
         remote_planes: std::sync::Arc<crate::remote_planes::RemotePlaneBackend>,
         binaries: crate::firecracker_driver::FirecrackerBinaries,
         logins_dir: crate::owner_home::KataLoginsDir,
+        env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
+        erofs_cache_dir: Option<PathBuf>,
     ) -> KataResult<std::sync::Arc<Self>> {
         let credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
         let worker_state = capsule_worker_state(state_dir);
-        let driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
+        let mut driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
             worker_state,
             binaries,
         )?;
+        if let Some(env_img) = env_erofs {
+            driver = driver.with_env_erofs(env_img);
+        }
+        if let Some(cache_dir) = erofs_cache_dir {
+            driver = driver.with_erofs_cache_dir(cache_dir);
+        }
         Ok(std::sync::Arc::new(Self {
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
                 driver,

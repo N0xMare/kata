@@ -98,9 +98,14 @@ impl R2ContentPlane {
                 "R2 bucket must be non-empty".to_owned(),
             ));
         }
-        let client = reqwest::Client::builder().build().map_err(|err| {
-            ContentError::BackendUnavailable(format!("r2 http client init: {err}"))
-        })?;
+        // Use HTTP/1.1 for S3/R2 object transfers: Cloudflare's edge resets
+        // large (>50 MiB) HTTP/2 single-shot PUT streams mid-upload under hyper/h2.
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .build()
+            .map_err(|err| {
+                ContentError::BackendUnavailable(format!("r2 http client init: {err}"))
+            })?;
         Ok(Self {
             config,
             policies,
@@ -330,7 +335,7 @@ impl ContentPlane for R2ContentPlane {
             Err(err) => {
                 self.policies.release_put(attempt_id, expected_address);
                 return Err(ContentError::BackendUnavailable(format!(
-                    "R2 PUT transport failed: {err}"
+                    "R2 PUT transport failed: {err:?}"
                 )));
             }
         };

@@ -316,12 +316,163 @@ impl FirecrackerEnvErofs {
     }
 }
 
+/// Report returned by [`publish_erofs_env`] after verifying and publishing a
+/// deterministic Nix-built `env.erofs` image into a [`ContentPlane`] (Cloudflare
+/// R2 or Local CAS).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ErofsPublishReport {
+    pub label: String,
+    pub system: String,
+    pub sha256: String,
+    pub cas_address: String,
+    pub cas_key: String,
+    pub size_bytes: u64,
+    pub closure_count: usize,
+    pub backend: String,
+    pub already_present: bool,
+}
+
+/// Resolve `(manifest_path, erofs_path)` from either a Nix build output
+/// directory (`$out` containing `manifest.json` and `env.erofs`) or a direct
+/// `manifest.json` path (with optional explicit `erofs_override`).
+pub fn resolve_erofs_manifest_paths(
+    manifest_or_dir: &Path,
+    erofs_override: Option<&Path>,
+) -> KataResult<(PathBuf, PathBuf)> {
+    let manifest_path = if manifest_or_dir.is_dir() {
+        manifest_or_dir.join("manifest.json")
+    } else {
+        manifest_or_dir.to_path_buf()
+    };
+    if !manifest_path.is_file() {
+        return Err(KataError::Validation(format!(
+            "erofs_manifest_missing: `{}` is not a file",
+            manifest_path.display()
+        )));
+    }
+    let erofs_path = match erofs_override {
+        Some(p) => p.to_path_buf(),
+        None => manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("env.erofs"),
+    };
+    Ok((manifest_path, erofs_path))
+}
+
+/// Streaming SHA-256 hex digest of a local file (64 KiB heap buffer).
+pub fn sha256_file_hex(path: &Path) -> KataResult<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path).map_err(|e| {
+        KataError::Validation(format!("open `{}` for SHA-256: {e}", path.display()))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            KataError::Internal(format!("read `{}` for SHA-256: {e}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify a local `env.erofs` against its `manifest.json` and publish it
+/// idempotently into `plane` (Local CAS or Cloudflare R2) under its SHA-256
+/// `CasAddress`. Skips re-uploading if `plane.head(addr)` confirms the exact
+/// object is already stored.
+pub async fn publish_erofs_env(
+    manifest_or_dir: &Path,
+    erofs_override: Option<&Path>,
+    plane: &dyn ContentPlane,
+    backend_label: &str,
+    attempt_id: &str,
+) -> KataResult<ErofsPublishReport> {
+    let (manifest_path, erofs_path) =
+        resolve_erofs_manifest_paths(manifest_or_dir, erofs_override)?;
+    let manifest = ErofsEnvManifest::from_file(&manifest_path)
+        .map_err(|e| KataError::Validation(format!("invalid EROFS manifest: {e}")))?;
+    if !erofs_path.is_file() {
+        return Err(KataError::Validation(format!(
+            "erofs_image_missing: `{}` not found (pass --erofs if stored separately)",
+            erofs_path.display()
+        )));
+    }
+    let actual_sha = sha256_file_hex(&erofs_path)?;
+    if actual_sha != manifest.sha256 {
+        return Err(KataError::Validation(format!(
+            "erofs_digest_mismatch: `{}` sha256={actual_sha} != manifest {}",
+            erofs_path.display(),
+            manifest.sha256
+        )));
+    }
+    let meta = fs::metadata(&erofs_path)
+        .map_err(|e| KataError::Internal(format!("stat `{}`: {e}", erofs_path.display())))?;
+    let size_bytes = meta.len();
+    if manifest.size_bytes != 0 && size_bytes != manifest.size_bytes {
+        return Err(KataError::Validation(format!(
+            "erofs_size_mismatch: `{}` size={size_bytes} != manifest {}",
+            erofs_path.display(),
+            manifest.size_bytes
+        )));
+    }
+
+    let cas_addr_str = format!("{}.sha256", manifest.sha256);
+    let addr = CasAddress::from_str(&cas_addr_str)
+        .map_err(|e| KataError::Validation(format!("invalid CasAddress `{cas_addr_str}`: {e}")))?;
+    let cas_key = kata_content_contract::cas_object_key(&addr);
+
+    if let Some(existing) = plane
+        .head(addr)
+        .await
+        .map_err(|e| KataError::Internal(format!("content plane head `{cas_addr_str}`: {e}")))?
+        && existing.size_bytes == size_bytes
+    {
+        return Ok(ErofsPublishReport {
+            label: manifest.label,
+            system: manifest.system,
+            sha256: manifest.sha256,
+            cas_address: cas_addr_str,
+            cas_key,
+            size_bytes,
+            closure_count: manifest.closure_count,
+            backend: backend_label.to_owned(),
+            already_present: true,
+        });
+    }
+
+    let bytes = fs::read(&erofs_path)
+        .map_err(|e| KataError::Internal(format!("read `{}`: {e}", erofs_path.display())))?;
+    let receipt = plane
+        .put_bytes(attempt_id, addr, bytes)
+        .await
+        .map_err(|e| KataError::Internal(format!("content plane put `{cas_addr_str}`: {e}")))?;
+
+    Ok(ErofsPublishReport {
+        label: manifest.label,
+        system: manifest.system,
+        sha256: manifest.sha256,
+        cas_address: cas_addr_str,
+        cas_key,
+        size_bytes,
+        closure_count: manifest.closure_count,
+        backend: receipt.backend().to_owned(),
+        already_present: false,
+    })
+}
+
 /// Production Firecracker microVM driver implementing [`CapsuleDriver`].
 #[derive(Clone, Debug)]
 pub struct FirecrackerStageDriver {
     basis: FirecrackerMeasuredBasis,
     binaries: FirecrackerBinaries,
     worker_state: PathBuf,
+    erofs_cache_dir_override: Option<PathBuf>,
     boot_args: String,
     env_erofs: Option<FirecrackerEnvErofs>,
 }
@@ -339,6 +490,7 @@ impl FirecrackerStageDriver {
             basis,
             binaries,
             worker_state,
+            erofs_cache_dir_override: None,
             boot_args,
             env_erofs: None,
         })
@@ -349,6 +501,14 @@ impl FirecrackerStageDriver {
     #[must_use]
     pub fn with_env_erofs(mut self, env_erofs: FirecrackerEnvErofs) -> Self {
         self.env_erofs = Some(env_erofs);
+        self
+    }
+
+    /// Override the local NVMe directory caching runtime & environment EROFS images
+    /// (useful on mixed-use Linux servers to place caches on a dedicated SSD).
+    #[must_use]
+    pub fn with_erofs_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.erofs_cache_dir_override = Some(dir);
         self
     }
 
@@ -363,7 +523,9 @@ impl FirecrackerStageDriver {
     }
 
     fn erofs_cache_dir(&self) -> PathBuf {
-        self.worker_state.join("firecracker-erofs-cache")
+        self.erofs_cache_dir_override
+            .clone()
+            .unwrap_or_else(|| self.worker_state.join("firecracker-erofs-cache"))
     }
 
     fn describe(&self) -> String {

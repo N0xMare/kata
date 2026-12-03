@@ -64,6 +64,11 @@ pub struct RemoteNodeConnectConfig {
     /// Resolved Firecracker provider/init/toolhost binaries (required when
     /// `isolation_class == IsolationClass::MicroVm`).
     pub firecracker_binaries: Option<crate::firecracker_driver::FirecrackerBinaries>,
+    /// Optional prebuilt or ContentPlane/R2-cached `/nix/store` EROFS image for
+    /// Firecracker microVM attempts (ADR 0006 v2).
+    pub firecracker_env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
+    /// Optional NVMe directory override caching Firecracker runtime & env EROFS images.
+    pub firecracker_cache_dir: Option<PathBuf>,
 }
 
 /// Load an existing owner-only Ed25519 node signing key or generate a new one
@@ -202,7 +207,13 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             };
             match &cfg.planes {
                 RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
-                    CapsuleRoute::admit_firecracker_local(main_data_dir, binaries, cfg.logins_dir)?
+                    CapsuleRoute::admit_firecracker_local(
+                        main_data_dir,
+                        binaries,
+                        cfg.logins_dir,
+                        cfg.firecracker_env_erofs,
+                        cfg.firecracker_cache_dir,
+                    )?
                 }
                 RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
                     let cache_dir = cfg.state_dir.join("content-cache");
@@ -216,6 +227,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                         remote_planes,
                         binaries,
                         cfg.logins_dir,
+                        cfg.firecracker_env_erofs,
+                        cfg.firecracker_cache_dir,
                     )?
                 }
             }

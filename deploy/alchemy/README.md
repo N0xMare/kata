@@ -61,11 +61,21 @@ node render-nixos-topology.mjs \
 
 ## Firecracker EROFS Toolchain Images on R2
 
-Build a deterministic Nix toolchain EROFS image once and upload `$out/env.erofs` to the provisioned R2 bucket under its SHA-256 CAS key (`cas/<sha256[0..2]>/<sha256>.sha256`):
+Build a deterministic Nix toolchain EROFS image once and publish it idempotently to the provisioned R2 bucket by SHA-256:
 
 ```bash
 OUT=$(nix build --no-link --print-out-paths -f ../../nix/erofs-envs.nix python)
-cat "$OUT/manifest.json"
+kata-worker env inspect "$OUT"
+kata-worker env publish "$OUT" --r2-endpoint "https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com" --r2-bucket kata-cas
+```
+
+Pre-warm any Linux KVM node's local NVMe cache (or pass `--firecracker-env-manifest` to `kata-worker connect`):
+
+```bash
+kata-worker env pull "$OUT/manifest.json" \
+  --cache-dir /mnt/nvme/kata-cache \
+  --r2-endpoint "https://$CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com" \
+  --r2-bucket kata-cas
 ```
 
 Any NixOS/Linux KVM `kata-node` fetches and SHA-256-verifies `<sha256>.erofs` into its local `NodeContentCache` and mounts it read-only as `/dev/vdb` (`/nix/store`) inside Firecracker microVMs — zero local Nix eval and zero `mkfs.erofs` on the execution hot path.

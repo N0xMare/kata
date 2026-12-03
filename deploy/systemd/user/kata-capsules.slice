@@ -6,3 +6,6 @@ CPUAccounting=yes
 MemoryAccounting=yes
 IOAccounting=yes
 TasksAccounting=yes
+# Polite shared-host weights so kata capsules coexist cleanly on mixed-use Linux servers.
+CPUWeight=50
+IOWeight=50

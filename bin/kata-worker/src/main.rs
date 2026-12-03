@@ -138,6 +138,11 @@ enum Command {
         #[command(subcommand)]
         cmd: ExecutionProviderCmd,
     },
+    /// Manage Firecracker Nix-closure EROFS toolchain images (`inspect`, `publish` to R2 or local CAS).
+    Env {
+        #[command(subcommand)]
+        cmd: EnvCmd,
+    },
     /// Manage kata's own embedded-harness logins in `~/.config/kata/logins/`.
     Login {
         #[command(subcommand)]
@@ -227,6 +232,90 @@ struct ConnectArgs {
     /// Optional path to static musl `kata-toolhost` (for `--isolation microvm` agent turns).
     #[arg(long, env = "KATA_FIRECRACKER_TOOLHOST_BIN")]
     firecracker_toolhost_bin: Option<PathBuf>,
+    /// Optional path to a `nix/mk-erofs-env.nix` `manifest.json` (or build output dir)
+    /// providing a prebuilt or R2-cached read-only `/nix/store` EROFS image (`/dev/vdb`).
+    #[arg(long, env = "KATA_FIRECRACKER_ENV_MANIFEST")]
+    firecracker_env_manifest: Option<PathBuf>,
+    /// Optional explicit local `env.erofs` image path paired with `--firecracker-env-manifest`.
+    #[arg(long, env = "KATA_FIRECRACKER_ENV_EROFS")]
+    firecracker_env_erofs: Option<PathBuf>,
+    /// Optional NVMe directory override caching Firecracker runtime & environment EROFS images.
+    #[arg(long, env = "KATA_FIRECRACKER_CACHE_DIR")]
+    firecracker_cache_dir: Option<PathBuf>,
+    /// Optional Cloudflare R2 S3 endpoint (`https://<account_id>.r2.cloudflarestorage.com`)
+    /// for fetching Firecracker `env.erofs` images by SHA-256 into the local NVMe cache.
+    #[arg(long, env = "R2_ENDPOINT")]
+    r2_endpoint: Option<String>,
+    /// Optional Cloudflare R2 bucket name paired with `--r2-endpoint`.
+    #[arg(long, env = "R2_BUCKET")]
+    r2_bucket: Option<String>,
+    /// Cloudflare R2 SigV4 region (default: `auto`).
+    #[arg(long, env = "R2_REGION", default_value = "auto")]
+    r2_region: String,
+    /// Maximum local NVMe EROFS cache size in bytes (default: 8 GiB).
+    #[arg(long, env = "KATA_NODE_CACHE_BYTES", default_value_t = 8 * 1024 * 1024 * 1024)]
+    node_cache_bytes: u64,
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCmd {
+    /// Inspect a `nix/mk-erofs-env.nix` output directory or `manifest.json` file.
+    Inspect {
+        /// Path to the Nix output directory or `manifest.json`.
+        manifest_or_dir: PathBuf,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Verify a Nix-built `env.erofs` against its `manifest.json` and publish it
+    /// idempotently to Cloudflare R2 (`--r2-endpoint` + `--r2-bucket`, credentials
+    /// read strictly from `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`) or a local CAS.
+    Publish {
+        /// Path to the Nix output directory or `manifest.json`.
+        manifest_or_dir: PathBuf,
+        /// Optional explicit path to `env.erofs` (defaults to sibling `env.erofs`).
+        #[arg(long)]
+        erofs: Option<PathBuf>,
+        /// Cloudflare R2 S3 endpoint (`https://<account_id>.r2.cloudflarestorage.com`).
+        #[arg(long, env = "R2_ENDPOINT")]
+        r2_endpoint: Option<String>,
+        /// Cloudflare R2 bucket name.
+        #[arg(long, env = "R2_BUCKET")]
+        r2_bucket: Option<String>,
+        /// Cloudflare R2 SigV4 signing region (default: `auto`).
+        #[arg(long, env = "R2_REGION", default_value = "auto")]
+        r2_region: String,
+        /// Local kata data directory (`cas.db` + `cas/`) for Topology A local CAS publishing.
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Pre-warm a node's local NVMe cache by fetching and SHA-256-verifying the
+    /// `env.erofs` declared in `manifest.json` from Cloudflare R2.
+    Pull {
+        /// Path to `manifest.json` (or Nix build output directory).
+        manifest_or_dir: PathBuf,
+        /// Local NVMe cache directory (defaults to `./.kata/firecracker-erofs-cache`).
+        #[arg(long, env = "KATA_FIRECRACKER_CACHE_DIR")]
+        cache_dir: Option<PathBuf>,
+        /// Cloudflare R2 S3 endpoint (`https://<account_id>.r2.cloudflarestorage.com`).
+        #[arg(long, env = "R2_ENDPOINT")]
+        r2_endpoint: String,
+        /// Cloudflare R2 bucket name.
+        #[arg(long, env = "R2_BUCKET")]
+        r2_bucket: String,
+        /// Cloudflare R2 SigV4 signing region (default: `auto`).
+        #[arg(long, env = "R2_REGION", default_value = "auto")]
+        r2_region: String,
+        /// Maximum local NVMe cache size in bytes (default: 8 GiB).
+        #[arg(long, env = "KATA_NODE_CACHE_BYTES", default_value_t = 8 * 1024 * 1024 * 1024)]
+        node_cache_bytes: u64,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -316,6 +405,13 @@ fn main() -> Result<()> {
                 firecracker_provider_bin,
                 firecracker_init_bin,
                 firecracker_toolhost_bin,
+                firecracker_env_manifest,
+                firecracker_env_erofs,
+                firecracker_cache_dir,
+                r2_endpoint,
+                r2_bucket,
+                r2_region,
+                node_cache_bytes,
             } = *args;
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
@@ -333,15 +429,30 @@ fn main() -> Result<()> {
                 ),
             };
             let isolation_class: kata_types::sandbox::IsolationClass = isolation.into();
-            let firecracker_binaries = match isolation_class {
-                kata_types::sandbox::IsolationClass::Oci => None,
-                kata_types::sandbox::IsolationClass::MicroVm => Some(
-                    kata_worker::firecracker_driver::FirecrackerBinaries::resolve(
+            let (firecracker_binaries, firecracker_env_erofs) = match isolation_class {
+                kata_types::sandbox::IsolationClass::Oci => (None, None),
+                kata_types::sandbox::IsolationClass::MicroVm => {
+                    let bins = kata_worker::firecracker_driver::FirecrackerBinaries::resolve(
                         firecracker_provider_bin,
                         firecracker_init_bin,
                         firecracker_toolhost_bin,
-                    )?,
-                ),
+                    )?;
+                    let env_erofs = match firecracker_env_manifest {
+                        Some(manifest_or_dir) => Some(resolve_connect_env_erofs(
+                            &manifest_or_dir,
+                            firecracker_env_erofs.as_deref(),
+                            firecracker_cache_dir
+                                .as_deref()
+                                .unwrap_or(&state_dir.join("firecracker-erofs-cache")),
+                            node_cache_bytes,
+                            r2_endpoint.as_deref(),
+                            r2_bucket.as_deref(),
+                            &r2_region,
+                        )?),
+                        None => None,
+                    };
+                    (Some(bins), env_erofs)
+                }
             };
             let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
                 control_url,
@@ -354,6 +465,8 @@ fn main() -> Result<()> {
                 logins_dir: kata_worker::owner_home::KataLoginsDir::resolve(),
                 isolation_class,
                 firecracker_binaries,
+                firecracker_env_erofs,
+                firecracker_cache_dir,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
         }
@@ -431,6 +544,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Env { cmd } => run_env_cmd(cmd),
         Command::Login { cmd } => login::run_login_cmd(cmd),
         Command::Logout { provider } => login::run_logout_cmd(provider),
         Command::Version => {
@@ -744,6 +858,439 @@ fn resolve_pid_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// Least-privilege `ContentPlane` wrapper authorizing reads ONLY for the
+/// single operator-declared `env.erofs` SHA-256 digest on a Firecracker node.
+struct DeclaredEnvR2Plane {
+    inner: kata_content_plane::r2::R2ContentPlane,
+    policies: std::sync::Arc<kata_content_contract::AttemptPolicyRegistry>,
+    declared_addr: kata_types::cache::CasAddress,
+}
+
+#[async_trait::async_trait]
+impl kata_content_contract::ContentPlane for DeclaredEnvR2Plane {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    async fn authorize_put(
+        &self,
+        _attempt_id: &str,
+        _address: kata_types::cache::CasAddress,
+        _size_bytes: u64,
+    ) -> std::result::Result<
+        kata_content_contract::PresignedTransfer,
+        kata_content_contract::ContentError,
+    > {
+        Err(kata_content_contract::ContentError::NotAuthorized {
+            attempt_id: "read-only-env-erofs".into(),
+            address: self.declared_addr,
+        })
+    }
+
+    async fn authorize_get(
+        &self,
+        attempt_id: &str,
+        address: kata_types::cache::CasAddress,
+    ) -> std::result::Result<
+        kata_content_contract::PresignedTransfer,
+        kata_content_contract::ContentError,
+    > {
+        if address != self.declared_addr {
+            return Err(kata_content_contract::ContentError::NotAuthorized {
+                attempt_id: attempt_id.to_owned(),
+                address,
+            });
+        }
+        let mut reads = kata_content_contract::AttemptReadSet::default();
+        reads.insert(address);
+        self.policies.register_attempt(
+            attempt_id,
+            kata_content_contract::AttemptContentBudget {
+                max_bytes: 0,
+                max_objects: 0,
+            },
+            reads,
+        );
+        let res = self.inner.authorize_get(attempt_id, address).await;
+        self.policies.revoke_attempt(attempt_id);
+        res
+    }
+
+    async fn put_bytes(
+        &self,
+        attempt_id: &str,
+        address: kata_types::cache::CasAddress,
+        _bytes: Vec<u8>,
+    ) -> std::result::Result<
+        kata_content_contract::ContentReceipt,
+        kata_content_contract::ContentError,
+    > {
+        Err(kata_content_contract::ContentError::NotAuthorized {
+            attempt_id: attempt_id.to_owned(),
+            address,
+        })
+    }
+
+    async fn get_bytes(
+        &self,
+        attempt_id: &str,
+        address: kata_types::cache::CasAddress,
+    ) -> std::result::Result<Vec<u8>, kata_content_contract::ContentError> {
+        if address != self.declared_addr {
+            return Err(kata_content_contract::ContentError::NotAuthorized {
+                attempt_id: attempt_id.to_owned(),
+                address,
+            });
+        }
+        let mut reads = kata_content_contract::AttemptReadSet::default();
+        reads.insert(address);
+        self.policies.register_attempt(
+            attempt_id,
+            kata_content_contract::AttemptContentBudget {
+                max_bytes: 0,
+                max_objects: 0,
+            },
+            reads,
+        );
+        let res = self.inner.get_bytes(attempt_id, address).await;
+        self.policies.revoke_attempt(attempt_id);
+        res
+    }
+
+    async fn head(
+        &self,
+        address: kata_types::cache::CasAddress,
+    ) -> std::result::Result<
+        Option<kata_content_contract::ContentObjectMeta>,
+        kata_content_contract::ContentError,
+    > {
+        self.inner.head(address).await
+    }
+
+    async fn verify_and_receipt(
+        &self,
+        address: kata_types::cache::CasAddress,
+        _expected_size_bytes: u64,
+    ) -> std::result::Result<
+        kata_content_contract::ContentReceipt,
+        kata_content_contract::ContentError,
+    > {
+        Err(kata_content_contract::ContentError::NotAuthorized {
+            attempt_id: "read-only-env-erofs".into(),
+            address,
+        })
+    }
+}
+
+fn load_r2_config_from_env(
+    endpoint: &str,
+    bucket: &str,
+    region: &str,
+) -> Result<kata_content_plane::r2::R2Config> {
+    let access_key_id = std::env::var("R2_ACCESS_KEY_ID").context(
+        "R2_ACCESS_KEY_ID must be set in environment (or .env) when using Cloudflare R2",
+    )?;
+    let secret_access_key = std::env::var("R2_SECRET_ACCESS_KEY").context(
+        "R2_SECRET_ACCESS_KEY must be set in environment (or .env) when using Cloudflare R2",
+    )?;
+    if access_key_id.trim().is_empty() || secret_access_key.trim().is_empty() {
+        bail!("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be non-empty");
+    }
+    Ok(kata_content_plane::r2::R2Config {
+        endpoint: endpoint.trim().to_owned(),
+        bucket: bucket.trim().to_owned(),
+        region: region.trim().to_owned(),
+        access_key_id: access_key_id.trim().to_owned(),
+        secret_access_key: secret_access_key.trim().to_owned(),
+        presign_ttl_secs: kata_content_plane::r2::DEFAULT_R2_PRESIGN_TTL_SECS,
+    })
+}
+
+fn resolve_connect_env_erofs(
+    manifest_or_dir: &Path,
+    erofs_override: Option<&Path>,
+    cache_dir: &Path,
+    cache_max_bytes: u64,
+    r2_endpoint: Option<&str>,
+    r2_bucket: Option<&str>,
+    r2_region: &str,
+) -> Result<kata_worker::firecracker_driver::FirecrackerEnvErofs> {
+    let (manifest_path, sibling_erofs) =
+        kata_worker::firecracker_driver::resolve_erofs_manifest_paths(
+            manifest_or_dir,
+            erofs_override,
+        )?;
+    let manifest = kata_firecracker_protocol::ErofsEnvManifest::from_file(&manifest_path)
+        .map_err(|e| anyhow::anyhow!("load EROFS manifest `{}`: {e}", manifest_path.display()))?;
+
+    // Explicit local `--firecracker-env-erofs` always wins.
+    if let Some(explicit) = erofs_override {
+        if !explicit.is_file() {
+            bail!(
+                "--firecracker-env-erofs `{}` does not exist",
+                explicit.display()
+            );
+        }
+        return Ok(
+            kata_worker::firecracker_driver::FirecrackerEnvErofs::LocalManifest {
+                erofs_path: explicit.to_path_buf(),
+                manifest,
+            },
+        );
+    }
+
+    // If R2 is configured, wire R2ContentPlane + bounded local NVMe NodeContentCache.
+    if let (Some(endpoint), Some(bucket)) = (r2_endpoint, r2_bucket)
+        && !endpoint.trim().is_empty()
+        && !bucket.trim().is_empty()
+    {
+        let r2_cfg = load_r2_config_from_env(endpoint, bucket, r2_region)?;
+        let policies = std::sync::Arc::new(kata_content_contract::AttemptPolicyRegistry::new());
+        let inner =
+            kata_content_plane::r2::R2ContentPlane::new(r2_cfg, std::sync::Arc::clone(&policies))
+                .map_err(|e| anyhow::anyhow!("init R2ContentPlane: {e}"))?;
+        let declared_addr =
+            kata_types::cache::CasAddress::from_str(&format!("{}.sha256", manifest.sha256))
+                .map_err(|e| anyhow::anyhow!("manifest sha256 `{}`: {e}", manifest.sha256))?;
+        let plane: std::sync::Arc<dyn kata_content_contract::ContentPlane> =
+            std::sync::Arc::new(DeclaredEnvR2Plane {
+                inner,
+                policies,
+                declared_addr,
+            });
+        let nvme_dir = cache_dir.join("nvme-cas");
+        let cache = std::sync::Arc::new(
+            kata_content_plane::node_cache::NodeContentCache::open(
+                &nvme_dir,
+                cache_max_bytes.max(256 * 1024 * 1024),
+            )
+            .map_err(|e| anyhow::anyhow!("open NVMe EROFS cache {}: {e}", nvme_dir.display()))?,
+        );
+        return Ok(
+            kata_worker::firecracker_driver::FirecrackerEnvErofs::ContentPlane {
+                plane,
+                cache,
+                manifest,
+            },
+        );
+    }
+
+    // Otherwise fall back to sibling `env.erofs` beside `manifest.json`.
+    if sibling_erofs.is_file() {
+        return Ok(
+            kata_worker::firecracker_driver::FirecrackerEnvErofs::LocalManifest {
+                erofs_path: sibling_erofs,
+                manifest,
+            },
+        );
+    }
+
+    bail!(
+        "no local `{}` found and no R2_ENDPOINT/R2_BUCKET configured for manifest `{}`",
+        sibling_erofs.display(),
+        manifest_path.display()
+    )
+}
+
+fn run_env_cmd(cmd: EnvCmd) -> Result<()> {
+    match cmd {
+        EnvCmd::Inspect {
+            manifest_or_dir,
+            format,
+        } => {
+            let (manifest_path, erofs_path) =
+                kata_worker::firecracker_driver::resolve_erofs_manifest_paths(
+                    &manifest_or_dir,
+                    None,
+                )?;
+            let manifest = kata_firecracker_protocol::ErofsEnvManifest::from_file(&manifest_path)
+                .map_err(|e| anyhow::anyhow!("parse EROFS manifest: {e}"))?;
+            let cas_address = format!("{}.sha256", manifest.sha256);
+            let addr = kata_types::cache::CasAddress::from_str(&cas_address)
+                .map_err(|e| anyhow::anyhow!("invalid sha256: {e}"))?;
+            let cas_key = kata_content_contract::cas_object_key(&addr);
+            match format {
+                OutputFormat::Json => {
+                    let out = serde_json::json!({
+                        "manifest": manifest,
+                        "erofs_present": erofs_path.is_file(),
+                        "erofs_path": erofs_path,
+                        "cas_address": cas_address,
+                        "cas_key": cas_key,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                OutputFormat::Text => {
+                    println!("{:<14} {}", "label:", manifest.label);
+                    println!("{:<14} {}", "system:", manifest.system);
+                    println!("{:<14} {}", "sha256:", manifest.sha256);
+                    println!("{:<14} {cas_address}", "cas_address:");
+                    println!("{:<14} {cas_key}", "cas_key:");
+                    println!("{:<14} {}", "size_bytes:", manifest.size_bytes);
+                    println!("{:<14} {}", "closure_paths:", manifest.closure_count);
+                    println!(
+                        "{:<14} {} ({})",
+                        "erofs_file:",
+                        erofs_path.display(),
+                        if erofs_path.is_file() {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        EnvCmd::Publish {
+            manifest_or_dir,
+            erofs,
+            r2_endpoint,
+            r2_bucket,
+            r2_region,
+            cas_dir,
+            format,
+        } => {
+            let rt = tokio::runtime::Runtime::new().context("build tokio runtime")?;
+            let report = rt.block_on(async {
+                let policies =
+                    std::sync::Arc::new(kata_content_contract::AttemptPolicyRegistry::new());
+                let attempt_id = format!("env-publish-{}", std::process::id());
+                let budget = kata_content_contract::AttemptContentBudget {
+                    max_bytes: 16 * 1024 * 1024 * 1024,
+                    max_objects: 16,
+                };
+                policies.register_attempt(
+                    &attempt_id,
+                    budget,
+                    kata_content_contract::AttemptReadSet::default(),
+                );
+
+                if let Some(local_dir) = cas_dir {
+                    let cas = std::sync::Arc::new(
+                        kata_core::store::cas::CasStore::open(
+                            local_dir.join("cas.db"),
+                            local_dir.join("cas"),
+                        )
+                        .map_err(|e| {
+                            anyhow::anyhow!("open local CAS {}: {e}", local_dir.display())
+                        })?,
+                    );
+                    let plane = kata_content_plane::local::LocalCasContentPlane::new(
+                        cas,
+                        std::sync::Arc::clone(&policies),
+                    );
+                    let res = kata_worker::firecracker_driver::publish_erofs_env(
+                        &manifest_or_dir,
+                        erofs.as_deref(),
+                        &plane,
+                        "local-cas",
+                        &attempt_id,
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(res)
+                } else if let (Some(endpoint), Some(bucket)) = (r2_endpoint, r2_bucket)
+                    && !endpoint.trim().is_empty()
+                    && !bucket.trim().is_empty()
+                {
+                    let r2_cfg = load_r2_config_from_env(&endpoint, &bucket, &r2_region)?;
+                    let plane = kata_content_plane::r2::R2ContentPlane::new(
+                        r2_cfg,
+                        std::sync::Arc::clone(&policies),
+                    )
+                    .map_err(|e| anyhow::anyhow!("init R2ContentPlane: {e}"))?;
+                    let res = kata_worker::firecracker_driver::publish_erofs_env(
+                        &manifest_or_dir,
+                        erofs.as_deref(),
+                        &plane,
+                        kata_content_plane::r2::CLOUDFLARE_R2_BACKEND,
+                        &attempt_id,
+                    )
+                    .await?;
+                    Ok(res)
+                } else {
+                    bail!(
+                        "specify either --r2-endpoint + --r2-bucket (or R2_ENDPOINT/R2_BUCKET) \
+                         or --cas-dir <path>"
+                    );
+                }
+            })?;
+
+            match format {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Text => {
+                    let status = if report.already_present {
+                        "already present (verified HEAD, upload skipped)"
+                    } else {
+                        "uploaded and verified"
+                    };
+                    println!(
+                        "published EROFS environment `{}` ({} bytes, {} closure paths) -> {} [{}]",
+                        report.label,
+                        report.size_bytes,
+                        report.closure_count,
+                        report.backend,
+                        status
+                    );
+                    println!("  {:<12} {}", "cas_address:", report.cas_address);
+                    println!("  {:<12} {}", "cas_key:", report.cas_key);
+                }
+            }
+            Ok(())
+        }
+        EnvCmd::Pull {
+            manifest_or_dir,
+            cache_dir,
+            r2_endpoint,
+            r2_bucket,
+            r2_region,
+            node_cache_bytes,
+            format,
+        } => {
+            let cache_root =
+                cache_dir.unwrap_or_else(|| PathBuf::from(".kata/firecracker-erofs-cache"));
+            let env_src = resolve_connect_env_erofs(
+                &manifest_or_dir,
+                None,
+                &cache_root,
+                node_cache_bytes,
+                Some(&r2_endpoint),
+                Some(&r2_bucket),
+                &r2_region,
+            )?;
+            let rt = tokio::runtime::Runtime::new().context("build tokio runtime")?;
+            let resolved = rt.block_on(async {
+                env_src
+                    .resolve(&format!("env-pull-{}", std::process::id()))
+                    .await
+            })?;
+            match format {
+                OutputFormat::Json => {
+                    let out = serde_json::json!({
+                        "erofs_path": resolved.erofs_path,
+                        "sha256": resolved.sha256,
+                        "path_prepend": resolved.path_prepend,
+                        "sh_path": resolved.sh_path,
+                        "env_path": resolved.env_path,
+                        "ssl_cert_file": resolved.ssl_cert_file,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                OutputFormat::Text => {
+                    println!(
+                        "cached & verified EROFS image at {} (sha256={})",
+                        resolved.erofs_path.display(),
+                        resolved.sha256
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1457,109 @@ mod tests {
             error.to_string().contains("--main-data-dir"),
             "diagnostic={error}"
         );
+    }
+
+    #[test]
+    fn connect_cli_accepts_firecracker_erofs_and_cache_flags() {
+        let parsed = Cli::try_parse_from([
+            "kata-worker",
+            "connect",
+            "--control-url",
+            "wss://127.0.0.1:8440",
+            "--control-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--state-dir",
+            "/tmp/kata-node-state",
+            "--content-plane-url",
+            "http://127.0.0.1:8450",
+            "--isolation",
+            "microvm",
+            "--firecracker-env-manifest",
+            "/tmp/env/manifest.json",
+            "--firecracker-cache-dir",
+            "/mnt/nvme/kata-cache",
+            "--r2-endpoint",
+            "https://acct.r2.cloudflarestorage.com",
+            "--r2-bucket",
+            "kata-cas",
+        ])
+        .expect("connect with firecracker EROFS flags must parse");
+        assert!(matches!(parsed.command, Command::Connect(_)));
+    }
+
+    #[test]
+    fn env_publish_to_local_cas_is_verified_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_dir = dir.path().join("env-out");
+        let cas_dir = dir.path().join("cas-data");
+        std::fs::create_dir_all(&env_dir).unwrap();
+
+        let payload = b"deterministic-erofs-test-payload";
+        let sha = hex::encode(Sha256::digest(payload));
+        std::fs::write(env_dir.join("env.erofs"), payload).unwrap();
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "label": "kata-test",
+            "system": "x86_64-linux",
+            "sha256": sha,
+            "size_bytes": payload.len(),
+            "roots": ["/nix/store/aaa-busybox"],
+            "path_prepend": ["/nix/store/aaa-busybox/bin"],
+            "closure_count": 1,
+            "closure_store_paths": ["/nix/store/aaa-busybox"]
+        });
+        std::fs::write(
+            env_dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // First publish uploads & verifies.
+        run_env_cmd(EnvCmd::Publish {
+            manifest_or_dir: env_dir.clone(),
+            erofs: None,
+            r2_endpoint: None,
+            r2_bucket: None,
+            r2_region: "auto".into(),
+            cas_dir: Some(cas_dir.clone()),
+            format: OutputFormat::Json,
+        })
+        .expect("first publish succeeds");
+
+        // Second publish is idempotent via HEAD.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let report2 = rt.block_on(async {
+            let policies = std::sync::Arc::new(kata_content_contract::AttemptPolicyRegistry::new());
+            let cas = std::sync::Arc::new(
+                kata_core::store::cas::CasStore::open(cas_dir.join("cas.db"), cas_dir.join("cas"))
+                    .unwrap(),
+            );
+            let plane = kata_content_plane::local::LocalCasContentPlane::new(cas, policies);
+            kata_worker::firecracker_driver::publish_erofs_env(
+                &env_dir,
+                None,
+                &plane,
+                "local-cas",
+                "idempotent-check",
+            )
+            .await
+            .unwrap()
+        });
+        assert!(report2.already_present);
+        assert_eq!(report2.sha256, sha);
+
+        // Tampered image must be refused fail-closed before touching CAS.
+        std::fs::write(env_dir.join("env.erofs"), b"tampered-bytes").unwrap();
+        let err = run_env_cmd(EnvCmd::Publish {
+            manifest_or_dir: env_dir,
+            erofs: None,
+            r2_endpoint: None,
+            r2_bucket: None,
+            r2_region: "auto".into(),
+            cas_dir: Some(cas_dir),
+            format: OutputFormat::Text,
+        })
+        .expect_err("tampered env.erofs must be refused");
+        assert!(err.to_string().contains("erofs_digest_mismatch"), "{err}");
     }
 }

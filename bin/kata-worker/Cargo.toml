@@ -29,8 +29,13 @@ kata-worker = { path = "../../crates/worker" }
 # started as one: the daemon re-executes itself for each Code Mode worker.
 kata-agent-nanocode.workspace = true
 kata-code-mode-host.workspace = true
+kata-content-contract.workspace = true
+kata-content-plane.workspace = true
+kata-core.workspace = true
+kata-firecracker-protocol.workspace = true
 kata-types.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true

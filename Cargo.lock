@@ -4242,12 +4242,17 @@ name = "kata-worker-bin"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "dotenvy",
  "hex",
  "kata-agent-nanocode",
  "kata-code-mode-host",
+ "kata-content-contract",
+ "kata-content-plane",
+ "kata-core",
+ "kata-firecracker-protocol",
  "kata-types",
  "kata-worker",
  "libc",

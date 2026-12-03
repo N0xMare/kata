@@ -106,6 +106,36 @@ in
       description = "Containment provider class advertised by this node (`oci` for rootless youki, `microvm` for KVM Firecracker per ADR 0006).";
     };
 
+    firecrackerEnvManifest = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional path to a `nix/mk-erofs-env.nix` `manifest.json` for R2-cached or prebuilt Firecracker `/dev/vdb` EROFS closures.";
+    };
+
+    firecrackerCacheDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional NVMe directory override caching Firecracker runtime & environment EROFS images (useful on mixed-use hosts to isolate disk I/O onto a secondary SSD).";
+    };
+
+    cpuWeight = lib.mkOption {
+      type = lib.types.ints.between 1 10000;
+      default = 50;
+      description = "cgroup v2 CPUWeight for `kata-capsules.slice` and `kata-node` (lower than default 100 so kata is a polite neighbor on mixed-use servers).";
+    };
+
+    ioWeight = lib.mkOption {
+      type = lib.types.ints.between 1 10000;
+      default = 50;
+      description = "cgroup v2 IOWeight for `kata-capsules.slice` and `kata-node`.";
+    };
+
+    memoryHigh = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional cgroup v2 `MemoryHigh` soft ceiling (e.g. `\"32G\"` or `\"50%\"`) throttling kata before impacting co-located workloads.";
+    };
+
     slice = lib.mkOption {
       type = lib.types.str;
       default = "kata-capsules.slice";
@@ -200,6 +230,11 @@ in
         MemoryAccounting = true;
         IOAccounting = true;
         TasksAccounting = true;
+        CPUWeight = cfg.cpuWeight;
+        IOWeight = cfg.ioWeight;
+      }
+      // lib.optionalAttrs (cfg.memoryHigh != null) {
+        MemoryHigh = cfg.memoryHigh;
       };
     };
 
@@ -228,6 +263,9 @@ in
         MemoryAccounting = true;
         IOAccounting = true;
         TasksAccounting = true;
+        Nice = 5;
+        CPUWeight = cfg.cpuWeight;
+        IOWeight = cfg.ioWeight;
         KillMode = "control-group";
         KillSignal = "SIGKILL";
         WatchdogSec = "10s";
@@ -260,6 +298,12 @@ in
           ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
           ++ lib.optionals (cfg.contentPlaneUrl != null) [
             "KATA_CONTENT_PLANE_URL=${cfg.contentPlaneUrl}"
+          ]
+          ++ lib.optionals (cfg.firecrackerEnvManifest != null) [
+            "KATA_FIRECRACKER_ENV_MANIFEST=${cfg.firecrackerEnvManifest}"
+          ]
+          ++ lib.optionals (cfg.firecrackerCacheDir != null) [
+            "KATA_FIRECRACKER_CACHE_DIR=${cfg.firecrackerCacheDir}"
           ];
 
         ExecStartPre = pkgs.writeShellScript "kata-node-provision-provider" ''
