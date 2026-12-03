@@ -1,0 +1,4 @@
+node_modules/
+.alchemy/
+.kata-topology-b.env
+kata-topology-b.nix

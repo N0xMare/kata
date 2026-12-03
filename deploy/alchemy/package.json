@@ -1,0 +1,25 @@
+{
+  "name": "@kata/deploy-alchemy",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Alchemy Infrastructure-as-Effects stack for kata Topology B (Cloudflare R2 Content Plane + Model Gateway Worker/GatewayDO + NixOS node config outputs).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "plan": "alchemy plan",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "dev": "alchemy dev"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-node": "~4.2.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "~4.2.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
