@@ -17,7 +17,12 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Current host ↔ `kata-provider-firecracker` wire protocol version.
-pub const FIRECRACKER_PROTOCOL_VERSION: u16 = 1;
+///
+/// v2 introduces split-drive EROFS (`/dev/vda` minimal runtime rootfs +
+/// `/dev/vdb` read-only `/nix/store` EROFS closure, locally built or fetched
+/// from ContentPlane/R2 by SHA-256) and guest `/bin/sh` + `/usr/bin/env` +
+/// `SSL_CERT_FILE` wiring.
+pub const FIRECRACKER_PROTOCOL_VERSION: u16 = 2;
 
 /// Current `FirecrackerMeasuredBasis` certificate vocabulary version.
 pub const FIRECRACKER_CERTIFICATE_VERSION: u16 = 1;
@@ -243,6 +248,58 @@ pub enum VmStageMode {
     },
 }
 
+/// Deterministic EROFS Nix-closure environment manifest produced by
+/// `nix/mk-erofs-env.nix` (`$out/manifest.json`, ADR 0006 v2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErofsEnvManifest {
+    pub schema: u16,
+    pub label: String,
+    pub system: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub roots: Vec<String>,
+    pub path_prepend: Vec<String>,
+    pub closure_count: usize,
+    pub closure_store_paths: Vec<String>,
+    #[serde(default)]
+    pub busybox_path: Option<String>,
+    #[serde(default)]
+    pub sh_path: Option<String>,
+    #[serde(default)]
+    pub env_path: Option<String>,
+    #[serde(default)]
+    pub ssl_cert_file: Option<String>,
+}
+
+impl ErofsEnvManifest {
+    /// Parse and validate a `manifest.json` file emitted by `nix/mk-erofs-env.nix`.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("read EROFS manifest {}: {e}", path.display()))?;
+        Self::from_json_bytes(&bytes)
+    }
+
+    /// Parse and validate JSON manifest bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("parse EROFS manifest JSON: {e}"))?;
+        if manifest.schema != 1 {
+            return Err(format!(
+                "unsupported EROFS manifest schema {} (expected 1)",
+                manifest.schema
+            ));
+        }
+        if manifest.sha256.len() != 64 || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid EROFS manifest sha256 `{}` (expected 64 hex chars)",
+                manifest.sha256
+            ));
+        }
+        Ok(manifest)
+    }
+}
+
 /// Full Firecracker microVM execution plan handed from `kata-worker` to
 /// `kata-provider-firecracker`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,15 +315,34 @@ pub struct FirecrackerVmPlan {
     pub work_tmpfs_mib: u32,
     /// Declared Nix environment identifier (cache key for read-only EROFS image).
     pub environment_id: String,
-    /// Declared immutable `/nix/store/...` closure paths to include in the EROFS image.
+    /// Declared immutable `/nix/store/...` closure paths (used when `env_erofs_path` is `None`).
     pub closure_store_paths: Vec<String>,
+    /// Optional prebuilt (or R2/CAS-fetched) read-only `/nix/store` EROFS image
+    /// attached directly as `/dev/vdb` (skipping host `mkfs.erofs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_erofs_path: Option<String>,
+    /// Required SHA-256 hex digest whenever `env_erofs_path` is `Some` (fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_erofs_sha256: Option<String>,
+    /// Optional guest `/bin/sh` target inside `/nix/store` (auto-detected if `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_path: Option<String>,
+    /// Optional guest `/bin/busybox` target inside `/nix/store` (auto-detected if `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busybox_path: Option<String>,
+    /// Optional guest `/usr/bin/env` target inside `/nix/store` (auto-detected if `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_path: Option<String>,
+    /// Optional CA bundle path inside `/nix/store` (`SSL_CERT_FILE` default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_cert_file: Option<String>,
     /// PATH prefix entries inside the guest (e.g., `/nix/store/.../bin`).
     pub path_prepend: Vec<String>,
     /// Absolute path to the static musl `kata-vm-init` binary on the host.
     pub guest_init_path: String,
     /// Optional absolute path to the static musl `kata-toolhost` binary on the host.
     pub toolhost_path: Option<String>,
-    /// Host directory caching deterministic `<environment_id>.erofs` rootfs images.
+    /// Host directory caching deterministic runtime rootfs and `<environment_id>.erofs` images.
     pub env_cache_dir: String,
     /// Attempt-local host `/work` directory (materialized before launch, updated on clean exit).
     pub work_dir: String,
@@ -347,10 +423,21 @@ pub enum VmProviderFrame {
 #[serde(tag = "kind", content = "frame", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum HostVsockFrame {
-    /// Configure guest `/work` tmpfs size and optional L7 egress loopback proxy port.
+    /// Configure guest `/nix/store` (`/dev/vdb`) mount, `/bin` & `/usr/bin` shims,
+    /// `/work` tmpfs size, optional CA bundle default, and optional L7 egress loopback proxy.
     Configure {
         work_tmpfs_mib: u32,
         egress_enabled: bool,
+        #[serde(default)]
+        mount_nix_store_vdb: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sh_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busybox_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssl_cert_file: Option<String>,
     },
     /// Create a directory inside `/work` (relative path, e.g. `"src/api"`).
     WorkDir { path: String },
@@ -494,6 +581,42 @@ mod tests {
                 got: 99,
                 expected: FIRECRACKER_PROTOCOL_VERSION
             })
+        );
+    }
+
+    #[test]
+    fn erofs_env_manifest_parses_and_rejects_bad_schema_or_sha() {
+        let valid = serde_json::json!({
+            "schema": 1,
+            "label": "kata-python",
+            "system": "x86_64-linux",
+            "sha256": "a".repeat(64),
+            "size_bytes": 1024,
+            "roots": ["/nix/store/aaa-busybox"],
+            "path_prepend": ["/nix/store/aaa-busybox/bin"],
+            "closure_count": 1,
+            "closure_store_paths": ["/nix/store/aaa-busybox"],
+            "busybox_path": "/nix/store/aaa-busybox/bin/busybox",
+            "sh_path": "/nix/store/aaa-busybox/bin/sh",
+            "env_path": "/nix/store/aaa-busybox/bin/env",
+            "ssl_cert_file": "/nix/store/bbb-cacert/etc/ssl/certs/ca-bundle.crt"
+        });
+        let parsed = ErofsEnvManifest::from_json_bytes(&serde_json::to_vec(&valid).unwrap())
+            .expect("valid manifest");
+        assert_eq!(parsed.label, "kata-python");
+        assert_eq!(
+            parsed.env_path.as_deref(),
+            Some("/nix/store/aaa-busybox/bin/env")
+        );
+
+        let mut bad_sha = valid.clone();
+        bad_sha["sha256"] = serde_json::json!("not-hex");
+        assert!(ErofsEnvManifest::from_json_bytes(&serde_json::to_vec(&bad_sha).unwrap()).is_err());
+
+        let mut bad_schema = valid;
+        bad_schema["schema"] = serde_json::json!(2);
+        assert!(
+            ErofsEnvManifest::from_json_bytes(&serde_json::to_vec(&bad_schema).unwrap()).is_err()
         );
     }
 }

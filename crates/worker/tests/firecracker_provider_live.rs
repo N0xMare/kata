@@ -127,6 +127,12 @@ fn firecracker_shell_stage_runs_and_syncs_work_delta_over_vsock_live() {
         work_tmpfs_mib: 32,
         environment_id: "busybox-live-test".into(),
         closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+        env_erofs_path: None,
+        env_erofs_sha256: None,
+        sh_path: None,
+        busybox_path: None,
+        env_path: None,
+        ssl_cert_file: None,
         path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
         guest_init_path: init_bin.to_string_lossy().into_owned(),
         toolhost_path: None,
@@ -224,6 +230,12 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             work_tmpfs_mib: 16,
             environment_id: "busybox-live-test".into(),
             closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+            env_erofs_path: None,
+            env_erofs_sha256: None,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
             path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
             guest_init_path: init_bin.to_string_lossy().into_owned(),
             toolhost_path: None,
@@ -334,6 +346,12 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             work_tmpfs_mib: 16,
             environment_id: "busybox-live-test".into(),
             closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+            env_erofs_path: None,
+            env_erofs_sha256: None,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
             path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
             guest_init_path: init_bin.to_string_lossy().into_owned(),
             toolhost_path: None,
@@ -420,6 +438,12 @@ fn firecracker_abrupt_provider_sigkill_reaps_vmm_via_cgroup_kill_live() {
         work_tmpfs_mib: 16,
         environment_id: "busybox-live-test".into(),
         closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+        env_erofs_path: None,
+        env_erofs_sha256: None,
+        sh_path: None,
+        busybox_path: None,
+        env_path: None,
+        ssl_cert_file: None,
         path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
         guest_init_path: init_bin.to_string_lossy().into_owned(),
         toolhost_path: None,
@@ -531,6 +555,12 @@ fn firecracker_agent_toolhost_session_runs_over_vsock_live() {
         work_tmpfs_mib: 32,
         environment_id: "busybox-toolhost-live".into(),
         closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+        env_erofs_path: None,
+        env_erofs_sha256: None,
+        sh_path: None,
+        busybox_path: None,
+        env_path: None,
+        ssl_cert_file: None,
         path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
         guest_init_path: init_bin.to_string_lossy().into_owned(),
         toolhost_path: Some(toolhost_bin.to_string_lossy().into_owned()),
@@ -652,5 +682,264 @@ fn firecracker_agent_toolhost_session_runs_over_vsock_live() {
     assert_eq!(
         fs::read_to_string(work_dir.join("agent_out.txt")).unwrap(),
         "agent-turn-inside-kvm\n"
+    );
+}
+
+#[test]
+#[ignore = "live KVM Firecracker microVM proof"]
+fn firecracker_prebuilt_nix_erofs_python_and_content_plane_cache_live() {
+    use kata_content_contract::{
+        AttemptContentBudget, AttemptPolicyRegistry, AttemptReadSet, ContentPlane as _,
+    };
+    use kata_content_plane::local::LocalCasContentPlane;
+    use kata_content_plane::node_cache::NodeContentCache;
+    use kata_core::store::cas::CasStore;
+    use kata_firecracker_protocol::ErofsEnvManifest;
+    use kata_types::cache::CasAddress;
+    use kata_worker::firecracker_driver::FirecrackerEnvErofs;
+    use std::str::FromStr as _;
+
+    // Build/locate the deterministic Nix-built Python EROFS closure (`nix/erofs-envs.nix#python`).
+    let nix_out = Command::new("nix")
+        .args([
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "-f",
+            "nix/erofs-envs.nix",
+            "python",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR").to_owned() + "/../..")
+        .output()
+        .expect("invoke nix build nix/erofs-envs.nix python");
+    assert!(
+        nix_out.status.success(),
+        "nix build python erofs failed: {}",
+        String::from_utf8_lossy(&nix_out.stderr)
+    );
+    let env_dir = PathBuf::from(String::from_utf8_lossy(&nix_out.stdout).trim());
+    let erofs_src = env_dir.join("env.erofs");
+    let manifest =
+        ErofsEnvManifest::from_file(&env_dir.join("manifest.json")).expect("parse manifest.json");
+    assert_eq!(manifest.label, "kata-python");
+
+    // Store the deterministic EROFS image in ContentPlane and resolve it through NodeContentCache
+    // (identical trait path to Topology B Cloudflare R2).
+    let dir = tempfile::tempdir().unwrap();
+    let cas = Arc::new(CasStore::open(dir.path().join("cas.db"), dir.path().join("cas")).unwrap());
+    let policies = Arc::new(AttemptPolicyRegistry::new());
+    let plane = Arc::new(LocalCasContentPlane::new(cas, Arc::clone(&policies)));
+    let cache =
+        Arc::new(NodeContentCache::open(dir.path().join("nvme-cache"), 512 * 1024 * 1024).unwrap());
+    let addr =
+        CasAddress::from_str(&format!("{}.sha256", manifest.sha256)).expect("sha256 CasAddress");
+    let erofs_bytes = fs::read(&erofs_src).expect("read env.erofs");
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let resolved = rt.block_on(async {
+        let budget = AttemptContentBudget {
+            max_bytes: 512 * 1024 * 1024,
+            max_objects: 64,
+        };
+        policies.register_attempt("erofs-upload", budget, AttemptReadSet::default());
+        plane
+            .put_bytes("erofs-upload", addr, erofs_bytes)
+            .await
+            .expect("put env.erofs into content plane");
+
+        let mut reads = AttemptReadSet::default();
+        reads.insert(addr);
+        policies.register_attempt("py-stage-1", budget, reads);
+
+        let env_src = FirecrackerEnvErofs::ContentPlane {
+            plane: Arc::clone(&plane) as Arc<dyn kata_content_contract::ContentPlane>,
+            cache: Arc::clone(&cache),
+            manifest: manifest.clone(),
+        };
+        env_src
+            .resolve("py-stage-1")
+            .await
+            .expect("resolve erofs from cache/plane")
+    });
+    assert_eq!(cache.stats().pinned_object_count, 1);
+
+    let init_bin = static_musl_bin("kata-vm-init");
+    let basis = certify_firecracker(&init_bin, None).expect("certify_firecracker");
+    let pin = FirecrackerPin::embedded();
+
+    let work_dir = dir.path().join("work");
+    let spool_dir = dir.path().join("spool");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&spool_dir).unwrap();
+
+    // Write a `#!/usr/bin/env python3` executable script into `/work` to verify:
+    //   1. Dynamically-linked glibc + python3 runs off read-only `/dev/vdb` `/nix/store` EROFS
+    //   2. `/usr/bin/env` shebang wiring works
+    //   3. `SSL_CERT_FILE` points to the closure's CA bundle and is readable
+    //   4. `/nix/store` is strictly read-only (`EROFS`)
+    let script_path = work_dir.join("check.py");
+    fs::write(
+        &script_path,
+        r"#!/usr/bin/env python3
+import json, os, platform, sys
+ca = os.environ.get('SSL_CERT_FILE', '')
+ca_exists = bool(ca) and os.path.isfile(ca)
+ro_ok = False
+try:
+    open('/nix/store/.should_fail', 'w').write('x')
+except OSError:
+    ro_ok = True
+out = {
+    'python': sys.version.split()[0],
+    'kernel': platform.release(),
+    'ca_exists': ca_exists,
+    'nix_store_ro': ro_ok,
+}
+open('/work/py_result.json', 'w').write(json.dumps(out))
+print('PY_OK', out['python'], out['kernel'])
+",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let plan = FirecrackerVmPlan {
+        vm_id: "fc-py-erofs-v2".into(),
+        vcpu_count: 1,
+        mem_size_mib: 256,
+        work_tmpfs_mib: 64,
+        environment_id: "kata-python-erofs-v2".into(),
+        closure_store_paths: Vec::new(),
+        env_erofs_path: Some(resolved.erofs_path.to_string_lossy().into_owned()),
+        env_erofs_sha256: Some(resolved.sha256.clone()),
+        sh_path: resolved.sh_path.clone(),
+        busybox_path: resolved.busybox_path.clone(),
+        env_path: resolved.env_path.clone(),
+        ssl_cert_file: resolved.ssl_cert_file.clone(),
+        path_prepend: resolved.path_prepend.clone(),
+        guest_init_path: init_bin.to_string_lossy().into_owned(),
+        toolhost_path: None,
+        env_cache_dir: dir.path().join("env-cache").to_string_lossy().into_owned(),
+        work_dir: work_dir.to_string_lossy().into_owned(),
+        out_dir: None,
+        work_max_bytes: 16 * 1024 * 1024,
+        work_max_entries: 1024,
+        state_root: dir.path().join("state").to_string_lossy().into_owned(),
+        cgroup_parent: None,
+        boot_args: pin.kernel().boot_args().to_owned(),
+        egress_allow: Vec::new(),
+        measured_basis: basis.clone(),
+        mode: VmStageMode::Shell {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "set -e; git --version; /work/check.py".into(),
+            ],
+            env: Vec::new(),
+            cwd: "/work".into(),
+        },
+    };
+
+    let mut handle = FirecrackerProviderHandle::spawn(&provider_bin(), basis).unwrap();
+    let vmm_pid = handle
+        .assign_and_wait_accepted(
+            "assign-py-erofs-1",
+            plan,
+            VmCaptureSpec {
+                spool_dir: spool_dir.to_string_lossy().into_owned(),
+                limit_bytes: 65536,
+            },
+            None,
+        )
+        .unwrap();
+    let outcome = handle.wait_completed("assign-py-erofs-1", vmm_pid).unwrap();
+    drop(resolved);
+    assert_eq!(cache.stats().pinned_object_count, 0);
+
+    let stdout = fs::read_to_string(spool_dir.join("stdout")).unwrap();
+    let stderr = fs::read_to_string(spool_dir.join("stderr")).unwrap();
+    assert_eq!(
+        outcome.exit_code,
+        Some(0),
+        "stdout={stdout:?}\nstderr={stderr:?}"
+    );
+    assert!(stdout.contains("git version"), "stdout={stdout:?}");
+    assert!(stdout.contains("PY_OK 3."), "stdout={stdout:?}");
+
+    let py_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(work_dir.join("py_result.json")).unwrap())
+            .expect("parse py_result.json");
+    assert_eq!(py_json["kernel"], "6.18.53");
+    assert_eq!(py_json["ca_exists"], true);
+    assert_eq!(py_json["nix_store_ro"], true);
+}
+
+#[test]
+#[ignore = "live KVM Firecracker microVM proof"]
+fn firecracker_tampered_env_erofs_is_refused_fail_closed_live() {
+    let init_bin = static_musl_bin("kata-vm-init");
+    let basis = certify_firecracker(&init_bin, None).expect("certify_firecracker");
+    let pin = FirecrackerPin::embedded();
+
+    let dir = tempfile::tempdir().unwrap();
+    let work_dir = dir.path().join("work");
+    let spool_dir = dir.path().join("spool");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&spool_dir).unwrap();
+    let bogus_erofs = dir.path().join("tampered.erofs");
+    fs::write(&bogus_erofs, b"not-a-valid-erofs-with-wrong-sha").unwrap();
+
+    let plan = FirecrackerVmPlan {
+        vm_id: "fc-tamper-v2".into(),
+        vcpu_count: 1,
+        mem_size_mib: 128,
+        work_tmpfs_mib: 32,
+        environment_id: "tamper-test".into(),
+        closure_store_paths: Vec::new(),
+        env_erofs_path: Some(bogus_erofs.to_string_lossy().into_owned()),
+        env_erofs_sha256: Some("0".repeat(64)),
+        sh_path: None,
+        busybox_path: None,
+        env_path: None,
+        ssl_cert_file: None,
+        path_prepend: Vec::new(),
+        guest_init_path: init_bin.to_string_lossy().into_owned(),
+        toolhost_path: None,
+        env_cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+        work_dir: work_dir.to_string_lossy().into_owned(),
+        out_dir: None,
+        work_max_bytes: 1024 * 1024,
+        work_max_entries: 128,
+        state_root: dir.path().join("state").to_string_lossy().into_owned(),
+        cgroup_parent: None,
+        boot_args: pin.kernel().boot_args().to_owned(),
+        egress_allow: Vec::new(),
+        measured_basis: basis.clone(),
+        mode: VmStageMode::Shell {
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            env: Vec::new(),
+            cwd: "/work".into(),
+        },
+    };
+
+    let mut handle = FirecrackerProviderHandle::spawn(&provider_bin(), basis).unwrap();
+    let err = handle
+        .assign_and_wait_accepted(
+            "assign-tamper-1",
+            plan,
+            VmCaptureSpec {
+                spool_dir: spool_dir.to_string_lossy().into_owned(),
+                limit_bytes: 65536,
+            },
+            None,
+        )
+        .expect_err("tampered env_erofs must refuse fail-closed before launch");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("artifact_digest_mismatch") || msg.contains("env_erofs"),
+        "unexpected refusal message: {msg}"
     );
 }

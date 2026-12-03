@@ -97,6 +97,15 @@ in
       description = "Maximum concurrent stage execution slots advertised by this node.";
     };
 
+    isolationClass = lib.mkOption {
+      type = lib.types.enum [
+        "oci"
+        "microvm"
+      ];
+      default = "oci";
+      description = "Containment provider class advertised by this node (`oci` for rootless youki, `microvm` for KVM Firecracker per ADR 0006).";
+    };
+
     slice = lib.mkOption {
       type = lib.types.str;
       default = "kata-capsules.slice";
@@ -146,6 +155,7 @@ in
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.group;
+      extraGroups = lib.optionals (cfg.isolationClass == "microvm") [ "kvm" ];
       home = cfg.stateDir;
       createHome = true;
       subUidRanges = [
@@ -239,7 +249,13 @@ in
             "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
             "KATA_NODE_SLOTS=${toString cfg.slots}"
             "KATA_EXTERNAL_PROVIDER_STORE=${cfg.stateDir}/providers"
+          ]
+          ++ lib.optionals (cfg.isolationClass == "oci") [
             "KATA_EXTERNAL_EXECUTION_PROVIDER=youki"
+          ]
+          ++ lib.optionals (cfg.isolationClass == "microvm") [
+            "KATA_EXTERNAL_EXECUTION_PROVIDER=firecracker"
+            "KATA_ISOLATION_CLASS=microvm"
           ]
           ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
           ++ lib.optionals (cfg.contentPlaneUrl != null) [

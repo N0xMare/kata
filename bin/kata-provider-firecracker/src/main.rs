@@ -287,8 +287,12 @@ fn execute_assignment(
     fs::create_dir_all(&env_cache_dir)
         .map_err(|e| Refusal::new("env_cache_io", format!("create env_cache_dir: {e}")))?;
 
-    // Build or reuse cached read-only EROFS Nix closure image.
-    let erofs_path = ensure_erofs_image(plan, basis, &env_cache_dir, &guest_init_path)?;
+    // Build or reuse the tiny runtime-only `/dev/vda` EROFS rootfs (depends only
+    // on guest init + optional toolhost) and resolve or build the read-only
+    // `/dev/vdb` `/nix/store` EROFS closure image.
+    let rootfs_erofs_path =
+        ensure_runtime_rootfs_erofs(plan, basis, &env_cache_dir, &guest_init_path)?;
+    let (env_erofs_path, env_shims) = ensure_env_store_erofs(plan, basis, &env_cache_dir)?;
 
     // Bind Firecracker's host-side AF_UNIX vsock listeners BEFORE launching VMM.
     // Linux `sockaddr_un.sun_path` is capped at 108 bytes (`SUN_LEN`). When
@@ -375,7 +379,13 @@ fn execute_assignment(
     // Write single-shot Firecracker `--no-api --config-file <vm.json>` (ZERO virtio-net!).
     let vm_json_path = state_root.join("vm.json");
     let vm_log_path = state_root.join("firecracker.log");
-    let vm_cfg = build_firecracker_vm_json(plan, basis, &erofs_path, &vsock_base);
+    let vm_cfg = build_firecracker_vm_json(
+        plan,
+        basis,
+        &rootfs_erofs_path,
+        &env_erofs_path,
+        &vsock_base,
+    );
     fs::write(&vm_json_path, vm_cfg)
         .map_err(|e| Refusal::new("vm_config_io", format!("write vm.json: {e}")))?;
 
@@ -487,6 +497,11 @@ fn execute_assignment(
         &HostVsockFrame::Configure {
             work_tmpfs_mib: plan.work_tmpfs_mib.max(16),
             egress_enabled,
+            mount_nix_store_vdb: true,
+            sh_path: env_shims.sh_path,
+            busybox_path: env_shims.busybox_path,
+            env_path: env_shims.env_path,
+            ssl_cert_file: env_shims.ssl_cert_file,
         },
     )
     .map_err(|e| {
@@ -699,10 +714,18 @@ fn build_guest_path(path_prepend: &[String]) -> String {
     parts.join(":")
 }
 
+struct GuestEnvShims {
+    sh_path: Option<String>,
+    busybox_path: Option<String>,
+    env_path: Option<String>,
+    ssl_cert_file: Option<String>,
+}
+
 fn build_firecracker_vm_json(
     plan: &FirecrackerVmPlan,
     basis: &FirecrackerMeasuredBasis,
-    erofs_path: &Path,
+    rootfs_erofs_path: &Path,
+    env_erofs_path: &Path,
     vsock_base: &Path,
 ) -> String {
     let mut machine = serde_json::json!({
@@ -713,6 +736,9 @@ fn build_firecracker_vm_json(
         machine["cpu_template"] = serde_json::json!(tmpl);
     }
     // Note: ZERO `network-interfaces` key — hardware-level zero-NIC invariant (ADR 0006 §4).
+    // Split-drive EROFS layout (ADR 0006 v2):
+    //   - `/dev/vda` ("rootfs"): tiny kata runtime image (`kata-vm-init`, optional `kata-toolhost`)
+    //   - `/dev/vdb` ("nixstore"): read-only Nix closure EROFS mounted at `/nix/store`
     let cfg = serde_json::json!({
         "boot-source": {
             "kernel_image_path": basis.kernel.store_path,
@@ -721,8 +747,14 @@ fn build_firecracker_vm_json(
         "drives": [
             {
                 "drive_id": "rootfs",
-                "path_on_host": erofs_path.to_string_lossy(),
+                "path_on_host": rootfs_erofs_path.to_string_lossy(),
                 "is_root_device": true,
+                "is_read_only": true,
+            },
+            {
+                "drive_id": "nixstore",
+                "path_on_host": env_erofs_path.to_string_lossy(),
+                "is_root_device": false,
                 "is_read_only": true,
             }
         ],
@@ -735,20 +767,21 @@ fn build_firecracker_vm_json(
     serde_json::to_string_pretty(&cfg).expect("serialize firecracker vm.json")
 }
 
-/// Build and cache a deterministic read-only EROFS rootfs image containing the
-/// declared `/nix/store/...` closure, `/.kata/kata-vm-init`, optional
-/// `/.kata/kata-toolhost`, `/bin/sh` + `/bin/busybox` (when present in closure),
-/// and empty mountpoints (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`, `/work`).
-fn ensure_erofs_image(
+/// Build and cache the minimal runtime-only `/dev/vda` EROFS rootfs image.
+///
+/// Contains ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost`,
+/// `/etc/{passwd,group,hosts}`, and empty mountpoints (`/proc`, `/sys`, `/dev`,
+/// `/dev/pts`, `/tmp`, `/work`, `/out`, `/bin`, `/usr/bin`, `/nix/store`).
+/// Keyed strictly by `guest_init_sha256` and `toolhost_sha256` so every Nix
+/// environment shares the exact same ~3 MiB runtime rootfs.
+fn ensure_runtime_rootfs_erofs(
     plan: &FirecrackerVmPlan,
     basis: &FirecrackerMeasuredBasis,
     cache_dir: &Path,
     guest_init_path: &Path,
 ) -> Result<PathBuf, Refusal> {
     let mut key_hasher = Sha256::new();
-    key_hasher.update(b"erofs-layout-v2\0");
-    key_hasher.update(plan.environment_id.as_bytes());
-    key_hasher.update(b"\0");
+    key_hasher.update(b"erofs-runtime-rootfs-v3\0");
     key_hasher.update(basis.guest_init_sha256.as_bytes());
     key_hasher.update(b"\0");
     if let Some(ref th) = plan.toolhost_path {
@@ -756,18 +789,14 @@ fn ensure_erofs_image(
         key_hasher.update(th_sha.as_bytes());
     }
     key_hasher.update(b"\0");
-    for sp in &plan.closure_store_paths {
-        key_hasher.update(sp.as_bytes());
-        key_hasher.update(b"\0");
-    }
     let cache_key = hex::encode(key_hasher.finalize());
-    let final_path = cache_dir.join(format!("{}.erofs", &cache_key[..32]));
+    let final_path = cache_dir.join(format!("runtime-{}.erofs", &cache_key[..32]));
     if final_path.is_file() {
         return Ok(final_path);
     }
 
     let stage_dir = cache_dir.join(format!(
-        ".stage-{}-{}",
+        ".stage-rt-{}-{}",
         &cache_key[..16],
         std::process::id()
     ));
@@ -780,6 +809,7 @@ fn ensure_erofs_image(
         "work",
         "out",
         "bin",
+        "usr/bin",
         "etc",
         ".kata",
         "nix/store",
@@ -804,27 +834,6 @@ fn ensure_erofs_image(
             .map_err(|e| Refusal::new("erofs_stage_io", format!("chmod kata-toolhost: {e}")))?;
     }
 
-    // Populate declared Nix closure paths into `/nix/store/<basename>`.
-    let mut busybox_guest_path: Option<String> = None;
-    for sp in &plan.closure_store_paths {
-        let src = validate_abs_clean("closure_store_path", sp)?;
-        let Some(rel) = sp.strip_prefix('/') else {
-            continue;
-        };
-        let dst = stage_dir.join(rel);
-        copy_tree_preserving_links(&src, &dst)
-            .map_err(|e| Refusal::new("erofs_stage_io", format!("copy closure `{sp}`: {e}")))?;
-        if busybox_guest_path.is_none() && src.join("bin/busybox").is_file() {
-            busybox_guest_path = Some(format!("{sp}/bin/busybox"));
-        }
-    }
-
-    // Wire `/bin/busybox` and `/bin/sh` symlinks into the closure's busybox if present.
-    if let Some(bb) = busybox_guest_path {
-        let _ = symlink(&bb, stage_dir.join("bin/busybox"));
-        let _ = symlink(&bb, stage_dir.join("bin/sh"));
-    }
-
     // Minimal `/etc/passwd`, `/etc/group`, `/etc/hosts` for guest tools.
     let _ = fs::write(
         stage_dir.join("etc/passwd"),
@@ -836,19 +845,151 @@ fn ensure_erofs_image(
         "127.0.0.1 localhost\n::1 localhost\n",
     );
 
-    let tmp_img = cache_dir.join(format!(
-        ".{}-{}.erofs.tmp",
+    run_mkfs_erofs(
+        &basis.mkfs_erofs.store_path,
+        &stage_dir,
+        cache_dir,
+        &cache_key[..16],
+        &final_path,
+    )?;
+    Ok(final_path)
+}
+
+/// Resolve a prebuilt/R2-cached read-only `/nix/store` EROFS image (`/dev/vdb`),
+/// or deterministically build and cache one from `plan.closure_store_paths`.
+fn ensure_env_store_erofs(
+    plan: &FirecrackerVmPlan,
+    basis: &FirecrackerMeasuredBasis,
+    cache_dir: &Path,
+) -> Result<(PathBuf, GuestEnvShims), Refusal> {
+    if let Some(ref prebuilt) = plan.env_erofs_path {
+        let expected_sha = plan.env_erofs_sha256.as_deref().ok_or_else(|| {
+            Refusal::new(
+                "env_erofs_sha256_missing",
+                "env_erofs_path requires env_erofs_sha256 for fail-closed verification",
+            )
+        })?;
+        let path = validate_abs_clean("env_erofs_path", prebuilt)?;
+        verify_artifact_digest("env_erofs", &path, expected_sha)?;
+        let shims = GuestEnvShims {
+            sh_path: plan.sh_path.clone().or_else(|| plan.busybox_path.clone()),
+            busybox_path: plan.busybox_path.clone(),
+            env_path: plan.env_path.clone().or_else(|| plan.busybox_path.clone()),
+            ssl_cert_file: plan.ssl_cert_file.clone(),
+        };
+        return Ok((path, shims));
+    }
+
+    // Detect guest shims from declared local closure paths when not explicit.
+    let mut busybox_path = plan.busybox_path.clone();
+    let mut sh_path = plan.sh_path.clone();
+    let mut env_path = plan.env_path.clone();
+    let mut ssl_cert_file = plan.ssl_cert_file.clone();
+    for sp in &plan.closure_store_paths {
+        let src = validate_abs_clean("closure_store_path", sp)?;
+        if busybox_path.is_none() && src.join("bin/busybox").is_file() {
+            busybox_path = Some(format!("{sp}/bin/busybox"));
+        }
+        if sh_path.is_none() && src.join("bin/sh").is_file() {
+            sh_path = Some(format!("{sp}/bin/sh"));
+        }
+        if env_path.is_none() && src.join("bin/env").is_file() {
+            env_path = Some(format!("{sp}/bin/env"));
+        }
+        if ssl_cert_file.is_none() && src.join("etc/ssl/certs/ca-bundle.crt").is_file() {
+            ssl_cert_file = Some(format!("{sp}/etc/ssl/certs/ca-bundle.crt"));
+        }
+    }
+    if sh_path.is_none() {
+        sh_path.clone_from(&busybox_path);
+    }
+    if env_path.is_none() {
+        env_path.clone_from(&busybox_path);
+    }
+
+    let shims = GuestEnvShims {
+        sh_path,
+        busybox_path,
+        env_path,
+        ssl_cert_file,
+    };
+
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"erofs-nixstore-v3\0");
+    key_hasher.update(plan.environment_id.as_bytes());
+    key_hasher.update(b"\0");
+    for sp in &plan.closure_store_paths {
+        key_hasher.update(sp.as_bytes());
+        key_hasher.update(b"\0");
+    }
+    let cache_key = hex::encode(key_hasher.finalize());
+    let final_path = cache_dir.join(format!("env-{}.erofs", &cache_key[..32]));
+    if final_path.is_file() {
+        return Ok((final_path, shims));
+    }
+
+    let stage_dir = cache_dir.join(format!(
+        ".stage-env-{}-{}",
         &cache_key[..16],
         std::process::id()
     ));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| Refusal::new("erofs_stage_io", format!("mkdir env stage: {e}")))?;
+
+    // Root entries in `/dev/vdb` are `<basename>` directly because guest PID 1
+    // mounts `/dev/vdb` read-only at `/nix/store`.
+    for sp in &plan.closure_store_paths {
+        let src = validate_abs_clean("closure_store_path", sp)?;
+        let base = src.file_name().ok_or_else(|| {
+            Refusal::new(
+                "invalid_closure_store_path",
+                format!("closure path `{sp}` has no basename"),
+            )
+        })?;
+        let dst = stage_dir.join(base);
+        copy_tree_preserving_links(&src, &dst)
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("copy closure `{sp}`: {e}")))?;
+    }
+
+    run_mkfs_erofs(
+        &basis.mkfs_erofs.store_path,
+        &stage_dir,
+        cache_dir,
+        &cache_key[..16],
+        &final_path,
+    )?;
+    Ok((final_path, shims))
+}
+
+fn run_mkfs_erofs(
+    mkfs_erofs_bin: &str,
+    stage_dir: &Path,
+    cache_dir: &Path,
+    tag: &str,
+    final_path: &Path,
+) -> Result<(), Refusal> {
+    let tmp_img = cache_dir.join(format!(".{tag}-{}.erofs.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp_img);
-    let out = Command::new(&basis.mkfs_erofs.store_path)
-        .args(["-T", "0", "--quiet"])
+    let out = Command::new(mkfs_erofs_bin)
+        .args([
+            "-T",
+            "0",
+            "--all-time",
+            "--all-root",
+            "-x",
+            "-1",
+            "-U",
+            "00000000-0000-0000-0000-000000000000",
+            "-z",
+            "lz4hc,9",
+            "--quiet",
+        ])
         .arg(&tmp_img)
-        .arg(&stage_dir)
+        .arg(stage_dir)
         .output()
         .map_err(|e| Refusal::new("mkfs_erofs_failed", format!("spawn mkfs.erofs: {e}")))?;
-    let _ = fs::remove_dir_all(&stage_dir);
+    let _ = fs::remove_dir_all(stage_dir);
     if !out.status.success() {
         let _ = fs::remove_file(&tmp_img);
         return Err(Refusal::new(
@@ -861,9 +1002,9 @@ fn ensure_erofs_image(
         ));
     }
 
-    fs::rename(&tmp_img, &final_path)
+    fs::rename(&tmp_img, final_path)
         .map_err(|e| Refusal::new("erofs_cache_io", format!("rename erofs image: {e}")))?;
-    Ok(final_path)
+    Ok(())
 }
 
 fn copy_tree_preserving_links(src: &Path, dst: &Path) -> io::Result<()> {

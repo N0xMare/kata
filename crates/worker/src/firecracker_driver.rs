@@ -13,15 +13,19 @@ use std::fs;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kata_agent::adapter::{InteractiveProcess, Signal};
 use kata_agent::resource_bounds::{AmbiguousTeardown, TeardownOutcome, TeardownProbe};
+use kata_content_contract::ContentPlane;
+use kata_content_plane::node_cache::NodeContentCache;
 use kata_firecracker_protocol::{
-    FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
+    ErofsEnvManifest, FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
 };
+use kata_types::cache::CasAddress;
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution_contract::{CapsuleNetwork, CapsuleProcess};
 use kata_types::firecracker_pin::FirecrackerPin;
@@ -153,6 +157,165 @@ fn resolve_optional_bin(
     None
 }
 
+/// Prebuilt read-only `/nix/store` EROFS image source for Firecracker v2
+/// split-drive execution (`/dev/vdb` mounted at `/nix/store`).
+///
+/// When attached to [`FirecrackerStageDriver`], `kata-node` bypasses local
+/// `mkfs.erofs` packing and attaches a verified deterministic EROFS image
+/// directly — either from a local `nix build -f nix/erofs-envs.nix` output or
+/// fetched on demand by SHA-256 from the Content Plane (Topology A Local CAS or
+/// Topology B Cloudflare R2) into [`NodeContentCache`].
+#[derive(Clone)]
+pub enum FirecrackerEnvErofs {
+    /// Local prebuilt `env.erofs` paired with its `nix/mk-erofs-env.nix` manifest.
+    LocalManifest {
+        erofs_path: PathBuf,
+        manifest: ErofsEnvManifest,
+    },
+    /// Content-addressed `env.erofs` stored in the Content Plane (Local CAS or
+    /// Cloudflare R2) under `manifest.sha256` and cached on local NVMe via
+    /// [`NodeContentCache`].
+    ContentPlane {
+        plane: Arc<dyn ContentPlane>,
+        cache: Arc<NodeContentCache>,
+        manifest: ErofsEnvManifest,
+    },
+}
+
+impl std::fmt::Debug for FirecrackerEnvErofs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalManifest {
+                erofs_path,
+                manifest,
+            } => f
+                .debug_struct("LocalManifest")
+                .field("erofs_path", erofs_path)
+                .field("label", &manifest.label)
+                .field("sha256", &manifest.sha256)
+                .finish(),
+            Self::ContentPlane { manifest, .. } => f
+                .debug_struct("ContentPlane")
+                .field("label", &manifest.label)
+                .field("sha256", &manifest.sha256)
+                .finish(),
+        }
+    }
+}
+
+/// RAII pin guard keeping a ContentPlane-fetched EROFS blob pinned in
+/// [`NodeContentCache`] for the entire lifetime of a running Firecracker VM.
+pub struct EnvCachePinGuard {
+    cache: Arc<NodeContentCache>,
+    attempt_id: String,
+}
+
+impl Drop for EnvCachePinGuard {
+    fn drop(&mut self) {
+        self.cache.unpin_attempt(&self.attempt_id);
+    }
+}
+
+/// Verified host-local EROFS image + guest shim metadata ready to place into
+/// [`FirecrackerVmPlan`].
+pub struct ResolvedEnvErofs {
+    pub erofs_path: PathBuf,
+    pub sha256: String,
+    pub path_prepend: Vec<String>,
+    pub sh_path: Option<String>,
+    pub busybox_path: Option<String>,
+    pub env_path: Option<String>,
+    pub ssl_cert_file: Option<String>,
+    pin: Option<EnvCachePinGuard>,
+}
+
+impl ResolvedEnvErofs {
+    /// Take ownership of the live-attempt NVMe cache pin guard.
+    #[must_use]
+    pub fn take_pin(&mut self) -> Option<EnvCachePinGuard> {
+        self.pin.take()
+    }
+}
+
+impl FirecrackerEnvErofs {
+    /// Resolve (or fetch from Content Plane / R2 and cache on NVMe) the
+    /// verified read-only `/nix/store` EROFS image for `attempt_id`.
+    pub async fn resolve(&self, attempt_id: &str) -> KataResult<ResolvedEnvErofs> {
+        match self {
+            Self::LocalManifest {
+                erofs_path,
+                manifest,
+            } => {
+                if !erofs_path.is_file() {
+                    return Err(KataError::Validation(format!(
+                        "firecracker_env_erofs_missing: local EROFS image `{}` not found",
+                        erofs_path.display()
+                    )));
+                }
+                Ok(ResolvedEnvErofs {
+                    erofs_path: erofs_path.clone(),
+                    sha256: manifest.sha256.clone(),
+                    path_prepend: manifest.path_prepend.clone(),
+                    sh_path: manifest.sh_path.clone(),
+                    busybox_path: manifest.busybox_path.clone(),
+                    env_path: manifest.env_path.clone(),
+                    ssl_cert_file: manifest.ssl_cert_file.clone(),
+                    pin: None,
+                })
+            }
+            Self::ContentPlane {
+                plane,
+                cache,
+                manifest,
+            } => {
+                let addr_str = if manifest.sha256.contains('.') {
+                    manifest.sha256.clone()
+                } else {
+                    format!("{}.sha256", manifest.sha256)
+                };
+                let addr = CasAddress::from_str(&addr_str).map_err(|e| {
+                    KataError::Validation(format!(
+                        "firecracker_env_erofs_invalid_sha256: `{}`: {e}",
+                        manifest.sha256
+                    ))
+                })?;
+                let pin_key = format!("fc-env-{attempt_id}");
+                let local_path = if let Ok(Some(path)) = cache.verified_blob_path(addr) {
+                    path
+                } else {
+                    let bytes = plane.get_bytes(attempt_id, addr).await.map_err(|e| {
+                        KataError::Internal(format!(
+                            "firecracker_env_erofs_fetch_failed: fetch {} ({}) from content plane: {e}",
+                            manifest.label, manifest.sha256
+                        ))
+                    })?;
+                    cache.put(addr, &bytes).map_err(|e| {
+                        KataError::Internal(format!(
+                            "firecracker_env_erofs_cache_put_failed: cache {} ({}): {e}",
+                            manifest.label, manifest.sha256
+                        ))
+                    })?;
+                    cache.blob_path(&addr)
+                };
+                cache.pin_attempt(pin_key.clone(), &[addr]);
+                Ok(ResolvedEnvErofs {
+                    erofs_path: local_path,
+                    sha256: manifest.sha256.clone(),
+                    path_prepend: manifest.path_prepend.clone(),
+                    sh_path: manifest.sh_path.clone(),
+                    busybox_path: manifest.busybox_path.clone(),
+                    env_path: manifest.env_path.clone(),
+                    ssl_cert_file: manifest.ssl_cert_file.clone(),
+                    pin: Some(EnvCachePinGuard {
+                        cache: Arc::clone(cache),
+                        attempt_id: pin_key,
+                    }),
+                })
+            }
+        }
+    }
+}
+
 /// Production Firecracker microVM driver implementing [`CapsuleDriver`].
 #[derive(Clone, Debug)]
 pub struct FirecrackerStageDriver {
@@ -160,6 +323,7 @@ pub struct FirecrackerStageDriver {
     binaries: FirecrackerBinaries,
     worker_state: PathBuf,
     boot_args: String,
+    env_erofs: Option<FirecrackerEnvErofs>,
 }
 
 impl FirecrackerStageDriver {
@@ -176,7 +340,16 @@ impl FirecrackerStageDriver {
             binaries,
             worker_state,
             boot_args,
+            env_erofs: None,
         })
+    }
+
+    /// Attach a prebuilt or ContentPlane/R2-cached read-only `/nix/store` EROFS
+    /// environment image (`/dev/vdb`) so attempts skip local `mkfs.erofs`.
+    #[must_use]
+    pub fn with_env_erofs(mut self, env_erofs: FirecrackerEnvErofs) -> Self {
+        self.env_erofs = Some(env_erofs);
+        self
     }
 
     #[must_use]
@@ -203,6 +376,7 @@ impl FirecrackerStageDriver {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_plan(
         &self,
         attempt_tag: &str,
@@ -211,24 +385,57 @@ impl FirecrackerStageDriver {
         out_dir: &Path,
         state_root: &Path,
         cgroup_parent: Option<String>,
+        resolved_env: Option<&ResolvedEnvErofs>,
         mode: VmStageMode,
     ) -> FirecrackerVmPlan {
         let budgets = request.capsule.budgets();
-        let mem_mib_u64 = (budgets.memory_bytes / (1024 * 1024)).clamp(128, 4096);
+        let mem_mib_u64 = (budgets.memory_bytes / (1024 * 1024)).clamp(128, 16384);
         let mem_size_mib = u32::try_from(mem_mib_u64).unwrap_or(512);
-        let work_tmpfs_mib = (mem_size_mib / 4).clamp(32, 512);
-        let closure_store_paths = request
-            .environment
-            .closure()
-            .iter()
-            .map(|entry| entry.store_path.as_str().to_owned())
-            .collect();
-        let path_prepend = request
-            .environment
-            .path_prepend()
-            .iter()
-            .map(|p| p.as_str().to_owned())
-            .collect();
+        let work_tmpfs_mib = (mem_size_mib / 2).clamp(64, 4096);
+        let (
+            closure_store_paths,
+            path_prepend,
+            env_erofs_path,
+            env_erofs_sha256,
+            sh_path,
+            busybox_path,
+            env_path,
+            ssl_cert_file,
+        ) = if let Some(env_img) = resolved_env {
+            (
+                Vec::new(),
+                env_img.path_prepend.clone(),
+                Some(env_img.erofs_path.to_string_lossy().into_owned()),
+                Some(env_img.sha256.clone()),
+                env_img.sh_path.clone(),
+                env_img.busybox_path.clone(),
+                env_img.env_path.clone(),
+                env_img.ssl_cert_file.clone(),
+            )
+        } else {
+            let closure_store_paths = request
+                .environment
+                .closure()
+                .iter()
+                .map(|entry| entry.store_path.as_str().to_owned())
+                .collect();
+            let path_prepend = request
+                .environment
+                .path_prepend()
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect();
+            (
+                closure_store_paths,
+                path_prepend,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
         let egress_allow = match request.capsule.network() {
             CapsuleNetwork::Offline => Vec::new(),
             CapsuleNetwork::Egress { allowlist } => allowlist
@@ -253,6 +460,12 @@ impl FirecrackerStageDriver {
             work_tmpfs_mib,
             environment_id,
             closure_store_paths,
+            env_erofs_path,
+            env_erofs_sha256,
+            sh_path,
+            busybox_path,
+            env_path,
+            ssl_cert_file,
             path_prepend,
             guest_init_path: self.binaries.guest_init_bin.to_string_lossy().into_owned(),
             toolhost_path,
@@ -435,6 +648,16 @@ impl CapsuleDriver for FirecrackerStageDriver {
             ))));
         }
 
+        let resolved_env = match &self.env_erofs {
+            Some(src) => match src.resolve(attempt_tag).await {
+                Ok(env) => Some(env),
+                Err(err) => {
+                    attempt_root.remove(attempt_tag, "env_erofs_unavailable");
+                    return Err(OciDriveRefusal::ProviderLaunchRefused(err));
+                }
+            },
+            None => None,
+        };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
@@ -445,6 +668,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
             &roots.out,
             &state_root,
             cgroup_str,
+            resolved_env.as_ref(),
             VmStageMode::Shell {
                 argv,
                 env: Vec::new(),
@@ -711,6 +935,16 @@ impl CapsuleDriver for FirecrackerStageDriver {
             }
         };
 
+        let mut resolved_env = match &self.env_erofs {
+            Some(src) => match src.resolve(attempt_tag).await {
+                Ok(env) => Some(env),
+                Err(err) => {
+                    owned_root.remove(attempt_tag, "env_erofs_unavailable");
+                    return Err(InteractiveLaunchRefusal::AssignmentRefused(err.to_string()));
+                }
+            },
+            None => None,
+        };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let plan = self.build_plan(
@@ -720,6 +954,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
             &roots.out,
             &state_root,
             cgroup_str,
+            resolved_env.as_ref(),
             VmStageMode::AgentToolhost {
                 env: turn_env,
                 cwd: "/work".to_owned(),
@@ -728,6 +963,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 stderr_fifo: stderr_path.to_string_lossy().into_owned(),
             },
         );
+        let env_pin = resolved_env.as_mut().and_then(ResolvedEnvErofs::take_pin);
         let capture = VmCaptureSpec {
             spool_dir: spool_dir.to_string_lossy().into_owned(),
             limit_bytes: request.capsule.budgets().output_bytes,
@@ -783,6 +1019,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
             stdin: Some(stdin),
             stdout: Some(stdout),
             stderr: Some(stderr),
+            _env_pin: env_pin,
         }))
     }
 
@@ -808,6 +1045,7 @@ struct FirecrackerInteractivePlacement {
     stdin: Option<pipe::Sender>,
     stdout: Option<pipe::Receiver>,
     stderr: Option<pipe::Receiver>,
+    _env_pin: Option<EnvCachePinGuard>,
 }
 
 impl InteractivePlacement for FirecrackerInteractivePlacement {
@@ -971,5 +1209,89 @@ impl InteractiveTeardown for FirecrackerInteractiveTeardown {
             reason: AmbiguousTeardown::Unobservable("join teardown task failed".to_owned()),
             elapsed_ms: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kata_content_contract::{AttemptContentBudget, AttemptPolicyRegistry, AttemptReadSet};
+    use kata_content_plane::local::LocalCasContentPlane;
+    use kata_core::store::cas::CasStore;
+    use sha2::{Digest as _, Sha256};
+
+    #[tokio::test]
+    async fn content_plane_erofs_fetches_caches_pins_and_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas =
+            Arc::new(CasStore::open(dir.path().join("cas.db"), dir.path().join("cas")).unwrap());
+        let policies = Arc::new(AttemptPolicyRegistry::new());
+        let plane = Arc::new(LocalCasContentPlane::new(cas, Arc::clone(&policies)));
+        let cache = Arc::new(NodeContentCache::open(dir.path().join("nvme"), 64 * 1024).unwrap());
+
+        let erofs_bytes = b"simulated-erofs-image-bytes-v2".to_vec();
+        let digest = hex::encode(Sha256::digest(&erofs_bytes));
+        let addr = CasAddress::from_str(&format!("{digest}.sha256")).unwrap();
+        let budget = AttemptContentBudget {
+            max_bytes: 1024 * 1024,
+            max_objects: 64,
+        };
+
+        policies.register_attempt("upload-1", budget, AttemptReadSet::default());
+        plane
+            .put_bytes("upload-1", addr, erofs_bytes.clone())
+            .await
+            .unwrap();
+
+        let manifest = ErofsEnvManifest {
+            schema: 1,
+            label: "kata-python".into(),
+            system: "x86_64-linux".into(),
+            sha256: digest.clone(),
+            size_bytes: u64::try_from(erofs_bytes.len()).unwrap(),
+            roots: vec!["/nix/store/aaa-python".into()],
+            path_prepend: vec!["/nix/store/aaa-python/bin".into()],
+            closure_count: 1,
+            closure_store_paths: vec!["/nix/store/aaa-python".into()],
+            busybox_path: Some("/nix/store/bbb-busybox/bin/busybox".into()),
+            sh_path: Some("/nix/store/bbb-busybox/bin/sh".into()),
+            env_path: Some("/nix/store/bbb-busybox/bin/env".into()),
+            ssl_cert_file: Some("/nix/store/ccc-cacert/etc/ssl/certs/ca-bundle.crt".into()),
+        };
+
+        let src = FirecrackerEnvErofs::ContentPlane {
+            plane: Arc::clone(&plane) as Arc<dyn ContentPlane>,
+            cache: Arc::clone(&cache),
+            manifest,
+        };
+
+        // 1. Cold miss: fetches from ContentPlane, caches verified blob on NVMe, pins it.
+        let mut read_set = AttemptReadSet::default();
+        read_set.insert(addr);
+        policies.register_attempt("att-1", budget, read_set.clone());
+        let resolved1 = src.resolve("att-1").await.unwrap();
+        assert_eq!(resolved1.sha256, digest);
+        assert_eq!(fs::read(&resolved1.erofs_path).unwrap(), erofs_bytes);
+        assert_eq!(cache.stats().pinned_object_count, 1);
+
+        // 2. Drop guard -> unpins cleanly, blob stays cached on NVMe.
+        let cached_path = resolved1.erofs_path.clone();
+        drop(resolved1);
+        assert_eq!(cache.stats().pinned_object_count, 0);
+        assert_eq!(cache.stats().object_count, 1);
+
+        // 3. Warm cache hit works even without re-registering attempt on plane.
+        let resolved2 = src.resolve("att-2").await.unwrap();
+        assert_eq!(resolved2.erofs_path, cached_path);
+        assert_eq!(cache.stats().pinned_object_count, 1);
+        drop(resolved2);
+
+        // 4. Corrupt the on-disk cached blob -> streaming SHA-256 check rejects it and re-fetches cleanly.
+        fs::write(&cached_path, b"corrupted-bytes").unwrap();
+        policies.register_attempt("att-3", budget, read_set);
+        let resolved3 = src.resolve("att-3").await.unwrap();
+        assert_eq!(fs::read(&resolved3.erofs_path).unwrap(), erofs_bytes);
+        drop(resolved3);
+        assert_eq!(cache.stats().pinned_object_count, 0);
     }
 }

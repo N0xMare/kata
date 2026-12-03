@@ -81,13 +81,34 @@ mod linux_vm_init {
 
         send_guest(&writer, &GuestVsockFrame::Ready { kernel_release })?;
 
-        let (work_tmpfs_mib, egress_enabled) = match read_frame::<_, HostVsockFrame>(&mut reader)
+        let (
+            work_tmpfs_mib,
+            egress_enabled,
+            mount_nix_store_vdb,
+            sh_path,
+            busybox_path,
+            env_path,
+            ssl_cert_file,
+        ) = match read_frame::<_, HostVsockFrame>(&mut reader)
             .map_err(|e| format!("read Configure: {e}"))?
         {
             HostVsockFrame::Configure {
                 work_tmpfs_mib,
                 egress_enabled,
-            } => (work_tmpfs_mib.max(16), egress_enabled),
+                mount_nix_store_vdb,
+                sh_path,
+                busybox_path,
+                env_path,
+                ssl_cert_file,
+            } => (
+                work_tmpfs_mib.max(16),
+                egress_enabled,
+                mount_nix_store_vdb,
+                sh_path,
+                busybox_path,
+                env_path,
+                ssl_cert_file,
+            ),
             other => {
                 let msg = format!("expected Configure frame, got {other:?}");
                 let _ = send_guest(
@@ -100,6 +121,14 @@ mod linux_vm_init {
             }
         };
 
+        if mount_nix_store_vdb {
+            mount_nix_store_erofs()?;
+        }
+        install_guest_bin_shims(
+            sh_path.as_deref(),
+            busybox_path.as_deref(),
+            env_path.as_deref(),
+        )?;
         mount_work_tmpfs(work_tmpfs_mib)?;
         bring_loopback_up()?;
         if egress_enabled {
@@ -116,9 +145,17 @@ mod linux_vm_init {
                 env,
                 cwd,
                 capture_limit_bytes,
-            } => run_shell_stage(&writer, argv, env, cwd, capture_limit_bytes, egress_enabled)?,
+            } => run_shell_stage(
+                &writer,
+                argv,
+                env,
+                cwd,
+                capture_limit_bytes,
+                egress_enabled,
+                ssl_cert_file.as_deref(),
+            )?,
             StageCommand::Toolhost { env, cwd } => {
-                run_toolhost_stage(&writer, env, cwd, egress_enabled)?
+                run_toolhost_stage(&writer, env, cwd, egress_enabled, ssl_cert_file.as_deref())?
             }
         };
 
@@ -186,6 +223,51 @@ mod linux_vm_init {
                     return Err(format!("mount {fstype} on {target} failed: {err}"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn mount_nix_store_erofs() -> Result<(), String> {
+        let _ = fs::create_dir_all("/nix/store");
+        mount(
+            "/dev/vdb",
+            "/nix/store",
+            "erofs",
+            MountFlags::RDONLY | MountFlags::NOATIME,
+            None,
+        )
+        .map_err(|err| format!("mount /dev/vdb erofs on /nix/store failed: {err}"))
+    }
+
+    fn install_guest_bin_shims(
+        sh_path: Option<&str>,
+        busybox_path: Option<&str>,
+        env_path: Option<&str>,
+    ) -> Result<(), String> {
+        // Mount tiny writable tmpfs overlays at `/bin` and `/usr/bin` so the
+        // runtime `/dev/vda` rootfs stays completely environment-independent
+        // while `/bin/sh`, `/bin/busybox`, and `#!/usr/bin/env` shebangs work.
+        for dir in ["/bin", "/usr/bin"] {
+            let _ = fs::create_dir_all(dir);
+            mount(
+                "tmpfs",
+                dir,
+                "tmpfs",
+                MountFlags::empty(),
+                Some(c"size=1m,mode=0755"),
+            )
+            .map_err(|err| format!("mount tmpfs on {dir} failed: {err}"))?;
+        }
+        if let Some(target) = sh_path {
+            symlink(target, "/bin/sh").map_err(|e| format!("symlink /bin/sh -> {target}: {e}"))?;
+        }
+        if let Some(target) = busybox_path {
+            symlink(target, "/bin/busybox")
+                .map_err(|e| format!("symlink /bin/busybox -> {target}: {e}"))?;
+        }
+        if let Some(target) = env_path {
+            symlink(target, "/usr/bin/env")
+                .map_err(|e| format!("symlink /usr/bin/env -> {target}: {e}"))?;
         }
         Ok(())
     }
@@ -503,6 +585,7 @@ mod linux_vm_init {
         cwd: String,
         capture_limit_bytes: u64,
         egress_enabled: bool,
+        ssl_cert_file: Option<&str>,
     ) -> Result<(Option<i32>, Option<i32>, bool), String> {
         let Some((program, rest_args)) = argv.split_first() else {
             return Err("RunShell argv is empty".to_owned());
@@ -514,6 +597,16 @@ mod linux_vm_init {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let has_ssl_cert = env.iter().any(|(k, _)| k == "SSL_CERT_FILE");
+        let has_nix_ssl = env.iter().any(|(k, _)| k == "NIX_SSL_CERT_FILE");
+        if let Some(ca) = ssl_cert_file {
+            if !has_ssl_cert {
+                cmd.env("SSL_CERT_FILE", ca);
+            }
+            if !has_nix_ssl {
+                cmd.env("NIX_SSL_CERT_FILE", ca);
+            }
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -595,6 +688,7 @@ mod linux_vm_init {
         env: Vec<(String, String)>,
         cwd: String,
         egress_enabled: bool,
+        ssl_cert_file: Option<&str>,
     ) -> Result<(Option<i32>, Option<i32>, bool), String> {
         let th_vsock = connect_vsock_with_retry(VSOCK_PORT_TOOLHOST, Duration::from_secs(5))?;
         let th_vsock_read = th_vsock
@@ -611,6 +705,16 @@ mod linux_vm_init {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let has_ssl_cert = env.iter().any(|(k, _)| k == "SSL_CERT_FILE");
+        let has_nix_ssl = env.iter().any(|(k, _)| k == "NIX_SSL_CERT_FILE");
+        if let Some(ca) = ssl_cert_file {
+            if !has_ssl_cert {
+                cmd.env("SSL_CERT_FILE", ca);
+            }
+            if !has_nix_ssl {
+                cmd.env("NIX_SSL_CERT_FILE", ca);
+            }
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }

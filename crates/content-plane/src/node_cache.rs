@@ -311,6 +311,75 @@ impl NodeContentCache {
         Ok(Some(bytes))
     }
 
+    /// Return the local NVMe blob path for `address` after streaming SHA-256
+    /// verification (without loading large artifacts such as EROFS images into
+    /// heap memory). Removes corrupt files and returns
+    /// [`ContentError::DigestMismatch`].
+    pub fn verified_blob_path(&self, address: CasAddress) -> Result<Option<PathBuf>, ContentError> {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Read as _;
+
+        let present = self.index.lock().entries.contains_key(&address);
+        if !present {
+            return Ok(None);
+        }
+
+        let path = self.blob_path(&address);
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut guard = self.index.lock();
+                if let Some(removed) = guard.entries.remove(&address) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.size_bytes);
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(ContentError::BackendUnavailable(format!(
+                    "node cache open {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(err) => {
+                    return Err(ContentError::BackendUnavailable(format!(
+                        "node cache read {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        let actual = CasAddress::sha256(kata_types::primitives::ObjectId::new(
+            hasher.finalize().into(),
+        ));
+        if actual != address {
+            let mut guard = self.index.lock();
+            if let Some(removed) = guard.entries.remove(&address) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.size_bytes);
+            }
+            drop(guard);
+            let _ = std::fs::remove_file(&path);
+            return Err(ContentError::DigestMismatch {
+                expected: address,
+                actual,
+            });
+        }
+
+        let mut guard = self.index.lock();
+        let tick = guard.next_tick();
+        if let Some(entry) = guard.entries.get_mut(&address) {
+            entry.last_access_tick = tick;
+        }
+        Ok(Some(path))
+    }
+
     /// Pin `addresses` for live `attempt_id` so LRU eviction cannot remove them
     /// until [`Self::unpin_attempt`] is called.
     pub fn pin_attempt(&self, attempt_id: impl Into<String>, addresses: &[CasAddress]) {

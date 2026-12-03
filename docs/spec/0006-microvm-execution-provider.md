@@ -92,14 +92,38 @@ Therefore `certify_firecracker`:
    `firecracker` execution (and two different kernels or guest inits never alias
    each other).
 
-### 3. Hermetic Nix closure rootfs + zero-host-FS-parser `/work` sync
+### 3. Split-drive Nix closure EROFS + zero-host-FS-parser `/work` sync
 
-- **Read-only Nix closure rootfs (`Drive 0`):** For each declared
-  `environment_id`, `kata-provider-firecracker` builds and caches a deterministic
-  read-only EROFS image (`mkfs.erofs`) under `<state_dir>/vm-env-cache/<env_id>.erofs`
-  containing the declared `/nix/store/...` closure, `/bin`, `/etc/ssl/certs`,
-  `/.kata/kata-vm-init`, and `/.kata/kata-toolhost`. The host `/nix/store` is
-  never shared over `virtiofs`.
+- **Split-drive read-only EROFS layout (`FIRECRACKER_PROTOCOL_VERSION = 2`):**
+  - **Drive 0 (`/dev/vda`, `rootfs`):** Tiny (~3 MiB) read-only runtime EROFS
+    containing ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost`,
+    `/etc/{passwd,group,hosts}`, and empty mountpoints (`/proc`, `/sys`, `/dev`,
+    `/dev/pts`, `/tmp`, `/work`, `/out`, `/bin`, `/usr/bin`, `/nix/store`).
+    Keyed strictly by `(guest_init_sha256, toolhost_sha256)` so every Nix
+    environment shares one runtime rootfs.
+  - **Drive 1 (`/dev/vdb`, `nixstore`):** Read-only LZ4HC-compressed EROFS
+    image mounted by `kata-vm-init` at `/nix/store` (`MS_RDONLY | MS_NOATIME`),
+    containing the complete transitive Nix store closure (`<hash>-<name>/...`).
+    The host `/nix/store` is never shared over `virtiofs`.
+    - **Prebuilt / R2-cached path (preferred for real toolchains):**
+      `nix/mk-erofs-env.nix` (and ready-to-build `nix/erofs-envs.nix`: `base`,
+      `python`, `node`, `rust`) packs any Nix package set's full transitive
+      `closureInfo` deterministically (`-T 0 --all-time --all-root -x -1 -U 0...
+      -z lz4hc,9`) into `$out/env.erofs` + `$out/manifest.json`
+      (`ErofsEnvManifest`). `FirecrackerEnvErofs::ContentPlane` fetches
+      `<sha256>.erofs` on demand from the Content Plane (Local CAS or Cloudflare
+      R2), verifies SHA-256 into `NodeContentCache`, pins it for the live
+      attempt, and `kata-provider-firecracker` re-verifies SHA-256 fail-closed
+      before launching Firecracker — zero local Nix eval and zero `mkfs.erofs`
+      on the node's execution hot path.
+    - **On-node fallback:** When `env_erofs_path` is omitted,
+      `kata-provider-firecracker` packs `closure_store_paths` into a cached
+      read-only `env-<hash>.erofs` under `env_cache_dir`.
+  - **Guest shims:** After mounting `/dev/vdb` on `/nix/store`, `kata-vm-init`
+    mounts tiny 1 MiB `tmpfs` overlays on `/bin` and `/usr/bin` to wire
+    `/bin/sh`, `/bin/busybox`, and `/usr/bin/env` (so `#!/usr/bin/env python3`
+    / `node` / `bash` shebangs work out of the box), and exports default
+    `SSL_CERT_FILE` / `NIX_SSL_CERT_FILE` when the closure carries a CA bundle.
 - **Untouched `kata-toolhost` inside agent microVMs:** Guest PID 1 is a small,
   dedicated static musl binary (`bin/kata-vm-init`). For shell stages it executes
   the stage directly; for agent turns it spawns the exact same static musl
