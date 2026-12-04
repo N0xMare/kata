@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lib]
+# `lib` carries no `#[bench]` items and its unit tests call
+# `#[cfg(debug_assertions)]` test helpers absent from release/bench builds.
+bench = false
+
 [features]
 # Exposes the executor's test-only accessors/mutators (dispatcher handle,
 # synthetic ledger seeding, progress-frame broadcast) to integration tests.

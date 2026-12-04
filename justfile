@@ -594,7 +594,13 @@ e3-crash-matrix: _workspace-bins
 # giants (a bare `-E test(recovery_100k…)` under the default profile
 # is intentionally filtered to empty — reach them here). Runs the
 # lane-partition invariant first so a giant-list desync fails loudly.
-test-soak: soak-lane-invariant
+test-soak: _test-tmpfs-check soak-lane-invariant
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/test-tmpfs.sh
+    just _test-soak-run
+
+_test-soak-run:
     cargo nextest run --workspace -P soak
 
 # Runs the full writer and live-HOME identity timing workloads serially.
@@ -1032,7 +1038,7 @@ eval-live:
 # (`crates/workflow/benches/replay_fold`), and the kata-core ledger + recovery
 # paths (`crates/core/benches/**`).
 bench:
-    cargo bench --workspace
+    cargo bench -p kata-types -p kata-core -p kata-workflow --benches
 
 bench-crate crate:
     #!/usr/bin/env bash
@@ -1041,7 +1047,7 @@ bench-crate crate:
     if [ -f "crates/{{crate}}/Cargo.toml" ]; then
         package="$(sed -n 's/^name = "\(.*\)"/\1/p' "crates/{{crate}}/Cargo.toml" | head -n1)"
     fi
-    cargo bench -p "$package"
+    cargo bench -p "$package" --benches
 
 # ── Criterion baseline + regression gate. ──
 #
@@ -1067,9 +1073,55 @@ BENCH_BASELINE := "kata-main"
 bench-baseline name=BENCH_BASELINE:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "saving criterion baseline '{{name}}' across the workspace (several minutes)…"
-    cargo bench --workspace -- --save-baseline "{{name}}"
+    echo "saving criterion baseline '{{name}}' across benchmarked crates…"
+    cargo bench -p kata-types -p kata-core -p kata-workflow --benches -- --save-baseline "{{name}}"
     echo "baseline '{{name}}' saved. 'just bench-check' compares against it; re-run 'just bench-baseline' to refresh after an intentional perf change."
+
+# Repeatable operator performance snapshot: release binary sizes, Starlark
+# canonical-pack `kata check` latencies, and quick Criterion microbenchmarks.
+# See `docs/dev/performance.md` for the recorded baseline.
+perf-report:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just build
+    python3 - <<'PY'
+    import os, statistics, subprocess, time
+    from pathlib import Path
+
+    print("=== Release Binary Sizes ===")
+    for b in [
+        "target/release/kata",
+        "target/release/kata-control",
+        "target/release/kata-worker",
+        "target/release/kata-provider-youki",
+        "target/release/kata-provider-firecracker",
+        "target/release/kata-oci-hook",
+        "target/x86_64-unknown-linux-musl/release/kata-vm-init",
+    ]:
+        p = Path(b)
+        if p.is_file():
+            sz = p.stat().st_size
+            print(f"  {b}: {sz:,} B ({sz/1024/1024:.2f} MiB)")
+
+    print("\n=== Canonical Pack `kata check` Latency (5 runs each) ===")
+    env = os.environ.copy()
+    env["KATA_STDLIB_DIR"] = str(Path("workflows/std").resolve())
+    for pack in ["ci-gate", "sweep", "implement", "review-fix", "debug-fix"]:
+        times = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            r = subprocess.run(
+                ["./target/release/kata", "check", f"workflows/std/{pack}.star"],
+                env=env, capture_output=True, text=True,
+            )
+            dt = (time.perf_counter() - t0) * 1000.0
+            assert r.returncode == 0, f"{pack}: {r.stderr}"
+            times.append(dt)
+        print(f"  {pack:12s}: min={min(times):.1f}ms  median={statistics.median(times):.1f}ms  max={max(times):.1f}ms")
+    PY
+    echo ""
+    echo "=== Criterion Microbenchmarks (--quick) ==="
+    cargo bench -p kata-types -p kata-core -p kata-workflow --benches -- --quick
 
 bench-check name=BENCH_BASELINE threshold="20":
     #!/usr/bin/env bash
@@ -1083,7 +1135,7 @@ bench-check name=BENCH_BASELINE threshold="20":
         exit 1
     fi
     echo "re-measuring the workspace benches (several minutes)…"
-    cargo bench --workspace -- --save-baseline kata-current
+    cargo bench -p kata-types -p kata-core -p kata-workflow --benches -- --save-baseline kata-current
     echo
     echo "=== critcmp {{name}} -> kata-current ==="
     critcmp "{{name}}" kata-current || true
@@ -1148,15 +1200,16 @@ bench-check name=BENCH_BASELINE threshold="20":
 # Cleanup is thorough — the node is fully killed before the recipe returns so
 # the gate's trailing `pgrep-stale` stays green. Run standalone with
 # `just footprint-check`.
-FOOTPRINT_SIZE_CEIL_MIB := "160"
-FOOTPRINT_RSS_CEIL_MIB := "150"
+FOOTPRINT_SIZE_CEIL_MIB := "64"
+FOOTPRINT_WORKER_SIZE_CEIL_MIB := "96"
+FOOTPRINT_RSS_CEIL_MIB := "64"
 # Boot-ready wait budget (seconds). Loop step is 0.5s, so the recipe polls
 # `2 * ready_secs` times. Sized generously (180s) because on a host under heavy
 # concurrent `cargo` build load — the exact `just gate` condition — first-boot
 # link/page-in can take well past a minute; a 60s window FALSE-FAILS under
 # ~380s of concurrent build pressure. Recipe params are
 # positional, so to shrink the window on a fast idle host pass all three:
-# `just footprint-check 160 150 60`.
+# `just footprint-check 64 64 60`.
 FOOTPRINT_READY_SECS := "180"
 
 footprint-check size_ceil_mib=FOOTPRINT_SIZE_CEIL_MIB rss_ceil_mib=FOOTPRINT_RSS_CEIL_MIB ready_secs=FOOTPRINT_READY_SECS:
@@ -1179,21 +1232,29 @@ footprint-check size_ceil_mib=FOOTPRINT_SIZE_CEIL_MIB rss_ceil_mib=FOOTPRINT_RSS
     just build
     bin="target/release/kata-control"
     cli_bin="target/release/kata"
+    worker_bin="target/release/kata-worker"
     [ -x "$bin" ] || { echo "footprint-check: release binary not found at $bin" >&2; exit 1; }
     [ -x "$cli_bin" ] || { echo "footprint-check: release CLI binary not found at $cli_bin" >&2; exit 1; }
+    [ -x "$worker_bin" ] || { echo "footprint-check: release worker binary not found at $worker_bin" >&2; exit 1; }
     source scripts/oci-smoke-node.sh
 
-    # ── Floor 1: release binary size ──────────────────────────────
+    # ── Floor 1: release binary sizes ─────────────────────────────
     size_bytes=$(stat -c%s "$bin")
     size_mib=$(( size_bytes / 1024 / 1024 ))
     cli_size_mib=$(( $(stat -c%s "$cli_bin") / 1024 / 1024 ))
+    worker_size_mib=$(( $(stat -c%s "$worker_bin") / 1024 / 1024 ))
     ceil_mib="{{size_ceil_mib}}"
-    echo "footprint-check: kata-control release size = ${size_mib} MiB, kata CLI = ${cli_size_mib} MiB (ceiling ${ceil_mib} MiB)"
-    if [ "$size_mib" -gt "$ceil_mib" ]; then
-        echo "footprint-check: FAIL — release binary ${size_mib} MiB exceeds ${ceil_mib} MiB ceiling." >&2
+    worker_ceil_mib="{{FOOTPRINT_WORKER_SIZE_CEIL_MIB}}"
+    echo "footprint-check: kata-control = ${size_mib} MiB (ceil ${ceil_mib}), kata = ${cli_size_mib} MiB (ceil ${ceil_mib}), kata-worker = ${worker_size_mib} MiB (ceil ${worker_ceil_mib})"
+    if [ "$size_mib" -gt "$ceil_mib" ] || [ "$cli_size_mib" -gt "$ceil_mib" ]; then
+        echo "footprint-check: FAIL — kata-control (${size_mib} MiB) or kata (${cli_size_mib} MiB) exceeds ${ceil_mib} MiB ceiling." >&2
         echo "  Actionable: check for debug info in release (strip/split-debuginfo), a fat" >&2
         echo "  embedded asset, or an unintended heavy dependency. Compare 'cargo bloat" >&2
-        echo "  --release -p kata --crates' against the prior build." >&2
+        echo "  --release -p kata-control --crates' against the prior build." >&2
+        exit 1
+    fi
+    if [ "$worker_size_mib" -gt "$worker_ceil_mib" ]; then
+        echo "footprint-check: FAIL — kata-worker (${worker_size_mib} MiB) exceeds ${worker_ceil_mib} MiB ceiling." >&2
         exit 1
     fi
 
@@ -1519,6 +1580,8 @@ _gate-common-preflight:
     set -euo pipefail
     just htree-preflight
     just dev-loop-check
+    just web-check
+    just cloudflare-gateway-test
 
 gate-scoped +crates:
     #!/usr/bin/env bash
@@ -4849,6 +4912,7 @@ product-cli-smoke: build-debug
     fi
     source scripts/smoke-harness.sh
     source scripts/oci-smoke-node.sh
+    source scripts/test-tmpfs.sh
     arm_watchdog "product-cli-smoke"
     kata_bin="$(pwd)/target/debug/kata"
     control_bin="$(pwd)/target/debug/kata-control"
@@ -4947,7 +5011,7 @@ product-cli-smoke: build-debug
         --commit-email "product-cli-smoke@kata.invalid" \
         >"$tmp/effects.out" 2>"$tmp/effects.log" &
     effects_pid="$!"
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 300); do
         grep -q '^KATA_EFFECTS_LISTENING=' "$tmp/effects.log" 2>/dev/null && break
         sleep 0.1
     done
@@ -4962,7 +5026,7 @@ product-cli-smoke: build-debug
         --node-session-listen "127.0.0.1:0" \
         >"$tmp/control.out" 2>"$tmp/control.log" &
     control_pid="$!"
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 300); do
         grep -q '^KATA_CONTROL_LISTENING=' "$tmp/control.log" 2>/dev/null && break
         sleep 0.1
     done
@@ -4983,7 +5047,7 @@ product-cli-smoke: build-debug
         --heartbeat-ms 500 \
         >"$tmp/worker.out" 2>"$tmp/worker.log" &
     worker_pid="$!"
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 300); do
         grep -q '^KATA_WORKER_CONNECTED=' "$tmp/worker.log" 2>/dev/null && break
         sleep 0.1
     done
@@ -6191,6 +6255,24 @@ dev-loop-check:
     python3 -B scripts/model-check.py docs/spec/models/0003 --audit
     python3 scripts/dev-loop.py check --self-test
     python3 scripts/dev-loop.py check
+
+# Run zero-dependency unit tests for the standalone web dashboard (`web/`)
+# layout engine (DAG + cyclic review_loops), and when `web/node_modules` is
+# installed locally, run `tsc --noEmit` + Vite production build into
+# `target/web-dist` and enforce the `< 25 KiB` gzipped bundle budget.
+web-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    node --test web/src/layout.test.ts
+    if [ -x web/node_modules/.bin/tsc ] && [ -x web/node_modules/.bin/vite ]; then
+        (cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --outDir ../target/web-dist --emptyOutDir)
+        gz_bytes=$(find target/web-dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' \) -exec gzip -c {} + | wc -c)
+        echo "web-check: gzipped bundle = ${gz_bytes} bytes (ceiling 25600 bytes)"
+        if [ "$gz_bytes" -gt 25600 ]; then
+            echo "web-check: FAIL — gzipped bundle ${gz_bytes} bytes exceeds 25600-byte ceiling" >&2
+            exit 1
+        fi
+    fi
 
 # Run the zero-dependency Node TypeScript test suite for the Cloudflare edge
 # Model Gateway (`cloudflare/gateway/`), covering Web Crypto Ed25519 signing,

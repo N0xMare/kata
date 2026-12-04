@@ -2179,6 +2179,30 @@ kind = "host-free"
 layer = "L1"
 pins = "SKILL_MD contains the literal backticked author/check/run/observe/list, contains `Starlark`, and claims no TOML/Markdown workflow format"
 
+[[property.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::skill::tests::skill_md_names_only_real_mcp_resources_and_templates"
+kind = "host-free"
+layer = "L1"
+pins = "every backticked kata:// URI in SKILL_MD matches a static MCP resource or the kata://dsl/symbol/ template prefix"
+
+[[property.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::skill::tests::skill_md_canonical_packs_exist_in_embedded_stdlib"
+kind = "host-free"
+layer = "L1"
+pins = "every canonical workflow pack named in SKILL_MD exists as a .star file in the embedded stdlib"
+
+[[property.cell]]
+package = "kata"
+binary = "skill_install_tests"
+test = "installed_skill_resources_match_live_mcp_resources_list_and_templates"
+kind = "host-free"
+layer = "L1"
+pins = "every backticked kata:// URI in the installed SKILL.md is served by the live `kata mcp --no-engine` `resources/list` or `resources/templates/list` reply (closes L3 B-196)"
+
 [[property.unpinned]]
 missing = "clause"
 clause = "the advertised inputSchema is the operation's request schema in full (types and required-ness, not only property names)"
@@ -2195,12 +2219,6 @@ acknowledged = true
 missing = "clause"
 clause = "the DSL catalog MCP resource is the same document `kata workflows schema` prints"
 reason = "resources_read_returns_the_dsl_catalog compares the resource to dsl_catalog() and its doc asserts sameness with the CLI command; no cell runs `kata workflows schema` and compares (op_envelope_cli_tests runs it only for EPIPE and bare-document shape). Searched bin/kata/tests, bin/kata/src/cli/mcp.rs tests. Rests on reading; mutation has not confirmed it. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-194]"
-acknowledged = true
-
-[[property.unpinned]]
-missing = "clause"
-clause = "MCP advertises no RESOURCE its principal lacks, and the installed SKILL.md names no resource MCP does not serve"
-reason = "R1-R6 cover tools and `kata <cmd>` spans only; no cell compares the SKILL.md literal URI with `resources/list` (S8 review G6; wider than the mapper's SD-11 gap). Rests on reading; mutation has not confirmed it. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-196]"
 acknowledged = true
 
 [[property.unpinned]]
@@ -15573,6 +15591,14 @@ test = "install_writes_valid_registration_and_skill_file"
 kind = "host-free"
 layer = "L1"
 pins = "a real `kata skill install` writes .mcp.json whose mcpServers.kata.command ends with `kata` and whose args[0] is `mcp`, and a .claude/skills/kata/SKILL.md naming the author/check/run/observe/list tools and Starlark"
+
+[[construct.cell]]
+package = "kata"
+binary = "skill_install_tests"
+test = "install_agents_host_and_connect_flag_work_idempotently"
+kind = "host-free"
+layer = "L1"
+pins = "a real `kata skill install --host agents --connect <url>` writes .agents/skills/kata/SKILL.md and merges `mcp --connect <url>` into .mcp.json idempotently"
 
 [[construct.cell]]
 package = "kata"

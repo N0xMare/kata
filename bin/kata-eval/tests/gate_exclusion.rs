@@ -1333,12 +1333,13 @@ fn body_with_calls(justfile: &Justfile, recipe: &str) -> Option<String> {
 }
 
 /// The recipes that run the suite on the test tmpfs (verification.md, "Test TMPDIR").
-const TEST_TMPFS_RECIPES: [&str; 5] = [
+const TEST_TMPFS_RECIPES: [&str; 6] = [
     "test",
     "test-crate",
     "test-one-crate",
     "test-one",
     "youki-pin-cells",
+    "test-soak",
 ];
 
 /// Why `recipe` does not run its suite on the test tmpfs, or `None` when it does: it

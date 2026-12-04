@@ -446,6 +446,10 @@ pub enum SkillCmd {
         host: SkillHost,
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Optional remote kata-control API URL (e.g. `https://kata.tailnet.ts.net`)
+        /// passed to `kata mcp --connect <URL>` in the generated MCP config.
+        #[arg(long, value_name = "URL")]
+        connect: Option<String>,
     },
 }
 
@@ -454,6 +458,7 @@ pub enum SkillCmd {
 #[value(rename_all = "kebab-case")]
 pub enum SkillHost {
     ClaudeCode,
+    Agents,
     Codex,
 }
 

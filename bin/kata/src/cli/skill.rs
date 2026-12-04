@@ -29,33 +29,52 @@ use super::types::SkillHost;
 const KATA_SERVER_NAME: &str = "kata";
 
 /// Dispatch `kata skill install`.
-pub(crate) fn run_skill_install_cmd(host: SkillHost, dir: PathBuf) -> Result<()> {
+pub(crate) fn run_skill_install_cmd(
+    host: SkillHost,
+    dir: PathBuf,
+    connect: Option<String>,
+) -> Result<()> {
     match host {
-        SkillHost::ClaudeCode => install_claude_code(&dir),
+        SkillHost::ClaudeCode => install_project_skill(
+            &dir,
+            "claude-code",
+            &[".claude", "skills", "kata", "SKILL.md"],
+            connect.as_deref(),
+        ),
+        SkillHost::Agents => install_project_skill(
+            &dir,
+            "agents",
+            &[".agents", "skills", "kata", "SKILL.md"],
+            connect.as_deref(),
+        ),
         SkillHost::Codex => {
-            print_codex_narrowing(&dir);
+            print_codex_narrowing(&dir, connect.as_deref());
             Ok(())
         }
     }
 }
 
-/// Install the kata MCP registration + skill into a Claude Code project rooted
+/// Install the kata MCP registration + skill into a host agent project rooted
 /// at `dir`. Idempotent: the MCP entry is merged additively and the skill file
 /// is written in place.
-fn install_claude_code(dir: &Path) -> Result<()> {
+fn install_project_skill(
+    dir: &Path,
+    host_label: &str,
+    skill_rel_path: &[&str],
+    connect: Option<&str>,
+) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("kata skill install: creating project dir {}", dir.display()))?;
 
     let mcp_path = dir.join(".mcp.json");
-    let entry = kata_server_entry(dir)?;
+    let entry = kata_server_entry(dir, connect)?;
     let merged = merge_mcp_registration(read_existing_mcp(&mcp_path)?, entry)?;
     write_json_pretty(&mcp_path, &merged)?;
 
-    let skill_path = dir
-        .join(".claude")
-        .join("skills")
-        .join("kata")
-        .join("SKILL.md");
+    let mut skill_path = dir.to_path_buf();
+    for segment in skill_rel_path {
+        skill_path.push(segment);
+    }
     if let Some(parent) = skill_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -71,27 +90,36 @@ fn install_claude_code(dir: &Path) -> Result<()> {
         )
     })?;
 
-    println!("kata skill install (claude-code):");
+    println!("kata skill install ({host_label}):");
     println!("  MCP server  → {}", mcp_path.display());
     println!("  kata skill  → {}", skill_path.display());
     println!(
-        "\nRestart Claude Code (or reload MCP servers) so it launches `kata mcp` \
+        "\nRestart or reload your agent's MCP servers so it launches `kata mcp` \
          and picks up the kata skill."
     );
     Ok(())
 }
 
-/// The `mcpServers.kata` value written into a Claude Code `.mcp.json`. Launches
-/// `kata mcp` from the ABSOLUTE path of the running binary so the registration
-/// survives a `$PATH` that does not contain kata. MCP attaches to the one
-/// installed main by default; installing a project skill never creates another
-/// engine or selects project-local durable state.
-fn kata_server_entry(_dir: &Path) -> Result<Value> {
+/// The `mcpServers.kata` value written into `.mcp.json`. Launches `kata mcp`
+/// from the ABSOLUTE path of the running binary so the registration survives a
+/// `$PATH` that does not contain kata. When `connect` is provided, passes
+/// `["mcp", "--connect", url]` to attach to a remote `kata-control` (e.g. over
+/// Tailscale); otherwise attaches to the one local installed main.
+fn kata_server_entry(_dir: &Path, connect: Option<&str>) -> Result<Value> {
     let exe = std::env::current_exe()
         .context("kata skill install: resolving the running kata binary path")?;
+    let mut args = vec!["mcp".to_string()];
+    if let Some(url) = connect {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("kata skill install: --connect URL must not be empty");
+        }
+        args.push("--connect".to_string());
+        args.push(trimmed.to_string());
+    }
     Ok(json!({
         "command": exe.to_string_lossy(),
-        "args": ["mcp"],
+        "args": args,
     }))
 }
 
@@ -158,9 +186,13 @@ fn write_json_pretty(path: &Path, value: &Value) -> Result<()> {
 /// Print the manual steps for wiring kata into Codex — the documented narrowing.
 /// Codex reads a GLOBAL `~/.codex/config.toml` (there is no project-local MCP
 /// file or skill format to write additively), so `install` does not mutate it.
-fn print_codex_narrowing(dir: &Path) {
+fn print_codex_narrowing(dir: &Path, connect: Option<&str>) {
     let exe = std::env::current_exe()
         .map_or_else(|_| "kata".to_string(), |p| p.to_string_lossy().into_owned());
+    let args_toml = match connect.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => format!(r#"["mcp", "--connect", "{url}"]"#),
+        None => r#"["mcp"]"#.to_string(),
+    };
     println!(
         "kata skill install --host codex is a documented NARROWING.\n\
          \n\
@@ -171,49 +203,47 @@ fn print_codex_narrowing(dir: &Path) {
          \n\
          [mcp_servers.kata]\n\
          command = \"{exe}\"\n\
-         args = [\"mcp\"]\n\
+         args = {args_toml}\n\
          \n\
          Then paste the kata authoring-loop guidance into your Codex prompt/\n\
          AGENTS.md. To get the fully-automated path (an `.mcp.json` + SKILL.md in\n\
-         {dir}), run `kata skill install --host claude-code` instead.",
+         {dir}), run `kata skill install --host claude-code` or `--host agents`.",
         dir = dir.display()
     );
 }
 
-/// The kata authoring-loop skill installed for Claude Code. Teaches the host
-/// agent to drive kata's lifecycle through the REAL MCP tools exposed by
-/// `kata mcp` (`author` / `check` / `run` / `observe` / `list`), and names the
-/// OPERATE-only ceiling so the agent does not try to resolve its own gates.
-///
-/// The scope-ceiling section does not ENUMERATE the refused operations: a
-/// hand-kept list drifts (it would have to learn every new operation, such as
-/// `discharge_stop`), and those tools are not in `tools/list`, so
-/// the agent cannot see them and needs no warning about them. What the prose
-/// must track is the ADVERTISED set, and
-/// `skill_md_teaches_exactly_the_tools_the_mcp_surface_advertises` holds that
-/// against the one predicate rather than against a second list.
-///
-/// The numbered loop is deliberately NOT generated from
-/// `cli::mcp::tools::operation_description`. This prose carries the polling
-/// contract, the inline-`workflow_starlark` form, and the `data.terminal`
-/// branch, none of which a one-line tool description holds; generating it would
-/// lose all three to remove a duplication that does not exist.
+/// The kata authoring-loop skill installed for Claude Code and universal
+/// `.agents/skills/` hosts. Teaches the host agent to drive kata's lifecycle
+/// through the REAL MCP tools exposed by `kata mcp`, names the canonical stdlib
+/// packs, and enforces the OPERATE-only ceiling.
 const SKILL_MD: &str = r#"---
 name: kata
 description: >-
-  Author, check, run, and observe kata workflows through the kata MCP server.
-  Use when the user wants to build or run a durable multi-agent workflow with
-  kata — orchestrating coding agents with caching, sandboxing, and replay.
+  Author, check, run, observe, and control kata workflows through the kata MCP
+  server. Use when the user wants to run a durable, isolated multi-agent or CI
+  workflow with kata (caching, sandboxing, replay, and human-gated promotion).
 ---
 
-# kata authoring loop
+# kata authoring & operations loop
 
-kata is a durable agent-orchestration engine. It is registered here as an MCP
-server (the `kata` server launches `kata mcp`), so you drive its whole lifecycle
-through MCP tools — no shell required for the core loop.
+kata is a durable agent-orchestration engine registered as an MCP server
+(`kata mcp` locally, or `kata mcp --connect <url>` for a remote control plane).
+Drive the entire lifecycle through MCP tools — no shell needed for the core loop.
 
 Workflows are written in **Starlark** (`.star`). TOML is only the node config
 (`kata.toml`); there is no TOML or Markdown workflow format.
+
+## Canonical workflows (`workflows/std/`)
+
+Prefer running a shipped, repo-agnostic pack before authoring custom Starlark:
+
+| Pack | Purpose | Key `params` |
+| --- | --- | --- |
+| `ci-gate` | Offline shell check/test gate (no model) | `cmd` |
+| `sweep` | Parallel 3-lane build/test/lint fan-out + join (no model) | `build_cmd`, `test_cmd`, `lint_cmd` |
+| `implement` | Agent implement ⇄ offline verify loop + human-gated commit | `goal`, `verify_cmd` |
+| `review-fix` | Author ⇄ reviewer structured review-fix loop | `goal`, `review_focus` |
+| `debug-fix` | Reproduce failing regression test → fix ⇄ verify loop | `symptom`, `repro_cmd`, `verify_cmd` |
 
 ## The loop: cluster_status → author → check → run → observe → control
 
@@ -230,9 +260,9 @@ Use these kata MCP tools:
    `diagnostics` (severity, code, stage, line, message, hint) so you can fix
    errors in one turn.
 4. **`run`** — submit a workflow for execution on the installed kata main. Pass a
-   library `{ "workflow": "<name>" }`, a `.star` path (read here and submitted
-   as its source), or an inline `{ "workflow_starlark": "<source>" }` body.
-   Set `wait: true` (bounded) to avoid extra poll rounds on fast runs.
+   library `{ "workflow": "<name>", "params": { ... } }`, a `.star` path, or an
+   inline `{ "workflow_starlark": "<source>" }` body. Set `wait: true` (bounded)
+   to avoid extra poll rounds on fast runs.
 5. **`observe`** — read an execution's state (`{ "execution_id": "<id>", "compact": true }`).
    Poll until `data.terminal == true` (`completed` / `failed` / `cancelled`) or
    inspect `data.paused`, `data.pending_approvals`, `data.failure_reason`, and
@@ -261,7 +291,7 @@ Use these kata MCP tools:
 The kata MCP surface is **OPERATE-only** and advertises only the tools it can
 actually run, so `tools/list` is the complete list of what you can drive. The
 human-gate mutations are not exposed here at all; a workflow that parks on a
-human gate is resolved by the operator from the kata CLI/API with an
+human gate is resolved by the operator from the kata CLI/API/web UI with an
 approve-scoped token.
 
 ## Tips
@@ -393,5 +423,80 @@ mod tests {
                 || SKILL_MD.contains("no TOML or Markdown workflow format"),
             "SKILL.md must not advertise a TOML/Markdown workflow format"
         );
+    }
+
+    #[test]
+    fn skill_md_names_only_real_mcp_resources_and_templates() {
+        let mut uris = Vec::new();
+        let mut rest = SKILL_MD;
+        while let Some(start) = rest.find("`kata://") {
+            let after = &rest[start + 1..];
+            let end = after
+                .find('`')
+                .expect("backticked kata:// URI in SKILL_MD must close");
+            uris.push(&after[..end]);
+            rest = &after[end + 1..];
+        }
+        assert!(
+            !uris.is_empty(),
+            "SKILL_MD must teach at least one kata:// MCP resource"
+        );
+        for uri in uris {
+            let matches_static = uri == crate::cli::mcp::DSL_SUMMARY_RESOURCE_URI
+                || uri == crate::cli::mcp::DSL_CATALOG_RESOURCE_URI;
+            let matches_symbol_template = uri
+                .starts_with(crate::cli::mcp::DSL_SYMBOL_RESOURCE_PREFIX)
+                && uri.len() > crate::cli::mcp::DSL_SYMBOL_RESOURCE_PREFIX.len();
+            assert!(
+                matches_static || matches_symbol_template,
+                "SKILL_MD names a kata:// resource URI not served by MCP: {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn skill_md_canonical_packs_exist_in_embedded_stdlib() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let [std_root, _, _] =
+            kata_program::embedded_stdlib::materialize_embedded_stdlib_into(tmp.path())
+                .expect("materialize embedded stdlib");
+
+        let mut packs = Vec::new();
+        for line in SKILL_MD.lines() {
+            let trimmed = line.trim();
+            if let Some(after) = trimmed.strip_prefix("| `")
+                && let Some(end) = after.find('`')
+            {
+                packs.push(&after[..end]);
+            }
+        }
+        assert!(
+            packs.len() >= 5,
+            "SKILL_MD canonical packs table must list the 5 canonical packs: {packs:?}"
+        );
+        for pack in packs {
+            let pack_path = std_root.join(format!("{pack}.star"));
+            assert!(
+                pack_path.is_file(),
+                "SKILL_MD advertises canonical pack `{pack}` missing from embedded stdlib ({})",
+                pack_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn kata_server_entry_appends_connect_flag_when_set_and_refuses_empty() {
+        let dir = Path::new(".");
+        let local = kata_server_entry(dir, None).unwrap();
+        assert_eq!(local["args"], json!(["mcp"]));
+
+        let remote = kata_server_entry(dir, Some("https://kata.tailnet.ts.net")).unwrap();
+        assert_eq!(
+            remote["args"],
+            json!(["mcp", "--connect", "https://kata.tailnet.ts.net"])
+        );
+
+        let err = kata_server_entry(dir, Some("   ")).unwrap_err();
+        assert!(err.to_string().contains("--connect URL must not be empty"));
     }
 }

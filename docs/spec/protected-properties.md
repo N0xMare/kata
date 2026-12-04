@@ -253,7 +253,7 @@ checker refuses a row without an entry and an entry without a row.
 | MCP face | `kata mcp [--connect <url>] [--no-engine]` | a JSON-RPC 2.0 server attached to the installed main, proxying to `/ops` and serving ADR 0004's workstation-local forms at the caller | `mcp-face` |
 | CLI JSON face | `kata --format json <command>` | an envelope for `kata check` only, every other command's own document bare | `cli-format-json-face` |
 | SDK operation methods | `kata_client::KataClient` | one public method per fronted operation, spelled with the contract's word | `sdk-operation-methods` |
-| Skill install | `kata skill install --host claude-code` or `codex` | an additive `.mcp.json` merge and the installed `SKILL.md`; `codex` prints the steps and writes nothing | `skill-install` |
+| Skill install | `kata skill install --host claude-code`, `agents`, or `codex` `[--connect <url>]` | an additive `.mcp.json` merge and the installed `SKILL.md`; `codex` prints the steps and writes nothing | `skill-install` |
 | Shared dispatch | the request bodies of author, check, run, observe and list on any face | the shared dispatch's per-operation semantics, the workstation-local forms refused `usage` | `op-dispatch-node-operations` |
 | Upgrade | `kata-control upgrade [--dry-run or --apply]` | a report of what boot would refuse on a data directory, never a migration | `node-verb-upgrade` |
 | Repair nucleus | `kata-control repair-nucleus [--apply]` | the operational projection rebuilt from its chain, never the reverse | `node-verb-repair-nucleus` |

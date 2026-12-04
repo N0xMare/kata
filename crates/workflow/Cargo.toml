@@ -6,6 +6,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[lib]
+# Criterion targets live under `benches/`; `lib` carries no `#[bench]` items
+# and its unit tests call `#[cfg(debug_assertions)]` test helpers that are
+# intentionally absent from release/bench builds.
+bench = false
+
 [features]
 # Exposes the runner's `inject_parsed_if_declared_for_test` wrapper and the
 # execution-lifecycle face's fixture/fault seams to this crate's integration

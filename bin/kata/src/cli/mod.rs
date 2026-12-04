@@ -521,7 +521,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::ApiToken { cmd } => api_token::run_api_token_cmd(cmd),
         Command::Evidence { cmd } => evidence::run_evidence_cmd(cmd),
         Command::Skill { cmd } => match cmd {
-            SkillCmd::Install { host, dir } => skill::run_skill_install_cmd(host, dir),
+            SkillCmd::Install { host, dir, connect } => {
+                skill::run_skill_install_cmd(host, dir, connect)
+            }
         },
         Command::Context { cmd } => run_context_cmd(cmd, api_url_opt, context_opt, format),
         Command::Watch {

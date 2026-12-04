@@ -190,3 +190,133 @@ fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
         );
     }
 }
+
+#[test]
+fn install_agents_host_and_connect_flag_work_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = || {
+        let output = isolated_kata_command(env!("CARGO_BIN_EXE_kata"), dir.path())
+            .args([
+                "skill",
+                "install",
+                "--host",
+                "agents",
+                "--dir",
+                dir.path().to_str().unwrap(),
+                "--connect",
+                "https://kata.tailnet.ts.net",
+            ])
+            .output()
+            .expect("run `kata skill install --host agents --connect`");
+        assert!(
+            output.status.success(),
+            "`kata skill install --host agents` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run();
+    let first = read_mcp_json(dir.path());
+    assert_eq!(
+        first["mcpServers"]["kata"]["args"],
+        json!(["mcp", "--connect", "https://kata.tailnet.ts.net"])
+    );
+    let skill = std::fs::read_to_string(dir.path().join(".agents/skills/kata/SKILL.md"))
+        .expect(".agents/skills/kata/SKILL.md exists");
+    for pack in ["ci-gate", "sweep", "implement", "review-fix", "debug-fix"] {
+        assert!(
+            skill.contains(&format!("`{pack}`")),
+            "SKILL.md teaches canonical pack `{pack}`"
+        );
+    }
+
+    // Re-running is idempotent.
+    run();
+    assert_eq!(first, read_mcp_json(dir.path()));
+}
+
+#[test]
+fn installed_skill_resources_match_live_mcp_resources_list_and_templates() {
+    let dir = tempfile::tempdir().unwrap();
+    run_install(dir.path());
+    let skill = std::fs::read_to_string(dir.path().join(".claude/skills/kata/SKILL.md"))
+        .expect("read installed SKILL.md");
+
+    let mut child = isolated_kata_command(env!("CARGO_BIN_EXE_kata"), dir.path())
+        .args(["mcp", "--no-engine"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kata mcp --no-engine");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/templates/list","params":{}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().expect("wait for kata mcp");
+    assert!(
+        out.status.success(),
+        "kata mcp --no-engine failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let replies: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+        .collect();
+    assert_eq!(replies.len(), 3, "expected 3 JSON-RPC replies: {stdout}");
+
+    let static_uris: Vec<&str> = replies[1]["result"]["resources"]
+        .as_array()
+        .expect("resources array")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    let template_prefixes: Vec<&str> = replies[2]["result"]["resourceTemplates"]
+        .as_array()
+        .expect("resourceTemplates array")
+        .iter()
+        .filter_map(|t| t["uriTemplate"].as_str())
+        .map(|tmpl| tmpl.split('{').next().unwrap_or(tmpl))
+        .collect();
+
+    let mut skill_uris = Vec::new();
+    let mut rest = skill.as_str();
+    while let Some(start) = rest.find("`kata://") {
+        let after = &rest[start + 1..];
+        let end = after.find('`').expect("closing backtick on kata:// URI");
+        skill_uris.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    assert!(
+        !skill_uris.is_empty(),
+        "installed SKILL.md must name kata:// MCP resources"
+    );
+    for uri in skill_uris {
+        let served_static = static_uris.contains(&uri);
+        let served_template = template_prefixes
+            .iter()
+            .any(|prefix| uri.starts_with(prefix) && uri.len() > prefix.len());
+        assert!(
+            served_static || served_template,
+            "installed SKILL.md names `{uri}` which is served by neither MCP resources/list ({static_uris:?}) nor resources/templates/list ({template_prefixes:?})"
+        );
+    }
+}

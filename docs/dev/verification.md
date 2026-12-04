@@ -17,7 +17,7 @@ The table below is the routing authority parsed by `scripts/dev-loop.py`.
 | Rust applications | `bin/**` | `check` | Applications can affect workspace integration and packaging; the crate lanes below add `validate-crate` for the changed binary crate and its direct dependents. |
 | Rust libraries | `crates/**` | `check` | Library changes require workspace type checking; the crate lanes below add `validate-crate` for the changed crate and its direct dependents, because a library's own tests never compile its consumers. |
 | Cloudflare edge runtime | `cloudflare/**` | `cloudflare-gateway-test`, `test-crate kata-gateway` | `cloudflare/gateway/` is the bounded TypeScript Worker + Durable Object Model Gateway; `cloudflare-gateway-test` exercises its SQLite DO engine, Web Crypto Ed25519 verification, and streaming relay, and `test-crate kata-gateway` verifies byte-for-byte parity between `cloudflare/generated/gateway-schemas.json` and `kata-gateway-contract`'s `schemars` export. |
-| Web dashboard | `web/**` | `dev-loop-check` | Standalone stateless web UI talking strictly to `/api/v1/*`, `/api/v1/executions/{id}/graph`, and `/api/v1/events` SSE; typechecked and built independently via `npm run build` in `web/` with zero Rust control-plane coupling. |
+| Web dashboard | `web/**` | `web-check`, `dev-loop-check` | Standalone stateless web UI talking strictly to `/api/v1/*`, `/api/v1/executions/{id}/graph`, and `/api/v1/events` SSE; `web-check` runs zero-dependency Node unit tests on the DAG + cyclic-loop layout engine (and enforces the `< 25 KiB` gzipped bundle budget + `tsc --noEmit` whenever `web/node_modules` is present). |
 | Workflows | `workflows/**` | `workflows-check-all` | Shipped packs and the `workflows/smoke` rigs must compile and preflight. |
 | Test inputs | `test/**` | `check` | Shared fixtures and eval tasks feed Rust tests. |
 | Build and release | `scripts/**`, `config/youki-pin.toml`, `config/firecracker-pin.toml`, `nix/**`, `flake.nix`, `flake.lock`, `justfile`, `Cargo.toml`, `Cargo.lock`, `.cargo/**`, `.config/**`, `rust-toolchain.toml`, `deny.toml`, `clippy.toml` | `dev-loop-check` | Tooling and workspace topology must remain routable. `nix/**` is here for `config/youki-pin.toml` and `config/firecracker-pin.toml`'s reason — `nix/youki.nix`, `nix/firecracker.nix`, and `nix/firecracker-kernel.nix` are the expressions the pinned containment binaries and guest kernel are realised from. |
@@ -293,11 +293,10 @@ prune line says SKIPPED and nothing bounds the dir. The snapshot's `summary.txt`
 that line, the target's size and its `target/debug/deps` entry count before and after, so
 the headroom 80 leaves is read off the summary.
 
-**Test TMPDIR.** `just test`, `test-crate`, `test-one-crate`, `test-one` and
-`youki-pin-cells` (so `validate-crate` and with it every crate lane of `just verify`,
-`gate-scoped`, the commit tier's test step, and `just verify`'s youki-pin row) source
-`scripts/test-tmpfs.sh` ahead of their `cargo nextest run`; gate_exclusion's
-`the_suite_recipes_source_the_test_tmpfs_before_nextest` refuses any of the five without
+**Test TMPDIR.** `just test`, `test-crate`, `test-one-crate`, `test-one`,
+`youki-pin-cells`, `test-soak` (and `product-cli-smoke`) source
+`scripts/test-tmpfs.sh` ahead of their runs; gate_exclusion's
+`the_suite_recipes_source_the_test_tmpfs_before_nextest` refuses any of the six nextest recipes without
 that top-level line before its first nextest run. The run's `TMPDIR` is a fresh 0700
 directory, `<root>/kata-test-<uid>/<pid>.<starttime>`, on a tmpfs: `root` is
 `$XDG_RUNTIME_DIR` (logind's per-user tmpfs), or `KATA_TEST_TMPFS`. The recipe removes it
@@ -365,9 +364,12 @@ from its start is quadratic only where emptied directory blocks stay (ext4), and
 tmpfs, so only there can the cell catch that regression. Its bound is the removal thread's on-CPU time, and nextest serializes it in
 `heavy-io`. Every other recipe that runs tests keeps the inherited `TMPDIR`. Among them:
 `test-doc` (the commit tier's doctests, which rustdoc compiles and runs from there);
-`test-soak`, `test-measurement` and the live rigs (`oci-live-smoke`, `recovery-*-live`,
+`test-measurement` and the live rigs (`oci-live-smoke`, `recovery-*-live`,
 `live-nanocode`, `e3-crash-matrix`) run one test at a time after `quiet-box-wait`, outside
-the parallel suite the stall starved; `jj-parallel-smoke` and
+the parallel suite the stall starved (`test-soak` and `product-cli-smoke` also source
+`scripts/test-tmpfs.sh` so QLC NVMe SLC-cache stalls on shared hosts cannot false-red their
+logical soak/CLI invariants, while `test-measurement` and `repository-barrier-live` remain
+on real disk because disk write/sync behavior is their subject); `jj-parallel-smoke` and
 `nightly-oci-live` are live smokes outside that suite too; and `eval`, `nanocode-bump`,
 `bench-crate`, `flake-check` and `coverage` are by-hand or scoped enablers. Whether their
 cells hold on the runtime tmpfs is not measured. The suite's own durability cells are

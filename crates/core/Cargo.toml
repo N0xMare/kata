@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "kata runtime kernel: DurableEventLog, ConfigManager, SystemHealth."
 
+[lib]
+bench = false
+
 [lints]
 workspace = true
 

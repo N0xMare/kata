@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Shared types for the kata runtime."
 
+[lib]
+bench = false
+
 [lints]
 workspace = true
 
