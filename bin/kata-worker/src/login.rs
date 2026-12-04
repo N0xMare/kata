@@ -52,6 +52,24 @@ pub enum LoginCmd {
         #[arg(long, conflicts_with_all = ["api_key", "manual", "browser"])]
         no_browser: bool,
     },
+    /// Log kata in to Google (Antigravity subscription OAuth by default, `--ai-plan` for Google AI Plan, or `--api-key` from stdin).
+    Google {
+        /// Store a Gemini / Vertex Express API key read from stdin instead of Google OAuth.
+        #[arg(long, conflicts_with_all = ["ai_plan", "manual", "browser", "no_browser"])]
+        api_key: bool,
+        /// Log in to a Google AI Plan (Interactions API) instead of an Antigravity subscription.
+        #[arg(long, conflicts_with = "api_key")]
+        ai_plan: bool,
+        /// Use the manual URL/code paste flow (works over SSH and headless hosts without port forwarding).
+        #[arg(long, conflicts_with_all = ["api_key", "browser", "no_browser"])]
+        manual: bool,
+        /// Open the system browser (uses local callback for `--ai-plan`).
+        #[arg(long, conflicts_with_all = ["api_key", "manual", "no_browser"])]
+        browser: bool,
+        /// Print the URL without automatically opening a browser (uses local callback for `--ai-plan`).
+        #[arg(long, conflicts_with_all = ["api_key", "manual", "browser"])]
+        no_browser: bool,
+    },
     /// Report the state of kata's login files (`--check` adds one authenticated no-spend read each).
     Status {
         /// Perform one authenticated, no-spend read per stored login file.
@@ -64,6 +82,7 @@ pub enum LoginCmd {
 pub enum LoginProviderArg {
     Openai,
     Anthropic,
+    Google,
 }
 
 pub(crate) fn run_login_cmd(cmd: LoginCmd) -> Result<()> {
@@ -117,6 +136,52 @@ pub(crate) fn run_login_cmd(cmd: LoginCmd) -> Result<()> {
                 ClaudeFlow::Browser { open_browser } => login_claude_browser(&dir, open_browser),
             }
         }
+        LoginCmd::Google { api_key: true, .. } => {
+            store_key_from_stdin(&dir, LoginFile::GoogleApiKey)
+        }
+        LoginCmd::Google {
+            api_key: false,
+            ai_plan: false,
+            manual,
+            browser,
+            no_browser,
+        } => {
+            let open = if manual || no_browser {
+                false
+            } else if browser {
+                true
+            } else {
+                matches!(
+                    claude_flow(ClaudeFlowFlags::default(), |name| std::env::var_os(name)).0,
+                    ClaudeFlow::Browser { open_browser: true }
+                )
+            };
+            login_google_antigravity(&dir, open)
+        }
+        LoginCmd::Google {
+            api_key: false,
+            ai_plan: true,
+            manual,
+            browser,
+            no_browser,
+        } => {
+            let flags = ClaudeFlowFlags {
+                manual,
+                browser,
+                no_browser,
+            };
+            let (flow, why) = claude_flow(flags, |name| std::env::var_os(name));
+            println!(
+                "kata logs in to Google AI Plan with the {}: {why}.",
+                flow.as_label()
+            );
+            match flow {
+                ClaudeFlow::Manual => login_google_ai_plan_manual(&dir),
+                ClaudeFlow::Browser { open_browser } => {
+                    login_google_ai_plan_browser(&dir, open_browser)
+                }
+            }
+        }
         LoginCmd::Status { check: false } => {
             print!("{}", render_status(&dir));
             Ok(())
@@ -135,6 +200,7 @@ pub(crate) fn run_logout_cmd(provider: LoginProviderArg) -> Result<()> {
     let provider = match provider {
         LoginProviderArg::Openai => LoginProvider::Openai,
         LoginProviderArg::Anthropic => LoginProvider::Anthropic,
+        LoginProviderArg::Google => LoginProvider::Google,
     };
     let removed = credential::logout(&dir, provider)?;
     if removed.is_empty() {
@@ -360,6 +426,96 @@ fn print_claude_logged_in(dir: &Path, account: &credential::ClaudeAccount) {
     );
 }
 
+fn login_google_antigravity(dir: &Path, open: bool) -> Result<()> {
+    let account = login_runtime()?.block_on(credential::login_google_antigravity(
+        dir,
+        |url| {
+            println!(
+                "Open this URL in any browser to log kata in to Google Antigravity:\n\n  {url}\n"
+            );
+            println!(
+                "After approving, copy the authorization code or full callback URL \
+                 (`https://antigravity.google/oauth-callback?...`), paste it below, and press Enter:"
+            );
+            if open {
+                open_browser(url);
+            }
+        },
+        read_pasted_callback("paste the Antigravity authorization code or callback URL"),
+    ))?;
+    let project = if account.project.is_empty() {
+        "default".to_owned()
+    } else {
+        account.project
+    };
+    println!(
+        "kata is logged in to Google Antigravity (project {project}); its login is {}",
+        LoginFile::GoogleAntigravity.path(dir).display()
+    );
+    Ok(())
+}
+
+fn login_google_ai_plan_manual(dir: &Path) -> Result<()> {
+    let account = login_runtime()?.block_on(credential::login_google_ai_plan_manual(
+        dir,
+        |url| {
+            println!(
+                "Open this URL in any browser to log kata in to your Google AI Plan:\n\n  {url}\n"
+            );
+            println!(
+                "After approving, your browser will redirect to a localhost callback URL. \
+                 Copy that full URL from the address bar, paste it below, and press Enter:"
+            );
+        },
+        read_pasted_callback("paste the full Google AI Plan callback URL"),
+    ))?;
+    println!(
+        "kata is logged in to Google AI Plan (client {}); its login is {}",
+        account.client_id,
+        LoginFile::GoogleAiPlan.path(dir).display()
+    );
+    Ok(())
+}
+
+fn login_google_ai_plan_browser(dir: &Path, open: bool) -> Result<()> {
+    let account =
+        login_runtime()?.block_on(credential::login_google_ai_plan_browser(dir, |url| {
+            println!(
+                "Open this URL to log kata in to your Google AI Plan (waits five minutes):\n\n  \
+                 {url}\n"
+            );
+            println!(
+                "On a remote/SSH host, use `kata-worker login google --ai-plan --manual` instead \
+                 (no port forwarding required)."
+            );
+            if open {
+                open_browser(url);
+            }
+        }))?;
+    println!(
+        "kata is logged in to Google AI Plan (client {}); its login is {}",
+        account.client_id,
+        LoginFile::GoogleAiPlan.path(dir).display()
+    );
+    Ok(())
+}
+
+async fn read_pasted_callback(empty_hint: &'static str) -> std::result::Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| format!("reading pasted callback from stdin: {e}"))?;
+        let trimmed = line.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!("empty input — {empty_hint}"));
+        }
+        Ok(trimmed)
+    })
+    .await
+    .map_err(|e| format!("stdin reader task failed: {e}"))?
+}
+
 fn login_chatgpt_browser(dir: &Path, open: bool) -> Result<()> {
     let account = login_runtime()?.block_on(credential::login_openai_chatgpt(dir, |url| {
         println!("Open this URL to log kata in to ChatGPT (it waits five minutes):\n\n  {url}\n");
@@ -491,6 +647,37 @@ fn render_status(dir: &Path) -> String {
                 organization_id.as_deref().unwrap_or("unknown"),
                 access_expires_at_ms
                     .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map_or_else(|| "at no stated time".to_owned(), |at| at.to_rfc3339()),
+                if refresh_token { "stored" } else { "ABSENT" },
+            ),
+            LoginState::GoogleAntigravity {
+                project,
+                access_expires_at_s,
+                refresh_token,
+            } => format!(
+                "Google Antigravity subscription login (project {}); access token expires {}; \
+                 refresh token {}",
+                if project.is_empty() {
+                    "default"
+                } else {
+                    project.as_str()
+                },
+                i64::try_from(access_expires_at_s)
+                    .ok()
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+                    .map_or_else(|| "at no stated time".to_owned(), |at| at.to_rfc3339()),
+                if refresh_token { "stored" } else { "ABSENT" },
+            ),
+            LoginState::GoogleAiPlan {
+                client_id,
+                access_expires_at_s,
+                refresh_token,
+            } => format!(
+                "Google AI Plan login (client {client_id}); access token expires {}; refresh \
+                 token {}",
+                i64::try_from(access_expires_at_s)
+                    .ok()
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
                     .map_or_else(|| "at no stated time".to_owned(), |at| at.to_rfc3339()),
                 if refresh_token { "stored" } else { "ABSENT" },
             ),
@@ -686,6 +873,39 @@ mod tests {
                 open_browser: false
             }
         );
+
+        for (first, second) in [
+            ("--api-key", "--ai-plan"),
+            ("--api-key", "--manual"),
+            ("--api-key", "--browser"),
+            ("--api-key", "--no-browser"),
+            ("--manual", "--browser"),
+            ("--manual", "--no-browser"),
+            ("--browser", "--no-browser"),
+        ] {
+            let error = Cli::try_parse_from(["kata-worker", "login", "google", first, second])
+                .err()
+                .unwrap_or_else(|| panic!("google {first} {second} parsed"))
+                .to_string();
+            assert!(
+                error.contains(first) && error.contains(second),
+                "google {first} {second}: {error}"
+            );
+        }
+        let cli = Cli::try_parse_from(["kata-worker", "login", "google", "--ai-plan", "--manual"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Login {
+                cmd: LoginCmd::Google {
+                    api_key: false,
+                    ai_plan: true,
+                    manual: true,
+                    browser: false,
+                    no_browser: false,
+                }
+            }
+        ));
     }
 
     #[test]
@@ -723,6 +943,19 @@ mod tests {
         );
         assert!(
             absent.contains("anthropic-api-key: absent (`kata login anthropic --api-key`"),
+            "{absent}"
+        );
+        assert!(
+            absent.contains("google-antigravity.json: absent (`kata login google` writes it)"),
+            "{absent}"
+        );
+        assert!(
+            absent
+                .contains("google-ai-plan.json: absent (`kata login google --ai-plan` writes it)"),
+            "{absent}"
+        );
+        assert!(
+            absent.contains("google-api-key: absent (`kata login google --api-key`"),
             "{absent}"
         );
 

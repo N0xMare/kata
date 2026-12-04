@@ -39,6 +39,7 @@ fn fixture_facts() -> DeploymentFacts {
                 model: Some("claude-sonnet-4-6".to_string()),
                 reasoning_effort: None,
                 adapter: Some("nanocode_anthropic".to_string()),
+                provider: None,
                 credential: Some(AgentCredentialDecl {
                     mode: "api_key".to_string(),
                     source: "env:ANTHROPIC_API_KEY".to_string(),

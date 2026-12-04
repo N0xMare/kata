@@ -557,6 +557,7 @@ async fn run_session_and_settle(
         model_hint: turn.model.clone(),
         effort_hint: turn.reasoning_effort.clone(),
         output_schema: turn.output_schema.clone(),
+        provider: turn.provider.as_deref().cloned(),
         credential: turn_credential,
     };
     // THE WALL CLOCK — armed at the launch and raced against the prompt leg
@@ -1414,6 +1415,7 @@ mod tests {
         let turn =
             |adapter: AdapterKind, model: &str, mode: CredentialMode, source| AgentTurnSpec {
                 adapter,
+                provider: None,
                 model: Some(smol_str::SmolStr::new(model)),
                 reasoning_effort: None,
                 output_schema: None,

@@ -67,11 +67,14 @@ REPOSITORY = "https://github.com/nanocodexyz/nanocode"
 CRATE = "nanocode-code-mode-engine"
 UPSTREAM_PATH = "crates/runtime/code-mode-engine"
 LICENCE_FILES = ("LICENSE-MIT", "LICENSE-APACHE")
-# The five crates the workspace depends on from nanocode's git source; their
+# The direct crates the workspace depends on from nanocode's git source; their
 # shared `rev` is the one rev the vendored copy must come from.
 DIRECT_CRATES = (
     "nanocode-backend-codex",
     "nanocode-backend-claude",
+    "nanocode-backend-antigravity",
+    "nanocode-agent-config",
+    "nanocode-durability",
     "nanocode-process-contracts",
     "nanocode-sync",
     "nanocode-http",

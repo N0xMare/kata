@@ -759,3 +759,154 @@ pub fn tool_result_texts(request: &Value, tool_use_id: &str) -> Option<Vec<Strin
         _ => Vec::new(),
     })
 }
+
+// ── Chat Completions events, written by hand --------------------------------
+
+/// A Chat Completions SSE stream whose content is one assistant text message.
+pub fn chat_text_reply(text: &str, prompt_tokens: u64, completion_tokens: u64) -> Reply {
+    Reply::Events(vec![
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": null,
+            }],
+        }),
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }),
+    ])
+}
+
+// ── Gemini / Antigravity SSE events, written by hand --------------------------
+
+/// A Gemini `usageMetadata` object.
+pub fn antigravity_usage(prompt: u64, cached: u64, candidates: u64, thoughts: u64) -> Value {
+    json!({
+        "promptTokenCount": prompt,
+        "cachedContentTokenCount": cached,
+        "candidatesTokenCount": candidates,
+        "thoughtsTokenCount": thoughts,
+        "totalTokenCount": prompt + candidates + thoughts,
+    })
+}
+
+/// A Gemini `streamGenerateContent` SSE reply whose model part is one text.
+pub fn antigravity_text_reply(text: &str) -> Reply {
+    antigravity_text_reply_using(text, Some(antigravity_usage(10, 0, 3, 0)))
+}
+
+/// [`antigravity_text_reply`] carrying `usage` (`None` omits `usageMetadata`).
+/// Emitted as two SSE frames (content chunk, then terminal `finishReason` +
+/// `usageMetadata`) so `Reply::DropMidResponse` cuts mid-body before completion.
+pub fn antigravity_text_reply_using(text: &str, usage: Option<Value>) -> Reply {
+    let chunk = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{"text": text}],
+            },
+        }],
+    });
+    let mut terminal = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [],
+            },
+            "finishReason": "STOP",
+        }],
+    });
+    if let Some(usage) = usage {
+        terminal["usageMetadata"] = usage;
+    }
+    Reply::Events(vec![chunk, terminal])
+}
+
+/// A Gemini `streamGenerateContent` SSE reply carrying one `functionCall` part.
+pub fn antigravity_function_call_reply(
+    id: &str,
+    name: &str,
+    args: &Value,
+    usage: Option<Value>,
+) -> Reply {
+    let mut event = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {
+                        "id": id,
+                        "name": name,
+                        "args": args,
+                    },
+                }],
+            },
+            "finishReason": "STOP",
+        }],
+    });
+    if let Some(usage) = usage {
+        event["usageMetadata"] = usage;
+    }
+    Reply::Events(vec![event])
+}
+
+/// A Gemini Code Mode `exec` function call reply running `code`.
+pub fn antigravity_code_reply(
+    id: &str,
+    code: &str,
+    yield_time_ms: Option<u64>,
+    usage: Option<Value>,
+) -> Reply {
+    let mut args = json!({ "code": code });
+    if let Some(yield_ms) = yield_time_ms {
+        args["yield_time_ms"] = json!(yield_ms);
+    }
+    antigravity_function_call_reply(id, "exec", &args, usage)
+}
+
+/// A Gemini Code Mode `exec` call invoking `tools.run_command` in the capsule.
+pub fn antigravity_run_command_reply(
+    id: &str,
+    command: &str,
+    wait_ms: u64,
+    usage: Option<Value>,
+) -> Reply {
+    let call_args = json!({
+        "CommandLine": command,
+        "toolSummary": "Run command",
+        "WaitMsBeforeAsync": wait_ms,
+    });
+    let code = format!(
+        "const result = await tools.run_command({call_args});\ntext(JSON.stringify(result));"
+    );
+    antigravity_code_reply(id, &code, Some(wait_ms.saturating_add(20_000)), usage)
+}
+
+/// Every `functionResponse.response` payload a Gemini request body carries for
+/// function `name`, in order.
+pub fn antigravity_function_responses(request: &Value, name: &str) -> Vec<Value> {
+    request["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|content| content["parts"].as_array())
+        .flatten()
+        .filter_map(|part| part.get("functionResponse"))
+        .filter(|resp| resp["name"].as_str() == Some(name))
+        .map(|resp| resp["response"].clone())
+        .collect()
+}

@@ -94,6 +94,12 @@ use nanocode_process_contracts::{
 /// The capsule's workspace: the only working directory a harness turn names.
 pub(crate) const WORKSPACE: &str = "/work";
 
+/// The Antigravity backend's scratch app-data directory inside the capsule:
+/// large tool outputs spilled to disk by `nanocode-backend-antigravity-tools`
+/// go through `FileHost` into disposable `/tmp`, never onto host disk and
+/// never into `/work` git deltas.
+pub(crate) const ANTIGRAVITY_APP_DATA: &str = "/tmp/kata-antigravity";
+
 /// Linux's `EISDIR`: the errno the toolhost answers a `ReadFile` of a directory
 /// with (`bin/kata-toolhost/src/files.rs`).
 const EISDIR: i32 = 21;
@@ -254,6 +260,91 @@ impl Seam {
             nanocode_backend_codex::NanocodeError::InvalidRequest(error.to_string())
         })?;
         nanocode_backend_claude::install_shared_tools(PathBuf::from(WORKSPACE), handle, tools)
+    }
+
+    /// The antigravity host tools over this seam, rooted at the capsule's
+    /// `/work` with spill data under `/tmp/kata-antigravity`.
+    pub(crate) fn antigravity_tools(
+        self: &Arc<Self>,
+    ) -> Result<nanocode_backend_codex::Tools, nanocode_backend_codex::tools::ToolsBuildError> {
+        nanocode_backend_antigravity::host_tools(
+            PathBuf::from(WORKSPACE),
+            PathBuf::from(ANTIGRAVITY_APP_DATA),
+            Arc::clone(self) as Arc<dyn FileHost>,
+            Arc::new(AntigravityShellSeam(Arc::clone(self))),
+        )
+    }
+
+    /// Assemble an `AntigravityHarness` agent over this seam, with an in-memory
+    /// scratch durable session (so `Driver` writes zero host log files) and
+    /// `/work` / `/tmp/kata-antigravity` paths kept strictly inside `seam.rs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn build_antigravity_agent(
+        self: &Arc<Self>,
+        endpoint: nanocode_backend_antigravity::Endpoint,
+        sender: Arc<dyn nanocode_http::layer::Sender>,
+        retry: nanocode_backend_antigravity::RetryPolicy,
+        model: &str,
+        thinking: nanocode_backend_codex::Thinking,
+        session_id: String,
+        instructions: Option<String>,
+        tools: nanocode_backend_codex::Tools,
+    ) -> nanocode_backend_codex::Result<(
+        nanocode_backend_codex::Agent,
+        nanocode_backend_codex::events::AgentEvents,
+    )> {
+        use nanocode_agent_config::HarnessRequest;
+        use nanocode_agent_config::configuration::{
+            AgentTools, RuntimeBackend as _, RuntimeRequest, Settings,
+        };
+        use nanocode_backend_antigravity::AntigravityHarness;
+
+        let store =
+            nanocode_durability::MemoryStore::owned().map_err(nanocode_durability::agent_error)?;
+        let durable_state =
+            nanocode_durability::DurableSession::open_scratch(store, session_id.clone(), None)
+                .await
+                .map_err(nanocode_durability::agent_error)?;
+
+        let harness = AntigravityHarness::new()
+            .endpoint(endpoint)
+            .sender(sender)
+            .retry(retry)
+            .model(model)
+            .workspace(PathBuf::from(WORKSPACE))
+            .app_data(PathBuf::from(ANTIGRAVITY_APP_DATA));
+
+        let combined_instructions = match instructions {
+            Some(project) if !project.trim().is_empty() => {
+                format!("{}\n\n{project}", super::session::CAPSULE_STATEMENT)
+            }
+            _ => super::session::CAPSULE_STATEMENT.to_owned(),
+        };
+
+        let request = RuntimeRequest {
+            request: HarnessRequest {
+                model: AntigravityHarness::selection(model),
+                thinking,
+                options: nanocode_backend_codex::SpawnOptions::new().session_id(session_id),
+                parent: None,
+                host_context: None,
+                checkpoint: None,
+                durable_state: Some(durable_state),
+                spawn_factory: Arc::new(NoSubagentFactory),
+            },
+            settings: Settings {
+                instructions: Some(Arc::from(combined_instructions)),
+                tools: Some(AgentTools::Shared(tools)),
+                ..Settings::default()
+            },
+            defaults: Settings::default(),
+            workspace: Arc::from(PathBuf::from(WORKSPACE).into_boxed_path()),
+            subagents: None,
+            services: Arc::new(KataAntigravityServices {
+                seam: Arc::clone(self),
+            }),
+        };
+        harness.build(request).await
     }
 
     /// `/work/AGENTS.md` read inside the capsule: the project instructions the
@@ -651,8 +742,15 @@ const INERT: &str = "an inert host serves no call";
 /// Each backend's host tools as kata's seam registers them, rooted at the
 /// capsule's `/work`, over an [`InertHost`]: their model-facing definitions,
 /// sorted by tool name. Pure construction, no I/O.
-pub(crate) fn host_tool_definitions()
--> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
+#[allow(clippy::type_complexity)]
+pub(crate) fn host_tool_definitions() -> Result<
+    (
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    ),
+    String,
+> {
     let inert = Arc::new(InertHost);
     let codex = nanocode_backend_codex::builtin_tools::host_tools(
         PathBuf::from(WORKSPACE),
@@ -664,6 +762,13 @@ pub(crate) fn host_tool_definitions()
         PathBuf::from(WORKSPACE),
         Arc::clone(&inert) as Arc<dyn FileHost>,
         Arc::clone(&inert) as Arc<dyn ForegroundExecutor>,
+    )
+    .map_err(|error| error.to_string())?;
+    let antigravity = nanocode_backend_antigravity::host_tools(
+        PathBuf::from(WORKSPACE),
+        PathBuf::from(ANTIGRAVITY_APP_DATA),
+        Arc::clone(&inert) as Arc<dyn FileHost>,
+        Arc::clone(&inert) as Arc<dyn ShellExecutor>,
     )
     .map_err(|error| error.to_string())?;
     let definitions = |tools: &nanocode_backend_codex::Tools| {
@@ -679,7 +784,188 @@ pub(crate) fn host_tool_definitions()
         definitions.sort_by(|left, right| left.0.cmp(&right.0));
         Ok::<_, String>(definitions.into_iter().map(|(_, value)| value).collect())
     };
-    Ok((definitions(&codex)?, definitions(&claude)?))
+    Ok((
+        definitions(&codex)?,
+        definitions(&claude)?,
+        definitions(&antigravity)?,
+    ))
+}
+
+/// Refusing subagent factory for capsule-isolated Antigravity turns: kata
+/// orchestrates stages explicitly and never lets a harness spawn subagents.
+struct NoSubagentFactory;
+
+impl nanocode_backend_codex::backend::AgentFactory for NoSubagentFactory {
+    fn spawn(
+        &self,
+        _parent: nanocode_backend_codex::AgentHandle,
+        _options: nanocode_backend_codex::SpawnOptions,
+        _host_context: Option<Arc<str>>,
+    ) -> nanocode_backend_codex::backend::BackendFuture<
+        nanocode_backend_codex::Result<(
+            nanocode_backend_codex::Agent,
+            nanocode_backend_codex::events::AgentEvents,
+        )>,
+    > {
+        Box::pin(async {
+            Err(nanocode_backend_codex::NanocodeError::InvalidRequest(
+                "subagent spawning is disabled in kata capsules".to_owned(),
+            ))
+        })
+    }
+}
+
+/// Adapts [`Seam`] for `nanocode-backend-antigravity-tools`'s `run_command`,
+/// which exposes no `tty` knob to the model and hardcodes `tty = true` on its
+/// internal `ExecCommand`: clears `tty` so commands run over kata's pipe-backed
+/// toolhost while Codex's `exec_command({tty: true})` continues to refuse.
+struct AntigravityShellSeam(Arc<Seam>);
+
+impl ShellExecutor for AntigravityShellSeam {
+    fn execute<'a>(
+        &'a self,
+        mut command: ExecCommand,
+        workspace: &'a Path,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        command.tty = false;
+        ShellExecutor::execute(&*self.0, command, workspace)
+    }
+
+    fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult> {
+        self.0.write_stdin(request)
+    }
+
+    fn terminate_all(&self) -> ProcessFuture<'_, ()> {
+        self.0.terminate_all()
+    }
+}
+
+/// Routes `ProcessExecutors` back over kata's toolhost [`Seam`] (defense in
+/// depth — `AntigravityHarness` already receives `seam.antigravity_tools()`
+/// explicitly).
+struct SeamExecutors(Arc<Seam>);
+
+impl nanocode_process_contracts::ProcessExecutors for SeamExecutors {
+    fn shell(
+        &self,
+        _environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Arc<dyn ShellExecutor> {
+        Arc::new(AntigravityShellSeam(Arc::clone(&self.0)))
+    }
+
+    fn foreground(&self) -> Arc<dyn ForegroundExecutor> {
+        Arc::clone(&self.0) as Arc<dyn ForegroundExecutor>
+    }
+}
+
+/// Inert process-route store for Antigravity turns (no remote runner routes).
+struct NoProcessRoutes;
+
+impl nanocode_backend_codex::tools::attachment::ProcessRouteStore for NoProcessRoutes {
+    fn load<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _session_id: &'life1 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<serde_json::Value>,
+                        nanocode_backend_codex::tools::contract::ToolError,
+                    >,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn save<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _session_id: &'life1 str,
+        _routes: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), nanocode_backend_codex::tools::contract::ToolError>,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Minimal capsule-confined `HostServices` passed to `AntigravityHarness`.
+struct KataAntigravityServices {
+    seam: Arc<Seam>,
+}
+
+impl nanocode_agent_config::configuration::HostServices for KataAntigravityServices {
+    fn shared_tools(
+        &self,
+        _remote: bool,
+    ) -> nanocode_backend_codex::backend::BackendFuture<
+        nanocode_backend_codex::Result<Vec<Arc<dyn nanocode_backend_codex::Tool>>>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn prepare_tools(
+        &self,
+        _handle: &nanocode_backend_codex::AgentHandle,
+        tools: nanocode_backend_codex::Tools,
+        _store: Option<nanocode_durability::SharedStore>,
+    ) -> Result<nanocode_backend_codex::Tools, nanocode_backend_codex::tools::ToolsBuildError> {
+        Ok(tools)
+    }
+
+    fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {
+        Arc::new(SeamExecutors(Arc::clone(&self.seam)))
+    }
+
+    fn runner_routing(&self) -> Option<nanocode_backend_codex::tools::attachment::RunnerRouting> {
+        None
+    }
+
+    fn process_routes(
+        &self,
+        _store: nanocode_durability::SharedStore,
+    ) -> Arc<dyn nanocode_backend_codex::tools::attachment::ProcessRouteStore> {
+        Arc::new(NoProcessRoutes)
+    }
+
+    fn register<'a>(
+        &'a self,
+        _agent: &'a nanocode_backend_codex::Agent,
+        _initial: bool,
+    ) -> nanocode_backend_codex::tools::embedded::HostFuture<'a, nanocode_backend_codex::Result<()>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn unregister(&self, _session_id: &str) {}
+
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
+
+    fn close(&self) {}
+
+    fn shutdown(
+        &self,
+    ) -> nanocode_backend_codex::backend::BackendFuture<nanocode_backend_codex::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl ShellExecutor for Seam {

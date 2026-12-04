@@ -220,6 +220,10 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Wire {
     state: Mutex<State>,
+    /// Set if the wire refused an attempt because the turn's gate was closed
+    /// (used by the Antigravity sender, whose interrupted error nanocode maps
+    /// to `NanocodeError::TurnStopped`).
+    gate_refused: std::sync::atomic::AtomicBool,
 }
 
 impl Wire {
@@ -285,8 +289,8 @@ impl Wire {
 
     /// Whether the call's attempt budget is spent: when so, records the last
     /// real failure as what the call ended on and returns `true`, so the
-    /// Messages wire can end immediately without waiting for nanocode's next
-    /// post-attempt backoff sleep just to hit `Refusal::Budget`.
+    /// Messages or Antigravity wire can end immediately without waiting for
+    /// nanocode's next post-attempt backoff sleep just to hit `Refusal::Budget`.
     fn finish_on_budget(&self) -> bool {
         let mut state = self.state();
         if state.failed < ATTEMPTS {
@@ -296,6 +300,42 @@ impl Wire {
             state.ended = Some(last);
         }
         true
+    }
+
+    /// Record the last real failure as what the call ended on when the
+    /// Antigravity wire halts a retry due to `x-should-retry: false`.
+    fn finish_on_do_not_retry(&self) {
+        let mut state = self.state();
+        if let Some(last) = state.last.take() {
+            state.ended = Some(last);
+        }
+    }
+
+    /// Record that the wire refused an attempt because the turn's gate was closed.
+    fn mark_gate_refused(&self) {
+        self.gate_refused
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the wire refused an attempt because the turn's gate was closed.
+    pub(crate) fn was_gate_refused(&self) -> bool {
+        self.gate_refused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the wire ended a call due to its attempt budget or `x-should-retry: false`.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.state().ended.is_some()
+    }
+
+    /// The last classified failure recorded by the wire (used by the
+    /// Antigravity backend, whose crate-private `ModelFailure` does not expose
+    /// its HTTP status to downcasting).
+    pub(crate) fn last_classified(&self) -> Option<(ProviderFailureClass, String)> {
+        let state = self.state();
+        match state.last.as_ref() {
+            Some(Failure::Classified(Some(classified), _)) => Some(classified.clone()),
+            _ => None,
+        }
     }
 
     /// Whether the call's last failed attempt is its last: its budget is spent,
@@ -936,6 +976,406 @@ impl Sse {
             cache_read: count("cache_read_input_tokens"),
             cache_write: count("cache_creation_input_tokens"),
         })
+    }
+}
+
+// ── Antigravity / Gemini ─────────────────────────────────────────────────────
+
+/// kata's HTTP sender for the `nanocode_antigravity` backend: enforces the
+/// issuance watermark (`TurnGate`), attempt budget (`ATTEMPTS`),
+/// `x-should-retry: false` refusal, error classification, and SSE token
+/// metering across Gemini API, Vertex AI, Vertex Express, Antigravity
+/// subscription, Google AI Plan, and Antigravity gateways.
+pub(crate) struct AntigravityWireSender {
+    pub(crate) inner: Arc<dyn nanocode_http::layer::Sender>,
+    pub(crate) gate: Arc<TurnGate>,
+    pub(crate) wire: Arc<Wire>,
+}
+
+impl nanocode_http::layer::Sender for AntigravityWireSender {
+    fn send(
+        &self,
+        mut request: layer::Request,
+    ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
+        let inner = Arc::clone(&self.inner);
+        let gate = Arc::clone(&self.gate);
+        let wire = Arc::clone(&self.wire);
+        Box::pin(async move {
+            let admitted = gate
+                .mark_while_open(IssuanceFrame::ModelToken)
+                .is_some_and(|marked| {
+                    matches!(act_on_marked_frame(&marked), IssuanceFrame::ModelToken)
+                });
+            if !admitted {
+                wire.mark_gate_refused();
+                return Err(layer::Error::new(TurnStopped.to_string())
+                    .interrupted(true)
+                    .unsent(true));
+            }
+            if request.body.as_bytes().is_none() {
+                let collected = request
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|err| err.unsent(true))?;
+                request.body = collected.into();
+            }
+            let key = {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(request.url.as_bytes());
+                hasher.update(&[0]);
+                if let Some(bytes) = request.body.as_bytes() {
+                    hasher.update(bytes.as_ref());
+                }
+                hasher.finalize().to_hex().to_string()
+            };
+            if let Err(refusal) = wire.admit(&key) {
+                return Err(layer::Error::new(refusal.message())
+                    .interrupted(true)
+                    .unsent(true));
+            }
+            match inner.send(request).await {
+                Err(error) => {
+                    let charge = if error.is_unsent() {
+                        Charge::Nothing
+                    } else {
+                        Charge::Unknown
+                    };
+                    let account = format!("Gemini transport error: {}", error.detail());
+                    let class = (!error.is_interrupted())
+                        .then(|| (ProviderFailureClass::Transient, account.clone()));
+                    wire.failed(Failure::Classified(class, account), charge, None);
+                    if wire.finish_on_budget() {
+                        return Err(layer::Error::new(Refusal::Budget.message())
+                            .interrupted(true)
+                            .unsent(true));
+                    }
+                    Err(error)
+                }
+                Ok(response) if (200..=299).contains(&response.status.as_u16()) => {
+                    let (status, headers, body, events) = response.into_parts();
+                    let body = AntigravityStream {
+                        body,
+                        sse: AntigravitySse::default(),
+                        wire,
+                        ended: false,
+                    };
+                    Ok(with_events(
+                        layer::Response::new(status, headers, Box::pin(body)),
+                        events,
+                    ))
+                }
+                Ok(response) => antigravity_error_answer(&wire, key, response).await,
+            }
+        })
+    }
+}
+
+/// Read a non-2xx Antigravity / Gemini HTTP error answer whole, classify it
+/// into `Wire` (enforcing `x-should-retry: false` and `ATTEMPTS`), and hand
+/// the buffered response back to `nanocode-backend-antigravity-client`.
+async fn antigravity_error_answer(
+    wire: &Wire,
+    key: Key,
+    response: layer::Response,
+) -> Result<layer::Response, layer::Error> {
+    use nanocode_sync::StreamExt as _;
+    let (status, mut headers, mut body, events) = response.into_parts();
+    let mut bytes = Vec::new();
+    let mut cut = None;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend(chunk),
+            Err(error) => {
+                cut = Some(error);
+                break;
+            }
+        }
+    }
+    let code = status.as_u16();
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    let should_retry = layer::retry::should_retry(&headers);
+    let client_status_err = nanocode_backend_antigravity::ClientError::Status {
+        status: code,
+        body: body_text.clone(),
+        hint: None,
+    };
+    let client_would_retry = client_status_err.retryable();
+    let account = antigravity_error_account(code, &body_text);
+    let (class, charge) = if let Some(error) = &cut {
+        let msg = format!("Gemini transport error: {}", error.detail());
+        (
+            Some((ProviderFailureClass::Transient, msg)),
+            Charge::Unknown,
+        )
+    } else {
+        let charge = if (400..=499).contains(&code) {
+            Charge::Nothing
+        } else {
+            Charge::Unknown
+        };
+        let class = if should_retry != Some(false) && client_would_retry {
+            Some((ProviderFailureClass::Transient, account.clone()))
+        } else if (400..=499).contains(&code) {
+            Some((ProviderFailureClass::Refused, account.clone()))
+        } else {
+            None
+        };
+        (class, charge)
+    };
+    let refused = matches!(class, Some((ProviderFailureClass::Refused, _)));
+    let do_not_retry = should_retry == Some(false) || refused;
+    wire.failed(
+        Failure::Classified(class, account),
+        charge,
+        do_not_retry.then_some(key),
+    );
+    if wire.finish_on_budget() {
+        return Err(layer::Error::new(Refusal::Budget.message())
+            .interrupted(true)
+            .unsent(true));
+    }
+    if should_retry == Some(false) && client_would_retry {
+        wire.finish_on_do_not_retry();
+        return Err(layer::Error::new(Refusal::DoNotRetry.message())
+            .interrupted(true)
+            .unsent(true));
+    }
+    let stated = headers.contains_key("retry-after") || headers.contains_key("retry-after-ms");
+    let cap = wire.wait_cap();
+    if stated && layer::retry::retry_after(&headers).is_none_or(|wait| wait > cap) {
+        headers.remove("retry-after");
+        headers.remove("retry-after-ms");
+    }
+    Ok(with_events(
+        layer::Response::new(
+            status,
+            headers,
+            Box::pin(Buffered {
+                bytes: Some(bytes),
+                cut,
+            }),
+        ),
+        events,
+    ))
+}
+
+fn antigravity_error_account(code: u16, body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        let error = value.get("error").unwrap_or(&value);
+        let kind = error
+            .get("type")
+            .or_else(|| error.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        match (kind, message) {
+            (Some(kind), Some(message)) => return format!("HTTP {code} {kind}: {message}"),
+            (None, Some(message)) => return format!("HTTP {code}: {message}"),
+            (Some(kind), None) => return format!("HTTP {code} {kind}"),
+            (None, None) => {}
+        }
+    }
+    format!("HTTP {code}: {}", body.trim())
+}
+
+/// An Antigravity / Gemini SSE response stream metered on the wire.
+struct AntigravityStream {
+    body: layer::Body,
+    sse: AntigravitySse,
+    wire: Arc<Wire>,
+    ended: bool,
+}
+
+impl AntigravityStream {
+    fn end(&mut self, cut: Option<&layer::Error>) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        if cut.is_none() && self.sse.finished && self.sse.stream_error.is_none() {
+            self.wire.completed(self.sse.usage);
+            return;
+        }
+        let account = match (cut, self.sse.stream_error.take()) {
+            (_, Some(err)) => format!("Gemini stream error: {err}"),
+            (Some(err), None) => format!("Gemini transport error: {}", err.detail()),
+            (None, None) => "Gemini SSE stream ended without a finish reason".to_owned(),
+        };
+        let class = cut
+            .is_none_or(|err| !err.is_interrupted())
+            .then(|| (ProviderFailureClass::Transient, account.clone()));
+        self.wire
+            .failed(Failure::Classified(class, account), Charge::Unknown, None);
+    }
+}
+
+impl nanocode_sync::Stream for AntigravityStream {
+    type Item = Result<Vec<u8>, layer::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match nanocode_sync::Stream::poll_next(this.body.as_mut(), context) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.sse.feed(&chunk);
+                if this.sse.interaction_completed {
+                    this.end(None);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.end(Some(&error));
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.sse.finish();
+                this.end(None);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AntigravityStream {
+    fn drop(&mut self) {
+        self.end(None);
+    }
+}
+
+/// Usage and completion state read off an Antigravity / Gemini / Google AI Plan
+/// SSE stream (`data:` lines).
+#[derive(Default)]
+struct AntigravitySse {
+    pending: Vec<u8>,
+    usage: Option<TokenUsage>,
+    finished: bool,
+    interaction_completed: bool,
+    stream_error: Option<String>,
+}
+
+impl AntigravitySse {
+    fn feed(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
+                self.event(data.trim_start());
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
+                self.event(data.trim_start());
+            }
+        }
+    }
+
+    fn event(&mut self, data: &str) {
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+        // Google AI Plan Interactions API SSE events.
+        if let Some(event_type) = event.get("event_type").and_then(serde_json::Value::as_str) {
+            match event_type {
+                "interaction.completed" => {
+                    let interaction = event.get("interaction").unwrap_or(&serde_json::Value::Null);
+                    let status = interaction
+                        .get("status")
+                        .and_then(serde_json::Value::as_str);
+                    if status == Some("failed") {
+                        self.stream_error = Some(
+                            interaction
+                                .get("errors")
+                                .map_or_else(String::new, ToString::to_string),
+                        );
+                        return;
+                    }
+                    if let Some(usage) = interaction
+                        .get("usage")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        let count = |k: &str| {
+                            usage
+                                .get(k)
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0)
+                        };
+                        let prompt = count("total_input_tokens");
+                        let cached = count("total_cached_tokens");
+                        let output = count("total_output_tokens")
+                            .saturating_add(count("total_thought_tokens"));
+                        self.usage = Some(TokenUsage {
+                            input: prompt.saturating_sub(cached),
+                            output,
+                            cache_read: cached,
+                            cache_write: 0,
+                        });
+                    }
+                    self.finished = true;
+                    self.interaction_completed = true;
+                }
+                "error" => {
+                    self.stream_error = Some(
+                        event
+                            .get("error")
+                            .map_or_else(String::new, ToString::to_string),
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+        // Standard Gemini API / Vertex / Gateway or Antigravity Subscription
+        // wrapper (`{"response": {...}}`).
+        let payload = event
+            .get("response")
+            .filter(|v| v.is_object())
+            .unwrap_or(&event);
+        if let Some(usage) = payload
+            .get("usageMetadata")
+            .and_then(serde_json::Value::as_object)
+        {
+            let count = |k: &str| {
+                usage
+                    .get(k)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let prompt = count("promptTokenCount");
+            let cached = count("cachedContentTokenCount");
+            let output = count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount"));
+            self.usage = Some(TokenUsage {
+                input: prompt.saturating_sub(cached),
+                output,
+                cache_read: cached,
+                cache_write: 0,
+            });
+        }
+        if payload
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|candidates| {
+                candidates.iter().any(|candidate| {
+                    candidate
+                        .get("finishReason")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                })
+            })
+        {
+            self.finished = true;
+        }
     }
 }
 

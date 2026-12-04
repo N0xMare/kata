@@ -268,14 +268,17 @@ commonware-conformance  = { git = "https://github.com/commonwarexyz/monorepo", r
 # crates.io crates (serde, serde_json, rustls and others) with copies of its own;
 # a `[patch]` binds only the workspace that declares it, so kata builds nanocode
 # against the crates.io releases its lock names.
-# `just nanocode-bump <rev>` moves these five revs, `NANOCODE_REV`, the lock, the
-# vendored engine below and the flake hash together
+# `just nanocode-bump <rev>` moves these direct pins, `NANOCODE_REV`, the lock,
+# the vendored engine below and the flake hash together
 # (docs/development/nanocode.md).
-nanocode-backend-codex     = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
-nanocode-backend-claude    = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
-nanocode-process-contracts = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
-nanocode-sync              = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
-nanocode-http              = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-backend-codex       = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-backend-claude      = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-backend-antigravity = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-agent-config        = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-durability          = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-process-contracts   = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-sync                = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
+nanocode-http                = { git = "https://github.com/nanocodexyz/nanocode", rev = "1c6b2cec969b2d224c32d494643df40d7326c22b" }
 # The vendored engine itself, for `crates/code-mode-host`, which fills its
 # worker seam, and `crates/agent-nanocode`, which installs nanocode's platform
 # through it (the `[patch]` below routes nanocode's own dependents to it).

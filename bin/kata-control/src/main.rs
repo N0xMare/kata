@@ -621,7 +621,23 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         };
         let protocol = match turn.adapter {
             AdapterKind::NanocodeAnthropic => ModelProtocol::AnthropicMessages,
-            AdapterKind::NanocodeOpenai => ModelProtocol::OpenAiResponses,
+            AdapterKind::NanocodeOpenai => {
+                if turn
+                    .provider
+                    .as_deref()
+                    .is_some_and(kata_types::agent::AgentProviderConfig::uses_chat_completions)
+                {
+                    ModelProtocol::OpenAiChatCompletions
+                } else {
+                    ModelProtocol::OpenAiResponses
+                }
+            }
+            AdapterKind::NanocodeAntigravity => {
+                return Err(
+                    "Model Gateway does not yet proxy `nanocode_antigravity`; configure local worker credentials"
+                        .to_owned(),
+                );
+            }
         };
         let login_mode = match turn.credential.as_ref().map(|c| c.mode) {
             Some(CredentialMode::Subscription) => LoginMode::ChatGptOAuth,

@@ -1,5 +1,6 @@
-//! The nanocode adapter: kata's `AgentAdapter` for the two harness kinds,
-//! [`AdapterKind::NanocodeOpenai`] and [`AdapterKind::NanocodeAnthropic`].
+//! The nanocode adapter: kata's `AgentAdapter` for all three harness kinds:
+//! [`AdapterKind::NanocodeOpenai`], [`AdapterKind::NanocodeAnthropic`], and
+//! [`AdapterKind::NanocodeAntigravity`].
 //!
 //! # Where everything runs
 //!
@@ -64,7 +65,7 @@ mod wire;
 
 pub use session::NanocodeSession;
 
-pub(crate) use seam::{WORKSPACE, host_tool_definitions};
+pub(crate) use seam::{ANTIGRAVITY_APP_DATA, WORKSPACE, host_tool_definitions};
 #[cfg(test)]
 pub(crate) use session::BYPASS_STEERS;
 pub(crate) use session::{
@@ -174,6 +175,13 @@ pub enum HarnessAuth {
     AnthropicApiKey(String),
     /// nanocode's Claude subscription auth (OAuth refreshable token source).
     AnthropicSubscription(Arc<dyn nanocode_backend_claude::ClaudeAuthProvider>),
+    /// A Google API key, Vertex AI OAuth access token, Vertex Express key, or
+    /// Antigravity gateway bearer token.
+    GoogleApiKey(String),
+    /// nanocode's Antigravity subscription auth (Google OAuth refreshable token source).
+    GoogleAntigravity(nanocode_backend_antigravity::SubscriptionAuth),
+    /// nanocode's Google AI Plan auth (Google OAuth + DPoP refreshable token source).
+    GoogleAiPlan(nanocode_backend_antigravity::PlanAuth),
     /// Credential-free remote Model Gateway (Linux `kata-gateway` or `cloudflare/gateway/`).
     Gateway(Box<GatewayAuthConfig>),
 }
@@ -194,6 +202,7 @@ impl HarnessAuth {
                 Self::OpenAi(nanocode_backend_codex::client::OpenAiAuth::api_key(key))
             }
             AdapterKind::NanocodeAnthropic => Self::AnthropicApiKey(key),
+            AdapterKind::NanocodeAntigravity => Self::GoogleApiKey(key),
         }
     }
 
@@ -218,6 +227,9 @@ impl std::fmt::Debug for HarnessAuth {
             Self::OpenAi(_) => "HarnessAuth::OpenAi(<redacted>)",
             Self::AnthropicApiKey(_) => "HarnessAuth::AnthropicApiKey(<redacted>)",
             Self::AnthropicSubscription(_) => "HarnessAuth::AnthropicSubscription(<redacted>)",
+            Self::GoogleApiKey(_) => "HarnessAuth::GoogleApiKey(<redacted>)",
+            Self::GoogleAntigravity(_) => "HarnessAuth::GoogleAntigravity(<redacted>)",
+            Self::GoogleAiPlan(_) => "HarnessAuth::GoogleAiPlan(<redacted>)",
             Self::Gateway(_) => "HarnessAuth::Gateway(<redacted>)",
         })
     }
@@ -265,6 +277,15 @@ impl NanocodeAdapter {
     pub fn anthropic() -> Self {
         Self {
             kind: AdapterKind::NanocodeAnthropic,
+            endpoint: Endpoint::default(),
+        }
+    }
+
+    /// The Google Gemini / Vertex AI / Antigravity kind.
+    #[must_use]
+    pub fn antigravity() -> Self {
+        Self {
+            kind: AdapterKind::NanocodeAntigravity,
             endpoint: Endpoint::default(),
         }
     }
@@ -344,6 +365,10 @@ mod tests {
             (
                 HarnessAuth::api_key(AdapterKind::NanocodeAnthropic, key.to_owned()),
                 "HarnessAuth::AnthropicApiKey(<redacted>)",
+            ),
+            (
+                HarnessAuth::api_key(AdapterKind::NanocodeAntigravity, key.to_owned()),
+                "HarnessAuth::GoogleApiKey(<redacted>)",
             ),
             (
                 HarnessAuth::gateway(super::GatewayAuthConfig {

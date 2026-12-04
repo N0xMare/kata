@@ -402,6 +402,20 @@ fn agent_turn_spec(
             problem.describe(),
         ))
     })?;
+    let credential = capsule_credential(stage, &config, adapter)?;
+    let provider = config.capsule_provider().cloned();
+    if let Some(provider_cfg) = provider.as_ref()
+        && let Err(detail) = provider_cfg.validate_for(adapter, credential.as_ref().map(|c| c.mode))
+    {
+        return Err(refused(&format!(
+            "provider_config_invalid: stage {} selects agent `{label}`, whose `[agents.{label}] provider` is invalid: {detail}",
+            stage.stage_id.0
+        )));
+    }
+    let carries_schema = adapter.carries_strict_output_schema()
+        && !provider
+            .as_ref()
+            .is_some_and(kata_types::agent::AgentProviderConfig::uses_chat_completions);
     Ok(kata_types::execution_contract::AgentTurnSpec {
         adapter,
         model: stage
@@ -410,9 +424,10 @@ fn agent_turn_spec(
             .clone()
             .or_else(|| config.capsule_model().map(SmolStr::new)),
         reasoning_effort: config.capsule_reasoning_effort().map(SmolStr::new),
-        output_schema: strict_output_schema(stage, adapter),
+        output_schema: strict_output_schema(stage, adapter, carries_schema),
         prompt,
-        credential: capsule_credential(stage, &config, adapter)?,
+        credential,
+        provider: provider.map(Box::new),
         env: config
             .capsule_env()
             .iter()
@@ -424,19 +439,20 @@ fn agent_turn_spec(
 /// The strict structured-output schema an agent turn sends its vendor: the
 /// stage's `produces=` contract (`policies.output_schema`, the schema the
 /// runner validates the answer against) rendered by
-/// [`kata_types::strict_output_schema::strict_output_schema`], for a kind whose
-/// protocol [carries one](kata_types::agent::AdapterKind::carries_strict_output_schema).
+/// [`kata_types::strict_output_schema::strict_output_schema`], for a turn whose
+/// protocol carries one.
 ///
 /// `None` — no schema sent, the prompt path alone — for a stage with no
 /// `produces=` (a flat `outputs` table names free-form type tags, not a
-/// schema), for a kind with no channel, and for a contract with no strict
+/// schema), for a turn with no channel, and for a contract with no strict
 /// rendering ([`kata_types::strict_output_schema::NotStrict`], logged with its
 /// reason). Never a partial schema.
 fn strict_output_schema(
     stage: &ExecutionProgramStage,
     adapter: kata_types::agent::AdapterKind,
+    carries_schema: bool,
 ) -> Option<serde_json::Value> {
-    if !adapter.carries_strict_output_schema() {
+    if !carries_schema {
         return None;
     }
     let contract = stage.policies.output_schema.as_ref()?;
@@ -750,6 +766,7 @@ mod tests {
                     model: Some("claude-sonnet-5-5".to_owned()),
                     reasoning_effort: None,
                     adapter: Some("nanocode_anthropic".to_owned()),
+                    provider: None,
                     credential: Some(kata_types::config::AgentCredentialDecl {
                         mode: mode.to_owned(),
                         source: "kata_login".to_owned(),

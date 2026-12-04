@@ -940,8 +940,9 @@ fn adapter_kind_labels_round_trip_and_do_not_alias_backend_labels() {
     assert_eq!(AdapterKind::from_label(""), None);
     assert_eq!(
         AdapterKind::ALL.len(),
-        2,
-        "ADR-0001 admits one agent contract, the embedded nanocode harness, as two kinds, one \
-         per model provider; a contract outside the ADR needs an ADR, not a variant"
+        3,
+        "ADR-0001 admits one agent contract, the embedded nanocode harness, as three kinds, one \
+         per nanocode model backend (OpenAI/Codex, Anthropic/Claude, Google/Antigravity); a \
+         contract outside the ADR needs an ADR, not a variant"
     );
 }

@@ -119,6 +119,7 @@ fn toolhost_capsule(kind: AdapterKind) -> Capsule {
         ],
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: kind,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,

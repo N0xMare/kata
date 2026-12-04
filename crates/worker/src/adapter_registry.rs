@@ -31,6 +31,7 @@ pub fn production() -> StaticAgentAdapterRegistry {
     StaticAgentAdapterRegistry::new([
         Arc::new(harness(NanocodeAdapter::openai())) as Arc<dyn AgentAdapter>,
         Arc::new(harness(NanocodeAdapter::anthropic())),
+        Arc::new(harness(NanocodeAdapter::antigravity())),
     ])
 }
 
@@ -56,6 +57,7 @@ fn harness(adapter: NanocodeAdapter) -> NanocodeAdapter {
     let var = match kind {
         kata_types::agent::AdapterKind::NanocodeAnthropic => "KATA_TEST_NANOCODE_ANTHROPIC_URL",
         kata_types::agent::AdapterKind::NanocodeOpenai => "KATA_TEST_NANOCODE_OPENAI_URL",
+        kata_types::agent::AdapterKind::NanocodeAntigravity => "KATA_TEST_NANOCODE_ANTIGRAVITY_URL",
     };
     let Some(url) = std::env::var_os(var).and_then(|url| url.into_string().ok()) else {
         return adapter;

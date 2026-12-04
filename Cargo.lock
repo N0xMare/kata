@@ -1663,7 +1663,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3275,7 +3275,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3329,7 +3329,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3543,9 +3543,12 @@ dependencies = [
  "kata-gateway-contract",
  "kata-toolhost-protocol",
  "kata-types",
+ "nanocode-agent-config",
+ "nanocode-backend-antigravity",
  "nanocode-backend-claude",
  "nanocode-backend-codex",
  "nanocode-code-mode-engine",
+ "nanocode-durability",
  "nanocode-http",
  "nanocode-process-contracts",
  "nanocode-sync",
@@ -4711,6 +4714,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-backend-antigravity"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
+dependencies = [
+ "nanocode-agent-config",
+ "nanocode-agent-core",
+ "nanocode-backend-antigravity-client",
+ "nanocode-backend-antigravity-tools",
+ "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-antigravity-client"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
+dependencies = [
+ "nanocode-bytes",
+ "nanocode-digest",
+ "nanocode-google-auth",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tempo",
+ "nanocode-tls",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-backend-antigravity-tools"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
+dependencies = [
+ "nanocode-platform",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-backend-claude"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
@@ -4983,6 +5042,21 @@ version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
 
 [[package]]
+name = "nanocode-google-auth"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
+dependencies = [
+ "graviola",
+ "nanocode-digest",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-url",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-hedge"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
@@ -5152,6 +5226,11 @@ source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d4
 dependencies = [
  "djs-libm",
 ]
+
+[[package]]
+name = "nanocode-tempo"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=1c6b2cec969b2d224c32d494643df40d7326c22b#1c6b2cec969b2d224c32d494643df40d7326c22b"
 
 [[package]]
 name = "nanocode-tls"
@@ -5421,7 +5500,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6552,7 +6631,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6608,7 +6687,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7354,7 +7433,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8207,7 +8286,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

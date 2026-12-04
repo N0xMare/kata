@@ -1014,6 +1014,7 @@ async fn an_adapter_the_worker_has_no_driver_for_refuses_by_name_before_the_cont
         CapsuleProcess::Agent(AgentTurnSpec {
             // A qualified kind, served by a registry that carries no adapter.
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: Some("vendor/small".into()),
             reasoning_effort: None,
             output_schema: None,
@@ -1086,7 +1087,7 @@ const FIXTURE_KEY_VAR: &str = "NANOCODE_FIXTURE_KEY";
 /// (the worker refuses `adapter_unavailable` before the launch).
 #[tokio::test]
 async fn a_nanocode_capsule_reaches_its_interactive_launch_through_the_production_worker() {
-    for adapter in [AdapterKind::NanocodeOpenai, AdapterKind::NanocodeAnthropic] {
+    for adapter in AdapterKind::ALL {
         let rig = rig();
         let tree = empty_tree(&rig);
         let manifest = manifest_with("worker-context-fixture", PRESENT);
@@ -1098,6 +1099,7 @@ async fn a_nanocode_capsule_reaches_its_interactive_launch_through_the_productio
             tree,
             CapsuleProcess::Agent(AgentTurnSpec {
                 adapter,
+                provider: None,
                 model: Some("vendor/small".into()),
                 reasoning_effort: None,
                 output_schema: None,

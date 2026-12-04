@@ -1082,6 +1082,7 @@ pub(crate) fn reference_toolhost_config() -> KataResult<String> {
     render_reference(
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: kata_types::agent::AdapterKind::NanocodeOpenai,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,

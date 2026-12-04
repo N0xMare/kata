@@ -373,6 +373,7 @@ async fn a_nanocode_offline_agent_capsule_is_offline_on_every_face() {
             model: Some("gpt-6-luna".to_owned()),
             reasoning_effort: Some("medium".to_owned()),
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "subscription".to_owned(),
                 source: "kata_login".to_owned(),

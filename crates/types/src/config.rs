@@ -950,6 +950,12 @@ pub enum AgentBackendConfig {
         /// credential its block declares and nothing else.
         #[serde(default)]
         credential: Option<AgentCredentialDecl>,
+        /// Optional non-secret upstream provider/gateway routing
+        /// (`[agents.<label>] provider = { kind = "openrouter" | "vercel" |
+        /// "cloudflare" | "cloudflare_gateway" | "opencode_go" |
+        /// "custom_endpoint" | "vertex" | "vertex_express" | "google_ai_plan", ... }`).
+        #[serde(default)]
+        provider: Option<Box<crate::agent::AgentProviderConfig>>,
         /// The NON-SECRET environment the capsule's tool processes run under,
         /// e.g. `env = { TERM = "dumb" }` — identity-hashed on the capsule, so
         /// a node's env is part of WHAT the stage is, not where it runs.
@@ -1007,6 +1013,16 @@ impl AgentBackendConfig {
     pub const fn capsule_credential(&self) -> Option<&AgentCredentialDecl> {
         match self {
             Self::Harness { credential, .. } => credential.as_ref(),
+            Self::Shell { .. } => None,
+        }
+    }
+
+    /// The declared upstream provider/gateway routing (`[agents.<name>] provider`),
+    /// or `None` for the adapter's direct default provider endpoint.
+    #[must_use]
+    pub fn capsule_provider(&self) -> Option<&crate::agent::AgentProviderConfig> {
+        match self {
+            Self::Harness { provider, .. } => provider.as_deref(),
             Self::Shell { .. } => None,
         }
     }
@@ -1162,6 +1178,7 @@ struct AgentEntryText {
     reasoning_effort: Option<String>,
     adapter: Option<String>,
     credential: Option<AgentCredentialDecl>,
+    provider: Option<Box<crate::agent::AgentProviderConfig>>,
     env: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -1195,7 +1212,14 @@ impl<'de> serde::de::Visitor<'de> for AgentEntrySeed<'_> {
         mut map: A,
     ) -> Result<AgentEntryText, A::Error> {
         use serde::de::Error as _;
-        const FIELDS: &[&str] = &["model", "reasoning_effort", "adapter", "credential", "env"];
+        const FIELDS: &[&str] = &[
+            "model",
+            "reasoning_effort",
+            "adapter",
+            "credential",
+            "provider",
+            "env",
+        ];
         let mut entry = AgentEntryText::default();
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
@@ -1211,6 +1235,7 @@ impl<'de> serde::de::Visitor<'de> for AgentEntrySeed<'_> {
                 "reasoning_effort" => entry.reasoning_effort = map.next_value()?,
                 "adapter" => entry.adapter = map.next_value()?,
                 "credential" => entry.credential = map.next_value()?,
+                "provider" => entry.provider = map.next_value()?,
                 "env" => entry.env = map.next_value()?,
                 other => return Err(A::Error::unknown_field(other, FIELDS)),
             }
@@ -1291,6 +1316,7 @@ fn agent_backend<E: serde::de::Error>(
         reasoning_effort,
         adapter,
         credential,
+        provider,
         env,
     } = entry;
     if carries_type {
@@ -1307,6 +1333,7 @@ fn agent_backend<E: serde::de::Error>(
             reasoning_effort,
             adapter,
             credential,
+            provider,
             env: env.unwrap_or_default(),
         });
     }
@@ -2303,6 +2330,12 @@ pub fn agent_backend_knob_registry() -> &'static [(&'static str, KnobStatus)] {
             "adapter",
             Consumed(
                 "oci CHECK adapter_unqualified/adapter_undeclared + capsule_assembly AgentTurnSpec.adapter",
+            ),
+        ),
+        (
+            "provider",
+            Consumed(
+                "oci CHECK provider_config_invalid + capsule_assembly AgentTurnSpec.provider + NanocodeSession upstream routing",
             ),
         ),
         (

@@ -291,6 +291,7 @@ impl DeploymentFacts {
                     model,
                     reasoning_effort,
                     adapter,
+                    provider,
                     credential,
                     env,
                 } => {
@@ -302,6 +303,10 @@ impl DeploymentFacts {
                         reasoning_effort.as_deref(),
                     );
                     hash_opt_str(&mut h, "agent.adapter", adapter.as_deref());
+                    if let Some(provider) = provider {
+                        let encoded = serde_json::to_vec(provider).unwrap_or_default();
+                        hash_field(&mut h, "agent.provider", &encoded);
+                    }
                     match credential {
                         Some(cred) => {
                             hash_field(&mut h, "agent.credential.present", &[1]);
@@ -491,6 +496,7 @@ mod tests {
                     model: Some("claude-sonnet-4-6".to_string()),
                     reasoning_effort: Some("medium".to_string()),
                     adapter: Some("nanocode_anthropic".to_string()),
+                    provider: None,
                     credential: Some(AgentCredentialDecl {
                         mode: "api_key".to_string(),
                         source: "env:ANTHROPIC_API_KEY".to_string(),

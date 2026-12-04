@@ -348,6 +348,7 @@ fn agent_capsule_budgeted(
         vec![mapping("/work"), mapping("/out"), mapping("/tmp")],
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter,
+            provider: None,
             model,
             reasoning_effort: None,
             output_schema: None,
@@ -941,13 +942,7 @@ async fn an_env_key_reaches_a_nanocode_provider_and_never_its_capsule() {
 #[tokio::test]
 async fn a_nanocode_env_key_no_header_can_carry_is_refused_before_the_container() {
     const VALUE: &str = "kata-fixture-key-exported-with-its-newline\n";
-    for (index, kind) in [
-        kata_types::agent::AdapterKind::NanocodeOpenai,
-        kata_types::agent::AdapterKind::NanocodeAnthropic,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, kind) in kata_types::agent::AdapterKind::ALL.into_iter().enumerate() {
         let rig = rig();
         let credentials = kata_worker::agent_credential::AgentCredentialSource::for_test(
             std::collections::BTreeMap::from([("KATA_FIXTURE_TOKEN".to_owned(), VALUE.to_owned())]),
@@ -964,6 +959,12 @@ async fn a_nanocode_env_key_no_header_can_carry_is_refused_before_the_container(
                 Some("/messages"),
                 kata_agent_nanocode::NanocodeAdapter::anthropic(),
                 "claude-sonnet-5-5",
+            ),
+            kata_types::agent::AdapterKind::NanocodeAntigravity => (
+                mock_provider::antigravity_text_reply("done"),
+                None,
+                kata_agent_nanocode::NanocodeAdapter::antigravity(),
+                "gemini-2.5-flash",
             ),
         };
         let mock = mock_provider::MockProvider::start(vec![reply]).await;
@@ -1101,6 +1102,9 @@ async fn nanocode_cells_through_the_worker(
             .map(|(cell, source)| mock_provider::claude_code_reply(&format!("r{cell}"), source))
             .chain([mock_provider::claude_text_reply("DONE")])
             .collect(),
+        kata_types::agent::AdapterKind::NanocodeAntigravity => {
+            unreachable!("Antigravity uses pinned host tools directly, not Code Mode cells")
+        }
     };
     let mock = mock_provider::MockProvider::start(script).await;
     let evidence = nanocode_turn_through_the_worker(kind, &mock).await;
@@ -1129,10 +1133,15 @@ async fn nanocode_turn_through_the_worker(
             kata_agent_nanocode::NanocodeAdapter::anthropic(),
             "claude-sonnet-4-6",
         ),
+        kata_types::agent::AdapterKind::NanocodeAntigravity => (
+            kata_agent_nanocode::NanocodeAdapter::antigravity(),
+            "gemini-2.5-flash",
+        ),
     };
     let url = match kind {
         kata_types::agent::AdapterKind::NanocodeAnthropic => format!("{}/messages", mock.url),
-        kata_types::agent::AdapterKind::NanocodeOpenai => mock.url.clone(),
+        kata_types::agent::AdapterKind::NanocodeOpenai
+        | kata_types::agent::AdapterKind::NanocodeAntigravity => mock.url.clone(),
     };
 
     let (tree, tree_ref) = empty_tree(&rig);
@@ -1382,6 +1391,9 @@ fn told_for_cell(
         kata_types::agent::AdapterKind::NanocodeAnthropic => {
             mock_provider::tool_result_texts(request, &format!("toolu_r{cell}")).unwrap_or_default()
         }
+        kata_types::agent::AdapterKind::NanocodeAntigravity => {
+            unreachable!("Antigravity does not run Code Mode cells")
+        }
     }
 }
 
@@ -1521,6 +1533,9 @@ fn cells_ending_their_interpreter(
             mock_provider::claude_code_reply("r6", RAN),
             mock_provider::claude_text_reply("DONE"),
         ],
+        kata_types::agent::AdapterKind::NanocodeAntigravity => {
+            unreachable!("Antigravity does not run Code Mode interpreter cells")
+        }
     }
 }
 

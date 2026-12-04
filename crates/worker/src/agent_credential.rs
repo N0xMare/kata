@@ -265,7 +265,12 @@ pub fn resolve_agent_credential(
                 lifted: vec![value.to_owned()],
             })
         }
-        CredentialSource::KataLogin => resolve_kata_login(turn.adapter, reference.mode, source),
+        CredentialSource::KataLogin => resolve_kata_login(
+            turn.adapter,
+            reference.mode,
+            turn.provider.as_deref(),
+            source,
+        ),
     }
 }
 
@@ -327,6 +332,7 @@ fn env_api_key<'a>(
 fn resolve_kata_login(
     adapter: kata_types::agent::AdapterKind,
     mode: CredentialMode,
+    provider: Option<&kata_types::agent::AgentProviderConfig>,
     source: &AgentCredentialSource,
 ) -> Result<ResolvedAgentCredential, KataError> {
     let logins_dir = match &source.logins_dir {
@@ -350,16 +356,21 @@ fn resolve_kata_login(
             )));
         }
     };
-    let loaded =
-        kata_agent_nanocode::credential::load(logins_dir, adapter, mode, &source.login_issuer)
-            .map_err(|error| {
-                KataError::Validation(format!(
-                    "{refusal}: `credential.source = \"kata_login\"` for adapter `{adapter}`: \
-                     {error}",
-                    refusal = error.refusal(),
-                    adapter = adapter.as_label(),
-                ))
-            })?;
+    let loaded = kata_agent_nanocode::credential::load_for_provider(
+        logins_dir,
+        adapter,
+        mode,
+        provider,
+        &source.login_issuer,
+    )
+    .map_err(|error| {
+        KataError::Validation(format!(
+            "{refusal}: `credential.source = \"kata_login\"` for adapter `{adapter}`: \
+             {error}",
+            refusal = error.refusal(),
+            adapter = adapter.as_label(),
+        ))
+    })?;
     Ok(ResolvedAgentCredential {
         turn_credential: Some(kata_types::agent::HarnessCredential::new(loaded.auth)),
         lifted: loaded.scrub,
@@ -404,6 +415,7 @@ mod tests {
     fn turn(adapter: AdapterKind, mode: CredentialMode, source: CredentialSource) -> AgentTurnSpec {
         AgentTurnSpec {
             adapter,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,
@@ -534,6 +546,7 @@ mod tests {
             let login = match adapter {
                 AdapterKind::NanocodeOpenai => "`kata login openai`",
                 AdapterKind::NanocodeAnthropic => "`kata login anthropic --api-key`",
+                AdapterKind::NanocodeAntigravity => "`kata login google`",
             };
             let refusal = resolve_agent_credential(&spec, &source)
                 .err()
@@ -581,6 +594,10 @@ mod tests {
                 (
                     AdapterKind::NanocodeAnthropic,
                     kata_agent_nanocode::HarnessAuth::AnthropicApiKey(key),
+                )
+                | (
+                    AdapterKind::NanocodeAntigravity,
+                    kata_agent_nanocode::HarnessAuth::GoogleApiKey(key),
                 ) => assert_eq!(key, KEY),
                 (adapter, auth) => {
                     panic!("{}: the other provider's arm: {auth:?}", adapter.as_label())

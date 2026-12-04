@@ -186,7 +186,9 @@ use kata_agent::adapter::{
 };
 use kata_agent::resource_bounds::{AmbiguousTeardown, TeardownOutcome, TeardownProbe};
 use kata_toolhost_protocol::ToolhostFrame;
-use kata_types::agent::{AdapterKind, Prompt, SessionEvidence};
+use kata_types::agent::{
+    AdapterKind, AgentProviderConfig, OpenAiGatewayApi, Prompt, SessionEvidence,
+};
 use kata_types::effect::ProviderFailureClass;
 use nanocode_backend_claude::ClaudeError;
 use nanocode_backend_claude::transport::{HttpError, layer};
@@ -200,7 +202,7 @@ use super::toolhost_client::{
     HandshakeRefusal, ProtocolLatch, ToolhostClient, ToolhostReader, ToolhostWriter, TurnGate,
     handshake,
 };
-use super::wire::{ResponsesWireLayer, Wire};
+use super::wire::{AntigravityWireSender, ResponsesWireLayer, Wire};
 use super::{Endpoint, HarnessAuth};
 
 /// The `text.format.name` a turn's strict output schema is sent under.
@@ -479,9 +481,19 @@ impl NanocodeSession {
             );
         }
         self.prompted = true;
+        if let Some(provider) = prompt.provider.as_ref()
+            && let Err(reason) = provider.validate_for(self.kind, None)
+        {
+            return refused(&format!("provider_config_invalid: {reason}"));
+        }
         // A schema this kind's client has no channel for is refused, never
         // dropped (`AdapterKind::carries_strict_output_schema`).
-        if prompt.output_schema.is_some() && !self.kind.carries_strict_output_schema() {
+        let carries_schema = self.kind.carries_strict_output_schema()
+            && !prompt
+                .provider
+                .as_ref()
+                .is_some_and(AgentProviderConfig::uses_chat_completions);
+        if prompt.output_schema.is_some() && !carries_schema {
             return refused(
                 &kata_types::strict_output_schema::output_schema_unsupported(&format!(
                     "`{}`",
@@ -511,6 +523,7 @@ impl NanocodeSession {
             let login = match self.kind {
                 AdapterKind::NanocodeAnthropic => "kata-worker login anthropic",
                 AdapterKind::NanocodeOpenai => "kata-worker login openai",
+                AdapterKind::NanocodeAntigravity => "kata-worker login google",
             };
             return refused(&format!(
                 "credential_unavailable: a `{}` turn needs the harness credential the worker \
@@ -604,6 +617,43 @@ impl NanocodeSession {
                 )
                 .await
             }
+            (AdapterKind::NanocodeAntigravity, HarnessAuth::GoogleApiKey(key)) => {
+                self.run_antigravity(
+                    AntigravityAuth::ApiKey(key),
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
+            }
+            (AdapterKind::NanocodeAntigravity, HarnessAuth::GoogleAntigravity(auth)) => {
+                self.run_antigravity(
+                    AntigravityAuth::Subscription(auth),
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
+            }
+            (AdapterKind::NanocodeAntigravity, HarnessAuth::GoogleAiPlan(auth)) => {
+                self.run_antigravity(
+                    AntigravityAuth::Plan(auth),
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
+            }
+            (_, _) => refused(&format!(
+                "credential_unavailable: the loaded harness credential does not match `{}`",
+                self.kind.as_label()
+            )),
         }
     }
 
@@ -618,7 +668,7 @@ impl NanocodeSession {
         seam: Arc<Seam>,
         cancel: &CancelToken,
     ) -> TurnOutcome {
-        use nanocode_backend_codex::{Agent, ExecutionEnvironment, Model, OpenAi, Thinking};
+        use nanocode_backend_codex::{Agent, ExecutionEnvironment, Thinking};
 
         let tools = match seam.codex_tools() {
             Ok(tools) => tools,
@@ -634,14 +684,20 @@ impl NanocodeSession {
             Some(Err(error)) => return refused(&format!("agent_effort_unsupported: {error}")),
         };
 
-        let mut client = if let Some(gw) = gateway.as_ref() {
-            use nanocode_backend_codex::transport::ResponsesTransport;
-            OpenAi::builder(auth)
-                .api_base_url(format!("{}/v1", gw.base_url.trim_end_matches('/')))
-                .transport(ResponsesTransport::Https)
-                .websocket_warmup(false)
-        } else {
-            configure(OpenAi::builder(auth), &self.endpoint).websocket_warmup(false)
+        let Some(model_str) = prompt.model_hint.as_deref() else {
+            return refused(MODEL_UNDECLARED);
+        };
+        let (mut client, model) = match build_openai_client(
+            auth,
+            gateway.as_ref(),
+            prompt.provider.as_ref(),
+            &self.endpoint,
+            model_str,
+        )
+        .await
+        {
+            Ok(built) => built,
+            Err(reason) => return refused(&reason),
         };
         // The stage's strict output schema, verbatim, as the Responses
         // `text.format` (nanocode's public `OpenAiBuilder::strict_json_schema`:
@@ -672,13 +728,6 @@ impl NanocodeSession {
         if let Some(instructions) = instructions {
             environment = environment.project_instructions(instructions);
         }
-        let Some(model) = prompt.model_hint.as_deref() else {
-            return refused(MODEL_UNDECLARED);
-        };
-        let model = match model.parse::<Model>() {
-            Ok(model) => model,
-            Err(error) => return refused(&format!("harness_build_failed: {error}")),
-        };
         let mut builder = Agent::builder(client)
             .tools(tools)
             .workspace(WORKSPACE)
@@ -750,9 +799,12 @@ impl NanocodeSession {
         };
         let client = match auth {
             AnthropicAuth::ApiKey(key) => {
-                let url = match gateway.as_ref() {
-                    Some(gw) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
-                    None => messages_url(&self.endpoint),
+                let url = match (gateway.as_ref(), prompt.provider.as_ref()) {
+                    (Some(gw), _) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
+                    (None, Some(AgentProviderConfig::CustomEndpoint { base_url })) => {
+                        custom_anthropic_messages_url(base_url)
+                    }
+                    (None, _) => messages_url(&self.endpoint),
                 };
                 ClaudeClient::with_api_key(url, key)
             }
@@ -794,6 +846,83 @@ impl NanocodeSession {
             };
         }
         let (agent, events) = match builder.build() {
+            Ok(built) => built,
+            Err(error) => return refused(&format!("harness_build_failed: {error}")),
+        };
+        let agent = Arc::new(agent);
+        self.agent = Some(Arc::clone(&agent));
+        self.drive(&agent, events, text, cancel, &seam).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_antigravity(
+        &mut self,
+        auth: AntigravityAuth,
+        prompt: &Prompt,
+        text: &str,
+        instructions: Option<String>,
+        seam: Arc<Seam>,
+        cancel: &CancelToken,
+    ) -> TurnOutcome {
+        use nanocode_backend_antigravity::{Client, RetryPolicy};
+        use nanocode_backend_codex::Thinking;
+
+        let tools = match seam.antigravity_tools() {
+            Ok(tools) => tools,
+            Err(error) => return refused(&format!("harness_build_failed: {error}")),
+        };
+        // 5. Before the agent exists, and before any model call.
+        if let Err(reason) = check_tool_set(&tools, &crate::HOST_SET_ANTIGRAVITY) {
+            return refused(&reason);
+        }
+        let Some(model) = prompt.model_hint.as_deref() else {
+            return refused(MODEL_UNDECLARED);
+        };
+        let thinking = match prompt.effort_hint.as_deref().map(str::parse::<Thinking>) {
+            None => Thinking::High,
+            Some(Ok(thinking)) => thinking,
+            Some(Err(error)) => return refused(&format!("agent_effort_unsupported: {error}")),
+        };
+        let native_sender = match Client::native_sender() {
+            Ok(sender) => sender,
+            Err(error) => return refused(&format!("harness_build_failed: {error}")),
+        };
+        let endpoint = match build_antigravity_endpoint(
+            auth,
+            prompt.provider.as_ref(),
+            &self.endpoint,
+            model,
+            Arc::clone(&native_sender),
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(reason) => return refused(&reason),
+        };
+        let sender = Arc::new(AntigravityWireSender {
+            inner: native_sender,
+            gate: Arc::clone(&self.gate),
+            wire: Arc::clone(&self.wire),
+        });
+        let retry = RetryPolicy {
+            max_retries: super::wire::ATTEMPTS.saturating_sub(1),
+            initial: Duration::from_secs(1),
+            multiplier: 2,
+            service_disabled: &[],
+        };
+        let (agent, events) = match seam
+            .build_antigravity_agent(
+                endpoint,
+                sender,
+                retry,
+                model,
+                thinking,
+                self.session_id.as_str().to_owned(),
+                instructions,
+                tools,
+            )
+            .await
+        {
             Ok(built) => built,
             Err(error) => return refused(&format!("harness_build_failed: {error}")),
         };
@@ -948,12 +1077,17 @@ impl NanocodeSession {
             }
             Err(error) => {
                 let crossed = self.gate.crossed();
+                let gate_stopped = stopped_by_the_gate(&error)
+                    || (matches!(error, NanocodeError::TurnStopped)
+                        && self.wire.was_gate_refused());
                 // A call kata's wire ended (its attempt budget spent, or a
                 // re-send the provider said not to make) ends on the
                 // provider's last real failure, classified as that failure
                 // ending the call without kata.
+                let wire_ended = super::wire::ended_by_the_wire(&error)
+                    || (matches!(error, NanocodeError::TurnStopped) && self.wire.has_ended());
                 if let (None, Some(issued)) = (asked, crossed)
-                    && super::wire::ended_by_the_wire(&error)
+                    && wire_ended
                     && let Some(ended) = self.wire.ended()
                 {
                     return match super::wire::classified(ended, error) {
@@ -964,8 +1098,29 @@ impl NanocodeSession {
                         },
                     };
                 }
-                if let Some((class, reason)) = provider_failed(asked, crossed, &error) {
-                    return self.provider_failed_outcome(class, &reason);
+                if !gate_stopped {
+                    if let Some((class, reason)) = provider_failed(asked, crossed, &error) {
+                        return self.provider_failed_outcome(class, &reason);
+                    }
+                    if asked.is_none()
+                        && crossed.is_some()
+                        && matches!(error, NanocodeError::Response(_))
+                        && let Some((class, reason)) = self.wire.last_classified()
+                    {
+                        return self.provider_failed_outcome(class, &reason);
+                    }
+                }
+                if gate_stopped {
+                    return match crossed {
+                        Some(issued) => TurnOutcome::Ambiguous {
+                            issued,
+                            evidence: secrets.bound(&error.to_string()),
+                        },
+                        None if asked == Some(Stop::Token) => TurnOutcome::Cancelled {
+                            usage: self.wire.usage(),
+                        },
+                        None => watermark_at(None).eof_outcome(error.to_string()),
+                    };
                 }
                 classify_error(asked, crossed, &error, self.wire.usage(), secrets)
             }
@@ -1499,6 +1654,12 @@ enum AnthropicAuth {
     Subscription(Arc<dyn nanocode_backend_claude::ClaudeAuthProvider>),
 }
 
+enum AntigravityAuth {
+    ApiKey(String),
+    Subscription(nanocode_backend_antigravity::SubscriptionAuth),
+    Plan(nanocode_backend_antigravity::PlanAuth),
+}
+
 /// The harness credential for `kind`'s provider, out of the prompt.
 fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
     let auth = prompt.credential.as_ref()?.downcast_ref::<HarnessAuth>()?;
@@ -1508,10 +1669,382 @@ fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
             AdapterKind::NanocodeAnthropic,
             HarnessAuth::AnthropicApiKey(_) | HarnessAuth::AnthropicSubscription(_),
         )
+        | (
+            AdapterKind::NanocodeAntigravity,
+            HarnessAuth::GoogleApiKey(_)
+            | HarnessAuth::GoogleAntigravity(_)
+            | HarnessAuth::GoogleAiPlan(_),
+        )
         | (AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(_)) => {
             Some(auth.clone())
         }
         _ => None,
+    }
+}
+
+/// Split an explicit `vendor/model` slug for `ResponsesGateway` providers whose
+/// default `model_id_prefix()` is `"openai"` (OpenRouter, Vercel, Cloudflare):
+/// without splitting, nanocode formats `{prefix}/{name}` and would double-prefix
+/// `openai/x-ai/grok-4`. When `model_str` has no `/`, returns `(parsed, None)`
+/// so nanocode's own `gateway.model_id_prefix_for(model)` applies cleanly.
+fn split_prefixed_gateway_model(
+    model_str: &str,
+) -> Result<(nanocode_backend_codex::Model, Option<&str>), String> {
+    use nanocode_backend_codex::Model;
+    if let Some((vendor, rest)) = model_str.split_once('/')
+        && !vendor.is_empty()
+        && !rest.is_empty()
+    {
+        let model = rest
+            .parse::<Model>()
+            .map_err(|error| format!("harness_build_failed: {error}"))?;
+        return Ok((model, Some(vendor)));
+    }
+    let model = model_str
+        .parse::<Model>()
+        .map_err(|error| format!("harness_build_failed: {error}"))?;
+    Ok((model, None))
+}
+
+/// Return the test endpoint's URL when `test-support` is active and configured.
+fn test_endpoint_url(endpoint: &Endpoint) -> Option<&str> {
+    #[cfg(feature = "test-support")]
+    {
+        endpoint.test.as_ref().map(|test| test.url.as_str())
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = endpoint;
+        None
+    }
+}
+
+/// Build the `nanocode_backend_codex` `OpenAiBuilder` and resolved `Model` for
+/// direct OpenAI, remote kata-gateway, or any `nanocode-backend-codex` gateway
+/// / custom OpenAI-compatible endpoint.
+async fn build_openai_client(
+    auth: nanocode_backend_codex::client::OpenAiAuth,
+    gateway: Option<&super::GatewayAuthConfig>,
+    provider: Option<&AgentProviderConfig>,
+    endpoint: &Endpoint,
+    model_str: &str,
+) -> Result<
+    (
+        nanocode_backend_codex::client::OpenAiBuilder,
+        nanocode_backend_codex::Model,
+    ),
+    String,
+> {
+    use nanocode_backend_codex::Model;
+    use nanocode_backend_codex::client::transport::{ChatGateway, ResponsesGateway};
+    use nanocode_backend_codex::client::{OpenAi, OpenAiAuth};
+    use nanocode_backend_codex::transport::{ResponsesHistory, ResponsesTransport};
+
+    if let Some(gw) = gateway {
+        let model = model_str
+            .parse::<Model>()
+            .map_err(|error| format!("harness_build_failed: {error}"))?;
+        let client = OpenAi::builder(auth)
+            .api_base_url(format!("{}/v1", gw.base_url.trim_end_matches('/')))
+            .transport(ResponsesTransport::Https)
+            .websocket_warmup(false);
+        return Ok((client, model));
+    }
+
+    let Some(provider) = provider else {
+        let model = model_str
+            .parse::<Model>()
+            .map_err(|error| format!("harness_build_failed: {error}"))?;
+        let client = configure(OpenAi::builder(auth), endpoint).websocket_warmup(false);
+        return Ok((client, model));
+    };
+
+    let test_url = test_endpoint_url(endpoint);
+
+    match provider {
+        AgentProviderConfig::Openrouter {
+            api,
+            base_url,
+            app_title,
+            app_url,
+        } => {
+            let effective_url = base_url.as_deref().or(test_url);
+            if *api == Some(OpenAiGatewayApi::Chat) {
+                let model = model_str
+                    .parse::<Model>()
+                    .map_err(|error| format!("harness_build_failed: {error}"))?;
+                let mut gw = ChatGateway::openrouter();
+                if matches!(model, Model::Custom(_)) {
+                    gw = gw.wire_model(model_str);
+                }
+                let mut client = OpenAi::builder(auth).chat_gateway(gw).model(model);
+                if let Some(url) = effective_url {
+                    client = client.api_base_url(url.trim_end_matches('/'));
+                }
+                Ok((client, model))
+            } else {
+                let (model, prefix) = split_prefixed_gateway_model(model_str)?;
+                let mut gw = ResponsesGateway::openrouter();
+                if let Some(title) = app_title {
+                    gw = gw.app_title(title);
+                }
+                if let Some(url) = app_url {
+                    gw = gw.app_url(url);
+                }
+                if let Some(url) = effective_url {
+                    gw = gw.base_url(url.trim_end_matches('/'));
+                }
+                let mut client = OpenAi::builder(auth).responses_gateway(gw).model(model);
+                if let Some(prefix) = prefix {
+                    client = client.model_id_prefix(prefix);
+                }
+                Ok((client, model))
+            }
+        }
+        AgentProviderConfig::Vercel { base_url } => {
+            let (model, prefix) = split_prefixed_gateway_model(model_str)?;
+            let mut gw = ResponsesGateway::vercel();
+            if let Some(url) = base_url.as_deref().or(test_url) {
+                gw = gw.base_url(url.trim_end_matches('/'));
+            }
+            let mut client = OpenAi::builder(auth).responses_gateway(gw).model(model);
+            if let Some(prefix) = prefix {
+                client = client.model_id_prefix(prefix);
+            }
+            Ok((client, model))
+        }
+        AgentProviderConfig::Cloudflare {
+            account_id,
+            gateway_id,
+            api,
+            base_url,
+        } => {
+            let effective_url = base_url.as_deref().or(test_url);
+            if *api == Some(OpenAiGatewayApi::Chat) {
+                let model = model_str
+                    .parse::<Model>()
+                    .map_err(|error| format!("harness_build_failed: {error}"))?;
+                let mut gw = ChatGateway::workers_ai(account_id);
+                if matches!(model, Model::Custom(_)) {
+                    gw = gw.wire_model(model_str);
+                }
+                let mut client = OpenAi::builder(auth).chat_gateway(gw).model(model);
+                if let Some(url) = effective_url {
+                    client = client.api_base_url(url.trim_end_matches('/'));
+                }
+                Ok((client, model))
+            } else {
+                let (model, prefix) = split_prefixed_gateway_model(model_str)?;
+                let mut gw = ResponsesGateway::cloudflare(account_id);
+                if let Some(gid) = gateway_id {
+                    gw = gw.gateway_id(gid);
+                }
+                if let Some(url) = effective_url {
+                    gw = gw.base_url(url.trim_end_matches('/'));
+                }
+                let mut client = OpenAi::builder(auth).responses_gateway(gw).model(model);
+                if let Some(prefix) = prefix {
+                    client = client.model_id_prefix(prefix);
+                }
+                Ok((client, model))
+            }
+        }
+        AgentProviderConfig::CloudflareGateway {
+            account_id,
+            gateway_id,
+            byok_alias,
+            base_url,
+        } => {
+            let model = model_str
+                .parse::<Model>()
+                .map_err(|error| format!("harness_build_failed: {error}"))?;
+            let mut gw = ResponsesGateway::cloudflare_gateway(account_id, gateway_id);
+            if let Some(url) = base_url.as_deref().or(test_url) {
+                gw = gw.base_url(url.trim_end_matches('/'));
+            }
+            let effective_auth = if let Some(alias) = byok_alias {
+                let snapshot = auth
+                    .snapshot()
+                    .await
+                    .map_err(|error| format!("credential_unavailable: {error}"))?;
+                gw = gw.byok_alias(alias).gateway_token(snapshot.bearer());
+                OpenAiAuth::gateway_managed()
+            } else {
+                auth
+            };
+            let client = OpenAi::builder(effective_auth)
+                .responses_gateway(gw)
+                .model(model);
+            Ok((client, model))
+        }
+        AgentProviderConfig::OpencodeGo { api, base_url } => {
+            let model = model_str
+                .parse::<Model>()
+                .map_err(|error| format!("harness_build_failed: {error}"))?;
+            let effective_url = base_url.as_deref().or(test_url);
+            if *api == Some(OpenAiGatewayApi::Chat) {
+                let mut gw = ChatGateway::opencode_go();
+                if matches!(model, Model::Custom(_)) {
+                    gw = gw.wire_model(model_str);
+                }
+                let mut client = OpenAi::builder(auth).chat_gateway(gw).model(model);
+                if let Some(url) = effective_url {
+                    client = client.api_base_url(url.trim_end_matches('/'));
+                }
+                Ok((client, model))
+            } else {
+                let mut gw = ResponsesGateway::opencode_go();
+                if let Some(url) = effective_url {
+                    gw = gw.base_url(url.trim_end_matches('/'));
+                }
+                let client = OpenAi::builder(auth).responses_gateway(gw).model(model);
+                Ok((client, model))
+            }
+        }
+        AgentProviderConfig::CustomEndpoint { base_url } => {
+            let model = model_str
+                .parse::<Model>()
+                .map_err(|error| format!("harness_build_failed: {error}"))?;
+            let client = OpenAi::builder(auth)
+                .api_base_url(base_url.trim_end_matches('/'))
+                .transport(ResponsesTransport::Https)
+                .store(false)
+                .history(ResponsesHistory::FullReplay)
+                .websocket_warmup(false)
+                .model(model);
+            Ok((client, model))
+        }
+        other => Err(format!(
+            "provider_config_invalid: provider `{}` is not valid for `nanocode_openai`",
+            other.kind_label()
+        )),
+    }
+}
+
+/// Resolve a custom Anthropic-compatible base URL into its Messages POST URL.
+fn custom_anthropic_messages_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/messages") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else {
+        format!("{trimmed}/v1/messages")
+    }
+}
+
+/// Build an explicit `nanocode_backend_antigravity::Endpoint` without ever
+/// probing host environment variables or host credential files.
+async fn build_antigravity_endpoint(
+    auth: AntigravityAuth,
+    provider: Option<&AgentProviderConfig>,
+    endpoint: &Endpoint,
+    model: &str,
+    native_sender: Arc<dyn nanocode_http::layer::Sender>,
+) -> Result<nanocode_backend_antigravity::Endpoint, String> {
+    use nanocode_backend_antigravity::{
+        AuthMethod, Endpoint as AgyEndpoint, GoogleAuth, GoogleConfig, VERTEX_GLOBAL_LOCATION,
+    };
+
+    let test_url = test_endpoint_url(endpoint);
+
+    match (auth, provider) {
+        (AntigravityAuth::ApiKey(key), None) => {
+            let base = test_url.map(str::to_owned);
+            AgyEndpoint::from_env(|name| match name {
+                "GEMINI_API_KEY" => Some(key.clone()),
+                "GEMINI_BASE_URL" => base.clone(),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                "credential_unavailable: Gemini API key must not be empty".to_owned()
+            })
+        }
+        (AntigravityAuth::ApiKey(key), Some(AgentProviderConfig::CustomEndpoint { base_url })) => {
+            let base = base_url.trim_end_matches('/').to_owned();
+            AgyEndpoint::from_env(|name| match name {
+                "GEMINI_API_KEY" => Some(key.clone()),
+                "GEMINI_BASE_URL" => Some(base.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                "credential_unavailable: Gemini API key must not be empty".to_owned()
+            })
+        }
+        (
+            AntigravityAuth::ApiKey(key),
+            Some(AgentProviderConfig::AntigravityGateway { base_url }),
+        ) => {
+            let base = base_url.trim_end_matches('/').to_owned();
+            AgyEndpoint::from_env(|name| match name {
+                "AGY_LLM_GATEWAY_URL" => Some(base.clone()),
+                "AGY_LLM_GATEWAY_API_KEY" => Some(key.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                "provider_config_invalid: Antigravity gateway URL must not be empty".to_owned()
+            })
+        }
+        (
+            AntigravityAuth::ApiKey(token),
+            Some(AgentProviderConfig::Vertex {
+                project,
+                location,
+                base_url,
+            }),
+        ) => {
+            let loc = location.as_deref().unwrap_or(VERTEX_GLOBAL_LOCATION);
+            let google_auth = GoogleAuth::access_token(token, native_sender);
+            Ok(AgyEndpoint::for_vertex(
+                &google_auth,
+                base_url.as_deref().or(test_url),
+                project,
+                loc,
+            ))
+        }
+        (AntigravityAuth::ApiKey(key), Some(AgentProviderConfig::VertexExpress { base_url })) => {
+            let base = base_url.as_deref().or(test_url).map(str::to_owned);
+            let config = GoogleConfig {
+                method: Some(AuthMethod::VertexExpress),
+                ..GoogleConfig::default()
+            };
+            AgyEndpoint::discover(
+                &config,
+                &|name| match name {
+                    "GOOGLE_API_KEY" => Some(key.clone()),
+                    "GOOGLE_VERTEX_BASE_URL" => base.clone(),
+                    _ => None,
+                },
+                native_sender,
+                model,
+            )
+            .await
+            .map_err(|error| format!("harness_build_failed: {error}"))
+        }
+        (AntigravityAuth::Subscription(sub), None) => Ok(AgyEndpoint::for_subscription(&sub, test_url)),
+        (AntigravityAuth::Plan(plan), Some(AgentProviderConfig::GoogleAiPlan { base_url })) => {
+            Ok(AgyEndpoint::for_plan(&plan, base_url.as_deref().or(test_url)))
+        }
+        (AntigravityAuth::Subscription(_), Some(other)) => Err(format!(
+            "provider_config_invalid: Antigravity subscription auth cannot be combined with provider `{}`",
+            other.kind_label()
+        )),
+        (AntigravityAuth::Plan(_), None) => Err(
+            "provider_config_invalid: Google AI Plan credential requires `provider = { kind = \"google_ai_plan\" }`"
+                .to_owned(),
+        ),
+        (AntigravityAuth::Plan(_), Some(other)) => Err(format!(
+            "provider_config_invalid: Google AI Plan auth cannot be combined with provider `{}`",
+            other.kind_label()
+        )),
+        (AntigravityAuth::ApiKey(_), Some(AgentProviderConfig::GoogleAiPlan { .. })) => Err(
+            "credential_unavailable: `google_ai_plan` requires subscription login (`kata-worker login google --ai-plan`)"
+                .to_owned(),
+        ),
+        (_, Some(other)) => Err(format!(
+            "provider_config_invalid: provider `{}` is not valid for `nanocode_antigravity`",
+            other.kind_label()
+        )),
     }
 }
 

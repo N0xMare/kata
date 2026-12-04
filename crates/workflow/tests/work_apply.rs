@@ -184,6 +184,7 @@ fn capsule(occurrence: OccurrenceId, work: ArtifactId) -> Capsule {
 fn agent_process() -> CapsuleProcess {
     CapsuleProcess::Agent(kata_types::execution_contract::AgentTurnSpec {
         adapter: kata_types::agent::AdapterKind::NanocodeOpenai,
+        provider: None,
         model: Some("gpt-declared".into()),
         reasoning_effort: None,
         output_schema: None,

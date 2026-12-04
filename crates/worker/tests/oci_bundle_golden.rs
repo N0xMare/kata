@@ -1256,6 +1256,7 @@ fn the_rendered_process_env_repeats_no_name() {
         capsule().inputs().to_vec(),
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,
@@ -1419,6 +1420,7 @@ fn toolhost_capsule(adapter: kata_types::agent::AdapterKind) -> Capsule {
         base.inputs().to_vec(),
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,

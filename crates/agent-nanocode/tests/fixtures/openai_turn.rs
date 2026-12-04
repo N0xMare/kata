@@ -61,6 +61,7 @@ pub fn openai_prompt(text: &str) -> Prompt {
         model_hint: Some(MODEL.into()),
         effort_hint: None,
         output_schema: None,
+        provider: None,
         credential: Some(HarnessCredential::new(HarnessAuth::OpenAi(
             nanocode_backend_codex::client::OpenAiAuth::api_key("sk-mock-not-a-real-key"),
         ))),

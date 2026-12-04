@@ -23,6 +23,9 @@
 //! | `openai-api-key` | `kata login openai --api-key` | one line |
 //! | `anthropic-claude.json` (+ `.lock`) | `kata-worker login anthropic` (browser callback or manual code-paste) | kata's store of nanocode's Claude subscription state: `{"revision": n, "state": "<nanocode's payload>"}` |
 //! | `anthropic-api-key` | `kata-worker login anthropic --api-key` | one line |
+//! | `google-antigravity.json` (+ `.lock`) | `kata-worker login google` | kata's store of nanocode's Antigravity subscription OAuth credentials |
+//! | `google-ai-plan.json` (+ `.lock`) | `kata-worker login google --ai-plan` | kata's store of nanocode's Google AI Plan OAuth + DPoP credentials |
+//! | `google-api-key` | `kata-worker login google --api-key` | one line |
 //!
 //! kata never reads another tool's login in place of these: not
 //! `~/.codex/auth.json`, not `$NANOCODE_HOME/auth.json`, not
@@ -65,8 +68,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kata_types::agent::AdapterKind;
+use kata_types::agent::{AdapterKind, AgentProviderConfig};
 use kata_types::metering::CredentialMode;
+use nanocode_backend_antigravity::{
+    Client as AntigravityClient, PLAN_CALLBACK_PATH, PlanClient, PlanCredentials, PlanLogin,
+    PlanStorage, PlanStore, SUBSCRIPTION_REDIRECT_URI, SubscriptionCredentials, SubscriptionLogin,
+    SubscriptionStorage, SubscriptionStore,
+};
 use nanocode_backend_claude::ClaudeAuthProvider as _;
 use nanocode_backend_claude::subscription::{
     ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
@@ -119,6 +127,8 @@ pub enum LoginProvider {
     Openai,
     /// Anthropic: a Claude subscription login or an API key.
     Anthropic,
+    /// Google: an Antigravity subscription, Google AI Plan, or Gemini/Vertex API key.
+    Google,
 }
 
 impl LoginProvider {
@@ -128,6 +138,7 @@ impl LoginProvider {
         match self {
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
+            Self::Google => "google",
         }
     }
 
@@ -137,10 +148,11 @@ impl LoginProvider {
         match kind {
             AdapterKind::NanocodeOpenai => Self::Openai,
             AdapterKind::NanocodeAnthropic => Self::Anthropic,
+            AdapterKind::NanocodeAntigravity => Self::Google,
         }
     }
 
-    /// The file a credential of `mode` for this provider is stored in.
+    /// The default file a credential of `mode` for this provider is stored in.
     #[must_use]
     pub const fn file(self, mode: CredentialMode) -> Option<LoginFile> {
         match (self, mode) {
@@ -148,6 +160,27 @@ impl LoginProvider {
             (Self::Openai, CredentialMode::ApiKey) => Some(LoginFile::OpenAiApiKey),
             (Self::Anthropic, CredentialMode::Subscription) => Some(LoginFile::AnthropicClaude),
             (Self::Anthropic, CredentialMode::ApiKey) => Some(LoginFile::AnthropicApiKey),
+            (Self::Google, CredentialMode::Subscription) => Some(LoginFile::GoogleAntigravity),
+            (Self::Google, CredentialMode::ApiKey) => Some(LoginFile::GoogleApiKey),
+        }
+    }
+
+    /// The file a credential of `mode` for this provider and optional upstream
+    /// `provider` routing config is stored in (selects `GoogleAiPlan` when
+    /// `provider` is `AgentProviderConfig::GoogleAiPlan`).
+    #[must_use]
+    pub const fn file_for_provider(
+        self,
+        mode: CredentialMode,
+        provider: Option<&AgentProviderConfig>,
+    ) -> Option<LoginFile> {
+        match (self, mode, provider) {
+            (
+                Self::Google,
+                CredentialMode::Subscription,
+                Some(AgentProviderConfig::GoogleAiPlan { .. }),
+            ) => Some(LoginFile::GoogleAiPlan),
+            _ => self.file(mode),
         }
     }
 
@@ -172,15 +205,24 @@ pub enum LoginFile {
     AnthropicClaude,
     /// An Anthropic API key.
     AnthropicApiKey,
+    /// The Google Antigravity subscription login's store.
+    GoogleAntigravity,
+    /// The Google AI Plan login's store.
+    GoogleAiPlan,
+    /// A Google Gemini / Vertex Express API key.
+    GoogleApiKey,
 }
 
 impl LoginFile {
     /// Every login file kata knows.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::OpenAiChatGpt,
         Self::OpenAiApiKey,
         Self::AnthropicClaude,
         Self::AnthropicApiKey,
+        Self::GoogleAntigravity,
+        Self::GoogleAiPlan,
+        Self::GoogleApiKey,
     ];
 
     /// The file's name inside the logins directory.
@@ -191,6 +233,9 @@ impl LoginFile {
             Self::OpenAiApiKey => "openai-api-key",
             Self::AnthropicClaude => "anthropic-claude.json",
             Self::AnthropicApiKey => "anthropic-api-key",
+            Self::GoogleAntigravity => "google-antigravity.json",
+            Self::GoogleAiPlan => "google-ai-plan.json",
+            Self::GoogleApiKey => "google-api-key",
         }
     }
 
@@ -202,6 +247,9 @@ impl LoginFile {
             Self::OpenAiApiKey => "kata login openai --api-key",
             Self::AnthropicClaude => "kata login anthropic",
             Self::AnthropicApiKey => "kata login anthropic --api-key",
+            Self::GoogleAntigravity => "kata login google",
+            Self::GoogleAiPlan => "kata login google --ai-plan",
+            Self::GoogleApiKey => "kata login google --api-key",
         }
     }
 
@@ -209,8 +257,13 @@ impl LoginFile {
     #[must_use]
     pub const fn mode(self) -> CredentialMode {
         match self {
-            Self::OpenAiChatGpt | Self::AnthropicClaude => CredentialMode::Subscription,
-            Self::OpenAiApiKey | Self::AnthropicApiKey => CredentialMode::ApiKey,
+            Self::OpenAiChatGpt
+            | Self::AnthropicClaude
+            | Self::GoogleAntigravity
+            | Self::GoogleAiPlan => CredentialMode::Subscription,
+            Self::OpenAiApiKey | Self::AnthropicApiKey | Self::GoogleApiKey => {
+                CredentialMode::ApiKey
+            }
         }
     }
 
@@ -220,6 +273,9 @@ impl LoginFile {
         match self {
             Self::OpenAiChatGpt | Self::OpenAiApiKey => LoginProvider::Openai,
             Self::AnthropicClaude | Self::AnthropicApiKey => LoginProvider::Anthropic,
+            Self::GoogleAntigravity | Self::GoogleAiPlan | Self::GoogleApiKey => {
+                LoginProvider::Google
+            }
         }
     }
 
@@ -304,6 +360,15 @@ pub enum KataLoginError {
     Login(nanocode_backend_codex::client::auth::ChatGptAuthError),
     /// The Claude subscription login did not complete.
     ClaudeLogin(String),
+    /// The Google subscription or AI Plan login / refresh did not complete.
+    GoogleLogin {
+        /// The store's path (or empty when before any file write).
+        path: PathBuf,
+        /// The login file kind.
+        file: LoginFile,
+        /// Detail from nanocode's Google auth client.
+        detail: String,
+    },
     /// The device-code login did not complete; nothing was stored.
     DeviceLogin(DeviceLoginFailure),
 }
@@ -325,6 +390,7 @@ impl KataLoginError {
             | Self::ClaudeHarness { .. }
             | Self::Login(_)
             | Self::ClaudeLogin(_)
+            | Self::GoogleLogin { .. }
             | Self::DeviceLogin(_) => "credential_unavailable",
         }
     }
@@ -397,6 +463,22 @@ impl std::fmt::Display for KataLoginError {
                     "the Claude subscription login did not complete: {detail}"
                 )
             }
+            Self::GoogleLogin { path, file, detail } => {
+                if path.as_os_str().is_empty() {
+                    write!(
+                        formatter,
+                        "the Google login failed ({detail}); run `{}`",
+                        file.login_command()
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "kata's Google login at {} cannot be used ({detail}); run `{}`",
+                        path.display(),
+                        file.login_command()
+                    )
+                }
+            }
             Self::DeviceLogin(failure) => write!(
                 formatter,
                 "the ChatGPT device-code login did not complete, and nothing was stored: \
@@ -415,6 +497,7 @@ impl std::error::Error for KataLoginError {
             Self::ClaudeHarness { source, .. } => Some(source),
             Self::Login(source) => Some(source),
             Self::ClaudeLogin(_)
+            | Self::GoogleLogin { .. }
             | Self::DeviceLogin(_)
             | Self::ModeUnavailable { .. }
             | Self::Absent { .. }
@@ -630,13 +713,29 @@ pub fn load(
     mode: CredentialMode,
     issuer: &Issuer,
 ) -> Result<LoadedLogin, KataLoginError> {
+    load_for_provider(logins_dir, kind, mode, None, issuer)
+}
+
+/// Load kata's own login for a turn of `kind` declared under `mode` and
+/// optional upstream `provider` routing config, from `logins_dir` and nothing
+/// else.
+///
+/// # Errors
+/// [`KataLoginError`]; [`KataLoginError::refusal`] names the refusal.
+pub fn load_for_provider(
+    logins_dir: &Path,
+    kind: AdapterKind,
+    mode: CredentialMode,
+    provider_cfg: Option<&AgentProviderConfig>,
+    issuer: &Issuer,
+) -> Result<LoadedLogin, KataLoginError> {
     let provider = LoginProvider::of_kind(kind);
     let file = provider
-        .file(mode)
+        .file_for_provider(mode, provider_cfg)
         .ok_or(KataLoginError::ModeUnavailable { provider, mode })?;
     let path = check_file(logins_dir, file)?;
     match file {
-        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey => {
+        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
             let key = read_api_key(&path)?;
             let auth = HarnessAuth::api_key(kind, key.clone());
             Ok(LoadedLogin {
@@ -650,7 +749,48 @@ pub fn load(
             on_own_runtime(load_chatgpt(store, issuer, path))
         }
         LoginFile::AnthropicClaude => on_own_runtime(load_claude(path)),
+        LoginFile::GoogleAntigravity => on_own_runtime(load_google_antigravity(path)),
+        LoginFile::GoogleAiPlan => on_own_runtime(load_google_ai_plan(path)),
     }
+}
+
+async fn load_google_antigravity(path: PathBuf) -> Result<LoadedLogin, KataLoginError> {
+    let _ = crate::adapter::platform::install();
+    let fail = |detail: String| KataLoginError::GoogleLogin {
+        path: path.clone(),
+        file: LoginFile::GoogleAntigravity,
+        detail,
+    };
+    let sender = AntigravityClient::native_sender().map_err(|e| fail(e.to_string()))?;
+    let store = SubscriptionStore::new(path.clone()).with_storage(Arc::new(
+        KataGoogleStorage::new(LoginFile::GoogleAntigravity),
+    ));
+    let auth = store.load_auth(sender).await.map_err(fail)?;
+    let token = auth.token().await.map_err(fail)?;
+    let scrub = (!token.is_empty()).then_some(token).into_iter().collect();
+    Ok(LoadedLogin {
+        auth: HarnessAuth::GoogleAntigravity(auth),
+        scrub,
+    })
+}
+
+async fn load_google_ai_plan(path: PathBuf) -> Result<LoadedLogin, KataLoginError> {
+    let _ = crate::adapter::platform::install();
+    let fail = |detail: String| KataLoginError::GoogleLogin {
+        path: path.clone(),
+        file: LoginFile::GoogleAiPlan,
+        detail,
+    };
+    let sender = AntigravityClient::native_sender().map_err(|e| fail(e.to_string()))?;
+    let store = PlanStore::new(path.clone())
+        .with_storage(Arc::new(KataGoogleStorage::new(LoginFile::GoogleAiPlan)));
+    let auth = store.load_auth(sender).await.map_err(fail)?;
+    let token = auth.token().await.map_err(fail)?;
+    let scrub = (!token.is_empty()).then_some(token).into_iter().collect();
+    Ok(LoadedLogin {
+        auth: HarnessAuth::GoogleAiPlan(auth),
+        scrub,
+    })
 }
 
 async fn load_claude(path: PathBuf) -> Result<LoadedLogin, KataLoginError> {
@@ -1376,6 +1516,331 @@ impl ClaudeSubscriptionHost for ClaudeFileStore {
     }
 }
 
+/// Owner-only, `flock`-serialized storage backing nanocode's
+/// `SubscriptionStore` (`google-antigravity.json`) and `PlanStore`
+/// (`google-ai-plan.json`).
+struct KataGoogleStorage {
+    file: LoginFile,
+}
+
+impl KataGoogleStorage {
+    const fn new(file: LoginFile) -> Self {
+        Self { file }
+    }
+
+    fn read_checked(&self, path: &Path) -> Result<Vec<u8>, String> {
+        check_login_file(path, self.file).map_err(|e| e.to_string())?;
+        std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))
+    }
+
+    fn write_locked<T>(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        expected: Option<&T>,
+    ) -> Result<bool, String>
+    where
+        T: serde::de::DeserializeOwned + PartialEq,
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let Some(parent) = path.parent() else {
+            return Err(format!("{} has no parent directory", path.display()));
+        };
+        ensure_logins_dir(parent, self.file).map_err(|e| e.to_string())?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(PathBuf::from(lock_path))
+            .map_err(|e| format!("opening lock for {}: {e}", path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("locking {}: {e}", path.display()))?;
+        if let Some(expected) = expected {
+            let current_bytes = std::fs::read(path)
+                .map_err(|e| format!("reading {} for CAS: {e}", path.display()))?;
+            let current: T = serde_json::from_slice(&current_bytes)
+                .map_err(|_| "saved Google credentials changed or became invalid".to_owned())?;
+            let proposed: T = serde_json::from_slice(bytes)
+                .map_err(|_| "invalid proposed Google credentials".to_owned())?;
+            if &current != expected && current != proposed {
+                return Ok(false);
+            }
+        }
+        let _ = sweep_crashed_copies(parent, self.file);
+        write_owner_only(path, bytes).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+impl SubscriptionStorage for KataGoogleStorage {
+    fn read<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<Vec<u8>, String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Self::new(file).read_checked(&path))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: Vec<u8>,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<(), String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::new(file)
+                    .write_locked::<SubscriptionCredentials>(&path, &bytes, None)
+                    .map(drop)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        path: &'a Path,
+        expected: SubscriptionCredentials,
+        bytes: Vec<u8>,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<bool, String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::new(file).write_locked(&path, &bytes, Some(&expected))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+}
+
+impl PlanStorage for KataGoogleStorage {
+    fn read<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<Vec<u8>, String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || Self::new(file).read_checked(&path))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: Vec<u8>,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<(), String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::new(file)
+                    .write_locked::<PlanCredentials>(&path, &bytes, None)
+                    .map(drop)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        path: &'a Path,
+        expected: PlanCredentials,
+        bytes: Vec<u8>,
+    ) -> nanocode_http::layer::BoxFuture<'a, Result<bool, String>> {
+        let path = path.to_path_buf();
+        let file = self.file;
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::new(file).write_locked(&path, &bytes, Some(&expected))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+}
+
+/// The Antigravity project discovered during `kata login google`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleAntigravityAccount {
+    /// The Antigravity project identifier (may be empty if the subscription
+    /// route does not require one).
+    pub project: String,
+}
+
+/// The Google AI Plan client recorded during `kata login google --ai-plan`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleAiPlanAccount {
+    /// The OAuth Desktop app client ID approved for Google AI Plan.
+    pub client_id: String,
+}
+
+/// Run the Google Antigravity subscription OAuth login (code/callback-URL paste
+/// flow using `SUBSCRIPTION_REDIRECT_URI`), storing its credentials owner-only
+/// in `google-antigravity.json`.
+///
+/// # Errors
+/// [`KataLoginError::GoogleLogin`] or [`ensure_logins_dir`]'s refusals.
+pub async fn login_google_antigravity<F>(
+    logins_dir: &Path,
+    on_authorization_url: impl FnOnce(&str),
+    read_callback: F,
+) -> Result<GoogleAntigravityAccount, KataLoginError>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let _ = crate::adapter::platform::install();
+    ensure_logins_dir(logins_dir, LoginFile::GoogleAntigravity)?;
+    let path = LoginFile::GoogleAntigravity.path(logins_dir);
+    let fail = |detail: String| KataLoginError::GoogleLogin {
+        path: path.clone(),
+        file: LoginFile::GoogleAntigravity,
+        detail,
+    };
+    let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned()).map_err(fail)?;
+    let url = login.authorization_url().map_err(fail)?;
+    on_authorization_url(&url);
+    let pasted = read_callback.await.map_err(fail)?;
+    let sender = AntigravityClient::native_sender().map_err(|e| fail(e.to_string()))?;
+    let creds = login.exchange(pasted.trim(), sender).await.map_err(fail)?;
+    let project = creds.project.clone();
+    let store = SubscriptionStore::new(path.clone()).with_storage(Arc::new(
+        KataGoogleStorage::new(LoginFile::GoogleAntigravity),
+    ));
+    store.save(&creds).await.map_err(fail)?;
+    Ok(GoogleAntigravityAccount { project })
+}
+
+/// Run the Google AI Plan OAuth + DPoP login with a local loopback HTTP
+/// callback (`http://127.0.0.1:<ephemeral-port>/oauth2callback`), storing its
+/// credentials owner-only in `google-ai-plan.json`.
+///
+/// # Errors
+/// [`KataLoginError::GoogleLogin`] or [`ensure_logins_dir`]'s refusals.
+pub async fn login_google_ai_plan_browser(
+    logins_dir: &Path,
+    on_authorization_url: impl FnOnce(&str),
+) -> Result<GoogleAiPlanAccount, KataLoginError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _ = crate::adapter::platform::install();
+    ensure_logins_dir(logins_dir, LoginFile::GoogleAiPlan)?;
+    let path = LoginFile::GoogleAiPlan.path(logins_dir);
+    let fail = |detail: String| KataLoginError::GoogleLogin {
+        path: path.clone(),
+        file: LoginFile::GoogleAiPlan,
+        detail,
+    };
+    let client = PlanClient::from_env(&|name| std::env::var(name).ok()).map_err(fail)?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|err| fail(format!("binding loopback callback: {err}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| fail(format!("reading loopback port: {err}")))?
+        .port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let redirect_uri = format!("{origin}{PLAN_CALLBACK_PATH}");
+    let login = PlanLogin::new(client, redirect_uri).map_err(fail)?;
+    let url = login.authorization_url().map_err(fail)?;
+    on_authorization_url(&url);
+
+    let wait_budget = Duration::from_secs(300);
+    let (mut stream, _) = tokio::time::timeout(wait_budget, listener.accept())
+        .await
+        .map_err(|_| fail("timed out waiting 5 minutes for browser callback".into()))?
+        .map_err(|err| fail(format!("accepting callback: {err}")))?;
+
+    let mut buf = vec![0u8; 8192];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|err| fail(format!("reading callback request: {err}")))?;
+    let req_head = String::from_utf8_lossy(&buf[..n]);
+    let target = req_head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| fail("malformed HTTP callback request".into()))?;
+    let full_url = format!("{origin}{target}");
+
+    let sender = AntigravityClient::native_sender().map_err(|e| fail(e.to_string()))?;
+    let completed = login.exchange(&full_url, sender).await;
+    let body = if completed.is_ok() {
+        "<!doctype html><html><body><h2>kata is signed in to Google AI Plan.</h2><p>You can close this tab.</p></body></html>"
+    } else {
+        "<!doctype html><html><body><h2>kata Google AI Plan sign-in failed.</h2><p>Check your terminal for details.</p></body></html>"
+    };
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    let creds = completed.map_err(fail)?;
+    let client_id = creds.client.client_id.clone();
+    let store = PlanStore::new(path.clone())
+        .with_storage(Arc::new(KataGoogleStorage::new(LoginFile::GoogleAiPlan)));
+    store.save(&creds).await.map_err(fail)?;
+    Ok(GoogleAiPlanAccount { client_id })
+}
+
+/// Run the Google AI Plan OAuth + DPoP login using manual callback-URL paste
+/// (works over SSH and headless hosts without port forwarding), storing its
+/// credentials owner-only in `google-ai-plan.json`.
+///
+/// # Errors
+/// [`KataLoginError::GoogleLogin`] or [`ensure_logins_dir`]'s refusals.
+pub async fn login_google_ai_plan_manual<F>(
+    logins_dir: &Path,
+    on_authorization_url: impl FnOnce(&str),
+    read_callback: F,
+) -> Result<GoogleAiPlanAccount, KataLoginError>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let _ = crate::adapter::platform::install();
+    ensure_logins_dir(logins_dir, LoginFile::GoogleAiPlan)?;
+    let path = LoginFile::GoogleAiPlan.path(logins_dir);
+    let fail = |detail: String| KataLoginError::GoogleLogin {
+        path: path.clone(),
+        file: LoginFile::GoogleAiPlan,
+        detail,
+    };
+    let client = PlanClient::from_env(&|name| std::env::var(name).ok()).map_err(fail)?;
+    let redirect_uri = format!("http://127.0.0.1:8765{PLAN_CALLBACK_PATH}");
+    let login = PlanLogin::new(client, redirect_uri).map_err(fail)?;
+    let url = login.authorization_url().map_err(fail)?;
+    on_authorization_url(&url);
+    let pasted = read_callback.await.map_err(fail)?;
+    let sender = AntigravityClient::native_sender().map_err(|e| fail(e.to_string()))?;
+    let creds = login.exchange(pasted.trim(), sender).await.map_err(fail)?;
+    let client_id = creds.client.client_id.clone();
+    let store = PlanStore::new(path.clone())
+        .with_storage(Arc::new(KataGoogleStorage::new(LoginFile::GoogleAiPlan)));
+    store.save(&creds).await.map_err(fail)?;
+    Ok(GoogleAiPlanAccount { client_id })
+}
+
 fn open_claude_subscription(
     path: PathBuf,
     config: ClaudeSubscriptionConfig,
@@ -2041,6 +2506,24 @@ pub enum LoginState {
         /// The store's revision (one per committed change).
         revision: u64,
     },
+    /// The Google Antigravity subscription store.
+    GoogleAntigravity {
+        /// The Antigravity project ID (empty when none is pinned).
+        project: String,
+        /// Access token expiry in Unix seconds.
+        access_expires_at_s: u64,
+        /// Whether a non-empty refresh token is stored.
+        refresh_token: bool,
+    },
+    /// The Google AI Plan store.
+    GoogleAiPlan {
+        /// The OAuth client ID approved for the Google AI Plan.
+        client_id: String,
+        /// Access token expiry in Unix seconds.
+        access_expires_at_s: u64,
+        /// Whether a non-empty refresh token is stored.
+        refresh_token: bool,
+    },
 }
 
 /// The offline state of `file` in `logins_dir`.
@@ -2055,12 +2538,57 @@ pub fn login_state(logins_dir: &Path, file: LoginFile) -> LoginState {
         Err(error) => return LoginState::Malformed(error.to_string()),
     };
     match file {
-        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey => match read_api_key(&path) {
-            Ok(_) => LoginState::ApiKey,
-            Err(error) => LoginState::Malformed(error.to_string()),
-        },
+        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
+            match read_api_key(&path) {
+                Ok(_) => LoginState::ApiKey,
+                Err(error) => LoginState::Malformed(error.to_string()),
+            }
+        }
         LoginFile::OpenAiChatGpt => chatgpt_state(&path),
         LoginFile::AnthropicClaude => claude_state(&path),
+        LoginFile::GoogleAntigravity => google_antigravity_state(&path),
+        LoginFile::GoogleAiPlan => google_ai_plan_state(&path),
+    }
+}
+
+fn google_antigravity_state(path: &Path) -> LoginState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return LoginState::Malformed(error.to_string()),
+    };
+    let creds: SubscriptionCredentials = match serde_json::from_slice(&bytes) {
+        Ok(creds) => creds,
+        Err(error) => return LoginState::Malformed(error.to_string()),
+    };
+    if creds.access_token.trim().is_empty() || creds.expires_at == 0 {
+        return LoginState::Malformed("incomplete Google Antigravity credentials".into());
+    }
+    LoginState::GoogleAntigravity {
+        project: creds.project,
+        access_expires_at_s: creds.expires_at,
+        refresh_token: !creds.refresh_token.trim().is_empty(),
+    }
+}
+
+fn google_ai_plan_state(path: &Path) -> LoginState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return LoginState::Malformed(error.to_string()),
+    };
+    let creds: PlanCredentials = match serde_json::from_slice(&bytes) {
+        Ok(creds) => creds,
+        Err(error) => return LoginState::Malformed(error.to_string()),
+    };
+    if creds.client.client_id.trim().is_empty()
+        || creds.access_token.trim().is_empty()
+        || creds.expires_at == 0
+    {
+        return LoginState::Malformed("incomplete Google AI Plan credentials".into());
+    }
+    LoginState::GoogleAiPlan {
+        client_id: creds.client.client_id,
+        access_expires_at_s: creds.expires_at,
+        refresh_token: !creds.refresh_token.trim().is_empty(),
     }
 }
 
@@ -2147,6 +2675,8 @@ const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const ANTHROPIC_OAUTH_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const GOOGLE_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const GOOGLE_OAUTH_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 
 /// Where `kata login status --check` reads: the providers' own hosts and
 /// nanocode's issuer, or, under `test-support` only, ONE mock on loopback
@@ -2177,6 +2707,8 @@ impl CheckHosts {
             LoginFile::OpenAiApiKey => OPENAI_MODELS_URL,
             LoginFile::AnthropicClaude => ANTHROPIC_OAUTH_PROFILE_URL,
             LoginFile::AnthropicApiKey => ANTHROPIC_MODELS_URL,
+            LoginFile::GoogleAntigravity | LoginFile::GoogleAiPlan => GOOGLE_OAUTH_USERINFO_URL,
+            LoginFile::GoogleApiKey => GOOGLE_MODELS_URL,
         };
         if let Some(local) = &self.local {
             let path = production
@@ -2249,7 +2781,11 @@ pub fn check_login(logins_dir: &Path, file: LoginFile, hosts: &CheckHosts) -> Lo
         LoginState::Insecure(detail) | LoginState::Malformed(detail) => {
             return LoginCheck::Refused(detail);
         }
-        LoginState::ApiKey | LoginState::ChatGpt { .. } | LoginState::Claude { .. } => {}
+        LoginState::ApiKey
+        | LoginState::ChatGpt { .. }
+        | LoginState::Claude { .. }
+        | LoginState::GoogleAntigravity { .. }
+        | LoginState::GoogleAiPlan { .. } => {}
     }
     let path = match check_file(logins_dir, file) {
         Ok(path) => path,
@@ -2258,28 +2794,111 @@ pub fn check_login(logins_dir: &Path, file: LoginFile, hosts: &CheckHosts) -> Lo
     };
     let url = hosts.read_url(file);
     let checked = match file {
-        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey => {
+        LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
             let key = match read_api_key(&path) {
                 Ok(key) => key,
                 Err(error) => return LoginCheck::Refused(error.to_string()),
             };
-            let headers = if file == LoginFile::OpenAiApiKey {
-                vec![("authorization", format!("Bearer {key}"))]
-            } else {
-                vec![
+            let headers = match file {
+                LoginFile::OpenAiApiKey => vec![("authorization", format!("Bearer {key}"))],
+                LoginFile::AnthropicApiKey => vec![
                     ("x-api-key", key),
                     (
                         "anthropic-version",
                         nanocode_backend_claude::ANTHROPIC_VERSION.to_owned(),
                     ),
-                ]
+                ],
+                LoginFile::GoogleApiKey => vec![("x-goog-api-key", key)],
+                _ => unreachable!(),
             };
             on_own_runtime(async { Ok(authenticated_read(&url, &headers, file).await) })
         }
         LoginFile::OpenAiChatGpt => on_own_runtime(check_chatgpt(path, hosts.issuer.clone(), url)),
         LoginFile::AnthropicClaude => on_own_runtime(check_claude(path, url)),
+        LoginFile::GoogleAntigravity => on_own_runtime(check_google_antigravity(path, url)),
+        LoginFile::GoogleAiPlan => on_own_runtime(check_google_ai_plan(path, url)),
     };
     checked.unwrap_or_else(|error| LoginCheck::Unchecked(error.to_string()))
+}
+
+async fn check_google_antigravity(
+    path: PathBuf,
+    url: String,
+) -> Result<LoginCheck, KataLoginError> {
+    let _ = crate::adapter::platform::install();
+    let sender = match AntigravityClient::native_sender() {
+        Ok(sender) => sender,
+        Err(err) => return Ok(LoginCheck::Unchecked(err.to_string())),
+    };
+    let store = SubscriptionStore::new(path.clone()).with_storage(Arc::new(
+        KataGoogleStorage::new(LoginFile::GoogleAntigravity),
+    ));
+    let auth = match store.load_auth(sender).await {
+        Ok(auth) => auth,
+        Err(err) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::GoogleLogin {
+                    path,
+                    file: LoginFile::GoogleAntigravity,
+                    detail: err,
+                }
+                .to_string(),
+            ));
+        }
+    };
+    let token = match auth.token().await {
+        Ok(token) => token,
+        Err(err) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::GoogleLogin {
+                    path,
+                    file: LoginFile::GoogleAntigravity,
+                    detail: err,
+                }
+                .to_string(),
+            ));
+        }
+    };
+    let headers = vec![("authorization", format!("Bearer {token}"))];
+    Ok(authenticated_read(&url, &headers, LoginFile::GoogleAntigravity).await)
+}
+
+async fn check_google_ai_plan(path: PathBuf, url: String) -> Result<LoginCheck, KataLoginError> {
+    let _ = crate::adapter::platform::install();
+    let sender = match AntigravityClient::native_sender() {
+        Ok(sender) => sender,
+        Err(err) => return Ok(LoginCheck::Unchecked(err.to_string())),
+    };
+    let store = PlanStore::new(path.clone())
+        .with_storage(Arc::new(KataGoogleStorage::new(LoginFile::GoogleAiPlan)));
+    let auth = match store.load_auth(sender).await {
+        Ok(auth) => auth,
+        Err(err) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::GoogleLogin {
+                    path,
+                    file: LoginFile::GoogleAiPlan,
+                    detail: err,
+                }
+                .to_string(),
+            ));
+        }
+    };
+    let token = match auth.token().await {
+        Ok(token) => token,
+        Err(err) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::GoogleLogin {
+                    path,
+                    file: LoginFile::GoogleAiPlan,
+                    detail: err,
+                }
+                .to_string(),
+            ));
+        }
+    };
+    let headers = vec![("authorization", format!("Bearer {token}"))];
+    Ok(authenticated_read(&url, &headers, LoginFile::GoogleAiPlan).await)
 }
 
 async fn check_claude(path: PathBuf, url: String) -> Result<LoginCheck, KataLoginError> {
@@ -2477,8 +3096,14 @@ pub fn logout(logins_dir: &Path, provider: LoginProvider) -> Result<Removed, Kat
     let mut removed = Removed::default();
     for file in provider.files() {
         let path = file.path(logins_dir);
-        let store = matches!(file, LoginFile::OpenAiChatGpt | LoginFile::AnthropicClaude)
-            .then(|| FileStore::new(path.clone()));
+        let store = matches!(
+            file,
+            LoginFile::OpenAiChatGpt
+                | LoginFile::AnthropicClaude
+                | LoginFile::GoogleAntigravity
+                | LoginFile::GoogleAiPlan
+        )
+        .then(|| FileStore::new(path.clone()));
         let lock = match &store {
             // Every write of the store took this lock, so a crashed one left
             // it behind: its copy is swept under it, as the store is removed.
@@ -2811,7 +3436,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(harness_kinds, 2);
+        assert_eq!(harness_kinds, 3);
     }
 
     /// **Logout removes the provider's files and only those.**
@@ -2982,6 +3607,35 @@ mod tests {
             write_owner_only(&LoginFile::AnthropicClaude.path(dir), &bytes).unwrap();
         }
 
+        fn seed_google_antigravity(dir: &Path, access: &str, refresh: &str, expires_at_s: u64) {
+            let creds = SubscriptionCredentials {
+                access_token: access.to_owned(),
+                refresh_token: refresh.to_owned(),
+                expires_at: expires_at_s,
+                project: "proj-antigravity-owner".to_owned(),
+            };
+            let bytes = serde_json::to_vec(&creds).unwrap();
+            write_owner_only(&LoginFile::GoogleAntigravity.path(dir), &bytes).unwrap();
+        }
+
+        fn seed_google_ai_plan(dir: &Path, access: &str, refresh: &str, expires_at_s: u64) {
+            use base64::Engine as _;
+            let dpop_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1_u8; 32]);
+            let creds = PlanCredentials {
+                client: PlanClient {
+                    client_id: "google-ai-plan-client.apps.googleusercontent.com".to_owned(),
+                    client_secret: "mock-secret".to_owned(),
+                },
+                access_token: access.to_owned(),
+                refresh_token: refresh.to_owned(),
+                expires_at: expires_at_s,
+                dpop_key,
+                dpop_nonce: None,
+            };
+            let bytes = serde_json::to_vec(&creds).unwrap();
+            write_owner_only(&LoginFile::GoogleAiPlan.path(dir), &bytes).unwrap();
+        }
+
         fn store_bytes(dir: &Path) -> Vec<u8> {
             std::fs::read(LoginFile::OpenAiChatGpt.path(dir)).unwrap()
         }
@@ -3051,21 +3705,28 @@ mod tests {
             let mock =
                 MockLoginCheck::start(ACCEPTED_KEY, ACCOUNT, std::slice::from_ref(&access), "rt-0");
             let hosts = CheckHosts::local_for_test(&mock.url);
-            assert_eq!(check_all(&dir, &hosts), vec![LoginCheck::Absent; 4]);
+            assert_eq!(
+                check_all(&dir, &hosts),
+                vec![LoginCheck::Absent; LoginFile::ALL.len()]
+            );
             assert!(mock.seen().is_empty(), "{:?}", mock.seen());
 
             let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
+            let google_exp_s = u64::try_from(now_secs() + 3_600).unwrap();
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
             seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
+            seed_google_antigravity(&dir, &access, "rt-google-ag-0", google_exp_s);
+            seed_google_ai_plan(&dir, &access, "rt-google-plan-0", google_exp_s);
+            store_api_key(&dir, LoginFile::GoogleApiKey, ACCEPTED_KEY).unwrap();
             let before = store_bytes(&dir);
             let checks = check_all(&dir, &hosts);
             for check in &checks {
                 assert_eq!(check.label(), "ok", "{checks:?}");
             }
             let seen = mock.seen();
-            assert_eq!(seen.len(), 4, "{seen:?}");
+            assert_eq!(seen.len(), 7, "{seen:?}");
             let usage = &seen[0];
             assert_eq!(
                 (usage.method.as_str(), usage.path.as_str()),
@@ -3101,6 +3762,26 @@ mod tests {
                 !anthropic.headers.contains_key("authorization"),
                 "{anthropic:?}"
             );
+            for google_oauth in [&seen[4], &seen[5]] {
+                assert_eq!(
+                    (google_oauth.method.as_str(), google_oauth.path.as_str()),
+                    ("GET", "/oauth2/v3/userinfo")
+                );
+                assert_eq!(
+                    google_oauth.headers["authorization"],
+                    format!("Bearer {access}")
+                );
+            }
+            let google_key = &seen[6];
+            assert_eq!(
+                (google_key.method.as_str(), google_key.path.as_str()),
+                ("GET", "/v1beta/models")
+            );
+            assert_eq!(google_key.headers["x-goog-api-key"], ACCEPTED_KEY);
+            assert!(
+                !google_key.headers.contains_key("authorization"),
+                "{google_key:?}"
+            );
             assert_eq!(mock.minted(), 0);
             assert_eq!(store_bytes(&dir), before, "a fresh login was rewritten");
         }
@@ -3117,10 +3798,14 @@ mod tests {
             let access = chatgpt_token(ACCOUNT, now_secs() + 3_600, 0);
             let mock = MockLoginCheck::start(ACCEPTED_KEY, ACCOUNT, &[], "rt-0");
             let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
+            let google_exp_s = u64::try_from(now_secs() + 3_600).unwrap();
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, "mock-revoked-key-1").unwrap();
             seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, "mock-revoked-key-2").unwrap();
+            seed_google_antigravity(&dir, &access, "rt-google-ag-0", google_exp_s);
+            seed_google_ai_plan(&dir, &access, "rt-google-plan-0", google_exp_s);
+            store_api_key(&dir, LoginFile::GoogleApiKey, "mock-revoked-key-3").unwrap();
             let before = store_bytes(&dir);
             let checks = check_all(&dir, &CheckHosts::local_for_test(&mock.url));
             for (file, check) in LoginFile::ALL.into_iter().zip(&checks) {
@@ -3130,7 +3815,7 @@ mod tests {
                 assert!(detail.contains("HTTP 401"), "{detail}");
                 assert!(detail.contains(file.login_command()), "{detail}");
             }
-            assert_eq!(mock.seen().len(), 4, "{:?}", mock.seen());
+            assert_eq!(mock.seen().len(), 7, "{:?}", mock.seen());
             assert_eq!(mock.minted(), 0);
             assert_eq!(store_bytes(&dir), before);
         }
@@ -3212,6 +3897,7 @@ mod tests {
             );
             let hosts = CheckHosts::local_for_test(&dead.url);
             let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
+            let google_exp_s = u64::try_from(now_secs() + 3_600).unwrap();
             seed_chatgpt(&dir, &chatgpt_token(ACCOUNT, now_secs() + 3_600, 0), "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
             seed_claude(
@@ -3221,6 +3907,9 @@ mod tests {
                 claude_exp_ms,
             );
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
+            seed_google_antigravity(&dir, "google-ag-unreachable", "rt-ag-0", google_exp_s);
+            seed_google_ai_plan(&dir, "google-plan-unreachable", "rt-plan-0", google_exp_s);
+            store_api_key(&dir, LoginFile::GoogleApiKey, ACCEPTED_KEY).unwrap();
             let before = store_bytes(&dir);
             for check in check_all(&dir, &hosts) {
                 let LoginCheck::Unchecked(detail) = &check else {
@@ -3260,10 +3949,14 @@ mod tests {
 
             let (_home, dir) = logins();
             let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
+            let google_exp_s = u64::try_from(now_secs() + 3_600).unwrap();
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
             seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
+            seed_google_antigravity(&dir, &access, "rt-ag-0", google_exp_s);
+            seed_google_ai_plan(&dir, &access, "rt-plan-0", google_exp_s);
+            store_api_key(&dir, LoginFile::GoogleApiKey, ACCEPTED_KEY).unwrap();
             for file in LoginFile::ALL {
                 set_mode(&file.path(&dir), 0o644);
                 refused(&dir, file);
@@ -4018,6 +4711,120 @@ mod tests {
         assert_eq!(
             login_state(&dir, LoginFile::AnthropicClaude),
             LoginState::Absent
+        );
+    }
+
+    /// **Google Antigravity subscription, Google AI Plan, and Gemini API key
+    /// each load by `(mode, provider)`, scrub their live token, report offline
+    /// status, and are removed together by `logout(Google)` without touching
+    /// other providers.**
+    #[test]
+    fn google_logins_select_by_provider_scrub_and_logout_cleanly() {
+        use base64::Engine as _;
+
+        let (_home, dir) = logins();
+        let exp_s = u64::try_from(now_ms() / 1_000 + 3_600).unwrap();
+
+        let ag_token = "ya29.mock-antigravity-access-token";
+        let ag_creds = SubscriptionCredentials {
+            access_token: ag_token.to_owned(),
+            refresh_token: "1//mock-ag-refresh".to_owned(),
+            expires_at: exp_s,
+            project: "proj-kata-ag".to_owned(),
+        };
+        write_owner_only(
+            &LoginFile::GoogleAntigravity.path(&dir),
+            &serde_json::to_vec(&ag_creds).unwrap(),
+        )
+        .unwrap();
+
+        let plan_token = "ya29.mock-ai-plan-access-token";
+        let plan_creds = PlanCredentials {
+            client: PlanClient {
+                client_id: "plan-client.apps.googleusercontent.com".to_owned(),
+                client_secret: "mock-plan-secret".to_owned(),
+            },
+            access_token: plan_token.to_owned(),
+            refresh_token: "1//mock-plan-refresh".to_owned(),
+            expires_at: exp_s,
+            dpop_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1_u8; 32]),
+            dpop_nonce: None,
+        };
+        write_owner_only(
+            &LoginFile::GoogleAiPlan.path(&dir),
+            &serde_json::to_vec(&plan_creds).unwrap(),
+        )
+        .unwrap();
+
+        let api_key = "AIzaMockGeminiApiKey12345";
+        store_api_key(&dir, LoginFile::GoogleApiKey, api_key).unwrap();
+        store_api_key(&dir, LoginFile::OpenAiApiKey, "sk-keep-openai").unwrap();
+
+        assert_eq!(
+            login_state(&dir, LoginFile::GoogleAntigravity),
+            LoginState::GoogleAntigravity {
+                project: "proj-kata-ag".into(),
+                access_expires_at_s: exp_s,
+                refresh_token: true,
+            }
+        );
+        assert_eq!(
+            login_state(&dir, LoginFile::GoogleAiPlan),
+            LoginState::GoogleAiPlan {
+                client_id: "plan-client.apps.googleusercontent.com".into(),
+                access_expires_at_s: exp_s,
+                refresh_token: true,
+            }
+        );
+
+        let loaded_ag = load_for_provider(
+            &dir,
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::Subscription,
+            None,
+            &Issuer::default(),
+        )
+        .unwrap();
+        assert!(matches!(loaded_ag.auth, HarnessAuth::GoogleAntigravity(_)));
+        assert_eq!(loaded_ag.scrub, vec![ag_token.to_owned()]);
+
+        let loaded_plan = load_for_provider(
+            &dir,
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::Subscription,
+            Some(&kata_types::agent::AgentProviderConfig::GoogleAiPlan { base_url: None }),
+            &Issuer::default(),
+        )
+        .unwrap();
+        assert!(matches!(loaded_plan.auth, HarnessAuth::GoogleAiPlan(_)));
+        assert_eq!(loaded_plan.scrub, vec![plan_token.to_owned()]);
+
+        let loaded_key = load_for_provider(
+            &dir,
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::ApiKey,
+            None,
+            &Issuer::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            loaded_key.auth,
+            HarnessAuth::GoogleApiKey(ref k) if k == api_key
+        ));
+        assert_eq!(loaded_key.scrub, vec![api_key.to_owned()]);
+
+        let removed = logout(&dir, LoginProvider::Google).unwrap();
+        assert_eq!(
+            removed.files,
+            vec![
+                LoginFile::GoogleAntigravity,
+                LoginFile::GoogleAiPlan,
+                LoginFile::GoogleApiKey,
+            ]
+        );
+        assert_eq!(
+            login_state(&dir, LoginFile::OpenAiApiKey),
+            LoginState::ApiKey
         );
     }
 }

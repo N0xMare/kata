@@ -2800,6 +2800,7 @@ fn agent_capsule(
         }],
         CapsuleProcess::Agent(kata_types::execution_contract::AgentTurnSpec {
             adapter: kata_types::agent::AdapterKind::NanocodeOpenai,
+            provider: None,
             model: Some("vendor/small".into()),
             reasoning_effort: None,
             output_schema: None,

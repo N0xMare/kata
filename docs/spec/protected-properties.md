@@ -206,7 +206,7 @@ checker refuses a row without an entry and an entry without a row.
 | Agent turn | `stage(agent = "<label>")` + the node's `[agents.<label>] adapter`/`credential` | `CapsuleProcess::Agent` — the embedded nanocode harness runs the turn in the worker, every tool call in the capsule's tool host | `agent-turn` |
 | Execution target | `kata run --target` (REST/MCP `target`); `trunk` when omitted, or `pr:<N>` | an `ExecutionTarget` resolved and pinned BEFORE acceptance, frozen in the invocation (envelope schema 3) and bound by the admission digest; the fork, the git view, recovery, the landing check, the `promote` effect's claim and reconcile and the `target.*` template namespace read it | `execution-target` |
 | Agent `/work` git view | implicit with an agent stage — no authored form | the `execution_git_views` row → `Capsule.git_view` → the worker's `/git-history` + `/git` mounts and the `/work/.git` gitfile | `git-view` |
-| Tool host | implicit with an agent stage of a nanocode kind (`adapter = "nanocode_openai"` or `"nanocode_anthropic"`) — no authored form; the kind fixes the launch, so an agent block has no `argv` or `egress_extra` to declare (the config load refuses either as an unknown field), and `kata config check`, CHECK and assembly refuse an `env.HOME` (`capsule_agent_env_channel_owned`) | the capsule's init is `kata-toolhost`, bound read-only at `/.kata` from the provider entry's `toolhost/`; every tool call a toolhost frame over the worker-owned FIFOs, run as its child inside the capsule | `tool-host` |
+| Tool host | implicit with an agent stage of a nanocode kind (`adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"`) — no authored form; the kind fixes the launch, so an agent block has no `argv` or `egress_extra` to declare (the config load refuses either as an unknown field), and `kata config check`, CHECK and assembly refuse an `env.HOME` (`capsule_agent_env_channel_owned`) | the capsule's init is `kata-toolhost`, bound read-only at `/.kata` from the provider entry's `toolhost/`; every tool call a toolhost frame over the worker-owned FIFOs, run as its child inside the capsule | `tool-host` |
 | Review loop | `loop(body = …, gate = …)` | `ExpandBounded` — one `#op/` main attempt driving member capsules at `expand.child(iteration).child(member)` | `expansion` |
 | Stage progress | `progress_visibility = "off"\|"summary"\|"full"` | `WorkerMessage::CapsuleProgress` — agent adapters' scrubbed session events or the command spool's bounded stdout/stderr tail, rate/byte/queue-bounded with drops counted, projected through the attempt row onto the shared `progress` event | `capsule-progress` |
 | Static topology | a stage's declared `topology(...)` role list | one `ExpandBounded` at the stage's own coordinate — member 0 the root attempt, each declared child a capsule at `path.child(m)` stage-named `<base>#child-<role>` — and the stage settles with the authored fan-in and review quorum; every member maps its OWN `/work` branch of the stage's head (forked at one point, like a `parallel()` branch) and the settle merges the branches in its resolving transaction, a contested path failing the stage `work_fanin_conflict` | `static-topology` |
@@ -239,8 +239,8 @@ checker refuses a row without an entry and an entry without a row.
 | Capsule containment | no authored form: every capsule | one rendered `config.json`: a rootless user namespace, no capabilities, the stage seccomp deny-list, an empty network namespace and a leaf cgroup | `capsule-containment` |
 | Operator park | `kata run park <exec> [--ref <label>]`; REST `POST /api/v1/executions/{id}/park` | the standing candidate published at `parked/<label>` and the workspace torn down; an occupied ref refused `parked_ref_occupied` | `operator-park` |
 | Forge reconcile | `kata run forge-reconcile <exec>`; operation `forge_reconcile` | the open forge intent's observer asked at once, counted like any other ask | `forge-reconcile` |
-| Nanocode adapter | `[agents.<label>] adapter = "nanocode_openai"` or `"nanocode_anthropic"` | nanocode's loop in the worker, every tool call a tool-host frame, refusing before any model call what it cannot serve | `nanocode-adapter` |
-| Harness credential | `[agents.<label>] credential`; `kata login`, `kata logout` | `kata_login` or `env:<VAR>` resolved into the harness's in-process carrier, never the capsule; kata's own login stored owner-only | `harness-credential` |
+| Nanocode adapter | `[agents.<label>] adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"` (with optional `provider = { kind = ... }` for gateways/custom/Vertex endpoints) | nanocode's loop in the worker, every tool call a tool-host frame, refusing before any model call what it cannot serve | `nanocode-adapter` |
+| Harness credential | `[agents.<label>] credential`; `kata login` (`openai`, `anthropic`, `google`), `kata logout` | `kata_login` or `env:<VAR>` resolved into the harness's in-process carrier, never the capsule; kata's own login stored owner-only | `harness-credential` |
 | Code Mode | implicit with every nanocode agent stage: the model's `exec`/`wait` cells | each cell in a confined interpreter process, a child of the worker, under kata's fixed `CODE_MODE_LIMITS` | `code-mode` |
 | Bounds walk-away | `workflow(bounds = [...], cost_budget = ...)`; a stage's `cost_budget`; a metering halt | one durable walk-away row, after which no stage starts and no later terminal releases its dependents | `bounds-walk-away` |
 | Discharge stop | operation `discharge_stop`; `kata run discharge-stop` | an attributed, durable, non-overwritable operator assertion that clears the parking latch and nothing else | `discharge-stop` |
@@ -822,12 +822,15 @@ part of one, and a kind with no channel is never sent one — `Capsule::new` ref
 pairing and its adapter refuses the prompt. kata's validation of the answer is unchanged
 and stays the only judge; a `null` on an optional field is that field absent.
 
-The embedded nanocode harness's two kinds qualify: a stage declaring either is admitted
-at check under both `subscription` (`kata_login`) and `api_key` (`kata_login` / `env:`),
-with a hard dollar bound over flat-rate `subscription` spend refused
-`cost_bound_unenforceable_subscription`, the worker's production registry serves its
-adapter (`kata-agent-nanocode`) for both, and `kata init` declares `nanocode_openai` as
-the default agent. Its cells are on this
+The embedded nanocode harness's three kinds (`nanocode_openai`, `nanocode_anthropic`,
+and `nanocode_antigravity`) qualify: a stage declaring any of them is admitted at check
+under both `subscription` (`kata_login`) and `api_key` (`kata_login` / `env:`), with
+optional `[agents.<label>] provider` routing OpenAI/Anthropic/Google gateways, Vertex,
+Google AI Plan, and custom endpoints (refused `provider_config_invalid:` on adapter or
+credential-mode mismatches), with a hard dollar bound over flat-rate `subscription`
+spend refused `cost_bound_unenforceable_subscription`, the worker's production registry
+serves its adapter (`kata-agent-nanocode`) for all three, and `kata init` declares
+`nanocode_openai` as the default agent. Its cells are on this
 construct: it runs nanocode's loop in the
 worker and every tool call as a frame to the capsule's tool host, refuses before any
 model call a tool set that is not exactly the tool host's, marks the issuance watermark

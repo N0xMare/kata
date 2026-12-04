@@ -25,7 +25,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
-use kata_agent_nanocode::{HOST_SET_CLAUDE, HOST_SET_CODEX, NANOCODE_REV};
+use kata_agent_nanocode::{HOST_SET_ANTIGRAVITY, HOST_SET_CLAUDE, HOST_SET_CODEX, NANOCODE_REV};
 use nanocode_backend_codex::Tools;
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, ForegroundCommand, ForegroundExecutor,
@@ -132,9 +132,10 @@ fn tool_set_drift(
     })
 }
 
-/// Both backends' host tool sets against their pins, compared before anything fails,
-/// so a rev that moves both sets names both: one `host tool-set drift:` line each.
-fn host_set_drift(codex: &[String], claude: &[String]) -> Vec<String> {
+/// All three backends' host tool sets against their pins, compared before anything
+/// fails, so a rev that moves multiple sets names every one: one
+/// `host tool-set drift:` line each.
+fn host_set_drift(codex: &[String], claude: &[String], antigravity: &[String]) -> Vec<String> {
     [
         tool_set_drift("codex", "HOST_SET_CODEX", codex, &sorted(HOST_SET_CODEX)),
         tool_set_drift(
@@ -142,6 +143,12 @@ fn host_set_drift(codex: &[String], claude: &[String]) -> Vec<String> {
             "HOST_SET_CLAUDE",
             claude,
             &sorted(HOST_SET_CLAUDE),
+        ),
+        tool_set_drift(
+            "antigravity",
+            "HOST_SET_ANTIGRAVITY",
+            antigravity,
+            &sorted(HOST_SET_ANTIGRAVITY),
         ),
     ]
     .into_iter()
@@ -161,13 +168,24 @@ fn host_sets_are_the_pinned_names() {
     )
     .expect("nanocode's codex host tools build over the seam double");
     let claude = nanocode_backend_claude::host_tools(
-        workspace,
+        workspace.clone(),
         Arc::clone(&seam) as Arc<dyn FileHost>,
-        seam as Arc<dyn ForegroundExecutor>,
+        Arc::clone(&seam) as Arc<dyn ForegroundExecutor>,
     )
     .expect("nanocode's claude host tools build over the seam double");
+    let antigravity = nanocode_backend_antigravity::host_tools(
+        workspace,
+        PathBuf::from("/tmp/kata-antigravity"),
+        Arc::clone(&seam) as Arc<dyn FileHost>,
+        seam as Arc<dyn ShellExecutor>,
+    )
+    .expect("nanocode's antigravity host tools build over the seam double");
 
-    let drift = host_set_drift(&registered_names(&codex), &registered_names(&claude));
+    let drift = host_set_drift(
+        &registered_names(&codex),
+        &registered_names(&claude),
+        &registered_names(&antigravity),
+    );
     assert!(drift.is_empty(), "{}", drift.join("\n"));
 }
 
@@ -175,15 +193,21 @@ fn host_sets_are_the_pinned_names() {
 fn host_set_drift_names_every_moved_backend() {
     let codex = sorted(HOST_SET_CODEX);
     let claude = sorted(HOST_SET_CLAUDE);
-    assert_eq!(host_set_drift(&codex, &claude), Vec::<String>::new());
+    let antigravity = sorted(HOST_SET_ANTIGRAVITY);
+    assert_eq!(
+        host_set_drift(&codex, &claude, &antigravity),
+        Vec::<String>::new()
+    );
 
     let mut moved_codex = codex.clone();
     moved_codex.push("planted_codex".to_owned());
     let mut moved_claude = claude.clone();
     let dropped = moved_claude.remove(0);
     moved_claude.push("planted_claude".to_owned());
+    let mut moved_antigravity = antigravity.clone();
+    moved_antigravity.push("planted_antigravity".to_owned());
     assert_eq!(
-        host_set_drift(&moved_codex, &moved_claude),
+        host_set_drift(&moved_codex, &moved_claude, &moved_antigravity),
         vec![
             format!(
                 "host tool-set drift: codex host tools at nanocode {NANOCODE_REV} are not \
@@ -192,6 +216,10 @@ fn host_set_drift_names_every_moved_backend() {
             format!(
                 "host tool-set drift: claude host tools at nanocode {NANOCODE_REV} are not \
                  HOST_SET_CLAUDE: added [\"planted_claude\"], missing [{dropped:?}]"
+            ),
+            format!(
+                "host tool-set drift: antigravity host tools at nanocode {NANOCODE_REV} are not \
+                 HOST_SET_ANTIGRAVITY: added [\"planted_antigravity\"], missing []"
             ),
         ]
     );
@@ -225,10 +253,14 @@ const NANOCODE_REPOSITORY: &str = "https://github.com/nanocodexyz/nanocode";
 
 /// The crates kata depends on directly; everything else nanocode brings in is
 /// theirs. `nanocode-code-mode-engine` is the vendored one, a path dependency.
-const DIRECT_CRATES: [&str; 5] = [
+const DIRECT_CRATES: [&str; 9] = [
+    "nanocode-agent-config",
+    "nanocode-backend-antigravity",
     "nanocode-backend-claude",
     "nanocode-backend-codex",
     "nanocode-code-mode-engine",
+    "nanocode-durability",
+    "nanocode-http",
     "nanocode-process-contracts",
     "nanocode-sync",
 ];

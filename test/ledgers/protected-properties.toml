@@ -13364,10 +13364,18 @@ pins = "as the OpenAI twin for `nanocode_anthropic`, and its one Messages reques
 [[construct.cell]]
 package = "kata-worker"
 binary = "nanocode_capsule_live"
+test = "a_nanocode_antigravity_turn_admits_the_real_toolhost_before_its_first_model_request"
+kind = "live"
+layer = "L1"
+pins = "as the OpenAI twin for `nanocode_antigravity`: on real youki the real `nanocode_antigravity` adapter admits this build's toolhost's `Hello`, sends `/work/AGENTS.md` in its Gemini `systemInstruction`, and refuses a stand-in `Hello` with `toolhost_mismatch` before any frame or model request"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "nanocode_capsule_live"
 test = "a_toolhost_killed_mid_turn_latches_and_the_model_is_asked_nothing_more"
 kind = "live"
 layer = "L1"
-pins = "on real youki the real `nanocode_openai` adapter's tool call runs `sleep 600` in the real toolhost's capsule and the host SIGKILLs the init: `prompt` returns inside nanocode's 5 s cancel grace of the signal, ambiguous at `ModelTokens` naming `toolhost_lost`, the mock provider's own log still holds the one request 500 ms later, and `cgroup.procs` is empty before `close`; watched RED with the latch arm's `stop_turn` removed (the turn ends 5.004 s after the signal, on the grace), with the latch's stop and the seam's park on a broken wire both removed (a second request reaches the mock; either alone keeps it out) and with the outcome map not reading the latch first (no `toolhost_lost`); its `nanocode_anthropic` twin is the next row"
+pins = "on real youki the real `nanocode_openai` adapter's tool call runs `sleep 600` in the real toolhost's capsule and the host SIGKILLs the init: `prompt` returns inside nanocode's 5 s cancel grace of the signal, ambiguous at `ModelTokens` naming `toolhost_lost`, the mock provider's own log still holds the one request 500 ms later, and `cgroup.procs` is empty before `close`; watched RED with the latch arm's `stop_turn` removed (the turn ends 5.004 s after the signal, on the grace), with the latch's stop and the seam's park on a broken wire both removed (a second request reaches the mock; either alone keeps it out) and with the outcome map not reading the latch first (no `toolhost_lost`); its `nanocode_anthropic` and `nanocode_antigravity` twins follow"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -13376,6 +13384,62 @@ test = "a_toolhost_killed_mid_anthropic_turn_latches_and_the_model_is_asked_noth
 kind = "live"
 layer = "L1"
 pins = "the latch on `nanocode_anthropic`, on real youki against the real toolhost: a Code Mode cell's foreground `Bash` runs `sleep 600` in the capsule and the host SIGKILLs the init; `prompt` returns inside nanocode's 5 s cancel grace of the signal, ambiguous at `ModelTokens` (the Messages request's own per-request mark) naming `toolhost_lost`, the mock provider's own log still holds the one request 500 ms later, and `cgroup.procs` is empty before `close`; watched RED with `MessagesMark` passing every request on unmarked (the turn is ambiguous at `ToolCall`)"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "nanocode_capsule_live"
+test = "a_toolhost_killed_mid_antigravity_turn_latches_and_the_model_is_asked_nothing_more"
+kind = "live"
+layer = "L1"
+pins = "the latch on `nanocode_antigravity`, on real youki against the real toolhost: a Code Mode cell's `run_command` runs `sleep 600` in the capsule and the host SIGKILLs the init; `prompt` returns inside nanocode's 5 s cancel grace, ambiguous at `ModelTokens` naming `toolhost_lost`, with no second model request and an empty cgroup before `close`"
+
+[[construct.cell]]
+package = "kata-agent-nanocode"
+binary = "nanocode_qualification"
+test = "an_antigravity_turn_returns_the_final_message"
+kind = "host-free"
+layer = "L1"
+pins = "the Antigravity kind over a mock Gemini endpoint and a toolhost double: a Code Mode `run_command` reaches the double as an `Exec` rooted at `/work` and the final message is returned"
+
+[[construct.cell]]
+package = "kata-agent-nanocode"
+binary = "nanocode_qualification"
+test = "openai_gateways_route_with_exact_wire_paths_and_model_ids"
+kind = "host-free"
+layer = "L1"
+pins = "every `nanocode_openai` gateway (`openrouter` Responses/Chat, `vercel`, `cloudflare` Responses/Workers AI Chat, `cloudflare_gateway` BYOK, `opencode_go` Responses/Chat, and `custom_endpoint`) routes to its exact wire path, headers, and non-double-prefixed model slug"
+
+[[construct.cell]]
+package = "kata-agent-nanocode"
+binary = "nanocode_qualification"
+test = "anthropic_custom_endpoint_routes_to_the_declared_messages_url"
+kind = "host-free"
+layer = "L1"
+pins = "an Anthropic `custom_endpoint` routes directly to the declared base URL's `/v1/messages` with `x-api-key`"
+
+[[construct.cell]]
+package = "kata-agent-nanocode"
+binary = "nanocode_qualification"
+test = "antigravity_providers_route_to_their_declared_endpoints"
+kind = "host-free"
+layer = "L1"
+pins = "every `nanocode_antigravity` non-OAuth provider (`custom_endpoint`, `antigravity_gateway`, `vertex`, `vertex_express`) routes to its declared endpoint with its exact auth header and publisher path"
+
+[[construct.cell]]
+package = "kata-agent-nanocode"
+binary = "lib"
+test = "credential::tests::google_logins_select_by_provider_scrub_and_logout_cleanly"
+kind = "host-free"
+layer = "L1"
+pins = "Google Antigravity subscription, Google AI Plan, and Gemini API key logins load by `(mode, provider)`, scrub their bearer/key, report offline state, and are removed together by `logout(Google)` without touching other providers"
+
+[[construct.cell]]
+package = "kata-workflow"
+binary = "capsule_assembly"
+test = "provider_routing_folds_into_capsule_id_controls_output_schema_and_refuses_mismatches"
+kind = "host-free"
+layer = "L1"
+pins = "Chat Completions gateways omit `output_schema` while Responses gateways preserve it, `provider` folds into `CapsuleId`, and mismatched providers refuse `provider_config_invalid:` at CHECK and assembly"
 
 [[construct.cell]]
 package = "kata-worker"

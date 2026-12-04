@@ -532,6 +532,7 @@ fn install_agents(adapter: Option<&str>) {
             model: None,
             reasoning_effort: None,
             adapter: adapter.map(str::to_owned),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "api_key".to_owned(),
                 source: "kata_login".to_owned(),
@@ -599,6 +600,7 @@ fn an_agent_stage_assembles_an_agent_turn_from_the_node_declaration() {
         kata_types::execution_contract::CapsuleProcess::Agent(
             kata_types::execution_contract::AgentTurnSpec {
                 adapter: turn.adapter,
+                provider: turn.provider.clone(),
                 model: turn.model.clone(),
                 reasoning_effort: None,
                 output_schema: None,
@@ -633,6 +635,7 @@ fn an_agent_stage_assembles_the_declared_reasoning_effort() {
             model: None,
             reasoning_effort: Some("low".to_owned()),
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "api_key".to_owned(),
                 source: "kata_login".to_owned(),
@@ -737,7 +740,7 @@ fn an_agent_stage_is_refused_by_name_at_assembly_for_each_unqualified_case() {
 /// `nanocode_openai`, an `env:` API key for `nanocode_anthropic`.
 fn install_nanocode_agent(adapter: &str, env: std::collections::BTreeMap<String, String>) {
     let (mode, source) = match adapter {
-        "nanocode_openai" => ("subscription", "kata_login"),
+        "nanocode_openai" | "nanocode_antigravity" => ("subscription", "kata_login"),
         _ => ("api_key", "env:ANTHROPIC_API_KEY"),
     };
     kata_types::node_profile::install_node_agents(std::collections::BTreeMap::from([(
@@ -746,6 +749,7 @@ fn install_nanocode_agent(adapter: &str, env: std::collections::BTreeMap<String,
             model: None,
             reasoning_effort: None,
             adapter: Some(adapter.to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: mode.to_owned(),
                 source: source.to_owned(),
@@ -771,6 +775,7 @@ fn a_nanocode_block_with_no_credential_is_refused_at_assembly() {
     for (adapter, login) in [
         ("nanocode_openai", "`kata login openai`"),
         ("nanocode_anthropic", "`kata login anthropic --api-key`"),
+        ("nanocode_antigravity", "`kata login google`"),
     ] {
         kata_types::node_profile::install_node_agents(std::collections::BTreeMap::from([(
             "codex".to_owned(),
@@ -778,6 +783,7 @@ fn a_nanocode_block_with_no_credential_is_refused_at_assembly() {
                 model: None,
                 reasoning_effort: None,
                 adapter: Some(adapter.to_owned()),
+                provider: None,
                 credential: None,
                 env: std::collections::BTreeMap::new(),
             },
@@ -847,6 +853,10 @@ fn a_nanocode_kind_assembles_its_fixed_launch_and_refuses_what_the_kind_fixes() 
             "nanocode_anthropic",
             kata_types::agent::AdapterKind::NanocodeAnthropic,
         ),
+        (
+            "nanocode_antigravity",
+            kata_types::agent::AdapterKind::NanocodeAntigravity,
+        ),
     ] {
         install_nanocode_agent(adapter, std::collections::BTreeMap::default());
         let (_, capsule) = assemble().unwrap_or_else(|refusal| panic!("{adapter}: {refusal}"));
@@ -889,6 +899,7 @@ fn a_declared_credential_and_env_mint_onto_the_turn() {
             model: None,
             reasoning_effort: None,
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "subscription".to_owned(),
                 source: "kata_login".to_owned(),
@@ -1314,6 +1325,7 @@ fn the_agent_change_edit_profile_assembles_offline() {
             model: None,
             reasoning_effort: None,
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "subscription".to_owned(),
                 source: "kata_login".to_owned(),
@@ -1558,6 +1570,7 @@ fn the_check_names_every_panel_members_capsule_network() {
         model: None,
         reasoning_effort: None,
         adapter: Some("nanocode_openai".to_owned()),
+        provider: None,
         credential: Some(kata_types::config::AgentCredentialDecl {
             mode: "subscription".to_owned(),
             source: "kata_login".to_owned(),
@@ -1754,4 +1767,114 @@ fn no_output_schema_is_assembled_without_a_channel_a_strict_rendering_or_a_contr
     );
     let bare = assembled_turn(AGENT_PACK, "nanocode_openai");
     assert_eq!(bare.output_schema, None, "no produces= sends no schema");
+}
+
+/// **Chat Completions gateways omit `output_schema` while Responses gateways
+/// preserve it, `provider` folds into `CapsuleId`, and an invalid provider for
+/// the adapter refuses `provider_config_invalid:` at both CHECK and assembly.**
+#[test]
+fn provider_routing_folds_into_capsule_id_controls_output_schema_and_refuses_mismatches() {
+    use kata_types::agent::{AgentProviderConfig, OpenAiGatewayApi};
+
+    let assemble_with = |adapter: &str, provider: Option<AgentProviderConfig>, pack: &str| {
+        let mut agents = std::collections::BTreeMap::new();
+        agents.insert(
+            "codex".to_owned(),
+            kata_types::config::AgentBackendConfig::Harness {
+                model: Some("x-ai/grok-4".to_owned()),
+                reasoning_effort: None,
+                adapter: Some(adapter.to_owned()),
+                provider: provider.map(Box::new),
+                credential: Some(kata_types::config::AgentCredentialDecl {
+                    mode: "api_key".to_owned(),
+                    source: "env:OPENROUTER_API_KEY".to_owned(),
+                }),
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        kata_types::node_profile::install_node_agents(agents);
+        let program = compile_starlark_execution_program(pack, "provider-pack.star", &[])
+            .map_err(|e| e.to_string())?;
+        let bindings = bindings();
+        assemble_capsule(
+            &lowered_named(&program, "verdict"),
+            bindings.occurrence,
+            stage_named(&program, "verdict"),
+            &bindings.directive,
+            &stage_command(),
+            bindings.environment,
+            bindings.platform,
+            bindings.work_tree,
+            bindings.budgets,
+            Some(ArtifactId(hash(7))),
+            None,
+        )
+        .map_err(|e| e.to_string())
+    };
+
+    // 1. OpenRouter Responses carries `output_schema`; OpenRouter Chat omits it.
+    let (_, resp_cap) = assemble_with(
+        "nanocode_openai",
+        Some(AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Responses),
+            base_url: None,
+            app_title: None,
+            app_url: None,
+        }),
+        CONTRACT_PACK,
+    )
+    .expect("openrouter responses assembles");
+    let (_, chat_cap) = assemble_with(
+        "nanocode_openai",
+        Some(AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+            app_title: None,
+            app_url: None,
+        }),
+        CONTRACT_PACK,
+    )
+    .expect("openrouter chat assembles");
+    let (_, direct_cap) =
+        assemble_with("nanocode_openai", None, CONTRACT_PACK).expect("direct openai assembles");
+
+    let kata_types::execution_contract::CapsuleProcess::Agent(resp_turn) = resp_cap.process()
+    else {
+        panic!("expected Agent process");
+    };
+    let kata_types::execution_contract::CapsuleProcess::Agent(chat_turn) = chat_cap.process()
+    else {
+        panic!("expected Agent process");
+    };
+    assert!(
+        resp_turn.output_schema.is_some(),
+        "Responses gateway carries schema"
+    );
+    assert_eq!(
+        chat_turn.output_schema, None,
+        "Chat gateway omits Responses schema"
+    );
+    assert_ne!(
+        resp_cap.id(),
+        direct_cap.id(),
+        "provider folds into CapsuleId"
+    );
+    assert_ne!(
+        resp_cap.id(),
+        chat_cap.id(),
+        "gateway api mode folds into CapsuleId"
+    );
+
+    // 2. Mismatched provider is refused `provider_config_invalid:` at CHECK.
+    kata_types::node_profile::mark_node_installed();
+    let refusal = assemble_with(
+        "nanocode_anthropic",
+        Some(AgentProviderConfig::Vercel { base_url: None }),
+        AGENT_PACK,
+    )
+    .expect_err("vercel on anthropic must refuse");
+    assert!(
+        refusal.contains("provider_config_invalid:"),
+        "expected provider_config_invalid refusal: {refusal}"
+    );
 }

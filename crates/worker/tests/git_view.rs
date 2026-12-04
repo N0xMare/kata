@@ -322,6 +322,7 @@ fn agent_capsule_viewed(
         vec![mapping("/work")],
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,
@@ -885,6 +886,7 @@ fn plan_capsule(view: Option<CapsuleGitView>) -> Capsule {
         ],
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,

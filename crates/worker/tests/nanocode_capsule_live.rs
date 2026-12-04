@@ -55,7 +55,8 @@ use kata_types::agent::{AdapterKind, HarnessCredential, Prompt};
 use kata_types::primitives::ContentHash;
 use kata_worker::interactive_capsule::InteractiveTeardown;
 use mock_provider::{
-    MockProvider, Reply, claude_code_reply, code_reply, exec_command_reply, message_reply, usage,
+    MockProvider, Reply, antigravity_run_command_reply, antigravity_text_reply, antigravity_usage,
+    claude_code_reply, code_reply, exec_command_reply, message_reply, usage,
 };
 use nix::sys::signal::Signal;
 use nix::unistd::Pid;
@@ -72,6 +73,7 @@ kata_code_mode_host::interpreter_entry!();
 /// The model each kind's prompt names: one nanocode knows, so its defaults apply.
 const OPENAI_MODEL: &str = "gpt-6-luna";
 const ANTHROPIC_MODEL: &str = "claude-sonnet-4-6";
+const ANTIGRAVITY_MODEL: &str = "gemini-2.5-flash";
 
 /// The bound on a turn the cell expects to end: a regression fails the cell rather
 /// than hanging it. A turn end's two bounded steps take at most 5 s each.
@@ -96,6 +98,7 @@ fn adapter(kind: AdapterKind, mock: &MockProvider) -> NanocodeAdapter {
             NanocodeAdapter::anthropic(),
             format!("{}/messages", mock.url),
         ),
+        AdapterKind::NanocodeAntigravity => (NanocodeAdapter::antigravity(), mock.url.clone()),
     };
     adapter.with_endpoint(TestEndpoint {
         url,
@@ -109,10 +112,12 @@ fn prompt(kind: AdapterKind, text: &str) -> Prompt {
     let model = match kind {
         AdapterKind::NanocodeAnthropic => ANTHROPIC_MODEL,
         AdapterKind::NanocodeOpenai => OPENAI_MODEL,
+        AdapterKind::NanocodeAntigravity => ANTIGRAVITY_MODEL,
     };
     let auth = HarnessAuth::api_key(kind, "sk-mock-not-a-real-key".to_owned());
     Prompt {
         text: text.to_owned(),
+        provider: None,
         model_hint: Some(model.into()),
         effort_hint: None,
         output_schema: None,
@@ -125,6 +130,7 @@ fn final_reply(kind: AdapterKind, text: &str) -> Reply {
     match kind {
         AdapterKind::NanocodeAnthropic => mock_provider::claude_text_reply(text),
         AdapterKind::NanocodeOpenai => message_reply("final", text, usage(1, 0, 1)),
+        AdapterKind::NanocodeAntigravity => antigravity_text_reply(text),
     }
 }
 
@@ -370,6 +376,24 @@ fn a_nanocode_anthropic_turn_admits_the_real_toolhost_before_its_first_model_req
     );
 }
 
+/// **A `nanocode_antigravity` turn admits the real toolhost's `Hello`, and the
+/// capsule's `/work/AGENTS.md` it reads reaches the model; a stand-in's `Hello`
+/// is refused before any frame or model request.** The nanocode Antigravity
+/// kind's real-binary row.
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its INSTALLED AppArmor profile, a delegated user \
+            scope, the fixture closure realised) AND instrument-dependent (`cargo build -p \
+            kata-provider-youki --bin kata-provider-youki` and `cargo build -p kata-toolhost \
+            --target x86_64-unknown-linux-musl`). Rides `oci-live-smoke`."]
+fn a_nanocode_antigravity_turn_admits_the_real_toolhost_before_its_first_model_request() {
+    delegated(
+        "a_nanocode_antigravity_turn_admits_the_real_toolhost_before_its_first_model_request",
+        the_real_toolhost_is_admitted_before_the_first_model_request(
+            AdapterKind::NanocodeAntigravity,
+        ),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The turn's end, against the real toolhost
 // ---------------------------------------------------------------------------
@@ -489,6 +513,12 @@ async fn a_toolhost_killed_mid_turn_latches(kind: AdapterKind) {
             &json!({"cmd": "exec sleep 600", "yield_time_ms": 30_000}),
             usage(1, 0, 1),
         ),
+        AdapterKind::NanocodeAntigravity => antigravity_run_command_reply(
+            "r1",
+            "exec sleep 600",
+            10_000,
+            Some(antigravity_usage(1, 0, 1, 0)),
+        ),
     };
     let mock = MockProvider::start(vec![
         tool_call,
@@ -580,6 +610,19 @@ fn a_toolhost_killed_mid_anthropic_turn_latches_and_the_model_is_asked_nothing_m
     delegated(
         "a_toolhost_killed_mid_anthropic_turn_latches_and_the_model_is_asked_nothing_more",
         a_toolhost_killed_mid_turn_latches(AdapterKind::NanocodeAnthropic),
+    );
+}
+
+/// **The latch, on `nanocode_antigravity`** ([`a_toolhost_killed_mid_turn_latches`]).
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its INSTALLED AppArmor profile, a delegated user \
+            scope, the fixture closure realised) AND instrument-dependent (`cargo build -p \
+            kata-provider-youki --bin kata-provider-youki` and `cargo build -p kata-toolhost \
+            --target x86_64-unknown-linux-musl`). Rides `oci-live-smoke`."]
+fn a_toolhost_killed_mid_antigravity_turn_latches_and_the_model_is_asked_nothing_more() {
+    delegated(
+        "a_toolhost_killed_mid_antigravity_turn_latches_and_the_model_is_asked_nothing_more",
+        a_toolhost_killed_mid_turn_latches(AdapterKind::NanocodeAntigravity),
     );
 }
 

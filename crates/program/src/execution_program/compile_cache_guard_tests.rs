@@ -64,6 +64,7 @@ workflow(
             model: None,
             reasoning_effort: None,
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "subscription".to_owned(),
                 source: "kata_login".to_owned(),

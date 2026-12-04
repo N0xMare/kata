@@ -597,12 +597,11 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for `agent_harness` moving when `nanocode` bumped
-        // `8ec3b215` -> `1c6b2cec96` (including the updated `code-mode-engine`
-        // digest with virtual `node:*` + `web.js` shims).
+        // Re-pinned for `agent_harness` moving when `nanocode_antigravity` and
+        // `HOST_SET_ANTIGRAVITY` were added to `kata_agent_nanocode::harness_identity()`.
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "bb84570bf8ed54c6950080a2aa47817232403bb604f0e56687452a85b9db41a5",
+            "554a0991384ae5f2c657dbb4ba8040363df178ca265eb19302a97c1fa835155d",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

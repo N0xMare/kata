@@ -3,9 +3,9 @@
 //! nanocode's agent loop runs in the worker, and every tool call it makes goes
 //! through nanocode's host seam (`ShellExecutor`, `ForegroundExecutor` and
 //! `FileHost` in `nanocode-process-contracts`), which kata implements over the stage
-//! capsule. kata uses only the direct backend crates, `nanocode-backend-codex` and
-//! `nanocode-backend-claude`, never the `nanocode` facade or its `Runtime`: kata, not
-//! nanocode, is the authority on durability.
+//! capsule. kata uses only the direct backend crates (`nanocode-backend-codex`,
+//! `nanocode-backend-claude`, `nanocode-backend-antigravity`), never the `nanocode`
+//! facade or its `Runtime`: kata, not nanocode, is the authority on durability.
 //!
 //! [`adapter`] is kata's `AgentAdapter` for the harness kinds. [`credential`] is
 //! kata's own login for them: the one host-side module (the owner-only login
@@ -115,7 +115,7 @@ pub fn install_code_mode_limits() {
 /// definition did not serialize, or the interpreter's syscall filter does not
 /// compile.
 pub fn harness_identity() -> Result<serde_json::Value, String> {
-    let (codex, claude) = adapter::host_tool_definitions()?;
+    let (codex, claude, antigravity) = adapter::host_tool_definitions()?;
     let CodeModeLimits {
         memory_bytes,
         thread_stack_bytes,
@@ -152,6 +152,14 @@ pub fn harness_identity() -> Result<serde_json::Value, String> {
                 "shell": adapter::CAPSULE_SHELL,
                 "platform": adapter::PLATFORM,
                 "removed_system_blocks": adapter::removed_system_blocks(),
+            },
+        },
+        "antigravity": {
+            "tool_definitions": antigravity,
+            "instructions": {
+                "working_directory": adapter::WORKSPACE,
+                "app_data": adapter::ANTIGRAVITY_APP_DATA,
+                "capsule_statement": adapter::CAPSULE_STATEMENT,
             },
         },
     }))
@@ -191,6 +199,18 @@ pub const HOST_SET_CODEX: [&str; 5] = [
 /// from memory and `TaskStop` aborts it by dropping the call's future. Neither
 /// reaches the capsule any other way.
 pub const HOST_SET_CLAUDE: [&str; 6] = ["Read", "Write", "Edit", "Bash", "TaskOutput", "TaskStop"];
+
+/// Exactly the tools nanocode's antigravity backend registers over the host seam
+/// (`nanocode_backend_antigravity::host_tools`). `read_file`, `write_file` and
+/// `edit_file` reach the capsule through `FileHost`; `run_command` and
+/// `manage_task` through `ShellExecutor`.
+pub const HOST_SET_ANTIGRAVITY: [&str; 5] = [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "manage_task",
+];
 
 /// The limits for every Code Mode cell in this process, which
 /// [`install_code_mode_limits`] hands to kata's interpreter host
@@ -348,7 +368,15 @@ mod tests {
                 ],
             })
         );
-        for backend in ["codex", "claude"] {
+        assert_eq!(
+            identity["antigravity"]["instructions"],
+            serde_json::json!({
+                "working_directory": "/work",
+                "app_data": "/tmp/kata-antigravity",
+                "capsule_statement": adapter::CAPSULE_STATEMENT,
+            })
+        );
+        for backend in ["codex", "claude", "antigravity"] {
             assert!(
                 !identity[backend]["tool_definitions"]
                     .as_array()
@@ -361,6 +389,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "antigravity",
                 "claude",
                 "code_mode_engine_digest",
                 "code_mode_limits",
@@ -368,7 +397,7 @@ mod tests {
                 "codex",
                 "nanocode_rev"
             ],
-            "no fact beside these six"
+            "no fact beside these seven"
         );
     }
 }

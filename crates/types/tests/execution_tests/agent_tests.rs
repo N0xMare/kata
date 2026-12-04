@@ -56,6 +56,7 @@ fn backend_type_shell_label_is_shell() {
 fn prompt_roundtrip() {
     json_roundtrip(Prompt {
         text: "Hello".to_owned(),
+        provider: None,
         credential: None,
         model_hint: None,
         effort_hint: None,

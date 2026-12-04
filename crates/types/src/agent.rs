@@ -187,16 +187,27 @@ impl BillingBackend {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterKind {
-    /// The embedded nanocode harness on the OpenAI Responses API.
+    /// The embedded nanocode harness on the OpenAI Responses / Chat Completions API
+    /// (OpenAI direct, OpenRouter, Vercel AI Gateway, Cloudflare Workers AI / AI Gateway,
+    /// OpenCode Go, or any custom OpenAI-compatible endpoint).
     NanocodeOpenai,
-    /// The embedded nanocode harness on the Anthropic Messages API.
+    /// The embedded nanocode harness on the Anthropic Messages API
+    /// (Anthropic direct or a custom Anthropic-compatible endpoint).
     NanocodeAnthropic,
+    /// The embedded nanocode harness on Google's Gemini / Vertex AI / Antigravity API
+    /// (Gemini API key, Vertex AI, Vertex Express, Antigravity subscription, Google AI Plan,
+    /// or a custom Antigravity gateway).
+    NanocodeAntigravity,
 }
 
 impl AdapterKind {
     /// Every kind, in a stable order. Used by the qualification matrix so a
     /// new kind cannot be added without a row.
-    pub const ALL: [Self; 2] = [Self::NanocodeOpenai, Self::NanocodeAnthropic];
+    pub const ALL: [Self; 3] = [
+        Self::NanocodeOpenai,
+        Self::NanocodeAnthropic,
+        Self::NanocodeAntigravity,
+    ];
 
     /// Stable snake_case label, identical to the serde representation.
     #[must_use]
@@ -204,21 +215,24 @@ impl AdapterKind {
         match self {
             Self::NanocodeOpenai => "nanocode_openai",
             Self::NanocodeAnthropic => "nanocode_anthropic",
+            Self::NanocodeAntigravity => "nanocode_antigravity",
         }
     }
 
     /// Whether this build serves a turn of this kind under a credential of
-    /// `mode`. Both embedded harness adapters (`nanocode_openai` and
-    /// `nanocode_anthropic`) serve both `api_key` and `subscription` modes via
-    /// kata's own owner-only login store (`kata-worker login openai` /
-    /// `kata-worker login anthropic`). No wildcard arm.
+    /// `mode`. All three embedded harness adapters (`nanocode_openai`,
+    /// `nanocode_anthropic`, `nanocode_antigravity`) serve both `api_key` and
+    /// `subscription` modes via kata's own owner-only login store (`kata login
+    /// openai` / `kata login anthropic` / `kata login google`). No wildcard arm.
     #[must_use]
     pub const fn serves_credential_mode(self, mode: crate::metering::CredentialMode) -> bool {
         match self {
-            Self::NanocodeAnthropic | Self::NanocodeOpenai => match mode {
-                crate::metering::CredentialMode::ApiKey
-                | crate::metering::CredentialMode::Subscription => true,
-            },
+            Self::NanocodeAnthropic | Self::NanocodeOpenai | Self::NanocodeAntigravity => {
+                match mode {
+                    crate::metering::CredentialMode::ApiKey
+                    | crate::metering::CredentialMode::Subscription => true,
+                }
+            }
         }
     }
 
@@ -230,10 +244,14 @@ impl AdapterKind {
     /// * `NanocodeOpenai` — nanocode's public `OpenAiBuilder::strict_json_schema`
     ///   (`StrictJsonSchema { type: "json_schema", strict: true, name, schema }`
     ///   as the Responses `text.format`, nanocode `8ec3b215`); unpatched.
+    ///   (When routed over a Chat Completions gateway, `AgentTurnSpec::carries_strict_output_schema`
+    ///   returns `false`.)
     /// * `NanocodeAnthropic` — no: nanocode's Messages client's
-    ///   `OutputConfig` carries `effort` only (nanocode `8ec3b215`).
+    ///   `OutputConfig` carries `effort` only.
+    /// * `NanocodeAntigravity` — no: nanocode's Antigravity driver does not
+    ///   carry a per-turn strict output schema.
     ///
-    /// Capsule assembly fills [`AgentTurnSpec::output_schema`] only for a kind
+    /// Capsule assembly fills [`AgentTurnSpec::output_schema`] only for a turn
     /// answering true, and `Capsule::new` refuses a schema on any other
     /// (`capsule_agent_output_schema_uncarried`). No wildcard arm.
     ///
@@ -242,7 +260,7 @@ impl AdapterKind {
     pub const fn carries_strict_output_schema(self) -> bool {
         match self {
             Self::NanocodeOpenai => true,
-            Self::NanocodeAnthropic => false,
+            Self::NanocodeAnthropic | Self::NanocodeAntigravity => false,
         }
     }
 
@@ -264,21 +282,478 @@ impl AdapterKind {
     /// off the vendor's own per-turn report — every `model.call.completed`'s
     /// counts, summed, disjoint — so no class is charged at zero.
     ///
-    /// `NanocodeOpenai` calls OpenAI's models, but it is `None`: kata carries no
-    /// OpenAI price row it has re-verified for the models a `nanocode_openai`
-    /// turn runs, and a kind does not start billing on rates nobody re-checked.
-    /// So every turn it runs meters `Unavailable` (tokens kept) even on an
-    /// `api_key` credential — the reason a hard dollar bound covering such a
-    /// stage refuses at CHECK (`cost_bound_unenforceable_unpriced_adapter`)
-    /// rather than halting after the spend. Verified OpenAI rows, and the rate
-    /// key they would carry, are what move it to `Some`, and that commit
-    /// re-pins `only_a_nanocode_anthropic_api_key_turn_is_priced`. The
-    /// kind→rate mapping lives here alone, never at the metering call site.
+    /// `NanocodeOpenai` and `NanocodeAntigravity` return `None`: kata carries
+    /// no re-verified price rows for them yet, so every turn meters
+    /// `Unavailable` (tokens kept) and hard dollar bounds refuse at CHECK
+    /// (`cost_bound_unenforceable_unpriced_adapter`) rather than halting after
+    /// spend.
     #[must_use]
     pub const fn billing_backend(self) -> Option<BillingBackend> {
         match self {
             Self::NanocodeAnthropic => Some(BillingBackend::Anthropic),
-            Self::NanocodeOpenai => None,
+            Self::NanocodeOpenai | Self::NanocodeAntigravity => None,
+        }
+    }
+}
+
+/// Which OpenAI-family wire API a gateway uses on `nanocode_openai`.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiGatewayApi {
+    /// OpenAI Responses API (`/responses`).
+    #[default]
+    Responses,
+    /// OpenAI Chat Completions API (`/chat/completions`).
+    Chat,
+}
+
+/// Optional non-secret upstream provider/gateway routing declared under
+/// `[agents.<label>] provider = { kind = "...", ... }` in `kata.toml`.
+///
+/// Folded into `AgentTurnSpec` (and therefore `CapsuleId`) when `Some`, and
+/// omitted on serialize when `None` so existing direct-provider capsules keep
+/// byte-identical hashes. Carries ZERO secrets — all credentials travel through
+/// `[agents.<label>] credential = { mode, source }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentProviderConfig {
+    /// OpenRouter (`https://openrouter.ai/api/v1`) via Responses API (default)
+    /// or Chat Completions (`api = "chat"`). Requires `adapter = "nanocode_openai"`
+    /// and `mode = "api_key"`.
+    Openrouter {
+        /// `responses` (default) or `chat`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<OpenAiGatewayApi>,
+        /// Optional override of the OpenRouter base URL (e.g., proxy or local mock).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        /// Optional `X-OpenRouter-Title` attribution header.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_title: Option<String>,
+        /// Optional `HTTP-Referer` attribution header.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_url: Option<String>,
+    },
+    /// Vercel AI Gateway (`https://ai-gateway.vercel.sh/v1`, Responses API).
+    /// Requires `adapter = "nanocode_openai"` and `mode = "api_key"`.
+    Vercel {
+        /// Optional override of the Vercel AI Gateway base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// Cloudflare Unified AI API (`.../accounts/{account_id}/ai/v1`) or
+    /// Cloudflare Workers AI Chat Completions (`api = "chat"`).
+    /// Requires `adapter = "nanocode_openai"` and `mode = "api_key"`.
+    Cloudflare {
+        /// Cloudflare account identifier (single URL path segment).
+        account_id: String,
+        /// Optional Cloudflare AI Gateway ID (`cf-aig-gateway-id`, Responses API only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_id: Option<String>,
+        /// `responses` (default) or `chat` (Workers AI `@cf/...` models).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<OpenAiGatewayApi>,
+        /// Optional override of the Cloudflare base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// Cloudflare AI Gateway provider-native OpenAI endpoint
+    /// (`https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/openai`).
+    /// When `byok_alias` is set, the lifted `api_key` credential is sent as
+    /// `cf-aig-authorization` (BYOK); otherwise it is sent as `Authorization`.
+    /// Requires `adapter = "nanocode_openai"` and `mode = "api_key"`.
+    CloudflareGateway {
+        /// Cloudflare account identifier (single URL path segment).
+        account_id: String,
+        /// Cloudflare AI Gateway identifier (single URL path segment).
+        gateway_id: String,
+        /// Optional Cloudflare BYOK alias (`cf-aig-byok-alias`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byok_alias: Option<String>,
+        /// Optional override of the Cloudflare Gateway base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) via Responses
+    /// API (default) or Chat Completions (`api = "chat"`).
+    /// Requires `adapter = "nanocode_openai"` and `mode = "api_key"`.
+    OpencodeGo {
+        /// `responses` (default) or `chat`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api: Option<OpenAiGatewayApi>,
+        /// Optional override of the OpenCode Go base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// Any custom provider endpoint URL: OpenAI-compatible Responses API on
+    /// `nanocode_openai`, Anthropic Messages API on `nanocode_anthropic`, or
+    /// custom Gemini API base URL (`x-goog-api-key`) on `nanocode_antigravity`.
+    /// Requires `mode = "api_key"`.
+    CustomEndpoint {
+        /// Base URL (`http://` or `https://`, no embedded userinfo/query/fragment).
+        base_url: String,
+    },
+    /// Antigravity LLM Gateway (`AGY_LLM_GATEWAY_URL`, `Authorization: Bearer`
+    /// with gateway tier header — serves Gemini and Claude models through an
+    /// Antigravity gateway). Requires `adapter = "nanocode_antigravity"` and
+    /// `mode = "api_key"`.
+    AntigravityGateway {
+        /// Gateway base URL (`http://` or `https://`, no embedded userinfo/query/fragment).
+        base_url: String,
+    },
+    /// Google Vertex AI (`{location}-aiplatform.googleapis.com` or
+    /// `aiplatform.googleapis.com` for `"global"`).
+    /// Requires `adapter = "nanocode_antigravity"` and `mode = "api_key"`
+    /// (carrying an OAuth access token from `env:<VAR>` or `kata_login`).
+    Vertex {
+        /// Google Cloud project identifier.
+        project: String,
+        /// Vertex AI location (defaults to `"global"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+        /// Optional override of the Vertex AI base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// Google Vertex AI Express Mode (`aiplatform.googleapis.com`, `x-goog-api-key`).
+    /// Requires `adapter = "nanocode_antigravity"` and `mode = "api_key"`.
+    VertexExpress {
+        /// Optional override of the Vertex Express base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+    /// Google AI Plan (Interactions API `/v1beta/interactions:createPerUserQuota`).
+    /// Requires `adapter = "nanocode_antigravity"` and `mode = "subscription"`
+    /// (`source = "kata_login"`, written by `kata-worker login google --ai-plan`).
+    GoogleAiPlan {
+        /// Optional override of the Google AI Plan base URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+}
+
+/// Validate a non-secret provider base URL: must be `http://` or `https://`
+/// with a non-empty host, no embedded userinfo (`user:pass@`), no query or
+/// fragment, and no whitespace or ASCII control characters.
+fn validate_provider_base_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("`base_url` must not be empty".to_owned());
+    }
+    if trimmed != url || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("`base_url` must not contain whitespace or control characters".to_owned());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "`base_url` must start with `https://` or `http://`".to_owned())?;
+    if rest.contains(['?', '#']) {
+        return Err("`base_url` must not contain a query string or fragment".to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("`base_url` must include a host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err(
+            "`base_url` must not embed credentials (`user@host`); declare credentials under `credential`"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate a single URL path segment (Cloudflare account/gateway IDs, GCP project/location).
+fn validate_path_segment(field: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if matches!(trimmed, "" | "." | "..")
+        || trimmed != value
+        || value.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '/' | '\\' | '?' | '#' | '%' | '@')
+        })
+    {
+        return Err(format!(
+            "`{field}` must be a single non-empty URL path segment without whitespace"
+        ));
+    }
+    Ok(())
+}
+
+impl AgentProviderConfig {
+    /// Stable snake_case kind label.
+    #[must_use]
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Openrouter { .. } => "openrouter",
+            Self::Vercel { .. } => "vercel",
+            Self::Cloudflare { .. } => "cloudflare",
+            Self::CloudflareGateway { .. } => "cloudflare_gateway",
+            Self::OpencodeGo { .. } => "opencode_go",
+            Self::CustomEndpoint { .. } => "custom_endpoint",
+            Self::AntigravityGateway { .. } => "antigravity_gateway",
+            Self::Vertex { .. } => "vertex",
+            Self::VertexExpress { .. } => "vertex_express",
+            Self::GoogleAiPlan { .. } => "google_ai_plan",
+        }
+    }
+
+    /// True iff this provider routes `nanocode_openai` over the Chat Completions
+    /// gateway (which does not carry Responses `text.format` strict JSON schemas).
+    #[must_use]
+    pub const fn uses_chat_completions(&self) -> bool {
+        matches!(
+            self,
+            Self::Openrouter {
+                api: Some(OpenAiGatewayApi::Chat),
+                ..
+            } | Self::Cloudflare {
+                api: Some(OpenAiGatewayApi::Chat),
+                ..
+            } | Self::OpencodeGo {
+                api: Some(OpenAiGatewayApi::Chat),
+                ..
+            }
+        )
+    }
+
+    /// Validate that this provider configuration is well-formed and compatible
+    /// with `adapter` and (when known) `credential_mode`.
+    ///
+    /// # Errors
+    /// Returns a human-readable refusal description prefixed by callers with
+    /// `provider_config_invalid:`.
+    pub fn validate_for(
+        &self,
+        adapter: AdapterKind,
+        credential_mode: Option<crate::metering::CredentialMode>,
+    ) -> Result<(), String> {
+        use crate::metering::CredentialMode;
+
+        match self {
+            Self::Openrouter {
+                api,
+                base_url,
+                app_title,
+                app_url,
+            } => {
+                if adapter != AdapterKind::NanocodeOpenai {
+                    return Err(format!(
+                        "provider `openrouter` requires `adapter = \"nanocode_openai\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `openrouter` requires `credential.mode = \"api_key\"`".to_owned(),
+                    );
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                if *api == Some(OpenAiGatewayApi::Chat)
+                    && (app_title.is_some() || app_url.is_some())
+                {
+                    return Err(
+                        "`app_title` and `app_url` apply to OpenRouter Responses API (`api = \"responses\"`), not `api = \"chat\"`"
+                            .to_owned(),
+                    );
+                }
+                for (name, val) in [("app_title", app_title), ("app_url", app_url)] {
+                    if let Some(v) = val
+                        && (v.trim().is_empty() || v.bytes().any(|b| b < 0x20 || b == 0x7f))
+                    {
+                        return Err(format!("`{name}` must be non-empty visible ASCII"));
+                    }
+                }
+                Ok(())
+            }
+            Self::Vercel { base_url } => {
+                if adapter != AdapterKind::NanocodeOpenai {
+                    return Err(format!(
+                        "provider `vercel` requires `adapter = \"nanocode_openai\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `vercel` requires `credential.mode = \"api_key\"`".to_owned()
+                    );
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::Cloudflare {
+                account_id,
+                gateway_id,
+                api,
+                base_url,
+            } => {
+                if adapter != AdapterKind::NanocodeOpenai {
+                    return Err(format!(
+                        "provider `cloudflare` requires `adapter = \"nanocode_openai\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `cloudflare` requires `credential.mode = \"api_key\"`".to_owned(),
+                    );
+                }
+                validate_path_segment("account_id", account_id)?;
+                if let Some(gid) = gateway_id {
+                    if *api == Some(OpenAiGatewayApi::Chat) {
+                        return Err(
+                            "`gateway_id` applies to the Cloudflare unified Responses API, not `api = \"chat\"`"
+                                .to_owned(),
+                        );
+                    }
+                    validate_path_segment("gateway_id", gid)?;
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::CloudflareGateway {
+                account_id,
+                gateway_id,
+                byok_alias,
+                base_url,
+            } => {
+                if adapter != AdapterKind::NanocodeOpenai {
+                    return Err(format!(
+                        "provider `cloudflare_gateway` requires `adapter = \"nanocode_openai\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `cloudflare_gateway` requires `credential.mode = \"api_key\"`"
+                            .to_owned(),
+                    );
+                }
+                validate_path_segment("account_id", account_id)?;
+                validate_path_segment("gateway_id", gateway_id)?;
+                if let Some(alias) = byok_alias
+                    && (alias.trim().is_empty() || alias.bytes().any(|b| b < 0x20 || b == 0x7f))
+                {
+                    return Err("`byok_alias` must be non-empty visible ASCII".to_owned());
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::OpencodeGo { api: _, base_url } => {
+                if adapter != AdapterKind::NanocodeOpenai {
+                    return Err(format!(
+                        "provider `opencode_go` requires `adapter = \"nanocode_openai\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `opencode_go` requires `credential.mode = \"api_key\"`"
+                            .to_owned(),
+                    );
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::CustomEndpoint { base_url } => {
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `custom_endpoint` requires `credential.mode = \"api_key\"`"
+                            .to_owned(),
+                    );
+                }
+                validate_provider_base_url(base_url)
+            }
+            Self::AntigravityGateway { base_url } => {
+                if adapter != AdapterKind::NanocodeAntigravity {
+                    return Err(format!(
+                        "provider `antigravity_gateway` requires `adapter = \"nanocode_antigravity\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `antigravity_gateway` requires `credential.mode = \"api_key\"`"
+                            .to_owned(),
+                    );
+                }
+                validate_provider_base_url(base_url)
+            }
+            Self::Vertex {
+                project,
+                location,
+                base_url,
+            } => {
+                if adapter != AdapterKind::NanocodeAntigravity {
+                    return Err(format!(
+                        "provider `vertex` requires `adapter = \"nanocode_antigravity\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `vertex` requires `credential.mode = \"api_key\"` (supply an OAuth access token via `env:<VAR>` or `kata_login`)"
+                            .to_owned(),
+                    );
+                }
+                validate_path_segment("project", project)?;
+                if let Some(loc) = location {
+                    validate_path_segment("location", loc)?;
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::VertexExpress { base_url } => {
+                if adapter != AdapterKind::NanocodeAntigravity {
+                    return Err(format!(
+                        "provider `vertex_express` requires `adapter = \"nanocode_antigravity\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::Subscription) {
+                    return Err(
+                        "provider `vertex_express` requires `credential.mode = \"api_key\"`"
+                            .to_owned(),
+                    );
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
+            Self::GoogleAiPlan { base_url } => {
+                if adapter != AdapterKind::NanocodeAntigravity {
+                    return Err(format!(
+                        "provider `google_ai_plan` requires `adapter = \"nanocode_antigravity\"`, not `{}`",
+                        adapter.as_label()
+                    ));
+                }
+                if credential_mode == Some(CredentialMode::ApiKey) {
+                    return Err(
+                        "provider `google_ai_plan` requires `credential.mode = \"subscription\"` with `source = \"kata_login\"`"
+                            .to_owned(),
+                    );
+                }
+                if let Some(url) = base_url {
+                    validate_provider_base_url(url)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -550,6 +1025,9 @@ pub struct Prompt {
     /// [`output_schema`]: crate::execution_contract::AgentTurnSpec::output_schema
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
+    /// Optional upstream provider/gateway routing declared on `[agents.<label>] provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AgentProviderConfig>,
     /// The credential the worker resolved for this turn from the node's
     /// `[agents.<label>] credential`, carried in-process to the harness.
     /// Skipped on serialize by construction: a `Prompt` never carries the
@@ -648,6 +1126,7 @@ mod tests {
             model_hint: None,
             effort_hint: None,
             output_schema: None,
+            provider: None,
             credential: Some(credential),
         };
         assert!(!format!("{prompt:?}").contains(secret));

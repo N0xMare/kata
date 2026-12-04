@@ -217,6 +217,7 @@ pub fn coverage(kind: AdapterKind, requirement: Requirement) -> Coverage {
     match kind {
         AdapterKind::NanocodeOpenai => nanocode_openai_coverage(requirement),
         AdapterKind::NanocodeAnthropic => nanocode_anthropic_coverage(requirement),
+        AdapterKind::NanocodeAntigravity => nanocode_antigravity_coverage(requirement),
     }
 }
 
@@ -432,6 +433,88 @@ pub const fn nanocode_anthropic_coverage(requirement: Requirement) -> Coverage {
     }
 }
 
+/// The `nanocode_antigravity` column: `kata-agent-nanocode`'s
+/// `nanocode_qualification` cells against the mock Gemini / Antigravity
+/// endpoint and the toolhost double, plus its shared in-crate unit cells and
+/// real-binary row against the real `kata-toolhost` in a real capsule.
+///
+/// # Errors in classification are compile errors
+///
+/// No wildcard arm.
+#[must_use]
+pub const fn nanocode_antigravity_coverage(requirement: Requirement) -> Coverage {
+    match requirement {
+        Requirement::Handshake => Coverage::Test(
+            "a_toolhost_with_another_source_digest_is_refused_before_any_model_call",
+            Tier::Hermetic,
+        ),
+        Requirement::NormalResult => Coverage::Test(
+            "an_antigravity_turn_returns_the_final_message",
+            Tier::Hermetic,
+        ),
+        Requirement::Cancellation => Coverage::Test(
+            "an_antigravity_confirmed_cancel_carries_partial_usage",
+            Tier::Hermetic,
+        ),
+        // `AntigravityHarness` executes pinned host tools directly without an
+        // in-process QuickJS thread backend; its unconfirmed-cancel path is the
+        // same shared `drive` / `unconfirmed_stop` code in `session.rs` pinned
+        // by this cell.
+        Requirement::CancellationUnacknowledged => Coverage::Test(
+            "an_unconfirmed_cancel_is_ambiguous_at_the_crossed_class",
+            Tier::Hermetic,
+        ),
+        Requirement::UsageReported => Coverage::Test(
+            "an_antigravity_turns_usage_is_summed_per_model_call",
+            Tier::Hermetic,
+        ),
+        Requirement::UsageUnknown => Coverage::Test(
+            "an_antigravity_call_stating_no_usage_leaves_the_usage_unknown",
+            Tier::Hermetic,
+        ),
+        Requirement::NoHostProbe => Coverage::Test(
+            "no_host_probe_without_a_supplied_environment",
+            Tier::Hermetic,
+        ),
+        Requirement::RedispatchRederivesSessionId => Coverage::Test(
+            "the_antigravity_session_id_is_rederived_from_the_seed",
+            Tier::Hermetic,
+        ),
+        Requirement::WatermarkPrecedesTheWrite => Coverage::Test(
+            "the_first_antigravity_request_marks_model_tokens",
+            Tier::Hermetic,
+        ),
+        Requirement::UnaskedInterruptionIsNotACancel => {
+            Coverage::Test("an_unasked_turn_cancelled_is_ambiguous", Tier::Hermetic)
+        }
+        Requirement::PerTurnStateIsReset => {
+            Coverage::Test("a_second_prompt_on_one_session_is_refused", Tier::Hermetic)
+        }
+        Requirement::CloseEscalatesPastShutdown => {
+            Coverage::Test("close_escalates_past_a_swallowed_shutdown", Tier::Hermetic)
+        }
+        Requirement::RefusedTurnStart | Requirement::FailedTurnCarriesItsReason => Coverage::Test(
+            "a_provider_refusal_fails_the_turn_with_the_providers_reason",
+            Tier::Hermetic,
+        ),
+        Requirement::DisconnectAfterIssuance | Requirement::ParseFailureNamed => Coverage::Test(
+            "a_toolhost_frame_the_codec_refuses_is_named_in_the_outcome",
+            Tier::Hermetic,
+        ),
+        Requirement::RestartCleanup => Coverage::Test(
+            "every_turn_end_kills_the_capsules_processes_before_the_outcome",
+            Tier::Hermetic,
+        ),
+        Requirement::BoundedOwnership => {
+            Coverage::Test("a_scope_without_work_is_refused_at_open", Tier::Hermetic)
+        }
+        Requirement::RealBinaryHandshake => Coverage::Test(
+            "a_nanocode_antigravity_turn_admits_the_real_toolhost_before_its_first_model_request",
+            Tier::RealBinary,
+        ),
+    }
+}
+
 // ── the checks ---------------------------------------------------------------
 
 fn crate_root() -> PathBuf {
@@ -444,7 +527,9 @@ fn crate_root() -> PathBuf {
 /// real capsule, read by path.
 fn proving_dirs(kind: AdapterKind) -> Vec<PathBuf> {
     match kind {
-        AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAnthropic => {
+        AdapterKind::NanocodeOpenai
+        | AdapterKind::NanocodeAnthropic
+        | AdapterKind::NanocodeAntigravity => {
             let nanocode = crate_root().join("../agent-nanocode");
             vec![
                 nanocode.join("tests"),

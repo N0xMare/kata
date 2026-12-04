@@ -49,7 +49,7 @@ use kata_agent::adapter::{
 use kata_agent_nanocode::adapter::TestEndpoint;
 use kata_agent_nanocode::{HarnessAuth, NanocodeAdapter};
 use kata_toolhost_protocol::WorkerFrame;
-use kata_types::agent::{HarnessCredential, Prompt};
+use kata_types::agent::{AgentProviderConfig, HarnessCredential, OpenAiGatewayApi, Prompt};
 use kata_types::cache::{TokenUsage, object_id_for_canonical_bytes};
 use kata_types::effect::ProviderFailureClass;
 use kata_types::execution_contract::{
@@ -57,8 +57,10 @@ use kata_types::execution_contract::{
 };
 use kata_types::primitives::ContentHash;
 use mock_provider::{
-    Gate, MockProvider, Reply, claude_code_reply, claude_text_reply, claude_text_reply_using,
-    code_reply, empty_reply, exec_command_reply, message_reply, usage,
+    Gate, MockProvider, Reply, antigravity_run_command_reply, antigravity_text_reply,
+    antigravity_text_reply_using, antigravity_usage, chat_text_reply, claude_code_reply,
+    claude_text_reply, claude_text_reply_using, code_reply, empty_reply, exec_command_reply,
+    message_reply, usage,
 };
 use openai_turn::{
     MODEL, TURN_BOUND, bounded, cancellable_turn, openai, openai_prompt, scope, scope_with, turn,
@@ -1087,18 +1089,40 @@ fn anthropic_prompt(text: &str) -> Prompt {
     prompt
 }
 
+/// A Gemini model nanocode's Antigravity backend knows.
+const ANTIGRAVITY_MODEL: &str = "gemini-2.5-flash";
+
+/// The Antigravity adapter over the mock's Gemini endpoint.
+fn antigravity(mock: &MockProvider) -> NanocodeAdapter {
+    NanocodeAdapter::antigravity().with_endpoint(TestEndpoint {
+        url: mock.url.clone(),
+        websocket_url: None,
+    })
+}
+
+/// A prompt for the Antigravity kind.
+fn antigravity_prompt(text: &str) -> Prompt {
+    let mut prompt = openai_prompt(text);
+    prompt.model_hint = Some(ANTIGRAVITY_MODEL.into());
+    prompt.credential = Some(HarnessCredential::new(HarnessAuth::GoogleApiKey(
+        "AIzaMockGoogleApiKeyNotReal".to_owned(),
+    )));
+    prompt
+}
+
 /// A nanocode kind, for the cells whose behaviour is the session's own and so
-/// the same on either provider: each such cell runs once per kind, against
+/// the same on every provider: each such cell runs once per kind, against
 /// that kind's mock endpoint and in its provider's reply shapes, and names the
 /// kind in every failure.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     OpenAi,
     Anthropic,
+    Antigravity,
 }
 
-/// Both kinds, in the order the parametrised cells run them.
-const KINDS: [Kind; 2] = [Kind::OpenAi, Kind::Anthropic];
+/// Every nanocode kind, in the order the parametrised cells run them.
+const KINDS: [Kind; 3] = [Kind::OpenAi, Kind::Anthropic, Kind::Antigravity];
 
 impl Kind {
     /// The kind's adapter over `mock`.
@@ -1106,6 +1130,7 @@ impl Kind {
         match self {
             Self::OpenAi => openai(&mock.url, None),
             Self::Anthropic => anthropic(mock),
+            Self::Antigravity => antigravity(mock),
         }
     }
 
@@ -1114,6 +1139,7 @@ impl Kind {
         match self {
             Self::OpenAi => NanocodeAdapter::openai(),
             Self::Anthropic => NanocodeAdapter::anthropic(),
+            Self::Antigravity => NanocodeAdapter::antigravity(),
         }
     }
 
@@ -1122,12 +1148,13 @@ impl Kind {
         match self {
             Self::OpenAi => openai_prompt(text),
             Self::Anthropic => anthropic_prompt(text),
+            Self::Antigravity => antigravity_prompt(text),
         }
     }
 
-    /// A reply whose Code Mode cell runs `cmd` in the capsule in the
-    /// foreground and hands its result back: `exec_command` on the Responses
-    /// kind, `Bash` on the Messages kind.
+    /// A reply whose tool call runs `cmd` in the capsule in the foreground and
+    /// hands its result back: `exec_command` on the Responses kind, `Bash` on
+    /// the Messages kind, `run_command` on the Antigravity kind.
     fn run(self, id: &str, cmd: &str) -> Reply {
         match self {
             Self::OpenAi => exec_command_reply(id, &exec_args(cmd), usage(1, 0, 1)),
@@ -1138,6 +1165,9 @@ impl Kind {
                     json!({"command": cmd})
                 ),
             ),
+            Self::Antigravity => {
+                antigravity_run_command_reply(id, cmd, 5_000, Some(antigravity_usage(10, 0, 3, 0)))
+            }
         }
     }
 
@@ -1146,16 +1176,12 @@ impl Kind {
         match self {
             Self::OpenAi => message_reply(id, text, usage(1, 0, 1)),
             Self::Anthropic => claude_text_reply(text),
+            Self::Antigravity => antigravity_text_reply(text),
         }
     }
 
-    /// A reply whose Code Mode cell starts `sleep 600` and returns while it
-    /// still runs in the capsule, as a model's background job does:
-    /// `exec_command` past a 250 ms yield on the Responses kind, a
-    /// `run_in_background` `Bash` on the Messages kind. The Messages kind's
-    /// cell returns only once the `Exec` reached the capsule (it polls
-    /// [`EXEC_MARKER`], which [`holding`] arms): `Bash` answers before the
-    /// task that sends it has run.
+    /// A reply whose tool call starts `sleep 600` and returns while it still
+    /// runs in the capsule, as a model's background job does.
     fn leave_a_job_running(self, id: &str) -> Reply {
         match self {
             Self::OpenAi => leave_a_job_running(id),
@@ -1170,13 +1196,23 @@ impl Kind {
                      text(arrived ? \"left running\" : \"the Exec never reached the capsule\");"
                 ),
             ),
+            Self::Antigravity => mock_provider::antigravity_code_reply(
+                id,
+                "const result = await tools.run_command({\
+                   CommandLine: \"sleep 600\", \
+                   toolSummary: \"Background sleep\", \
+                   WaitMsBeforeAsync: 500, \
+                   IsDaemon: true\
+                 });\n\
+                 text(JSON.stringify(result));",
+                Some(20_500),
+                Some(antigravity_usage(10, 0, 3, 0)),
+            ),
         }
     }
 
     /// A reply that fails the model call it answers after its request left,
-    /// at once: a 400 on either kind, which neither client re-sends. Both
-    /// re-send a dropped connection, to kata's attempt budget
-    /// ([`WIRE_ATTEMPTS`], about 16 s of backoff).
+    /// at once: a 400 on every kind, which no client re-sends.
     fn failing(self) -> Reply {
         match self {
             Self::OpenAi => Reply::Status(
@@ -1186,6 +1222,10 @@ impl Kind {
             Self::Anthropic => Reply::Status(
                 400,
                 json!({"type": "error", "error": {"type": "invalid_request_error", "message": "mock fails this call"}}),
+            ),
+            Self::Antigravity => Reply::Status(
+                400,
+                json!({"error": {"code": 400, "type": "invalid_request_error", "status": "INVALID_ARGUMENT", "message": "mock fails this call"}}),
             ),
         }
     }
@@ -2101,9 +2141,10 @@ async fn a_tool_result_is_recorded_on_either_kind() {
             matches!(outcome, TurnOutcome::Completed { .. }),
             "{kind:?}: {outcome:?}"
         );
-        let exec = match kind {
-            Kind::OpenAi => "call_r1",
-            Kind::Anthropic => "toolu_r1",
+        let (exec, expected_results) = match kind {
+            Kind::OpenAi => ("call_r1", 2),
+            Kind::Anthropic => ("toolu_r1", 2),
+            Kind::Antigravity => ("r1", 2),
         };
         let requests = mock.requests();
         assert_eq!(requests.len(), 2, "{kind:?}");
@@ -2131,12 +2172,12 @@ async fn a_tool_result_is_recorded_on_either_kind() {
             .collect();
         assert!(
             results.contains(&(exec.to_owned(), "completed".to_owned())),
-            "{kind:?}: the `exec` call's result is recorded: {results:?} of {events:?}"
+            "{kind:?}: the tool call's result is recorded: {results:?} of {events:?}"
         );
         assert_eq!(
             results.len(),
-            2,
-            "{kind:?}: the `exec` cell's and its shell call's results: {results:?}"
+            expected_results,
+            "{kind:?}: the expected tool results: {results:?}"
         );
         assert!(
             results
@@ -4037,10 +4078,14 @@ impl Kind {
                 400,
                 json!({"type": "error", "error": {"type": "invalid_request_error", "message": CREDIT_REFUSAL}}),
             ),
+            Self::Antigravity => Reply::Status(
+                400,
+                json!({"error": {"code": 400, "type": "invalid_request_error", "status": "INVALID_ARGUMENT", "message": CREDIT_REFUSAL}}),
+            ),
         }
     }
 
-    /// A 529 overload, in the kind's error shape.
+    /// An overload status the kind's client retries, in the kind's error shape.
     fn overloaded(self) -> Reply {
         match self {
             Self::OpenAi => Reply::Status(
@@ -4051,13 +4096,15 @@ impl Kind {
                 529,
                 json!({"type": "error", "error": {"type": "overloaded_error", "message": "mock overloaded"}}),
             ),
+            Self::Antigravity => Reply::Status(
+                503,
+                json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "mock overloaded"}}),
+            ),
         }
     }
 
-    /// A 500 server error, in the kind's error shape: transient to both
-    /// clients, and not one either waits out (MEASURED at 8ec3b215: a 429,
-    /// 502, 503, 504 or 529 each client retries for its patience, up to 600 s,
-    /// `nanocode_http::layer::retry::PATIENCE`).
+    /// A 500 server error, in the kind's error shape: transient to every
+    /// client, and not one any waits out.
     fn server_error(self) -> Reply {
         match self {
             Self::OpenAi => Reply::Status(
@@ -4067,6 +4114,10 @@ impl Kind {
             Self::Anthropic => Reply::Status(
                 500,
                 json!({"type": "error", "error": {"type": "api_error", "message": "mock server error"}}),
+            ),
+            Self::Antigravity => Reply::Status(
+                500,
+                json!({"error": {"code": 500, "status": "INTERNAL", "message": "mock server error"}}),
             ),
         }
     }
@@ -4080,6 +4131,7 @@ impl Kind {
                 websocket_url: None,
             }),
             Self::Anthropic => anthropic(mock),
+            Self::Antigravity => antigravity(mock),
         }
     }
 }
@@ -4178,6 +4230,7 @@ fn budget_backoff(kind: Kind) -> std::ops::Range<Duration> {
     match kind {
         Kind::OpenAi => Duration::from_millis(13_500)..Duration::from_millis(18_500),
         Kind::Anthropic => Duration::from_millis(7_500)..Duration::from_millis(21_400),
+        Kind::Antigravity => Duration::from_millis(13_500)..Duration::from_secs(20),
     }
 }
 
@@ -4186,12 +4239,13 @@ fn budget_backoff(kind: Kind) -> std::ops::Range<Duration> {
 async fn every_request_answered_on_each_kind(
     reply: impl Fn(Kind) -> Reply,
 ) -> Vec<(Kind, (TurnOutcome, Duration, usize))> {
-    let [first, second] = KINDS;
-    let (one, two) = tokio::join!(
+    let [first, second, third] = KINDS;
+    let (one, two, three) = tokio::join!(
         every_request_answered(first, reply(first)),
         every_request_answered(second, reply(second)),
+        every_request_answered(third, reply(third)),
     );
-    vec![(first, one), (second, two)]
+    vec![(first, one), (second, two), (third, three)]
 }
 
 /// One turn of `kind` over a mock that answers every request with `reply`:
@@ -4201,6 +4255,7 @@ async fn every_request_answered(kind: Kind, reply: Reply) -> (TurnOutcome, Durat
     let adapter = match kind {
         Kind::OpenAi => openai(&mock.url, None),
         Kind::Anthropic => anthropic(&mock),
+        Kind::Antigravity => antigravity(&mock),
     };
     let (mut session, _witness) = open(&adapter, DoubleConfig::default());
     let started = std::time::Instant::now();
@@ -4233,6 +4288,10 @@ async fn a_call_answered_503_every_time_ends_on_the_attempt_budget() {
             Kind::Anthropic => Reply::Status(
                 503,
                 json!({"type": "error", "error": {"type": "overloaded_error", "message": "mock overloaded"}}),
+            ),
+            Kind::Antigravity => Reply::Status(
+                503,
+                json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "mock overloaded"}}),
             ),
         })
     .await;
@@ -4293,6 +4352,11 @@ async fn a_429_asking_two_minutes_is_waited_at_most_the_wires_cap() {
                 headers,
                 json!({"type": "error", "error": {"type": "rate_limit_error", "message": "mock rate limit"}}),
             ),
+            Kind::Antigravity => Reply::StatusWith(
+                429,
+                headers,
+                json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "mock rate limit"}}),
+            ),
         }
     })
     .await;
@@ -4352,7 +4416,14 @@ async fn a_call_cut_mid_response_every_time_ends_on_the_attempt_budget() {
         };
         assert_eq!(*class, ProviderFailureClass::Transient, "{kind:?}");
         assert_eq!(*charge, FailedTurnCharge::Unknown, "{kind:?}");
-        assert_eq!(requests, WIRE_ATTEMPTS, "{kind:?}: the mock's own log");
+        let expected_requests = match kind {
+            // `AntigravityClient` fails immediately on a mid-body HTTP 200 SSE
+            // stream cut rather than re-sending the call (retries apply to
+            // pre-response failures and retryable HTTP statuses).
+            Kind::Antigravity => 1,
+            Kind::OpenAi | Kind::Anthropic => WIRE_ATTEMPTS,
+        };
+        assert_eq!(requests, expected_requests, "{kind:?}: the mock's own log");
         if matches!(kind, Kind::Anthropic) {
             assert!(
                 budget_backoff(kind).contains(&took),
@@ -4415,7 +4486,14 @@ async fn a_completed_turn_with_a_cut_attempt_is_charged_unknown() {
         let Reply::Events(events) = answer.clone() else {
             unreachable!("an answer is a stream of events")
         };
-        let mock = MockProvider::start(vec![Reply::DropMidResponse(events), answer.clone()]).await;
+        let cut = match kind {
+            // `AntigravityClient` does not retry mid-body HTTP 200 cuts, but
+            // DOES retry a dropped pre-response connection (whose billing is
+            // equally unseen).
+            Kind::Antigravity => Reply::Drop,
+            Kind::OpenAi | Kind::Anthropic => Reply::DropMidResponse(events),
+        };
+        let mock = MockProvider::start(vec![cut, answer.clone()]).await;
         let (mut session, _witness) = open(&kind.adapter(&mock), DoubleConfig::default());
         let outcome = turn(session.as_mut(), &kind.prompt("go")).await;
         let TurnOutcome::Completed { usage, .. } = &outcome else {
@@ -4444,7 +4522,7 @@ async fn a_completed_turn_with_a_cut_attempt_is_charged_unknown() {
                 cache_read: 0,
                 cache_write: 0,
             },
-            Kind::Anthropic => TokenUsage {
+            Kind::Anthropic | Kind::Antigravity => TokenUsage {
                 input: 10,
                 output: 3,
                 cache_read: 0,
@@ -4490,7 +4568,7 @@ async fn a_provider_failure_after_a_tool_call_says_a_tool_ran() {
                 cache_read: 0,
                 cache_write: 0,
             },
-            Kind::Anthropic => TokenUsage {
+            Kind::Anthropic | Kind::Antigravity => TokenUsage {
                 input: 10,
                 output: 3,
                 cache_read: 0,
@@ -5389,5 +5467,575 @@ fn the_turn_bound_is_at_most_half_of_nextests_kill() {
         "TURN_BOUND {}s is over half of nextest's {}s kill",
         TURN_BOUND.as_secs(),
         kill.as_secs()
+    );
+}
+
+// ── Antigravity qualification cells & provider/gateway routing ---------------
+
+/// **An Antigravity turn runs its pinned host tool through the toolhost and
+/// returns the model's final message.** The model calls `run_command` to write
+/// `/work/hello.txt`, receives its output, and answers `"antigravity-ok"`.
+#[tokio::test]
+async fn an_antigravity_turn_returns_the_final_message() {
+    let mock = MockProvider::start(vec![
+        Kind::Antigravity.run("r1", "printf hi > hello.txt"),
+        antigravity_text_reply("antigravity-ok"),
+    ])
+    .await;
+    let (mut session, witness) = open(&antigravity(&mock), DoubleConfig::default());
+    let outcome = turn(session.as_mut(), &antigravity_prompt("write hello")).await;
+    let TurnOutcome::Completed { response, .. } = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert_eq!(response, "antigravity-ok");
+    let requests = mock.requests();
+    assert_eq!(
+        execs(&witness),
+        ["printf hi > hello.txt @ /work"],
+        "requests={requests:?}"
+    );
+    assert_eq!(requests.len(), 2);
+    let responses = mock_provider::antigravity_function_responses(&requests[1], "exec");
+    assert_eq!(
+        responses.len(),
+        1,
+        "tool result echoed to model: {:?}",
+        requests[1]
+    );
+}
+
+/// **An Antigravity turn's usage is summed across model calls with cached
+/// prompt tokens split out of uncached input and thought tokens added to
+/// output.**
+#[tokio::test]
+async fn an_antigravity_turns_usage_is_summed_per_model_call() {
+    let mock = MockProvider::start(vec![
+        antigravity_run_command_reply("r1", "true", 5_000, Some(antigravity_usage(120, 30, 15, 5))),
+        antigravity_text_reply_using("summed", Some(antigravity_usage(200, 50, 25, 10))),
+    ])
+    .await;
+    let (mut session, _witness) = open(&antigravity(&mock), DoubleConfig::default());
+    let outcome = turn(session.as_mut(), &antigravity_prompt("count")).await;
+    let TurnOutcome::Completed {
+        response, usage, ..
+    } = outcome
+    else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert_eq!(response, "summed");
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input: (120 - 30) + (200 - 50),
+            output: (15 + 5) + (25 + 10),
+            cache_read: 30 + 50,
+            cache_write: 0,
+        })
+    );
+}
+
+/// **An Antigravity call that states no `usageMetadata` leaves the turn's usage
+/// unknown (`None`), never zero.**
+#[tokio::test]
+async fn an_antigravity_call_stating_no_usage_leaves_the_usage_unknown() {
+    let mock = MockProvider::start(vec![antigravity_text_reply_using("no-usage", None)]).await;
+    let (mut session, _witness) = open(&antigravity(&mock), DoubleConfig::default());
+    let outcome = turn(session.as_mut(), &antigravity_prompt("go")).await;
+    let TurnOutcome::Completed {
+        response, usage, ..
+    } = outcome
+    else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert_eq!(response, "no-usage");
+    assert_eq!(usage, None, "omitted usageMetadata must never become zero");
+}
+
+/// **An Antigravity session re-derives its deterministic version-7 UUID from
+/// the attempt seed.**
+#[tokio::test]
+async fn the_antigravity_session_id_is_rederived_from_the_seed() {
+    async fn opened(seed: u8) -> String {
+        let mock = MockProvider::start(vec![antigravity_text_reply("ok")]).await;
+        let (mut session, _witness) = open_scoped(
+            &antigravity(&mock),
+            DoubleConfig::default(),
+            scope_with(seed, 1024),
+        );
+        let outcome = turn(session.as_mut(), &antigravity_prompt("go")).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        session.session_id().as_str().to_owned()
+    }
+    let first = opened(7).await;
+    let again = opened(7).await;
+    let other = opened(8).await;
+    assert_eq!(first, again, "one seed, one session id");
+    assert_ne!(first, other, "another seed, another session id");
+    assert_eq!(first.len(), 36, "{first}");
+    assert_eq!(&first[14..15], "7", "a version-7 UUID: {first}");
+}
+
+/// **The first Antigravity request marks `ModelTokens` before any reply byte
+/// arrives.**
+#[tokio::test]
+async fn the_first_antigravity_request_marks_model_tokens() {
+    let mock = MockProvider::start(vec![Reply::Stall]).await;
+    let (mut session, witness) = open(&antigravity(&mock), DoubleConfig::default());
+    let prompt = antigravity_prompt("go");
+    let cancel = CancelToken::new();
+    {
+        let running = session.prompt(&prompt, &cancel);
+        tokio::select! {
+            outcome = running => panic!("the stalled turn ended: {outcome:?}"),
+            () = mock.wait_for_requests(1) => {}
+        }
+    }
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "the request body reached the provider"
+    );
+    assert_eq!(session.issuance(), Some(MayHaveIssued::ModelTokens));
+    assert!(
+        execs(&witness).is_empty(),
+        "no tool ran: the mark is the model's, not a tool's"
+    );
+}
+
+/// **A confirmed operator cancel on an Antigravity turn carries the first
+/// model call's metered usage and asks the model nothing more.**
+#[tokio::test]
+async fn an_antigravity_confirmed_cancel_carries_partial_usage() {
+    let mock = MockProvider::start(vec![
+        Kind::Antigravity.run("r1", "tail -f /dev/null"),
+        antigravity_text_reply("must never be asked for"),
+    ])
+    .await;
+    let config = DoubleConfig {
+        execs: vec![ExecMode::Hold],
+        ..DoubleConfig::default()
+    };
+    let (mut session, witness) = open(&antigravity(&mock), config);
+    let cancel = CancelToken::new();
+    let prompt = antigravity_prompt("go");
+    let fire = async {
+        while !witness.kinds().contains(&"exec") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::join!(
+        cancellable_turn(session.as_mut(), &prompt, &cancel),
+        bounded("the cancel", fire)
+    );
+    let TurnOutcome::Cancelled { usage } = outcome else {
+        panic!("expected Cancelled, got {outcome:?}");
+    };
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input: 10,
+            output: 3,
+            cache_read: 0,
+            cache_write: 0,
+        })
+    );
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "no model request after the cancel"
+    );
+    let close = session.close().await;
+    assert!(
+        close.harness_acknowledged_cancel(),
+        "nanocode confirmed the operator's cancel: {close:?}"
+    );
+}
+
+/// **Check B for the Antigravity kind: the Gemini request's `functionDeclarations`
+/// match `HOST_SET_ANTIGRAVITY` exactly with zero hosted/web tools.**
+#[tokio::test]
+async fn the_antigravity_model_facing_tool_list_is_the_pinned_set() {
+    let mock = MockProvider::start(vec![antigravity_text_reply("ok")]).await;
+    let (mut session, _witness) = open(&antigravity(&mock), DoubleConfig::default());
+    let outcome = turn(session.as_mut(), &antigravity_prompt("go")).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let request = &mock.requests()[0];
+    let declarations: Vec<&Value> = request["tools"]
+        .as_array()
+        .expect("Gemini tools array")
+        .iter()
+        .filter_map(|group| group["functionDeclarations"].as_array())
+        .flatten()
+        .collect();
+    let mut direct: Vec<&str> = declarations
+        .iter()
+        .filter_map(|decl| decl["name"].as_str())
+        .collect();
+    direct.sort_unstable();
+    assert_eq!(direct, ["exec", "wait"], "Antigravity direct tools moved");
+    let mut nested = nested_tools(declarations.iter().copied());
+    nested.sort_unstable();
+    let mut expected: Vec<&str> = kata_agent_nanocode::HOST_SET_ANTIGRAVITY.to_vec();
+    expected.sort_unstable();
+    assert_eq!(nested, expected, "Antigravity nested host tools moved");
+    let text = request.to_string();
+    for hosted in [
+        "googleSearch",
+        "web_search",
+        "read_url_content",
+        "search_web",
+    ] {
+        assert!(
+            !text.contains(hosted),
+            "hosted tool {hosted} must not be model-facing"
+        );
+    }
+    assert!(text.contains("/work"));
+}
+
+/// **Every `nanocode_openai` gateway & custom endpoint routes to the exact wire
+/// path, auth header, and model slug — with zero `openai/x-ai/...` double
+/// prefixing.**
+#[tokio::test]
+async fn openai_gateways_route_with_exact_wire_paths_and_model_ids() {
+    let run_case = |provider: AgentProviderConfig,
+                    model: &'static str,
+                    reply: Reply,
+                    key: &'static str| async move {
+        let mock = MockProvider::start(vec![reply]).await;
+        let adapter = NanocodeAdapter::openai().with_endpoint(TestEndpoint {
+            url: mock.url.clone(),
+            websocket_url: None,
+        });
+        let (mut session, _witness) = open(&adapter, DoubleConfig::default());
+        let mut prompt = openai_prompt("ping");
+        prompt.model_hint = Some(model.into());
+        prompt.provider = Some(provider);
+        prompt.credential = Some(HarnessCredential::new(HarnessAuth::api_key(
+            kata_types::agent::AdapterKind::NanocodeOpenai,
+            key.to_owned(),
+        )));
+        let outcome = turn(session.as_mut(), &prompt).await;
+        let TurnOutcome::Completed { response, .. } = outcome else {
+            panic!("{model}: expected Completed, got {outcome:?}");
+        };
+        assert_eq!(response, "pong", "{model}");
+        let heads = mock.heads();
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1, "{model}");
+        (heads[0].clone(), requests[0].clone())
+    };
+
+    // 1. OpenRouter Responses with vendor-prefixed slug: NO double prefix!
+    let (head, body) = run_case(
+        AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Responses),
+            base_url: None,
+            app_title: Some("kata-test".into()),
+            app_url: Some("https://kata.example".into()),
+        },
+        "x-ai/grok-4",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "sk-or-test",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "x-ai/grok-4", "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-openrouter-title: kata-test"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("http-referer: https://kata.example"),
+        "{head}"
+    );
+
+    // 2. OpenRouter Responses with unprefixed OpenAI slug: nanocode prefixes `openai/`.
+    let (head, body) = run_case(
+        AgentProviderConfig::Openrouter {
+            api: None,
+            base_url: None,
+            app_title: None,
+            app_url: None,
+        },
+        "gpt-6-luna",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "sk-or-test",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "openai/gpt-6-luna", "{body}");
+
+    // 3. OpenRouter Chat Completions with `x-ai/grok-4`.
+    let (head, body) = run_case(
+        AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+            app_title: None,
+            app_url: None,
+        },
+        "x-ai/grok-4",
+        chat_text_reply("pong", 5, 2),
+        "sk-or-test",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert_eq!(body["model"], "x-ai/grok-4", "{body}");
+
+    // 4. Vercel AI Gateway with `x-ai/grok-4`.
+    let (head, body) = run_case(
+        AgentProviderConfig::Vercel { base_url: None },
+        "x-ai/grok-4",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "vck-test",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "x-ai/grok-4", "{body}");
+
+    // 5. Cloudflare Unified AI (Responses) & Workers AI (Chat).
+    let (head, body) = run_case(
+        AgentProviderConfig::Cloudflare {
+            account_id: "acct-1".into(),
+            gateway_id: Some("gw-1".into()),
+            api: Some(OpenAiGatewayApi::Responses),
+            base_url: None,
+        },
+        "x-ai/grok-4",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "cf-token",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "x-ai/grok-4", "{body}");
+
+    let (head, body) = run_case(
+        AgentProviderConfig::Cloudflare {
+            account_id: "acct-1".into(),
+            gateway_id: None,
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+        },
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        chat_text_reply("pong", 5, 2),
+        "cf-token",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert_eq!(
+        body["model"], "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "{body}"
+    );
+
+    // 6. Cloudflare AI Gateway (standard & BYOK).
+    let (head, body) = run_case(
+        AgentProviderConfig::CloudflareGateway {
+            account_id: "acct-1".into(),
+            gateway_id: "gw-1".into(),
+            byok_alias: Some("openai-key".into()),
+            base_url: None,
+        },
+        "gpt-6-luna",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "cf-aig-secret-token",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "gpt-6-luna", "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cf-aig-authorization: bearer cf-aig-secret-token"),
+        "BYOK must send cf-aig-authorization: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cf-aig-byok-alias: openai-key"),
+        "BYOK must send cf-aig-byok-alias: {head}"
+    );
+
+    // 7. OpenCode Go (Responses & Chat).
+    let (head, body) = run_case(
+        AgentProviderConfig::OpencodeGo {
+            api: Some(OpenAiGatewayApi::Responses),
+            base_url: None,
+        },
+        "gpt-6-luna",
+        message_reply("r1", "pong", usage(5, 0, 2)),
+        "oc-key",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert_eq!(body["model"], "gpt-6-luna", "{body}");
+
+    let (head, body) = run_case(
+        AgentProviderConfig::OpencodeGo {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+        },
+        "glm-5",
+        chat_text_reply("pong", 5, 2),
+        "oc-key",
+    )
+    .await;
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert_eq!(body["model"], "glm-5", "{body}");
+
+    // 8. OpenAI CustomEndpoint (direct URL without TestEndpoint override, `store: false`).
+    let custom_mock = MockProvider::start(vec![message_reply("r1", "pong", usage(5, 0, 2))]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::openai(), DoubleConfig::default());
+    let mut prompt = openai_prompt("ping");
+    prompt.model_hint = Some("local/qwen3-coder".into());
+    prompt.provider = Some(AgentProviderConfig::CustomEndpoint {
+        base_url: custom_mock.url.clone(),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "pong"),
+        "{outcome:?}"
+    );
+    assert!(
+        custom_mock.heads()[0].starts_with("POST /v1/responses "),
+        "{:?}",
+        custom_mock.heads()
+    );
+    assert_eq!(custom_mock.requests()[0]["model"], "local/qwen3-coder");
+    assert_eq!(custom_mock.requests()[0]["store"], json!(false));
+}
+
+/// **An Anthropic `custom_endpoint` routes directly to the declared base URL's
+/// `/v1/messages` without needing any host env override.**
+#[tokio::test]
+async fn anthropic_custom_endpoint_routes_to_the_declared_messages_url() {
+    let mock = MockProvider::start(vec![claude_text_reply("custom-claude-ok")]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::anthropic(), DoubleConfig::default());
+    let mut prompt = anthropic_prompt("ping");
+    prompt.provider = Some(AgentProviderConfig::CustomEndpoint {
+        base_url: mock.url.clone(),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "custom-claude-ok"),
+        "{outcome:?}"
+    );
+    let heads = mock.heads();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].starts_with("POST /v1/messages "),
+        "custom endpoint must hit /v1/messages: {}",
+        heads[0]
+    );
+    assert!(
+        heads[0]
+            .to_ascii_lowercase()
+            .contains("x-api-key: sk-ant-mock-not-a-real-key"),
+        "{}",
+        heads[0]
+    );
+}
+
+/// **Every `nanocode_antigravity` non-OAuth provider (`custom_endpoint`,
+/// `antigravity_gateway`, `vertex`, `vertex_express`) routes to its declared
+/// endpoint with its exact authentication header and path.**
+#[tokio::test]
+async fn antigravity_providers_route_to_their_declared_endpoints() {
+    // 1. CustomEndpoint -> `x-goog-api-key` to `{base_url}/v1beta/models/...`.
+    let mock = MockProvider::start(vec![antigravity_text_reply("custom-ok")]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::antigravity(), DoubleConfig::default());
+    let mut prompt = antigravity_prompt("ping");
+    prompt.provider = Some(AgentProviderConfig::CustomEndpoint {
+        base_url: mock.url.clone(),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "custom-ok"),
+        "{outcome:?}"
+    );
+    assert!(
+        mock.heads()[0]
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: aizamockgoogleapikeynotreal"),
+        "{}",
+        mock.heads()[0]
+    );
+
+    // 2. AntigravityGateway -> Bearer auth to gateway base URL.
+    let mock = MockProvider::start(vec![antigravity_text_reply("gw-ok")]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::antigravity(), DoubleConfig::default());
+    let mut prompt = antigravity_prompt("ping");
+    prompt.provider = Some(AgentProviderConfig::AntigravityGateway {
+        base_url: mock.url.clone(),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "gw-ok"),
+        "{outcome:?}"
+    );
+    assert!(
+        mock.heads()[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer aizamockgoogleapikeynotreal"),
+        "{}",
+        mock.heads()[0]
+    );
+
+    // 3. Vertex AI -> Bearer token to Vertex publisher path naming project & location.
+    let mock = MockProvider::start(vec![antigravity_text_reply("vertex-ok")]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::antigravity(), DoubleConfig::default());
+    let mut prompt = antigravity_prompt("ping");
+    prompt.provider = Some(AgentProviderConfig::Vertex {
+        project: "my-gcp-project".into(),
+        location: Some("us-central1".into()),
+        base_url: Some(mock.url.clone()),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "vertex-ok"),
+        "{outcome:?}"
+    );
+    assert!(
+        mock.heads()[0].contains("projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-flash"),
+        "{}",
+        mock.heads()[0]
+    );
+    assert!(
+        mock.heads()[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer aizamockgoogleapikeynotreal"),
+        "{}",
+        mock.heads()[0]
+    );
+
+    // 4. Vertex AI Express -> `x-goog-api-key` to Vertex Express publisher path.
+    let mock = MockProvider::start(vec![antigravity_text_reply("express-ok")]).await;
+    let (mut session, _witness) = open(&NanocodeAdapter::antigravity(), DoubleConfig::default());
+    let mut prompt = antigravity_prompt("ping");
+    prompt.provider = Some(AgentProviderConfig::VertexExpress {
+        base_url: Some(mock.url.clone()),
+    });
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { ref response, .. } if response == "express-ok"),
+        "{outcome:?}"
+    );
+    assert!(
+        mock.heads()[0].contains("publishers/google/models/gemini-2.5-flash"),
+        "{}",
+        mock.heads()[0]
+    );
+    assert!(
+        mock.heads()[0]
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key: aizamockgoogleapikeynotreal"),
+        "{}",
+        mock.heads()[0]
     );
 }

@@ -68,6 +68,7 @@ fn harness_backend() -> AgentBackendConfig {
         model: None,
         reasoning_effort: None,
         adapter: None,
+        provider: None,
         credential: None,
         env: BTreeMap::new(),
     }
@@ -944,6 +945,7 @@ fn agent_backend_registry_covers_every_variant_field() {
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
             adapter: None,
+            provider: None,
             credential: None,
             env: std::collections::BTreeMap::new(),
         },
@@ -1023,6 +1025,7 @@ fn harness_model_row_removal_is_flagged_by_the_guard() {
         model: Some("gpt-5".into()),
         reasoning_effort: None,
         adapter: None,
+        provider: None,
         credential: None,
         env: std::collections::BTreeMap::new(),
     };
@@ -1301,6 +1304,7 @@ fn agent_backend_config_parses_harness_minimal_reasoning_effort_defaults_none() 
             model: None,
             reasoning_effort: None,
             adapter: None,
+            provider: None,
             credential: None,
             env: std::collections::BTreeMap::new(),
         }
@@ -1314,6 +1318,7 @@ fn nanocode_agent(kind: &str) -> AgentBackendConfig {
         model: Some("gpt-6-luna".to_owned()),
         reasoning_effort: None,
         adapter: Some(kind.to_owned()),
+        provider: None,
         credential: None,
         env: BTreeMap::new(),
     }
@@ -1400,6 +1405,7 @@ fn agent_backend_config_parses_harness_reasoning_effort() {
             model: Some("gpt-6-luna".into()),
             reasoning_effort: Some("medium".into()),
             adapter: None,
+            provider: None,
             credential: None,
             env: std::collections::BTreeMap::new(),
         }
@@ -2203,6 +2209,7 @@ fn credentialed_agent(mode: &str, source: &str) -> kata_types::config::AgentBack
         model: None,
         reasoning_effort: None,
         adapter: Some("nanocode_openai".to_owned()),
+        provider: None,
         credential: Some(kata_types::config::AgentCredentialDecl {
             mode: mode.to_owned(),
             source: source.to_owned(),
@@ -2414,4 +2421,208 @@ fn an_unknown_key_under_the_shell_label_is_refused_without_a_model_agents_hint()
         error.contains("unknown field `executable`") && error.contains("`reasoning_effort`"),
         "{error}"
     );
+}
+
+/// **Every `AgentProviderConfig` variant parses from `[agents.<label>.provider]`,
+/// passes `inert_knobs`, and `validate_for` refuses mismatched adapters,
+/// invalid credential modes, and malformed URLs/fields by name.**
+#[test]
+fn agent_provider_config_parses_all_variants_and_refuses_mismatches() {
+    use kata_types::agent::{AdapterKind, AgentProviderConfig, OpenAiGatewayApi};
+    use kata_types::metering::CredentialMode;
+
+    let toml_text = format!(
+        r#"{D5_NODE}
+[agents.or_resp]
+adapter = "nanocode_openai"
+model = "x-ai/grok-4"
+credential = {{ mode = "api_key", source = "env:OPENROUTER_API_KEY" }}
+provider = {{ kind = "openrouter", api = "responses", app_title = "kata", app_url = "https://kata.example" }}
+
+[agents.or_chat]
+adapter = "nanocode_openai"
+model = "x-ai/grok-4"
+credential = {{ mode = "api_key", source = "env:OPENROUTER_API_KEY" }}
+provider = {{ kind = "openrouter", api = "chat" }}
+
+[agents.vercel]
+adapter = "nanocode_openai"
+model = "x-ai/grok-4"
+credential = {{ mode = "api_key", source = "env:AI_GATEWAY_API_KEY" }}
+provider = {{ kind = "vercel" }}
+
+[agents.cf_workers]
+adapter = "nanocode_openai"
+model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+credential = {{ mode = "api_key", source = "env:CLOUDFLARE_API_TOKEN" }}
+provider = {{ kind = "cloudflare", account_id = "acct-1", api = "chat" }}
+
+[agents.cf_gw]
+adapter = "nanocode_openai"
+model = "gpt-5"
+credential = {{ mode = "api_key", source = "env:CLOUDFLARE_AIG_TOKEN" }}
+provider = {{ kind = "cloudflare_gateway", account_id = "acct-1", gateway_id = "gw-1", byok_alias = "openai-key" }}
+
+[agents.opencode]
+adapter = "nanocode_openai"
+model = "glm-5"
+credential = {{ mode = "api_key", source = "env:OPENCODE_API_KEY" }}
+provider = {{ kind = "opencode_go", api = "chat" }}
+
+[agents.custom_claude]
+adapter = "nanocode_anthropic"
+model = "claude-sonnet-4-6"
+credential = {{ mode = "api_key", source = "env:ANTHROPIC_API_KEY" }}
+provider = {{ kind = "custom_endpoint", base_url = "https://claude-proxy.example/v1" }}
+
+[agents.agy_gw]
+adapter = "nanocode_antigravity"
+model = "gemini-2.5-pro"
+credential = {{ mode = "api_key", source = "env:AGY_LLM_GATEWAY_API_KEY" }}
+provider = {{ kind = "antigravity_gateway", base_url = "https://gw.example" }}
+
+[agents.vertex]
+adapter = "nanocode_antigravity"
+model = "gemini-2.5-pro"
+credential = {{ mode = "api_key", source = "env:GCP_ACCESS_TOKEN" }}
+provider = {{ kind = "vertex", project = "proj-1", location = "us-central1" }}
+
+[agents.vertex_express]
+adapter = "nanocode_antigravity"
+model = "gemini-2.5-flash"
+credential = {{ mode = "api_key", source = "env:GOOGLE_API_KEY" }}
+provider = {{ kind = "vertex_express" }}
+
+[agents.ai_plan]
+adapter = "nanocode_antigravity"
+model = "gemini-2.5-pro"
+credential = {{ mode = "subscription", source = "kata_login" }}
+provider = {{ kind = "google_ai_plan" }}
+"#
+    );
+    let cfg = parse_kata_config(&toml_text, Path::new("kata.toml")).expect("all providers parse");
+    assert!(cfg.inert_knobs().is_empty(), "{:?}", cfg.inert_knobs());
+
+    for (label, expected_adapter, mode) in [
+        (
+            "or_resp",
+            AdapterKind::NanocodeOpenai,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "or_chat",
+            AdapterKind::NanocodeOpenai,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "vercel",
+            AdapterKind::NanocodeOpenai,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "cf_workers",
+            AdapterKind::NanocodeOpenai,
+            CredentialMode::ApiKey,
+        ),
+        ("cf_gw", AdapterKind::NanocodeOpenai, CredentialMode::ApiKey),
+        (
+            "opencode",
+            AdapterKind::NanocodeOpenai,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "custom_claude",
+            AdapterKind::NanocodeAnthropic,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "agy_gw",
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "vertex",
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "vertex_express",
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::ApiKey,
+        ),
+        (
+            "ai_plan",
+            AdapterKind::NanocodeAntigravity,
+            CredentialMode::Subscription,
+        ),
+    ] {
+        let provider = cfg.agents[label]
+            .capsule_provider()
+            .expect("provider configured");
+        provider
+            .validate_for(expected_adapter, Some(mode))
+            .unwrap_or_else(|e| panic!("{label}: valid config refused: {e}"));
+    }
+
+    assert!(
+        cfg.agents["or_chat"]
+            .capsule_provider()
+            .unwrap()
+            .uses_chat_completions()
+    );
+    assert!(
+        !cfg.agents["or_resp"]
+            .capsule_provider()
+            .unwrap()
+            .uses_chat_completions()
+    );
+    assert!(
+        cfg.agents["cf_workers"]
+            .capsule_provider()
+            .unwrap()
+            .uses_chat_completions()
+    );
+    assert!(
+        cfg.agents["opencode"]
+            .capsule_provider()
+            .unwrap()
+            .uses_chat_completions()
+    );
+
+    // Mismatched adapter refuses.
+    let err = AgentProviderConfig::Openrouter {
+        api: Some(OpenAiGatewayApi::Responses),
+        base_url: None,
+        app_title: None,
+        app_url: None,
+    }
+    .validate_for(AdapterKind::NanocodeAnthropic, Some(CredentialMode::ApiKey))
+    .expect_err("openrouter on anthropic refuses");
+    assert!(err.contains("nanocode_openai"), "{err}");
+
+    // Subscription credential on API-key gateway refuses.
+    let err = AgentProviderConfig::Vercel { base_url: None }
+        .validate_for(
+            AdapterKind::NanocodeOpenai,
+            Some(CredentialMode::Subscription),
+        )
+        .expect_err("vercel with subscription refuses");
+    assert!(err.contains("api_key"), "{err}");
+
+    // API key credential on Google AI Plan refuses.
+    let err = AgentProviderConfig::GoogleAiPlan { base_url: None }
+        .validate_for(
+            AdapterKind::NanocodeAntigravity,
+            Some(CredentialMode::ApiKey),
+        )
+        .expect_err("google_ai_plan with api_key refuses");
+    assert!(err.contains("subscription"), "{err}");
+
+    // Non-http(s) URL refuses.
+    let err = AgentProviderConfig::CustomEndpoint {
+        base_url: "file:///etc/passwd".into(),
+    }
+    .validate_for(AdapterKind::NanocodeOpenai, Some(CredentialMode::ApiKey))
+    .expect_err("file:// base_url refuses");
+    assert!(err.contains("http://") || err.contains("https://"), "{err}");
 }

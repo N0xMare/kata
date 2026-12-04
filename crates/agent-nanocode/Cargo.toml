@@ -30,6 +30,9 @@ sha2.workspace = true
 # `Runtime` brings a session store kata does not use).
 nanocode-backend-codex.workspace = true
 nanocode-backend-claude.workspace = true
+nanocode-backend-antigravity.workspace = true
+nanocode-agent-config.workspace = true
+nanocode-durability.workspace = true
 nanocode-process-contracts.workspace = true
 # The stream trait of a Messages HTTP layer's response body: kata's wire hands
 # nanocode bodies of its own (`adapter::wire`).

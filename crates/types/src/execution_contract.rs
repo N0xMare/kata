@@ -1665,6 +1665,13 @@ pub struct AgentTurnSpec {
     /// they resolve are different stages.
     #[serde(default)]
     pub credential: Option<TurnCredentialRef>,
+    /// Optional non-secret upstream provider/gateway routing declared under
+    /// `[agents.<label>] provider` (OpenRouter, Vercel AI Gateway, Cloudflare,
+    /// OpenCode Go, Vertex AI, Vertex Express, Google AI Plan, or custom
+    /// endpoint). Folded into the capsule id ONLY when `Some`, so turns
+    /// targeting a direct default provider keep byte-identical capsule ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Box<crate::agent::AgentProviderConfig>>,
     /// The NON-SECRET environment the tool host and the tools it starts run
     /// under — `[agents.<label>] env = { … }`, identity-hashed and validated
     /// at [`Capsule::new`] (`capsule_agent_env_*`, the shared
@@ -1679,6 +1686,20 @@ pub struct AgentTurnSpec {
     /// An empty map is the honest `no env` answer.
     #[serde(default)]
     pub env: std::collections::BTreeMap<SmolStr, SmolStr>,
+}
+
+impl AgentTurnSpec {
+    /// Whether this turn's adapter and provider route carries a strict
+    /// structured-output schema (`text.format` on the OpenAI Responses API).
+    /// Chat Completions gateways do not carry Responses `text.format`.
+    #[must_use]
+    pub fn carries_strict_output_schema(&self) -> bool {
+        self.adapter.carries_strict_output_schema()
+            && !self
+                .provider
+                .as_deref()
+                .is_some_and(crate::agent::AgentProviderConfig::uses_chat_completions)
+    }
 }
 
 /// The credential the worker lifts for an agent turn — WHERE it reads, never
@@ -1999,6 +2020,11 @@ pub fn harness_credential_undeclared(subject: &str, kind: crate::agent::AdapterK
             "Run `kata login anthropic` and declare `credential = { mode = \"subscription\", \
              source = \"kata_login\" }` (or `kata login anthropic --api-key` with `mode = \
              \"api_key\"`, or `mode = \"api_key\", source = \"env:ANTHROPIC_API_KEY\"`)"
+        }
+        AdapterKind::NanocodeAntigravity => {
+            "Run `kata login google` and declare `credential = { mode = \"subscription\", \
+             source = \"kata_login\" }` (or `kata login google --api-key` with `mode = \
+             \"api_key\"`, or `mode = \"api_key\", source = \"env:GEMINI_API_KEY\"`)"
         }
     };
     format!(
@@ -2546,6 +2572,11 @@ fn hash_capsule_process(hasher: &mut blake3::Hasher, process: &CapsuleProcess) {
             if let Some(schema) = &turn.output_schema {
                 hash_field(hasher, "output_schema", schema.to_string().as_bytes());
             }
+            if let Some(provider) = &turn.provider {
+                let canonical = serde_json::to_string(provider)
+                    .expect("AgentProviderConfig serializes deterministically");
+                hash_field(hasher, "provider", canonical.as_bytes());
+            }
             hash_field(hasher, "prompt", turn.prompt.0.as_bytes());
             // The credential REFERENCE folds — two turns differing only in
             // WHICH login or env var they resolve are different stages.
@@ -2713,8 +2744,17 @@ impl Capsule {
             ));
         }
         if let CapsuleProcess::Agent(turn) = &process
+            && let Some(provider) = turn.provider.as_deref()
+            && let Err(detail) =
+                provider.validate_for(turn.adapter, turn.credential.as_ref().map(|c| c.mode))
+        {
+            return Err(KataError::Validation(format!(
+                "provider_config_invalid: {detail}"
+            )));
+        }
+        if let CapsuleProcess::Agent(turn) = &process
             && turn.output_schema.is_some()
-            && !turn.adapter.carries_strict_output_schema()
+            && !turn.carries_strict_output_schema()
         {
             return Err(KataError::Validation(format!(
                 "capsule_agent_output_schema_uncarried: a `{}` turn carries an output schema, \
@@ -3312,6 +3352,7 @@ mod tests {
             inputs,
             CapsuleProcess::Agent(AgentTurnSpec {
                 adapter: AdapterKind::NanocodeOpenai,
+                provider: None,
                 model: None,
                 reasoning_effort: None,
                 output_schema: None,
@@ -4004,6 +4045,7 @@ mod tests {
             ("process.tag (Command becomes Agent)", |body| {
                 body.process = CapsuleProcess::Agent(AgentTurnSpec {
                     adapter: AdapterKind::NanocodeOpenai,
+                    provider: None,
                     model: None,
                     reasoning_effort: None,
                     output_schema: None,
@@ -4054,6 +4096,7 @@ mod tests {
             Body {
                 process: CapsuleProcess::Agent(AgentTurnSpec {
                     adapter: AdapterKind::NanocodeOpenai,
+                    provider: None,
                     model: Some(SmolStr::new("vendor/small")),
                     reasoning_effort: None,
                     output_schema: None,
@@ -4245,6 +4288,7 @@ mod tests {
                 vec![mapping(5, "/work")],
                 CapsuleProcess::Agent(AgentTurnSpec {
                     adapter,
+                    provider: None,
                     model: None,
                     reasoning_effort: None,
                     output_schema: None,
@@ -4317,6 +4361,7 @@ mod tests {
         let turn = || {
             CapsuleProcess::Agent(AgentTurnSpec {
                 adapter: AdapterKind::NanocodeOpenai,
+                provider: None,
                 model: None,
                 reasoning_effort: None,
                 output_schema: None,
@@ -4354,6 +4399,7 @@ mod tests {
         // disagree about a declared field while sharing an id.
         let error = build(CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: Some(SmolStr::new("")),
             reasoning_effort: None,
             output_schema: None,
@@ -4385,6 +4431,7 @@ mod tests {
         let with_schema = |adapter: AdapterKind| {
             CapsuleProcess::Agent(AgentTurnSpec {
                 adapter,
+                provider: None,
                 model: None,
                 reasoning_effort: None,
                 output_schema: Some(schema.clone()),
@@ -4399,7 +4446,7 @@ mod tests {
             // reds this row instead of moving the expectation with it.
             let carries = match adapter {
                 AdapterKind::NanocodeOpenai => true,
-                AdapterKind::NanocodeAnthropic => false,
+                AdapterKind::NanocodeAnthropic | AdapterKind::NanocodeAntigravity => false,
             };
             assert_eq!(
                 adapter.carries_strict_output_schema(),
@@ -4566,6 +4613,7 @@ mod tests {
         );
         let agent = CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: Some(SmolStr::new("vendor/small")),
             reasoning_effort: None,
             output_schema: None,
@@ -4615,6 +4663,7 @@ mod tests {
         });
         let agent_capsule = build(CapsuleProcess::Agent(AgentTurnSpec {
             adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
             model: None,
             reasoning_effort: None,
             output_schema: None,
@@ -5153,6 +5202,7 @@ mod tests {
                 vec![mapping(5, "/work")],
                 CapsuleProcess::Agent(AgentTurnSpec {
                     adapter: AdapterKind::NanocodeOpenai,
+                    provider: None,
                     model: None,
                     reasoning_effort: None,
                     output_schema: None,

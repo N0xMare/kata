@@ -78,7 +78,8 @@ fn an_agent_stage_with_no_agent_declaration_is_refused_at_check_under_the_oci_pr
     assert!(
         refusal.contains("Declare `[agents.claude_code] adapter`")
             && refusal.contains(
-                "`\"nanocode_openai\"` or `\"nanocode_anthropic\"`, the harness kata ships"
+                "`\"nanocode_openai\"`, `\"nanocode_anthropic\"`, or `\"nanocode_antigravity\"`, \
+                 the harness kata ships"
             ),
         "the refusal must name the recourse — declare the adapter, the shipped harness first — \
          rather than a silent fallback: {refusal}"
@@ -111,6 +112,7 @@ fn an_agent_stage_refuses_by_name_for_each_undeclared_and_unqualified_case() {
                 model: None,
                 reasoning_effort: None,
                 adapter,
+                provider: None,
                 credential: None,
                 env: std::collections::BTreeMap::new(),
             },
@@ -255,6 +257,7 @@ fn agent_block(
         model: None,
         reasoning_effort: None,
         adapter: Some(adapter.to_owned()),
+        provider: None,
         credential,
         env: std::collections::BTreeMap::new(),
     }
@@ -360,6 +363,11 @@ fn nanocode_credentials(adapter: &str) -> &'static [(&'static str, &'static str)
             ("subscription", "kata_login"),
             ("api_key", "kata_login"),
             ("api_key", "env:ANTHROPIC_API_KEY"),
+        ],
+        "nanocode_antigravity" => &[
+            ("subscription", "kata_login"),
+            ("api_key", "kata_login"),
+            ("api_key", "env:GEMINI_API_KEY"),
         ],
         other => panic!("`{other}` is no nanocode kind"),
     }
@@ -536,7 +544,11 @@ fn a_nanocode_kind_as_a_fallback_panel_member_is_admitted_at_check() {
 #[test]
 fn every_adapter_kind_is_admitted_at_check() {
     kata_types::node_profile::mark_node_installed();
-    let harnesses = ["nanocode_openai", "nanocode_anthropic"];
+    let harnesses = [
+        "nanocode_openai",
+        "nanocode_anthropic",
+        "nanocode_antigravity",
+    ];
     for adapter in harnesses {
         let (mode, source) = nanocode_credentials(adapter)[0];
         install_one_agent(
@@ -6650,6 +6662,7 @@ async fn the_recorded_git_view_reaches_an_isolated_agent_capsule() {
             model: None,
             reasoning_effort: None,
             adapter: Some("nanocode_openai".to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: "subscription".to_owned(),
                 source: "kata_login".to_owned(),
@@ -7064,6 +7077,7 @@ fn a_bad_credential_spelling_is_refused_at_check_under_the_oci_profile() {
                 model: None,
                 reasoning_effort: None,
                 adapter: Some("nanocode_openai".to_owned()),
+                provider: None,
                 credential: Some(kata_types::config::AgentCredentialDecl {
                     mode: mode.to_owned(),
                     source: source.to_owned(),
@@ -7432,6 +7446,11 @@ fn the_gate_fix_loop_pack_checks_on_every_adapter_and_credential_mode() {
                 Some(("api_key", "kata_login")),
                 Some(("api_key", "env:ANTHROPIC_API_KEY")),
             ],
+            AdapterKind::NanocodeAntigravity => vec![
+                Some(("subscription", "kata_login")),
+                Some(("api_key", "kata_login")),
+                Some(("api_key", "env:GEMINI_API_KEY")),
+            ],
         }
     };
     let rows: Vec<(AdapterKind, Credential)> = AdapterKind::ALL
@@ -7459,6 +7478,7 @@ fn the_gate_fix_loop_pack_checks_on_every_adapter_and_credential_mode() {
             model: None,
             reasoning_effort: None,
             adapter: Some(adapter.to_owned()),
+            provider: None,
             credential: credential.map(|(mode, source)| kata_types::config::AgentCredentialDecl {
                 mode: mode.to_owned(),
                 source: source.to_owned(),
@@ -7497,6 +7517,7 @@ fn a_declared_env_colliding_with_what_kata_renders_is_refused_at_check() {
                 model: None,
                 reasoning_effort: None,
                 adapter: Some("nanocode_openai".to_owned()),
+                provider: None,
                 credential: Some(kata_types::config::AgentCredentialDecl {
                     mode: "subscription".to_owned(),
                     source: "kata_login".to_owned(),
@@ -7888,6 +7909,7 @@ fn a_parent_hard_dollar_bound_over_an_unpriced_subworkflow_child_is_refused_at_c
             model: None,
             reasoning_effort: None,
             adapter: Some(adapter.to_owned()),
+            provider: None,
             credential: Some(kata_types::config::AgentCredentialDecl {
                 mode: mode.to_owned(),
                 source: source.to_owned(),

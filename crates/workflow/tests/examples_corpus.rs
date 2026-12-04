@@ -416,6 +416,7 @@ fn the_example_packs_model_capsules_are_offline() {
                     model: None,
                     reasoning_effort: None,
                     adapter: Some("nanocode_openai".to_owned()),
+                    provider: None,
                     credential: Some(kata_types::config::AgentCredentialDecl {
                         mode: "api_key".to_owned(),
                         source: "env:OPENAI_API_KEY".to_owned(),

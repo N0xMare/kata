@@ -202,6 +202,29 @@ fn serve(stream: std::net::TcpStream, state: &Mutex<State>) {
                 )
             }
         }
+        ("GET", "/v1beta/models") => {
+            if headers.get("x-goog-api-key") == Some(&state.api_key) {
+                ("200 OK", serde_json::json!({"models": []}))
+            } else {
+                (
+                    "401 Unauthorized",
+                    serde_json::json!({"error": {"code": 401, "message": "API key not valid"}}),
+                )
+            }
+        }
+        ("GET", "/oauth2/v3/userinfo") => {
+            if state.access.contains(&bearer) {
+                (
+                    "200 OK",
+                    serde_json::json!({"sub": state.account, "email": "owner@example.test"}),
+                )
+            } else {
+                (
+                    "401 Unauthorized",
+                    serde_json::json!({"error": "invalid_token"}),
+                )
+            }
+        }
         ("POST", "/oauth/token") => refresh(&body, &mut state),
         _ => ("404 Not Found", serde_json::json!({"error": "not_found"})),
     };

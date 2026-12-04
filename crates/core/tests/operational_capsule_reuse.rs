@@ -196,6 +196,7 @@ fn agent_capsule(occurrence: OccurrenceId, work: ArtifactId) -> Capsule {
         }],
         CapsuleProcess::Agent(kata_types::execution_contract::AgentTurnSpec {
             adapter: kata_types::agent::AdapterKind::NanocodeOpenai,
+            provider: None,
             model: Some("gpt-5-codex".into()),
             reasoning_effort: None,
             output_schema: None,

@@ -1608,6 +1608,13 @@ pub fn refuse_agent_block(
             ),
         ));
     }
+    if let Some(provider) = config.capsule_provider()
+        && let Err(detail) = provider.validate_for(kind, credential_ref.as_ref().map(|r| r.mode))
+    {
+        return Err(KataError::Validation(format!(
+            "provider_config_invalid: {selects}, whose `[agents.{label}] provider` is invalid: {detail}"
+        )));
+    }
     // THE DECLARED-ENV DOOR — the same judgement
     // `Capsule::new` runs at assembly, run here so a node
     // env that collides with what kata renders (`PATH`,
@@ -1634,8 +1641,8 @@ fn adapter_undeclared_no_adapter(selects: &str, label: &str) -> KataError {
          `[agents.{label}]` declares no capsule `adapter`. Under the `oci` profile an agent \
          stage's turn is driven by a worker-owned adapter — which adapter is a machine fact the \
          node declares and the pack cannot. Declare `[agents.{label}] adapter`: \
-         `\"nanocode_openai\"` or `\"nanocode_anthropic\"`, the harness kata ships (`kata init` \
-         writes the block).",
+         `\"nanocode_openai\"`, `\"nanocode_anthropic\"`, or `\"nanocode_antigravity\"`, the \
+         harness kata ships (`kata init` writes the block).",
     ))
 }
 
@@ -2595,7 +2602,7 @@ mod hard_dollar_door_tests {
                     (AdapterKind::NanocodeAnthropic, CredentialMode::Subscription) => {
                         Some("cost_bound_unenforceable_subscription")
                     }
-                    (AdapterKind::NanocodeOpenai, _) => {
+                    (AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAntigravity, _) => {
                         Some("cost_bound_unenforceable_unpriced_adapter")
                     }
                 };
