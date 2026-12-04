@@ -5123,7 +5123,7 @@ binary = "oci_check_and_dispatch"
 test = "a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check"
 kind = "host-free"
 layer = "L1"
-pins = "a `cost_bound` or stage `halt` budget over `nanocode_openai` (no `billing_backend`) refuses `cost_bound_unenforceable_unpriced_adapter` at CHECK under every credential mode, naming only recourses the operator can take; `nanocode_anthropic` under `api_key` is priced and admitted, and under `subscription` refused `credential_mode_unsupported` first; the same stage under no hard promise is admitted; a loop's `cost_bound` covers its body and gate by the same names"
+pins = "a `cost_bound` or stage `halt` budget over `nanocode_openai` (no `billing_backend`) refuses `cost_bound_unenforceable_unpriced_adapter` at CHECK under every credential mode, naming only recourses the operator can take; `nanocode_anthropic` under `api_key` is priced and admitted, and under `subscription` refused `cost_bound_unenforceable_subscription`; the same stage under no hard promise is admitted; a loop's `cost_bound` covers its body and gate by the same names"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -5139,7 +5139,7 @@ binary = "oci_check_and_dispatch"
 test = "the_gate_fix_loop_pack_checks_on_every_adapter_and_credential_mode"
 kind = "host-free"
 layer = "L1"
-pins = "the shipped `std/kata-gate-fix-loop.star` CHECKS with its `default` and `gate` labels bound to each kind of `AdapterKind::ALL` under each credential row the cell's exhaustive match lists (`nanocode_openai`: subscription/kata_login, api_key/kata_login, api_key/env:; `nanocode_anthropic`: api_key/kata_login, api_key/env:)"
+pins = "the shipped `std/implement.star` CHECKS with its `default` and `gate` labels bound to each kind of `AdapterKind::ALL` under each credential row the cell's exhaustive match lists (`nanocode_openai`: subscription/kata_login, api_key/kata_login, api_key/env:; `nanocode_anthropic`: subscription/kata_login, api_key/kata_login, api_key/env:)"
 
 [[construct.cell]]
 package = "kata-program"
@@ -5163,39 +5163,39 @@ binary = "lib"
 test = "execution_program::compile::hard_dollar_door_tests::a_hard_dollar_bound_is_refused_for_every_kind_kata_cannot_price"
 kind = "host-free"
 layer = "L1"
-pins = "the hard-dollar door's judgement over every adapter kind: `nanocode_anthropic` is priced and admitted; `nanocode_openai` is `cost_bound_unenforceable_unpriced_adapter`, its detail naming the adapter, the name never blaming the credential"
+pins = "the hard-dollar door's judgement over every adapter kind × mode: `nanocode_anthropic` under `api_key` is priced and admitted; `nanocode_anthropic` under `subscription` is `cost_bound_unenforceable_subscription`; `nanocode_openai` under either mode is `cost_bound_unenforceable_unpriced_adapter`, its detail naming the adapter and never blaming the credential"
 
 [[construct.cell]]
 package = "kata-program"
 binary = "lib"
-test = "execution_program::compile::hard_dollar_door_tests::no_priced_kind_serves_a_subscription"
+test = "execution_program::compile::hard_dollar_door_tests::a_hard_dollar_bound_refuses_subscription_mode_for_every_kind"
 kind = "host-free"
 layer = "L1"
-pins = "over `AdapterKind::ALL`, every kind with a `billing_backend` answers `serves_credential_mode(Subscription)` false, and some kind has a `billing_backend` (the predicate the mode door reads; the door itself is not run here)"
+pins = "over `AdapterKind::ALL`, every kind under `CredentialMode::Subscription` (priced or not) is refused by `unpriceable_spend`, so flat-rate subscription spend can never slip past the hard-dollar door"
 
 [[construct.cell]]
 package = "kata-workflow"
 binary = "oci_check_and_dispatch"
-test = "nanocode_anthropic_under_subscription_is_refused_credential_mode_unsupported_at_check"
+test = "nanocode_anthropic_under_subscription_is_admitted_unbounded_and_refused_under_cost_bound"
 kind = "host-free"
 layer = "L1"
-pins = "`nanocode_anthropic` under `mode = \"subscription\"` with source `kata_login` (the source that reaches the mode door) is refused `credential_mode_unsupported` at CHECK naming the stage, the agent, the adapter, `kata login anthropic --api-key` and `mode = \"api_key\"`, unbounded and under a cost_bound; `nanocode_anthropic` under api_key (kata_login and env:ANTHROPIC_API_KEY) and `nanocode_openai` under subscription/kata_login are admitted"
+pins = "`nanocode_anthropic` under `mode = \"subscription\"` with source `kata_login` is admitted unbounded and refused `cost_bound_unenforceable_subscription` under a `cost_bound`, naming the stage, agent, adapter, `mode = \"api_key\"`, and `time_bound`/`token_bound`; `nanocode_anthropic` under api_key (kata_login and env:ANTHROPIC_API_KEY) and `nanocode_openai` under subscription/kata_login are admitted"
 
 [[construct.cell]]
 package = "kata-workflow"
 binary = "lib"
-test = "capsule_assembly::tests::assembly_refuses_nanocode_anthropic_under_subscription"
+test = "capsule_assembly::tests::assembly_admits_nanocode_anthropic_under_subscription_and_api_key"
 kind = "host-free"
 layer = "L1"
-pins = "`agent_turn_spec` refuses a `kata_login` `subscription` `nanocode_anthropic` block `credential_mode_unsupported` and assembles the same block under `api_key` with that credential"
+pins = "`agent_turn_spec` assembles a `nanocode_anthropic` block under both `subscription` (`kata_login`) and `api_key` (`kata_login`) with the declared credential"
 
 [[construct.cell]]
 package = "kata-types"
 binary = "lib"
-test = "agent::tests::the_unserved_credential_mode_is_exactly_nanocode_anthropic_subscription"
+test = "agent::tests::every_adapter_serves_both_api_key_and_subscription_modes"
 kind = "host-free"
 layer = "L1"
-pins = "`AdapterKind::serves_credential_mode` is false for exactly one kind × mode over every kind and both modes: `nanocode_anthropic` under `subscription`"
+pins = "`AdapterKind::serves_credential_mode` is true for both `api_key` and `subscription` across every kind in `AdapterKind::ALL`"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -13639,10 +13639,10 @@ pins = "against a MOCK issuer answering codex 0.165.0's device endpoints (string
 [[construct.cell]]
 package = "kata-types"
 binary = "lib"
-test = "agent::tests::the_unserved_credential_mode_is_exactly_nanocode_anthropic_subscription"
+test = "agent::tests::every_adapter_serves_both_api_key_and_subscription_modes"
 kind = "host-free"
 layer = "L1"
-pins = "`AdapterKind::serves_credential_mode` is false for exactly one kind × mode over every kind and both modes: `nanocode_anthropic` under `subscription`"
+pins = "`AdapterKind::serves_credential_mode` is true for both `api_key` and `subscription` across every kind in `AdapterKind::ALL`"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -13802,7 +13802,7 @@ binary = "lib"
 test = "credential::tests::a_mode_reads_only_its_own_file"
 kind = "host-free"
 layer = "L1"
-pins = "with only the OpenAI API key stored, an OpenAI `subscription` load refuses `Absent` for the ChatGPT store naming `kata login openai`, and an Anthropic `subscription` load refuses `ModeUnavailable`"
+pins = "with only API keys stored for both providers, an OpenAI `subscription` load refuses `Absent` for the ChatGPT store naming `kata login openai`, and an Anthropic `subscription` load refuses `Absent` for the Claude store naming `kata login anthropic`"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -14695,7 +14695,7 @@ binary = "oci_check_and_dispatch"
 test = "a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check"
 kind = "host-free"
 layer = "L1"
-pins = "a workflow `cost_bound`, a stage `halt` budget or a loop `cost_bound` (over its body member or its gate, the loop named as the scope) over `nanocode_openai` refuses `cost_bound_unenforceable_unpriced_adapter` at CHECK under an `env:` api_key and kata's `kata_login` subscription, naming the stage, the adapter and only recourses the operator can take; `nanocode_anthropic` under `api_key` is priced and admitted, and under `subscription` refused `credential_mode_unsupported` first; the same stage under a `time_bound` or no hard promise, and the loop under a token or time bound, are admitted"
+pins = "a workflow `cost_bound`, a stage `halt` budget or a loop `cost_bound` (over its body member or its gate, the loop named as the scope) over `nanocode_openai` refuses `cost_bound_unenforceable_unpriced_adapter` at CHECK under an `env:` api_key and kata's `kata_login` subscription, naming the stage, the adapter and only recourses the operator can take; `nanocode_anthropic` under `api_key` is priced and admitted, and under `subscription` refused `cost_bound_unenforceable_subscription`; the same stage under a `time_bound` or no hard promise, and the loop under a token or time bound, are admitted"
 
 [[construct.cell]]
 package = "kata-workflow"

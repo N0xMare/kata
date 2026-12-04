@@ -21,7 +21,8 @@
 //! |---|---|---|
 //! | `openai-chatgpt.json` (+ `.lock`) | `kata login openai` (the browser or the device-code flow: one file kind) | kata's store of nanocode's ChatGPT subscription state: `{"revision": n, "state": "<nanocode's payload>"}` |
 //! | `openai-api-key` | `kata login openai --api-key` | one line |
-//! | `anthropic-api-key` | `kata login anthropic --api-key` | one line |
+//! | `anthropic-claude.json` (+ `.lock`) | `kata-worker login anthropic` (browser callback or manual code-paste) | kata's store of nanocode's Claude subscription state: `{"revision": n, "state": "<nanocode's payload>"}` |
+//! | `anthropic-api-key` | `kata-worker login anthropic --api-key` | one line |
 //!
 //! kata never reads another tool's login in place of these: not
 //! `~/.codex/auth.json`, not `$NANOCODE_HOME/auth.json`, not
@@ -61,11 +62,18 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kata_types::agent::AdapterKind;
 use kata_types::metering::CredentialMode;
+use nanocode_backend_claude::ClaudeAuthProvider as _;
+use nanocode_backend_claude::subscription::{
+    ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
+    ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
+    ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionStatus,
+    ClaudeSubscriptionStoreValue,
+};
 use nanocode_backend_codex::client::auth::{
     ChatGptCredentialSeed, ChatGptLogin, ChatGptLoginStatus, ChatGptSubscription,
     ChatGptSubscriptionError, ChatGptSubscriptionHost, SubscriptionCommit, SubscriptionFuture,
@@ -82,6 +90,9 @@ pub const LOGINS_DIR: &str = ".config/kata/logins";
 /// The nanocode subscription key kata stores its ChatGPT state under. The key
 /// is nanocode's name for one store; [`FileStore`] serves exactly this one.
 const CHATGPT_KEY: &str = "openai-chatgpt";
+
+/// The nanocode subscription key kata stores its Claude subscription state under.
+const CLAUDE_KEY: &str = "anthropic-claude";
 
 /// How long a refresh or a commit waits for another holder's lock before it
 /// refuses. One issuer round trip is bounded by [`ISSUER_TIMEOUT`], so a holder
@@ -106,7 +117,7 @@ pub fn logins_dir(owner_home: &Path) -> PathBuf {
 pub enum LoginProvider {
     /// OpenAI: a ChatGPT login or an API key.
     Openai,
-    /// Anthropic: an API key. kata's Claude login is not in this build.
+    /// Anthropic: a Claude subscription login or an API key.
     Anthropic,
 }
 
@@ -129,15 +140,14 @@ impl LoginProvider {
         }
     }
 
-    /// The file a credential of `mode` for this provider is stored in;
-    /// `None` for an Anthropic subscription, which kata cannot log in yet.
+    /// The file a credential of `mode` for this provider is stored in.
     #[must_use]
     pub const fn file(self, mode: CredentialMode) -> Option<LoginFile> {
         match (self, mode) {
             (Self::Openai, CredentialMode::Subscription) => Some(LoginFile::OpenAiChatGpt),
             (Self::Openai, CredentialMode::ApiKey) => Some(LoginFile::OpenAiApiKey),
+            (Self::Anthropic, CredentialMode::Subscription) => Some(LoginFile::AnthropicClaude),
             (Self::Anthropic, CredentialMode::ApiKey) => Some(LoginFile::AnthropicApiKey),
-            (Self::Anthropic, CredentialMode::Subscription) => None,
         }
     }
 
@@ -158,15 +168,18 @@ pub enum LoginFile {
     OpenAiChatGpt,
     /// An OpenAI API key.
     OpenAiApiKey,
+    /// The Claude subscription login's store.
+    AnthropicClaude,
     /// An Anthropic API key.
     AnthropicApiKey,
 }
 
 impl LoginFile {
     /// Every login file kata knows.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::OpenAiChatGpt,
         Self::OpenAiApiKey,
+        Self::AnthropicClaude,
         Self::AnthropicApiKey,
     ];
 
@@ -176,6 +189,7 @@ impl LoginFile {
         match self {
             Self::OpenAiChatGpt => "openai-chatgpt.json",
             Self::OpenAiApiKey => "openai-api-key",
+            Self::AnthropicClaude => "anthropic-claude.json",
             Self::AnthropicApiKey => "anthropic-api-key",
         }
     }
@@ -186,6 +200,7 @@ impl LoginFile {
         match self {
             Self::OpenAiChatGpt => "kata login openai",
             Self::OpenAiApiKey => "kata login openai --api-key",
+            Self::AnthropicClaude => "kata login anthropic",
             Self::AnthropicApiKey => "kata login anthropic --api-key",
         }
     }
@@ -194,7 +209,7 @@ impl LoginFile {
     #[must_use]
     pub const fn mode(self) -> CredentialMode {
         match self {
-            Self::OpenAiChatGpt => CredentialMode::Subscription,
+            Self::OpenAiChatGpt | Self::AnthropicClaude => CredentialMode::Subscription,
             Self::OpenAiApiKey | Self::AnthropicApiKey => CredentialMode::ApiKey,
         }
     }
@@ -204,7 +219,7 @@ impl LoginFile {
     pub const fn provider(self) -> LoginProvider {
         match self {
             Self::OpenAiChatGpt | Self::OpenAiApiKey => LoginProvider::Openai,
-            Self::AnthropicApiKey => LoginProvider::Anthropic,
+            Self::AnthropicClaude | Self::AnthropicApiKey => LoginProvider::Anthropic,
         }
     }
 
@@ -278,8 +293,17 @@ pub enum KataLoginError {
         /// nanocode's error.
         source: ChatGptSubscriptionError,
     },
+    /// nanocode refused the stored Claude subscription login or its refresh.
+    ClaudeHarness {
+        /// The store's path.
+        path: PathBuf,
+        /// nanocode's error.
+        source: ClaudeSubscriptionError,
+    },
     /// The browser login did not complete.
     Login(nanocode_backend_codex::client::auth::ChatGptAuthError),
+    /// The Claude subscription login did not complete.
+    ClaudeLogin(String),
     /// The device-code login did not complete; nothing was stored.
     DeviceLogin(DeviceLoginFailure),
 }
@@ -298,7 +322,9 @@ impl KataLoginError {
             | Self::KeyRefused { .. }
             | Self::NotSignedIn { .. }
             | Self::Harness { .. }
+            | Self::ClaudeHarness { .. }
             | Self::Login(_)
+            | Self::ClaudeLogin(_)
             | Self::DeviceLogin(_) => "credential_unavailable",
         }
     }
@@ -356,8 +382,20 @@ impl std::fmt::Display for KataLoginError {
                 "kata's ChatGPT login at {} cannot be used ({source}); run `kata login openai`",
                 path.display()
             ),
+            Self::ClaudeHarness { path, source } => write!(
+                formatter,
+                "kata's Claude subscription login at {} cannot be used ({source}); run \
+                 `kata login anthropic`",
+                path.display()
+            ),
             Self::Login(source) => {
                 write!(formatter, "the ChatGPT login did not complete: {source}")
+            }
+            Self::ClaudeLogin(detail) => {
+                write!(
+                    formatter,
+                    "the Claude subscription login did not complete: {detail}"
+                )
             }
             Self::DeviceLogin(failure) => write!(
                 formatter,
@@ -374,8 +412,10 @@ impl std::error::Error for KataLoginError {
             Self::Io { source, .. } => Some(source),
             Self::Harness { source, .. }
             | Self::DeviceLogin(DeviceLoginFailure::Harness(source)) => Some(source),
+            Self::ClaudeHarness { source, .. } => Some(source),
             Self::Login(source) => Some(source),
-            Self::DeviceLogin(_)
+            Self::ClaudeLogin(_)
+            | Self::DeviceLogin(_)
             | Self::ModeUnavailable { .. }
             | Self::Absent { .. }
             | Self::Insecure { .. }
@@ -609,7 +649,40 @@ pub fn load(
             let issuer = issuer.clone();
             on_own_runtime(load_chatgpt(store, issuer, path))
         }
+        LoginFile::AnthropicClaude => on_own_runtime(load_claude(path)),
     }
+}
+
+async fn load_claude(path: PathBuf) -> Result<LoadedLogin, KataLoginError> {
+    let harness = |source| KataLoginError::ClaudeHarness {
+        path: path.clone(),
+        source,
+    };
+    let subscription = open_claude_subscription(path.clone(), ClaudeSubscriptionConfig::default())
+        .map_err(harness)?;
+    if !matches!(
+        subscription.status().await.map_err(harness)?,
+        ClaudeSubscriptionStatus::Authenticated { .. }
+    ) {
+        return Err(KataLoginError::NotSignedIn { path });
+    }
+    // Resolve headers pre-container so tokens inside nanocode's refresh margin
+    // refresh on the host before launch, and extract the bearer token for scrub.
+    let headers = subscription.headers().await.map_err(|err| {
+        KataLoginError::ClaudeLogin(format!("resolving Claude subscription token: {err}"))
+    })?;
+    let mut scrub = Vec::new();
+    if let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth_val.strip_prefix("Bearer ")
+        && !tok.is_empty()
+    {
+        scrub.push(tok.to_owned());
+    }
+    let settling = subscription.settling(Duration::from_secs(5), Duration::from_millis(100));
+    Ok(LoadedLogin {
+        auth: HarnessAuth::AnthropicSubscription(Arc::new(settling)),
+        scrub,
+    })
 }
 
 async fn load_chatgpt(
@@ -1132,6 +1205,328 @@ impl ChatGptSubscriptionHost for FileStore {
     }
 }
 
+/// File-backed [`ClaudeSubscriptionHost`] for kata's owner-only
+/// `anthropic-claude.json` store, using the same `flock` serialization and
+/// atomic owner-only writes as [`FileStore`].
+struct ClaudeFileStore {
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock_wait: Duration,
+}
+
+impl ClaudeFileStore {
+    fn new(path: PathBuf) -> Self {
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        Self {
+            path,
+            lock_path: PathBuf::from(lock_path),
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    fn read(&self) -> Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(ClaudeSubscriptionStoreValue::default());
+            }
+            Err(_) => return Err(ClaudeSubscriptionHostError),
+        };
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|_| ClaudeSubscriptionHostError)?;
+        Ok(ClaudeSubscriptionStoreValue {
+            revision: stored.revision,
+            payload: Some(stored.state),
+        })
+    }
+
+    async fn lock(&self) -> Result<File, ClaudeSubscriptionHostError> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let lock_path = self.lock_path.clone();
+        let waiting = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?;
+            file.lock()?;
+            Ok(file)
+        });
+        match tokio::time::timeout(self.lock_wait, waiting).await {
+            Ok(Ok(Ok(file))) => Ok(file),
+            _ => Err(ClaudeSubscriptionHostError),
+        }
+    }
+
+    async fn compare_and_swap_locked(
+        &self,
+        expected_revision: u64,
+        payload: &str,
+    ) -> Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError> {
+        let lock = self.lock().await?;
+        let current = self.read()?.revision;
+        if current != expected_revision {
+            drop(lock);
+            return Ok(ClaudeSubscriptionCommit::Conflict(current));
+        }
+        let next = expected_revision.wrapping_add(1);
+        let bytes = serde_json::to_vec(&StoredState {
+            revision: next,
+            state: payload.to_owned(),
+        })
+        .map_err(|_| ClaudeSubscriptionHostError)?;
+        if let Some(dir) = self.path.parent() {
+            sweep_crashed_copies(dir, LoginFile::AnthropicClaude)
+                .map_err(|_| ClaudeSubscriptionHostError)?;
+        }
+        write_owner_only(&self.path, &bytes).map_err(|_| ClaudeSubscriptionHostError)?;
+        drop(lock);
+        Ok(ClaudeSubscriptionCommit::Committed(next))
+    }
+
+    async fn send_request(
+        &self,
+        request: ClaudeSubscriptionHttpRequest,
+    ) -> Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError> {
+        nanocode_backend_codex::client::transport::install_default_rustls_crypto_provider();
+        let timeout = Duration::from_millis(request.timeout_millis());
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|_| ClaudeSubscriptionHostError)?;
+        let method = reqwest::Method::from_bytes(request.method().as_bytes())
+            .map_err(|_| ClaudeSubscriptionHostError)?;
+        let mut req = client.request(method, request.url());
+        for (name, value) in request.headers() {
+            if let Ok(header_name) =
+                reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
+                && let Ok(header_val) = reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+            {
+                req = req.header(header_name, header_val);
+            }
+        }
+        if !request.body().is_empty() {
+            req = req.body(request.body().to_owned());
+        }
+        let mut response = req.send().await.map_err(|_| ClaudeSubscriptionHostError)?;
+        let status = response.status().as_u16();
+        let max_bytes = request.max_response_bytes();
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| ClaudeSubscriptionHostError)?
+        {
+            body.extend_from_slice(&chunk);
+            if body.len() > max_bytes {
+                return Err(ClaudeSubscriptionHostError);
+            }
+        }
+        let body = String::from_utf8(body).map_err(|_| ClaudeSubscriptionHostError)?;
+        Ok(ClaudeSubscriptionHttpResponse { status, body })
+    }
+}
+
+impl ClaudeSubscriptionHost for ClaudeFileStore {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> nanocode_backend_claude::ClaudeAuthFuture<
+        'a,
+        Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(async move {
+            if key != CLAUDE_KEY {
+                return Err(ClaudeSubscriptionHostError);
+            }
+            self.read()
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a str,
+        expected_revision: u64,
+        payload: &'a str,
+    ) -> nanocode_backend_claude::ClaudeAuthFuture<
+        'a,
+        Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(async move {
+            if key != CLAUDE_KEY {
+                return Err(ClaudeSubscriptionHostError);
+            }
+            self.compare_and_swap_locked(expected_revision, payload)
+                .await
+        })
+    }
+
+    fn request(
+        &self,
+        request: ClaudeSubscriptionHttpRequest,
+    ) -> nanocode_backend_claude::ClaudeAuthFuture<
+        '_,
+        Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(self.send_request(request))
+    }
+}
+
+fn open_claude_subscription(
+    path: PathBuf,
+    config: ClaudeSubscriptionConfig,
+) -> Result<ClaudeSubscription, ClaudeSubscriptionError> {
+    let _ = crate::adapter::platform::install();
+    ClaudeSubscription::new(Arc::new(ClaudeFileStore::new(path)), CLAUDE_KEY, config)
+}
+
+/// The account a Claude subscription login is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeAccount {
+    /// The Anthropic account UUID.
+    pub account_id: String,
+    /// The Anthropic organization UUID.
+    pub organization_id: String,
+}
+
+/// Run the Claude subscription OAuth login using the manual code-paste flow
+/// (`https://platform.claude.com/oauth/code/callback`), storing its result in
+/// `anthropic-claude.json`. Works over SSH and headless hosts without port
+/// forwarding.
+///
+/// # Errors
+/// [`KataLoginError::ClaudeHarness`] or [`KataLoginError::ClaudeLogin`].
+pub async fn login_anthropic_claude_manual<F>(
+    logins_dir: &Path,
+    on_authorization_url: impl FnOnce(&str),
+    read_callback: F,
+) -> Result<ClaudeAccount, KataLoginError>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    ensure_logins_dir(logins_dir, LoginFile::AnthropicClaude)?;
+    let path = LoginFile::AnthropicClaude.path(logins_dir);
+    let harness = |source| KataLoginError::ClaudeHarness {
+        path: path.clone(),
+        source,
+    };
+    let subscription = open_claude_subscription(path.clone(), ClaudeSubscriptionConfig::default())
+        .map_err(harness)?;
+    let login = subscription
+        .begin_login(ClaudeLoginMode::Manual)
+        .await
+        .map_err(harness)?;
+    on_authorization_url(&login.authorization_url);
+    let pasted = read_callback.await.map_err(KataLoginError::ClaudeLogin)?;
+    let status = subscription
+        .complete_login(pasted.trim())
+        .await
+        .map_err(harness)?;
+    match status {
+        ClaudeSubscriptionStatus::Authenticated {
+            account_id,
+            organization_id,
+            ..
+        } => Ok(ClaudeAccount {
+            account_id,
+            organization_id,
+        }),
+        other => Err(KataLoginError::ClaudeLogin(format!(
+            "unexpected status after login exchange: {other:?}"
+        ))),
+    }
+}
+
+/// Run the Claude subscription OAuth login with a local loopback HTTP callback
+/// (`http://localhost:<ephemeral-port>/callback`), storing its result in
+/// `anthropic-claude.json`.
+///
+/// # Errors
+/// [`KataLoginError::ClaudeHarness`] or [`KataLoginError::ClaudeLogin`].
+pub async fn login_anthropic_claude_browser(
+    logins_dir: &Path,
+    on_authorization_url: impl FnOnce(&str),
+) -> Result<ClaudeAccount, KataLoginError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    ensure_logins_dir(logins_dir, LoginFile::AnthropicClaude)?;
+    let path = LoginFile::AnthropicClaude.path(logins_dir);
+    let harness = |source| KataLoginError::ClaudeHarness {
+        path: path.clone(),
+        source,
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|err| KataLoginError::ClaudeLogin(format!("binding loopback callback: {err}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| KataLoginError::ClaudeLogin(format!("reading loopback port: {err}")))?
+        .port();
+    let origin = format!("http://localhost:{port}");
+    let redirect_uri = format!("{origin}/callback");
+
+    let subscription = open_claude_subscription(path.clone(), ClaudeSubscriptionConfig::default())
+        .map_err(harness)?;
+    let login = subscription
+        .begin_login(ClaudeLoginMode::Callback { redirect_uri })
+        .await
+        .map_err(harness)?;
+    on_authorization_url(&login.authorization_url);
+
+    let wait_budget = Duration::from_secs(300);
+    let (mut stream, _) = tokio::time::timeout(wait_budget, listener.accept())
+        .await
+        .map_err(|_| {
+            KataLoginError::ClaudeLogin("timed out waiting 5 minutes for browser callback".into())
+        })?
+        .map_err(|err| KataLoginError::ClaudeLogin(format!("accepting callback: {err}")))?;
+
+    let mut buf = vec![0u8; 8192];
+    let n = stream
+        .read(&mut buf)
+        .await
+        .map_err(|err| KataLoginError::ClaudeLogin(format!("reading callback request: {err}")))?;
+    let req_head = String::from_utf8_lossy(&buf[..n]);
+    let target = req_head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| KataLoginError::ClaudeLogin("malformed HTTP callback request".into()))?;
+    let full_url = format!("{origin}{target}");
+
+    let completed = subscription.complete_login(&full_url).await;
+    let body = if completed.is_ok() {
+        "<!doctype html><html><body><h2>kata is signed in to Claude.</h2><p>You can close this tab.</p></body></html>"
+    } else {
+        "<!doctype html><html><body><h2>kata Claude sign-in failed.</h2><p>Check your terminal for details.</p></body></html>"
+    };
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    match completed.map_err(harness)? {
+        ClaudeSubscriptionStatus::Authenticated {
+            account_id,
+            organization_id,
+            ..
+        } => Ok(ClaudeAccount {
+            account_id,
+            organization_id,
+        }),
+        other => Err(KataLoginError::ClaudeLogin(format!(
+            "unexpected status after login exchange: {other:?}"
+        ))),
+    }
+}
+
 /// Run the ChatGPT browser login and store its result as kata's login,
 /// replacing any earlier one.
 ///
@@ -1633,6 +2028,19 @@ pub enum LoginState {
         /// The store's revision (one per committed change).
         revision: u64,
     },
+    /// The Claude subscription store.
+    Claude {
+        /// The Anthropic account UUID when signed in.
+        account_id: Option<String>,
+        /// The Anthropic organization UUID when signed in.
+        organization_id: Option<String>,
+        /// The access token's expiry, in Unix milliseconds, when it states one.
+        access_expires_at_ms: Option<i64>,
+        /// Whether a non-empty refresh token is stored.
+        refresh_token: bool,
+        /// The store's revision (one per committed change).
+        revision: u64,
+    },
 }
 
 /// The offline state of `file` in `logins_dir`.
@@ -1652,6 +2060,53 @@ pub fn login_state(logins_dir: &Path, file: LoginFile) -> LoginState {
             Err(error) => LoginState::Malformed(error.to_string()),
         },
         LoginFile::OpenAiChatGpt => chatgpt_state(&path),
+        LoginFile::AnthropicClaude => claude_state(&path),
+    }
+}
+
+fn claude_state(path: &Path) -> LoginState {
+    let store = ClaudeFileStore::new(path.to_path_buf());
+    let Ok(stored) = store.read() else {
+        return LoginState::Malformed("unreadable Claude subscription store".into());
+    };
+    let envelope: serde_json::Value = match stored.payload.as_deref().map(serde_json::from_str) {
+        Some(Ok(val)) => val,
+        Some(Err(error)) => return LoginState::Malformed(error.to_string()),
+        None => serde_json::Value::Null,
+    };
+    let state = envelope.get("state");
+    let kind = state
+        .and_then(|s| s.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    let token = state.and_then(|s| s.get("token"));
+    let identity = state.and_then(|s| s.get("identity"));
+    let signed_in = matches!(kind, Some("Ready"));
+    LoginState::Claude {
+        account_id: if signed_in {
+            identity
+                .and_then(|i| i.get("account"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        },
+        organization_id: if signed_in {
+            identity
+                .and_then(|i| i.get("organization"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        },
+        access_expires_at_ms: token
+            .and_then(|t| t.get("expires_at"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| i64::try_from(v).ok()),
+        refresh_token: token
+            .and_then(|t| t.get("refresh"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| !t.trim().is_empty()),
+        revision: stored.revision,
     }
 }
 
@@ -1690,6 +2145,7 @@ fn chatgpt_state(path: &Path) -> LoginState {
 /// read, never its body. No production config key names another host.
 const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
+const ANTHROPIC_OAUTH_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 /// Where `kata login status --check` reads: the providers' own hosts and
@@ -1719,6 +2175,7 @@ impl CheckHosts {
         let production = match file {
             LoginFile::OpenAiChatGpt => CHATGPT_USAGE_URL,
             LoginFile::OpenAiApiKey => OPENAI_MODELS_URL,
+            LoginFile::AnthropicClaude => ANTHROPIC_OAUTH_PROFILE_URL,
             LoginFile::AnthropicApiKey => ANTHROPIC_MODELS_URL,
         };
         if let Some(local) = &self.local {
@@ -1792,7 +2249,7 @@ pub fn check_login(logins_dir: &Path, file: LoginFile, hosts: &CheckHosts) -> Lo
         LoginState::Insecure(detail) | LoginState::Malformed(detail) => {
             return LoginCheck::Refused(detail);
         }
-        LoginState::ApiKey | LoginState::ChatGpt { .. } => {}
+        LoginState::ApiKey | LoginState::ChatGpt { .. } | LoginState::Claude { .. } => {}
     }
     let path = match check_file(logins_dir, file) {
         Ok(path) => path,
@@ -1820,8 +2277,56 @@ pub fn check_login(logins_dir: &Path, file: LoginFile, hosts: &CheckHosts) -> Lo
             on_own_runtime(async { Ok(authenticated_read(&url, &headers, file).await) })
         }
         LoginFile::OpenAiChatGpt => on_own_runtime(check_chatgpt(path, hosts.issuer.clone(), url)),
+        LoginFile::AnthropicClaude => on_own_runtime(check_claude(path, url)),
     };
     checked.unwrap_or_else(|error| LoginCheck::Unchecked(error.to_string()))
+}
+
+async fn check_claude(path: PathBuf, url: String) -> Result<LoginCheck, KataLoginError> {
+    let subscription =
+        match open_claude_subscription(path.clone(), ClaudeSubscriptionConfig::default()) {
+            Ok(sub) => sub,
+            Err(source) => {
+                return Ok(LoginCheck::Refused(
+                    KataLoginError::ClaudeHarness { path, source }.to_string(),
+                ));
+            }
+        };
+    match subscription.status().await {
+        Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => {}
+        Ok(_) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::NotSignedIn { path }.to_string(),
+            ));
+        }
+        Err(source) => {
+            return Ok(LoginCheck::Refused(
+                KataLoginError::ClaudeHarness { path, source }.to_string(),
+            ));
+        }
+    }
+    let mut header_map = match subscription.headers().await {
+        Ok(h) => h,
+        Err(err) => {
+            return Ok(LoginCheck::Refused(format!(
+                "resolving Claude subscription token failed: {err}"
+            )));
+        }
+    };
+    // `/api/oauth/profile` uses the OAuth bearer without the Messages-only
+    // `anthropic-beta` header, matching nanocode's own `validate_profile`.
+    header_map.remove("anthropic-beta");
+    let mut headers = Vec::new();
+    for (name, val) in &header_map {
+        if let Ok(v) = val.to_str() {
+            headers.push((name.as_str().to_owned(), v.to_owned()));
+        }
+    }
+    let refs: Vec<(&str, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    Ok(authenticated_read(&url, &refs, LoginFile::AnthropicClaude).await)
 }
 
 async fn check_chatgpt(
@@ -1972,7 +2477,8 @@ pub fn logout(logins_dir: &Path, provider: LoginProvider) -> Result<Removed, Kat
     let mut removed = Removed::default();
     for file in provider.files() {
         let path = file.path(logins_dir);
-        let store = (file == LoginFile::OpenAiChatGpt).then(|| FileStore::new(path.clone()));
+        let store = matches!(file, LoginFile::OpenAiChatGpt | LoginFile::AnthropicClaude)
+            .then(|| FileStore::new(path.clone()));
         let lock = match &store {
             // Every write of the store took this lock, so a crashed one left
             // it behind: its copy is swept under it, as the store is removed.
@@ -2217,14 +2723,15 @@ mod tests {
         }
     }
 
-    /// **A mode reads only its own file.** With only an API key stored,
-    /// `subscription` refuses naming `kata login openai` (the ChatGPT store
-    /// is absent), and an Anthropic subscription refuses as unavailable in this
-    /// build.
+    /// **A mode reads only its own file.** With only API keys stored for both
+    /// providers, `subscription` refuses `Absent` naming the subscription login
+    /// file (`kata login openai` / `kata login anthropic`), never falling back
+    /// to the stored API key.
     #[test]
     fn a_mode_reads_only_its_own_file() {
         let (_home, dir) = logins();
         store_api_key(&dir, LoginFile::OpenAiApiKey, "sk-owner").unwrap();
+        store_api_key(&dir, LoginFile::AnthropicApiKey, "sk-ant-owner").unwrap();
         let error = load(
             &dir,
             AdapterKind::NanocodeOpenai,
@@ -2251,7 +2758,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(error, KataLoginError::ModeUnavailable { .. }),
+            matches!(
+                error,
+                KataLoginError::Absent {
+                    file: LoginFile::AnthropicClaude,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("run `kata login anthropic`"),
             "{error}"
         );
     }
@@ -2431,6 +2948,40 @@ mod tests {
             on_own_runtime(store_seed(dir, seed, &Issuer::default())).unwrap();
         }
 
+        fn seed_claude(dir: &Path, access: &str, refresh: &str, expires_at_ms: u64) {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            let config = ClaudeSubscriptionConfig::default();
+            let binding = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(sha2::Sha256::digest(serde_json::to_vec(&config).unwrap()));
+            let envelope = serde_json::json!({
+                "version": 1,
+                "binding": binding,
+                "state": {
+                    "kind": "Ready",
+                    "token": {
+                        "access": access,
+                        "refresh": refresh,
+                        "expires_at": expires_at_ms,
+                        "scopes": ["user:profile", "user:inference"],
+                        "refresh_expires_at": expires_at_ms.saturating_add(86_400_000),
+                        "expected_account": null,
+                        "expected_organization": null,
+                    },
+                    "identity": {
+                        "account": ACCOUNT,
+                        "organization": "org-owner",
+                    }
+                }
+            });
+            let bytes = serde_json::to_vec(&StoredState {
+                revision: 1,
+                state: envelope.to_string(),
+            })
+            .unwrap();
+            write_owner_only(&LoginFile::AnthropicClaude.path(dir), &bytes).unwrap();
+        }
+
         fn store_bytes(dir: &Path) -> Vec<u8> {
             std::fs::read(LoginFile::OpenAiChatGpt.path(dir)).unwrap()
         }
@@ -2500,11 +3051,13 @@ mod tests {
             let mock =
                 MockLoginCheck::start(ACCEPTED_KEY, ACCOUNT, std::slice::from_ref(&access), "rt-0");
             let hosts = CheckHosts::local_for_test(&mock.url);
-            assert_eq!(check_all(&dir, &hosts), vec![LoginCheck::Absent; 3]);
+            assert_eq!(check_all(&dir, &hosts), vec![LoginCheck::Absent; 4]);
             assert!(mock.seen().is_empty(), "{:?}", mock.seen());
 
+            let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
+            seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
             let before = store_bytes(&dir);
             let checks = check_all(&dir, &hosts);
@@ -2512,7 +3065,7 @@ mod tests {
                 assert_eq!(check.label(), "ok", "{checks:?}");
             }
             let seen = mock.seen();
-            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert_eq!(seen.len(), 4, "{seen:?}");
             let usage = &seen[0];
             assert_eq!(
                 (usage.method.as_str(), usage.path.as_str()),
@@ -2530,7 +3083,14 @@ mod tests {
                 format!("Bearer {ACCEPTED_KEY}")
             );
             assert!(!openai.headers.contains_key("x-api-key"), "{openai:?}");
-            let anthropic = &seen[2];
+            let claude = &seen[2];
+            assert_eq!(
+                (claude.method.as_str(), claude.path.as_str()),
+                ("GET", "/api/oauth/profile")
+            );
+            assert_eq!(claude.headers["authorization"], format!("Bearer {access}"));
+            assert!(!claude.headers.contains_key("anthropic-beta"), "{claude:?}");
+            let anthropic = &seen[3];
             assert_eq!(
                 (anthropic.method.as_str(), anthropic.path.as_str()),
                 ("GET", "/v1/models")
@@ -2556,8 +3116,10 @@ mod tests {
             let (_home, dir) = logins();
             let access = chatgpt_token(ACCOUNT, now_secs() + 3_600, 0);
             let mock = MockLoginCheck::start(ACCEPTED_KEY, ACCOUNT, &[], "rt-0");
+            let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, "mock-revoked-key-1").unwrap();
+            seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, "mock-revoked-key-2").unwrap();
             let before = store_bytes(&dir);
             let checks = check_all(&dir, &CheckHosts::local_for_test(&mock.url));
@@ -2568,7 +3130,7 @@ mod tests {
                 assert!(detail.contains("HTTP 401"), "{detail}");
                 assert!(detail.contains(file.login_command()), "{detail}");
             }
-            assert_eq!(mock.seen().len(), 3, "{:?}", mock.seen());
+            assert_eq!(mock.seen().len(), 4, "{:?}", mock.seen());
             assert_eq!(mock.minted(), 0);
             assert_eq!(store_bytes(&dir), before);
         }
@@ -2649,8 +3211,15 @@ mod tests {
                 dead.addr
             );
             let hosts = CheckHosts::local_for_test(&dead.url);
+            let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
             seed_chatgpt(&dir, &chatgpt_token(ACCOUNT, now_secs() + 3_600, 0), "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
+            seed_claude(
+                &dir,
+                "claude-access-unreachable",
+                "rt-claude-0",
+                claude_exp_ms,
+            );
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
             let before = store_bytes(&dir);
             for check in check_all(&dir, &hosts) {
@@ -2690,8 +3259,10 @@ mod tests {
             };
 
             let (_home, dir) = logins();
+            let claude_exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
             seed_chatgpt(&dir, &access, "rt-0");
             store_api_key(&dir, LoginFile::OpenAiApiKey, ACCEPTED_KEY).unwrap();
+            seed_claude(&dir, &access, "rt-claude-0", claude_exp_ms);
             store_api_key(&dir, LoginFile::AnthropicApiKey, ACCEPTED_KEY).unwrap();
             for file in LoginFile::ALL {
                 set_mode(&file.path(&dir), 0o644);
@@ -3378,5 +3949,75 @@ mod tests {
                 assert_eq!(after, (Vec::new(), None));
             }
         }
+    }
+
+    /// **A fresh Claude subscription login loads into
+    /// `HarnessAuth::AnthropicSubscription`, reads back offline, scrubs its
+    /// bearer token, and is removed by `logout(Anthropic)`.**
+    #[test]
+    fn a_fresh_claude_subscription_loads_and_scrubs_its_bearer() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+
+        let (_home, dir) = logins();
+        let access = "sk-ant-oat01-fresh-claude-bearer";
+        let exp_ms = u64::try_from(now_ms()).unwrap() + 3_600_000;
+        let config = ClaudeSubscriptionConfig::default();
+        let binding = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(serde_json::to_vec(&config).unwrap()));
+        let envelope = serde_json::json!({
+            "version": 1,
+            "binding": binding,
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": access,
+                    "refresh": "sk-ant-ort01-refresh",
+                    "expires_at": exp_ms,
+                    "scopes": ["user:profile", "user:inference"],
+                    "refresh_expires_at": exp_ms.saturating_add(86_400_000),
+                    "expected_account": null,
+                    "expected_organization": null,
+                },
+                "identity": {
+                    "account": "acct-claude-owner",
+                    "organization": "org-claude-owner",
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&StoredState {
+            revision: 3,
+            state: envelope.to_string(),
+        })
+        .unwrap();
+        write_owner_only(&LoginFile::AnthropicClaude.path(&dir), &bytes).unwrap();
+
+        assert_eq!(
+            login_state(&dir, LoginFile::AnthropicClaude),
+            LoginState::Claude {
+                account_id: Some("acct-claude-owner".into()),
+                organization_id: Some("org-claude-owner".into()),
+                access_expires_at_ms: Some(i64::try_from(exp_ms).unwrap()),
+                refresh_token: true,
+                revision: 3,
+            }
+        );
+
+        let loaded = load(
+            &dir,
+            AdapterKind::NanocodeAnthropic,
+            CredentialMode::Subscription,
+            &Issuer::default(),
+        )
+        .unwrap();
+        assert!(matches!(loaded.auth, HarnessAuth::AnthropicSubscription(_)));
+        assert_eq!(loaded.scrub, vec![access.to_owned()]);
+
+        let removed = logout(&dir, LoginProvider::Anthropic).unwrap();
+        assert_eq!(removed.files, vec![LoginFile::AnthropicClaude]);
+        assert_eq!(
+            login_state(&dir, LoginFile::AnthropicClaude),
+            LoginState::Absent
+        );
     }
 }

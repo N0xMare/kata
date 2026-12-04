@@ -53,8 +53,10 @@ use kata_agent::adapter::{
 };
 use kata_types::agent::AdapterKind;
 
+use std::sync::Arc;
+
 mod events;
-mod platform;
+pub(crate) mod platform;
 mod seam;
 mod session;
 mod toolhost_client;
@@ -170,6 +172,8 @@ pub enum HarnessAuth {
     OpenAi(nanocode_backend_codex::client::OpenAiAuth),
     /// An Anthropic API key.
     AnthropicApiKey(String),
+    /// nanocode's Claude subscription auth (OAuth refreshable token source).
+    AnthropicSubscription(Arc<dyn nanocode_backend_claude::ClaudeAuthProvider>),
     /// Credential-free remote Model Gateway (Linux `kata-gateway` or `cloudflare/gateway/`).
     Gateway(Box<GatewayAuthConfig>),
 }
@@ -213,6 +217,7 @@ impl std::fmt::Debug for HarnessAuth {
         formatter.write_str(match self {
             Self::OpenAi(_) => "HarnessAuth::OpenAi(<redacted>)",
             Self::AnthropicApiKey(_) => "HarnessAuth::AnthropicApiKey(<redacted>)",
+            Self::AnthropicSubscription(_) => "HarnessAuth::AnthropicSubscription(<redacted>)",
             Self::Gateway(_) => "HarnessAuth::Gateway(<redacted>)",
         })
     }

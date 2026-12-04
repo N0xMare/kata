@@ -293,24 +293,18 @@ fn check_one_agent_pack() -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// `nanocode_anthropic` UNDER `subscription` IS REFUSED BY NAME AT CHECK,
-/// UNDER ANY SOURCE. kata holds no Claude subscription login in this build, so
-/// a block declaring `mode = "subscription"` is `credential_mode_unsupported`
-/// naming the stage, the
-/// agent, the adapter and the recourse (`kata login anthropic --api-key`,
-/// `mode = "api_key"`), whatever its source: the door is judged right after
-/// the credential parse. Under a hard dollar bound it is
-/// still this refusal: the mode door is judged before the hard-dollar door. The
-/// same kind under `api_key` (`kata_login`, `env:`) is admitted, and so is
-/// `nanocode_openai` under `subscription`: the refused set is that one
-/// kind × mode. (`env:` under `subscription` is `credential_undeclared` at the
-/// parse, before this door.)
+/// `nanocode_anthropic` UNDER `subscription` IS ADMITTED UNBOUNDED AND REFUSED
+/// `cost_bound_unenforceable_subscription` UNDER A HARD DOLLAR BOUND. Both
+/// `nanocode_anthropic` and `nanocode_openai` serve `subscription` under
+/// `kata_login` (as well as `api_key`), so an unbounded or `time_bound` pack
+/// is admitted; under a `cost_bound`, flat-rate subscription spend cannot be
+/// priced per token and is refused by name, naming the stage, agent, adapter
+/// and invocable recourses (`mode = "api_key"`, `time_bound`, `token_bound`).
 ///
-/// **Would red if:** the door were absent (the block is admitted, and every
-/// run then fails at the worker), judged after the hard-dollar door, or wider
-/// than the one pair.
+/// **Would red if:** `nanocode_anthropic` under `subscription` were refused
+/// unbounded, or admitted under a hard dollar bound.
 #[test]
-fn nanocode_anthropic_under_subscription_is_refused_credential_mode_unsupported_at_check() {
+fn nanocode_anthropic_under_subscription_is_admitted_unbounded_and_refused_under_cost_bound() {
     kata_types::node_profile::mark_node_installed();
     let credential = |mode: &str, source: &str| {
         Some(kata_types::config::AgentCredentialDecl {
@@ -320,34 +314,25 @@ fn nanocode_anthropic_under_subscription_is_refused_credential_mode_unsupported_
     };
     let bounded = "verdict = stage(id = \"verdict\", agent = \"codex\", prompt = \"review it\")\n\
                    workflow(\"agent-pack\", root = [verdict], bounds = [cost_bound(0.5)])\n";
-    for source in ["kata_login"] {
-        install_one_agent("nanocode_anthropic", credential("subscription", source));
-        for (pack, case) in [(None, "unbounded"), (Some(bounded), "under a cost_bound")] {
-            let refusal = match pack {
-                None => check_one_agent_pack(),
-                Some(pack) => compile_starlark_execution_program(pack, "agent-pack.star", &[])
-                    .map(drop)
-                    .map_err(|error| error.to_string()),
-            }
-            .expect_err(&format!(
-                "{source}, {case}: nanocode_anthropic under subscription admitted"
-            ));
-            assert!(
-                refusal.starts_with("validation error: credential_mode_unsupported:")
-                    || refusal.contains("credential_mode_unsupported: stage \"verdict\""),
-                "{source}, {case}: refused by its own name: {refusal}"
-            );
-            assert!(
-                refusal.contains("\"verdict\"")
-                    && refusal.contains("`codex`")
-                    && refusal.contains("`nanocode_anthropic`")
-                    && refusal.contains("`kata login anthropic --api-key`")
-                    && refusal.contains("mode = \"api_key\""),
-                "{source}, {case}: names the stage, agent, adapter and recourse: {refusal}"
-            );
-        }
-    }
+    install_one_agent(
+        "nanocode_anthropic",
+        credential("subscription", "kata_login"),
+    );
+    check_one_agent_pack().expect("nanocode_anthropic under subscription is admitted unbounded");
+    let refusal = compile_starlark_execution_program(bounded, "agent-pack.star", &[])
+        .expect_err("nanocode_anthropic under subscription and cost_bound must refuse")
+        .to_string();
+    assert!(
+        refusal.contains("cost_bound_unenforceable_subscription:")
+            && refusal.contains("\"verdict\"")
+            && refusal.contains("`codex`")
+            && refusal.contains("`nanocode_anthropic`")
+            && refusal.contains("mode = \"api_key\"")
+            && refusal.contains("`time_bound` or a `token_bound`"),
+        "names refusal, stage, agent, adapter and invocable recourses: {refusal}"
+    );
     for (adapter, mode, source) in [
+        ("nanocode_anthropic", "subscription", "kata_login"),
         ("nanocode_anthropic", "api_key", "kata_login"),
         ("nanocode_anthropic", "api_key", "env:ANTHROPIC_API_KEY"),
         ("nanocode_openai", "subscription", "kata_login"),
@@ -356,15 +341,14 @@ fn nanocode_anthropic_under_subscription_is_refused_credential_mode_unsupported_
         let admitted = check_one_agent_pack();
         assert!(
             admitted.as_ref().is_ok(),
-            "{adapter} {mode} {source}: outside the refused pair, admitted: {admitted:?}"
+            "{adapter} {mode} {source}: admitted unbounded: {admitted:?}"
         );
     }
 }
 
 /// The credentials each nanocode kind runs under, as `(mode, source)`:
-/// `nanocode_openai` under kata's own ChatGPT login, kata's stored API key or an
-/// `env:` key; `nanocode_anthropic` under kata's stored API key or an `env:` key
-/// (no Claude subscription login exists in this build).
+/// both `nanocode_openai` and `nanocode_anthropic` under kata's subscription
+/// login, kata's stored API key, or an `env:` key.
 fn nanocode_credentials(adapter: &str) -> &'static [(&'static str, &'static str)] {
     match adapter {
         "nanocode_openai" => &[
@@ -373,6 +357,7 @@ fn nanocode_credentials(adapter: &str) -> &'static [(&'static str, &'static str)
             ("api_key", "env:OPENAI_API_KEY"),
         ],
         "nanocode_anthropic" => &[
+            ("subscription", "kata_login"),
             ("api_key", "kata_login"),
             ("api_key", "env:ANTHROPIC_API_KEY"),
         ],
@@ -7443,6 +7428,7 @@ fn the_gate_fix_loop_pack_checks_on_every_adapter_and_credential_mode() {
                 Some(("api_key", "env:OPENAI_API_KEY")),
             ],
             AdapterKind::NanocodeAnthropic => vec![
+                Some(("subscription", "kata_login")),
                 Some(("api_key", "kata_login")),
                 Some(("api_key", "env:ANTHROPIC_API_KEY")),
             ],
@@ -7713,7 +7699,9 @@ fn a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check() {
     // THE EMBEDDED HARNESS under the same bound: `nanocode_openai` is unpriced
     // under its `env:` key and under kata's own login alike, by the
     // unpriced-adapter name; `nanocode_anthropic` under `api_key` is priced and
-    // admitted; under `subscription` the mode door answers first.
+    // admitted; under `subscription` it is refused
+    // `cost_bound_unenforceable_subscription` (flat-rate subscription spend has
+    // no per-token dollar price).
     for (adapter, credential, refusal_name) in [
         (
             "nanocode_openai",
@@ -7728,7 +7716,7 @@ fn a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check() {
         (
             "nanocode_anthropic",
             declared("subscription", "kata_login"),
-            Some("credential_mode_unsupported"),
+            Some("cost_bound_unenforceable_subscription"),
         ),
         (
             "nanocode_anthropic",
@@ -7756,6 +7744,11 @@ fn a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check() {
                 );
                 if name == "cost_bound_unenforceable_unpriced_adapter" {
                     recourse_is_invocable(&refusal, "run the stage on an adapter kata prices (");
+                } else if name == "cost_bound_unenforceable_subscription" {
+                    recourse_is_invocable(
+                        &refusal,
+                        "switch the agent's credential to `mode = \"api_key\"`",
+                    );
                 }
             }
             None => checked.unwrap_or_else(|refusal| {

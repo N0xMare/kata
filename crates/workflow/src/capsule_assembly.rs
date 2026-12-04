@@ -726,16 +726,14 @@ mod tests {
     use kata_types::execution_contract::{ArtifactId, CredentialSource, TurnCredentialRef};
     use kata_types::primitives::ContentHash;
 
-    /// **Capsule assembly refuses `nanocode_anthropic` under `subscription`
-    /// `credential_mode_unsupported`, as the CHECK does.** A hand-built stage
-    /// selecting a `kata_login` subscription block is refused by
-    /// `agent_turn_spec` naming the door and the recourse; the
-    /// same block under `api_key` assembles a turn carrying that credential.
+    /// **Capsule assembly admits `nanocode_anthropic` under both `subscription`
+    /// and `api_key`.** Both credential modes assemble a turn carrying the
+    /// declared `kata_login` reference.
     ///
-    /// **Would red if:** assembly minted a turn the worker can only refuse
-    /// after dispatch.
+    /// **Would red if:** assembly still refused `nanocode_anthropic` under
+    /// `subscription` or dropped its credential reference.
     #[test]
-    fn assembly_refuses_nanocode_anthropic_under_subscription() {
+    fn assembly_admits_nanocode_anthropic_under_subscription_and_api_key() {
         let program = kata_program::execution_program::compile_starlark_execution_program(
             "edit = stage(id = \"edit\", agent = \"coder\", prompt = \"edit\")\n\
              workflow(\"nanocode\", root = [edit])\n",
@@ -763,13 +761,14 @@ mod tests {
         };
         let prompt = ArtifactId(ContentHash::new([7; 32]));
         install("subscription");
-        let refusal = super::agent_turn_spec(stage, prompt)
-            .expect_err("a subscription nanocode_anthropic turn assembles")
-            .to_string();
-        assert!(
-            refusal.contains("capsule assembly refused: credential_mode_unsupported: stage edit")
-                && refusal.contains("`kata login anthropic --api-key`"),
-            "{refusal}"
+        let sub_turn =
+            super::agent_turn_spec(stage, prompt).expect("a subscription turn assembles");
+        assert_eq!(
+            sub_turn.credential,
+            Some(TurnCredentialRef {
+                mode: kata_types::metering::CredentialMode::Subscription,
+                source: CredentialSource::KataLogin,
+            })
         );
         install("api_key");
         let turn = super::agent_turn_spec(stage, prompt).expect("an api_key turn assembles");

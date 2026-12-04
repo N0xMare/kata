@@ -823,10 +823,11 @@ pairing and its adapter refuses the prompt. kata's validation of the answer is u
 and stays the only judge; a `null` on an optional field is that field absent.
 
 The embedded nanocode harness's two kinds qualify: a stage declaring either is admitted
-at check (`nanocode_anthropic` under `subscription` is refused
-`credential_mode_unsupported`, no Claude subscription login existing in this build), the
-worker's production registry serves its adapter (`kata-agent-nanocode`) for both, and
-`kata init` declares `nanocode_openai` as the default agent. Its cells are on this
+at check under both `subscription` (`kata_login`) and `api_key` (`kata_login` / `env:`),
+with a hard dollar bound over flat-rate `subscription` spend refused
+`cost_bound_unenforceable_subscription`, the worker's production registry serves its
+adapter (`kata-agent-nanocode`) for both, and `kata init` declares `nanocode_openai` as
+the default agent. Its cells are on this
 construct: it runs nanocode's loop in the
 worker and every tool call as a frame to the capsule's tool host, refuses before any
 model call a tool set that is not exactly the tool host's, marks the issuance watermark

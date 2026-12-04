@@ -1343,43 +1343,58 @@ fn refuse_recorded_capsule_bounds_over_node_ceilings(
     Ok(())
 }
 
-/// Why a turn of `kind` prices NOTHING — the refusal name, its detail and its
-/// remedy for the hard-dollar door — or `None` when it is priced.
+/// Why a turn of `kind` under `mode` prices NOTHING — the refusal name, its
+/// detail and its remedy for the hard-dollar door — or `None` when it is
+/// priced.
 ///
-/// The refused set, exactly: every `kind` whose
-/// [`billing_backend`](kata_types::agent::AdapterKind::billing_backend) is `None`,
-/// under any credential mode (`cost_bound_unenforceable_unpriced_adapter`:
-/// `nanocode_openai` until OpenAI rows are verified). The remedy names every
-/// priced kind (`nanocode_anthropic`). A priced kind is admitted under every
-/// mode it can be served under: [`refuse_agent_block`]'s mode door refuses a
-/// kind under a mode it does not serve (`credential_mode_unsupported`) before
-/// this door is asked, and no priced kind serves a `subscription`, whose
-/// flat-rate spend has no per-token price —
-/// `hard_dollar_door_tests::no_priced_kind_serves_a_subscription` holds that,
-/// so a priced kind that came to serve one reds there instead of passing a
-/// dollar bound this door could not keep.
+/// The refused set, exactly:
+/// * every `kind` whose
+///   [`billing_backend`](kata_types::agent::AdapterKind::billing_backend) is
+///   `None`, under ANY credential mode (`cost_bound_unenforceable_unpriced_adapter`:
+///   `nanocode_openai` until OpenAI rows are verified). The remedy names every
+///   priced kind (`nanocode_anthropic`) under `api_key`, never blaming the
+///   credential.
+/// * a priced `kind` under `CredentialMode::Subscription`
+///   (`cost_bound_unenforceable_subscription`): flat-rate subscription spend has
+///   no per-token dollar price (`pricing.rs` meters `Unavailable`), so the
+///   remedy is `mode = "api_key"` (or a `time_bound` / `token_bound`).
 fn unpriceable_spend(
     kind: kata_types::agent::AdapterKind,
+    mode: Option<kata_types::metering::CredentialMode>,
 ) -> Option<(&'static str, String, String)> {
     use kata_types::agent::AdapterKind;
-    if kind.billing_backend().is_some() {
-        return None;
-    }
+    use kata_types::metering::CredentialMode;
     let adapter = kind.as_label();
-    let priced = AdapterKind::ALL
-        .into_iter()
-        .filter(|kind| kind.billing_backend().is_some())
-        .map(|kind| format!("`{}`", kind.as_label()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some((
-        "cost_bound_unenforceable_unpriced_adapter",
-        format!(
-            "adapter `{adapter}` has no billing backend — every turn it runs meters \
-             `Unavailable`, `api_key` or not, so no credential mode prices it"
-        ),
-        format!("run the stage on an adapter kata prices ({priced}) under an `api_key` credential"),
-    ))
+    if kind.billing_backend().is_none() {
+        let priced = AdapterKind::ALL
+            .into_iter()
+            .filter(|kind| kind.billing_backend().is_some())
+            .map(|kind| format!("`{}`", kind.as_label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some((
+            "cost_bound_unenforceable_unpriced_adapter",
+            format!(
+                "adapter `{adapter}` has no billing backend — every turn it runs meters \
+                 `Unavailable`, `api_key` or not, so no credential mode prices it"
+            ),
+            format!(
+                "run the stage on an adapter kata prices ({priced}) under an `api_key` credential"
+            ),
+        ));
+    }
+    if mode == Some(CredentialMode::Subscription) {
+        return Some((
+            "cost_bound_unenforceable_subscription",
+            format!(
+                "adapter `{adapter}` runs under a flat-rate `subscription` credential — every \
+                 turn it runs meters `Unavailable`, because a subscription has no per-token dollar \
+                 price"
+            ),
+            "switch the agent's credential to `mode = \"api_key\"`".to_owned(),
+        ));
+    }
+    None
 }
 
 /// One agent stage's `oci` judgement — the agent-capsule tier.
@@ -1461,8 +1476,13 @@ fn refuse_agent_stage_under_capsule_profile(
     // `cost_bound` of its program, an invoking parent or a
     // `loop(..)` it is a body member or the gate of, or under a
     // `halt`-mode `cost_budget` of its own or its program's.
+    let mode = config
+        .capsule_credential_ref()
+        .ok()
+        .flatten()
+        .map(|reference| reference.mode);
     if (hard_dollar || stage.policies.cost_budget.is_halt())
-        && let Some((refusal_name, detail, remedy)) = unpriceable_spend(kind)
+        && let Some((refusal_name, detail, remedy)) = unpriceable_spend(kind, mode)
     {
         // Every kind's adapter counts every token class its vendor
         // bills, so a token ceiling is always an invocable recourse.
@@ -2555,63 +2575,62 @@ mod hard_dollar_door_tests {
 
     use super::unpriceable_spend;
 
-    /// **The hard-dollar door's refused set, kind by kind.** `nanocode_anthropic`
-    /// is the priced kind and is admitted; `nanocode_openai`, whose OpenAI rows
-    /// are not verified, is `cost_bound_unenforceable_unpriced_adapter`, so
+    /// **The hard-dollar door's refused set, kind × mode.**
+    /// `nanocode_anthropic` under `api_key` is priced and admitted; under
+    /// `subscription` it is `cost_bound_unenforceable_subscription`, because
+    /// flat-rate subscription spend has no per-token dollar price.
+    /// `nanocode_openai`, whose OpenAI rows are not verified, is
+    /// `cost_bound_unenforceable_unpriced_adapter` under every mode, so
     /// `api_key` is no remediation and the name never blames the credential.
-    /// The CHECK cell
-    /// (`oci_check_and_dispatch::a_hard_dollar_bound_over_unpriceable_spend_is_refused_at_check`)
-    /// reads this door's refusal out of a real compile, the nanocode kinds
-    /// included (`nanocode_anthropic` under `subscription` is refused
-    /// `credential_mode_unsupported` there first).
     ///
-    /// **Would red if:** `nanocode_openai` billed against OpenAI's table again
-    /// (its turns would be admitted), or `nanocode_anthropic` lost its Anthropic
-    /// rows.
+    /// **Would red if:** `nanocode_openai` billed against OpenAI's table again,
+    /// `nanocode_anthropic` lost its Anthropic rows, or a priced kind under
+    /// `subscription` slipped past the hard-dollar door.
     #[test]
     fn a_hard_dollar_bound_is_refused_for_every_kind_kata_cannot_price() {
         for kind in AdapterKind::ALL {
-            let expected = match kind {
-                AdapterKind::NanocodeAnthropic => None,
-                AdapterKind::NanocodeOpenai => Some("cost_bound_unenforceable_unpriced_adapter"),
-            };
-            let refusal = unpriceable_spend(kind);
-            assert_eq!(
-                refusal.as_ref().map(|(name, _, _)| *name),
-                expected,
-                "{kind:?}: {refusal:?}"
-            );
-            if let Some((_, detail, _)) = refusal {
-                assert!(
-                    detail.contains(&format!("adapter `{}`", kind.as_label())),
-                    "the detail names the adapter: {detail}"
+            for mode in [CredentialMode::ApiKey, CredentialMode::Subscription] {
+                let expected = match (kind, mode) {
+                    (AdapterKind::NanocodeAnthropic, CredentialMode::ApiKey) => None,
+                    (AdapterKind::NanocodeAnthropic, CredentialMode::Subscription) => {
+                        Some("cost_bound_unenforceable_subscription")
+                    }
+                    (AdapterKind::NanocodeOpenai, _) => {
+                        Some("cost_bound_unenforceable_unpriced_adapter")
+                    }
+                };
+                let refusal = unpriceable_spend(kind, Some(mode));
+                assert_eq!(
+                    refusal.as_ref().map(|(name, _, _)| *name),
+                    expected,
+                    "{kind:?} under {mode:?}: {refusal:?}"
                 );
+                if let Some((_, detail, _)) = refusal {
+                    assert!(
+                        detail.contains(&format!("adapter `{}`", kind.as_label())),
+                        "the detail names the adapter: {detail}"
+                    );
+                }
             }
         }
     }
 
-    /// **No priced kind serves a `subscription`.** The hard-dollar door judges
-    /// the kind alone, because a credential mode a kind does not serve is
-    /// refused before it (`credential_mode_unsupported`, the mode door in
-    /// `refuse_agent_block`), and the one mode whose spend kata cannot price on a
-    /// priced kind is a flat-rate `subscription`. So every kind with a
-    /// `billing_backend` must refuse `subscription` at the mode door, or a dollar
-    /// bound over its subscription turn would pass CHECK and halt
-    /// `metering_unavailable` only after the spend.
+    /// **Every kind under `subscription` is refused by the hard-dollar door.**
+    /// A subscription is flat-rate spend that `pricing.rs` always meters
+    /// `Unavailable`, so whatever its `billing_backend`, `unpriceable_spend`
+    /// must refuse it — never admitting a dollar bound over a subscription turn
+    /// that could only halt `metering_unavailable` after the spend.
     ///
-    /// **Would red if:** a priced kind came to serve a `subscription` credential
-    /// (watched: `serves_credential_mode` answering `true` for
-    /// `nanocode_anthropic` under it).
+    /// **Would red if:** a priced kind serving `subscription` were admitted by
+    /// `unpriceable_spend` (watched: before `unpriceable_spend` took `mode`,
+    /// `nanocode_anthropic` under `subscription` returned `None`).
     #[test]
-    fn no_priced_kind_serves_a_subscription() {
+    fn a_hard_dollar_bound_refuses_subscription_mode_for_every_kind() {
         for kind in AdapterKind::ALL {
-            if kind.billing_backend().is_some() {
-                assert!(
-                    !kind.serves_credential_mode(CredentialMode::Subscription),
-                    "{kind:?} is priced and serves a subscription, whose spend the hard-dollar \
-                     door would then admit under a bound it cannot keep"
-                );
-            }
+            assert!(
+                unpriceable_spend(kind, Some(CredentialMode::Subscription)).is_some(),
+                "{kind:?} under subscription must be refused by the hard-dollar door"
+            );
         }
         assert!(
             AdapterKind::ALL

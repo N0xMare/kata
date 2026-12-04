@@ -509,8 +509,8 @@ impl NanocodeSession {
         // 2. The credential the worker loaded.
         let Some(auth) = harness_auth(self.kind, prompt) else {
             let login = match self.kind {
-                AdapterKind::NanocodeAnthropic => "kata login anthropic --api-key",
-                AdapterKind::NanocodeOpenai => "kata login openai",
+                AdapterKind::NanocodeAnthropic => "kata-worker login anthropic",
+                AdapterKind::NanocodeOpenai => "kata-worker login openai",
             };
             return refused(&format!(
                 "credential_unavailable: a `{}` turn needs the harness credential the worker \
@@ -554,8 +554,28 @@ impl NanocodeSession {
                     .await
             }
             (_, HarnessAuth::AnthropicApiKey(key)) => {
-                self.run_anthropic(key, None, prompt, text, instructions, seam, cancel)
-                    .await
+                self.run_anthropic(
+                    AnthropicAuth::ApiKey(key),
+                    None,
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
+            }
+            (_, HarnessAuth::AnthropicSubscription(provider)) => {
+                self.run_anthropic(
+                    AnthropicAuth::Subscription(provider),
+                    None,
+                    prompt,
+                    text,
+                    instructions,
+                    seam,
+                    cancel,
+                )
+                .await
             }
             (AdapterKind::NanocodeOpenai, HarnessAuth::Gateway(gw)) => {
                 let placeholder = nanocode_backend_codex::client::OpenAiAuth::api_key(
@@ -574,7 +594,7 @@ impl NanocodeSession {
             }
             (AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(gw)) => {
                 self.run_anthropic(
-                    "kata-gateway-credential-free".to_owned(),
+                    AnthropicAuth::ApiKey("kata-gateway-credential-free".to_owned()),
                     Some(*gw),
                     prompt,
                     text,
@@ -690,7 +710,7 @@ impl NanocodeSession {
     #[allow(clippy::too_many_arguments)]
     async fn run_anthropic(
         &mut self,
-        key: String,
+        auth: AnthropicAuth,
         gateway: Option<super::GatewayAuthConfig>,
         prompt: &Prompt,
         text: &str,
@@ -728,11 +748,21 @@ impl NanocodeSession {
                 ));
             }
         };
-        let url = match gateway.as_ref() {
-            Some(gw) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
-            None => messages_url(&self.endpoint),
-        };
-        let client = ClaudeClient::with_api_key(url, key).with_http_layer(MessagesMark {
+        let client = match auth {
+            AnthropicAuth::ApiKey(key) => {
+                let url = match gateway.as_ref() {
+                    Some(gw) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
+                    None => messages_url(&self.endpoint),
+                };
+                ClaudeClient::with_api_key(url, key)
+            }
+            AnthropicAuth::Subscription(provider) => {
+                let url = subscription_messages_url(&self.endpoint);
+                ClaudeClient::with_auth_provider(ClaudeClient::http_client(), url, provider)
+                    .subscription_compatibility()
+            }
+        }
+        .with_http_layer(MessagesMark {
             gate: Arc::clone(&self.gate),
             wire: Arc::clone(&self.wire),
             gateway: gateway.map(Arc::new),
@@ -1464,12 +1494,20 @@ fn refused(reason: &str) -> TurnOutcome {
     }
 }
 
+enum AnthropicAuth {
+    ApiKey(String),
+    Subscription(Arc<dyn nanocode_backend_claude::ClaudeAuthProvider>),
+}
+
 /// The harness credential for `kind`'s provider, out of the prompt.
 fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
     let auth = prompt.credential.as_ref()?.downcast_ref::<HarnessAuth>()?;
     match (kind, auth) {
         (AdapterKind::NanocodeOpenai, HarnessAuth::OpenAi(_))
-        | (AdapterKind::NanocodeAnthropic, HarnessAuth::AnthropicApiKey(_))
+        | (
+            AdapterKind::NanocodeAnthropic,
+            HarnessAuth::AnthropicApiKey(_) | HarnessAuth::AnthropicSubscription(_),
+        )
         | (AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(_)) => {
             Some(auth.clone())
         }
@@ -1543,6 +1581,15 @@ fn messages_url(endpoint: &Endpoint) -> String {
     }
     let _ = endpoint;
     nanocode_backend_claude::ANTHROPIC_MESSAGES_URL.to_owned()
+}
+
+fn subscription_messages_url(endpoint: &Endpoint) -> String {
+    #[cfg(feature = "test-support")]
+    if let Some(test) = endpoint.test.as_ref() {
+        return test.url.clone();
+    }
+    let _ = endpoint;
+    nanocode_backend_claude::ANTHROPIC_SUBSCRIPTION_MESSAGES_URL.to_owned()
 }
 
 /// The session's identity: a UUID (version 7, as nanocode requires) whose

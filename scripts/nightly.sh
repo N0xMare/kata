@@ -2104,7 +2104,7 @@ EOS
         expect "nanocode drift, cell: the report carries nextest's counts" \
             "$(grep -c '^| tests | RED (rc 100): Summary \[.*\] 4 tests run: 3 passed, 1 failed' "$lane/report.md")" 1
         expect "nanocode drift, cell: the scratch copy was built outside the checkout" \
-            "$(find "$nd/scratch/target/debug/deps" -name 'nanocode_seam-*' -type f -perm -u+x | grep -q . && echo yes)" yes
+            "$(find "$nd/scratch/target/debug" -name 'nanocode_seam-*' -type f -perm -u+x | grep -q . && echo yes)" yes
         expect "nanocode drift, cell: master's code ran under the scratch HOME, without the nightly's environment" \
             "$(grep -aqF "drift env: HOME=$(realpath -m "$nd/scratch")/home canary=absent" "$lane/nanocode-drift/tests.log" && echo yes)" yes
     else

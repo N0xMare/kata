@@ -1953,11 +1953,9 @@ pub fn credential_env_refusal(var: &str) -> Option<String> {
 }
 
 /// The refusal of a credential mode the adapter kind cannot be served under in
-/// this build ([`AdapterKind::serves_credential_mode`]): exactly
-/// `nanocode_anthropic` under `subscription`, whatever the source. Refused at
-/// CHECK (`refuse_agent_stage_under_capsule_profile`, the first credential door
-/// after `credential_undeclared`) and at capsule assembly; `kata doctor`
-/// names it.
+/// this build ([`AdapterKind::serves_credential_mode`]). Refused at CHECK
+/// (`refuse_agent_stage_under_capsule_profile`, the first credential door after
+/// `credential_undeclared`) and at capsule assembly; `kata doctor` names it.
 ///
 /// [`AdapterKind::serves_credential_mode`]: crate::agent::AdapterKind::serves_credential_mode
 pub const CREDENTIAL_MODE_UNSUPPORTED: &str = "credential_mode_unsupported";
@@ -1972,8 +1970,7 @@ pub fn credential_mode_unsupported(
 ) -> String {
     format!(
         "{CREDENTIAL_MODE_UNSUPPORTED}: {subject} `credential.mode = \"{mode}\"` cannot serve \
-         adapter `{adapter}` — kata holds no Claude subscription login in this build. Run \
-         `kata login anthropic --api-key` and declare `mode = \"api_key\"`",
+         adapter `{adapter}` in this build",
         mode = mode.as_label(),
         adapter = kind.as_label(),
     )
@@ -1999,9 +1996,9 @@ pub fn harness_credential_undeclared(subject: &str, kind: crate::agent::AdapterK
              \"api_key\"`, or `mode = \"api_key\", source = \"env:OPENAI_API_KEY\"`)"
         }
         AdapterKind::NanocodeAnthropic => {
-            "Run `kata login anthropic --api-key` and declare `credential = { mode = \
-             \"api_key\", source = \"kata_login\" }` (or `source = \
-             \"env:ANTHROPIC_API_KEY\"`)"
+            "Run `kata login anthropic` and declare `credential = { mode = \"subscription\", \
+             source = \"kata_login\" }` (or `kata login anthropic --api-key` with `mode = \
+             \"api_key\"`, or `mode = \"api_key\", source = \"env:ANTHROPIC_API_KEY\"`)"
         }
     };
     format!(

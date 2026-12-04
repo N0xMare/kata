@@ -208,19 +208,17 @@ impl AdapterKind {
     }
 
     /// Whether this build serves a turn of this kind under a credential of
-    /// `mode`. False for exactly one pair: [`Self::NanocodeAnthropic`] under
-    /// `subscription`. kata holds no Claude subscription login in this build
-    /// (`kata login anthropic` takes `--api-key` only), and a harness kind
-    /// lifts no host login, so no source can serve it. The `oci` CHECK and
-    /// the capsule assembly refuse it
-    /// [`CREDENTIAL_MODE_UNSUPPORTED`](crate::execution_contract::CREDENTIAL_MODE_UNSUPPORTED),
-    /// and the worker's `kata_login` load still refuses it after them. No
-    /// wildcard arm.
+    /// `mode`. Both embedded harness adapters (`nanocode_openai` and
+    /// `nanocode_anthropic`) serve both `api_key` and `subscription` modes via
+    /// kata's own owner-only login store (`kata-worker login openai` /
+    /// `kata-worker login anthropic`). No wildcard arm.
     #[must_use]
     pub const fn serves_credential_mode(self, mode: crate::metering::CredentialMode) -> bool {
         match self {
-            Self::NanocodeAnthropic => matches!(mode, crate::metering::CredentialMode::ApiKey),
-            Self::NanocodeOpenai => true,
+            Self::NanocodeAnthropic | Self::NanocodeOpenai => match mode {
+                crate::metering::CredentialMode::ApiKey
+                | crate::metering::CredentialMode::Subscription => true,
+            },
         }
     }
 
@@ -565,14 +563,10 @@ pub struct Prompt {
 mod tests {
     use super::{AdapterKind, BackendType, BillingBackend};
 
-    /// **The kind × credential-mode pairs this build cannot serve are exactly
-    /// `nanocode_anthropic` under `subscription`.** Every other kind serves
-    /// both modes, and `nanocode_anthropic` serves `api_key`.
-    ///
-    /// **Would red if:** the refused set widened (an `api_key` Anthropic turn,
-    /// or `nanocode_openai`'s ChatGPT login, refused) or emptied.
+    /// **Both embedded harness adapters serve both `api_key` and `subscription`
+    /// credential modes.**
     #[test]
-    fn the_unserved_credential_mode_is_exactly_nanocode_anthropic_subscription() {
+    fn every_adapter_serves_both_api_key_and_subscription_modes() {
         use crate::metering::CredentialMode;
         let unserved: Vec<_> = AdapterKind::ALL
             .into_iter()
@@ -583,9 +577,9 @@ mod tests {
                     .map(move |mode| (kind, mode))
             })
             .collect();
-        assert_eq!(
-            unserved,
-            [(AdapterKind::NanocodeAnthropic, CredentialMode::Subscription)]
+        assert!(
+            unserved.is_empty(),
+            "expected every adapter kind to serve both api_key and subscription: {unserved:?}"
         );
     }
 

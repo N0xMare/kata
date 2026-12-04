@@ -186,6 +186,22 @@ fn serve(stream: std::net::TcpStream, state: &Mutex<State>) {
                 )
             }
         }
+        ("GET", "/api/oauth/profile") => {
+            if state.access.contains(&bearer) && !headers.contains_key("anthropic-beta") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "account": { "uuid": state.account },
+                        "organization": { "uuid": "org-owner" }
+                    }),
+                )
+            } else {
+                (
+                    "401 Unauthorized",
+                    serde_json::json!({"error": {"type": "authentication_error"}}),
+                )
+            }
+        }
         ("POST", "/oauth/token") => refresh(&body, &mut state),
         _ => ("404 Not Found", serde_json::json!({"error": "not_found"})),
     };

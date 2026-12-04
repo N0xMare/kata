@@ -37,11 +37,20 @@ pub enum LoginCmd {
         #[arg(long, conflicts_with_all = ["api_key", "device_code", "browser"])]
         no_browser: bool,
     },
-    /// Store an Anthropic API key read from stdin.
+    /// Log kata in to Anthropic (Claude subscription OAuth by default, or `--api-key` from stdin).
     Anthropic {
-        /// Store an Anthropic API key read from stdin (required flag for explicitness).
-        #[arg(long, required = true)]
+        /// Store an Anthropic API key read from stdin instead of Claude subscription OAuth.
+        #[arg(long, conflicts_with_all = ["manual", "browser", "no_browser"])]
         api_key: bool,
+        /// Use the manual code-paste flow (works over SSH and headless hosts without port forwarding).
+        #[arg(long, conflicts_with_all = ["api_key", "browser", "no_browser"])]
+        manual: bool,
+        /// Use the local browser callback flow and open the system browser.
+        #[arg(long, conflicts_with_all = ["api_key", "manual", "no_browser"])]
+        browser: bool,
+        /// Use the local browser callback flow without automatically opening a browser.
+        #[arg(long, conflicts_with_all = ["api_key", "manual", "browser"])]
+        no_browser: bool,
     },
     /// Report the state of kata's login files (`--check` adds one authenticated no-spend read each).
     Status {
@@ -84,8 +93,29 @@ pub(crate) fn run_login_cmd(cmd: LoginCmd) -> Result<()> {
                 ChatGptFlow::Browser { open_browser } => login_chatgpt_browser(&dir, open_browser),
             }
         }
-        LoginCmd::Anthropic { api_key: _ } => {
+        LoginCmd::Anthropic { api_key: true, .. } => {
             store_key_from_stdin(&dir, LoginFile::AnthropicApiKey)
+        }
+        LoginCmd::Anthropic {
+            api_key: false,
+            manual,
+            browser,
+            no_browser,
+        } => {
+            let flags = ClaudeFlowFlags {
+                manual,
+                browser,
+                no_browser,
+            };
+            let (flow, why) = claude_flow(flags, |name| std::env::var_os(name));
+            println!(
+                "kata logs in to Claude with the {}: {why}.",
+                flow.as_label()
+            );
+            match flow {
+                ClaudeFlow::Manual => login_claude_manual(&dir),
+                ClaudeFlow::Browser { open_browser } => login_claude_browser(&dir, open_browser),
+            }
         }
         LoginCmd::Status { check: false } => {
             print!("{}", render_status(&dir));
@@ -200,6 +230,136 @@ fn login_runtime() -> Result<tokio::runtime::Runtime> {
         .context("building the login's runtime")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaudeFlow {
+    Manual,
+    Browser { open_browser: bool },
+}
+
+impl ClaudeFlow {
+    const fn as_label(self) -> &'static str {
+        match self {
+            Self::Manual => "manual code-paste flow",
+            Self::Browser { open_browser: true } => "browser flow",
+            Self::Browser {
+                open_browser: false,
+            } => "browser flow, without opening a browser",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClaudeFlowFlags {
+    manual: bool,
+    browser: bool,
+    no_browser: bool,
+}
+
+fn claude_flow(
+    flags: ClaudeFlowFlags,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> (ClaudeFlow, &'static str) {
+    if flags.manual {
+        return (ClaudeFlow::Manual, "`--manual` asked for it");
+    }
+    if flags.browser {
+        return (
+            ClaudeFlow::Browser { open_browser: true },
+            "`--browser` asked for it",
+        );
+    }
+    if flags.no_browser {
+        return (
+            ClaudeFlow::Browser {
+                open_browser: false,
+            },
+            "`--no-browser` asked for it",
+        );
+    }
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    if set("SSH_CONNECTION") || set("SSH_TTY") {
+        return (
+            ClaudeFlow::Manual,
+            "this session is remote (`SSH_CONNECTION` or `SSH_TTY` is set); `--browser` uses \
+             the local callback flow",
+        );
+    }
+    if !set("DISPLAY") && !set("WAYLAND_DISPLAY") {
+        return (
+            ClaudeFlow::Manual,
+            "this session has no graphical display (neither `DISPLAY` nor `WAYLAND_DISPLAY` \
+             is set); `--browser` uses the local callback flow",
+        );
+    }
+    (
+        ClaudeFlow::Browser { open_browser: true },
+        "this session is local with a display; `--manual` uses the code-paste flow",
+    )
+}
+
+fn login_claude_manual(dir: &Path) -> Result<()> {
+    let account = login_runtime()?.block_on(credential::login_anthropic_claude_manual(
+        dir,
+        |url| {
+            println!(
+                "Open this URL in any browser to log kata in to your Claude subscription:\n\n  \
+                 {url}\n"
+            );
+            println!(
+                "After approving, copy the `code#state` (or full callback URL) shown on the page, \
+                 paste it below, and press Enter:"
+            );
+        },
+        async {
+            tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| format!("reading pasted code from stdin: {e}"))?;
+                let trimmed = line.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err("empty input — paste the `code#state` or callback URL".to_owned());
+                }
+                Ok(trimmed)
+            })
+            .await
+            .map_err(|e| format!("stdin reader task failed: {e}"))?
+        },
+    ))?;
+    print_claude_logged_in(dir, &account);
+    Ok(())
+}
+
+fn login_claude_browser(dir: &Path, open: bool) -> Result<()> {
+    let account = login_runtime()?.block_on(credential::login_anthropic_claude_browser(
+        dir,
+        |url| {
+            println!(
+                "Open this URL to log kata in to your Claude subscription (waits five minutes):\n\n  \
+                 {url}\n"
+            );
+            println!(
+                "On a remote/SSH host, use `kata-worker login anthropic --manual` instead \
+                 (no port forwarding required)."
+            );
+            if open {
+                open_browser(url);
+            }
+        },
+    ))?;
+    print_claude_logged_in(dir, &account);
+    Ok(())
+}
+
+fn print_claude_logged_in(dir: &Path, account: &credential::ClaudeAccount) {
+    println!(
+        "kata is logged in to Claude (account {}, org {}); its login is {}",
+        account.account_id,
+        account.organization_id,
+        LoginFile::AnthropicClaude.path(dir).display()
+    );
+}
+
 fn login_chatgpt_browser(dir: &Path, open: bool) -> Result<()> {
     let account = login_runtime()?.block_on(credential::login_openai_chatgpt(dir, |url| {
         println!("Open this URL to log kata in to ChatGPT (it waits five minutes):\n\n  {url}\n");
@@ -310,6 +470,25 @@ fn render_status(dir: &Path) -> String {
             } => format!(
                 "ChatGPT login for account {account}; access token expires {}; refresh token \
                  {}; revision {revision}",
+                access_expires_at_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map_or_else(|| "at no stated time".to_owned(), |at| at.to_rfc3339()),
+                if refresh_token { "stored" } else { "ABSENT" },
+            ),
+            LoginState::Claude {
+                account_id: None, ..
+            } => "no completed Claude subscription login (run `kata-worker login anthropic`)"
+                .to_owned(),
+            LoginState::Claude {
+                account_id: Some(account),
+                organization_id,
+                access_expires_at_ms,
+                refresh_token,
+                revision,
+            } => format!(
+                "Claude subscription login for account {account} (org {}); access token expires \
+                 {}; refresh token {}; revision {revision}",
+                organization_id.as_deref().unwrap_or("unknown"),
                 access_expires_at_ms
                     .and_then(chrono::DateTime::from_timestamp_millis)
                     .map_or_else(|| "at no stated time".to_owned(), |at| at.to_rfc3339()),
@@ -454,6 +633,59 @@ mod tests {
             };
             assert_eq!((device_code, browser, no_browser), expected, "{flag}");
         }
+
+        let anthropic_flags = ["--api-key", "--manual", "--browser", "--no-browser"];
+        for (index, first) in anthropic_flags.iter().enumerate() {
+            for second in &anthropic_flags[index + 1..] {
+                let error =
+                    Cli::try_parse_from(["kata-worker", "login", "anthropic", first, second])
+                        .err()
+                        .unwrap_or_else(|| panic!("anthropic {first} {second} parsed"))
+                        .to_string();
+                assert!(
+                    error.contains(first) && error.contains(second),
+                    "anthropic {first} {second}: {error}"
+                );
+            }
+        }
+        let cflow = |flags: ClaudeFlowFlags, vars: &[(&str, &str)]| -> ClaudeFlow {
+            claude_flow(flags, |name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+            .0
+        };
+        assert_eq!(
+            cflow(ClaudeFlowFlags::default(), &[("SSH_CONNECTION", "1 2 3 4")]),
+            ClaudeFlow::Manual
+        );
+        assert_eq!(
+            cflow(ClaudeFlowFlags::default(), &[("DISPLAY", ":0")]),
+            ClaudeFlow::Browser { open_browser: true }
+        );
+        assert_eq!(
+            cflow(
+                ClaudeFlowFlags {
+                    manual: true,
+                    ..ClaudeFlowFlags::default()
+                },
+                &[("DISPLAY", ":0")],
+            ),
+            ClaudeFlow::Manual
+        );
+        assert_eq!(
+            cflow(
+                ClaudeFlowFlags {
+                    no_browser: true,
+                    ..ClaudeFlowFlags::default()
+                },
+                &[("SSH_CONNECTION", "1 2 3 4")],
+            ),
+            ClaudeFlow::Browser {
+                open_browser: false
+            }
+        );
     }
 
     #[test]
@@ -483,6 +715,10 @@ mod tests {
         let absent = render_status(&dir);
         assert!(
             absent.contains("openai-chatgpt.json: absent (`kata login openai` writes it)"),
+            "{absent}"
+        );
+        assert!(
+            absent.contains("anthropic-claude.json: absent (`kata login anthropic` writes it)"),
             "{absent}"
         );
         assert!(
