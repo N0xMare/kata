@@ -1003,6 +1003,68 @@ impl OperationalDb {
             Ok(pending)
         })
     }
+    /// The `pending` or `awaiting_approval` expansion main attempts of a
+    /// `terminalizing` execution — strictly for boot/closeout reconciliation
+    /// once no live worker attempt remains on the execution.
+    pub fn abandoned_expansions_for_terminalizing(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Vec<(Ulid, AttemptLifecycle)>> {
+        self.with_read(|conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT a.attempt_id, p.state, a.assignment_json
+                       FROM attempts a
+                       JOIN attempt_projection p
+                         ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id
+                        AND p.attempt_ordinal = a.attempt_ordinal
+                       JOIN execution_lifecycle el
+                         ON el.execution_id = a.execution_id
+                        AND el.state = 'terminalizing'
+                      WHERE a.execution_id = ?1 AND a.executor = 'main'
+                        AND p.state IN ('pending', 'awaiting_approval')
+                      ORDER BY a.attempt_ordinal",
+                )
+                .map_err(|error| {
+                    KataError::Storage(format!(
+                        "prepare abandoned expansions for terminalizing: {error}"
+                    ))
+                })?;
+            let rows = statement
+                .query_map(params![execution_id.to_bytes().as_slice()], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(|error| {
+                    KataError::Storage(format!(
+                        "read abandoned expansions for terminalizing: {error}"
+                    ))
+                })?;
+            let mut abandoned = Vec::new();
+            for row in rows {
+                let (attempt_id, state, blob) = row.map_err(|error| {
+                    KataError::Storage(format!(
+                        "decode abandoned expansion for terminalizing: {error}"
+                    ))
+                })?;
+                if expansion_spec(&blob)?.is_none() {
+                    continue;
+                }
+                let attempt_id = super::ulid_from_bytes(&attempt_id)?;
+                let lifecycle = AttemptLifecycle::from_state(&state).ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "operational.db expansion attempt {attempt_id} folds `{state}`, outside \
+                         the stamped vocabulary"
+                    ))
+                })?;
+                abandoned.push((attempt_id, lifecycle));
+            }
+            Ok(abandoned)
+        })
+    }
 }
 
 /// SETTLE `pending`/`awaiting_approval` expansion attempts of `execution_id`

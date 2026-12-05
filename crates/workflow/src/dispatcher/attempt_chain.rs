@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{self, AtomicU64};
 
 use kata_core::operational::{
-    ATTEMPT_TERMINAL_STATES, AttemptRecordKind, ChainStageState, MainSideTransition, OperationalDb,
-    UndispatchedStageOutcome,
+    ATTEMPT_TERMINAL_STATES, AttemptExecutor, AttemptRecordKind, ChainStageState, MainResolution,
+    MainResolvePremise, MainSideTransition, OperationalDb, UndispatchedStageOutcome,
 };
 use kata_transport::types::DispatchFrame;
 use kata_types::error::{KataError, KataResult};
@@ -453,6 +453,125 @@ impl Dispatcher {
             });
         }
         Ok(states)
+    }
+
+    /// Whether `execution_id`'s authority chain holds any non-terminal
+    /// **worker-owned** attempt, any undispatched non-terminal stage state, or
+    /// any corrupt attempt (`state == None` or undecodable frame arm).
+    ///
+    /// Unlike [`Self::execution_stage_states`], this excludes clean main-owned
+    /// `WorkApply`, `WorkspaceEffect`, and `Expansion` attempts so boot
+    /// recovery and cancel-latch routing can distinguish live worker authority
+    /// (which must never be masked or closed out over) from main-owned
+    /// bookkeeping that `reconcile_abandoned_main_work_for_terminalizing`
+    /// settles deterministically from repository facts.
+    pub fn has_non_terminal_worker_or_corrupt_attempt(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<bool> {
+        let db = self.attempt_chain_nucleus(execution_id)?;
+        if db
+            .undispatched_stage_states(execution_id)?
+            .iter()
+            .any(|stage| !stage.is_terminal())
+        {
+            return Ok(true);
+        }
+        for recovered in db.attempts_for_execution(execution_id)? {
+            let is_terminal = recovered
+                .state
+                .as_deref()
+                .is_some_and(|state| ATTEMPT_TERMINAL_STATES.contains(&state));
+            if is_terminal {
+                continue;
+            }
+            if recovered.row.executor == AttemptExecutor::Worker
+                || recovered.state.is_none()
+                || recovered.arm().is_err()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reconcile abandoned main-owned `WorkApply`, `WorkspaceEffect`, and
+    /// `Expansion` attempts on a `terminalizing` execution before closeout
+    /// parking and `chain_terminal_witness`.
+    ///
+    /// Callers MUST verify `outcome` is `Failed | Cancelled` and
+    /// [`Self::has_non_terminal_worker_or_corrupt_attempt`] is `false` first.
+    /// Never performs new effects or claims new applies; classifies already-
+    /// claimed `WorkApply` / `WorkspaceEffect` from repository facts so a
+    /// landed mutation advances the recorded head before closeout parks.
+    pub fn reconcile_abandoned_main_work_for_terminalizing(
+        &self,
+        execution_id: Ulid,
+        program: &kata_program::execution_program::ExecutionProgram,
+        provider: Option<&Arc<dyn kata_effects_contract::ExecutionWorkspaceProvider>>,
+        cas: Option<&kata_core::store::cas::CasStore>,
+    ) -> KataResult<usize> {
+        let mut settled = 0;
+        settled += self.reconcile_terminalizing_work_applies(
+            execution_id,
+            program,
+            provider.map(Arc::as_ref),
+            cas,
+        )?;
+        settled += self.reconcile_terminalizing_workspace_effects(execution_id, provider)?;
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let cancel_reason = "the execution latched terminal intent while this expansion was \
+                             open, so nothing can resolve it any more";
+        for (attempt_id, lifecycle) in db.abandoned_expansions_for_terminalizing(execution_id)? {
+            if db
+                .resolve_main_attempt(
+                    attempt_id,
+                    MainResolvePremise::ParkedIn(lifecycle),
+                    &MainResolution::Cancel {
+                        reason: cancel_reason,
+                        terminal_charge: None,
+                    },
+                )?
+                .is_some()
+            {
+                settled += 1;
+            }
+        }
+        Ok(settled)
+    }
+
+    /// CANCEL an execution's parked expansion escalation gates
+    /// (`awaiting_approval`) when an operator cancels the execution.
+    pub fn cancel_parked_expansion_gates(
+        &self,
+        execution_id: Ulid,
+        reason: &str,
+    ) -> KataResult<usize> {
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let mut settled = 0;
+        for gate in db.parked_expansion_gates(execution_id)? {
+            let cancel_reason = format!(
+                "cancelled: {reason}. The expansion escalation gate was parked awaiting approval"
+            );
+            if db
+                .resolve_main_attempt(
+                    gate.attempt_id,
+                    MainResolvePremise::ParkedIn(
+                        kata_core::operational::AttemptLifecycle::AwaitingApproval,
+                    ),
+                    &MainResolution::Cancel {
+                        reason: cancel_reason.as_str(),
+                        terminal_charge: None,
+                    },
+                )?
+                .is_some()
+            {
+                settled += 1;
+            }
+        }
+        Ok(settled)
     }
 
     /// The fence the MAIN mints to command a worker about this attempt,

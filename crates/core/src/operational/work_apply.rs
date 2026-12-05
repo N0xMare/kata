@@ -632,6 +632,169 @@ impl OperationalDb {
         })
     }
 
+    /// Every ALREADY-CLAIMED `pending` `#apply/<stage>` main attempt of a
+    /// `terminalizing` execution, paired with its claim timestamp and source
+    /// [`PendingWorkApply`] metadata.
+    ///
+    /// Unlike [`Self::pending_work_applies`], this NEVER enumerates unclaimed
+    /// deltas — a terminalizing execution must never claim or perform new work
+    /// applies. It enumerates strictly the `pending` apply attempts that were
+    /// already claimed before terminal intent latched, so boot recovery and
+    /// closeout can classify-only (resolving `Applied` to advance the head, or
+    /// cancelling `NotApplied` without re-applying).
+    ///
+    /// # Errors
+    ///
+    /// A plane read or decode fault, or a claimed `pending` `#apply/%` attempt
+    /// whose source accepted occurrence is missing.
+    pub fn pending_claimed_work_applies_for_terminalizing(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Vec<(Ulid, i64, PendingWorkApply)>> {
+        let claimed_rows: Vec<(Vec<u8>, i64, Vec<u8>)> = self.with_read(|conn| {
+            conn.prepare(
+                "SELECT a.attempt_id, a.created_at_ms, a.occurrence_id
+                   FROM attempts a
+                   JOIN attempt_projection p
+                     ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id
+                    AND p.attempt_ordinal = a.attempt_ordinal
+                   JOIN execution_lifecycle el
+                     ON el.execution_id = a.execution_id
+                    AND el.state = 'terminalizing'
+                  WHERE a.execution_id = ?1
+                    AND a.executor = 'main'
+                    AND a.stage_id LIKE '#apply/%'
+                    AND p.state = 'pending'
+                  ORDER BY a.created_at_ms",
+            )
+            .map_err(|error| {
+                KataError::Storage(format!(
+                    "prepare terminalizing pending work-apply read: {error}"
+                ))
+            })?
+            .query_map(params![execution_id.to_bytes().as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|error| {
+                KataError::Storage(format!("read terminalizing pending work applies: {error}"))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| {
+                KataError::Storage(format!("read terminalizing pending work applies: {error}"))
+            })
+        })?;
+        if claimed_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_apply_occ: std::collections::HashMap<[u8; 32], (Ulid, i64)> =
+            std::collections::HashMap::with_capacity(claimed_rows.len());
+        for (attempt_bytes, created_at_ms, occ_bytes) in claimed_rows {
+            let attempt_id = super::ulid_from_bytes(&attempt_bytes)?;
+            let occ_id = digest32(&occ_bytes, "occurrence_id")?;
+            by_apply_occ.insert(occ_id, (attempt_id, created_at_ms));
+        }
+        let accepted_rows: Vec<PendingApplyRow> = self.with_read(|conn| {
+            conn.prepare(
+                "SELECT o.occurrence_id, o.operation_contract_id, o.operation_path,
+                        a.stage_id, t.payload_json, o.program_hash
+                   FROM occurrences o
+                   JOIN attempts a ON a.attempt_id = o.accepted_attempt_id
+                   JOIN transitions t
+                     ON t.attempt_id = o.accepted_attempt_id
+                    AND t.resulting_state = 'completed'
+                  WHERE o.execution_id = ?1
+                  ORDER BY t.seq",
+            )
+            .map_err(|error| {
+                KataError::Storage(format!(
+                    "prepare terminalizing work-apply source read: {error}"
+                ))
+            })?
+            .query_map(params![execution_id.to_bytes().as_slice()], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(|error| {
+                KataError::Storage(format!("read terminalizing work-apply sources: {error}"))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| {
+                KataError::Storage(format!("read terminalizing work-apply sources: {error}"))
+            })
+        })?;
+        let mut matched = Vec::new();
+        for (occurrence_id, contract, path, stage_id, payload, program_hash) in accepted_rows {
+            let program_hash_arr = digest32(&program_hash, "program_hash")?;
+            let contract_arr = digest32(&contract, "operation_contract_id")?;
+            let Some(op_path) =
+                kata_types::execution_contract::OperationPath::from_canonical_bytes(&path)
+            else {
+                continue;
+            };
+            let apply_occurrence = kata_types::execution_contract::OccurrenceRef::new(
+                kata_types::workflow::ExecutionId(execution_id),
+                kata_types::primitives::ContentHash::new(program_hash_arr),
+                kata_types::execution_contract::work_apply_operation_contract(
+                    kata_types::execution_contract::OperationContractId(
+                        kata_types::primitives::ContentHash::new(contract_arr),
+                    ),
+                ),
+                op_path,
+            );
+            let Some((attempt_id, claimed_at_ms)) = by_apply_occ.remove(&apply_occurrence.id().0.0)
+            else {
+                continue;
+            };
+            let resolved = self.resolve_output_payload(execution_id, "completed", &payload)?;
+            let output: serde_json::Value = serde_json::from_slice(&resolved).map_err(|error| {
+                KataError::Storage(format!(
+                    "an accepted occurrence's completed payload does not decode: {error}"
+                ))
+            })?;
+            let text = output
+                .get("output")
+                .and_then(|o| o.get("work_delta_artifact_id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "claimed work-apply attempt {attempt_id} matches an accepted occurrence \
+                         whose payload carries no work_delta_artifact_id"
+                    ))
+                })?;
+            let artifact: kata_types::primitives::ContentHash = text.parse().map_err(|_| {
+                KataError::Storage(format!(
+                    "an accepted outcome's work_delta_artifact_id `{text}` is not a content hash"
+                ))
+            })?;
+            matched.push((
+                attempt_id,
+                claimed_at_ms,
+                PendingWorkApply {
+                    occurrence_id: digest32(&occurrence_id, "occurrence_id")?,
+                    operation_contract_id: contract_arr,
+                    operation_path: path,
+                    stage_id,
+                    work_delta_artifact_id: artifact.0,
+                    program_hash: program_hash_arr,
+                },
+            ));
+        }
+        if let Some((occ_id, (attempt_id, _))) = by_apply_occ.into_iter().next() {
+            return Err(KataError::Storage(format!(
+                "terminalizing execution {execution_id} holds pending work-apply attempt \
+                 {attempt_id} for occurrence {} with no matching accepted delta-bearing occurrence",
+                hex::encode(occ_id),
+            )));
+        }
+        Ok(matched)
+    }
+
     pub fn work_apply_accepted(
         &self,
         execution_id: Ulid,

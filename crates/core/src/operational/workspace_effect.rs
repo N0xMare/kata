@@ -724,6 +724,82 @@ impl OperationalDb {
         })
     }
 
+    /// The `pending` or `awaiting_approval` `workspace_effect` main attempts of
+    /// a `terminalizing` execution — strictly for boot/closeout reconciliation
+    /// (classify-only for `pending`, proven-not-performed cancel for
+    /// `awaiting_approval`). Never returns rows for `admitting`/`running`
+    /// executions and never triggers new effect performs.
+    pub fn abandoned_workspace_effects_for_terminalizing(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Vec<(PendingWorkspaceEffect, AttemptLifecycle)>> {
+        self.with_read(|conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT a.attempt_id, a.stage_id, a.attempt_ordinal, a.assignment_json, p.state
+                       FROM attempts a
+                       JOIN attempt_projection p
+                         ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id
+                        AND p.attempt_ordinal = a.attempt_ordinal
+                       JOIN execution_lifecycle el
+                         ON el.execution_id = a.execution_id
+                        AND el.state = 'terminalizing'
+                      WHERE a.execution_id = ?1 AND a.executor = 'main'
+                        AND p.state IN ('pending', 'awaiting_approval')
+                      ORDER BY a.attempt_ordinal",
+                )
+                .map_err(|error| {
+                    KataError::Storage(format!(
+                        "prepare abandoned workspace effects for terminalizing: {error}"
+                    ))
+                })?;
+            let rows = statement
+                .query_map(params![execution_id.to_bytes().as_slice()], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|error| {
+                    KataError::Storage(format!(
+                        "read abandoned workspace effects for terminalizing: {error}"
+                    ))
+                })?;
+            let mut abandoned = Vec::new();
+            for row in rows {
+                let (attempt_id, stage_id, attempt_ordinal, blob, state) =
+                    row.map_err(|error| {
+                        KataError::Storage(format!(
+                            "decode abandoned workspace effect for terminalizing: {error}"
+                        ))
+                    })?;
+                let Some(spec) = workspace_effect_spec(&blob)? else {
+                    continue;
+                };
+                let attempt_id = super::ulid_from_bytes(&attempt_id)?;
+                let lifecycle = AttemptLifecycle::from_state(&state).ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "operational.db workspace_effect attempt {attempt_id} folds `{state}`, \
+                         outside the stamped vocabulary"
+                    ))
+                })?;
+                abandoned.push((
+                    PendingWorkspaceEffect {
+                        attempt_id,
+                        stage_id,
+                        spec,
+                        attempt_ordinal,
+                    },
+                    lifecycle,
+                ));
+            }
+            Ok(abandoned)
+        })
+    }
+
     /// The commits `execution_id`'s COMPLETED `promote` attempts delivered —
     /// each one landed on trunk by this execution — in ordinal order. A
     /// `forge_export` may push any of them: what a promote landed is what the

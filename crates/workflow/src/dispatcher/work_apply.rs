@@ -40,9 +40,9 @@
 use std::sync::Arc;
 
 use kata_core::OperationalDb;
-use kata_core::operational::OccurrenceBinding;
 use kata_core::operational::{
-    MainAttemptSpec, PendingWorkApply, WorkApplyClaimOutcome, WorkTreeHeadAdvance,
+    AttemptLifecycle, MainAttemptSpec, MainResolution, MainResolvePremise, OccurrenceBinding,
+    PendingWorkApply, WorkApplyClaimOutcome, WorkTreeHeadAdvance,
 };
 use kata_effects_contract::{
     ExecutionWorkspaceHandle, ExecutionWorkspaceKey, ExecutionWorkspaceProvider,
@@ -61,6 +61,13 @@ use tracing::{info, warn};
 use ulid::Ulid;
 
 use super::Dispatcher;
+
+/// The refusal code recorded on a `#apply/<stage>` attempt when
+/// `apply_work_delta` failed ambiguously (e.g. `kata-effects` socket timeout)
+/// and classification either saw `NotApplied` (never automatically re-issued
+/// because the remote op may still be in flight) or could not read repository
+/// facts.
+pub const WORK_APPLY_UNCLASSIFIED: &str = "work_apply_unclassified";
 
 impl Dispatcher {
     /// Drive every pending `/work` apply for `execution_id`, in acceptance
@@ -305,7 +312,21 @@ impl Dispatcher {
                     );
                     return Ok(());
                 }
-                return Err(error);
+                // Ambiguous transport/runtime failure (e.g. `kata-effects`
+                // socket timeout): never leave the attempt `pending` while
+                // aborting the runner into `Terminalizing`, and never blindly
+                // re-issue `apply_work_delta`. Classify from repository facts
+                // to adopt a landed apply or settle `work_apply_unclassified`.
+                return Self::classify_and_settle_ambiguous_apply(
+                    db,
+                    provider,
+                    cas,
+                    attempt_id,
+                    &head.branch,
+                    head,
+                    delta,
+                    &error,
+                );
             }
         };
         // Crash boundary: the jj apply PUBLISHED (the `kata.effect` op is
@@ -419,7 +440,21 @@ impl Dispatcher {
             return Ok(());
         }
         let (provider, handle) = Self::jj_workspace(provider, attempt.execution_id)?;
-        provider.repair_stale_checkout(&handle)?;
+        if let Err(error) = provider.repair_stale_checkout(&handle) {
+            if matches!(error, KataError::Storage(_)) {
+                return Err(error);
+            }
+            let reason = if matches!(error, KataError::Validation(_)) {
+                error.to_string()
+            } else {
+                format!(
+                    "{WORK_APPLY_UNCLASSIFIED}: recovery could not repair checkout for pending \
+                     work-apply attempt {attempt_id} ({error}); apply was not re-issued"
+                )
+            };
+            db.fail_work_apply_attempt(attempt_id, &reason)?;
+            return Ok(());
+        }
         // Bounded op-log walk: no op older than the apply's CLAIM can carry
         // its `kata.effect` tag, so `find_effect_tag` stops at
         // `created_at_ms` rather than walking the whole log on every pass.
@@ -430,13 +465,30 @@ impl Dispatcher {
                 "pending work-apply attempt {attempt_id} has no row"
             ))
         })?;
-        let classified = provider.classify_work_apply(
+        let classified = match provider.classify_work_apply(
             &handle,
             &head.candidate_commit_id,
             &attempt_id.to_string(),
             delta,
             claimed_at_ms,
-        )?;
+        ) {
+            Ok(classified) => classified,
+            Err(error) => {
+                if matches!(error, KataError::Storage(_)) {
+                    return Err(error);
+                }
+                let reason = if matches!(error, KataError::Validation(_)) {
+                    error.to_string()
+                } else {
+                    format!(
+                        "{WORK_APPLY_UNCLASSIFIED}: recovery could not classify pending \
+                         work-apply attempt {attempt_id} ({error}); apply was not re-issued"
+                    )
+                };
+                db.fail_work_apply_attempt(attempt_id, &reason)?;
+                return Ok(());
+            }
+        };
         match classified {
             kata_effects_contract::WorkApplyState::Applied { commit_id, tree_id } => {
                 let new_tree_ref =
@@ -501,7 +553,11 @@ impl Dispatcher {
                     Err(error) if matches!(error, KataError::Validation(_)) => {
                         db.fail_work_apply_attempt(attempt_id, &error.to_string())?;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Self::classify_and_settle_ambiguous_apply(
+                            db, provider, cas, attempt_id, branch, &head, delta, &error,
+                        );
+                    }
                 }
             }
             kata_effects_contract::WorkApplyState::Diverged { reason } => {
@@ -512,6 +568,318 @@ impl Dispatcher {
             }
         }
         Ok(())
+    }
+
+    /// Classify-only recovery immediately after an ambiguous `apply_work_delta`
+    /// error (`Timeout`, `Network`, `Io`, `OutcomeUnknown`, `Internal`).
+    ///
+    /// Never re-issues `apply_work_delta` on `NotApplied` (the timed-out RPC on
+    /// `kata-effects` may still be running). If the repository already shows
+    /// `Applied`, adopts it and advances the head; otherwise settles the
+    /// attempt `failed` (`work_apply_candidate_diverged` or
+    /// [`WORK_APPLY_UNCLASSIFIED`]) so the runner never exits into
+    /// `Terminalizing` with a `pending` apply attempt.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_and_settle_ambiguous_apply(
+        db: &Arc<OperationalDb>,
+        provider: &dyn ExecutionWorkspaceProvider,
+        cas: &kata_core::store::cas::CasStore,
+        attempt_id: Ulid,
+        branch: &str,
+        head: &kata_core::operational::ExecutionWorkTreeHead,
+        delta: &TreeDelta,
+        apply_err: &KataError,
+    ) -> KataResult<()> {
+        let execution_id = head.execution_id;
+        let key = ExecutionWorkspaceKey::execution(execution_id);
+        let handle = match provider.lookup_workspace(&key) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => {
+                db.fail_work_apply_attempt(
+                    attempt_id,
+                    &format!(
+                        "{WORK_APPLY_UNCLASSIFIED}: apply_work_delta failed ({apply_err}); \
+                         execution workspace is absent during post-error classification"
+                    ),
+                )?;
+                return Ok(());
+            }
+            Err(lookup_err) => {
+                db.fail_work_apply_attempt(
+                    attempt_id,
+                    &format!(
+                        "{WORK_APPLY_UNCLASSIFIED}: apply_work_delta failed ({apply_err}); \
+                         workspace lookup during classification failed ({lookup_err})"
+                    ),
+                )?;
+                return Ok(());
+            }
+        };
+        if let Err(repair_err) = provider.repair_stale_checkout(&handle) {
+            db.fail_work_apply_attempt(
+                attempt_id,
+                &format!(
+                    "{WORK_APPLY_UNCLASSIFIED}: apply_work_delta failed ({apply_err}); \
+                     stale-checkout repair failed ({repair_err})"
+                ),
+            )?;
+            return Ok(());
+        }
+        let claimed_at_ms = db.work_apply_claimed_at_ms(attempt_id)?.ok_or_else(|| {
+            KataError::Storage(format!(
+                "pending work-apply attempt {attempt_id} has no row"
+            ))
+        })?;
+        match provider.classify_work_apply(
+            &handle,
+            &head.candidate_commit_id,
+            &attempt_id.to_string(),
+            delta,
+            claimed_at_ms,
+        ) {
+            Ok(kata_effects_contract::WorkApplyState::Applied { commit_id, tree_id }) => {
+                let new_tree_ref = publish_applied_tree(db, cas, execution_id, head, delta)?;
+                let advance = WorkTreeHeadAdvance {
+                    work_tree_artifact_id: new_tree_ref.id().0.0,
+                    candidate_commit_id: commit_id.clone(),
+                    expected_head_seq: head.head_seq,
+                    expected_artifact_id: head.work_tree_artifact_id,
+                };
+                let output = serde_json::json!({
+                    "work_apply": {
+                        "applied": true,
+                        "recovered_after_ambiguous_error": true,
+                        "candidate_commit": commit_id,
+                        "tree_id": tree_id,
+                        "head_artifact": new_tree_ref.id().0.to_string(),
+                        "head_seq": head.head_seq + 1,
+                    }
+                });
+                db.resolve_work_apply_attempt(attempt_id, branch, Some(&advance), &output)?;
+                info!(
+                    %execution_id,
+                    %attempt_id,
+                    commit = %commit_id,
+                    error = %apply_err,
+                    "work_apply: post-error classification observed landed apply; head advanced"
+                );
+            }
+            Ok(kata_effects_contract::WorkApplyState::Diverged { reason }) => {
+                db.fail_work_apply_attempt(
+                    attempt_id,
+                    &format!("work_apply_candidate_diverged: {reason}"),
+                )?;
+                warn!(
+                    %execution_id,
+                    %attempt_id,
+                    %reason,
+                    error = %apply_err,
+                    "work_apply: post-error classification observed diverged candidate"
+                );
+            }
+            Ok(kata_effects_contract::WorkApplyState::NotApplied) => {
+                db.fail_work_apply_attempt(
+                    attempt_id,
+                    &format!(
+                        "{WORK_APPLY_UNCLASSIFIED}: apply_work_delta failed ({apply_err}); \
+                         repository still at base head and apply was not re-issued"
+                    ),
+                )?;
+                warn!(
+                    %execution_id,
+                    %attempt_id,
+                    error = %apply_err,
+                    "work_apply: post-error classification saw NotApplied; settled failed without re-issue"
+                );
+            }
+            Err(classify_err) => {
+                db.fail_work_apply_attempt(
+                    attempt_id,
+                    &format!(
+                        "{WORK_APPLY_UNCLASSIFIED}: apply_work_delta failed ({apply_err}); \
+                         classification also failed ({classify_err})"
+                    ),
+                )?;
+                warn!(
+                    %execution_id,
+                    %attempt_id,
+                    error = %apply_err,
+                    %classify_err,
+                    "work_apply: post-error classification failed; settled unclassified"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile ALREADY-CLAIMED `pending` `#apply/<stage>` main attempts of a
+    /// `terminalizing` execution during boot recovery or closeout.
+    ///
+    /// Strictly classify-only: NEVER claims new deltas and NEVER calls
+    /// `apply_work_delta`. If jj already landed the apply, resolves `completed`
+    /// and advances `execution_work_tree_heads` so closeout parking parks the
+    /// landed candidate cleanly without `oci_candidate_diverged`; if
+    /// `NotApplied` (or CAS-only / absent workspace), settles `cancelled`.
+    pub(crate) fn reconcile_terminalizing_work_applies(
+        &self,
+        execution_id: Ulid,
+        program: &kata_program::execution_program::ExecutionProgram,
+        provider: Option<&dyn ExecutionWorkspaceProvider>,
+        cas: Option<&kata_core::store::cas::CasStore>,
+    ) -> KataResult<usize> {
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let pending = db.pending_claimed_work_applies_for_terminalizing(execution_id)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut settled = 0;
+        let cancel_reason = "the execution latched terminal intent while this /work apply was \
+                             pending and repository facts showed it had not landed; not re-applied";
+        for (attempt_id, claimed_at_ms, row) in pending {
+            let operation_path = OperationPath::from_canonical_bytes(&row.operation_path)
+                .ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "occurrence {}'s stored operation_path does not decode canonically",
+                        ContentHash::new(row.occurrence_id),
+                    ))
+                })?;
+            let (_head_stage, coordinate) = apply_head(program, &row, &operation_path)?;
+            let branch = coordinate.spelling();
+            let head = db
+                .work_tree_head_at(execution_id, &branch)?
+                .ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "pending work-apply attempt {attempt_id} has no head row for execution \
+                         {execution_id} at {branch:?}"
+                    ))
+                })?;
+            if head.candidate_commit_id.is_empty() {
+                db.resolve_main_attempt(
+                    attempt_id,
+                    MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                    &MainResolution::Cancel {
+                        reason: cancel_reason,
+                        terminal_charge: None,
+                    },
+                )?;
+                settled += 1;
+                continue;
+            }
+            let Some(provider) = provider else {
+                return Err(KataError::Internal(format!(
+                    "terminalizing execution {execution_id} holds pending work-apply attempt \
+                     {attempt_id} but no workspace provider is configured"
+                )));
+            };
+            let key = ExecutionWorkspaceKey::execution(execution_id);
+            let Some(handle) = provider.lookup_workspace(&key)? else {
+                db.resolve_main_attempt(
+                    attempt_id,
+                    MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                    &MainResolution::Cancel {
+                        reason: "the execution latched terminal intent while this /work apply \
+                                 was pending and the execution workspace is no longer present",
+                        terminal_charge: None,
+                    },
+                )?;
+                settled += 1;
+                continue;
+            };
+            let Some(cas) = cas else {
+                return Err(KataError::Internal(format!(
+                    "terminalizing execution {execution_id} holds pending work-apply attempt \
+                     {attempt_id} but no CAS store is attached to classify it"
+                )));
+            };
+            let delta = load_work_delta(db, cas, row.work_delta_artifact_id)?;
+            if let Err(err) = provider.repair_stale_checkout(&handle) {
+                if matches!(err, KataError::Validation(_))
+                    || err.to_string().contains("repository_torn")
+                {
+                    db.fail_work_apply_attempt(
+                        attempt_id,
+                        &format!(
+                            "{WORK_APPLY_UNCLASSIFIED}: terminalizing recovery could not repair \
+                             checkout for pending work-apply attempt {attempt_id}: {err}"
+                        ),
+                    )?;
+                    settled += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+            let classified = match provider.classify_work_apply(
+                &handle,
+                &head.candidate_commit_id,
+                &attempt_id.to_string(),
+                &delta,
+                claimed_at_ms,
+            ) {
+                Ok(classified) => classified,
+                Err(err)
+                    if matches!(err, KataError::Validation(_))
+                        || err.to_string().contains("repository_torn") =>
+                {
+                    db.fail_work_apply_attempt(
+                        attempt_id,
+                        &format!(
+                            "{WORK_APPLY_UNCLASSIFIED}: terminalizing recovery could not \
+                             classify pending work-apply attempt {attempt_id}: {err}"
+                        ),
+                    )?;
+                    settled += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match classified {
+                kata_effects_contract::WorkApplyState::Applied { commit_id, tree_id } => {
+                    let new_tree_ref = publish_applied_tree(db, cas, execution_id, &head, &delta)?;
+                    let advance = WorkTreeHeadAdvance {
+                        work_tree_artifact_id: new_tree_ref.id().0.0,
+                        candidate_commit_id: commit_id.clone(),
+                        expected_head_seq: head.head_seq,
+                        expected_artifact_id: head.work_tree_artifact_id,
+                    };
+                    let output = serde_json::json!({
+                        "work_apply": {
+                            "applied": true,
+                            "recovered_at_terminalization": true,
+                            "candidate_commit": commit_id,
+                            "tree_id": tree_id,
+                            "head_artifact": new_tree_ref.id().0.to_string(),
+                            "head_seq": head.head_seq + 1,
+                        }
+                    });
+                    db.resolve_work_apply_attempt(attempt_id, &branch, Some(&advance), &output)?;
+                    info!(
+                        %execution_id,
+                        %attempt_id,
+                        commit = %commit_id,
+                        "work_apply: terminalizing recovery observed landed apply; head advanced"
+                    );
+                }
+                kata_effects_contract::WorkApplyState::NotApplied => {
+                    db.resolve_main_attempt(
+                        attempt_id,
+                        MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                        &MainResolution::Cancel {
+                            reason: cancel_reason,
+                            terminal_charge: None,
+                        },
+                    )?;
+                }
+                kata_effects_contract::WorkApplyState::Diverged { reason } => {
+                    db.fail_work_apply_attempt(
+                        attempt_id,
+                        &format!("work_apply_candidate_diverged: {reason}"),
+                    )?;
+                }
+            }
+            settled += 1;
+        }
+        Ok(settled)
     }
 }
 

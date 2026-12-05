@@ -4572,3 +4572,759 @@ async fn a_cancel_latched_before_a_failed_submit_setup_closes_out_cancelled_with
         ("cancelled".to_string(), Some("cancelled".to_string()))
     );
 }
+
+/// Read `(stage_id, state)` for every attempt of `execution` from a fresh
+/// read-only SQLite handle — independent of `OperationalDb`.
+fn raw_attempt_states(path: &std::path::Path, execution: Ulid) -> Vec<(String, Option<String>)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT a.stage_id, p.state
+               FROM attempts a
+               LEFT JOIN attempt_projection p
+                 ON p.execution_id = a.execution_id
+                AND p.stage_id = a.stage_id
+                AND p.attempt_ordinal = a.attempt_ordinal
+              WHERE a.execution_id = ?1
+              ORDER BY a.created_at_ms, a.attempt_ordinal",
+        )
+        .unwrap();
+    statement
+        .query_map([execution.to_bytes().as_slice()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+/// P0 regression (reproduced live during dogfooding on `01M93HBTM2B9PNP61HSBWXM6ZC`):
+/// an isolated execution that latched `Terminalizing (Failed)` while a claimed
+/// `#apply/<stage>` (`WorkApply`) attempt and an enclosing `#op/...` (`Expansion`)
+/// attempt remained `pending` must reconcile those main-owned attempts on boot
+/// rather than deadlocking `kata-control` startup forever.
+///
+/// Covers BOTH repository states:
+/// - `(a) NotApplied`: jj `@` is still at the base head — `#apply/implement` and
+///   `#op/...` settle `cancelled` (never re-applying), base head parks at
+///   `parked/<exec>`, and lifecycle publishes `failed`.
+/// - `(b) Applied`: jj `@` already moved to the tagged applied commit —
+///   `#apply/implement` classifies `Applied`, resolves `completed` advancing
+///   `execution_work_tree_heads`, `#op/...` settles `cancelled`, the *applied*
+///   commit parks cleanly at `parked/<exec>` (no `oci_candidate_diverged`), and
+///   lifecycle publishes `failed`.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn terminalizing_recovery_reconciles_pending_work_apply_and_expansion_before_closeout() {
+    use kata_core::operational::{
+        ArtifactDeclaration, AttemptClaimSpec, CapsuleDeclaration, CapsuleResultAdoption,
+        CasRootOwner, CommandSpec, EnvironmentDeclaration, ExpansionClaimOutcome, ExpansionSpec,
+        MainAttemptSpec, MainSideTransition, OccurrenceBinding, WorkApplyClaimOutcome,
+        WorkerCompletionInput, capsule_result_output,
+    };
+    use kata_core::store::SqliteWorkflowStore;
+    use kata_types::execution_contract::{
+        ArtifactPrivacy, ArtifactRef, CAPSULE_WORK_DELTA_BYTES, CAPSULE_WORK_DELTA_ENTRIES,
+        Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess,
+        GuestMapping, GuestPath, OccurrenceRef, PlatformId, PreparedActionId, RuntimeOperation,
+        work_apply_operation_contract, work_apply_stage_id,
+    };
+    use kata_types::primitives::{ContentHash, ObjectId};
+    use kata_types::tree_artifact::{
+        TreeEntry, TreeEntryMode, TreeManifest, TreeNode, TreePath, WorkTreeInputBounds,
+    };
+    use kata_types::tree_delta::{TreeChange, TreeChangeKind, TreeDelta};
+
+    for apply_landed_before_crash in [false, true] {
+        let (tmp, backend) = jj_fixture();
+        let provider: Arc<dyn ExecutionWorkspaceProvider> = backend.clone();
+        let store_dir = tempfile::tempdir().unwrap();
+        let cache_store =
+            Arc::new(SqliteWorkflowStore::open(store_dir.path().join("stage_cache.db")).unwrap());
+        let program = parse_inline_starlark_checked(UNJUDGED_LOOP_PACK, "unjudged-park.star", &[])
+            .expect("the pack checks");
+        let ledger = kata_core::InFlightLedger::in_memory();
+        let stack = boot_executor_with_custom_ledger_and_cache_store(
+            ledger,
+            Some(Arc::clone(&provider)),
+            None,
+            Arc::clone(&cache_store),
+        );
+        let executor = Arc::clone(&stack.executor);
+        let op_path = stack.op_path.clone().expect("the rig's database is a file");
+        let face = executor.execution_lifecycle().clone();
+        let db = face.db();
+        let cas = cache_store.cas();
+        let execution_id = Ulid::new();
+
+        face.put_current_program_with_target(
+            execution_id,
+            &program,
+            kata_vcs::test_support::resolve_trunk_target(
+                &*provider,
+                &ExecutionWorkspaceKey::execution(execution_id),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let key = ExecutionWorkspaceKey::execution(execution_id);
+        let workspace = kata_vcs::test_support::create_trunk_workspace(&*provider, &key)
+            .expect("create execution workspace");
+        let head = kata_core::work_tree::publish_base_tree_head(db, cas, execution_id, |put| {
+            provider.committed_base_tree(&workspace, WorkTreeInputBounds::default(), put)
+        })
+        .expect("publish base tree head");
+
+        // Declare the work delta produced by `implement`.
+        let head_art = db.artifact(head.work_tree_artifact_id).unwrap().unwrap();
+        let base_ref = ArtifactRef::new(
+            ObjectId::new(head_art.object_id),
+            head_art.size_bytes,
+            ArtifactPrivacy::Public,
+        );
+        let written_bytes = b"landed-from-work-apply\n";
+        let written_durable = cas.put_durable(written_bytes).unwrap();
+        let delta = TreeDelta::new(
+            base_ref.clone(),
+            vec![TreeChange {
+                path: TreePath::new("late.txt").unwrap(),
+                change: TreeChangeKind::Write {
+                    node: TreeNode::File {
+                        mode: TreeEntryMode::Regular,
+                        object: written_durable.object_id(),
+                        size_bytes: written_durable.size(),
+                    },
+                },
+            }],
+        )
+        .unwrap();
+        let delta_bytes = delta.delta_bytes().unwrap();
+        let delta_durable = cas.put_durable(&delta_bytes).unwrap();
+        let delta_ref = ArtifactRef::new(
+            delta_durable.object_id(),
+            delta_durable.size(),
+            ArtifactPrivacy::Private,
+        );
+        let delta_decl = ArtifactDeclaration::for_durable_delta(
+            &delta,
+            ArtifactPrivacy::Private,
+            CasRootOwner::Execution(execution_id),
+            &delta_durable,
+        )
+        .unwrap();
+        db.declare_artifact(&delta_decl).unwrap();
+
+        // 1. Seed the enclosing `#op/...` Expansion attempt in `pending`.
+        let lowered = kata_program::execution_program::lower_review_loop(&program, 0)
+            .expect("the loop lowers");
+        let RuntimeOperation::ExpandBounded {
+            template,
+            maximum,
+            policy_hash,
+        } = &lowered.contract.operation
+        else {
+            panic!("a loop lowers to an ExpandBounded");
+        };
+        let exp_spec = MainAttemptSpec {
+            stage_id: lowered.path.program_operation_stage_id(),
+            occurrence: OccurrenceBinding::new(
+                OccurrenceRef::new(
+                    kata_types::workflow::ExecutionId(execution_id),
+                    program.program_hash,
+                    lowered.contract.id(),
+                    lowered.path.clone(),
+                ),
+                None,
+                None,
+            ),
+        };
+        let expansion = ExpansionSpec {
+            operation: lowered.contract.id().0.to_string(),
+            path: lowered.path.clone(),
+            stage: lowered.contract.source_stage.0.to_string(),
+            template: template.clone(),
+            maximum: *maximum,
+            policy: policy_hash.to_string(),
+        };
+        let loop_attempt = Ulid::new();
+        assert!(matches!(
+            db.claim_expansion_attempt(loop_attempt, &exp_spec, &expansion)
+                .expect("claim expansion"),
+            ExpansionClaimOutcome::Claimed { .. }
+        ));
+
+        // 2. Seed completed `implement` capsule carrying `work_delta_artifact_id`.
+        let impl_stage_id = kata_types::workflow::StageId("implement".into());
+        let impl_lowered =
+            kata_program::execution_program::lower_stage_operation(&program, &impl_stage_id)
+                .expect("implement lowers");
+        let impl_path = lowered.path.child(0).child(0);
+        let impl_occ = OccurrenceRef::new(
+            kata_types::workflow::ExecutionId(execution_id),
+            program.program_hash,
+            impl_lowered.contract.id(),
+            impl_path.clone(),
+        );
+        let env_id_bytes = [0x03; 32];
+        let env_manifest = cas.put_durable(b"test-env-manifest").unwrap();
+        db.declare_environment(
+            &EnvironmentDeclaration::for_staged_root(
+                env_id_bytes,
+                &env_manifest,
+                [0x5C; 32],
+                "test-env",
+                [0x04; 32],
+                "01JZZZZZZZZZZZZZZZZZZZZZE1",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let capsule = Capsule::new(
+            impl_occ.id(),
+            PreparedActionId(ContentHash::new([0x11; 32])),
+            EnvironmentId(ContentHash::new(env_id_bytes)),
+            PlatformId(ContentHash::new([0x04; 32])),
+            vec![GuestMapping {
+                guest_path: GuestPath::new("/work").unwrap(),
+                artifact: base_ref.id(),
+                access: GuestAccess::ReadWrite,
+            }],
+            CapsuleProcess::Command {
+                argv: vec!["sh".into()],
+            },
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 30_000,
+                output_bytes: 1 << 20,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: 1 << 20,
+                result_entries: 16,
+                work_delta_bytes: CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .unwrap();
+        let capsule_bytes = serde_json::to_vec(&capsule).unwrap();
+        let capsule_durable = cas.put_durable(&capsule_bytes).unwrap();
+        db.declare_capsule(
+            &CapsuleDeclaration::for_durable_object(&capsule, &capsule_bytes, &capsule_durable)
+                .unwrap(),
+        )
+        .unwrap();
+        let impl_attempt = Ulid::new();
+        let claimed = db
+            .claim_attempt(
+                execution_id,
+                impl_attempt,
+                &AttemptClaimSpec {
+                    stage_id: "implement".to_owned(),
+                    assignment_json: b"{\"capsule\":{}}".to_vec(),
+                    initial_state: "pending".to_owned(),
+                    run_ordinal: 0,
+                    worker_id: None,
+                    occurrence: OccurrenceBinding::new(
+                        impl_occ.clone(),
+                        Some(capsule.action()),
+                        Some(capsule.id()),
+                    )
+                    .with_work_tree(base_ref.id().0.0),
+                },
+            )
+            .unwrap();
+        db.dispatch_claimed_attempt(
+            impl_attempt,
+            "w1",
+            Ulid::new(),
+            &CommandSpec {
+                command_json: br#"{"kind":"capsule"}"#.to_vec(),
+            },
+        )
+        .unwrap();
+        db.record_main_side_transition(
+            impl_attempt,
+            &MainSideTransition {
+                worker_id: Some("w1"),
+                ..MainSideTransition::bare("running")
+            },
+        )
+        .unwrap();
+        let lease_epoch = db.attempt(impl_attempt).unwrap().unwrap().lease_epoch;
+        let res_member = cas.put_durable(b"ok\n").unwrap();
+        let res_manifest = TreeManifest::new(vec![TreeEntry {
+            path: TreePath::new("r").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: res_member.object_id(),
+                size_bytes: res_member.size(),
+            },
+        }])
+        .unwrap();
+        let res_receipt = cas
+            .put_durable(&res_manifest.manifest_bytes().unwrap())
+            .unwrap();
+        let result_ref = ArtifactRef::new(
+            res_receipt.object_id(),
+            res_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        let stdout_receipt = cas.put_durable(b"{}\n").unwrap();
+        let stdout_ref = ArtifactRef::new(
+            stdout_receipt.object_id(),
+            stdout_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        let stderr_receipt = cas.put_durable(b"").unwrap();
+        let stderr_ref = ArtifactRef::new(
+            stderr_receipt.object_id(),
+            stderr_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        db.adopt_and_accept_capsule_completion(
+            &CapsuleResultAdoption {
+                execution_id,
+                occurrence_id: impl_occ.id(),
+                result: result_ref.clone(),
+                stdout: stdout_ref.clone(),
+                stderr: stderr_ref.clone(),
+                work_delta: Some(delta_ref.clone()),
+                capture_exceeded: false,
+                agent: None,
+                egress_refusals: vec![],
+            },
+            |adopted| WorkerCompletionInput {
+                execution_id,
+                attempt_id: impl_attempt,
+                attempt_ordinal: claimed.attempt_ordinal,
+                lease_epoch,
+                worker_id: "w1".to_owned(),
+                output: capsule_result_output(
+                    adopted,
+                    &result_ref,
+                    Some(0),
+                    &stdout_ref,
+                    &stderr_ref,
+                    false,
+                    None,
+                ),
+            },
+        )
+        .unwrap();
+
+        // 3. Claim `#apply/implement` (`WorkApply`) as `pending`, matching the exact
+        //    state left behind when `apply_work_delta` times out on `kata-effects`.
+        let apply_attempt = Ulid::new();
+        let apply_spec = MainAttemptSpec {
+            stage_id: work_apply_stage_id("implement"),
+            occurrence: OccurrenceBinding::new(
+                OccurrenceRef::new(
+                    kata_types::workflow::ExecutionId(execution_id),
+                    program.program_hash,
+                    work_apply_operation_contract(impl_lowered.contract.id()),
+                    impl_path,
+                ),
+                None,
+                None,
+            ),
+        };
+        assert!(matches!(
+            db.claim_work_apply_attempt(apply_attempt, &apply_spec, "", base_ref.id().0.0)
+                .expect("claim work apply"),
+            WorkApplyClaimOutcome::Claimed { .. }
+        ));
+
+        // In arm (b), simulate `kata-effects` finishing `apply_work_delta` in jj
+        // after `kata-control` timed out and moved on to `Terminalizing`.
+        let expected_parked_commit = if apply_landed_before_crash {
+            let applied = provider
+                .apply_work_delta(
+                    &workspace,
+                    &head.candidate_commit_id,
+                    &delta,
+                    &|oid, size| cas.get_verified(&oid, size, 1024 * 1024),
+                    &apply_attempt.to_string(),
+                )
+                .expect("jj apply lands out-of-band");
+            applied.commit_id
+        } else {
+            head.candidate_commit_id.clone()
+        };
+
+        // 4. Latch `Terminalizing (Failed)` while BOTH `#apply/implement` and `#op/...`
+        //    are still `pending` — the exact deadlock state observed live.
+        face.begin_terminalization(
+            execution_id,
+            ExecutionLifecycleState::Failed,
+            &kata_workflow::execution_program_store::ExecutionTerminalReason::new(
+                "failed",
+                "kata-effects rpc apply_work_delta timed out",
+            ),
+        )
+        .unwrap();
+
+        // 5. Boot recovery MUST succeed (never deadlock startup), reconcile both
+        //    main attempts, park the candidate cleanly, and publish `failed`.
+        assert_eq!(
+            executor
+                .resume_in_flight_runs()
+                .expect("boot recovery must reconcile abandoned WorkApply + Expansion"),
+            [execution_id]
+        );
+        assert_eq!(
+            raw_lifecycle(&op_path, execution_id),
+            ("failed".to_owned(), Some("failed".to_owned()))
+        );
+        let states = raw_attempt_states(&op_path, execution_id);
+        let apply_state = states
+            .iter()
+            .find(|(s, _)| s == "#apply/implement")
+            .and_then(|(_, st)| st.as_deref());
+        let exp_state = states
+            .iter()
+            .find(|(s, _)| s == &exp_spec.stage_id)
+            .and_then(|(_, st)| st.as_deref());
+        assert_eq!(
+            exp_state,
+            Some("cancelled"),
+            "abandoned Expansion must settle cancelled: {states:?}"
+        );
+        if apply_landed_before_crash {
+            assert_eq!(
+                apply_state,
+                Some("completed"),
+                "landed WorkApply must classify Applied and resolve completed: {states:?}"
+            );
+        } else {
+            assert_eq!(
+                apply_state,
+                Some("cancelled"),
+                "unapplied WorkApply on Terminalizing must settle cancelled without re-applying: {states:?}"
+            );
+        }
+
+        // External `git` observer: parked ref exists and holds the right content!
+        let parked_ref = format!("parked/{execution_id}");
+        let rev = kata_test_utils::git::hermetic_git_in(tmp.path())
+            .args(["rev-parse", "--verify", &format!("{parked_ref}^{{commit}}")])
+            .output()
+            .expect("git rev-parse");
+        assert!(rev.status.success(), "git must hold {parked_ref}");
+        let parked_sha = String::from_utf8(rev.stdout).unwrap().trim().to_owned();
+        assert_eq!(parked_sha, expected_parked_commit);
+        let late_show = kata_test_utils::git::hermetic_git_in(tmp.path())
+            .args(["show", &format!("{parked_sha}:late.txt")])
+            .output()
+            .expect("git show");
+        if apply_landed_before_crash {
+            assert!(late_show.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&late_show.stdout),
+                "landed-from-work-apply\n"
+            );
+        } else {
+            assert!(
+                !late_show.status.success(),
+                "NotApplied arm must NOT have applied late.txt"
+            );
+        }
+        assert!(
+            raw_closeout_park_refusals(&op_path, execution_id).is_empty(),
+            "no spurious oci_candidate_diverged refusal may be recorded"
+        );
+        assert!(executor.fatal_reason().is_none());
+    }
+}
+
+/// P0 regression (companion safety & cancel-latch checks):
+/// 1. `Terminalizing (Cancelled)` with an abandoned `awaiting_approval`
+///    `WorkspaceEffect` and `pending` `Expansion` — and NO live worker attempt —
+///    must route to `RepairTerminalizing` (not hang in `Resume`), cancel both
+///    main attempts, park the candidate, and publish `cancelled`.
+/// 2. A non-terminal `executor = 'worker'` attempt on `Terminalizing` MUST
+///    still be detected by `has_non_terminal_worker_or_corrupt_attempt` and
+///    refused by `chain_terminal_witness` — main-attempt reconciliation never
+///    masks a worker capsule assignment.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn terminalizing_cancel_reconciles_abandoned_main_work_while_worker_attempt_still_refuses() {
+    use kata_core::operational::{
+        AttemptClaimSpec, CapsuleDeclaration, ExpansionClaimOutcome, ExpansionSpec,
+        MainAttemptSpec, OccurrenceBinding, WorkspaceEffectClaimOutcome, WorkspaceEffectSpec,
+    };
+    use kata_core::store::SqliteWorkflowStore;
+    use kata_types::execution::CandidateTreePin;
+    use kata_types::execution_contract::{
+        ArtifactPrivacy, ArtifactRef, CAPSULE_WORK_DELTA_BYTES, CAPSULE_WORK_DELTA_ENTRIES,
+        Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess,
+        GuestMapping, GuestPath, OccurrenceRef, OperationContractId, OperationPath, PlatformId,
+        PreparedActionId, RuntimeOperation,
+    };
+    use kata_types::primitives::{ContentHash, ObjectId};
+    use kata_types::tree_artifact::WorkTreeInputBounds;
+    use kata_types::workflow::WorkspaceEffectOp;
+
+    // Part 1: Terminalizing (Cancelled) + awaiting_approval WorkspaceEffect + pending Expansion.
+    let (tmp, backend) = jj_fixture();
+    let provider: Arc<dyn ExecutionWorkspaceProvider> = backend.clone();
+    let store_dir = tempfile::tempdir().unwrap();
+    let cache_store =
+        Arc::new(SqliteWorkflowStore::open(store_dir.path().join("stage_cache.db")).unwrap());
+    let program = parse_inline_starlark_checked(UNJUDGED_LOOP_PACK, "unjudged-park.star", &[])
+        .expect("the pack checks");
+    let ledger = kata_core::InFlightLedger::in_memory();
+    let stack = boot_executor_with_custom_ledger_and_cache_store(
+        ledger,
+        Some(Arc::clone(&provider)),
+        None,
+        Arc::clone(&cache_store),
+    );
+    let executor = Arc::clone(&stack.executor);
+    let op_path = stack.op_path.clone().expect("the rig's database is a file");
+    let face = executor.execution_lifecycle().clone();
+    let db = face.db();
+    let cas = cache_store.cas();
+    let execution_id = Ulid::new();
+
+    face.put_current_program_with_target(
+        execution_id,
+        &program,
+        kata_vcs::test_support::resolve_trunk_target(
+            &*provider,
+            &ExecutionWorkspaceKey::execution(execution_id),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let key = ExecutionWorkspaceKey::execution(execution_id);
+    let workspace = kata_vcs::test_support::create_trunk_workspace(&*provider, &key)
+        .expect("create execution workspace");
+    let head = kata_core::work_tree::publish_base_tree_head(db, cas, execution_id, |put| {
+        provider.committed_base_tree(&workspace, WorkTreeInputBounds::default(), put)
+    })
+    .expect("publish base tree head");
+
+    // Seed pending Expansion (`#op/...`).
+    let lowered =
+        kata_program::execution_program::lower_review_loop(&program, 0).expect("the loop lowers");
+    let RuntimeOperation::ExpandBounded {
+        template,
+        maximum,
+        policy_hash,
+    } = &lowered.contract.operation
+    else {
+        panic!("expected ExpandBounded");
+    };
+    let exp_spec = MainAttemptSpec {
+        stage_id: lowered.path.program_operation_stage_id(),
+        occurrence: OccurrenceBinding::new(
+            OccurrenceRef::new(
+                kata_types::workflow::ExecutionId(execution_id),
+                program.program_hash,
+                lowered.contract.id(),
+                lowered.path.clone(),
+            ),
+            None,
+            None,
+        ),
+    };
+    let expansion = ExpansionSpec {
+        operation: lowered.contract.id().0.to_string(),
+        path: lowered.path.clone(),
+        stage: lowered.contract.source_stage.0.to_string(),
+        template: template.clone(),
+        maximum: *maximum,
+        policy: policy_hash.to_string(),
+    };
+    assert!(matches!(
+        db.claim_expansion_attempt(Ulid::new(), &exp_spec, &expansion)
+            .unwrap(),
+        ExpansionClaimOutcome::Claimed { .. }
+    ));
+
+    // Seed awaiting_approval WorkspaceEffect (`park`).
+    let tree_id = provider
+        .commit_tree_id(&head.candidate_commit_id)
+        .expect("tree id");
+    let we_spec = WorkspaceEffectSpec {
+        op: WorkspaceEffectOp::Park,
+        label: Some("candidate".to_owned()),
+        target: format!("parked/{execution_id}"),
+        candidate_commit: head.candidate_commit_id.clone(),
+        delivered_commit: head.candidate_commit_id.clone(),
+        candidate_tree_id: tree_id,
+        pin: CandidateTreePin::Unpinned,
+        forge: None,
+        forge_remote: None,
+    };
+    let we_claim = MainAttemptSpec {
+        stage_id: "park_gate".to_owned(),
+        occurrence: OccurrenceBinding::new(
+            OccurrenceRef::new(
+                kata_types::workflow::ExecutionId(execution_id),
+                program.program_hash,
+                OperationContractId(ContentHash::new([0x77; 32])),
+                OperationPath(vec![99]),
+            ),
+            None,
+            None,
+        ),
+    };
+    assert!(matches!(
+        db.claim_workspace_effect_attempt(Ulid::new(), &we_claim, &we_spec, Some("approve park"))
+            .unwrap(),
+        WorkspaceEffectClaimOutcome::ParkedForApproval { .. }
+    ));
+
+    // Latch cancel (no worker attempt exists).
+    db.latch_execution_cancel(execution_id, "operator cancel")
+        .unwrap();
+    assert!(
+        !executor
+            .dispatcher_for_test()
+            .has_non_terminal_worker_or_corrupt_attempt(execution_id)
+            .unwrap(),
+        "abandoned main attempts must not register as live worker authority"
+    );
+
+    assert_eq!(
+        executor
+            .resume_in_flight_runs()
+            .expect("cancel-latched execution with abandoned main work must close out cleanly"),
+        [execution_id]
+    );
+    assert_eq!(
+        raw_lifecycle(&op_path, execution_id),
+        ("cancelled".to_owned(), Some("cancelled".to_owned()))
+    );
+    let states = raw_attempt_states(&op_path, execution_id);
+    assert!(
+        states
+            .iter()
+            .any(|(s, st)| s == &exp_spec.stage_id && st.as_deref() == Some("cancelled")),
+        "Expansion must settle cancelled: {states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|(s, st)| s == "park_gate" && st.as_deref() == Some("cancelled")),
+        "awaiting_approval WorkspaceEffect must settle cancelled: {states:?}"
+    );
+    let rev = kata_test_utils::git::hermetic_git_in(tmp.path())
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("parked/{execution_id}^{{commit}}"),
+        ])
+        .output()
+        .expect("git rev-parse");
+    assert!(
+        rev.status.success(),
+        "candidate must be parked on cancel closeout"
+    );
+
+    // Part 2: A non-terminal worker capsule attempt MUST still trigger
+    // `has_non_terminal_worker_or_corrupt_attempt == true`.
+    let exec2 = Ulid::new();
+    face.put_current_program_with_target(
+        exec2,
+        &program,
+        kata_vcs::test_support::resolve_trunk_target(
+            &*provider,
+            &ExecutionWorkspaceKey::execution(exec2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let head_art = db.artifact(head.work_tree_artifact_id).unwrap().unwrap();
+    let base_ref = ArtifactRef::new(
+        ObjectId::new(head_art.object_id),
+        head_art.size_bytes,
+        ArtifactPrivacy::Public,
+    );
+    let env_id_bytes = [0x09; 32];
+    let env_manifest = cas.put_durable(b"test-env-worker-guard").unwrap();
+    db.declare_environment(
+        &kata_core::operational::EnvironmentDeclaration::for_staged_root(
+            env_id_bytes,
+            &env_manifest,
+            [0x5C; 32],
+            "test-env-worker-guard",
+            [0x04; 32],
+            "01JZZZZZZZZZZZZZZZZZZZZZE2",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let worker_occ = OccurrenceRef::new(
+        kata_types::workflow::ExecutionId(exec2),
+        program.program_hash,
+        OperationContractId(ContentHash::new([0x88; 32])),
+        OperationPath(vec![0]),
+    );
+    let capsule = Capsule::new(
+        worker_occ.id(),
+        PreparedActionId(ContentHash::new([0x22; 32])),
+        EnvironmentId(ContentHash::new(env_id_bytes)),
+        PlatformId(ContentHash::new([0x04; 32])),
+        vec![GuestMapping {
+            guest_path: GuestPath::new("/work").unwrap(),
+            artifact: base_ref.id(),
+            access: GuestAccess::ReadWrite,
+        }],
+        CapsuleProcess::Command {
+            argv: vec!["sh".into()],
+        },
+        CapsuleNetwork::Offline,
+        None,
+        CapsuleBudgets {
+            wall_time_ms: 30_000,
+            output_bytes: 1 << 20,
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 64,
+            result_bytes: 1 << 20,
+            result_entries: 16,
+            work_delta_bytes: CAPSULE_WORK_DELTA_BYTES,
+            work_delta_entries: CAPSULE_WORK_DELTA_ENTRIES,
+        },
+        None,
+    )
+    .unwrap();
+    let capsule_bytes = serde_json::to_vec(&capsule).unwrap();
+    let capsule_durable = cas.put_durable(&capsule_bytes).unwrap();
+    db.declare_capsule(
+        &CapsuleDeclaration::for_durable_object(&capsule, &capsule_bytes, &capsule_durable)
+            .unwrap(),
+    )
+    .unwrap();
+    db.claim_attempt(
+        exec2,
+        Ulid::new(),
+        &AttemptClaimSpec {
+            stage_id: "implement".to_owned(),
+            assignment_json: b"{\"capsule\":{}}".to_vec(),
+            initial_state: "pending".to_owned(),
+            run_ordinal: 0,
+            worker_id: None,
+            occurrence: OccurrenceBinding::new(
+                worker_occ,
+                Some(capsule.action()),
+                Some(capsule.id()),
+            )
+            .with_work_tree(base_ref.id().0.0),
+        },
+    )
+    .unwrap();
+    assert!(
+        executor
+            .dispatcher_for_test()
+            .has_non_terminal_worker_or_corrupt_attempt(exec2)
+            .unwrap(),
+        "a non-terminal worker capsule attempt MUST remain detected and never be masked"
+    );
+}

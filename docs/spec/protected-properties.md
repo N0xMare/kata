@@ -487,7 +487,19 @@ classify returns an error, a typed one included (the frozen branch gone after a 
 it records the attempt failed under
 `workspace_effect_unclassified` naming that error (`Dispatcher::resolve_unclassified_effect`),
 a record that claims neither that the effect ran nor that it did not, never re-driven and
-nothing torn down, rather than fail the run before the fold. Boot recovery asks first: for
+nothing torn down, rather than fail the run before the fold. The `/work` apply driver
+applies the same classify-only discipline on ambiguous `apply_work_delta` failures (such
+as a `kata-effects` RPC timeout): `Dispatcher::classify_and_settle_ambiguous_apply`
+classifies the workspace rather than re-issuing the delta, adopting a landed apply
+(`Applied`) or recording the attempt failed under `work_apply_unclassified` so the runner
+never latches `Terminalizing` with a `pending` apply. On restart or closeout of a
+`Terminalizing` (`Failed` or `Cancelled`) execution with no non-terminal worker or corrupt
+attempt (`Dispatcher::has_non_terminal_worker_or_corrupt_attempt`),
+`Dispatcher::reconcile_abandoned_main_work_for_terminalizing` settles abandoned main-owned
+`WorkApply`, `WorkspaceEffect`, and `Expansion` attempts before `chain_terminal_witness`
+and closeout parking — classify-only (never claiming new applies, never performing
+unperformed effects, and preserving open `forge_intents` rows via `resolve_main_attempt`).
+Boot recovery asks first: for
 a run whose workspace is gone, `WorkflowExecutor::missing_workspace_proof` classifies its
 pending `park`/`promote` through `Dispatcher::workspace_teardown`, and an error there
 refuses the restart naming it, recording nothing — the attempt stays pending until a

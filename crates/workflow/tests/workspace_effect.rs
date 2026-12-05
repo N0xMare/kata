@@ -1304,6 +1304,13 @@ enum Interposition {
     /// This runs inside the push call — after the push's intent is recorded,
     /// before `git push` — then the real push.
     BeforePush(Box<dyn Fn() + Send + Sync>),
+    /// `apply_work_delta` increments `calls`, optionally delegates to `inner`
+    /// first (`land_first`), and then returns `KataError::Timeout` (standing
+    /// in for a `kata-effects` socket read timeout during `syncfs`).
+    TimeoutApplyWorkDelta {
+        land_first: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    },
 }
 
 impl ExecutionWorkspaceProvider for Interposed {
@@ -1503,6 +1510,23 @@ impl ExecutionWorkspaceProvider for Interposed {
         members: &dyn Fn(kata_types::primitives::ObjectId, u64) -> KataResult<Vec<u8>>,
         effect_tag: &str,
     ) -> KataResult<kata_effects_contract::AppliedCandidate> {
+        if let Interposition::TimeoutApplyWorkDelta { land_first, calls } = &self.at {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if *land_first {
+                let _ = ExecutionWorkspaceProvider::apply_work_delta(
+                    self.inner.as_ref(),
+                    handle,
+                    expected_wc_commit,
+                    delta,
+                    members,
+                    effect_tag,
+                )?;
+            }
+            return Err(KataError::Timeout(
+                "kata-effects rpc apply_work_delta timed out waiting for response after 330s"
+                    .to_owned(),
+            ));
+        }
         ExecutionWorkspaceProvider::apply_work_delta(
             self.inner.as_ref(),
             handle,
@@ -9264,4 +9288,295 @@ fn a_pull_request_marked_for_another_intent_is_not_adopted() {
             intent(1, "pull_request", "not_performed", "observer"),
         ]
     );
+}
+
+/// P0 runtime regression: when `apply_work_delta` fails with an ambiguous
+/// `KataError::Timeout` (e.g. `kata-effects` socket read timeout),
+/// `Dispatcher::drive_pending_work_applies` MUST classify from repository
+/// facts rather than leaving `#apply/<stage>` `pending` or re-issuing the delta:
+/// - `NotApplied`: settles `failed` with `work_apply_unclassified`, head stays
+///   at base, `apply_work_delta` invoked once.
+/// - `Applied`: adopts the landed commit, resolves `completed`, advances
+///   `execution_work_tree_heads`, `apply_work_delta` invoked once.
+#[test]
+fn timeout_on_apply_work_delta_classifies_instead_of_leaving_pending_apply() {
+    use kata_core::operational::{
+        ArtifactDeclaration, AttemptClaimSpec, CapsuleDeclaration, CapsuleResultAdoption,
+        CasRootOwner, CommandSpec, EnvironmentDeclaration, MainSideTransition, OccurrenceBinding,
+        WorkerCompletionInput, capsule_result_output,
+    };
+    use kata_types::execution_contract::{
+        ArtifactPrivacy, ArtifactRef, CAPSULE_WORK_DELTA_BYTES, CAPSULE_WORK_DELTA_ENTRIES,
+        Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess,
+        GuestMapping, GuestPath, OccurrenceRef, PlatformId, PreparedActionId,
+    };
+    use kata_types::primitives::{ContentHash, ObjectId};
+    use kata_types::tree_artifact::{TreeEntry, TreeEntryMode, TreeManifest, TreeNode, TreePath};
+    use kata_types::tree_delta::{TreeChange, TreeChangeKind, TreeDelta};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for land_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = fixture(dir.path(), "promote");
+        let db = &fx.planes.db;
+        let cas = &fx.planes.cas;
+        let head = db
+            .execution_work_tree_head(fx.execution_id)
+            .unwrap()
+            .unwrap();
+        let head_art = db.artifact(head.work_tree_artifact_id).unwrap().unwrap();
+        let base_ref = ArtifactRef::new(
+            ObjectId::new(head_art.object_id),
+            head_art.size_bytes,
+            head_art.privacy,
+        );
+        let written = cas.put_durable(b"from-timed-out-apply\n").unwrap();
+        let delta = TreeDelta::new(
+            base_ref.clone(),
+            vec![TreeChange {
+                path: TreePath::new("timeout_apply.txt").unwrap(),
+                change: TreeChangeKind::Write {
+                    node: TreeNode::File {
+                        mode: TreeEntryMode::Regular,
+                        object: written.object_id(),
+                        size_bytes: written.size(),
+                    },
+                },
+            }],
+        )
+        .unwrap();
+        let delta_durable = cas.put_durable(&delta.delta_bytes().unwrap()).unwrap();
+        let delta_ref = ArtifactRef::new(
+            delta_durable.object_id(),
+            delta_durable.size(),
+            ArtifactPrivacy::Private,
+        );
+        db.declare_artifact(
+            &ArtifactDeclaration::for_durable_delta(
+                &delta,
+                ArtifactPrivacy::Private,
+                CasRootOwner::Execution(fx.execution_id),
+                &delta_durable,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let stage_id = kata_types::workflow::StageId("proof".into());
+        let lowered =
+            kata_program::execution_program::lower_stage_operation(&fx.program, &stage_id)
+                .expect("proof stage lowers");
+        let occ = OccurrenceRef::new(
+            kata_types::workflow::ExecutionId(fx.execution_id),
+            fx.program.program_hash,
+            lowered.contract.id(),
+            lowered.path,
+        );
+        let env_id_bytes = [0x0A; 32];
+        let env_manifest = cas.put_durable(b"timeout-apply-env").unwrap();
+        db.declare_environment(
+            &EnvironmentDeclaration::for_staged_root(
+                env_id_bytes,
+                &env_manifest,
+                [0x5C; 32],
+                "timeout-apply-env",
+                [0x04; 32],
+                "01JZZZZZZZZZZZZZZZZZZZZZE3",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let capsule = Capsule::new(
+            occ.id(),
+            PreparedActionId(ContentHash::new([0x33; 32])),
+            EnvironmentId(ContentHash::new(env_id_bytes)),
+            PlatformId(ContentHash::new([0x04; 32])),
+            vec![GuestMapping {
+                guest_path: GuestPath::new("/work").unwrap(),
+                artifact: base_ref.id(),
+                access: GuestAccess::ReadWrite,
+            }],
+            CapsuleProcess::Command {
+                argv: vec!["sh".into()],
+            },
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 30_000,
+                output_bytes: 1 << 20,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: 1 << 20,
+                result_entries: 16,
+                work_delta_bytes: CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .unwrap();
+        let cap_bytes = serde_json::to_vec(&capsule).unwrap();
+        let cap_durable = cas.put_durable(&cap_bytes).unwrap();
+        db.declare_capsule(
+            &CapsuleDeclaration::for_durable_object(&capsule, &cap_bytes, &cap_durable).unwrap(),
+        )
+        .unwrap();
+        let edit_attempt = Ulid::new();
+        let claimed = db
+            .claim_attempt(
+                fx.execution_id,
+                edit_attempt,
+                &AttemptClaimSpec {
+                    stage_id: "proof".to_owned(),
+                    assignment_json: b"{\"capsule\":{}}".to_vec(),
+                    initial_state: "pending".to_owned(),
+                    run_ordinal: 0,
+                    worker_id: None,
+                    occurrence: OccurrenceBinding::new(
+                        occ.clone(),
+                        Some(capsule.action()),
+                        Some(capsule.id()),
+                    )
+                    .with_work_tree(base_ref.id().0.0),
+                },
+            )
+            .unwrap();
+        db.dispatch_claimed_attempt(
+            edit_attempt,
+            "w1",
+            Ulid::new(),
+            &CommandSpec {
+                command_json: br#"{"kind":"capsule"}"#.to_vec(),
+            },
+        )
+        .unwrap();
+        db.record_main_side_transition(
+            edit_attempt,
+            &MainSideTransition {
+                worker_id: Some("w1"),
+                ..MainSideTransition::bare("running")
+            },
+        )
+        .unwrap();
+        let lease_epoch = db.attempt(edit_attempt).unwrap().unwrap().lease_epoch;
+        let res_member = cas.put_durable(b"ok\n").unwrap();
+        let res_manifest = TreeManifest::new(vec![TreeEntry {
+            path: TreePath::new("r").unwrap(),
+            node: TreeNode::File {
+                mode: TreeEntryMode::Regular,
+                object: res_member.object_id(),
+                size_bytes: res_member.size(),
+            },
+        }])
+        .unwrap();
+        let res_receipt = cas
+            .put_durable(&res_manifest.manifest_bytes().unwrap())
+            .unwrap();
+        let result_ref = ArtifactRef::new(
+            res_receipt.object_id(),
+            res_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        let stdout_receipt = cas.put_durable(b"{}\n").unwrap();
+        let stdout_ref = ArtifactRef::new(
+            stdout_receipt.object_id(),
+            stdout_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        let stderr_receipt = cas.put_durable(b"").unwrap();
+        let stderr_ref = ArtifactRef::new(
+            stderr_receipt.object_id(),
+            stderr_receipt.size(),
+            ArtifactPrivacy::Private,
+        );
+        db.adopt_and_accept_capsule_completion(
+            &CapsuleResultAdoption {
+                execution_id: fx.execution_id,
+                occurrence_id: occ.id(),
+                result: result_ref.clone(),
+                stdout: stdout_ref.clone(),
+                stderr: stderr_ref.clone(),
+                work_delta: Some(delta_ref),
+                capture_exceeded: false,
+                agent: None,
+                egress_refusals: vec![],
+            },
+            |adopted| WorkerCompletionInput {
+                execution_id: fx.execution_id,
+                attempt_id: edit_attempt,
+                attempt_ordinal: claimed.attempt_ordinal,
+                lease_epoch,
+                worker_id: "w1".to_owned(),
+                output: capsule_result_output(
+                    adopted,
+                    &result_ref,
+                    Some(0),
+                    &stdout_ref,
+                    &stderr_ref,
+                    false,
+                    None,
+                ),
+            },
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let interposed = Interposed {
+            inner: Arc::clone(&fx.backend),
+            at: Interposition::TimeoutApplyWorkDelta {
+                land_first,
+                calls: Arc::clone(&calls),
+            },
+        };
+        fx.dispatcher
+            .drive_pending_work_applies(
+                fx.execution_id,
+                &fx.program,
+                Some(&interposed),
+                Some(cas.as_ref()),
+            )
+            .expect("ambiguous apply timeout must classify and settle, not abort with pending row");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "apply_work_delta must be attempted once and never blindly re-issued"
+        );
+
+        let conn = rusqlite::Connection::open_with_flags(
+            &fx.planes.op_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let (state, reason): (String, String) = conn
+            .query_row(
+                "SELECT p.state, CAST(t.payload_json AS TEXT)
+                   FROM attempts a
+                   JOIN attempt_projection p
+                     ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id
+                    AND p.attempt_ordinal = a.attempt_ordinal
+                   JOIN transitions t
+                     ON t.attempt_id = a.attempt_id AND t.resulting_state = p.state
+                  WHERE a.execution_id = ?1 AND a.stage_id = '#apply/proof'
+                  ORDER BY t.seq DESC LIMIT 1",
+                [fx.execution_id.to_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let after_head = db
+            .execution_work_tree_head(fx.execution_id)
+            .unwrap()
+            .unwrap();
+        if land_first {
+            assert_eq!(state, "completed", "landed apply must adopt: {reason}");
+            assert_eq!(after_head.head_seq, head.head_seq + 1);
+            assert_ne!(after_head.candidate_commit_id, head.candidate_commit_id);
+        } else {
+            assert_eq!(state, "failed", "NotApplied timeout must settle failed");
+            assert!(
+                reason.contains("work_apply_unclassified"),
+                "failure must name work_apply_unclassified: {reason}"
+            );
+            assert_eq!(after_head.head_seq, head.head_seq);
+            assert_eq!(after_head.candidate_commit_id, head.candidate_commit_id);
+        }
+    }
 }

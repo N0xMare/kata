@@ -237,25 +237,43 @@ impl WorkflowRunner {
                 kata_core::fault_inject::operational_crash_point(
                     "after_workspace_effect_claimed_before_jj_publish",
                 );
-                self.dispatcher.perform_workspace_effect(
+                if let Err(err) = self.dispatcher.perform_workspace_effect(
                     self.execution_id,
                     attempt_id,
                     stage_name.as_str(),
                     &spec,
                     &provider,
                     self.forge.as_ref(),
-                )?;
+                ) {
+                    if matches!(err, KataError::Storage(_)) {
+                        return Err(err);
+                    }
+                    self.dispatcher.settle_ambiguous_workspace_effects(
+                        self.execution_id,
+                        Some(&provider),
+                        &err,
+                    )?;
+                }
                 Ok(CapsuleProfileRoute::Resolved)
             }
             // A re-presented live attempt is the sweep's own question — drive
             // it now (the claim just proved the attempt exists `pending` or
             // parked).
             WorkspaceEffectClaimOutcome::AlreadyLive { state, .. } if state == "pending" => {
-                self.dispatcher.drive_pending_workspace_effects(
+                if let Err(err) = self.dispatcher.drive_pending_workspace_effects(
                     self.execution_id,
                     Some(&provider),
                     self.forge.as_ref(),
-                )?;
+                ) {
+                    if matches!(err, KataError::Storage(_)) {
+                        return Err(err);
+                    }
+                    self.dispatcher.settle_ambiguous_workspace_effects(
+                        self.execution_id,
+                        Some(&provider),
+                        &err,
+                    )?;
+                }
                 Ok(CapsuleProfileRoute::Resolved)
             }
             WorkspaceEffectClaimOutcome::AlreadyLive { .. }
@@ -278,11 +296,20 @@ impl WorkflowRunner {
         if !self.execution_program.summary.worktree_isolated {
             return Ok(());
         }
-        self.dispatcher.drive_pending_workspace_effects(
+        if let Err(err) = self.dispatcher.drive_pending_workspace_effects(
             self.execution_id,
             self.workspace_provider.as_ref(),
             self.forge.as_ref(),
-        )?;
+        ) {
+            if matches!(err, KataError::Storage(_)) {
+                return Err(err);
+            }
+            self.dispatcher.settle_ambiguous_workspace_effects(
+                self.execution_id,
+                self.workspace_provider.as_ref(),
+                &err,
+            )?;
+        }
         Ok(())
     }
 }

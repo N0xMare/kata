@@ -2378,8 +2378,15 @@ impl WorkflowExecutor {
     }
 
     /// Whether `lifecycle` is a CANCEL LATCH (`terminalizing`, outcome `cancelled`) whose
-    /// authority chain still holds a non-terminal attempt — the one `terminalizing` shape
-    /// recovery RESUMES rather than repairs (see `resume_in_flight_runs`' barrier 1).
+    /// authority chain still holds a non-terminal **worker** (or corrupt) attempt — the
+    /// one `terminalizing` shape recovery RESUMES rather than repairs (see
+    /// `resume_in_flight_runs`' barrier 1).
+    ///
+    /// Abandoned main-owned `WorkApply`, `WorkspaceEffect`, and `Expansion` attempts
+    /// without live worker authority do NOT route to `Resume` (whose `pending_work_applies`
+    /// and `pending_workspace_effects` ignore `terminalizing` rows): they route to
+    /// `RepairTerminalizing`, where `reconcile_abandoned_main_work_for_terminalizing`
+    /// classifies or cancels them cleanly before closeout parking.
     fn is_cancel_latched_with_live_work(
         &self,
         execution_id: Ulid,
@@ -2390,8 +2397,8 @@ impl WorkflowExecutor {
         {
             return Ok(false);
         }
-        chain_terminal_witness(&self.dispatcher, execution_id)
-            .map(|witness| matches!(witness, ChainTerminalWitness::NonTerminal { .. }))
+        self.dispatcher
+            .has_non_terminal_worker_or_corrupt_attempt(execution_id)
             .map_err(|error| {
                 ExecutorError::DurabilityFailed(format!(
                     "read the authority chain of cancel-latched execution {execution_id}: {error}"
@@ -3349,89 +3356,9 @@ impl WorkflowExecutor {
                 ))
             })?;
 
-        // Lifecycle and assignment state currently live in separate durable
-        // stores, so this is deliberately a read-side recovery invariant, not
-        // a cross-store atomicity claim. The startup fence rejects worker
-        // authority frames and dispatch/sweeps while this indexed
-        // O(assignments-for-execution) check and closeout run. A terminal
-        // lifecycle may not become authoritative while any stage still has
-        // non-terminal assignment authority: that contradiction must retain
-        // Terminalizing and force a clean restart/repair instead of opening
-        // readiness with two incompatible answers.
-        // The non-terminal witness comes from the AUTHORITY chain,
-        // whose `ChainStageState::is_terminal` delegates to the SAME
-        // `ATTEMPT_TERMINAL_STATES` the chain's terminal latch reads — one
-        // classification of "finished", not a second one.
-        //
-        // The per-ROW polarity is right — an absent STATE is not terminal — but it
-        // says nothing about the empty SET: `.find(|s| !s.is_terminal())` over NO
-        // rows answers `None`, so a chain that holds no stage for the execution
-        // would silently satisfy the very contradiction check that exists to catch
-        // it. Hence
-        // [`ChainTerminalWitness`], whose third answer keeps "I cannot witness"
-        // apart from "there is nothing to witness".
-        match chain_terminal_witness(&self.dispatcher, execution_id).map_err(|error| {
-            ExecutorError::DurabilityFailed(format!(
-                "read the authority chain's stage history for Terminalizing execution {execution_id}: {error}"
-            ))
-        })? {
-            ChainTerminalWitness::AllTerminal => {}
-            ChainTerminalWitness::NonTerminal {
-                assignment_id,
-                state,
-            } => {
-                return Err(ExecutorError::DurabilityFailed(format!(
-                    "Terminalizing execution {execution_id} cannot finish {outcome:?} closeout while assignment {assignment_id} remains non-terminal ({state:?})"
-                )));
-            }
-            // The EXEMPTION is the repair below, not a judgement that an empty
-            // chain is safe. `outcome == Failed` is the one closeout that CREATES
-            // the missing witness: `persist_workflow_level_failure_for_program`
-            // runs a few lines down whenever the chain holds no real failure, and
-            // it admits a `__workflow__` stage on this exact plane. That is the
-            // reachable pre-dispatch class — `terminalize_submit_setup_failure`
-            // and both background closeouts latch terminal intent BEFORE they
-            // persist the sentinel, so a crash in that window leaves precisely
-            // Terminalizing + Failed + no chain stage, and
-            // `direct_agent_terminalizing_recovery_repairs_evidence_without_provider_recall`
-            // pins that boot must repair it rather than refuse it.
-            //
-            // `Cancelled` is the second admitted outcome, and it needs no repair. What
-            // this arm admits is any `Cancelled` intent; the reason match below then
-            // narrows it to EXACTLY reason code `cancelled` with the `park_failed`
-            // disposition — every other code is refused there ("asks no worker to
-            // stop"). The one producer of that shape with no history is a CANCEL LATCH
-            // (`OperationalDb::latch_execution_cancel`) on an execution — a ROOT an
-            // operator cancelled, or a CHILD its parent's cancel or outcome reached —
-            // that had claimed nothing yet; a runner latches `cancelled` only off a
-            // cancelled stage, which is history. The latch refuses every later claim
-            // (`CLAIM_AFTER_TERMINAL_INTENT`), so the empty chain is the whole truth:
-            // nothing ran, and nothing will. (A hand-corrupted chain of the same shape is
-            // admitted too, as it is for `Failed`.)
-            //
-            // No other outcome is admitted, and `Completed` additionally cannot
-            // be honest here: every program compiles with at least a root stage
-            // and every stage settles through a chain writer — so a Completed intent whose
-            // chain holds nothing is an execution whose stages live somewhere this
-            // process cannot see. Opening readiness on that absence is the "two
-            // incompatible answers" this block forbids.
-            ChainTerminalWitness::NoHistory => {
-                if !matches!(
-                    outcome,
-                    ExecutionLifecycleState::Failed | ExecutionLifecycleState::Cancelled
-                ) {
-                    return Err(ExecutorError::DurabilityFailed(format!(
-                        "Terminalizing execution {execution_id} cannot finish {outcome:?} closeout: \
-                         the authority chain holds NO stage for it, so no plane witnesses that its \
-                         stages reached a terminal state; an absent stage history is not a terminal \
-                         one. Repair the execution's attempt chain (or roll the data dir back to a \
-                         verified recovery generation) and start the main again; no lifecycle outcome \
-                         was inferred"
-                    )));
-                }
-            }
-        }
-
+        // Validate outcome, reason code, and cleanup disposition BEFORE
+        // reconciling any abandoned main-owned attempts, so undeclared or
+        // unsupported closeout intents refuse without mutating anything.
         let setup_failure = match (outcome, reason.code.as_str()) {
             (
                 ExecutionLifecycleState::Completed,
@@ -3524,6 +3451,89 @@ impl WorkflowExecutor {
             | ExecutionLifecycleState::Running
             | ExecutionLifecycleState::Terminalizing => false,
         };
+
+        // Reconcile abandoned main-owned `WorkApply`, `WorkspaceEffect`, and
+        // `Expansion` attempts BEFORE `chain_terminal_witness` and closeout
+        // parking — strictly when NO non-terminal worker (or corrupt) attempt
+        // remains on the execution. A live worker capsule attempt is NEVER
+        // masked: `has_non_terminal_worker_or_corrupt_attempt` leaves it alone
+        // and `chain_terminal_witness` below fails closed as always.
+        if closes_out_a_run_that_started
+            && !setup_failure
+            && !self
+                .dispatcher
+                .has_non_terminal_worker_or_corrupt_attempt(execution_id)
+                .map_err(|error| {
+                    ExecutorError::DurabilityFailed(format!(
+                        "read worker attempt authority for Terminalizing execution {execution_id}: {error}"
+                    ))
+                })?
+        {
+            self.dispatcher
+                .reconcile_abandoned_main_work_for_terminalizing(
+                    execution_id,
+                    execution_program,
+                    self.workspace_provider.as_ref(),
+                    self.cache_store.as_ref().map(|store| store.cas()),
+                )
+                .map_err(|error| {
+                    ExecutorError::DurabilityFailed(format!(
+                        "reconcile abandoned main attempts for Terminalizing execution {execution_id}: {error}"
+                    ))
+                })?;
+        }
+
+        // Lifecycle and assignment state currently live in separate durable
+        // stores, so this is deliberately a read-side recovery invariant, not
+        // a cross-store atomicity claim. The startup fence rejects worker
+        // authority frames and dispatch/sweeps while this indexed
+        // O(assignments-for-execution) check and closeout run. A terminal
+        // lifecycle may not become authoritative while any stage still has
+        // non-terminal assignment authority: that contradiction must retain
+        // Terminalizing and force a clean restart/repair instead of opening
+        // readiness with two incompatible answers.
+        // The non-terminal witness comes from the AUTHORITY chain,
+        // whose `ChainStageState::is_terminal` delegates to the SAME
+        // `ATTEMPT_TERMINAL_STATES` the chain's terminal latch reads — one
+        // classification of "finished", not a second one.
+        //
+        // The per-ROW polarity is right — an absent STATE is not terminal — but it
+        // says nothing about the empty SET: `.find(|s| !s.is_terminal())` over NO
+        // rows answers `None`, so a chain that holds no stage for the execution
+        // would silently satisfy the very contradiction check that exists to catch
+        // it. Hence
+        // [`ChainTerminalWitness`], whose third answer keeps "I cannot witness"
+        // apart from "there is nothing to witness".
+        match chain_terminal_witness(&self.dispatcher, execution_id).map_err(|error| {
+            ExecutorError::DurabilityFailed(format!(
+                "read the authority chain's stage history for Terminalizing execution {execution_id}: {error}"
+            ))
+        })? {
+            ChainTerminalWitness::AllTerminal => {}
+            ChainTerminalWitness::NonTerminal {
+                assignment_id,
+                state,
+            } => {
+                return Err(ExecutorError::DurabilityFailed(format!(
+                    "Terminalizing execution {execution_id} cannot finish {outcome:?} closeout while assignment {assignment_id} remains non-terminal ({state:?})"
+                )));
+            }
+            ChainTerminalWitness::NoHistory => {
+                if !matches!(
+                    outcome,
+                    ExecutionLifecycleState::Failed | ExecutionLifecycleState::Cancelled
+                ) {
+                    return Err(ExecutorError::DurabilityFailed(format!(
+                        "Terminalizing execution {execution_id} cannot finish {outcome:?} closeout: \
+                         the authority chain holds NO stage for it, so no plane witnesses that its \
+                         stages reached a terminal state; an absent stage history is not a terminal \
+                         one. Repair the execution's attempt chain (or roll the data dir back to a \
+                         verified recovery generation) and start the main again; no lifecycle outcome \
+                         was inferred"
+                    )));
+                }
+            }
+        }
         if closes_out_a_run_that_started {
             // The SENTINEL repair stays `Failed`-only, and that is not an
             // oversight: `execution_has_real_stage_that_ended_without_completing`
@@ -3608,20 +3618,52 @@ impl WorkflowExecutor {
                         None
                     } else {
                         let ref_name = parked_ref_name_for_label(execution_id, None);
-                        Some(
-                            provider
-                                .lookup_parked_workspace(&key, &ref_name)
+                        if let Some(candidate) = provider
+                            .lookup_parked_workspace(&key, &ref_name)
+                            .map_err(|error| {
+                            ExecutorError::worktree(
+                                WorktreeFailure::Internal,
+                                format!(
+                                    "inspect parked Terminalizing candidate for execution \
+                                         {execution_id}: {error}"
+                                ),
+                            )
+                        })? {
+                            Some(candidate)
+                        } else {
+                            // A completed `promote` (or `park`) effect already
+                            // tore down the execution workspace before a later
+                            // stage (e.g. `forge_export`) failed.
+                            let torn_down = self
+                                .dispatcher
+                                .workspace_teardown(execution_id, provider)
                                 .map_err(|error| {
-                                    ExecutorError::worktree(WorktreeFailure::Internal, format!(
-                                        "inspect parked Terminalizing candidate for execution {execution_id}: {error}"
-                                    ))
-                                })?
-                                .ok_or_else(|| {
-                                    ExecutorError::worktree(WorktreeFailure::Internal, format!(
-                                        "failed Terminalizing isolated execution {execution_id} has neither a live nor deterministic parked candidate"
-                                    ))
-                                })?,
-                        )
+                                    ExecutorError::worktree(
+                                        WorktreeFailure::Internal,
+                                        format!(
+                                            "inspect workspace teardown for Terminalizing \
+                                             execution {execution_id}: {error}"
+                                        ),
+                                    )
+                                })?;
+                            if matches!(
+                                torn_down,
+                                Some(
+                                    kata_workflow::dispatcher::WorkspaceTeardown::Completed { .. }
+                                )
+                            ) {
+                                None
+                            } else {
+                                return Err(ExecutorError::worktree(
+                                    WorktreeFailure::Internal,
+                                    format!(
+                                        "failed Terminalizing isolated execution \
+                                         {execution_id} has neither a live nor deterministic \
+                                         parked candidate"
+                                    ),
+                                ));
+                            }
+                        }
                     };
                     if let Some(candidate) = candidate {
                         persist_parked_candidate_evidence(
@@ -4181,6 +4223,28 @@ impl WorkflowExecutor {
                 if failure_outcome_is_durable
                     && let Some(provider) = workspace_provider_for_task.as_ref()
                 {
+                    let cas_store = executor
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .and_then(|exec| exec.cache_store.clone());
+                    if let Err(reconcile_err) = dispatcher
+                        .reconcile_abandoned_main_work_for_terminalizing(
+                            execution_id,
+                            &execution_program_for_memory,
+                            Some(provider),
+                            cas_store.as_ref().map(|store| store.cas()),
+                        )
+                    {
+                        terminal_failures.push(format!(
+                            "abandoned main work reconciliation: {reconcile_err}"
+                        ));
+                        warn!(
+                            run_id = %bg_id,
+                            error = %reconcile_err,
+                            "resumed workflow failed to reconcile abandoned main attempts; \
+                             preserving Terminalizing lifecycle for restart recovery"
+                        );
+                    }
                     let key = ExecutionWorkspaceKey::execution(execution_id);
                     match provider.lookup_workspace(&key) {
                         Ok(Some(_)) => match Self::park_candidate_at_closeout(
@@ -4861,6 +4925,28 @@ impl WorkflowExecutor {
                 if failure_outcome_is_durable
                     && let Some(provider) = workspace_provider_for_task.as_ref()
                 {
+                    let cas_store = executor
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .and_then(|exec| exec.cache_store.clone());
+                    if let Err(reconcile_err) = dispatcher
+                        .reconcile_abandoned_main_work_for_terminalizing(
+                            execution_id,
+                            &execution_program_for_memory,
+                            Some(provider),
+                            cas_store.as_ref().map(|store| store.cas()),
+                        )
+                    {
+                        terminal_failures.push(format!(
+                            "abandoned main work reconciliation: {reconcile_err}"
+                        ));
+                        warn!(
+                            run_id = %bg_id,
+                            error = %reconcile_err,
+                            "failed to reconcile abandoned main attempts; preserving \
+                             Terminalizing lifecycle for restart recovery"
+                        );
+                    }
                     let key = ExecutionWorkspaceKey::execution(execution_id);
                     let workspace_exists = match provider.lookup_workspace(&key) {
                         Ok(Some(_)) => true,
@@ -6828,6 +6914,14 @@ impl WorkflowExecutor {
             outcome.main_side_settled += self.settle_parked_capsule_gates(execution, &reason)?;
             outcome.main_side_settled +=
                 self.settle_parked_workspace_effect_gates(execution, &reason)?;
+            outcome.main_side_settled += self
+                .dispatcher
+                .cancel_parked_expansion_gates(execution, &reason)
+                .map_err(|error| {
+                    ExecutorError::DurabilityFailed(format!(
+                        "settle parked expansion gates for execution {execution}: {error}"
+                    ))
+                })?;
             outcome.assignments_asked_to_stop += self
                 .ask_live_worker_attempts_to_stop(execution, &reason)
                 .await?;

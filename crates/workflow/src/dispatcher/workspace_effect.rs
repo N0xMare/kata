@@ -33,7 +33,8 @@
 use std::sync::Arc;
 
 use kata_core::operational::{
-    HeadCommitAdvance, MainResolution, PendingWorkspaceEffect, WorkspaceEffectSpec,
+    AttemptLifecycle, HeadCommitAdvance, MainResolution, MainResolvePremise,
+    PendingWorkspaceEffect, WorkspaceEffectSpec,
 };
 use kata_effects_contract::WorkspaceEffectClass;
 use kata_effects_contract::{
@@ -829,8 +830,6 @@ impl Dispatcher {
                 forge_export::ObserverAsk::Scheduled,
             );
         }
-        let lifecycle = self.execution_lifecycle();
-        let db = lifecycle.db();
         let key = ExecutionWorkspaceKey::execution(execution_id);
         let handle = match provider.lookup_workspace(&key) {
             Ok(handle) => handle,
@@ -870,16 +869,36 @@ impl Dispatcher {
                     forge,
                 )
             }
+            other => self.resolve_classified_workspace_effect(
+                execution_id,
+                attempt,
+                provider,
+                handle.as_ref(),
+                other,
+            ),
+        }
+    }
+
+    /// Resolve a `pending` `workspace_effect` attempt whose repository
+    /// classification returned a concrete non-`NotPerformed` outcome.
+    fn resolve_classified_workspace_effect(
+        &self,
+        execution_id: Ulid,
+        attempt: &PendingWorkspaceEffect,
+        provider: &Arc<dyn ExecutionWorkspaceProvider>,
+        handle: Option<&ExecutionWorkspaceHandle>,
+        class: WorkspaceEffectClass,
+    ) -> KataResult<()> {
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let key = ExecutionWorkspaceKey::execution(execution_id);
+        match class {
+            WorkspaceEffectClass::NotPerformed => Ok(()),
             WorkspaceEffectClass::Committed {
                 commit_sha,
                 new_wc_commit_id,
             } => {
-                // The finalize landed; the `exec-<id>` bookmark is the
-                // second publish — ensure it (the crash window between
-                // them is exactly this leg's), then resolve with the
-                // head-row candidate advance. The run goes on in this
-                // workspace, so its working copy is converged first.
-                Self::repair_live_workspace(provider, handle.as_ref())?;
+                Self::repair_live_workspace(provider, handle)?;
                 provider.ensure_workspace_ref(
                     &key,
                     &format!("exec-{execution_id}"),
@@ -984,6 +1003,199 @@ impl Dispatcher {
                 Ok(())
             }
         }
+    }
+
+    /// Classify-only settlement for a `pending` `workspace_effect` attempt on a
+    /// live execution after `perform_workspace_effect` or
+    /// `drive_pending_workspace_effects` surfaced an ambiguous non-`Storage`
+    /// error (e.g. `kata-effects` socket timeout or `OutcomeUnknown`).
+    ///
+    /// Never re-performs on `NotPerformed` — settles `failed` under
+    /// [`WORKSPACE_EFFECT_UNCLASSIFIED`] so the runner folds a terminal attempt
+    /// instead of exiting into `Terminalizing` with a `pending` effect.
+    pub(crate) fn settle_ambiguous_workspace_effects(
+        &self,
+        execution_id: Ulid,
+        provider: Option<&Arc<dyn ExecutionWorkspaceProvider>>,
+        original_error: &KataError,
+    ) -> KataResult<()> {
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let pending = db.pending_workspace_effects(execution_id)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for attempt in &pending {
+            if attempt.spec.op == WorkspaceEffectOp::ForgeExport {
+                // Use `resolve_main_attempt` so any open `forge_intents` row
+                // survives as evidence of what may have been issued (ADR 0002/0003).
+                let reason = format!(
+                    "{WORKSPACE_EFFECT_UNCLASSIFIED}: forge_export attempt {} failed ambiguously \
+                     ({original_error}); recorded failed without re-issue",
+                    attempt.attempt_id
+                );
+                db.resolve_main_attempt(
+                    attempt.attempt_id,
+                    MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                    &MainResolution::Fail {
+                        reason: reason.as_str(),
+                        terminal_charge: None,
+                    },
+                )?;
+                continue;
+            }
+            let Some(provider) = provider else {
+                self.resolve_unclassified_effect(attempt, original_error)?;
+                continue;
+            };
+            let key = ExecutionWorkspaceKey::execution(execution_id);
+            let Ok(handle) = provider.lookup_workspace(&key) else {
+                self.resolve_unclassified_effect(attempt, original_error)?;
+                continue;
+            };
+            let landing_branch = if attempt.spec.op == WorkspaceEffectOp::Promote {
+                self.frozen_landing_branch(execution_id)?
+            } else {
+                None
+            };
+            let Ok(class) = provider.classify_workspace_effect(
+                &key,
+                handle.as_ref(),
+                attempt.spec.op,
+                &attempt.spec.candidate_commit,
+                &attempt.spec.delivered_commit,
+                landing_branch.as_deref(),
+            ) else {
+                self.resolve_unclassified_effect(attempt, original_error)?;
+                continue;
+            };
+            match class {
+                WorkspaceEffectClass::NotPerformed => {
+                    self.resolve_unclassified_effect(attempt, original_error)?;
+                }
+                other => {
+                    if let Err(err) = self.resolve_classified_workspace_effect(
+                        execution_id,
+                        attempt,
+                        provider,
+                        handle.as_ref(),
+                        other,
+                    ) {
+                        if matches!(err, KataError::Storage(_)) {
+                            return Err(err);
+                        }
+                        self.resolve_unclassified_effect(attempt, &err)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile abandoned `pending` / `awaiting_approval` `workspace_effect`
+    /// attempts on a `terminalizing` execution during boot recovery or closeout.
+    ///
+    /// Strictly classify-only: NEVER performs an unperformed effect on a
+    /// `terminalizing` execution, and uses `resolve_main_attempt` for
+    /// `ForgeExport` so any open `forge_intents` row stays intact per ADR 0002/0003.
+    pub(crate) fn reconcile_terminalizing_workspace_effects(
+        &self,
+        execution_id: Ulid,
+        provider: Option<&Arc<dyn ExecutionWorkspaceProvider>>,
+    ) -> KataResult<usize> {
+        let lifecycle = self.execution_lifecycle();
+        let db = lifecycle.db();
+        let abandoned = db.abandoned_workspace_effects_for_terminalizing(execution_id)?;
+        if abandoned.is_empty() {
+            return Ok(0);
+        }
+        let mut settled = 0;
+        for (attempt, state) in abandoned {
+            if state == AttemptLifecycle::AwaitingApproval {
+                db.resolve_workspace_effect_attempt_parked(
+                    attempt.attempt_id,
+                    &MainResolution::Cancel {
+                        reason: "the execution latched terminal intent while this workspace_effect \
+                                 was awaiting approval — proven not performed",
+                        terminal_charge: None,
+                    },
+                )?;
+                settled += 1;
+                continue;
+            }
+            if attempt.spec.op == WorkspaceEffectOp::ForgeExport {
+                // Preserve any open `forge_intents` row as durable evidence.
+                db.resolve_main_attempt(
+                    attempt.attempt_id,
+                    MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                    &MainResolution::Cancel {
+                        reason: "the execution latched terminal intent while this forge_export \
+                                 was pending; any open forge intent remains recorded for audit",
+                        terminal_charge: None,
+                    },
+                )?;
+                settled += 1;
+                continue;
+            }
+            let Some(provider) = provider else {
+                return Err(KataError::Internal(format!(
+                    "terminalizing execution {execution_id} holds pending workspace_effect \
+                     attempt {} but no workspace provider is configured",
+                    attempt.attempt_id
+                )));
+            };
+            let key = ExecutionWorkspaceKey::execution(execution_id);
+            let handle = provider.lookup_workspace(&key)?;
+            let landing_branch = if attempt.spec.op == WorkspaceEffectOp::Promote {
+                self.frozen_landing_branch(execution_id)?
+            } else {
+                None
+            };
+            let class = match provider.classify_workspace_effect(
+                &key,
+                handle.as_ref(),
+                attempt.spec.op,
+                &attempt.spec.candidate_commit,
+                &attempt.spec.delivered_commit,
+                landing_branch.as_deref(),
+            ) {
+                Ok(class) => class,
+                Err(err)
+                    if matches!(err, KataError::Validation(_))
+                        || err.to_string().contains("repository_torn") =>
+                {
+                    self.resolve_unclassified_effect(&attempt, &err)?;
+                    settled += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match class {
+                WorkspaceEffectClass::NotPerformed => {
+                    db.resolve_main_attempt(
+                        attempt.attempt_id,
+                        MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+                        &MainResolution::Cancel {
+                            reason: "the execution latched terminal intent while this \
+                                     workspace_effect was pending and repository facts showed \
+                                     it was not performed",
+                            terminal_charge: None,
+                        },
+                    )?;
+                }
+                other => {
+                    self.resolve_classified_workspace_effect(
+                        execution_id,
+                        &attempt,
+                        provider,
+                        handle.as_ref(),
+                        other,
+                    )?;
+                }
+            }
+            settled += 1;
+        }
+        Ok(settled)
     }
 
     /// CANCEL an execution's parked `workspace_effect` gates — the
