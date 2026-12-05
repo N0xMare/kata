@@ -2072,6 +2072,17 @@ impl WorkflowExecutor {
         self.dispatcher.ledger().subscribe_progress()
     }
 
+    /// The bounded in-memory progress ring of `attempt_id`, when a progress
+    /// frame for it arrived since this process started and it is not yet
+    /// terminal. Observational only — see [`kata_core::LiveProgressSnapshot`].
+    #[must_use]
+    pub fn live_progress_for_attempt(
+        &self,
+        attempt_id: Ulid,
+    ) -> Option<kata_core::LiveProgressSnapshot> {
+        self.dispatcher.ledger().live_progress_snapshot(attempt_id)
+    }
+
     /// Read-only live worker inventory for the REST, SDK and CLI
     /// surfaces. The snapshot comes directly from the supervisor registry and
     /// does not include subordinate workers that have not connected.

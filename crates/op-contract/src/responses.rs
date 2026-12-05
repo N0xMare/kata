@@ -210,6 +210,97 @@ pub struct ObserveResponse {
     /// a capsule is declared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capsule_networks: Vec<StageCapsuleNetwork>,
+    /// One row per stage, ordered by stage id (the compiled program keeps no
+    /// declaration order), each declared stage followed by the runtime child
+    /// stages (`<base>#child-…`) run under it; a child whose base is no
+    /// declared stage comes last. Each row reports the stage's latest attempt.
+    /// Populated even under `compact = true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageSummary>,
+    /// The ref the execution's candidate commit is parked under, once parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_ref: Option<String>,
+    /// The execution's candidate commit: the parked candidate when parked,
+    /// else the root work tree's candidate (or committed) commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_commit: Option<String>,
+    /// Paths the candidate commit changes against the execution's base commit,
+    /// capped. Computed only once the execution is terminal, paused or awaiting
+    /// approval — empty while it is actively running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    /// Bounded in-memory progress of the attempt currently in flight. Absent
+    /// once terminal, when the stage's `progress_visibility` is `off`, or when
+    /// no progress frame has arrived since this node started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<LiveStageProgress>,
+    /// A deterministic compact fingerprint over `(status, paused,
+    /// pending_approvals, stages:(id, status, iteration))`: equal across two
+    /// observes exactly when none of those moved, so a polling caller compares
+    /// it rather than diffing the whole response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_cursor: Option<String>,
+}
+
+/// Token counts and cost one stage's latest attempt reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageTokenUsage {
+    /// Input tokens.
+    pub input: u64,
+    /// Output tokens.
+    pub output: u64,
+    /// Prompt-cache read tokens.
+    pub cache_read: u64,
+    /// Prompt-cache write tokens.
+    pub cache_write: u64,
+    /// Cost in micro-USD, when a price was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+    /// `"authoritative" | "estimated" | "unavailable"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_quality: Option<String>,
+}
+
+/// One stage's row in [`ObserveResponse::stages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StageSummary {
+    /// Stage id.
+    pub id: String,
+    /// `"pending" | "running" | "awaiting_approval" | "completed" | "failed" |
+    /// "cancelled" | "skipped"`.
+    pub status: String,
+    /// Loop iteration of the latest attempt (0 outside every loop).
+    pub iteration: u32,
+    /// Milliseconds from the latest attempt's start (or dispatch) to its finish
+    /// (or now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// `exit_code` read off the latest attempt's accepted output, never
+    /// inferred from failure prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Token usage of the latest attempt, from its accepted output or, for a
+    /// failed/cancelled stage that billed, its terminal charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<StageTokenUsage>,
+}
+
+/// Bounded in-memory progress of the attempt currently in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveStageProgress {
+    /// Stage id the attempt runs.
+    pub stage_id: String,
+    /// The attempt's id.
+    pub attempt_id: String,
+    /// Highest progress byte offset seen.
+    pub byte_offset: u64,
+    /// Bytes the worker reported dropping.
+    pub dropped: u64,
+    /// Milliseconds since the latest progress frame.
+    pub last_event_age_ms: u64,
+    /// The most recent non-empty previews, oldest first (each bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_previews: Vec<String>,
 }
 
 /// Response for `Operation::Pause`.

@@ -40,9 +40,14 @@ pub use kata_types::ledger::{
 };
 
 mod invocation;
+mod live_progress;
 mod replay;
 
 pub use invocation::{agent_invocation_graph_from_records, invocation_status_for};
+pub use live_progress::{
+    LIVE_PROGRESS_PREVIEW_MAX_BYTES, LIVE_PROGRESS_RING_CAPACITY, LiveProgressSnapshot,
+    MAX_TRACKED_PROGRESS_ATTEMPTS,
+};
 
 /// The reliable ledger-event stream `subscribe_ledger_reliable` hands the
 /// SSE/replay drive: `(monotonic_seq, event)` pairs so a subscriber dedupes
@@ -132,6 +137,13 @@ pub struct InFlightLedger {
     /// for `LedgerEvent`s but is welcome to drop progress frames
     /// silently. Subscribers call [`InFlightLedger::subscribe_progress`].
     progress: broadcast::Sender<ProgressEvent>,
+    /// The bounded per-attempt progress ring keyed by attempt id
+    /// (`ProgressEvent::assignment_id`) — see [`live_progress`]. Observational
+    /// only: `observe` reads it, nothing durable does.
+    live_progress: Arc<DashMap<Ulid, live_progress::AttemptProgressBuffer>>,
+    /// Serialises admitting a NEW attempt into [`Self::live_progress`], so the
+    /// tracked-attempt cap is hard under concurrent emitters.
+    live_progress_admission: Arc<parking_lot::Mutex<()>>,
     /// The sole delivery allocator/projector. The workflow-owned global producer
     /// supplies immutable frames; no mirror mutation appends to this store.
     delivery: Arc<DeliveryProjector>,
@@ -172,6 +184,8 @@ impl InFlightLedger {
             #[cfg(any(test, feature = "test-support"))]
             after_append_hook: None,
             progress,
+            live_progress: Arc::new(DashMap::new()),
+            live_progress_admission: Arc::new(parking_lot::Mutex::new(())),
             delivery: Arc::new(
                 DeliveryProjector::open(event_log_for_delivery)
                     .expect("in-memory DeliveryProjector is infallible"),
@@ -231,6 +245,8 @@ impl InFlightLedger {
             #[cfg(any(test, feature = "test-support"))]
             after_append_hook: None,
             progress,
+            live_progress: Arc::new(DashMap::new()),
+            live_progress_admission: Arc::new(parking_lot::Mutex::new(())),
             delivery,
         }))
     }
@@ -264,6 +280,7 @@ impl InFlightLedger {
         // without a per-assignment cursor, so the counter is updated
         // by the reactor instead. Keep this comment as a contract
         // pointer.
+        self.record_live_progress(&event);
         let _ = self.progress.send(event);
     }
 }

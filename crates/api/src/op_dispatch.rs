@@ -26,7 +26,7 @@
 //! |-----------|-----------------|-------|
 //! | `Check`   | [`WorkflowExecutor::compile_ref_artifact`] | compile + verify a single named workflow into a [`kata_op_contract::responses::CheckResponse`]; `all == true` is a workstation-local operation and returns a usage error on the engine face. |
 //! | `Run`     | [`WorkflowExecutor::compile_ref_execution_program`] (library ref) or [`crate::executor::compile_inline_starlark_execution_program`] (inline `.star` body) + [`WorkflowExecutor::submit_execution_program`] | submit a compiled program; returns the new execution id + status. A run carries exactly one source (ref XOR inline body); a bad inline body returns structured compile diagnostics as a `usage` error. `wait` is honored HERE, bounded by `wait_timeout_secs` (default [`kata_op_contract::requests::DEFAULT_RUN_WAIT_SECS`], ceiling [`kata_op_contract::requests::MAX_RUN_WAIT_SECS`]); an expired bound is a SUCCESS carrying `wait_timed_out: true`, never an error. |
-//! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, and terminal detail. |
+//! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, terminal detail, per-stage summaries in stage-id order with runtime children after their base (always, even `compact`), the candidate commit / parked ref / changed files (diffed only once terminal, paused or awaiting approval), the in-flight attempt's bounded in-memory progress, and a `state_cursor` fingerprint. |
 //! | `List`    | [`WorkflowExecutor::list_executions`] | enumerate recent executions (id, status, workflow name, started) so a caller that lost an `execution_id` can recover it. |
 //! | `Approve` | [`WorkflowExecutor::approve`] | resolves the parked assignment for the execution first. |
 //! | `Reject`  | [`WorkflowExecutor::reject`] | as approve, then records a rejection reason. |
@@ -47,9 +47,9 @@ use kata_op_contract::requests::{
 use kata_op_contract::responses::{
     ApproveResponse, CancelResponse, CheckDiagnostic, CheckResponse, ClusterStatusResponse,
     DEFAULT_LIST_LIMIT, DischargeStopResponse, ExecutionSummary, ForgeReconcileResponse,
-    ListResponse, ObserveResponse, PauseResponse, PromoteResponse, ReconciledForgeExport,
-    ReconciledForgeIntent, RejectResponse, ResumeResponse, RunResponse, StageCapsuleNetwork,
-    StageOutputResponse, WorkerBrief,
+    ListResponse, LiveStageProgress, ObserveResponse, PauseResponse, PromoteResponse,
+    ReconciledForgeExport, ReconciledForgeIntent, RejectResponse, ResumeResponse, RunResponse,
+    StageCapsuleNetwork, StageOutputResponse, StageSummary, StageTokenUsage, WorkerBrief,
 };
 use kata_op_contract::{OpEnvelope, OpError, Operation};
 use kata_program::execution_program::{
@@ -121,7 +121,7 @@ async fn invoke_operation_as(
         )),
         Operation::Check => check(engine, arguments),
         Operation::Run => run(engine, arguments).await,
-        Operation::Observe => observe(engine, arguments),
+        Operation::Observe => observe(engine, arguments).await,
         Operation::List => list(engine, arguments),
         Operation::Pause => pause(engine, arguments),
         Operation::Resume => resume(engine, arguments),
@@ -474,7 +474,7 @@ fn compile_run_program(
     }
 }
 
-fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+async fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
     let req: ObserveRequest = deserialize(arguments)?;
     // Match the REST `GET /executions/{id}` semantics: a malformed or unknown id
     // is a not-found, not a usage error.
@@ -507,13 +507,415 @@ fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, Op
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let db = engine.execution_lifecycle().db();
+    let terminal_charges = db
+        .terminal_stage_charges(req_id)
+        .map_err(|error| OpError::engine(format!("read terminal charges for {req_id}: {error}")))?;
+    let head = db
+        .execution_work_tree_head(req_id)
+        .map_err(|error| OpError::engine(format!("read work tree head for {req_id}: {error}")))?;
+    let now_ms = unix_now_ms();
+    let stages = stage_summaries(StageSummaryInputs {
+        record: &record,
+        program: &program,
+        attempts: &attempts,
+        iterations: &iterations,
+        pending_approvals: &pending_approvals,
+        terminal_charges: &terminal_charges,
+        now_ms,
+    });
+    let (base_commit, candidate_commit) = resolve_candidate_commits(&record, head.as_ref());
+    let changed_files = observe_changed_files(
+        engine,
+        &record,
+        head.as_ref(),
+        &pending_approvals,
+        base_commit.as_deref(),
+        candidate_commit.as_deref(),
+    )
+    .await;
+    let live_progress = observe_live_progress(engine, &record, &program, &attempts, now_ms);
+    let enrichment = ObserveEnrichment {
+        stages,
+        parked_ref: record
+            .evidence
+            .parked_candidate
+            .as_ref()
+            .map(|parked| parked.parked_ref.clone()),
+        candidate_commit,
+        changed_files,
+        live_progress,
+    };
     to_value(observe_response(
         record,
         &attempts,
         &iterations,
         pending_approvals,
         req.compact,
+        enrichment,
     ))
+}
+
+/// Milliseconds since the unix epoch (0 before it).
+fn unix_now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+/// The observe fields read beside the execution record: per-stage rows, the
+/// candidate commit and its changed paths, and the in-flight attempt's progress.
+struct ObserveEnrichment {
+    stages: Vec<StageSummary>,
+    parked_ref: Option<String>,
+    candidate_commit: Option<String>,
+    changed_files: Vec<String>,
+    live_progress: Option<LiveStageProgress>,
+}
+
+/// The paths [`ObserveResponse::changed_files`] carries at most.
+const MAX_OBSERVE_CHANGED_FILES: usize = 200;
+
+/// What [`stage_summaries`] reads.
+struct StageSummaryInputs<'a> {
+    record: &'a ExecutionRecord,
+    program: &'a ExecutionProgram,
+    attempts: &'a [kata_core::operational::RecoveredAttempt],
+    iterations: &'a std::collections::BTreeMap<Ulid, u32>,
+    pending_approvals: &'a [String],
+    terminal_charges: &'a [(String, kata_types::metering::TerminalCharge)],
+    now_ms: u64,
+}
+
+/// Whether `stage_id` names a main-resolved synthetic attempt (a `/work`
+/// apply or a program-level operation) rather than a stage an operator authored
+/// or a runtime child of one.
+fn is_internal_stage_id(stage_id: &str) -> bool {
+    stage_id.starts_with(kata_types::execution_contract::WORK_APPLY_STAGE_ID_PREFIX)
+        || stage_id.starts_with("#op/")
+}
+
+/// One [`StageSummary`] per declared stage in stage-id order — the order of
+/// [`ExecutionProgram::stages`], a `BTreeMap`; the IR keeps no declaration
+/// order — each followed by the runtime child stages (`<base>#child-…`) its
+/// attempts ran under, themselves in stage-id order; a child whose base is no
+/// declared stage comes last.
+fn stage_summaries(inputs: StageSummaryInputs<'_>) -> Vec<StageSummary> {
+    use kata_types::execution_contract::CHILD_INVOCATION_MARKER;
+    use std::collections::BTreeMap;
+
+    let StageSummaryInputs {
+        record,
+        program,
+        attempts,
+        iterations,
+        pending_approvals,
+        terminal_charges,
+        now_ms,
+    } = inputs;
+    let mut attempts_by_stage: BTreeMap<&str, Vec<&kata_core::operational::RecoveredAttempt>> =
+        BTreeMap::new();
+    for attempt in attempts {
+        let stage_id = attempt.row.stage_id.as_str();
+        if is_internal_stage_id(stage_id) {
+            continue;
+        }
+        attempts_by_stage.entry(stage_id).or_default().push(attempt);
+    }
+    let nodes_by_attempt: BTreeMap<Ulid, &kata_types::ledger::AgentInvocationGraphNode> = record
+        .agent_invocation_graph
+        .as_ref()
+        .map(|graph| {
+            graph
+                .nodes
+                .iter()
+                .map(|node| (node.assignment_id, node))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The frames are in chain order: the last charge per stage is its latest.
+    let charge_by_stage: BTreeMap<&str, &kata_types::metering::TerminalCharge> = terminal_charges
+        .iter()
+        .map(|(stage, charge)| (stage.as_str(), charge))
+        .collect();
+
+    let mut order: Vec<&str> = Vec::with_capacity(program.stages.len());
+    for stage_id in program.stages.keys() {
+        let sid = stage_id.0.as_str();
+        order.push(sid);
+        let child_prefix = format!("{sid}{CHILD_INVOCATION_MARKER}");
+        order.extend(
+            attempts_by_stage
+                .keys()
+                .copied()
+                .filter(|runtime| runtime.starts_with(&child_prefix)),
+        );
+    }
+    let orphan_children: Vec<&str> = attempts_by_stage
+        .keys()
+        .copied()
+        .filter(|runtime| runtime.contains(CHILD_INVOCATION_MARKER) && !order.contains(runtime))
+        .collect();
+    order.extend(orphan_children);
+
+    order
+        .into_iter()
+        .map(|sid| {
+            let latest = attempts_by_stage
+                .get(sid)
+                .and_then(|stage_attempts| stage_attempts.last().copied());
+            let accepted_output = record.outputs.as_ref().and_then(|outputs| outputs.get(sid));
+            let status = if pending_approvals.iter().any(|stage| stage == sid) {
+                "awaiting_approval"
+            } else if let Some(attempt) = latest {
+                match attempt.state.as_deref() {
+                    Some("completed") => "completed",
+                    Some("failed" | "orphaned") => "failed",
+                    Some("cancelled") => "cancelled",
+                    Some("skipped") => "skipped",
+                    Some("awaiting_approval") => "awaiting_approval",
+                    Some(_) => "running",
+                    None => "pending",
+                }
+            } else if accepted_output.is_some() {
+                "completed"
+            } else {
+                "pending"
+            };
+            let iteration = latest
+                .and_then(|attempt| iterations.get(&attempt.row.attempt_id).copied())
+                .unwrap_or(OUTSIDE_EVERY_LOOP);
+            let elapsed_ms = latest.and_then(|attempt| {
+                let start = attempt
+                    .row
+                    .started_at_ms
+                    .or(attempt.row.dispatched_at_ms)
+                    .and_then(|ms| u64::try_from(ms).ok())?;
+                let end = attempt
+                    .row
+                    .finished_at_ms
+                    .and_then(|ms| u64::try_from(ms).ok())
+                    .unwrap_or(now_ms);
+                Some(end.saturating_sub(start))
+            });
+            // The latest attempt's ACCEPTED output: its own graph node's, else —
+            // once it (or, with no attempt, the stage) completed — the record's.
+            let output = latest
+                .and_then(|attempt| nodes_by_attempt.get(&attempt.row.attempt_id))
+                .and_then(|node| node.output.as_ref())
+                .or_else(|| (status == "completed").then_some(accepted_output).flatten());
+            let exit_code = output
+                .and_then(|output| output.get("exit_code"))
+                .and_then(Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok());
+            let token_usage = output
+                .and_then(|output| output.get("token_usage"))
+                .and_then(|usage| {
+                    serde_json::from_value::<kata_types::metering::StageUsage>(usage.clone()).ok()
+                })
+                .or_else(|| {
+                    matches!(status, "failed" | "cancelled")
+                        .then(|| charge_by_stage.get(sid))
+                        .flatten()
+                        .and_then(|charge| charge.token_usage.clone())
+                })
+                .map(|usage| stage_token_usage(&usage));
+            StageSummary {
+                id: sid.to_owned(),
+                status: status.to_owned(),
+                iteration,
+                elapsed_ms,
+                exit_code,
+                token_usage,
+            }
+        })
+        .collect()
+}
+
+/// Project a metered [`StageUsage`](kata_types::metering::StageUsage) into the
+/// observe contract.
+fn stage_token_usage(usage: &kata_types::metering::StageUsage) -> StageTokenUsage {
+    use kata_types::metering::MeteredCost;
+    let quality = match usage.cost {
+        MeteredCost::Authoritative { .. } => "authoritative",
+        MeteredCost::Estimated { .. } => "estimated",
+        MeteredCost::Unavailable { .. } => "unavailable",
+    };
+    StageTokenUsage {
+        input: usage.input,
+        output: usage.output,
+        cache_read: usage.cache_read,
+        cache_write: usage.cache_write,
+        cost_micro_usd: usage.cost_micro_usd,
+        cost_quality: Some(quality.to_owned()),
+    }
+}
+
+/// `(base_commit, candidate_commit)` of an execution: the root work tree's
+/// base, and its candidate — the parked candidate's commit once parked, else the
+/// root head's candidate, else its committed commit. Empty ids read as absent.
+pub(crate) fn resolve_candidate_commits(
+    record: &ExecutionRecord,
+    head: Option<&kata_core::operational::ExecutionWorkTreeHead>,
+) -> (Option<String>, Option<String>) {
+    let non_empty = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+    let base_commit = head.and_then(|head| non_empty(&head.base_commit));
+    let candidate_commit = record
+        .evidence
+        .parked_candidate
+        .as_ref()
+        .and_then(|parked| non_empty(&parked.commit_sha))
+        .or_else(|| head.and_then(|head| non_empty(&head.candidate_commit_id)))
+        .or_else(|| head.and_then(|head| non_empty(&head.committed_commit_id)));
+    (base_commit, candidate_commit)
+}
+
+/// The paths the candidate commit changes against the base, capped at
+/// [`MAX_OBSERVE_CHANGED_FILES`]. Read only once the execution is terminal,
+/// paused or awaiting approval — a running execution's candidate moves under
+/// the reader, so observe spends no VCS read on it. A provider refusal is
+/// logged and reads as no paths: observe never fails on it.
+async fn observe_changed_files(
+    engine: &Arc<WorkflowExecutor>,
+    record: &ExecutionRecord,
+    head: Option<&kata_core::operational::ExecutionWorkTreeHead>,
+    pending_approvals: &[String],
+    base_commit: Option<&str>,
+    candidate_commit: Option<&str>,
+) -> Vec<String> {
+    let (Some(base), Some(candidate)) = (base_commit, candidate_commit) else {
+        return Vec::new();
+    };
+    if base == candidate {
+        return Vec::new();
+    }
+    if head.is_some_and(|head| head.head_seq == 0) && record.evidence.parked_candidate.is_none() {
+        return Vec::new();
+    }
+    let settled = record.status.is_terminal()
+        || matches!(record.status, ExecutionStatus::Paused)
+        || !pending_approvals.is_empty();
+    if !settled {
+        return Vec::new();
+    }
+    let Some(provider) = engine.workspace_provider().cloned() else {
+        return Vec::new();
+    };
+    let (base, candidate) = (base.to_owned(), candidate.to_owned());
+    let execution_id = record.id.clone();
+    let diff =
+        tokio::task::spawn_blocking(move || provider.recorded_commit_diff(&base, &candidate)).await;
+    match diff {
+        Ok(Ok(changes)) => changes
+            .into_iter()
+            .take(MAX_OBSERVE_CHANGED_FILES)
+            .map(|change| change.path.to_string())
+            .collect(),
+        Ok(Err(error)) => {
+            tracing::warn!(%execution_id, %error, "observe: candidate diff refused; reporting no changed files");
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::warn!(%execution_id, %error, "observe: candidate diff task failed; reporting no changed files");
+            Vec::new()
+        }
+    }
+}
+
+/// The attempt an operator is watching: the newest non-terminal capsule or
+/// main-resolved attempt.
+fn in_flight_attempt(
+    attempts: &[kata_core::operational::RecoveredAttempt],
+) -> Option<&kata_core::operational::RecoveredAttempt> {
+    attempts
+        .iter()
+        .filter(|attempt| {
+            matches!(
+                attempt.arm(),
+                Ok(kata_core::operational::AttemptArm::Capsule(_)
+                    | kata_core::operational::AttemptArm::Main(_))
+            )
+        })
+        .filter(|attempt| {
+            !attempt.state.as_deref().is_some_and(|state| {
+                kata_core::operational::ATTEMPT_TERMINAL_STATES.contains(&state)
+            })
+        })
+        .max_by_key(|attempt| {
+            (
+                attempt
+                    .row
+                    .dispatched_at_ms
+                    .or(attempt.row.started_at_ms)
+                    .unwrap_or(0),
+                attempt.row.source_seq,
+            )
+        })
+}
+
+/// The in-flight attempt's bounded progress ring, for a non-terminal execution
+/// whose in-flight stage did not set `progress_visibility = "off"` — the worker
+/// already emits nothing under `off`; this refusal does not rely on it.
+fn observe_live_progress(
+    engine: &Arc<WorkflowExecutor>,
+    record: &ExecutionRecord,
+    program: &ExecutionProgram,
+    attempts: &[kata_core::operational::RecoveredAttempt],
+    now_ms: u64,
+) -> Option<LiveStageProgress> {
+    if record.status.is_terminal() {
+        return None;
+    }
+    let attempt = in_flight_attempt(attempts)?;
+    let stage_id = program.checked_stage_id_for_runtime_stage(&attempt.row.stage_id)?;
+    let stage = program.stages.get(&stage_id)?;
+    if stage.policies.progress_visibility == kata_types::workflow::ProgressVisibility::Off {
+        return None;
+    }
+    let snapshot = engine.live_progress_for_attempt(attempt.row.attempt_id)?;
+    Some(LiveStageProgress {
+        stage_id: attempt.row.stage_id.clone(),
+        attempt_id: attempt.row.attempt_id.to_string(),
+        byte_offset: snapshot.byte_offset,
+        dropped: snapshot.dropped,
+        last_event_age_ms: now_ms.saturating_sub(snapshot.last_event_at_ms),
+        recent_previews: snapshot.recent_previews,
+    })
+}
+
+/// A deterministic compact fingerprint (16 hex digits of a BLAKE3 digest) over
+/// `(status, paused, sorted pending_approvals, stages:(id, status, iteration))`.
+/// Each component is length-prefixed, so no two distinct inputs share an
+/// encoding.
+pub(crate) fn compute_state_cursor(
+    status: &str,
+    paused: bool,
+    pending_approvals: &[String],
+    stages: &[StageSummary],
+) -> String {
+    fn field(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    let mut approvals: Vec<&str> = pending_approvals.iter().map(String::as_str).collect();
+    approvals.sort_unstable();
+    let mut buf = Vec::new();
+    field(&mut buf, status.as_bytes());
+    buf.push(u8::from(paused));
+    buf.extend_from_slice(&(approvals.len() as u64).to_le_bytes());
+    for approval in approvals {
+        field(&mut buf, approval.as_bytes());
+    }
+    buf.extend_from_slice(&(stages.len() as u64).to_le_bytes());
+    for stage in stages {
+        field(&mut buf, stage.id.as_bytes());
+        field(&mut buf, stage.status.as_bytes());
+        buf.extend_from_slice(&stage.iteration.to_le_bytes());
+    }
+    hex::encode(&kata_crypto::blake3_bytes(&buf).as_bytes()[..8])
 }
 
 /// The loop iteration each capsule attempt's occurrence path belongs to —
@@ -594,6 +996,7 @@ fn observe_response(
     iterations: &std::collections::BTreeMap<Ulid, u32>,
     pending_approvals: Vec<String>,
     compact: bool,
+    enrichment: ObserveEnrichment,
 ) -> ObserveResponse {
     let terminal = record.status.is_terminal();
     let status = status_label(&record.status);
@@ -684,30 +1087,7 @@ fn observe_response(
     // is what an operator is watching. The newer candidate between the
     // assignment-fold graph node and the attempt wins by timestamp; an attempt with
     // no ms stamps yet loses to any timestamped node but beats `None`.
-    let current_attempt = attempts
-        .iter()
-        .filter(|attempt| {
-            matches!(
-                attempt.arm(),
-                Ok(kata_core::operational::AttemptArm::Capsule(_)
-                    | kata_core::operational::AttemptArm::Main(_))
-            )
-        })
-        .filter(|attempt| {
-            !attempt.state.as_deref().is_some_and(|state| {
-                kata_core::operational::ATTEMPT_TERMINAL_STATES.contains(&state)
-            })
-        })
-        .max_by_key(|attempt| {
-            (
-                attempt
-                    .row
-                    .dispatched_at_ms
-                    .or(attempt.row.started_at_ms)
-                    .unwrap_or(0),
-                attempt.row.source_seq,
-            )
-        });
+    let current_attempt = in_flight_attempt(attempts);
     let current_stage = match (&current_stage, current_attempt) {
         (Some(_), Some(attempt)) => {
             let attempt_ms = attempt
@@ -803,6 +1183,20 @@ fn observe_response(
         }
     }
 
+    let ObserveEnrichment {
+        stages,
+        parked_ref,
+        candidate_commit,
+        changed_files,
+        live_progress,
+    } = enrichment;
+    let state_cursor = Some(compute_state_cursor(
+        &status,
+        paused,
+        &pending_approvals,
+        &stages,
+    ));
+
     ObserveResponse {
         execution_id: record.id,
         workflow_name: record.workflow_name,
@@ -822,6 +1216,12 @@ fn observe_response(
         iteration,
         terminal_detail,
         capsule_networks,
+        stages,
+        parked_ref,
+        candidate_commit,
+        changed_files,
+        live_progress,
+        state_cursor,
     }
 }
 

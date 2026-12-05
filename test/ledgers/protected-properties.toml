@@ -15788,7 +15788,7 @@ acknowledged = true
 
 [[construct]]
 id = "op-dispatch-node-operations"
-statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail; list returns most recent first honouring limit; an absent execution or workflow is not_found"
+statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail, and — compact or not — one stage row per stage in stage-id order (status, loop iteration, elapsed, an exit_code read only off the accepted output, token_usage from the accepted output or a failed stage's terminal charge) with a state_cursor that moves when that state moves, the candidate commit and parked ref, the changed files of a settled candidate (no VCS diff while the run is in flight; a refused diff reports none and observe still answers), and a live attempt's bounded progress ring unless its stage's progress_visibility is off or the run is terminal; list returns most recent first honouring limit; an absent execution or workflow is not_found"
 host_dependent = false
 
 [[construct.citation]]
@@ -15882,6 +15882,54 @@ test = "observe_names_the_parked_input_wait_as_current_stage"
 kind = "host-free"
 layer = "L1"
 pins = "observe of a run whose stage is parked `awaiting_input` (the stage read off the raw attempt projection) names that stage as `current_stage`, with `status` running"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "compact_observe_reports_every_stage_and_a_stable_state_cursor"
+kind = "host-free"
+layer = "L1"
+pins = "observe with compact=true omits stage_outputs yet reports one row per stage with status completed, iteration, elapsed_ms, the accepted output's root exit_code and token_usage, and a state_cursor equal across compact and full reads of the same state"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "stage_rows_follow_stage_id_order_not_declaration_order"
+kind = "host-free"
+layer = "L1"
+pins = "a pack declaring `zeta` before `alpha` reports its stage rows as [alpha, zeta]: stage-id order, the order the compiled program keeps"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "a_failed_stage_reports_its_terminal_charge_and_no_invented_exit_code"
+kind = "host-free"
+layer = "L1"
+pins = "a failed stage that billed before failing reports token_usage from its terminal stage charge, and no exit_code though its failure prose names one"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "live_progress_reports_the_bounded_ring_until_terminal"
+kind = "host-free"
+layer = "L1"
+pins = "a running summary-visibility stage's live_progress carries its attempt, byte_offset, dropped, last_event_age_ms and only the newest 5 previews; once terminal live_progress is absent and the same execution's state_cursor has moved"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "live_progress_is_withheld_for_a_stage_with_visibility_off"
+kind = "host-free"
+layer = "L1"
+pins = "a running stage with progress_visibility off reports no live_progress though progress frames were emitted for its attempt"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_observe_list_tests"
+test = "an_isolated_run_reports_its_parked_candidate_and_changed_files"
+kind = "host-free"
+layer = "L1"
+pins = "a worktree-isolated run observed in flight names its candidate and spends no recorded_commit_diff (a counting provider reads 0); once failed and parked, observe reports parked/<exec>, the commit git names there and exactly the paths `git diff --name-only` lists; a provider then refusing the diff leaves observe answering with no changed files"
 
 [[construct.unpinned]]
 missing = "clause"

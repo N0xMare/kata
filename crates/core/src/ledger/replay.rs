@@ -88,6 +88,7 @@ impl InFlightLedger {
         let sequences = self.delivery.project(dispositions)?;
         for (seq, event) in sequences.iter().copied().zip(notifications) {
             if event.new_status.is_terminal() {
+                self.live_progress.remove(&event.assignment_id);
                 metrics::counter!("kata_workflow_stages_total", "status" => event.new_status.tag().to_string()).increment(1);
             }
             #[cfg(any(test, feature = "test-support"))]

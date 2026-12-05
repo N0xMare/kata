@@ -47,8 +47,8 @@ pub use ledger::EvidenceFault;
 pub use ledger::{
     AgentInvocationGraph, AgentInvocationGraphNode, AgentInvocationKind, AgentInvocationRecord,
     AgentInvocationStatus, AssignmentStatus, ExecutionEvidenceClaimOutcome,
-    ExecutionEvidenceRecord, InFlightLedger, LedgerEvent, ProgressEvent, ReliableLedgerStream,
-    agent_invocation_graph_from_records, invocation_status_for,
+    ExecutionEvidenceRecord, InFlightLedger, LedgerEvent, LiveProgressSnapshot, ProgressEvent,
+    ReliableLedgerStream, agent_invocation_graph_from_records, invocation_status_for,
 };
 pub use operational::{
     AdoptedGatewayMarkRecord, AdoptedMarkTerminal, ArtifactDeclaration, ArtifactKind, ArtifactRow,

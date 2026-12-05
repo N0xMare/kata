@@ -351,6 +351,33 @@ mod tests {
                     iteration: Some(0),
                     terminal_detail: None,
                     capsule_networks: Vec::new(),
+                    stages: vec![resp::StageSummary {
+                        id: "plan".into(),
+                        status: "running".into(),
+                        iteration: 0,
+                        elapsed_ms: Some(900),
+                        exit_code: Some(0),
+                        token_usage: Some(resp::StageTokenUsage {
+                            input: 10,
+                            output: 20,
+                            cache_read: 3,
+                            cache_write: 4,
+                            cost_micro_usd: Some(55),
+                            cost_quality: Some("authoritative".into()),
+                        }),
+                    }],
+                    parked_ref: Some("refs/kata/parked/01H".into()),
+                    candidate_commit: Some("abc123".into()),
+                    changed_files: vec!["src/lib.rs".into()],
+                    live_progress: Some(resp::LiveStageProgress {
+                        stage_id: "plan".into(),
+                        attempt_id: "01J".into(),
+                        byte_offset: 128,
+                        dropped: 0,
+                        last_event_age_ms: 40,
+                        recent_previews: vec!["thinking".into()],
+                    }),
+                    state_cursor: Some("0123456789abcdef".into()),
                 },
             ))
             .unwrap(),
@@ -492,5 +519,27 @@ mod tests {
             assert_eq!(value["schema_version"], crate::envelope::SCHEMA_VERSION);
             assert!(value["data"].is_object(), "{} data present", op.as_str());
         }
+
+        // The enriched observe fields survive a full decode/encode round trip.
+        let observe = &envelopes[Operation::ALL
+            .iter()
+            .position(|op| *op == Operation::Observe)
+            .unwrap()]["data"];
+        let decoded: resp::ObserveResponse = serde_json::from_value(observe.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(&decoded).unwrap(), observe);
+        assert_eq!(decoded.stages[0].exit_code, Some(0));
+        assert_eq!(
+            decoded.stages[0]
+                .token_usage
+                .as_ref()
+                .and_then(|usage| usage.cost_quality.as_deref()),
+            Some("authoritative")
+        );
+        assert_eq!(decoded.changed_files, ["src/lib.rs"]);
+        assert_eq!(
+            decoded.live_progress.as_ref().map(|p| p.byte_offset),
+            Some(128)
+        );
+        assert_eq!(decoded.state_cursor.as_deref(), Some("0123456789abcdef"));
     }
 }
