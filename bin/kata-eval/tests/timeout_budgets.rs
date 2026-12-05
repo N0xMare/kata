@@ -48,10 +48,10 @@ const MACRO_SOURCE_PATH: &str = "crates/test-macros/src/lib.rs";
 const DEFAULT_BUDGET_CONST: &str = "DEFAULT_SECS";
 const IGNORED_PROFILE: &str = "live-smoke";
 const PROFILES_BY_DEFAULT_FILTER: &[&str] = &["default", "soak", "measurement"];
-/// Directories rule 3's walk never enters: build output, VCS metadata, and the nested
-/// checkouts the main checkout holds (`.worktrees/gate-snapshot`, `.worktrees/nightly`,
-/// `.claude/worktrees/*`), whose files belong to other checkouts' targets. The nested
-/// checkouts match `scripts/source-tree-guard.py`'s `PRUNED`.
+/// Directories rule 3's walk never enters at any depth: build output, VCS metadata,
+/// and the nested checkouts the main checkout holds (`.worktrees/gate-snapshot`,
+/// `.worktrees/nightly`, `.claude/worktrees/*`), whose files belong to other checkouts'
+/// targets. The nested checkouts match `scripts/source-tree-guard.py`'s `PRUNED`.
 const PRUNED_DIRS: &[&str] = &[
     "target",
     ".git",
@@ -60,6 +60,11 @@ const PRUNED_DIRS: &[&str] = &[
     ".worktrees",
     ".claude",
 ];
+/// Root-only directories rule 3's walk never enters: kata's own jj workspace provider
+/// places gitignored agent worktrees under `<repo>/agents/<execution-id>/` when
+/// dogfooding kata on this checkout. Pruned only at `root` so a crate's own `agents/`
+/// module directory stays checked.
+const ROOT_PRUNED_DIRS: &[&str] = &["agents"];
 
 /// One `#[kata_timeout]` test as one target compiles it.
 #[derive(Debug)]
@@ -326,7 +331,9 @@ fn files_carrying_the_attribute(root: &Path) -> Vec<(PathBuf, Result<(), String>
                 .file_type()
                 .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
             if file_type.is_dir() {
-                if !PRUNED_DIRS.contains(&name) {
+                let pruned = PRUNED_DIRS.contains(&name)
+                    || (dir == root && ROOT_PRUNED_DIRS.contains(&name));
+                if !pruned {
                     pending.push(path);
                 }
                 continue;
@@ -587,6 +594,8 @@ fn the_attribute_walk_skips_nested_checkouts_and_keeps_the_workspaces_own_files(
     };
     plant(".worktrees/gate-snapshot/crates/x/tests/t.rs");
     plant(".claude/worktrees/l/crates/x/tests/t.rs");
+    // kata's own jj workspace provider nests agent worktrees under `<repo>/agents/<exec_id>/`.
+    plant("agents/01M928MHDXRQ7V5ZX1BXTGNC51/crates/x/tests/t.rs");
     // A symlinked directory is another path to files already walked, or to none of ours.
     std::os::unix::fs::symlink(
         root.path().join(".worktrees/gate-snapshot/crates/x"),
@@ -594,11 +603,16 @@ fn the_attribute_walk_skips_nested_checkouts_and_keeps_the_workspaces_own_files(
     )
     .unwrap();
     let orphan = plant("crates/x/tests/orphan/t.rs");
-    let found: Vec<PathBuf> = files_carrying_the_attribute(root.path())
+    // A real source directory named `agents` below the root is NOT pruned.
+    let nested_agents = plant("crates/x/src/agents/t.rs");
+    let mut found: Vec<PathBuf> = files_carrying_the_attribute(root.path())
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    assert_eq!(found, vec![orphan]);
+    found.sort();
+    let mut expected = vec![orphan, nested_agents];
+    expected.sort();
+    assert_eq!(found, expected);
 }
 
 #[test]
