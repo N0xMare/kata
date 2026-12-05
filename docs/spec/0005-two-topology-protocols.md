@@ -231,7 +231,11 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `SupervisorFrame::LeaseUntil`; `bin/kata-provider-youki` refuses pre-expired
      assignments before `youki run` and kills live containers via `cgroup.kill` on
      `CLOCK_BOOTTIME` lease expiry inside its 50 ms watch loop; `ProviderSupervisor`
-     exposes `set_lease_until_boottime_ns` and `send_lease_until`.
+     exposes `set_lease_until_boottime_ns` and `send_lease_until`. The protocol is
+     now v11: `OciBundlePlan::rootfs_mountpoints` carries typed `RootfsMountpoint`s
+     (`directory` | `regular_file`), so a regular-file Nix closure entry is bound
+     (`bind,ro,nosuid,nodev,rprivate`) over an empty `0644` file mountpoint, and
+     the provider creates every rootfs directory at an explicit `0755`.
    - **3C (NixOS flake modules):** declarative `nixosModules.{kata-node,kata-control,kata-server}`
      under `nix/modules/` exported from `flake.nix`, wiring dedicated system UIDs,
      `Delegate=yes`, `KillMode=control-group`, `KillSignal=SIGKILL`, `WatchdogSec=10s`,

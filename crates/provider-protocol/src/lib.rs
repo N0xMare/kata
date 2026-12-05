@@ -130,16 +130,19 @@ pub struct CertificateVersion(pub u16);
 /// `OciBundlePlan::config_json`, and the binary the provider executes is the
 /// plan's pinned runtime. Version 9 removed those four fields; version 10 added
 /// `AssignStage::lease_until_boottime_ns` and `SupervisorFrame::LeaseUntil`
-/// (ADR 0003 §4), so an older peer is refused at the handshake by its number
-/// rather than surfacing as an undecodable frame.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(10);
+/// (ADR 0003 §4); version 11 typed `OciBundlePlan::rootfs_mountpoints` as
+/// [`RootfsMountpoint`]s carrying their [`RootfsMountpointKind`], so a
+/// regular-file Nix store closure entry gets a FILE mountpoint. An older peer is
+/// refused at the handshake by its number rather than surfacing as an
+/// undecodable frame.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
 
 /// The highest protocol this build can speak.
 ///
 /// A peer above this is refused as [`ProviderRefusal::ProtocolTooNew`], whose
 /// operator recourse is the OPPOSITE of
 /// [`ProviderRefusal::ProtocolTooOld`]'s — upgrade the MAIN, not the provider.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(10);
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
 
 /// The certificate vocabulary this build understands.
 ///
@@ -547,6 +550,32 @@ pub struct AssignStage {
     pub lease_until_boottime_ns: Option<u64>,
 }
 
+/// What a [`RootfsMountpoint`] must be created as inside the rootfs.
+///
+/// A bind's mountpoint must match its source's kind — the kernel refuses a
+/// directory bound over a file and a file bound over a directory (`ENOTDIR`) —
+/// so a regular-file Nix store closure entry needs a FILE mountpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootfsMountpointKind {
+    /// A directory, mode `0o755`.
+    Directory,
+    /// An EMPTY regular file, mode `0o644` — only ever the target of a bind
+    /// whose source is a regular file.
+    RegularFile,
+}
+
+/// One absolute guest path the provider creates inside the rootfs, and what it
+/// creates there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootfsMountpoint {
+    /// The absolute guest path.
+    pub path: String,
+    /// Directory or empty regular file.
+    pub kind: RootfsMountpointKind,
+}
+
 /// A rootless OCI container kata has ALREADY DESCRIBED, as the bytes a provider
 /// needs to start it.
 ///
@@ -631,8 +660,10 @@ pub struct OciBundlePlan {
     /// no filter channel is made by its FIELD SET
     /// (`the_oci_plan_carries_no_filter_bytes_field`) rather than by a search.
     pub config_json: String,
-    /// Absolute GUEST directories the provider must create inside the rootfs
-    /// before starting the container, in the order kata resolved them.
+    /// Absolute GUEST mountpoints the provider must create inside the rootfs
+    /// before starting the container, in the order kata resolved them — each a
+    /// directory or an empty regular file, as its [`RootfsMountpoint::kind`]
+    /// says.
     ///
     /// A rootless bundle's rootfs is an EMPTY tree of mountpoints — every byte a
     /// stage can read arrives as a mount named in [`Self::config_json`] — and a
@@ -640,7 +671,7 @@ pub struct OciBundlePlan {
     /// silently lands elsewhere. Carried explicitly because it is kata's answer
     /// to *"what does the rootfs contain"*, and a provider that derived it by
     /// re-parsing the config would be answering that question itself.
-    pub rootfs_mountpoints: Vec<String>,
+    pub rootfs_mountpoints: Vec<RootfsMountpoint>,
     /// The container identity the provider passes to `run` / `kill` / `delete`.
     ///
     /// Distinct from [`AssignStage::assignment_id`] on purpose: this one is the
@@ -2189,7 +2220,16 @@ mod tests {
     fn oci_plan() -> OciBundlePlan {
         OciBundlePlan {
             config_json: r#"{"ociVersion":"1.0.2"}"#.to_owned(),
-            rootfs_mountpoints: vec!["/work".to_owned(), "/out".to_owned()],
+            rootfs_mountpoints: vec![
+                RootfsMountpoint {
+                    path: "/work".to_owned(),
+                    kind: RootfsMountpointKind::Directory,
+                },
+                RootfsMountpoint {
+                    path: "/nix/store/00000000000000000000000000000000-file.drv".to_owned(),
+                    kind: RootfsMountpointKind::RegularFile,
+                },
+            ],
             container_id: "kata-0123456789abcdef".to_owned(),
             youki: PinnedRuntime {
                 store_path: "/nix/store/0000000000000000000000000000000-youki/bin/youki".to_owned(),
@@ -2609,5 +2649,73 @@ mod tests {
                 "and the bound it was measured against: {text}"
             );
         }
+    }
+
+    /// **A rootfs mountpoint carries its kind on the wire**, in snake_case,
+    /// and both kinds round-trip.
+    ///
+    /// **Would red if:** the kind were dropped (a regular-file closure entry
+    /// would get a directory mountpoint and youki would fail with `ENOTDIR`) or
+    /// renamed.
+    #[test]
+    fn a_rootfs_mountpoint_round_trips_both_kinds() {
+        for (kind, label) in [
+            (RootfsMountpointKind::Directory, "directory"),
+            (RootfsMountpointKind::RegularFile, "regular_file"),
+        ] {
+            let point = RootfsMountpoint {
+                path: "/nix/store/00000000000000000000000000000000-x".to_owned(),
+                kind,
+            };
+            let encoded = serde_json::to_value(&point).expect("json");
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "path": "/nix/store/00000000000000000000000000000000-x",
+                    "kind": label,
+                })
+            );
+            let decoded: RootfsMountpoint = serde_json::from_value(encoded).expect("decodes");
+            assert_eq!(decoded, point);
+        }
+        let plan = oci_plan();
+        let decoded: OciBundlePlan =
+            serde_json::from_str(&serde_json::to_string(&plan).expect("json")).expect("decodes");
+        assert_eq!(decoded, plan);
+    }
+
+    /// **A mountpoint with a field this build does not know is refused**, not
+    /// decoded around: an unknown field is an instruction this provider would
+    /// silently ignore.
+    #[test]
+    fn a_rootfs_mountpoint_refuses_unknown_fields_and_bare_strings() {
+        let unknown = serde_json::json!({
+            "path": "/work",
+            "kind": "directory",
+            "mode": 511,
+        });
+        let error = serde_json::from_value::<RootfsMountpoint>(unknown)
+            .expect_err("an unknown field is refused");
+        assert!(error.to_string().contains("mode"), "{error}");
+        serde_json::from_value::<RootfsMountpoint>(serde_json::json!("/work"))
+            .expect_err("the v10 bare-string form does not decode");
+        serde_json::from_value::<RootfsMountpoint>(serde_json::json!({
+            "path": "/work",
+            "kind": "symlink",
+        }))
+        .expect_err("a kind outside the closed vocabulary is refused");
+    }
+
+    /// **Version 11 refuses a version-10 peer at the handshake**: v10's
+    /// mountpoints were bare strings, so a v10 provider would mis-decode every
+    /// assignment.
+    #[test]
+    fn protocol_eleven_refuses_a_version_ten_peer() {
+        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(11));
+        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(11));
+        let mut hello = hello_with(measured_certificate(DECLARED, basis()));
+        hello.protocol_version = ProtocolVersion(10);
+        let refusal = admit(&hello, DECLARED, None).expect_err("v10 is too old");
+        assert_eq!(refusal.label(), "provider_protocol_too_old");
     }
 }

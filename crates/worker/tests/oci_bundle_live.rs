@@ -877,3 +877,53 @@ fn the_containers_namespaces_ids_and_capabilities_are_observed_from_inside_body(
     );
     println!("OCI-BUNDLE ip-addr-inside:\n{ipaddr}");
 }
+
+/// **Inside the container, `/`, `/nix` and `/nix/store` are `0755` and
+/// `/tmp` is `1777`** — read by busybox `stat` from inside the guest, not
+/// by kata.
+///
+/// # Would red if
+///
+/// `materialize_bundle` created the rootfs or an intermediate directory with
+/// a bare `create_dir_all`, so the guest's `/` inherited this host's umask
+/// (`0775` under `0002`), or `/tmp` lost its `mode=1777`.
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its installed AppArmor \
+             profile, a delegated user scope, and the fixture closure's store path realised). \
+             `just gate` is host-independent by design, so this rides the containment side: \
+             `_containment-preconditions` blocks on the same functional fact today, and \
+             the containment lane's `oci-live-smoke` step runs it. Run it now with \
+             `cargo nextest run -p kata-worker -P live-smoke -E 'binary(oci_bundle_live)' --run-ignored all`."]
+fn the_containers_rootfs_directories_are_0755_inside_the_guest() {
+    delegated(
+        "the_containers_rootfs_directories_are_0755_inside_the_guest",
+        the_containers_rootfs_directories_are_0755_inside_the_guest_body,
+    );
+}
+
+fn the_containers_rootfs_directories_are_0755_inside_the_guest_body() {
+    let staged = stage(
+        9,
+        &[
+            "busybox",
+            "sh",
+            "-c",
+            "busybox stat -c '%a %n' / /nix /nix/store /tmp > /out/modes",
+        ],
+    );
+    let (exit, stdout, stderr) = run(&staged);
+    assert_eq!(
+        exit.as_deref(),
+        Some("0"),
+        "the observing container did not exit 0 (exit {exit:?}).\nstdout: {stdout}\nstderr: \
+         {stderr}"
+    );
+    let modes = std::fs::read_to_string(staged.out.join("modes"))
+        .expect("the container left its stat output in /out");
+    assert_eq!(
+        modes.lines().collect::<Vec<_>>(),
+        ["755 /", "755 /nix", "755 /nix/store", "1777 /tmp"],
+        "the guest's own view of its rootfs modes: {modes}"
+    );
+    println!("OCI-BUNDLE rootfs-modes {}", modes.replace('\n', "; "));
+}

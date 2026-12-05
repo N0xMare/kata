@@ -47,7 +47,12 @@
 //!   inside it, only the config places anything, and a plan whose two halves
 //!   disagreed would have this process verify a directory the container never
 //!   enters;
-//! * a rootfs mount point that is not an absolute, `..`-free guest path;
+//! * a rootfs mount point that is not an absolute guest path of plain components,
+//!   is `/`, is named twice or lies beneath a regular-file mount point; or whose
+//!   `config.json` bind source is not a directory or regular file of the
+//!   mount point's own [`RootfsMountpointKind`] (read without following a
+//!   symlink); or a regular-file mount point with no bind at it — see
+//!   [`validate_rootfs_mountpoints`], checked before anything is written;
 //! * a BUNDLE directory that already exists, which means this container id has been
 //!   run beneath this attempt state root before. Not the state root, which the
 //!   runtime creates for any `--root` invocation — see [`materialize`].
@@ -89,6 +94,7 @@
 //! only path kata executes it from. `just oci-live-smoke` and the other OCI live
 //! recipes build it from source.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,12 +104,14 @@ use std::time::Duration;
 use kata_provider_protocol::{
     AssignStage, AssignmentAccepted, AssignmentRefused, CERTIFICATE_VERSION, FrameError,
     OciBundlePlan, OciMeasuredBasis, OciStdio, PROTOCOL_VERSION, PinnedRuntime,
-    ProviderCertificate, ProviderFrame, ProviderHello, StageCompleted, SupervisorFrame,
-    capture::CaptureSpool, measured_certificate, read_frame, write_frame,
+    ProviderCertificate, ProviderFrame, ProviderHello, RootfsMountpoint, RootfsMountpointKind,
+    StageCompleted, SupervisorFrame, capture::CaptureSpool, measured_certificate, read_frame,
+    write_frame,
 };
 use sha2::{Digest as _, Sha256};
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 
 /// The name this provider answers to, and the name an operator would write in
 /// `KATA_EXTERNAL_EXECUTION_PROVIDER`. The supervisor resolves it to
@@ -638,6 +646,18 @@ struct Materialized {
 /// through a JSON library could change key order, number formatting or an unknown
 /// field and still answer `completed`, and the byte golden kata pins would then be
 /// measuring a document no runtime ever read.
+///
+/// # Validated before anything is created
+///
+/// Every mountpoint passes [`validate_rootfs_mountpoints`] before `state` or
+/// `rootfs` exists, so a refused plan leaves no `bundle/` or `state/` behind.
+///
+/// # Modes
+///
+/// The rootfs is the container's `/`. Every directory created in it — `rootfs`
+/// itself, every component of every mountpoint's chain (`/nix`, `/nix/store`),
+/// and `/etc` — is `chmod`ed to exactly `0o755`, every file to `0o644`, so the
+/// host's umask (`0775` directories under `0002`) never reaches the guest.
 fn materialize(root: &Path, plan: &OciBundlePlan) -> Result<Materialized, String> {
     let home = root.join(&plan.container_id);
     let bundle = home.join("bundle");
@@ -662,31 +682,14 @@ fn materialize(root: &Path, plan: &OciBundlePlan) -> Result<Materialized, String
             bundle = bundle.display(),
         ));
     }
+    let points = validate_rootfs_mountpoints(&plan.rootfs_mountpoints, &plan.config_json)?;
     let rootfs = bundle.join("rootfs");
-    for directory in [&state, &rootfs] {
-        std::fs::create_dir_all(directory)
-            .map_err(|e| format!("creating {}: {e}", directory.display()))?;
-    }
-    for point in &plan.rootfs_mountpoints {
-        let relative = point.strip_prefix('/').ok_or_else(|| {
-            format!(
-                "the plan's rootfs mount point `{point}` is not absolute, so it names no \
-                 directory inside the rootfs"
-            )
-        })?;
-        if Path::new(relative)
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err(format!(
-                "the plan's rootfs mount point `{point}` contains a `.` or `..` component. A \
-                 mount point is a plain absolute guest path; anything else could name a directory \
-                 outside the rootfs this provider is creating."
-            ));
-        }
-        let directory = rootfs.join(relative);
-        std::fs::create_dir_all(&directory)
-            .map_err(|e| format!("creating the mount point {point}: {e}"))?;
+    std::fs::create_dir_all(&state).map_err(|e| format!("creating {}: {e}", state.display()))?;
+    std::fs::create_dir_all(&bundle).map_err(|e| format!("creating {}: {e}", bundle.display()))?;
+    ensure_directory_0755(&rootfs).map_err(|e| format!("creating {}: {e}", rootfs.display()))?;
+    for (relative, kind) in &points {
+        create_rootfs_mountpoint(&rootfs, relative, *kind)
+            .map_err(|e| format!("creating the mount point /{relative}: {e}"))?;
     }
     // THE IDENTITY FILES — `/etc/passwd`, `/etc/group` and `nsswitch.conf`.
     // No nix mount provides them (the environment is a store-path mount set,
@@ -698,7 +701,7 @@ fn materialize(root: &Path, plan: &OciBundlePlan) -> Result<Materialized, String
     // tmpfs, and `/bin/sh` root's shell because the environment promises a
     // `sh` on PATH there.
     let etc = rootfs.join("etc");
-    std::fs::create_dir_all(&etc).map_err(|e| format!("creating {}: {e}", etc.display()))?;
+    ensure_directory_0755(&etc).map_err(|e| format!("creating {}: {e}", etc.display()))?;
     for (name, bytes) in [
         ("passwd", b"root:x:0:0:root:/tmp:/bin/sh\n" as &[u8]),
         ("group", b"root:x:0:\n" as &[u8]),
@@ -707,11 +710,249 @@ fn materialize(root: &Path, plan: &OciBundlePlan) -> Result<Materialized, String
             b"passwd: files\ngroup: files\nshadow: files\n" as &[u8],
         ),
     ] {
-        std::fs::write(etc.join(name), bytes).map_err(|e| format!("writing /etc/{name}: {e}"))?;
+        write_new_file_0644(&etc.join(name), bytes)
+            .map_err(|e| format!("writing /etc/{name}: {e}"))?;
     }
     std::fs::write(bundle.join("config.json"), plan.config_json.as_bytes())
         .map_err(|e| format!("writing config.json: {e}"))?;
     Ok(Materialized { bundle, state })
+}
+
+/// The mode of every directory this provider creates in a rootfs.
+const ROOTFS_DIRECTORY_MODE: u32 = 0o755;
+/// The mode of every file this provider creates in a rootfs.
+const ROOTFS_FILE_MODE: u32 = 0o644;
+
+/// Every mountpoint of a plan, as a rootfs-relative path and its kind — or the
+/// reason the plan is refused.
+///
+/// # Refused set
+///
+/// * a path that is not absolute, is `/` itself, or has a component that is
+///   not a plain name (`.`, `..`, an empty one from `//` or a trailing `/`);
+/// * a path named twice;
+/// * a path beneath a `RegularFile` mountpoint — a file has no children;
+/// * `config_json` that does not parse, or whose `mounts` is not an array;
+/// * a mountpoint whose `config.json` mount (by `destination`) is a bind
+///   (`type: bind`, or an option `bind`/`rbind`) whose `source` is not an
+///   absolute `..`-free path, is absent, is not a directory or regular file
+///   (read with `symlink_metadata`, so a symlink is refused as a symlink), or
+///   whose kind disagrees with the mountpoint's — the two halves of one claim;
+/// * a `RegularFile` mountpoint with no `config.json` mount, or a non-bind one.
+///
+/// The config is parsed READ-ONLY: the bytes written to `config.json` are still
+/// the plan's, verbatim.
+fn validate_rootfs_mountpoints(
+    points: &[RootfsMountpoint],
+    config_json: &str,
+) -> Result<Vec<(String, RootfsMountpointKind)>, String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut validated = Vec::with_capacity(points.len());
+    for RootfsMountpoint { path, kind } in points {
+        let relative = path.strip_prefix('/').ok_or_else(|| {
+            format!(
+                "the plan's rootfs mount point `{path}` is not absolute, so it names nothing \
+                 inside the rootfs"
+            )
+        })?;
+        if relative.is_empty() {
+            return Err(format!(
+                "the plan's rootfs mount point `{path}` is the rootfs itself; a mountpoint is \
+                 created beneath it, never over it"
+            ));
+        }
+        if relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return Err(format!(
+                "the plan's rootfs mount point `{path}` contains a `.`, `..` or empty \
+                 component. A mount point is a plain absolute guest path; anything else could \
+                 name a path outside the rootfs this provider is creating."
+            ));
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(format!(
+                "the plan names the rootfs mount point `{path}` twice"
+            ));
+        }
+        validated.push((relative.to_owned(), *kind));
+    }
+    for (file, kind) in &validated {
+        if *kind != RootfsMountpointKind::RegularFile {
+            continue;
+        }
+        let prefix = format!("{file}/");
+        if let Some((beneath, _)) = validated
+            .iter()
+            .find(|(other, _)| other.starts_with(&prefix))
+        {
+            return Err(format!(
+                "the plan's rootfs mount point `/{beneath}` is beneath `/{file}`, which is a \
+                 regular-file mountpoint; a file has no children"
+            ));
+        }
+    }
+    let config: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|error| format!("the plan's config.json does not parse: {error}"))?;
+    let mounts = match config.get("mounts") {
+        None => &Vec::new(),
+        Some(serde_json::Value::Array(mounts)) => mounts,
+        Some(_) => return Err("the plan's config.json `mounts` is not an array".to_owned()),
+    };
+    for (relative, kind) in &validated {
+        let path = format!("/{relative}");
+        let mut saw_bind = false;
+        for mount in mounts.iter().filter(|mount| {
+            mount.get("destination").and_then(serde_json::Value::as_str) == Some(path.as_str())
+                && is_bind_mount(mount)
+        }) {
+            saw_bind = true;
+            let source = mount
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            check_bind_source(&path, source, *kind)?;
+        }
+        if !saw_bind && *kind == RootfsMountpointKind::RegularFile {
+            return Err(format!(
+                "the plan's rootfs mount point `{path}` is a regular file, but config.json \
+                 carries no bind mount at it; an empty file mountpoint is only ever a bind's \
+                 target"
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+/// Whether one `config.json` mount is a bind: `type: bind`, or a `bind` /
+/// `rbind` option (the form kata renders, with `type: none`).
+fn is_bind_mount(mount: &serde_json::Value) -> bool {
+    mount.get("type").and_then(serde_json::Value::as_str) == Some("bind")
+        || mount
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| matches!(option.as_str(), Some("bind" | "rbind")))
+            })
+}
+
+/// The host half of a bind's two-halves agreement: the source exists, is not
+/// followed if it is a symlink, and is the kind the mountpoint is.
+fn check_bind_source(path: &str, source: &str, kind: RootfsMountpointKind) -> Result<(), String> {
+    let source_path = Path::new(source);
+    if !source_path.is_absolute()
+        || source_path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "the plan's rootfs mount point `{path}` binds source `{source}`, which is not an \
+             absolute `..`-free path"
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(source_path).map_err(|error| {
+        format!(
+            "the plan's rootfs mount point `{path}` binds source `{source}`, which cannot be \
+             read: {error}"
+        )
+    })?;
+    let file_type = metadata.file_type();
+    let observed = if file_type.is_dir() {
+        RootfsMountpointKind::Directory
+    } else if file_type.is_file() {
+        RootfsMountpointKind::RegularFile
+    } else {
+        return Err(format!(
+            "the plan's rootfs mount point `{path}` binds source `{source}`, which is a {}; \
+             only a directory or a regular file is bound",
+            describe_file_type(file_type)
+        ));
+    };
+    if observed != kind {
+        return Err(format!(
+            "the plan's rootfs mount point `{path}` is planned as {kind:?} but its bind source \
+             `{source}` is a {observed:?}; the kernel refuses a bind whose source and target \
+             kinds differ"
+        ));
+    }
+    Ok(())
+}
+
+/// A non-directory, non-regular file type, by name.
+fn describe_file_type(file_type: std::fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_fifo() {
+        "fifo"
+    } else if file_type.is_socket() {
+        "socket"
+    } else if file_type.is_block_device() {
+        "block device"
+    } else if file_type.is_char_device() {
+        "character device"
+    } else {
+        "unknown file type"
+    }
+}
+
+/// `dir` as a directory of mode exactly `0o755`: created when absent (and
+/// then `chmod`ed, so the umask has no say), refused when it is present as
+/// anything but a real directory.
+fn ensure_directory_0755(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(ROOTFS_DIRECTORY_MODE))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", dir.display()),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A NEW regular file of mode exactly `0o644` holding `bytes` — never
+/// following a symlink at `path`, never reusing a file already there.
+fn write_new_file_0644(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(ROOTFS_FILE_MODE)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(ROOTFS_FILE_MODE))?;
+    std::io::Write::write_all(&mut file, bytes)
+}
+
+/// Create one validated mountpoint beneath `rootfs`, component by component.
+fn create_rootfs_mountpoint(
+    rootfs: &Path,
+    relative: &str,
+    kind: RootfsMountpointKind,
+) -> std::io::Result<()> {
+    let mut current = rootfs.to_path_buf();
+    let segments: Vec<&str> = relative.split('/').collect();
+    let (last, parents) = segments
+        .split_last()
+        .expect("a validated mountpoint has at least one component");
+    for segment in parents {
+        current.push(segment);
+        ensure_directory_0755(&current)?;
+    }
+    current.push(last);
+    match kind {
+        RootfsMountpointKind::Directory => ensure_directory_0755(&current),
+        RootfsMountpointKind::RegularFile => write_new_file_0644(&current, &[]),
+    }
 }
 
 /// Re-derive the digest of the pinned runtime and refuse a mismatch.
@@ -1715,7 +1956,6 @@ fn youki_command(youki: &PinnedRuntime, staged: &Materialized) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     /// A file on disk standing in for the `kata-oci-hook` member, with its real
     /// sha256 — the pin and the path are the two halves the check holds apart.
@@ -2182,5 +2422,234 @@ mod tests {
             ),
             "lease-expired cancellation must report Completed {{ exit_code: None }}, got {frame:?}"
         );
+    }
+
+    /// The environment variable that marks a re-executed child running under
+    /// `umask 0000`.
+    const UMASK_CHILD: &str = "KATA_PROVIDER_YOUKI_UMASK_0000_CHILD";
+
+    /// Run `test` again in a child whose umask is `0000` and return `false`,
+    /// or — in that child — confirm the umask out of `/proc` and return `true`.
+    /// Under `umask 0000` a bare `mkdir` makes `0777`, so every mode asserted
+    /// was STATED by the code under test.
+    fn under_umask_0000(test: &str) -> bool {
+        if std::env::var_os(UMASK_CHILD).is_some() {
+            let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+            assert!(
+                status.lines().any(|line| line == "Umask:\t0000"),
+                "the re-executed child runs under umask 0000: {status}"
+            );
+            return true;
+        }
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg("umask 0000 && exec \"$0\" \"$@\"")
+            .arg(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(UMASK_CHILD, "1")
+            .output()
+            .expect("re-executing the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the umask-0000 child failed or ran nothing:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    /// **`materialize` states every mode in the rootfs and refuses a bad
+    /// mountpoint before creating anything.**
+    ///
+    /// Run under `umask 0000`; every mode is read back with `symlink_metadata`.
+    /// The odd sources are made by the OS (`mkfifo`, a bound Unix socket, a real
+    /// symlink).
+    ///
+    /// **Would red if:** the rootfs, `/nix`, `/nix/store` or `/etc` inherited
+    /// the umask (a bare `create_dir_all` — `0775` under the common `0002`, so
+    /// the guest's `/` is group-writable), an `/etc` file or the file
+    /// mountpoint were not `0o644`, a regular-file mountpoint were made a
+    /// directory (youki: `ENOTDIR`), or a refusal left `bundle/` or `state/`.
+    #[test]
+    fn materialize_states_rootfs_modes_and_refuses_bad_mountpoints_with_no_residue() {
+        if !under_umask_0000(
+            "tests::materialize_states_rootfs_modes_and_refuses_bad_mountpoints_with_no_residue",
+        ) {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("kata-youki-rootfs-modes-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).expect("a scratch root");
+        let sources = root.join("sources");
+        std::fs::create_dir(&sources).expect("sources");
+        let source_dir = sources.join("dir");
+        std::fs::create_dir(&source_dir).expect("source dir");
+        let source_file = sources.join("file.drv");
+        std::fs::write(&source_file, b"Derive(...)").expect("source file");
+        let link = sources.join("link");
+        std::os::unix::fs::symlink(&source_file, &link).expect("symlink");
+        let fifo = sources.join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        let socket = sources.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+
+        const DIR_POINT: &str = "/nix/store/00000000000000000000000000000002-dir";
+        const FILE_POINT: &str = "/nix/store/00000000000000000000000000000001-busybox.drv";
+        let point = |path: &str, kind: RootfsMountpointKind| RootfsMountpoint {
+            path: path.to_owned(),
+            kind,
+        };
+        let bind = |destination: &str, source: &Path, option: &str| {
+            serde_json::json!({
+                "destination": destination,
+                "type": "none",
+                "source": source.to_str().expect("utf-8"),
+                "options": [option, "ro"],
+            })
+        };
+        let plan = |id: &str, file_source: &Path, points: Vec<RootfsMountpoint>| OciBundlePlan {
+            config_json: serde_json::json!({
+                "mounts": [
+                    bind(DIR_POINT, &source_dir, "rbind"),
+                    bind(FILE_POINT, file_source, "bind"),
+                ]
+            })
+            .to_string(),
+            rootfs_mountpoints: points,
+            container_id: id.to_string(),
+            youki: PinnedRuntime {
+                store_path: "/nonexistent".to_string(),
+                sha256: "0".repeat(64),
+            },
+            cgroup_parent: None,
+            state_root: root.to_string_lossy().into_owned(),
+            stdio: OciStdio::Captured,
+            egress_hook: None,
+        };
+        let good_points = || {
+            vec![
+                point(DIR_POINT, RootfsMountpointKind::Directory),
+                point(FILE_POINT, RootfsMountpointKind::RegularFile),
+                point("/tmp", RootfsMountpointKind::Directory),
+            ]
+        };
+
+        let materialized =
+            materialize(&root, &plan("good", &source_file, good_points())).expect("materializes");
+        let rootfs = materialized.bundle.join("rootfs");
+        for directory in [
+            rootfs.clone(),
+            rootfs.join("nix"),
+            rootfs.join("nix/store"),
+            rootfs.join(DIR_POINT.trim_start_matches('/')),
+            rootfs.join("tmp"),
+            rootfs.join("etc"),
+        ] {
+            assert!(
+                std::fs::symlink_metadata(&directory)
+                    .expect("exists")
+                    .is_dir()
+            );
+            assert_eq!(mode_of(&directory), 0o755, "{}", directory.display());
+        }
+        for name in ["passwd", "group", "nsswitch.conf"] {
+            let file = rootfs.join("etc").join(name);
+            assert!(std::fs::symlink_metadata(&file).expect("exists").is_file());
+            assert_eq!(mode_of(&file), 0o644, "{}", file.display());
+        }
+        let file_point = rootfs.join(FILE_POINT.trim_start_matches('/'));
+        let metadata = std::fs::symlink_metadata(&file_point).expect("the file mountpoint");
+        assert!(
+            metadata.is_file() && metadata.len() == 0,
+            "an EMPTY regular file"
+        );
+        assert_eq!(mode_of(&file_point), 0o644);
+
+        let refusals: Vec<(&str, OciBundlePlan, &str)> = vec![
+            ("symlink", plan("symlink", &link, good_points()), "symlink"),
+            ("fifo", plan("fifo", &fifo, good_points()), "fifo"),
+            ("socket", plan("socket", &socket, good_points()), "socket"),
+            (
+                "slash",
+                plan(
+                    "slash",
+                    &source_file,
+                    vec![point("/", RootfsMountpointKind::Directory)],
+                ),
+                "the rootfs itself",
+            ),
+            (
+                "dotdot",
+                plan(
+                    "dotdot",
+                    &source_file,
+                    vec![point("/nix/../etc", RootfsMountpointKind::Directory)],
+                ),
+                "component",
+            ),
+            (
+                "kind-mismatch",
+                plan(
+                    "kind-mismatch",
+                    &source_dir,
+                    vec![point(FILE_POINT, RootfsMountpointKind::RegularFile)],
+                ),
+                "planned as RegularFile",
+            ),
+            (
+                "file-ancestor",
+                plan(
+                    "file-ancestor",
+                    &source_file,
+                    vec![
+                        point(FILE_POINT, RootfsMountpointKind::RegularFile),
+                        point(
+                            &format!("{FILE_POINT}/bin"),
+                            RootfsMountpointKind::Directory,
+                        ),
+                    ],
+                ),
+                "regular-file mountpoint",
+            ),
+            (
+                "duplicate",
+                plan(
+                    "duplicate",
+                    &source_file,
+                    vec![
+                        point("/tmp", RootfsMountpointKind::Directory),
+                        point("/tmp", RootfsMountpointKind::Directory),
+                    ],
+                ),
+                "twice",
+            ),
+        ];
+        for (id, plan, expected) in refusals {
+            let Err(reason) = materialize(&root, &plan) else {
+                panic!("{id}: a bad mountpoint must be refused")
+            };
+            assert!(reason.contains(expected), "{id}: {reason}");
+            let home = root.join(id);
+            assert!(
+                !home.join("bundle").exists() && !home.join("state").exists(),
+                "{id}: a refused plan leaves no bundle/ or state/"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }

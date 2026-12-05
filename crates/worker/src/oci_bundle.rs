@@ -58,15 +58,18 @@
 //! adapts the materializer's `MaterializedRoots` into it, so this module
 //! depends on no materializer type.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::egress_proxy::EgressPlumbing;
 use crate::oci_cgroup::AttemptContainment;
-use kata_provider_protocol::{OciBundlePlan, PinnedRuntime};
+use kata_provider_protocol::{
+    OciBundlePlan, PinnedRuntime, RootfsMountpoint, RootfsMountpointKind,
+};
 use kata_types::{
     KataError, KataResult,
     execution_contract::{Capsule, CapsuleNetwork, GuestAccess, GuestMapping, GuestPath},
-    nix_environment::NixEnvironmentManifest,
+    nix_environment::{NixEnvironmentManifest, StorePath},
     sandbox::NetPolicy,
     sandbox_seccomp::{OciFlagsSetArg, OciSeccompAction, oci_seccomp_rules},
     youki_pin::YoukiPin,
@@ -205,6 +208,11 @@ pub struct BundleMounts {
     /// `lowerdir` (shared immutable base tree) + `workdir` (per-attempt kernel
     /// scratch), with `self.work` as `upperdir`. `None` from [`Self::under`].
     work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
+    /// The closure entries the materializer's probe observed to be REGULAR
+    /// FILES on this host. Empty from [`Self::under`] — every closure entry is
+    /// then a directory; [`Self::with_closure_files`] sets it, and
+    /// [`spec_for`] refuses an entry the closure does not declare.
+    closure_files: BTreeSet<StorePath>,
 }
 
 /// The worker-resolved halves of an `Egress` capsule's `hooks.createContainer`
@@ -307,7 +315,24 @@ impl BundleMounts {
             git_view: None,
             toolhost: None,
             work_overlay: None,
+            closure_files: BTreeSet::new(),
         })
+    }
+
+    /// Mark `files` as the closure entries that are regular files on this
+    /// host (`crate::materialize::MaterializedRoots::closure_files`). Each
+    /// renders as a plain read-only `bind` over an empty FILE mountpoint
+    /// rather than an `rbind` over a directory one.
+    #[must_use]
+    pub fn with_closure_files(mut self, files: BTreeSet<StorePath>) -> Self {
+        self.closure_files = files;
+        self
+    }
+
+    /// The closure entries that are regular files on this host.
+    #[must_use]
+    pub const fn closure_files(&self) -> &BTreeSet<StorePath> {
+        &self.closure_files
     }
 
     /// Back `/work` with an in-kernel rootless `overlayfs` (`userxattr`) mount
@@ -476,6 +501,10 @@ fn utf8_source<'a>(path: &'a Path, which: &str) -> KataResult<&'a str> {
 /// * `budgets.memory_bytes` and `budgets.process_count` are non-zero. A zero is
 ///   not "unbounded" — it is a bound nobody set, and this route's whole claim is
 ///   that a stage runs bounded.
+/// * every one of the mounts' [`BundleMounts::closure_files`] is an entry of the
+///   environment's closure, and no `path_prepend` entry is equal to or beneath
+///   one of them — a regular file is bound as itself, so a `PATH` directory
+///   inside it names nothing.
 /// * the environment's closure is non-empty and its `path_prepend` is non-empty.
 ///   An empty `path_prepend` would render `PATH=:/bin`, whose leading empty entry
 ///   the shell reads as the CURRENT DIRECTORY — a `PATH` that resolves out of
@@ -805,6 +834,36 @@ pub fn spec_for_as(
         .iter()
         .map(|entry| entry.store_path.as_str())
         .collect();
+
+    // THE REGULAR-FILE CLOSURE ENTRIES — the probe's observation and the
+    // authorized closure are two halves of one claim: a file the closure does
+    // not declare is a mount nobody authorized, and a `PATH` entry at or under a
+    // file names no directory a shell could search.
+    for file in mounts.closure_files() {
+        if !store_paths.contains(&file.as_str()) {
+            return refuse(format!(
+                "the mounts mark {} as a regular-file closure entry, but it is not one of the {} \
+                 store paths in the authorized closure. A bind this plan cannot attribute to the \
+                 closure does not go in the bundle",
+                file.as_str(),
+                store_paths.len()
+            ));
+        }
+        let prefix = format!("{}/", file.as_str());
+        if let Some(entry) = environment
+            .path_prepend()
+            .iter()
+            .find(|entry| entry.as_str() == file.as_str() || entry.as_str().starts_with(&prefix))
+        {
+            return refuse(format!(
+                "the environment's path_prepend entry {} is at or beneath the closure entry {}, \
+                 which is a REGULAR FILE on this host. A PATH entry must be a directory; one \
+                 inside a file resolves nothing",
+                entry.as_str(),
+                file.as_str()
+            ));
+        }
+    }
 
     // EXHAUSTIVE DESTRUCTURE 3/3 — every mapping the capsule declares.
     let mut work_seen = false;
@@ -1218,8 +1277,9 @@ fn render_reference(
     .config_json)
 }
 
-/// Guest directories a provider must create inside the rootfs before starting the
-/// container.
+/// Guest mountpoints a provider must create inside the rootfs before starting the
+/// container — every one a directory save the regular-file closure entries
+/// ([`BundleMounts::closure_files`]), which are empty files.
 ///
 /// # Why these are `String` and not [`GuestPath`]
 ///
@@ -1239,21 +1299,32 @@ fn render_reference(
 fn rootfs_mountpoints(
     environment: &NixEnvironmentManifest,
     mounts: &BundleMounts,
-) -> KataResult<Vec<String>> {
-    let mut points: Vec<String> = Vec::new();
+) -> KataResult<Vec<RootfsMountpoint>> {
+    let directory = |path: &str| RootfsMountpoint {
+        path: path.to_owned(),
+        kind: RootfsMountpointKind::Directory,
+    };
+    let mut points: Vec<RootfsMountpoint> = Vec::new();
     for entry in environment.closure() {
-        points.push(entry.store_path.as_guest_path().as_str().to_owned());
+        points.push(RootfsMountpoint {
+            path: entry.store_path.as_guest_path().as_str().to_owned(),
+            kind: if mounts.closure_files().contains(&entry.store_path) {
+                RootfsMountpointKind::RegularFile
+            } else {
+                RootfsMountpointKind::Directory
+            },
+        });
     }
     for capsule_addressable in [GUEST_WORK, GUEST_OUT, GUEST_TMP] {
-        points.push(GuestPath::new(capsule_addressable)?.as_str().to_owned());
+        points.push(directory(GuestPath::new(capsule_addressable)?.as_str()));
     }
     // The git view's two mount targets — present exactly when the bundle
     // carries the mounts (the `spec_for` agreement check has already refused
     // either half alone). Runtime-owned roots like `/proc`'s: no capsule
     // mapping can name them.
     if mounts.git_view().is_some() {
-        points.push(GUEST_GIT_HISTORY.to_owned());
-        points.push(GUEST_GIT.to_owned());
+        points.push(directory(GUEST_GIT_HISTORY));
+        points.push(directory(GUEST_GIT));
     }
     // The tool host's directory — present exactly when the bundle binds it
     // (the `spec_for` agreement check). A DIRECTORY point, which the provider
@@ -1261,10 +1332,10 @@ fn rootfs_mountpoints(
     // directory, never of the program file, so the read-only rootfs needs no
     // file mount point.
     if mounts.toolhost().is_some() {
-        points.push(GUEST_TOOLHOST.to_owned());
+        points.push(directory(GUEST_TOOLHOST));
     }
-    points.push(GUEST_PROC.to_owned());
-    points.push(GUEST_DEV.to_owned());
+    points.push(directory(GUEST_PROC));
+    points.push(directory(GUEST_DEV));
     Ok(points)
 }
 
@@ -1328,12 +1399,20 @@ fn bundle_mounts(
         // source == destination, so a store path means the same thing inside the
         // container as it does in the manifest that authorized it. A relocated
         // store object would make every `/nix/store/...` string compiled into its
-        // own binaries wrong.
+        // own binaries wrong. A DIRECTORY entry is an `rbind`; a REGULAR-FILE entry
+        // is a plain `bind` (a file has no submounts to recurse into) over the empty
+        // file mountpoint `rootfs_mountpoints` names. Neither is `noexec`: a store
+        // file may be the program a stage runs.
+        let options: &[&str] = if mounts.closure_files().contains(&entry.store_path) {
+            &["bind", "ro", "nosuid", "nodev", "rprivate"]
+        } else {
+            &["rbind", "ro", "nosuid", "nodev", "rprivate"]
+        };
         built.push(mount(
             entry.store_path.as_str(),
             "none",
             entry.store_path.as_str(),
-            &["rbind", "ro", "nosuid", "nodev", "rprivate"],
+            options,
         )?);
     }
 
@@ -1872,34 +1951,263 @@ fn seccomp_arg(arg: OciFlagsSetArg) -> Result<LinuxSeccompArg, oci_spec::OciSpec
 }
 
 /// Write `plan`'s bundle into `bundle`: the `config.json` bytes verbatim and the
-/// rootfs mount points the plan names.
+/// rootfs mountpoints the plan names.
 ///
 /// `#[doc(hidden)] pub` and NOT a production path: `bin/kata-provider-youki` is
-/// the process whose job this is in production. It lives here rather than in a
-/// test because the bytes must land
-/// UNCHANGED — a test that re-serialized the plan would be running a container
-/// built from its own JSON, and the golden would then be measuring nothing.
+/// the process whose job this is in production, and it applies the same
+/// validation and modes. It lives here rather than in a test because the bytes
+/// must land UNCHANGED — a test that re-serialized the plan would be running a
+/// container built from its own JSON, and the golden would then be measuring
+/// nothing.
+///
+/// # Modes
+///
+/// Every directory it creates — `rootfs` and each component of every
+/// mountpoint's chain — is `chmod`ed to exactly `0o755`, and every regular-file
+/// mountpoint is an empty `0o644` file: the rootfs is the container's `/`, and
+/// a mode inherited from the host's umask (`0775` under `0002`) would hand the
+/// guest a group-writable `/`, `/nix` and `/nix/store`.
 ///
 /// # Errors
-/// [`KataError::Validation`] naming the path that could not be created or written,
-/// and a `rootfs_mountpoints` entry that is not an absolute guest path.
+/// [`KataError::Validation`] for every mountpoint [`validate_rootfs_mountpoints`]
+/// refuses — checked before anything is created, so a refusal leaves no
+/// `rootfs` behind — and naming the path that could not be created or written.
 #[doc(hidden)]
 pub fn materialize_bundle(plan: &OciBundlePlan, bundle: &Path) -> KataResult<()> {
+    let points = validate_rootfs_mountpoints(&plan.rootfs_mountpoints, &plan.config_json)
+        .map_err(|reason| KataError::Validation(format!("oci bundle: {reason}")))?;
     let fail = |what: &str, error: std::io::Error| {
         KataError::Validation(format!("oci bundle: {what} failed: {error}"))
     };
+    std::fs::create_dir_all(bundle).map_err(|e| fail("creating the bundle directory", e))?;
     let rootfs = bundle.join(ROOTFS_DIRECTORY);
-    std::fs::create_dir_all(&rootfs).map_err(|e| fail("creating the rootfs", e))?;
-    for point in &plan.rootfs_mountpoints {
-        let relative = point.strip_prefix('/').ok_or_else(|| {
-            KataError::Validation(format!(
-                "oci bundle: rootfs mount point {point:?} is not absolute, so it names no \
-                 directory inside the rootfs"
-            ))
-        })?;
-        std::fs::create_dir_all(rootfs.join(relative))
-            .map_err(|e| fail(&format!("creating the mount point {point}"), e))?;
+    ensure_directory_0755(&rootfs).map_err(|e| fail("creating the rootfs", e))?;
+    for (relative, kind) in &points {
+        create_rootfs_mountpoint(&rootfs, relative, *kind)
+            .map_err(|e| fail(&format!("creating the mount point /{relative}"), e))?;
     }
     std::fs::write(bundle.join("config.json"), plan.config_json.as_bytes())
         .map_err(|e| fail("writing config.json", e))
+}
+
+/// The mode of every directory a bundle's rootfs holds.
+const ROOTFS_DIRECTORY_MODE: u32 = 0o755;
+/// The mode of every empty regular-file mountpoint a bundle's rootfs holds.
+const ROOTFS_FILE_MODE: u32 = 0o644;
+
+/// Every mountpoint of a plan, as a rootfs-relative path and its kind — or the
+/// reason the plan is refused.
+///
+/// # Refused set
+///
+/// * a path that is not absolute, is `/` itself, or has a component that is
+///   not a plain name (`.`, `..`, an empty one from `//` or a trailing `/`);
+/// * a path named twice;
+/// * a path beneath a `RegularFile` mountpoint — a file has no children;
+/// * `config_json` that does not parse, or whose `mounts` is not an array;
+/// * a mountpoint whose `config.json` mount (by `destination`) is a bind
+///   (`type: bind`, or an option `bind`/`rbind`) whose `source` is not an
+///   absolute `..`-free path, is absent, is not a directory or regular file
+///   (read with `symlink_metadata`, so a symlink is refused as a symlink), or
+///   whose kind disagrees with the mountpoint's;
+/// * a `RegularFile` mountpoint with no `config.json` mount, or a non-bind one.
+fn validate_rootfs_mountpoints(
+    points: &[RootfsMountpoint],
+    config_json: &str,
+) -> Result<Vec<(String, RootfsMountpointKind)>, String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut validated = Vec::with_capacity(points.len());
+    for RootfsMountpoint { path, kind } in points {
+        let relative = path.strip_prefix('/').ok_or_else(|| {
+            format!(
+                "rootfs mount point {path:?} is not absolute, so it names nothing in the rootfs"
+            )
+        })?;
+        if relative.is_empty() {
+            return Err(format!(
+                "rootfs mount point {path:?} is the rootfs itself; a mountpoint is created beneath \
+                 it, never over it"
+            ));
+        }
+        if relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return Err(format!(
+                "rootfs mount point {path:?} has a component that is not a plain name (`.`, \
+                 `..` or an empty one); anything else could name a path outside the rootfs"
+            ));
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(format!("rootfs mount point {path:?} is named twice"));
+        }
+        validated.push((relative.to_owned(), *kind));
+    }
+    for (file, kind) in &validated {
+        if *kind != RootfsMountpointKind::RegularFile {
+            continue;
+        }
+        let prefix = format!("{file}/");
+        if let Some((beneath, _)) = validated
+            .iter()
+            .find(|(other, _)| other.starts_with(&prefix))
+        {
+            return Err(format!(
+                "rootfs mount point /{beneath} is beneath /{file}, which is a regular-file \
+                 mountpoint; a file has no children"
+            ));
+        }
+    }
+    let config: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|error| format!("config.json does not parse: {error}"))?;
+    let mounts = match config.get("mounts") {
+        None => &Vec::new(),
+        Some(serde_json::Value::Array(mounts)) => mounts,
+        Some(_) => return Err("config.json's `mounts` is not an array".to_owned()),
+    };
+    for (relative, kind) in &validated {
+        let path = format!("/{relative}");
+        let mut saw_bind = false;
+        for mount in mounts.iter().filter(|mount| {
+            mount.get("destination").and_then(serde_json::Value::as_str) == Some(path.as_str())
+                && is_bind_mount(mount)
+        }) {
+            saw_bind = true;
+            let source = mount
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            check_bind_source(&path, source, *kind)?;
+        }
+        if !saw_bind && *kind == RootfsMountpointKind::RegularFile {
+            return Err(format!(
+                "rootfs mount point {path} is a regular file, but config.json carries no bind \
+                 mount at it; an empty file mountpoint is only ever a bind's target"
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+/// Whether one `config.json` mount is a bind: `type: bind`, or a `bind` /
+/// `rbind` option (the form kata renders, with `type: none`).
+fn is_bind_mount(mount: &serde_json::Value) -> bool {
+    mount.get("type").and_then(serde_json::Value::as_str) == Some("bind")
+        || mount
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| matches!(option.as_str(), Some("bind" | "rbind")))
+            })
+}
+
+/// The host half of a bind's two-halves agreement: the source exists, is not
+/// followed if it is a symlink, and is the kind the mountpoint is.
+fn check_bind_source(path: &str, source: &str, kind: RootfsMountpointKind) -> Result<(), String> {
+    let source_path = Path::new(source);
+    if !source_path.is_absolute()
+        || source_path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "rootfs mount point {path}'s bind source {source:?} is not an absolute `..`-free path"
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(source_path).map_err(|error| {
+        format!("rootfs mount point {path}'s bind source {source} cannot be read: {error}")
+    })?;
+    let file_type = metadata.file_type();
+    let observed = if file_type.is_dir() {
+        RootfsMountpointKind::Directory
+    } else if file_type.is_file() {
+        RootfsMountpointKind::RegularFile
+    } else {
+        return Err(format!(
+            "rootfs mount point {path}'s bind source {source} is a {}; only a directory or a \
+             regular file is bound",
+            describe_file_type(file_type)
+        ));
+    };
+    if observed != kind {
+        return Err(format!(
+            "rootfs mount point {path} is planned as {kind:?} but its bind source {source} is a \
+             {observed:?}; the kernel refuses a bind whose source and target kinds differ"
+        ));
+    }
+    Ok(())
+}
+
+/// A non-directory, non-regular file type, by name.
+fn describe_file_type(file_type: std::fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt as _;
+    if file_type.is_symlink() {
+        "symlink"
+    } else if file_type.is_fifo() {
+        "fifo"
+    } else if file_type.is_socket() {
+        "socket"
+    } else if file_type.is_block_device() {
+        "block device"
+    } else if file_type.is_char_device() {
+        "character device"
+    } else {
+        "unknown file type"
+    }
+}
+
+/// `dir` as a directory of mode exactly `0o755`: created when absent (and
+/// then `chmod`ed, so the umask has no say), refused when it is present as
+/// anything but a real directory.
+fn ensure_directory_0755(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(ROOTFS_DIRECTORY_MODE))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", dir.display()),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Create one validated mountpoint beneath `rootfs`, component by component.
+fn create_rootfs_mountpoint(
+    rootfs: &Path,
+    relative: &str,
+    kind: RootfsMountpointKind,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut current = rootfs.to_path_buf();
+    let segments: Vec<&str> = relative.split('/').collect();
+    let (last, parents) = segments
+        .split_last()
+        .expect("a validated mountpoint has at least one component");
+    for segment in parents {
+        current.push(segment);
+        ensure_directory_0755(&current)?;
+    }
+    current.push(last);
+    match kind {
+        RootfsMountpointKind::Directory => ensure_directory_0755(&current),
+        RootfsMountpointKind::RegularFile => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(ROOTFS_FILE_MODE)
+                .open(&current)?;
+            file.set_permissions(std::fs::Permissions::from_mode(ROOTFS_FILE_MODE))
+        }
+    }
 }

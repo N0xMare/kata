@@ -385,8 +385,11 @@ fn environment() -> NixEnvironmentManifest {
 struct FakeProbe;
 
 impl StorePathProbe for FakeProbe {
-    fn present(&self, _path: &StorePath) -> kata_types::KataResult<bool> {
-        Ok(true)
+    fn inspect(
+        &self,
+        _path: &StorePath,
+    ) -> kata_types::KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(Some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 
@@ -972,8 +975,12 @@ fn a_declared_view_plans_its_two_mounts() {
     );
     // And the rootfs pre-creates both mountpoints so the runtime does not
     // shadow the binds.
-    assert!(plan.rootfs_mountpoints.iter().any(|p| p == "/git-history"));
-    assert!(plan.rootfs_mountpoints.iter().any(|p| p == "/git"));
+    assert!(
+        plan.rootfs_mountpoints
+            .iter()
+            .any(|p| p.path == "/git-history")
+    );
+    assert!(plan.rootfs_mountpoints.iter().any(|p| p.path == "/git"));
 }
 
 /// The agreement, REFUSED halves: either without the other is a bundle kata

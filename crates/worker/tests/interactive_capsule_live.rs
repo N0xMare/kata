@@ -218,8 +218,13 @@ impl BlobSource for BytesForbidden {
 struct RealStore;
 
 impl StorePathProbe for RealStore {
-    fn present(&self, path: &StorePath) -> KataResult<bool> {
-        Ok(Path::new(path.as_str()).is_dir())
+    fn inspect(
+        &self,
+        path: &StorePath,
+    ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(Path::new(path.as_str())
+            .is_dir()
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 
@@ -726,7 +731,10 @@ async fn frame_ordering_body() {
 
         let plan = kata_provider_protocol::OciBundlePlan {
             config_json: r#"{"ociVersion":"1.1.0"}"#.to_owned(),
-            rootfs_mountpoints: vec!["/work".to_owned()],
+            rootfs_mountpoints: vec![kata_provider_protocol::RootfsMountpoint {
+                path: "/work".to_owned(),
+                kind: kata_provider_protocol::RootfsMountpointKind::Directory,
+            }],
             container_id: "kata-frame-ordering-probe".to_owned(),
             youki: kata_provider_protocol::PinnedRuntime {
                 store_path: "/nix/store/0000000000000000000000000000000f-youki/bin/youki"

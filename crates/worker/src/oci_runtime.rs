@@ -1453,6 +1453,13 @@ pub fn run_throwaway_container_with(
     let bin = bundle.join("rootfs").join("bin");
     std::fs::create_dir_all(&bin)
         .map_err(|e| harness("creating the bundle rootfs", e.to_string()))?;
+    // The rootfs is the container's `/`: its mode is stated, not inherited from
+    // this process's umask (`0775` under `0002`).
+    for directory in [bundle.join("rootfs"), bin.clone()] {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| harness("setting the bundle rootfs mode", e.to_string()))?;
+    }
     let payload = static_payload().ok_or_else(|| {
         harness(
             "locating a statically linked payload",

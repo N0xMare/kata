@@ -54,8 +54,11 @@ use kata_worker::oci_driver::{
 struct EverythingAbsent;
 
 impl StorePathProbe for EverythingAbsent {
-    fn present(&self, _path: &StorePath) -> KataResult<bool> {
-        Ok(false)
+    fn inspect(
+        &self,
+        _path: &StorePath,
+    ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(None)
     }
 }
 
@@ -431,8 +434,11 @@ async fn a_refusal_after_materialization_removes_the_attempt_root() {
     // answers from a fixed list rather than the host's store, so this stays host-free.
     struct EverythingPresent;
     impl StorePathProbe for EverythingPresent {
-        fn present(&self, _path: &StorePath) -> KataResult<bool> {
-            Ok(true)
+        fn inspect(
+            &self,
+            _path: &StorePath,
+        ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+            Ok(Some(kata_worker::materialize::StorePathKind::Directory))
         }
     }
     let refusal = driver
@@ -612,8 +618,11 @@ async fn an_elapsed_prepare_budget_refuses_before_the_provider_is_launched() {
     let trees = kata_worker::materialize::DeclaredTreeResolver::new(vec![empty], &source);
     struct EverythingPresent;
     impl StorePathProbe for EverythingPresent {
-        fn present(&self, _path: &StorePath) -> KataResult<bool> {
-            Ok(true)
+        fn inspect(
+            &self,
+            _path: &StorePath,
+        ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+            Ok(Some(kata_worker::materialize::StorePathKind::Directory))
         }
     }
     let (_never, cancel) = tokio::sync::oneshot::channel();
@@ -674,8 +683,11 @@ async fn the_capsule_route_launches_its_provider_with_the_capsules_own_wall_cloc
     };
     struct ClosurePresent;
     impl StorePathProbe for ClosurePresent {
-        fn present(&self, _path: &StorePath) -> KataResult<bool> {
-            Ok(true)
+        fn inspect(
+            &self,
+            _path: &StorePath,
+        ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+            Ok(Some(kata_worker::materialize::StorePathKind::Directory))
         }
     }
     let root = tempfile::tempdir().expect("a tempdir");

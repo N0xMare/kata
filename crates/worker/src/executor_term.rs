@@ -597,11 +597,12 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for `agent_harness` moving when `nanocode_antigravity` and
-        // `HOST_SET_ANTIGRAVITY` were added to `kata_agent_nanocode::harness_identity()`.
+        // Re-pinned for `tool_host` moving: `crates/provider-protocol/src` folds into
+        // `TOOLHOST_SOURCE_DIGEST`, and Provider Protocol v11 typed
+        // `OciBundlePlan::rootfs_mountpoints` as `RootfsMountpoint`s.
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "554a0991384ae5f2c657dbb4ba8040363df178ca265eb19302a97c1fa835155d",
+            "e831f626552b95b2a1b588b442dbbbefe3b50661367799c35dd5765035eb287d",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

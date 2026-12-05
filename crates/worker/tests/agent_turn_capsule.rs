@@ -179,11 +179,13 @@ impl kata_worker::plane_index::EnvironmentIndex for FixedIndex {
 struct FixedProbe(bool);
 
 impl kata_worker::materialize::StorePathProbe for FixedProbe {
-    fn present(
+    fn inspect(
         &self,
         _path: &kata_types::nix_environment::StorePath,
-    ) -> kata_types::KataResult<bool> {
-        Ok(self.0)
+    ) -> kata_types::KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(self
+            .0
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 

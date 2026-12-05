@@ -580,7 +580,10 @@ fn every_frame_round_trips_through_the_real_codec() {
     {
         let plan = OciBundlePlan {
             config_json: r#"{"ociVersion":"1.0.2"}"#.to_owned(),
-            rootfs_mountpoints: vec!["/work".to_owned()],
+            rootfs_mountpoints: vec![kata_provider_protocol::RootfsMountpoint {
+                path: "/work".to_owned(),
+                kind: kata_provider_protocol::RootfsMountpointKind::Directory,
+            }],
             container_id: "kata-roundtrip".to_owned(),
             youki: basis().youki,
             cgroup_parent: None,

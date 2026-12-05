@@ -236,8 +236,13 @@ impl BlobSource for BytesForbidden {
 struct RealStore;
 
 impl StorePathProbe for RealStore {
-    fn present(&self, path: &StorePath) -> KataResult<bool> {
-        Ok(Path::new(path.as_str()).is_dir())
+    fn inspect(
+        &self,
+        path: &StorePath,
+    ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(Path::new(path.as_str())
+            .is_dir()
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 

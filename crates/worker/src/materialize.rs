@@ -97,6 +97,7 @@
 //! never opens or writes through a link at all. The paths in this module's
 //! error messages are for the READER; nothing resolves them.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -200,19 +201,34 @@ pub trait TreeResolver: Send + Sync {
     fn tree_reference(&self, artifact: ArtifactId) -> KataResult<ArtifactRef>;
 }
 
-/// Whether a Nix store path is present on THIS host.
+/// What kind of filesystem object a present Nix store path is.
+///
+/// A closure entry is BOUND at its store path, and the bind's mountpoint must
+/// match the source's kind: a directory source needs a directory mountpoint, a
+/// regular-file source (a `.drv`, a bare `builtins.toFile` output) a regular
+/// file. These are the only two kinds a closure entry may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorePathKind {
+    /// A store directory — rendered as a recursive bind over a directory mountpoint.
+    Directory,
+    /// A store regular file — rendered as a plain bind over an empty file mountpoint.
+    RegularFile,
+}
+
+/// Whether, and as what kind, a Nix store path is present on THIS host.
 pub trait StorePathProbe: Send + Sync {
-    /// `true` when the store object exists locally. A probe that cannot tell
-    /// returns an error; it never guesses, because "assume present" is the answer
-    /// that turns a missing closure into a container that starts and behaves
-    /// differently.
-    fn present(&self, path: &StorePath) -> KataResult<bool>;
+    /// `Some(kind)` when the store object exists locally, `None` when it does
+    /// not. A probe that cannot tell — or that finds an object of a kind no bind
+    /// can carry — returns an error; it never guesses, because "assume present"
+    /// is the answer that turns a missing closure into a container that starts
+    /// and behaves differently.
+    fn inspect(&self, path: &StorePath) -> KataResult<Option<StorePathKind>>;
 }
 
 /// [`StorePathProbe`] over the real `/nix/store`.
 ///
 /// It `stat`s the store path with `AT_SYMLINK_NOFOLLOW` and answers on
-/// EXISTENCE ONLY — not on contents, not on a NAR hash. That is the whole claim:
+/// EXISTENCE AND FILE TYPE ONLY — not on contents, not on a NAR hash. That is the whole claim:
 /// the closure's integrity is `kata_types::nix_environment::IntegrityPolicy`'s
 /// business at DECLARE time, and re-litigating it here would be a second,
 /// weaker answer to a question already answered.
@@ -220,20 +236,49 @@ pub trait StorePathProbe: Send + Sync {
 pub struct LocalStorePathProbe;
 
 impl StorePathProbe for LocalStorePathProbe {
-    fn present(&self, path: &StorePath) -> KataResult<bool> {
-        match rustix::fs::statat(
-            rustix::fs::CWD,
-            path.as_str(),
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(_) => Ok(true),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => Ok(false),
-            Err(error) => Err(io_refused(
-                &format!("stat of closure path {}", path.as_str()),
-                &error,
-            )),
-        }
+    fn inspect(&self, path: &StorePath) -> KataResult<Option<StorePathKind>> {
+        inspect_local_store_path(Path::new(path.as_str()))
     }
+}
+
+/// [`LocalStorePathProbe`]'s answer for one host path, without following a
+/// final symlink.
+///
+/// # Refused set
+///
+/// Exactly the present objects that are neither a directory nor a regular file —
+/// a symlink, FIFO, socket, block or character device, or an unknown type —
+/// refused `environment_closure_unsupported_entry` naming the path and the
+/// observed type; plus any `stat` failure other than `ENOENT`/`ENOTDIR`
+/// (which answer `None`, absent).
+pub(crate) fn inspect_local_store_path(path: &Path) -> KataResult<Option<StorePathKind>> {
+    use rustix::fs::FileType;
+    let stat =
+        match rustix::fs::statat(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
+            Err(error) => {
+                return Err(io_refused(
+                    &format!("stat of closure path {}", path.display()),
+                    &error,
+                ));
+            }
+        };
+    let observed = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => return Ok(Some(StorePathKind::Directory)),
+        FileType::RegularFile => return Ok(Some(StorePathKind::RegularFile)),
+        FileType::Symlink => "symlink",
+        FileType::Fifo => "fifo",
+        FileType::Socket => "socket",
+        FileType::BlockDevice => "block device",
+        FileType::CharacterDevice => "character device",
+        FileType::Unknown => "unknown file type",
+    };
+    Err(refused(&format!(
+        "environment_closure_unsupported_entry: closure path {} is a {observed}; a closure \
+         entry is bound at its store path and only a directory or a regular file can be bound",
+        path.display()
+    )))
 }
 
 /// [`TreeResolver`] over the artifact references the assignment CARRIES.
@@ -330,6 +375,10 @@ pub struct MaterializedRoots {
     /// `/work` was materialized directly (no lower cache, empty tree, or
     /// confined `CapsuleWorkView`).
     pub work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
+    /// The closure entries that are REGULAR FILES on this host, as the probe
+    /// observed them — every other closure entry is a directory. The OCI bundle
+    /// renders these as a plain `bind` over an empty file mountpoint.
+    pub closure_files: BTreeSet<StorePath>,
 }
 
 /// Materialize one capsule's mappings beneath `root`.
@@ -423,7 +472,7 @@ pub fn materialize_with_overlay_cache(
     execution: ulid::Ulid,
     overlay_lower_cache: Option<&Path>,
 ) -> KataResult<MaterializedRoots> {
-    verify_closure_present(environment, probe)?;
+    let closure_files = verify_closure_present(environment, probe)?;
 
     std::fs::create_dir_all(root)
         .map_err(|error| io_refused(&format!("create attempt root {}", root.display()), &error))?;
@@ -512,6 +561,7 @@ pub fn materialize_with_overlay_cache(
         work_snapshot,
         git_view,
         work_overlay,
+        closure_files,
     })
 }
 
@@ -569,30 +619,41 @@ fn refuse_non_empty_tmpfs_mapping(
 ///
 /// # Errors
 ///
-/// `environment_closure_incomplete`, naming the absent store path.
+/// `environment_closure_incomplete`, naming the absent store path; the probe's own
+/// refusals (`environment_closure_unsupported_entry` for an entry that is neither a
+/// directory nor a regular file).
 pub fn verify_closure_present_for_route(
     environment: &NixEnvironmentManifest,
     probe: &dyn StorePathProbe,
 ) -> KataResult<()> {
-    verify_closure_present(environment, probe)
+    verify_closure_present(environment, probe).map(drop)
 }
 
+/// Returns the closure entries that are regular files; every other entry is a
+/// directory.
 fn verify_closure_present(
     environment: &NixEnvironmentManifest,
     probe: &dyn StorePathProbe,
-) -> KataResult<()> {
+) -> KataResult<BTreeSet<StorePath>> {
+    let mut files = BTreeSet::new();
     for entry in environment.closure() {
-        if !probe.present(&entry.store_path)? {
-            return Err(refused(&format!(
-                "environment_closure_incomplete: environment {}'s closure entry {} is not present \
+        match probe.inspect(&entry.store_path)? {
+            Some(StorePathKind::Directory) => {}
+            Some(StorePathKind::RegularFile) => {
+                files.insert(entry.store_path.clone());
+            }
+            None => {
+                return Err(refused(&format!(
+                    "environment_closure_incomplete: environment {}'s closure entry {} is not present \
                  on this worker; the closure is BOUND at its store paths, never materialized, so \
                  an absent entry has nothing for this module to substitute",
-                environment.label(),
-                entry.store_path.as_str()
-            )));
+                    environment.label(),
+                    entry.store_path.as_str()
+                )));
+            }
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Which created root a mapping's guest path names.
@@ -1192,6 +1253,70 @@ mod tests {
 
     use kata_types::execution_contract::ArtifactPrivacy;
     use kata_types::tree_artifact::TreePath;
+
+    /// **The local probe answers a directory and a regular file by KIND, absence
+    /// as `None`, and refuses every other type by name — without following a
+    /// final symlink.**
+    ///
+    /// The fixtures are made by the OS (`mkfifo`, a bound Unix socket, real
+    /// symlinks), not by the code under test.
+    ///
+    /// **Would red if:** the probe answered on existence alone (a regular file
+    /// would read as a directory and youki would bind it over a directory
+    /// mountpoint — `ENOTDIR`), followed a symlink (a link to a directory would
+    /// read as one), or admitted a FIFO or socket.
+    #[test]
+    fn inspect_local_store_path_accepts_dir_and_regular_file_and_refuses_other_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("a-dir")).unwrap();
+        std::fs::write(root.join("a-file.drv"), b"Derive(...)").unwrap();
+        std::os::unix::fs::symlink(root.join("a-file.drv"), root.join("link-to-file")).unwrap();
+        std::os::unix::fs::symlink(root.join("a-dir"), root.join("link-to-dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(root.join("a-fifo"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo made the fixture FIFO");
+        let _listener = std::os::unix::net::UnixListener::bind(root.join("a-socket")).unwrap();
+
+        assert_eq!(
+            inspect_local_store_path(&root.join("a-dir")).unwrap(),
+            Some(StorePathKind::Directory)
+        );
+        assert_eq!(
+            inspect_local_store_path(&root.join("a-file.drv")).unwrap(),
+            Some(StorePathKind::RegularFile)
+        );
+        assert_eq!(
+            inspect_local_store_path(&root.join("absent")).unwrap(),
+            None
+        );
+        assert_eq!(
+            inspect_local_store_path(&root.join("a-file.drv/beneath")).unwrap(),
+            None,
+            "ENOTDIR is absence"
+        );
+        for (name, observed) in [
+            ("link-to-file", "symlink"),
+            ("link-to-dir", "symlink"),
+            ("dangling", "symlink"),
+            ("a-fifo", "fifo"),
+            ("a-socket", "socket"),
+        ] {
+            let path = root.join(name);
+            let message = inspect_local_store_path(&path)
+                .expect_err("only a directory or a regular file is a closure entry")
+                .to_string();
+            assert!(
+                message.contains("environment_closure_unsupported_entry")
+                    && message.contains(&path.display().to_string())
+                    && message.contains(&format!("is a {observed};")),
+                "{name}: refused by name, path and observed type: {message}"
+            );
+        }
+    }
 
     /// `open_child_file`'s `O_NOFOLLOW` is a REFUSAL, not a walk detail: a
     /// symlink planted at a name the walk believes is a file must error

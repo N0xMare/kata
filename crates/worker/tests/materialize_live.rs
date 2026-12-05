@@ -194,8 +194,15 @@ struct FakeProbe {
 }
 
 impl StorePathProbe for FakeProbe {
-    fn present(&self, path: &StorePath) -> kata_types::KataResult<bool> {
-        Ok(self.present.iter().any(|known| known == path.as_str()))
+    fn inspect(
+        &self,
+        path: &StorePath,
+    ) -> kata_types::KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(self
+            .present
+            .iter()
+            .any(|known| known == path.as_str())
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 
@@ -687,10 +694,11 @@ fn an_absent_closure_entry_is_refused_before_anything_is_written() {
     // path no host can hold: the fake above is a determinism device, not a
     // different answer.
     let absent = StorePath::new(STORE_PATH).expect("a valid store path");
-    assert!(
-        !LocalStorePathProbe
-            .present(&absent)
+    assert_eq!(
+        LocalStorePathProbe
+            .inspect(&absent)
             .expect("the probe reads"),
+        None,
         "a fabricated store path is absent on every host"
     );
 }

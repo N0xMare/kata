@@ -95,8 +95,13 @@ const ABSENT: &str = "/nix/store/1111111111111111111111111111111b-coreutils-9.5"
 struct FixedProbe(bool);
 
 impl StorePathProbe for FixedProbe {
-    fn present(&self, _path: &StorePath) -> kata_types::KataResult<bool> {
-        Ok(self.0)
+    fn inspect(
+        &self,
+        _path: &StorePath,
+    ) -> kata_types::KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(self
+            .0
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
     }
 }
 

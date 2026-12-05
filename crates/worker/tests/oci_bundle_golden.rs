@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kata_provider_protocol::OciBundlePlan;
+use kata_provider_protocol::{OciBundlePlan, RootfsMountpoint, RootfsMountpointKind};
 use kata_types::{
     execution_contract::{
         ArtifactId, Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess, EnvironmentId,
@@ -1565,7 +1565,10 @@ fn the_toolhost_bundle_binds_its_directory_read_only_and_execs_the_toolhost() {
         config["process"]["env"],
         serde_json::json!([format!("PATH={BUSYBOX}/bin:/bin"), "HOME=/tmp", "TERM=dumb"])
     );
-    assert!(plan.rootfs_mountpoints.contains(&"/.kata".to_owned()));
+    assert!(plan.rootfs_mountpoints.contains(&RootfsMountpoint {
+        path: "/.kata".to_owned(),
+        kind: RootfsMountpointKind::Directory,
+    }));
 
     let command = plan_toolhost(&capsule(), &mounts()).expect("the command capsule plans");
     assert!(!command.config_json.contains("/.kata"));
@@ -1573,7 +1576,7 @@ fn the_toolhost_bundle_binds_its_directory_read_only_and_execs_the_toolhost() {
         !command
             .rootfs_mountpoints
             .iter()
-            .any(|point| point == "/.kata")
+            .any(|point| point.path == "/.kata")
     );
 }
 
@@ -1650,4 +1653,308 @@ fn a_nanocode_capsule_carries_no_credential() {
         .filter_map(|entry| entry.as_str()?.split('=').next())
         .collect();
     assert_eq!(names, ["PATH", "HOME", "TERM"]);
+}
+
+// ---------------------------------------------------------------------------
+// Regular-file closure entries and the rootfs modes
+// ---------------------------------------------------------------------------
+
+/// A store path that is a REGULAR FILE on a real host — a derivation, the shape
+/// `nix path-info -r` puts in a dev closure. Never read by these plan-only arms.
+const DRV_FILE: &str = "/nix/store/00000000000000000000000000000001-busybox.drv";
+
+/// [`environment`] plus [`DRV_FILE`] as a second root and closure entry, with
+/// `path_prepend` as given.
+fn environment_with_file(path_prepend: Vec<GuestPath>) -> NixEnvironmentManifest {
+    let entry = |path: &str| ClosureEntry {
+        store_path: StorePath::new(path).expect("a store path"),
+        nar_hash: BUSYBOX_NAR_HASH.into(),
+        nar_size: BUSYBOX_NAR_SIZE,
+        references: vec![],
+        ca: None,
+    };
+    NixEnvironmentManifest::new(
+        "bundle-busybox-with-drv",
+        PlatformRef::new("x86_64-linux", hash(11)),
+        Provenance::StorePaths {
+            nixpkgs_attribute: "nixpkgs#pkgsStatic.busybox".into(),
+        },
+        vec![
+            StorePath::new(BUSYBOX).expect("a store path"),
+            StorePath::new(DRV_FILE).expect("a store path"),
+        ],
+        vec![entry(BUSYBOX), entry(DRV_FILE)],
+        path_prepend,
+        IntegrityPolicy {
+            verify: NarVerification::NarHashAndSignatures,
+            sigs_needed: 1,
+            required_signers: vec!["cache.nixos.org-1".into()],
+            allow_unsigned_content_addressed: false,
+            verify_contents_at_declare: false,
+        },
+        kata_types::execution_contract::ArtifactPrivacy::Public,
+        RetentionIntent {
+            class: RetentionClass::Cache,
+        },
+        "nix-store --realise",
+    )
+    .expect("the fixture environment is well formed")
+}
+
+fn busybox_bin() -> Vec<GuestPath> {
+    vec![GuestPath::new(format!("{BUSYBOX}/bin")).expect("a store path's bin directory")]
+}
+
+fn drv_files() -> std::collections::BTreeSet<StorePath> {
+    [StorePath::new(DRV_FILE).expect("a store path")]
+        .into_iter()
+        .collect()
+}
+
+/// **A regular-file closure entry renders as a plain read-only `bind` over a
+/// `RegularFile` mountpoint; a directory entry is unchanged.**
+///
+/// **Would red if:** the file were rendered as an `rbind` over a directory
+/// mountpoint (youki's `prepare_rootfs` fails `ENOTDIR`), gained `noexec`, or
+/// the directory entry's options moved (the committed golden would too).
+#[test]
+fn a_regular_file_closure_entry_renders_a_plain_bind_over_a_file_mountpoint() {
+    let plan = spec_for_as(
+        &capsule(),
+        &environment_with_file(busybox_bin()),
+        &mounts().with_closure_files(drv_files()),
+        &containment(),
+        NetPolicy::Offline,
+        None,
+        GOLDEN_UID,
+        GOLDEN_GID,
+    )
+    .expect("a declared regular-file closure entry plans");
+    let config: serde_json::Value = serde_json::from_str(&plan.config_json).expect("json");
+    let mount_at = |destination: &str| -> serde_json::Value {
+        config["mounts"]
+            .as_array()
+            .expect("mounts")
+            .iter()
+            .find(|mount| mount["destination"] == destination)
+            .cloned()
+            .unwrap_or_else(|| panic!("no mount at {destination}"))
+    };
+    let file = mount_at(DRV_FILE);
+    assert_eq!(file["type"], "none");
+    assert_eq!(file["source"], DRV_FILE);
+    assert_eq!(
+        file["options"],
+        serde_json::json!(["bind", "ro", "nosuid", "nodev", "rprivate"])
+    );
+    assert_eq!(
+        mount_at(BUSYBOX)["options"],
+        serde_json::json!(["rbind", "ro", "nosuid", "nodev", "rprivate"])
+    );
+    assert!(plan.rootfs_mountpoints.contains(&RootfsMountpoint {
+        path: DRV_FILE.to_owned(),
+        kind: RootfsMountpointKind::RegularFile,
+    }));
+    assert!(plan.rootfs_mountpoints.contains(&RootfsMountpoint {
+        path: BUSYBOX.to_owned(),
+        kind: RootfsMountpointKind::Directory,
+    }));
+    assert_eq!(
+        plan.rootfs_mountpoints
+            .iter()
+            .filter(|point| point.kind == RootfsMountpointKind::RegularFile)
+            .count(),
+        1,
+        "only the file entry is a file mountpoint: {:?}",
+        plan.rootfs_mountpoints
+    );
+}
+
+/// **The probe's regular-file set and the authorized closure must agree**: a
+/// file the closure does not declare is refused, and so is a `path_prepend`
+/// entry equal to or beneath a regular-file entry.
+///
+/// **Would red if:** either agreement check were removed.
+#[test]
+fn the_regular_file_closure_halves_must_agree() {
+    let message = refusal(
+        &capsule(),
+        &environment(),
+        &mounts().with_closure_files(drv_files()),
+        NetPolicy::Offline,
+    );
+    assert!(
+        message.contains(DRV_FILE) && message.contains("not one of the"),
+        "an undeclared regular file is refused by name: {message}"
+    );
+    for prepend in [DRV_FILE.to_owned(), format!("{DRV_FILE}/bin")] {
+        let mut path_prepend = busybox_bin();
+        path_prepend.push(GuestPath::new(prepend.clone()).expect("a guest path"));
+        let message = refusal(
+            &capsule(),
+            &environment_with_file(path_prepend),
+            &mounts().with_closure_files(drv_files()),
+            NetPolicy::Offline,
+        );
+        assert!(
+            message.contains("path_prepend") && message.contains(&prepend),
+            "a PATH entry at or under a regular file is refused: {message}"
+        );
+    }
+}
+
+/// The environment variable that marks a re-executed child running under
+/// `umask 0000`.
+const UMASK_CHILD: &str = "KATA_OCI_BUNDLE_GOLDEN_UMASK_0000_CHILD";
+
+/// Run `test` again in a child process whose umask is `0000` and return
+/// `false`, or — in that child — confirm the umask out of `/proc` and return
+/// `true` so the caller runs its body.
+///
+/// Under `umask 0000` a bare `mkdir` makes `0777`, so every mode the body
+/// asserts was STATED by the code under test rather than inherited.
+fn under_umask_0000(test: &str) -> bool {
+    if std::env::var_os(UMASK_CHILD).is_some() {
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        assert!(
+            status.lines().any(|line| line == "Umask:\t0000"),
+            "the re-executed child runs under umask 0000: {status}"
+        );
+        return true;
+    }
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 0000 && exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(UMASK_CHILD, "1")
+        .output()
+        .expect("re-executing the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "the umask-0000 child failed or ran nothing:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// **`materialize_bundle` states every mode: `0o755` on the rootfs and every
+/// directory in it, `0o644` on an empty regular-file mountpoint — and refuses a
+/// symlink or FIFO bind source before writing anything.**
+///
+/// Run under `umask 0000`; read back with `symlink_metadata`, not through the
+/// code under test.
+///
+/// **Would red if:** the rootfs or an intermediate (`/nix`, `/nix/store`)
+/// were made with a bare `create_dir_all` (`0777` here, `0775` under the
+/// common `0002`), the file mountpoint were a directory, or a refusal left a
+/// `bundle/` behind.
+#[test]
+fn materialize_bundle_states_rootfs_modes_and_refuses_odd_sources_with_no_residue() {
+    if !under_umask_0000(
+        "materialize_bundle_states_rootfs_modes_and_refuses_odd_sources_with_no_residue",
+    ) {
+        return;
+    }
+    let scratch = tempfile::tempdir().expect("a tempdir");
+    let source_dir = scratch.path().join("source-dir");
+    let source_file = scratch.path().join("source-file");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    std::fs::write(&source_file, b"bytes").expect("source file");
+    let link = scratch.path().join("source-link");
+    std::os::unix::fs::symlink(&source_file, &link).expect("symlink");
+    let fifo = scratch.path().join("source-fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    const DIR_POINT: &str = "/nix/store/00000000000000000000000000000002-dir";
+    let bind = |destination: &str, source: &Path, option: &str| {
+        serde_json::json!({
+            "destination": destination,
+            "type": "none",
+            "source": source.to_str().expect("utf-8"),
+            "options": [option, "ro"],
+        })
+    };
+    let planned = |file_source: &Path| -> OciBundlePlan {
+        let mut plan = plan();
+        plan.config_json = serde_json::json!({
+            "mounts": [
+                bind(DIR_POINT, &source_dir, "rbind"),
+                bind(DRV_FILE, file_source, "bind"),
+            ]
+        })
+        .to_string();
+        plan.rootfs_mountpoints = vec![
+            RootfsMountpoint {
+                path: DIR_POINT.to_owned(),
+                kind: RootfsMountpointKind::Directory,
+            },
+            RootfsMountpoint {
+                path: DRV_FILE.to_owned(),
+                kind: RootfsMountpointKind::RegularFile,
+            },
+            RootfsMountpoint {
+                path: "/tmp".to_owned(),
+                kind: RootfsMountpointKind::Directory,
+            },
+        ];
+        plan
+    };
+
+    let bundle = scratch.path().join("bundle");
+    kata_worker::oci_bundle::materialize_bundle(&planned(&source_file), &bundle)
+        .expect("the bundle materializes");
+    let rootfs = bundle.join("rootfs");
+    for directory in [
+        rootfs.clone(),
+        rootfs.join("nix"),
+        rootfs.join("nix/store"),
+        rootfs.join(DIR_POINT.trim_start_matches('/')),
+        rootfs.join("tmp"),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(&directory)
+                .expect("exists")
+                .is_dir()
+        );
+        assert_eq!(mode(&directory), 0o755, "{}", directory.display());
+    }
+    let file_point = rootfs.join(DRV_FILE.trim_start_matches('/'));
+    let metadata = std::fs::symlink_metadata(&file_point).expect("the file mountpoint exists");
+    assert!(metadata.is_file(), "a regular-file mountpoint is a file");
+    assert_eq!(metadata.len(), 0, "and empty");
+    assert_eq!(mode(&file_point), 0o644);
+
+    for (source, observed) in [(&link, "symlink"), (&fifo, "fifo")] {
+        let bundle = scratch.path().join(format!("bundle-{observed}"));
+        let message = kata_worker::oci_bundle::materialize_bundle(&planned(source), &bundle)
+            .expect_err("only a directory or a regular file is bound")
+            .to_string();
+        assert!(
+            message.contains(DRV_FILE)
+                && message.contains(source.to_str().expect("utf-8"))
+                && message.contains(observed),
+            "refused by path, source and type: {message}"
+        );
+        assert!(
+            !bundle.exists(),
+            "a refused plan leaves no bundle: {}",
+            bundle.display()
+        );
+    }
 }

@@ -1614,6 +1614,9 @@ pub(crate) fn adapt_roots(
     if let Some(overlay) = &roots.work_overlay {
         mounts = mounts.with_work_overlay(overlay.clone());
     }
+    // The probe's observation of which closure entries are regular files —
+    // `spec_for` refuses one the closure does not declare.
+    mounts = mounts.with_closure_files(roots.closure_files.clone());
     // A REAL comparison, for the reason `plan_under`'s container-id check is one: a
     // `debug_assert!` is absent from the release build `just build` produces, and this
     // is the equality the whole adaptation rests on. If the materializer's layout and

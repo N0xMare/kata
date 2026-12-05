@@ -133,20 +133,28 @@ fn hash(byte: u8) -> ContentHash {
 }
 
 fn environment() -> NixEnvironmentManifest {
+    environment_with(&[])
+}
+
+/// [`environment`], with `extra` added as further roots and closure entries.
+fn environment_with(extra: &[&StorePath]) -> NixEnvironmentManifest {
+    let entry = |store_path: StorePath| ClosureEntry {
+        store_path,
+        nar_hash: BUSYBOX_NAR_HASH.into(),
+        nar_size: BUSYBOX_NAR_SIZE,
+        references: vec![],
+        ca: None,
+    };
+    let mut roots = vec![StorePath::new(BUSYBOX).expect("a real store path")];
+    roots.extend(extra.iter().map(|path| (*path).clone()));
     NixEnvironmentManifest::new(
         "provider-live-busybox",
         PlatformRef::new("x86_64-linux", hash(11)),
         Provenance::StorePaths {
             nixpkgs_attribute: "nixpkgs#pkgsStatic.busybox".into(),
         },
-        vec![StorePath::new(BUSYBOX).expect("a real store path")],
-        vec![ClosureEntry {
-            store_path: StorePath::new(BUSYBOX).expect("a real store path"),
-            nar_hash: BUSYBOX_NAR_HASH.into(),
-            nar_size: BUSYBOX_NAR_SIZE,
-            references: vec![],
-            ca: None,
-        }],
+        roots.clone(),
+        roots.into_iter().map(entry).collect(),
         vec![GuestPath::new(format!("{BUSYBOX}/bin")).expect("the closure's bin directory")],
         IntegrityPolicy {
             verify: NarVerification::NarHashAndSignatures,
@@ -285,6 +293,26 @@ fn stage(sweep_root: &Path, occurrence: u8, argv: &[&str]) -> Staged {
 
 /// [`stage`], with the COMBINED capture bound carried to the spool.
 fn stage_bounded(sweep_root: &Path, occurrence: u8, argv: &[&str], output_bytes: u64) -> Staged {
+    stage_with(
+        sweep_root,
+        occurrence,
+        argv,
+        output_bytes,
+        &environment(),
+        std::collections::BTreeSet::new(),
+    )
+}
+
+/// [`stage_bounded`], planned against `environment` with `closure_files` as
+/// the closure entries the host holds as regular files.
+fn stage_with(
+    sweep_root: &Path,
+    occurrence: u8,
+    argv: &[&str],
+    output_bytes: u64,
+    environment: &NixEnvironmentManifest,
+    closure_files: std::collections::BTreeSet<StorePath>,
+) -> Staged {
     assert!(
         Path::new(BUSYBOX).join("bin/busybox").is_file(),
         "the closure's only store object is not realised at {BUSYBOX}. The container rbinds that \
@@ -297,7 +325,8 @@ fn stage_bounded(sweep_root: &Path, occurrence: u8, argv: &[&str], output_bytes:
         .expect("creating the staging tempdir");
     let attempt = root.path().join("attempt");
     let mounts = BundleMounts::under(&attempt, 16 * 1024 * 1024)
-        .expect("an absolute attempt root with a non-zero /tmp size");
+        .expect("an absolute attempt root with a non-zero /tmp size")
+        .with_closure_files(closure_files);
     let out = mounts.out().to_path_buf();
     for directory in [mounts.work(), mounts.out()] {
         std::fs::create_dir_all(directory).expect("creating a materialized root");
@@ -321,7 +350,7 @@ fn stage_bounded(sweep_root: &Path, occurrence: u8, argv: &[&str], output_bytes:
         .expect("the parent is beneath the cgroup root and the state root is absolute");
     let plan = spec_for(
         &capsule,
-        &environment(),
+        environment,
         &mounts,
         &containment,
         NetPolicy::Offline,
@@ -2141,8 +2170,12 @@ async fn the_prepare_budget_is_checked_again_after_the_provider_handshake_body()
     }
     struct ClosurePresent;
     impl kata_worker::materialize::StorePathProbe for ClosurePresent {
-        fn present(&self, _path: &StorePath) -> kata_types::error::KataResult<bool> {
-            Ok(true)
+        fn inspect(
+            &self,
+            _path: &StorePath,
+        ) -> kata_types::error::KataResult<Option<kata_worker::materialize::StorePathKind>>
+        {
+            Ok(Some(kata_worker::materialize::StorePathKind::Directory))
         }
     }
 
@@ -2827,5 +2860,161 @@ async fn an_env_credential_reaches_neither_the_provider_nor_the_runtime_body() {
             .iter()
             .map(|(_, environ)| environ_names(environ))
             .collect::<Vec<_>>(),
+    );
+}
+
+/// A Nix store path that is a REGULAR FILE on this host — a `.drv`, the shape a
+/// full dev closure carries — found by reading `/nix/store` with
+/// `symlink_metadata`, not by asking kata. No skip: a host with none cannot
+/// show the defect this rig is about.
+fn a_regular_file_store_path() -> StorePath {
+    let entries = std::fs::read_dir("/nix/store").expect("reading /nix/store");
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".drv"))
+        .filter(|entry| {
+            std::fs::symlink_metadata(entry.path()).is_ok_and(|metadata| metadata.is_file())
+        })
+        .find_map(|entry| StorePath::new(entry.path().to_string_lossy().into_owned()).ok())
+        .expect(
+            "no regular-file `.drv` under /nix/store; this rig binds one into a container and \
+             there is nothing to observe without it",
+        )
+}
+
+/// **A regular-file closure entry is bound read-only over an empty FILE
+/// mountpoint and the container runs; inside it, `/`, `/nix`, `/nix/store` and
+/// `/etc` are `0755`** — read by busybox from inside the guest, and the file's
+/// bytes compared against the host's own read of the store.
+///
+/// # Would red if
+///
+/// The file entry were planned as a directory mountpoint (youki's
+/// `prepare_rootfs` fails `ENOTDIR` and nothing starts), its bind were writable,
+/// or the provider let this host's umask reach the guest's rootfs (`0775` under
+/// `0002`).
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its installed AppArmor \
+             profile, a delegated user scope, the fixture closure's store path realised, a \
+             regular-file `.drv` in /nix/store) AND instrument-dependent (`cargo build -p \
+             kata-provider-youki`). The containment lane's `oci-live-smoke` step runs it. Run it \
+             now with `cargo build -p kata-provider-youki --bin kata-provider-youki && cargo \
+             nextest run -p kata-worker -P live-smoke -E 'binary(oci_provider_live)' --run-ignored \
+             all`."]
+fn a_regular_file_bind_mountpoint_runs_read_only_and_rootfs_modes_are_0755_live() {
+    delegated(
+        "a_regular_file_bind_mountpoint_runs_read_only_and_rootfs_modes_are_0755_live",
+        a_regular_file_bind_mountpoint_body(),
+    );
+}
+
+async fn a_regular_file_bind_mountpoint_body() {
+    let test = "a_regular_file_bind_mountpoint_runs_read_only_and_rootfs_modes_are_0755_live";
+    let drv = a_regular_file_store_path();
+    let host_bytes = std::fs::read(drv.as_str()).expect("the host reads the store file");
+    let binary = workspace_bin("kata-provider-youki");
+    let mut supervisor = ProviderSupervisor::launch(&launch_spec(
+        &binary,
+        ProviderFloor::Installed,
+        measured_basis(),
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("{test}: launching the OCI provider failed: {e}"));
+    let root = sweep_root(&supervisor, test);
+    let script = format!(
+        "busybox stat -c '%a %n' / /nix /nix/store /etc > /out/modes; \
+         busybox cat {drv} > /out/drv_bytes; \
+         (echo x >> {drv}) 2>/out/write_err; echo $? > /out/write_rc",
+        drv = drv.as_str()
+    );
+    let staged = stage_with(
+        &root,
+        57,
+        &[&format!("{BUSYBOX}/bin/busybox"), "sh", "-c", &script],
+        1 << 20,
+        &environment_with(&[&drv]),
+        [drv.clone()].into_iter().collect(),
+    );
+    let outcome = supervisor
+        .run_stage(assignment("oci-file-bind", &staged), staged.plan.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{test}: the provider did not run the stage: {e}"));
+
+    // THE SYMLINK ARM: a fresh attempt with the same file bind's source swapped
+    // for a symlink to the same store file. The provider reads the source with
+    // `symlink_metadata` and refuses before writing anything.
+    let staged_symlink = stage_with(
+        &root,
+        58,
+        &[&format!("{BUSYBOX}/bin/busybox"), "sh", "-c", &script],
+        1 << 20,
+        &environment_with(&[&drv]),
+        [drv.clone()].into_iter().collect(),
+    );
+    let link = staged_symlink.out.join("file.link");
+    std::os::unix::fs::symlink(drv.as_str(), &link).expect("planting the symlink");
+    let mut doctored = staged_symlink.plan.clone();
+    let mut config: serde_json::Value =
+        serde_json::from_str(&doctored.config_json).expect("the plan's config parses");
+    let mount = config["mounts"]
+        .as_array_mut()
+        .expect("mounts")
+        .iter_mut()
+        .find(|mount| mount["destination"] == drv.as_str())
+        .expect("the plan binds the file entry");
+    mount["source"] = serde_json::Value::from(link.to_string_lossy().into_owned());
+    doctored.config_json = config.to_string();
+    let refusal = supervisor
+        .run_stage(
+            assignment("oci-file-bind-symlink", &staged_symlink),
+            doctored.clone(),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{test}: the provider bound a symlink source"))
+        .to_string();
+    let _ = supervisor.shutdown().await;
+    std::fs::remove_file(&link).ok();
+
+    assert_eq!(
+        outcome.completed.exit_code,
+        Some(0),
+        "{test}: the container with a regular-file bind ran.\nstderr: {err}",
+        err = staged.spooled("stderr"),
+    );
+    let read = |name: &str| {
+        std::fs::read(staged.out.join(name))
+            .unwrap_or_else(|e| panic!("{test}: the container left no {name} in /out: {e}"))
+    };
+    let modes = String::from_utf8(read("modes")).expect("utf-8");
+    assert_eq!(
+        modes.lines().collect::<Vec<_>>(),
+        ["755 /", "755 /nix", "755 /nix/store", "755 /etc"],
+        "{test}: the guest's own view of its rootfs modes"
+    );
+    assert_eq!(
+        read("drv_bytes"),
+        host_bytes,
+        "{test}: the bound file holds the store file's bytes"
+    );
+    assert_ne!(
+        String::from_utf8_lossy(&read("write_rc")).trim(),
+        "0",
+        "{test}: the store file is bound read-only"
+    );
+    assert!(
+        refusal.contains("symlink") && refusal.contains(&link.to_string_lossy().into_owned()),
+        "{test}: the symlink source is refused by type and path: {refusal}"
+    );
+    let home = Path::new(&doctored.state_root).join(&doctored.container_id);
+    assert!(
+        !home.join("bundle").exists() && !home.join("state").exists(),
+        "{test}: a refused plan leaves no bundle/ or state/ at {}",
+        home.display()
+    );
+    println!(
+        "OCI-PROVIDER FILE-BIND file={drv} exit=0 modes={modes} symlink-refused=yes",
+        drv = drv.as_str(),
+        modes = modes.replace('\n', ";"),
     );
 }

@@ -96,6 +96,20 @@ pub fn ensure_cached_lowerdir(
             staging.display()
         ))
     })?;
+    // The lowerdir's root is the guest's `/work` root until the upper layer
+    // shadows it: its mode is stated, not inherited from this process's umask.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) =
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(KataError::Storage(format!(
+                "overlay lowerdir cache refused: set staging dir mode {}: {error}",
+                staging.display()
+            )));
+        }
+    }
 
     let populate_res = (|| -> KataResult<()> {
         let dir = Dir::open(&staging).map_err(|error| {
