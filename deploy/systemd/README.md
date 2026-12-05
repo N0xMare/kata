@@ -7,6 +7,9 @@ without NixOS. NixOS hosts should use the declarative modules under
 
 All four kata daemons speak `sd_notify(3)` natively (`READY=1`, `WATCHDOG=1`,
 `STOPPING=1`) and run with `Type=notify` and `KillMode=control-group`.
+`kata-control` sends `READY=1` only after `nix store verify` has checked its
+Nix environment closure (several GiB with toolchain caches), so its units set
+`TimeoutStartSec=300` in place of systemd's 90s default start timeout.
 
 ## Two Deployment Modes
 

@@ -406,6 +406,55 @@ fn user_units_name_the_installer_state_root_and_have_no_default_target_cycle() {
     }
 }
 
+/// A systemd time span (`300`, `300s`, `5min`, `5min 30s`) in seconds; `None` for a
+/// form this test does not recognise, so an unparsed value fails instead of passing.
+fn systemd_timespan_secs(value: &str) -> Option<u64> {
+    value.split_whitespace().try_fold(0u64, |total, part| {
+        let digits_end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        let (num, unit) = part.split_at(digits_end);
+        let n: u64 = num.parse().ok()?;
+        let scale = match unit {
+            "" | "s" | "sec" => 1,
+            "m" | "min" => 60,
+            "h" | "hr" => 3600,
+            _ => return None,
+        };
+        Some(total + n * scale)
+    })
+}
+
+/// `kata-control serve` runs `nix store verify` over its Nix environment closure
+/// (several GiB) before `READY=1`; systemd's 90s default start timeout kills it
+/// mid-verification on a cold page cache, so both units must raise it to >= 300s.
+#[test]
+fn control_units_allow_nix_closure_verification_before_ready() {
+    for mode in ["user", "system"] {
+        let text = read_unit(mode, "kata-control.service");
+        let raw: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("TimeoutStartSec="))
+            .collect();
+        assert_eq!(
+            raw.len(),
+            1,
+            "{mode}/kata-control.service must declare TimeoutStartSec= exactly once, got {raw:?}"
+        );
+        let secs = systemd_timespan_secs(raw[0].trim()).unwrap_or_else(|| {
+            panic!(
+                "{mode}/kata-control.service: unparsed TimeoutStartSec={}",
+                raw[0]
+            )
+        });
+        assert!(
+            secs >= 300,
+            "{mode}/kata-control.service TimeoutStartSec={} is {secs}s, below 300s",
+            raw[0]
+        );
+    }
+}
+
 /// Ordering only: control starts after effects and gateway, workers after
 /// control. Pulling a dependency in is limited to the same-host user pairs
 /// (control wants effects, worker wants control); no unit `Requires=` another,
