@@ -20,10 +20,9 @@ Ideal for dogfooding kata on your workstation (e.g., Omarchy or Ubuntu desktop)
 against local repositories:
 
 ```bash
-# Build release binaries once
-cargo build --release --workspace \
-  --bin kata --bin kata-control --bin kata-worker \
-  --bin kata-effects --bin kata-gateway --bin kata-toolhost
+# Build release binaries once, plus the static musl toolhost that runs inside capsules
+cargo build --release --locked
+cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolhost
 
 # Stage binaries, config, Ed25519 keys, and systemd --user units
 ./deploy/install-linux.sh --mode user --role all \
@@ -42,8 +41,53 @@ kata workers
 
 > Note: User-mode rootless OCI capsules require cgroup v2 delegation on the user
 > session (`Delegate=yes` on `user@<uid>.service`, standard on modern systemd
-> Linux desktops) and a provisioned pinned `youki` external provider
-> (`kata-worker sandbox install-external-provider --name youki <provider-dir>`).
+> Linux desktops) and a provisioned pinned `youki` external provider. When
+> `kata-provider-youki` and `kata-oci-hook` are in `--bin-dir`, the installer
+> provisions it (with the host `ip` and the static `toolhost/kata-toolhost`) into
+> `<worker-state>/providers` and writes its address to `<worker-state>/provider.env`
+> (`0600`); otherwise run `kata-worker sandbox install-external-provider --name youki <provider-dir>`.
+
+### Installer behaviour
+
+- **Binaries.** Copied from `--bin-dir` (default `target/release`, then
+  `target/debug`). `kata-toolhost` (and `kata-vm-init` for `--isolation microvm`)
+  is taken from `--musl-bin-dir` (default `target/x86_64-unknown-linux-musl/<profile>`)
+  first; a dynamically linked one is refused with the musl build command. Each
+  binary is installed atomically, so an existing symlink such as
+  `~/.local/bin/kata -> target/release/kata` is replaced, never written through.
+- **Isolation.** `--isolation oci` (default) sets `KATA_EXTERNAL_PROVIDER_STORE` and
+  `KATA_EXTERNAL_EXECUTION_PROVIDER=youki`; `--isolation microvm` sets
+  `KATA_ISOLATION_CLASS=microvm` and installs `kata-provider-firecracker`,
+  `kata-vm-init` and `kata-toolhost` when built.
+- **Paths.** A default install keeps the units' portable specifiers
+  (`%h/.local/share/kata`, `%E/kata`, `%h/.local/bin`; or `/var/lib/kata-*`,
+  `/etc/kata`, `/usr/local/bin`). `--state-dir`, `--config-dir` and
+  `--install-bin-dir` are rewritten into the installed units.
+- **PATH.** `control.env`, `effects.env` and `worker.env` carry a deterministic
+  `PATH` (install dir, `~/.local/bin` and `~/.nix-profile/bin` in user mode,
+  `/nix/var/nix/profiles/default/bin`, the system bin dirs) so `nix`, `jj`, `git`
+  and `gh` resolve under systemd.
+- **Re-runs.** Tokens are never rotated, and keys you add to the `0600` env files
+  (`ANTHROPIC_API_KEY`, `KATA_R2_*`, `KATA_STDLIB_DIR`, `KATA_EFFECTS_COMMIT_*`, ...)
+  are preserved; a secret found in `worker.env` is dropped.
+- **`--repo NAME=PATH`** is validated (non-empty name and path) before anything is
+  written. `--stdlib-dir PATH` sets `KATA_STDLIB_DIR` for `kata-control` (refused
+  under `/home` in system mode, which `ProtectHome=yes` hides).
+- **Ordering.** Units only order themselves: effects and gateway start before
+  control (`After=`), control before workers. In user mode control `Wants=` effects
+  and the worker `Wants=` control; no unit `Requires=` another, and none pulls in
+  the gateway, which may be remote.
+
+### Gateway topologies
+
+| Roles on this host | `control.env` |
+| --- | --- |
+| `--role all`, or `control` + `gateway` | `KATA_GATEWAY_URL=http://<gateway-bind>` and the `KATA_GATEWAY_CONTROL_TOKEN` shared with `gateway.env` |
+| `--role control`, no `--gateway-url` | no gateway keys: model turns are refused until one is configured |
+| `--role control --gateway-url <URL>` (remote / Cloudflare, Topology B) | `KATA_GATEWAY_URL=<URL>`; the token comes from `--gateway-control-token-file`, the existing `control.env`, `$KATA_GATEWAY_CONTROL_TOKEN`, then `<config-dir>/gateway-control.token` — never minted; without one it is omitted with a warning |
+
+`KATA_EFFECTS_SOCKET` is written to `control.env` only with the effects role on
+this host or an explicit `--effects-socket PATH`.
 
 ### 2. Multi-Host Headless System Mode (`--mode system`)
 
@@ -69,28 +113,36 @@ sudo ./deploy/install-linux.sh --mode system \
   --content-plane-url http://<control-host>:8450
 ```
 
-Then enroll each execution node using the single-use `JoinToken` handshake:
+Then admit each execution node with the single-use `JoinToken` handshake:
 
 ```bash
-# On control host:
-kata-control node token-create --config /etc/kata/kata.toml --name ubuntu-01 --slots 4 --out /tmp/join.json
+# On the worker host: mint the node identity (prints its public key hex)
+sudo -u kata-node kata-worker keygen --out-dir /var/lib/kata-node
 
-# On worker host (copy join.json and /var/lib/kata-control/control.ed25519.pub):
-sudo -u kata-node kata-worker enroll --token /tmp/join.json --state-dir /var/lib/kata-node
+# Copy /var/lib/kata-control/control.ed25519.pub from the control host to
+# /var/lib/kata-node/control.ed25519.pub on the worker host (KATA_CONTROL_PUBKEY).
 
-# Back on control host:
-kata-control node admit --config /etc/kata/kata.toml --token /tmp/join.json --pubkey <worker-pubkey-hex>
+# On the control host: create the join token and admit the node's public key
+sudo -u kata-control kata-control node token-create --config /etc/kata/kata.toml \
+  --name ubuntu-01 --slots 4 --out /tmp/join.json
+sudo -u kata-control kata-control node admit --config /etc/kata/kata.toml \
+  --token-file /tmp/join.json --pubkey <worker-pubkey-hex>
 ```
+
+For a Firecracker KVM node pass `--isolation microvm` on the worker host.
 
 ### Topology B Hybrid (Cloudflare R2 Content Plane + Cloudflare AI Gateway)
 
 To offload CAS bytes to Cloudflare R2 and model requests through Cloudflare AI
 Gateway while keeping Linux execution nodes on Ubuntu/Omarchy/Arch:
 
-1. In `control.env`, configure `KATA_R2_ENDPOINT`, `KATA_R2_BUCKET`,
+1. Pass `--role control --gateway-url <URL> --gateway-control-token-file <PATH>`
+   (pass `--gateway-url` on subsequent re-runs as well, since `KATA_GATEWAY_URL`
+   is managed by the installer and omitted when neither `--role gateway` nor
+   `--gateway-url` is given). Then add `KATA_R2_ENDPOINT`, `KATA_R2_BUCKET`,
    `KATA_R2_REGION=auto`, `KATA_R2_ACCESS_KEY_ID`, and
-   `KATA_R2_SECRET_ACCESS_KEY` (and point `KATA_GATEWAY_URL` at your Cloudflare
-   AI Gateway Worker URL or local `kata-gateway`).
+   `KATA_R2_SECRET_ACCESS_KEY` to `control.env` (these operator-managed keys are
+   preserved across re-runs).
 2. In `gateway.env` (if using local `kata-gateway` upstream of Cloudflare AI
    Gateway), set `KATA_ANTHROPIC_BASE_URL` / `KATA_OPENAI_BASE_URL` to your
    Cloudflare AI Gateway endpoint.
@@ -104,5 +156,10 @@ Verify the installer, generated env files, permissions, and unit syntax in an
 isolated temporary directory without touching your system or `$HOME`:
 
 ```bash
-./deploy/install-linux.sh --self-test
+bash ./deploy/install-linux.sh --self-test
 ```
+
+It covers custom-path unit rewriting, the gateway topologies, symlink
+replacement, `PATH`, re-run preservation, the musl toolhost, `--isolation
+microvm`, `--repo` refusal, and `systemd-analyze verify` (including ordering
+cycles) when available.

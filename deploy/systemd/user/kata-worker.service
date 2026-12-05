@@ -1,11 +1,12 @@
 [Unit]
 Description=kata execution node (user mode, rootless OCI on pinned youki)
-After=kata-control.service
+After=basic.target kata-control.service
+Wants=kata-control.service
 
 [Service]
 Type=notify
 Slice=kata-capsules.slice
-WorkingDirectory=%S/kata/worker
+WorkingDirectory=%h/.local/share/kata/worker
 Delegate=cpu io memory pids
 CPUAccounting=yes
 MemoryAccounting=yes
@@ -23,7 +24,7 @@ Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536
 EnvironmentFile=-%E/kata/worker.env
-EnvironmentFile=-%S/kata/worker/provider.env
+EnvironmentFile=-%h/.local/share/kata/worker/provider.env
 ExecStart=%h/.local/bin/kata-worker connect
 
 [Install]

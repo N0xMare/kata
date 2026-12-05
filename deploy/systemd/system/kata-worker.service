@@ -1,6 +1,6 @@
 [Unit]
 Description=kata execution node (rootless OCI on pinned youki)
-After=network-online.target
+After=network-online.target kata-control.service
 Wants=network-online.target
 
 [Service]

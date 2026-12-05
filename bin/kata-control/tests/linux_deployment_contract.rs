@@ -7,13 +7,113 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .expect("canonicalize workspace root")
+}
+
+/// The `bash` on `PATH`: mock shebangs name it absolutely, so they run on hosts and
+/// inside hermetic Nix/OCI containers that have no `/usr/bin/env`.
+fn bash_path() -> PathBuf {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|dir| dir.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .expect("bash on PATH")
+}
+
+const MOCK_BINS: [&str; 6] = [
+    "kata",
+    "kata-control",
+    "kata-worker",
+    "kata-effects",
+    "kata-gateway",
+    "kata-toolhost",
+];
+
+/// Writes mock kata binaries (`kata-control keygen` mints a fixed keypair) into
+/// `<dir>/src-bin` and returns that directory.
+fn write_mock_bins(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mock_bin = dir.join("src-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let body = format!(
+        "#!{}\n\
+         if [[ \"${{1:-}}\" == \"keygen\" && \"${{2:-}}\" == \"--out-dir\" ]]; then\n\
+           mkdir -p \"$3\"\n\
+           printf '0000000000000000000000000000000000000000000000000000000000000000\\n' > \"$3/control.ed25519.key\"\n\
+           printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' > \"$3/control.ed25519.pub\"\n\
+           printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'\n\
+         fi\n",
+        bash_path().display()
+    );
+    for bin in MOCK_BINS {
+        let p = mock_bin.join(bin);
+        std::fs::write(&p, &body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    mock_bin
+}
+
+/// Runs `bash deploy/install-linux.sh` with ARGS under a scrubbed environment
+/// (HOME pinned to `home`, no caller XDG dirs or gateway token).
+fn run_installer(home: &Path, args: &[&str]) -> Output {
+    Command::new("bash")
+        .arg(workspace_root().join("deploy/install-linux.sh"))
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("KATA_GATEWAY_CONTROL_TOKEN")
+        .output()
+        .expect("run deploy/install-linux.sh")
+}
+
+fn assert_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "install-linux.sh failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// Every `KEY=VALUE` line of an env file, read straight off the filesystem.
+fn read_env(path: &Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+fn env_value(path: &Path, key: &str) -> Option<String> {
+    read_env(path)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The `[Unit]` dependency directive VALUES (`After=`, `Wants=`, `Requires=`) of a unit file.
+fn unit_directive(text: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}=");
+    text.lines()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .flat_map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
 }
 
 /// Extract every `KATA_*` env var assigned (`KATA_FOO=...`) inside a text blob.
@@ -79,6 +179,7 @@ fn every_installer_and_systemd_env_var_is_read_by_a_real_daemon() {
         "bin/kata-worker/src/main.rs",
         "crates/worker/src/execution_route.rs",
         "crates/worker/src/provider_store.rs",
+        "crates/program/src/library.rs",
     ];
     let consumed = extract_rust_kata_env_reads(&all_daemon_sources);
 
@@ -229,31 +330,7 @@ fn install_linux_script_self_test_passes_cleanly() {
 fn install_linux_script_generates_parseable_kata_toml() {
     let root = workspace_root();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mock_bin = tmp.path().join("src-bin");
-    std::fs::create_dir_all(&mock_bin).unwrap();
-    for bin in [
-        "kata",
-        "kata-control",
-        "kata-worker",
-        "kata-effects",
-        "kata-gateway",
-        "kata-toolhost",
-    ] {
-        let p = mock_bin.join(bin);
-        std::fs::write(
-            &p,
-            "#!/usr/bin/env bash\n\
-             if [[ \"${1:-}\" == \"keygen\" && \"${2:-}\" == \"--out-dir\" ]]; then\n\
-               mkdir -p \"$3\"\n\
-               printf '0000000000000000000000000000000000000000000000000000000000000000\\n' > \"$3/control.ed25519.key\"\n\
-               printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' > \"$3/control.ed25519.pub\"\n\
-               printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'\n\
-             fi\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let mock_bin = write_mock_bins(tmp.path());
 
     let cfg_dir = tmp.path().join("cfg");
     let out = Command::new("bash")
@@ -289,4 +366,485 @@ fn install_linux_script_generates_parseable_kata_toml() {
     let parsed = kata_types::config::parse_kata_config(&cfg_text, &cfg_path)
         .unwrap_or_else(|e| panic!("generated kata.toml failed parse_kata_config: {e}"));
     assert_eq!(parsed.api.bind, "127.0.0.1:8400");
+}
+
+const DAEMON_SERVICES: [&str; 4] = [
+    "kata-control.service",
+    "kata-effects.service",
+    "kata-gateway.service",
+    "kata-worker.service",
+];
+
+fn read_unit(mode: &str, unit: &str) -> String {
+    let path = workspace_root().join(format!("deploy/systemd/{mode}/{unit}"));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The user units must name the state root the installer writes
+/// (`$XDG_DATA_HOME/kata` = `%h/.local/share/kata`), never `%S/kata` (which is
+/// `~/.local/state/kata`), and must not order themselves `After=default.target`
+/// while being `WantedBy=default.target` — an ordering cycle systemd breaks by
+/// dropping a job.
+#[test]
+fn user_units_name_the_installer_state_root_and_have_no_default_target_cycle() {
+    for unit in DAEMON_SERVICES {
+        let text = read_unit("user", unit);
+        assert!(!text.contains("%S/kata"), "user/{unit} names %S/kata");
+        assert!(
+            text.contains("%h/.local/share/kata/"),
+            "user/{unit} must keep its state under %h/.local/share/kata"
+        );
+        let after = unit_directive(&text, "After");
+        assert!(
+            !after.iter().any(|a| a == "default.target"),
+            "user/{unit} orders After=default.target while WantedBy=default.target"
+        );
+        assert!(
+            after.iter().any(|a| a == "basic.target"),
+            "user/{unit} must order After=basic.target"
+        );
+    }
+}
+
+/// Ordering only: control starts after effects and gateway, workers after
+/// control. Pulling a dependency in is limited to the same-host user pairs
+/// (control wants effects, worker wants control); no unit `Requires=` another,
+/// and nothing pulls in a gateway, which may be remote (Topology B).
+#[test]
+fn unit_ordering_is_after_based_and_never_requires_a_sibling() {
+    for mode in ["user", "system"] {
+        for unit in DAEMON_SERVICES {
+            let text = read_unit(mode, unit);
+            assert!(
+                unit_directive(&text, "Requires").is_empty(),
+                "{mode}/{unit} must not Requires= anything"
+            );
+            let wants = unit_directive(&text, "Wants");
+            assert!(
+                !wants.iter().any(|w| w == "kata-gateway.service"),
+                "{mode}/{unit} must not pull in kata-gateway.service"
+            );
+            if mode == "system" {
+                assert!(
+                    wants.iter().all(|w| w == "network-online.target"),
+                    "system/{unit} Wants= only network-online.target, got {wants:?}"
+                );
+            }
+        }
+        let control_after = unit_directive(&read_unit(mode, "kata-control.service"), "After");
+        for dep in ["kata-effects.service", "kata-gateway.service"] {
+            assert!(
+                control_after.iter().any(|a| a == dep),
+                "{mode}/kata-control.service must order After={dep}"
+            );
+        }
+        let worker_after = unit_directive(&read_unit(mode, "kata-worker.service"), "After");
+        assert!(
+            worker_after.iter().any(|a| a == "kata-control.service"),
+            "{mode}/kata-worker.service must order After=kata-control.service"
+        );
+    }
+    assert_eq!(
+        unit_directive(&read_unit("user", "kata-control.service"), "Wants"),
+        ["kata-effects.service"]
+    );
+    assert_eq!(
+        unit_directive(&read_unit("user", "kata-worker.service"), "Wants"),
+        ["kata-control.service"]
+    );
+    for unit in ["kata-effects.service", "kata-gateway.service"] {
+        assert!(unit_directive(&read_unit("user", unit), "Wants").is_empty());
+    }
+}
+
+/// Custom-path install args rooted at `root`.
+fn staged_args(root: &Path, mock_bin: &Path) -> Vec<String> {
+    let p = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    vec![
+        "--mode".into(),
+        "user".into(),
+        "--bin-dir".into(),
+        mock_bin.to_str().unwrap().to_owned(),
+        "--musl-bin-dir".into(),
+        p("no-musl"),
+        "--install-bin-dir".into(),
+        p("bin"),
+        "--config-dir".into(),
+        p("cfg"),
+        "--state-dir".into(),
+        p("state"),
+        "--runtime-dir".into(),
+        p("run"),
+        "--unit-dir".into(),
+        p("units"),
+    ]
+}
+
+fn run_staged(home: &Path, root: &Path, mock_bin: &Path, extra: &[&str]) -> Output {
+    let mut args = staged_args(root, mock_bin);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_installer(home, &refs)
+}
+
+#[test]
+fn default_user_install_keeps_specifiers_and_custom_paths_are_rewritten() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mock_bin = write_mock_bins(tmp.path());
+
+    // Default paths: HOME-derived dirs match the templates, so units stay portable.
+    let home = tmp.path().join("home");
+    let runtime = tmp.path().join("run");
+    assert_success(&run_installer(
+        &home,
+        &[
+            "--role",
+            "all",
+            "--bin-dir",
+            mock_bin.to_str().unwrap(),
+            "--runtime-dir",
+            runtime.to_str().unwrap(),
+        ],
+    ));
+    let default_units = home.join(".config/systemd/user");
+    for unit in DAEMON_SERVICES {
+        let installed = std::fs::read_to_string(default_units.join(unit)).unwrap();
+        assert_eq!(
+            installed,
+            read_unit("user", unit),
+            "default install must copy {unit} verbatim"
+        );
+    }
+    assert!(
+        home.join(".local/share/kata/control/control.ed25519.pub")
+            .is_file()
+    );
+
+    // Custom paths: every default path in the units is rewritten to the real one.
+    let root = tmp.path().join("custom");
+    assert_success(&run_staged(&home, &root, &mock_bin, &["--role", "all"]));
+    let state = root.join("state");
+    let cfg = root.join("cfg");
+    let bin = root.join("bin");
+    for unit in DAEMON_SERVICES {
+        let text = std::fs::read_to_string(root.join("units").join(unit)).unwrap();
+        for stale in [
+            "%S/kata",
+            "%h/.local/share/kata",
+            "%E/kata",
+            "%h/.local/bin",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "rewritten {unit} still names {stale}:\n{text}"
+            );
+        }
+    }
+    let control = std::fs::read_to_string(root.join("units/kata-control.service")).unwrap();
+    assert!(control.contains(&format!("WorkingDirectory={}/control\n", state.display())));
+    assert!(control.contains(&format!(
+        "ExecStart={}/kata-control serve --config {}/kata.toml\n",
+        bin.display(),
+        cfg.display()
+    )));
+    let worker = std::fs::read_to_string(root.join("units/kata-worker.service")).unwrap();
+    assert!(worker.contains(&format!(
+        "EnvironmentFile=-{}/worker/provider.env\n",
+        state.display()
+    )));
+    assert_eq!(mode_of(&cfg.join("kata.toml")), 0o644);
+}
+
+/// control.env names a gateway only when one exists for it: co-located (shared
+/// token), or an explicit --gateway-url whose token is looked up, never minted.
+/// KATA_EFFECTS_SOCKET appears only with the effects role or --effects-socket.
+#[test]
+fn control_env_gateway_and_effects_entries_follow_the_installed_roles() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mock_bin = write_mock_bins(tmp.path());
+
+    let all = tmp.path().join("all");
+    assert_success(&run_staged(&home, &all, &mock_bin, &["--role", "all"]));
+    let ctl = all.join("cfg/control.env");
+    let gw_tok = env_value(&all.join("cfg/gateway.env"), "KATA_GATEWAY_CONTROL_TOKEN")
+        .expect("gateway.env token");
+    assert_eq!(env_value(&ctl, "KATA_GATEWAY_CONTROL_TOKEN"), Some(gw_tok));
+    assert_eq!(
+        env_value(&ctl, "KATA_GATEWAY_URL").as_deref(),
+        Some("http://127.0.0.1:8460")
+    );
+    assert!(env_value(&ctl, "KATA_EFFECTS_SOCKET").is_some());
+
+    let pair = tmp.path().join("pair");
+    assert_success(&run_staged(
+        &home,
+        &pair,
+        &mock_bin,
+        &["--role", "control", "--role", "gateway"],
+    ));
+    let pair_ctl = pair.join("cfg/control.env");
+    assert_eq!(
+        env_value(&pair_ctl, "KATA_GATEWAY_CONTROL_TOKEN"),
+        env_value(&pair.join("cfg/gateway.env"), "KATA_GATEWAY_CONTROL_TOKEN")
+    );
+    assert_eq!(
+        env_value(&pair_ctl, "KATA_EFFECTS_SOCKET"),
+        None,
+        "no effects role, no --effects-socket"
+    );
+
+    let bare = tmp.path().join("bare");
+    assert_success(&run_staged(&home, &bare, &mock_bin, &["--role", "control"]));
+    let bare_ctl = bare.join("cfg/control.env");
+    for absent in [
+        "KATA_GATEWAY_URL",
+        "KATA_GATEWAY_CONTROL_TOKEN",
+        "KATA_EFFECTS_SOCKET",
+    ] {
+        assert_eq!(
+            env_value(&bare_ctl, absent),
+            None,
+            "{absent} in control-only control.env"
+        );
+    }
+
+    let token_file = tmp.path().join("gw.token");
+    std::fs::write(&token_file, "cf-token-from-file\n").unwrap();
+    let cf = tmp.path().join("cf");
+    assert_success(&run_staged(
+        &home,
+        &cf,
+        &mock_bin,
+        &[
+            "--role",
+            "control",
+            "--gateway-url",
+            "https://gw.example.invalid",
+            "--gateway-control-token-file",
+            token_file.to_str().unwrap(),
+            "--effects-socket",
+            "/run/fx/effects.sock",
+        ],
+    ));
+    let cf_ctl = cf.join("cfg/control.env");
+    assert_eq!(
+        env_value(&cf_ctl, "KATA_GATEWAY_URL").as_deref(),
+        Some("https://gw.example.invalid")
+    );
+    assert_eq!(
+        env_value(&cf_ctl, "KATA_GATEWAY_CONTROL_TOKEN").as_deref(),
+        Some("cf-token-from-file")
+    );
+    assert_eq!(
+        env_value(&cf_ctl, "KATA_EFFECTS_SOCKET").as_deref(),
+        Some("/run/fx/effects.sock")
+    );
+
+    let cf_bare = tmp.path().join("cf-no-token");
+    let out = run_staged(
+        &home,
+        &cf_bare,
+        &mock_bin,
+        &[
+            "--role",
+            "control",
+            "--gateway-url",
+            "https://gw.example.invalid",
+        ],
+    );
+    assert_success(&out);
+    let cf_bare_ctl = cf_bare.join("cfg/control.env");
+    assert_eq!(
+        env_value(&cf_bare_ctl, "KATA_GATEWAY_URL").as_deref(),
+        Some("https://gw.example.invalid")
+    );
+    assert_eq!(
+        env_value(&cf_bare_ctl, "KATA_GATEWAY_CONTROL_TOKEN"),
+        None,
+        "a token for a remote gateway must never be minted"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no gateway control token"),
+        "missing Topology B token warning:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The dogfooding layout `~/.local/bin/kata-control -> target/release/kata-control`
+/// is replaced by a regular file and the build artifact it pointed at is untouched.
+#[test]
+fn installing_over_a_symlinked_binary_replaces_the_link_not_its_target() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mock_bin = write_mock_bins(tmp.path());
+    let src = mock_bin.join("kata-control");
+    let before = std::fs::read(&src).unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let dst = root.join("bin/kata-control");
+    std::os::unix::fs::symlink(&src, &dst).unwrap();
+
+    assert_success(&run_staged(&home, &root, &mock_bin, &["--role", "control"]));
+
+    let meta = std::fs::symlink_metadata(&dst).unwrap();
+    assert!(
+        meta.file_type().is_file(),
+        "{} is still a symlink",
+        dst.display()
+    );
+    assert_eq!(mode_of(&dst), 0o755);
+    assert_eq!(std::fs::read(&dst).unwrap(), before);
+    assert_eq!(
+        std::fs::read(&src).unwrap(),
+        before,
+        "build binary was modified"
+    );
+    assert!(
+        std::fs::symlink_metadata(&src)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+}
+
+/// Every daemon env that shells out gets a deterministic PATH; a re-run keeps
+/// tokens and operator-added keys at 0600 while worker.env sheds any secret.
+#[test]
+fn env_files_carry_path_and_a_rerun_preserves_operator_keys() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mock_bin = write_mock_bins(tmp.path());
+    let root = tmp.path().join("root");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_arg = format!("demo={}", repo.display());
+    let extra = ["--role", "all", "--repo", repo_arg.as_str()];
+    assert_success(&run_staged(&home, &root, &mock_bin, &extra));
+
+    let cfg = root.join("cfg");
+    let bin = root.join("bin");
+    for file in ["control.env", "effects.env", "worker.env"] {
+        let path =
+            env_value(&cfg.join(file), "PATH").unwrap_or_else(|| panic!("{file} lacks PATH"));
+        let dirs: Vec<&str> = path.split(':').collect();
+        assert_eq!(
+            dirs[0],
+            bin.to_str().unwrap(),
+            "{file} PATH starts with the install dir"
+        );
+        for want in [
+            "/nix/var/nix/profiles/default/bin",
+            "/usr/bin",
+            "/bin",
+            home.join(".local/bin").to_str().unwrap(),
+            home.join(".nix-profile/bin").to_str().unwrap(),
+        ] {
+            assert!(dirs.contains(&want), "{file} PATH lacks {want}: {path}");
+        }
+        let unique: BTreeSet<&str> = dirs.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            dirs.len(),
+            "{file} PATH has duplicates: {path}"
+        );
+        assert!(
+            !path.contains("/nix/store/"),
+            "{file} PATH names a GC-able store path"
+        );
+    }
+
+    let gw_token = env_value(&cfg.join("gateway.env"), "KATA_GATEWAY_CONTROL_TOKEN");
+    let cp_token = env_value(&cfg.join("control.env"), "KATA_CONTENT_PLANE_TOKEN");
+    let append = |file: &str, line: &str| {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(cfg.join(file))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    };
+    append("gateway.env", "ANTHROPIC_API_KEY=sk-operator");
+    append(
+        "gateway.env",
+        "KATA_ANTHROPIC_BASE_URL=https://cf.example.invalid/anthropic",
+    );
+    append("control.env", "KATA_STDLIB_DIR=/opt/kata/std");
+    append("control.env", "KATA_R2_BUCKET=operator-bucket");
+    append("effects.env", "KATA_EFFECTS_COMMIT_NAME=Operator");
+    append("worker.env", "OPENAI_API_KEY=sk-leaked");
+
+    assert_success(&run_staged(&home, &root, &mock_bin, &extra));
+
+    assert_eq!(
+        env_value(&cfg.join("gateway.env"), "KATA_GATEWAY_CONTROL_TOKEN"),
+        gw_token
+    );
+    assert_eq!(
+        env_value(&cfg.join("control.env"), "KATA_CONTENT_PLANE_TOKEN"),
+        cp_token
+    );
+    assert_eq!(
+        env_value(&cfg.join("gateway.env"), "ANTHROPIC_API_KEY").as_deref(),
+        Some("sk-operator")
+    );
+    let gateway = read_env(&cfg.join("gateway.env"));
+    let base_urls: Vec<_> = gateway
+        .iter()
+        .filter(|(k, _)| k == "KATA_ANTHROPIC_BASE_URL")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(base_urls, ["https://cf.example.invalid/anthropic"]);
+    assert_eq!(
+        env_value(&cfg.join("control.env"), "KATA_STDLIB_DIR").as_deref(),
+        Some("/opt/kata/std")
+    );
+    assert_eq!(
+        env_value(&cfg.join("control.env"), "KATA_R2_BUCKET").as_deref(),
+        Some("operator-bucket")
+    );
+    assert_eq!(
+        env_value(&cfg.join("effects.env"), "KATA_EFFECTS_COMMIT_NAME").as_deref(),
+        Some("Operator")
+    );
+    assert_eq!(env_value(&cfg.join("worker.env"), "OPENAI_API_KEY"), None);
+    for file in ["control.env", "effects.env", "worker.env", "gateway.env"] {
+        assert_eq!(mode_of(&cfg.join(file)), 0o600, "{file} mode");
+        let keys: Vec<_> = read_env(&cfg.join(file))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let unique: BTreeSet<_> = keys.iter().collect();
+        assert_eq!(
+            unique.len(),
+            keys.len(),
+            "{file} has duplicate keys: {keys:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_repo_arguments_are_refused_before_anything_is_written() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mock_bin = write_mock_bins(tmp.path());
+    for (i, bad) in ["noequals", "=/srv/repo", "name="].into_iter().enumerate() {
+        let root = tmp.path().join(format!("bad{i}"));
+        let out = run_staged(
+            &home,
+            &root,
+            &mock_bin,
+            &["--role", "effects", "--repo", bad],
+        );
+        assert!(!out.status.success(), "--repo '{bad}' was accepted");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("expected NAME=PATH"),
+            "--repo '{bad}' refusal does not name the form"
+        );
+        assert!(
+            !root.exists(),
+            "--repo '{bad}' refusal still wrote {}",
+            root.display()
+        );
+    }
 }

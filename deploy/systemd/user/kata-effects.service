@@ -1,13 +1,13 @@
 [Unit]
 Description=kata isolated VCS and forge effects worker (user mode)
-After=default.target
+After=basic.target
 
 [Service]
 Type=notify
 NotifyAccess=main
 WatchdogSec=15s
 KillMode=control-group
-WorkingDirectory=%S/kata/effects
+WorkingDirectory=%h/.local/share/kata/effects
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536

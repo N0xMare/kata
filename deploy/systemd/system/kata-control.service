@@ -1,6 +1,6 @@
 [Unit]
 Description=kata durable control plane (kata-control)
-After=network-online.target
+After=network-online.target kata-effects.service kata-gateway.service
 Wants=network-online.target
 
 [Service]

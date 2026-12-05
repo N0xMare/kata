@@ -1,13 +1,13 @@
 [Unit]
 Description=kata Linux Model Gateway (user mode)
-After=default.target
+After=basic.target
 
 [Service]
 Type=notify
 NotifyAccess=main
 WatchdogSec=15s
 KillMode=control-group
-WorkingDirectory=%S/kata/gateway
+WorkingDirectory=%h/.local/share/kata/gateway
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536

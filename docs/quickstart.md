@@ -42,10 +42,13 @@ Verify your worker host before starting daemons:
 Install the 4-daemon split-plane stack (`kata-control`, `kata-effects`, `kata-gateway`, `kata-worker`) under your user systemd session:
 
 ```sh
-./deploy/install-linux.sh --user --repo /path/to/your/repo
+./deploy/install-linux.sh --mode user --role all --repo myrepo=/path/to/your/repo
+systemctl --user daemon-reload
+systemctl --user enable --now \
+  kata-effects.service kata-gateway.service kata-control.service kata-worker.service
 ```
 
-Pass `--isolation microvm` to enroll the worker as a Firecracker KVM node instead of rootless OCI. See [deploy/systemd/README.md](../deploy/systemd/README.md) for `--system` installation and unit hardening details.
+The installer copies the release binaries from `target/release` and the static musl `kata-toolhost` from `target/x86_64-unknown-linux-musl/release` (override with `--bin-dir` / `--musl-bin-dir`); a dynamically linked `kata-toolhost` is refused, so build it with `cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolhost` first. With the default `--isolation oci` it provisions the pinned rootless `youki` provider when `kata-provider-youki` and `kata-oci-hook` are built; pass `--isolation microvm` to run the worker as a Firecracker KVM node instead. Re-running the installer is idempotent: tokens and keys you added to the `0600` env files are preserved. See [deploy/systemd/README.md](../deploy/systemd/README.md) for `--mode system` installation, gateway topologies and unit hardening details.
 
 ## 4. Manual 4-Terminal Bring-Up (Development)
 

@@ -1,13 +1,14 @@
 [Unit]
 Description=kata durable control plane (user mode)
-After=default.target
+After=basic.target kata-effects.service kata-gateway.service
+Wants=kata-effects.service
 
 [Service]
 Type=notify
 NotifyAccess=main
 WatchdogSec=15s
 KillMode=control-group
-WorkingDirectory=%S/kata/control
+WorkingDirectory=%h/.local/share/kata/control
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536

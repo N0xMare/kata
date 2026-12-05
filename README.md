@@ -46,7 +46,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolho
 ```
 
 ### Linux systemd deployment
-Use [deploy/install-linux.sh](deploy/install-linux.sh) (supports `--user` or `--system`, `--isolation oci|microvm`) or the NixOS modules under [nix/modules/](nix/modules/). See [docs/quickstart.md](docs/quickstart.md) for a complete 5-minute walkthrough.
+Use [deploy/install-linux.sh](deploy/install-linux.sh) (`--mode user|system`, `--role`, `--repo NAME=PATH`, `--isolation oci|microvm`; it installs the static musl `kata-toolhost`) or the NixOS modules under [nix/modules/](nix/modules/). See [docs/quickstart.md](docs/quickstart.md) for a complete 5-minute walkthrough.
 
 ---
 
