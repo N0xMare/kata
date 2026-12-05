@@ -1410,9 +1410,12 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
     ///   untracked ignored path (a build's `target/`) is discarded, not refused.
     /// * `requires` lists the PROGRAM NAMES the stage needs on the node
     ///   environment's `PATH` (`["cargo", "just"]`), judged at CHECK.
-    /// * `image` is `{"reference": .., "cpus": .., "memory_mb": ..}`; only
-    ///   `memory_mb` is honoured — it authors the capsule's recorded memory
-    ///   bound.
+    /// * `image` is `{"ref": .., "cpus": .., "memory_mb": .., "pids": ..}`;
+    ///   `memory_mb` and `pids` are honoured — they author the capsule's
+    ///   recorded memory bound (MiB) and process-count bound (`pids.max`), e.g.
+    ///   `image = {"memory_mb": 2048, "pids": 256}`. Each defaults to the node's
+    ///   capsule default (512 MiB, 64 processes) when omitted; `0` and any other
+    ///   key are refused at load.
     /// * `locked` (default `False`).
     ///
     /// Accepted by this call and REFUSED at CHECK, because the capsule route

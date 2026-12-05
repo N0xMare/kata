@@ -429,6 +429,11 @@ pub struct SandboxImage {
     pub cpus: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u32>,
+    /// The capsule's process-count bound (`pids.max`). Skipped when `None`, so
+    /// an image authoring no `pids` serializes — and hashes — exactly as one
+    /// from before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u32>,
 }
 
 // ---------------- Profile + Ref ----------------

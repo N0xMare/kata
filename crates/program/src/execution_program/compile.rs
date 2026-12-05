@@ -1071,6 +1071,17 @@ fn authored_memory_bytes(
         .map(|mb| u64::from(mb).saturating_mul(1024 * 1024))
 }
 
+/// The process bound a stage's sandbox profile AUTHORS (`image.pids`), or
+/// `None` — the authored input to the capsule's recorded `pids.max`.
+fn authored_process_count(
+    stage: &super::types::ExecutionProgramStage,
+    profiles: &BTreeMap<String, SandboxProfile>,
+) -> Option<u32> {
+    checked_sandbox_profile(stage, profiles)
+        .and_then(|profile| profile.image.as_ref())
+        .and_then(|image| image.pids)
+}
+
 /// Resolve a stage's sandbox reference to the profile this program declares
 /// for it — `None` when the stage carries no reference (unreachable for a
 /// lowered process stage; [`super::execution_class::materialize_sandbox`]
@@ -1109,8 +1120,9 @@ fn checked_sandbox_profile<'a>(
 ///   `image.ref` or `image.cpus`: the capsule route launches no per-stage
 ///   image (the node's environment IS the runtime) and enforces no cpu
 ///   quota, so both were accepted, hashed into the program and never
-///   honoured. `image.memory_mb` stays honoured — it authors the capsule's
-///   recorded memory bound (`authored_memory_bytes`);
+///   honoured. `image.memory_mb` and `image.pids` stay honoured — they author
+///   the capsule's recorded memory and process bounds (`authored_memory_bytes`,
+///   `authored_process_count`);
 /// * `environment_requirement_unmet` — a profile whose `requires` names a
 ///   program the node's BOUND environment does not provide on its `PATH`
 ///   (judged only when this process bound one).
@@ -1166,7 +1178,8 @@ fn refuse_unhonoured_knobs_under_capsule_profile(
         return refuse(
             "per_stage_image_unsupported_under_oci",
             "authors `image.ref` or `image.cpus` in its sandbox profile (a capsule launches \
-             no per-stage image and enforces no cpu quota — `image.memory_mb` is honoured)",
+             no per-stage image and enforces no cpu quota — `image.memory_mb` and `image.pids` \
+             are honoured)",
         );
     }
     // `requires`, judged against the environment this node BOUND — when the
@@ -1282,9 +1295,11 @@ fn refuse_host_sandbox_under_capsule_profile(
 /// One capsule stage's AUTHORED-OR-DEFAULT bound against the node's
 /// `capsule_*_ceiling` pair — exactly the recorded bound `capsule_assembly`
 /// writes. Called for every stage that becomes a capsule, so a shell stage's
-/// authored `memory_mb` is refused by the same rule an agent stage's is. The
-/// refusal names WHICH source exceeds: an authored `memory_mb`, or the
-/// assembly's own default.
+/// authored `memory_mb` or `pids` is refused by the same rule an agent stage's
+/// is. The refusal names WHICH source exceeds: an authored `memory_mb` / `pids`,
+/// or the assembly's own default. The ceilings are the node-wide `[node]
+/// capsule_*_ceiling` pair with any `[node.profile_ceilings.<name>]` override
+/// for the stage's named profile merged on.
 ///
 /// A process that installed no node judges nothing here — whether the node
 /// declares a `capsule_*_ceiling` at all is its own answer — and records
@@ -1326,17 +1341,23 @@ fn refuse_recorded_capsule_bounds_over_node_ceilings(
             stage = stage_id.0,
         )));
     }
+    let authored_pids = authored_process_count(stage, profiles);
+    let recorded_pids = authored_pids.unwrap_or(crate::capsule_rules::CAPSULE_PROCESS_COUNT);
     if let Some(ceiling) = ceilings.capsule_process_count
-        && crate::capsule_rules::CAPSULE_PROCESS_COUNT > ceiling
+        && recorded_pids > ceiling
     {
+        let source = match authored_pids {
+            Some(_) => format!("its sandbox authors `pids` = {recorded_pids}"),
+            None => {
+                format!("it authors no `pids`, so the capsule records the default {recorded_pids}")
+            }
+        };
         return Err(KataError::Validation(format!(
-            "{CAPSULE_BUDGET_OVER_NODE_CEILING}: stage \"{stage}\" — nothing authors a \
-             process bound, so the capsule records the default {} — over this node's \
-             `capsule_process_count_ceiling` ({ceiling}). The ceiling is the node's \
+            "{CAPSULE_BUDGET_OVER_NODE_CEILING}: stage \"{stage}\" — {source}, over this \
+             node's `capsule_process_count_ceiling` ({ceiling}). The ceiling is the node's \
              declared bound on the `pids.max` a capsule may record; the stage would be \
              handed a bound over the node's own answer. Raise `[node] \
-             capsule_process_count_ceiling`.",
-            crate::capsule_rules::CAPSULE_PROCESS_COUNT,
+             capsule_process_count_ceiling` or lower the authored bound.",
             stage = stage_id.0,
         )));
     }

@@ -146,7 +146,7 @@ fc_rw = sandbox_profile(
     workspace = "rw",
     net = "offline",
     isolation = "microvm",
-    memory_mb = 512,
+    image = {"memory_mb": 512, "pids": 128},
 )
 
 fc_ro = sandbox_profile(
@@ -157,6 +157,7 @@ fc_ro = sandbox_profile(
 ```
 
 - **Zero weaker fallback:** A stage declaring `isolation = "microvm"` is strictly routed to workers advertising `isolation:microvm`. If only OCI workers are enrolled, dispatch refuses fail-closed with `isolation_class_unavailable`.
+- **Capsule bounds:** `image = {"memory_mb": N, "pids": M}` authors the capsule's memory bound (MiB) and process-count bound (`pids.max`); each defaults to the node's capsule default (512 MiB, 64 processes) when omitted, `0` or an unknown key is refused at load, and a bound strictly over `[node] capsule_memory_bytes_ceiling` / `capsule_process_count_ceiling` (or the stage's named profile's `[node.profile_ceilings.<name>]` override) is refused at check as `capsule_budget_over_node_ceiling`. Under `isolation = "microvm"` the process bound is recorded but the Firecracker guest does not enforce a `pids.max` today. `image.ref` and `image.cpus` are refused (`per_stage_image_unsupported_under_oci`).
 - **Read-only enforcement:** A `workspace = "ro"` stage that mutates `/work` (outside `.gitignore`) fails cleanly and applies nothing. (For Python test runs in `ro` stages, pass `PYTHONDONTWRITEBYTECODE=1 python3 -B`.)
 
 ### Stages, Contracts, Loops & Validation Criteria

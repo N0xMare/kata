@@ -393,7 +393,7 @@ impl WorkflowRunner {
             work_tree,
             NodeBudgetDefaults {
                 memory_bytes: declared_memory_bytes(&directive),
-                process_count: CAPSULE_PROCESS_COUNT,
+                process_count: declared_process_count(&directive),
             },
             agent_prompt,
             git_view,
@@ -608,6 +608,17 @@ fn declared_memory_bytes(directive: &SandboxDirective) -> u64 {
         .map_or(CAPSULE_DEFAULT_MEMORY_BYTES, |mb| {
             u64::from(mb).saturating_mul(1024 * 1024)
         })
+}
+
+/// The process bound (`pids.max`) this stage's capsule records: the AUTHORED
+/// `image.pids` when the directive declares one, else [`CAPSULE_PROCESS_COUNT`] —
+/// authored wins for the reason [`declared_memory_bytes`] gives.
+fn declared_process_count(directive: &SandboxDirective) -> u32 {
+    directive
+        .image
+        .as_ref()
+        .and_then(|image| image.pids)
+        .unwrap_or(CAPSULE_PROCESS_COUNT)
 }
 
 /// The environment BOOT bound for this node, re-read off its row at selection.

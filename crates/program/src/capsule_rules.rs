@@ -21,10 +21,10 @@ use crate::execution_program::ExecutionProgramStage;
 /// half. 512 MiB is the live rigs' value.
 pub const CAPSULE_DEFAULT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 
-/// The PROCESS bound a capsule records — no authored value exists for
-/// `pids.max` (a `SandboxImage` carries `cpus` and `memory_mb`, no pid
-/// field), so the assembly default is the whole declared half of the
-/// recorded bound. 64 is the same ceiling the OCI live rigs exercise.
+/// The PROCESS bound (`pids.max`) a capsule records when the stage's own sandbox
+/// declares none — see `declared_process_count` in `capsule_submit` for the
+/// authored half (`sandbox_profile(image = {"pids": N})`). 64 is the same
+/// ceiling the OCI live rigs exercise.
 pub const CAPSULE_PROCESS_COUNT: u32 = 64;
 
 pub fn refused(reason: &str) -> KataError {

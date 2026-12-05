@@ -105,6 +105,7 @@ fn fixture_directive() -> SandboxDirective {
             reference: "kata/rust-1.93:pinned".to_string(),
             cpus: Some(4),
             memory_mb: Some(4096),
+            pids: None,
         }),
         confine_to_declared_inputs: true,
         content_cacheable: true,
@@ -328,7 +329,24 @@ fn every_binding_rotates_both_identities() {
                     reference: "kata/rust-1.93:other".to_string(),
                     cpus: Some(4),
                     memory_mb: Some(4096),
+                    pids: None,
                 });
+            }),
+            true,
+        ),
+        (
+            // An authored process bound is part of the stage's permissions:
+            // only `pids` moves, so the rotation is the field's own, and the
+            // `None` fixture keeps `FIXTURE_PERMISSIONS_HEX` pinned.
+            "directive.image.pids",
+            Box::new(|bindings: &mut Bindings| {
+                let image = bindings
+                    .directive
+                    .image
+                    .as_mut()
+                    .expect("the fixture directive authors an image");
+                assert_eq!(image.pids, None, "the fixture authors no process bound");
+                image.pids = Some(256);
             }),
             true,
         ),
@@ -475,6 +493,11 @@ fn the_permissions_hash_is_pinned_and_total() {
             directive
                 .env
                 .insert("ALPHA".to_string(), "moved".to_string());
+        },
+        |directive: &mut SandboxDirective| {
+            if let Some(image) = directive.image.as_mut() {
+                image.pids = Some(256);
+            }
         },
     ] {
         let mut mutated = fixture_directive();

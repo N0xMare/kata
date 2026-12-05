@@ -312,6 +312,7 @@ mod tests {
                 reference: "toolchain:1".to_string(),
                 cpus: None,
                 memory_mb: None,
+                pids: None,
             }),
             // `Some`, not `None` — the field is `skip_serializing_if`, so a
             // `None` here would leave it out of the serialized object and the

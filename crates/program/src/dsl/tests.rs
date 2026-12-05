@@ -1291,6 +1291,90 @@ workflow("iso-bad", root = s)
     );
 }
 
+/// `image = {"pids": N}` is an honoured, hashed bound: it parses onto the
+/// profile, two values rotate the stage's `contract_hash` and the
+/// `program_hash`, and a pack authoring none hashes exactly as it did before the
+/// field existed (the pinned literal below was minted before `pids` existed).
+/// `0` for either bound and an unknown `image` key are refused at LOAD.
+#[test]
+fn sandbox_profile_image_pids_parses_rotates_hashes_and_refuses_zero_and_unknown_keys() {
+    let pack = |image: &str| {
+        format!(
+            "s = stage(id = \"s\", agent = \"shell\", run = \"true\", \
+             sandbox = sandbox_profile(image = {image}))\n\
+             workflow(\"pids-test\", root = s)\n"
+        )
+    };
+    let compile = |image: &str| {
+        crate::execution_program::compile_starlark_execution_program(&pack(image), "pids.star", &[])
+    };
+    let stage_of = |program: &crate::execution_program::ExecutionProgram| {
+        program
+            .stages
+            .values()
+            .next()
+            .expect("stage s present")
+            .clone()
+    };
+
+    let p256 = compile(r#"{"memory_mb": 512, "pids": 256}"#).expect("pids 256 compiles");
+    let p512 = compile(r#"{"memory_mb": 512, "pids": 512}"#).expect("pids 512 compiles");
+    let baseline = compile(r#"{"memory_mb": 512}"#).expect("no pids compiles");
+    match stage_of(&p256).policies.sandbox.as_ref() {
+        Some(kata_types::sandbox::SandboxRef::Inline(profile)) => assert_eq!(
+            profile.image.as_ref().and_then(|image| image.pids),
+            Some(256),
+            "the authored pids lands on the profile's image"
+        ),
+        other => panic!("expected an inline profile, got {other:?}"),
+    }
+    assert_ne!(
+        stage_of(&p256).contract_hash,
+        stage_of(&p512).contract_hash,
+        "two pids values must rotate the stage contract hash"
+    );
+    assert_ne!(
+        p256.program_hash, p512.program_hash,
+        "two pids values must rotate the program hash"
+    );
+    assert_ne!(
+        stage_of(&p256).contract_hash,
+        stage_of(&baseline).contract_hash,
+        "an authored pids must rotate the contract hash off the no-pids baseline"
+    );
+    assert_eq!(
+        stage_of(&baseline).contract_hash.to_string(),
+        BASELINE_MEMORY_ONLY_CONTRACT_HASH,
+        "a pack authoring no pids must hash exactly as before the field existed"
+    );
+
+    for (image, key) in [
+        (r#"{"pids": 0}"#, "pids"),
+        (r#"{"memory_mb": 0}"#, "memory_mb"),
+    ] {
+        let err = compile(image)
+            .expect_err("a zero bound is refused at load")
+            .to_string();
+        assert!(
+            err.contains(&format!("\"{key}\": 0")) && err.contains("is not a bound"),
+            "the zero-{key} refusal names the key: {err}"
+        );
+    }
+    let err = compile(r#"{"pid": 256}"#)
+        .expect_err("an unknown image key is refused at load")
+        .to_string();
+    assert!(
+        err.contains("unknown field `pid`"),
+        "the unknown-key refusal names the unknown field: {err}"
+    );
+}
+
+/// The stage `contract_hash` of `pack(r#"{"memory_mb": 512}"#)` in
+/// [`sandbox_profile_image_pids_parses_rotates_hashes_and_refuses_zero_and_unknown_keys`],
+/// computed on the tree before `SandboxImage::pids` existed.
+const BASELINE_MEMORY_ONLY_CONTRACT_HASH: &str =
+    "1581535dd7cc44bca37bf7bcd7fbc82996f3212e83009016bf691dc3697e9aca";
+
 // ── `reads=` / `produces_files=` closures are checked at LOAD ─────────────
 //
 // Both are documented as "repo-relative globs". An absolute path or a `..`

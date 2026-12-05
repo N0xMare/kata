@@ -120,6 +120,7 @@ fn sandbox_profile_full_roundtrip() {
             reference: "kata/rust-1.85:latest".into(),
             cpus: Some(4),
             memory_mb: Some(4096),
+            pids: Some(256),
         }),
         toolchain: None,
         rootfs: None,
@@ -127,6 +128,33 @@ fn sandbox_profile_full_roundtrip() {
         isolation: None,
     };
     json_roundtrip(profile);
+}
+
+/// An image authoring no `pids` serializes byte-identically to one from before
+/// the field existed — the hashes (`contract_hash`, `program_hash`,
+/// `sandbox_permissions_hash`, `CapsuleId`) every committed golden pins fold
+/// these bytes — and an authored `pids` is carried, and decodes back.
+#[test]
+fn an_image_without_pids_serializes_as_before_and_an_authored_pids_round_trips() {
+    let image = |pids| SandboxImage {
+        reference: "kata/rust".into(),
+        cpus: None,
+        memory_mb: Some(512),
+        pids,
+    };
+    assert_eq!(
+        serde_json::to_string(&image(None)).expect("encodes"),
+        r#"{"reference":"kata/rust","memory_mb":512}"#,
+        "an omitted pids must leave the bytes untouched"
+    );
+    assert_eq!(
+        serde_json::to_string(&image(Some(256))).expect("encodes"),
+        r#"{"reference":"kata/rust","memory_mb":512,"pids":256}"#
+    );
+    let decoded: SandboxImage =
+        serde_json::from_str(r#"{"reference":"kata/rust","memory_mb":512}"#).expect("decodes");
+    assert_eq!(decoded.pids, None, "an image from before the field decodes");
+    json_roundtrip(image(Some(256)));
 }
 
 #[test]
@@ -196,6 +224,7 @@ fn sandbox_profile_with_image_toml_roundtrip() {
             reference: "kata/rust-1.85:latest".into(),
             cpus: Some(4),
             memory_mb: Some(4096),
+            pids: Some(256),
         }),
         toolchain: None,
         rootfs: None,

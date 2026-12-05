@@ -139,8 +139,8 @@ pub struct NodeBudgetCeilings {
     /// node declares no capsule ceiling — kata never invents one.
     pub capsule_memory_bytes: Option<u64>,
     /// `[node] capsule_process_count_ceiling` — the same declared bound on
-    /// `pids.max`, checked against the recorded bound: the assembly's 64,
-    /// since nothing authors a process bound.
+    /// `pids.max`, checked against the recorded bound (authored `image.pids`
+    /// or the assembly's 64-process default).
     pub capsule_process_count: Option<u32>,
 }
 

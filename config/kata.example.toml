@@ -76,8 +76,10 @@ data_dir = "~/.kata/data"
 # bound. When set, `kata check` under the shipped `oci` engine refuses any
 # stage whose RECORDED bound would exceed the declared one — the recorded
 # bound being what capsule assembly actually writes: the authored
-# `memory_mb` or the 512 MiB default for memory, 64 for `pids.max` — as
-# `capsule_budget_over_node_ceiling`.
+# `image.memory_mb` or the 512 MiB default for memory, the authored
+# `image.pids` or 64 for `pids.max` — as `capsule_budget_over_node_ceiling`.
+# A `[node.profile_ceilings.<name>]` table overrides either for the stages
+# riding that named sandbox profile.
 # capsule_memory_bytes_ceiling = 1610612736   # e.g. 1.5 GiB
 # capsule_process_count_ceiling = 512
 

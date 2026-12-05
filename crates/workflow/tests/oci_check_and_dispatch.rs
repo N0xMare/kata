@@ -1511,6 +1511,96 @@ async fn an_authored_memory_mb_is_the_budget_the_capsule_records() {
         "the authored 768 MiB is the budget the capsule records — neither the 512 MiB \
          default nor a neighbouring scale"
     );
+    assert_eq!(
+        capsule_body.budgets().process_count,
+        64,
+        "a stage authoring no `pids` records the 64-process assembly default"
+    );
+}
+
+/// An AUTHORED `image.pids` is the process bound the capsule records — the
+/// value hashed into the checked program, never the assembly default.
+///
+/// **Would red if:** `declared_process_count` returned `CAPSULE_PROCESS_COUNT`
+/// for a directive that declares a bound (the hardcoded default the submit
+/// path used to pass).
+#[tokio::test]
+async fn an_authored_pids_is_the_process_bound_the_capsule_records() {
+    let rig = rig();
+    declare_promoted_environment(&rig);
+    let program = compile_starlark_execution_program(
+        "procs = stage(\n\
+        \x20   id = \"procs\",\n\
+        \x20   agent = \"shell\",\n\
+        \x20   run = \"true\",\n\
+        \x20   sandbox = sandbox_profile(image = {\"pids\": 256}),\n\
+        \x20   )\n\
+         workflow(\"authored-pids\", root = [procs])\n",
+        "authored-pids.star",
+        &[],
+    )
+    .expect("the authored-pids pack compiles");
+    rig.dispatcher
+        .execution_lifecycle()
+        .put_current_program(rig.execution_id, &program)
+        .expect("the program is retained");
+    seed_scratch_head(&rig);
+    let stage = program
+        .stages
+        .get(&StageId(SmolStr::new("procs")))
+        .expect("the stage is present");
+    let directive = rig
+        .dispatcher
+        .resolve_sandbox(
+            stage.policies.sandbox.as_ref(),
+            &program.sandbox_profiles,
+            Ulid::new(),
+            rig.execution_id,
+            stage.should_confine_to_declared_inputs(),
+            stage.is_content_cacheable(),
+        )
+        .await
+        .expect("the profile resolves");
+    let runner =
+        WorkflowRunner::new_from_program(program, Arc::clone(&rig.dispatcher), rig.execution_id)
+            .expect("the runner builds")
+            .with_cache_store(Arc::clone(&rig.store));
+
+    runner
+        .submit_stage_as_capsule_for_test(
+            &SmolStr::new("procs"),
+            directive,
+            &RenderedCommand::rendered("echo authored"),
+        )
+        .await
+        .expect("the capsule submits");
+
+    let frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        rig.worker_side.recv_frame(),
+    )
+    .await
+    .expect("a frame arrives")
+    .expect("the transport delivers");
+    let DispatchFrame::Capsule(capsule) = &frame;
+    // Read off the PUBLISHED bytes, not the in-memory capsule the runner built.
+    let capsule_bytes = rig
+        .cas
+        .get(&capsule.capsule.object)
+        .expect("the CAS reads")
+        .expect("the capsule object is published");
+    let capsule_body: kata_types::execution_contract::Capsule =
+        serde_json::from_slice(&capsule_bytes).expect("the capsule decodes");
+    assert_eq!(
+        capsule_body.budgets().process_count,
+        256,
+        "the authored 256 is the process bound the capsule records, not the 64 default"
+    );
+    assert_eq!(
+        capsule_body.budgets().memory_bytes,
+        512 * 1024 * 1024,
+        "a pids-only image leaves memory on the node default"
+    );
 }
 
 /// Submit the shipped stage on `rig` and return the refusal text, asserting that NOTHING
@@ -6466,6 +6556,123 @@ fn a_capsule_stage_whose_recorded_bound_exceeds_a_ceiling_is_refused_at_admissio
     );
 }
 
+/// **An AUTHORED `image.pids` is charged against the process ceiling.** The
+/// recorded process bound is the authored value when there is one, so it —
+/// not the 64 default — is compared (strictly over) with the node-wide
+/// `[node] capsule_process_count_ceiling` and with a named profile's
+/// `[node.profile_ceilings.<name>].capsule_process_count`, which overrides it.
+///
+/// **Would red if:** the door compared `CAPSULE_PROCESS_COUNT` rather than the
+/// authored bound (256 over a 128 ceiling would admit), compared with `>=`
+/// (256 at 256 would refuse), or read the node-wide ceiling over a profile
+/// override.
+#[test]
+fn an_authored_pids_over_a_process_ceiling_is_refused_at_admission() {
+    use kata_types::node_profile::{
+        DEFAULT_NODE_BUDGET_CEILINGS, NodeBudgetCeilings, ProfileResourceCeiling,
+        install_node_budget_ceilings, install_node_profile_ceilings,
+    };
+    kata_types::node_profile::mark_node_installed();
+    install_node_profile_ceilings(std::collections::BTreeMap::new());
+    let inline_pack = |id: &str, pids: u32| {
+        format!(
+            "{id} = stage(id = \"{id}\", agent = \"shell\", run = \"true\", \
+             sandbox = sandbox_profile(image = {{\"pids\": {pids}}}))\n\
+             workflow(\"{id}-pack\", root = [{id}])\n"
+        )
+    };
+    let named_pack = |id: &str, pids: u32| {
+        format!(
+            "{id} = stage(id = \"{id}\", agent = \"shell\", run = \"true\", sandbox = \"forky\")\n\
+             workflow(\"{id}-pack\", root = [{id}], \
+             sandbox_profiles = {{\"forky\": sandbox_profile(image = {{\"pids\": {pids}}})}})\n"
+        )
+    };
+
+    // No declared ceiling: any authored bound admits.
+    install_node_budget_ceilings(DEFAULT_NODE_BUDGET_CEILINGS);
+    compile_starlark_execution_program(&inline_pack("free", 4096), "free.star", &[])
+        .expect("an authored 4096 admits with no declared process ceiling");
+
+    // A node-wide 128 ceiling: 256 authored is refused BY NAME.
+    install_node_budget_ceilings(NodeBudgetCeilings {
+        capsule_process_count: Some(128),
+        ..DEFAULT_NODE_BUDGET_CEILINGS
+    });
+    let refusal = compile_starlark_execution_program(&inline_pack("forks", 256), "forks.star", &[])
+        .expect_err("an authored 256 over the declared 128 process ceiling")
+        .to_string();
+    for name in [
+        "capsule_budget_over_node_ceiling",
+        "forks",
+        "`pids` = 256",
+        "(128)",
+        "capsule_process_count_ceiling",
+    ] {
+        assert!(
+            refusal.contains(name),
+            "the authored-pids refusal must name {name}: {refusal}"
+        );
+    }
+    compile_starlark_execution_program(&inline_pack("few", 100), "few.star", &[])
+        .expect("an authored 100 admits under the declared 128 ceiling");
+
+    // Strictly over: equal admits, and an undeclared ceiling admits.
+    install_node_budget_ceilings(NodeBudgetCeilings {
+        capsule_process_count: Some(256),
+        ..DEFAULT_NODE_BUDGET_CEILINGS
+    });
+    compile_starlark_execution_program(&inline_pack("edge", 256), "edge.star", &[])
+        .expect("an authored 256 at a 256 ceiling admits");
+    install_node_budget_ceilings(NodeBudgetCeilings {
+        capsule_process_count: None,
+        ..DEFAULT_NODE_BUDGET_CEILINGS
+    });
+    compile_starlark_execution_program(&inline_pack("open", 256), "open.star", &[])
+        .expect("an authored 256 under no declared ceiling admits");
+
+    // A per-profile override WIDENS the node-wide ceiling for its profile…
+    install_node_budget_ceilings(NodeBudgetCeilings {
+        capsule_process_count: Some(128),
+        ..DEFAULT_NODE_BUDGET_CEILINGS
+    });
+    install_node_profile_ceilings(std::collections::BTreeMap::from([(
+        "forky".to_owned(),
+        ProfileResourceCeiling {
+            capsule_process_count: Some(512),
+            ..ProfileResourceCeiling::default()
+        },
+    )]));
+    compile_starlark_execution_program(&named_pack("wide", 256), "wide.star", &[])
+        .expect("the profile's 512 ceiling overrides the node-wide 128");
+    let refusal = compile_starlark_execution_program(&named_pack("over", 1024), "over.star", &[])
+        .expect_err("an authored 1024 over the profile's 512 ceiling")
+        .to_string();
+    assert!(
+        refusal.contains("capsule_budget_over_node_ceiling") && refusal.contains("(512)"),
+        "the profile ceiling is the one charged: {refusal}"
+    );
+    // …and NARROWS it.
+    install_node_budget_ceilings(DEFAULT_NODE_BUDGET_CEILINGS);
+    install_node_profile_ceilings(std::collections::BTreeMap::from([(
+        "forky".to_owned(),
+        ProfileResourceCeiling {
+            capsule_process_count: Some(128),
+            ..ProfileResourceCeiling::default()
+        },
+    )]));
+    let refusal = compile_starlark_execution_program(&named_pack("tight", 256), "tight.star", &[])
+        .expect_err("an authored 256 over the profile's 128 ceiling, no node-wide ceiling")
+        .to_string();
+    assert!(
+        refusal.contains("capsule_budget_over_node_ceiling") && refusal.contains("(128)"),
+        "the profile ceiling refuses with no node-wide one: {refusal}"
+    );
+
+    install_node_profile_ceilings(std::collections::BTreeMap::new());
+    install_node_budget_ceilings(DEFAULT_NODE_BUDGET_CEILINGS);
+}
+
 /// **A `workspace_effect` stage is not a capsule, so the recorded-bounds door
 /// does not charge it.** The door runs for `subworkflow.is_none() &&
 /// !stage_routes_to_workspace_effect(stage)` — under a ceiling below the
@@ -8242,8 +8449,8 @@ fn requires_names_programs_and_is_part_of_the_stage_identity() {
 /// shell command OR an agent turn), `allowed_tools`, `required_capabilities`,
 /// a per-stage `toolchain` pin, and `image.ref`/`image.cpus` (a capsule
 /// launches no
-/// per-stage image and enforces no cpu quota — `image.memory_mb` alone stays
-/// honoured).
+/// per-stage image and enforces no cpu quota — `image.memory_mb` and
+/// `image.pids` stay honoured).
 #[test]
 fn the_knobs_oci_cannot_honour_are_refused_by_name() {
     kata_types::node_profile::mark_node_installed();
@@ -8298,6 +8505,12 @@ fn the_knobs_oci_cannot_honour_are_refused_by_name() {
         .expect("the twin without the knob compiles");
     compile_starlark_execution_program(&stage("", ", image = {\"memory_mb\": 512}"), "k.star", &[])
         .expect("a memory-only image authors the honoured bound");
+    compile_starlark_execution_program(
+        &stage("", ", image = {\"memory_mb\": 512, \"pids\": 128}"),
+        "k.star",
+        &[],
+    )
+    .expect("a memory-and-pids image authors only honoured bounds");
     // Profile `secrets` on a NON-shell class refuse under
     // the same token: an agent stage's turn has no pack-declared secret
     // channel either (its credential is the node's `[agents.<label>]`), and

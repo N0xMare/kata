@@ -202,6 +202,14 @@ pins = "the oci CHECK refuses a capsule stage whose RECORDED bound (the authored
 [[property.cell]]
 package = "kata-workflow"
 binary = "oci_check_and_dispatch"
+test = "an_authored_pids_over_a_process_ceiling_is_refused_at_admission"
+kind = "host-free"
+layer = "L1"
+pins = "the process arm with an AUTHORED bound: `image.pids` = 256 over a declared `capsule_process_count_ceiling` of 128 is refused `capsule_budget_over_node_ceiling` by name, equal and undeclared admit, and a `[node.profile_ceilings.<name>].capsule_process_count` override is the ceiling charged for its profile's stages"
+
+[[property.cell]]
+package = "kata-workflow"
+binary = "oci_check_and_dispatch"
 test = "an_authored_budget_over_the_node_ceiling_is_refused_at_admission"
 kind = "host-free"
 layer = "L1"
@@ -12520,12 +12528,12 @@ pins = "`publish_result_tree` over an absent /out is refused `out_unreadable` ra
 
 [[construct]]
 id = "capsule-memory-bound"
-statement = "`sandbox_profile(image = {\"memory_mb\": N})` is the one honoured image field: it is the capsule's recorded `memory_bytes` (N × 1 MiB; the node default 512 MiB when unauthored), refused at admission `capsule_budget_over_node_ceiling` when strictly over a declared `capsule_memory_bytes_ceiling`, and enforced as the container's cgroup `memory.max` (swap denied) under the kata-owned parent; `image.reference`/`image.cpus` are refused `per_stage_image_unsupported_under_oci`"
+statement = "`sandbox_profile(image = {\"memory_mb\": N, \"pids\": M})` are the honoured image fields: N is the capsule's recorded `memory_bytes` (N × 1 MiB; the node default 512 MiB when unauthored) and M its recorded `process_count` (the default 64 when unauthored), a zero for either or an unknown image key is refused at load, each is refused at admission `capsule_budget_over_node_ceiling` when strictly over a declared `capsule_memory_bytes_ceiling` / `capsule_process_count_ceiling` (or the stage's named profile's `[node.profile_ceilings.<name>]` override), and under OCI they are enforced as the container's cgroup `memory.max` (swap denied) and `pids.max` under the kata-owned parent — the Firecracker microVM records the process bound but does not enforce a guest `pids.max` today; `image.reference`/`image.cpus` are refused `per_stage_image_unsupported_under_oci`"
 host_dependent = true
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "the capsule's recorded `memory_bytes`, enforced as its cgroup `memory.max` with no swap"
+quote = "the capsule's recorded `memory_bytes` and `process_count`, enforced under OCI as its cgroup `memory.max` with no swap and `pids.max`"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -12533,7 +12541,7 @@ binary = "oci_check_and_dispatch"
 test = "the_knobs_oci_cannot_honour_are_refused_by_name"
 kind = "host-free"
 layer = "L1"
-pins = "the image arm only: a shell stage's `image = {\"ref\": ...}` and `image = {\"cpus\": 2}` are each refused `per_stage_image_unsupported_under_oci` at CHECK, while `image = {\"memory_mb\": 512}` and the knob-less twin compile"
+pins = "the image arm only: a shell stage's `image = {\"ref\": ...}` and `image = {\"cpus\": 2}` are each refused `per_stage_image_unsupported_under_oci` at CHECK, while `image = {\"memory_mb\": 512}`, `image = {\"memory_mb\": 512, \"pids\": 128}` and the knob-less twin compile"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -12541,7 +12549,39 @@ binary = "oci_check_and_dispatch"
 test = "an_authored_memory_mb_is_the_budget_the_capsule_records"
 kind = "host-free"
 layer = "L1"
-pins = "an authored `image.memory_mb = 768` is the `memory_bytes` the submitted capsule records, read off its published bytes: 768 × 1024 × 1024, not the 512 MiB default"
+pins = "an authored `image.memory_mb = 768` is the `memory_bytes` the submitted capsule records, read off its published bytes: 768 × 1024 × 1024, not the 512 MiB default; with no `pids` authored its `process_count` is the 64 default"
+
+[[construct.cell]]
+package = "kata-workflow"
+binary = "oci_check_and_dispatch"
+test = "an_authored_pids_is_the_process_bound_the_capsule_records"
+kind = "host-free"
+layer = "L1"
+pins = "an authored `image.pids = 256` is the `process_count` the submitted capsule records, read off its published bytes: 256, not the 64 default, with memory left on the 512 MiB default"
+
+[[construct.cell]]
+package = "kata-workflow"
+binary = "oci_check_and_dispatch"
+test = "an_authored_pids_over_a_process_ceiling_is_refused_at_admission"
+kind = "host-free"
+layer = "L1"
+pins = "an authored `pids = 256` over a declared node-wide `capsule_process_count_ceiling` of 128 is refused `capsule_budget_over_node_ceiling` naming the stage, `pids` = 256, the ceiling and the knob; 256 at a 256 ceiling and under no ceiling admit (strictly over); a named profile's `[node.profile_ceilings.<name>].capsule_process_count` widens (512 over a node 128) and narrows (128 under no node ceiling) the ceiling charged"
+
+[[construct.cell]]
+package = "kata-program"
+binary = "lib"
+test = "dsl::tests::sandbox_profile_image_pids_parses_rotates_hashes_and_refuses_zero_and_unknown_keys"
+kind = "host-free"
+layer = "L1"
+pins = "`image = {\"pids\": N}` lands on the profile, two values rotate the stage `contract_hash` and the `program_hash`, a pack authoring no `pids` keeps the contract hash pinned from before the field existed, and `pids = 0`, `memory_mb = 0` and an unknown image key are refused at load"
+
+[[construct.cell]]
+package = "kata-workflow"
+binary = "capsule_assembly"
+test = "every_binding_rotates_both_identities"
+kind = "host-free"
+layer = "L1"
+pins = "the `directive.image.pids` arm: authoring `pids` on the directive rotates both the `PreparedActionId` (through `sandbox_permissions_hash`) and the `CapsuleId`"
 
 [[construct.cell]]
 package = "kata-workflow"

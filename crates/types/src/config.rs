@@ -146,10 +146,10 @@ pub struct NodeConfig {
     #[serde(default)]
     pub capsule_memory_bytes_ceiling: Option<u64>,
     /// `[node] capsule_process_count_ceiling` — the same bound on the
-    /// `pids.max` a capsule may record. Nothing authors a process bound, so
-    /// the recorded bound is always the assembly's 64-process default, and a
-    /// ceiling under it refuses every capsule stage
-    /// (`capsule_budget_over_node_ceiling`). ABSENT (the default) declares no
+    /// `pids.max` a capsule may RECORD: the authored `image.pids` or the
+    /// assembly's 64-process default. Admission refuses an exceeding stage by
+    /// name (`capsule_budget_over_node_ceiling`), naming which of the two
+    /// exceeds, the bound and this knob. ABSENT (the default) declares no
     /// ceiling.
     #[serde(default)]
     pub capsule_process_count_ceiling: Option<u32>,
@@ -2169,7 +2169,7 @@ pub fn node_knob_registry() -> &'static [(&'static str, KnobStatus)] {
             KnobStatus::Consumed(
                 "bin/kata boot -> node_profile::install_node_budget_ceilings -> kata-workflow \
                  compile.rs the recorded-bound check at admission (capsule_budget_over_node_ceiling \
-                 on the process-count default)",
+                 on an authored image.pids or the process-count default)",
             ),
         ),
         (

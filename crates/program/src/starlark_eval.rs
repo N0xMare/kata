@@ -794,9 +794,13 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         isolation: Option<String>,
     }
 
+    /// `deny_unknown_fields`: a misspelt bound (`"pid"`, `"memory"`) is refused
+    /// at load rather than dropped, leaving the capsule on a default the author
+    /// believed they had overridden.
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct RawImage {
-        /// Optional so a memory-only image (`image = {"memory_mb": 2048}`)
+        /// Optional so a bounds-only image (`image = {"memory_mb": 2048, "pids": 256}`)
         /// parses — the only shape `oci` admits (`per_stage_image_unsupported_under_oci`
         /// refuses `ref`/`cpus` at CHECK). Decodes to the empty string when absent.
         #[serde(rename = "ref", default)]
@@ -805,6 +809,9 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         cpus: Option<u32>,
         #[serde(default)]
         memory_mb: Option<u32>,
+        /// The capsule's `pids.max`; `None` records the assembly default.
+        #[serde(default)]
+        pids: Option<u32>,
     }
 
     let raw: Raw = serde_json::from_value(value.clone()).map_err(|e| {
@@ -828,10 +835,25 @@ pub(crate) fn sandbox_profile_from_json(value: &serde_json::Value) -> KataResult
         secrets.insert(name.clone(), crate::parser::normalize_secret_spec(spec)?);
     }
 
+    // A zero bound is no bound: capsule assembly refuses it at dispatch
+    // ("a zero ceiling is not a bound"), so refuse it here, where `kata check`
+    // names the key, instead of admitting a pack that can never run.
+    if let Some(image) = &raw.image {
+        for (key, value) in [("memory_mb", image.memory_mb), ("pids", image.pids)] {
+            if value == Some(0) {
+                return Err(KataError::Validation(format!(
+                    "starlark: sandbox_profile(image = {{\"{key}\": 0}}) is not a bound — a \
+                     capsule bounded at zero can never run. Author a positive `{key}`, or omit \
+                     it to record the node default."
+                )));
+            }
+        }
+    }
     let image = raw.image.map(|i| kata_types::sandbox::SandboxImage {
         reference: i.reference,
         cpus: i.cpus,
         memory_mb: i.memory_mb,
+        pids: i.pids,
     });
 
     // `toolchain` and `rootfs` — the two REQUIREMENT doors. This is where "a pack must never

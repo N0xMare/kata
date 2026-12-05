@@ -1253,8 +1253,8 @@ const MOUNTINFO_RESIDUE: KnownLimit = KnownLimit {
 const CAPSULE_BOUNDS: KnownLimit = KnownLimit {
     id: "capsule_bounds_have_no_cpu_or_io_axis",
     statement: "A capsule is bounded on memory (`image.memory_mb`, else the node default, \
-                floored per agent adapter) and process count (the node default), written into \
-                the cgroup kata owns. There is no CPU and no I/O bound: `image.cpus` is refused \
+                floored per agent adapter) and process count (`image.pids`, else the node default), \
+                written into the cgroup kata owns. There is no CPU and no I/O bound: `image.cpus` is refused \
                 at CHECK (`per_stage_image_unsupported_under_oci`), and the `io` controller is \
                 not delegated past `user.slice` on the reference host, so no `io.max` is \
                 reachable at zero privilege.",
