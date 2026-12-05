@@ -57,6 +57,7 @@ use std::collections::BTreeMap;
 use kata_core::operational::{
     AttemptCustody, AttemptExecutor, AttemptLifecycle, ExpansionClaimOutcome, ExpansionSpec,
     MainAttemptSpec, MainResolution, OccurrenceBinding, OccurrenceSettlement, PendingExpansion,
+    WorkApplySettlement,
 };
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution::{ExecutionCheckedDispatchGuardStatus, ExecutionCheckedDispatchKind};
@@ -727,6 +728,10 @@ struct TopologyView {
     /// root's accepted attempt `k - 1` failed its structured output and retry
     /// `k` (at the root seat's `child(k)`) is unminted.
     root_retry: Option<(u32, String)>,
+    /// The first member (in read order) whose accepted `/work` delta's
+    /// `#apply` settled without acceptance, as `(stage, reason)` — the
+    /// topology fails: its head never took that member's delta.
+    apply_failure: Option<(SmolStr, String)>,
 }
 
 /// One child member (`m ≥ 1`) of a stage expansion.
@@ -1604,6 +1609,34 @@ impl WorkflowRunner {
                                     expansion.path.program_operation_stage_id(),
                                 ))
                             })?;
+                        // The member's `/work` delta must have LANDED before
+                        // anything succeeds it — the next member, a validation
+                        // retry seat, or the gate's resolution: each maps the
+                        // execution head, and an owed or failed apply leaves
+                        // that head stale.
+                        match db.work_apply_settlement(&at, &raw_envelope)? {
+                            WorkApplySettlement::NotRequired | WorkApplySettlement::Accepted => {}
+                            WorkApplySettlement::Owed => return Ok((ExpansionDrive::Wait, view)),
+                            WorkApplySettlement::Failed {
+                                reason: member_reason,
+                            } => {
+                                return Ok((
+                                    ExpansionDrive::Failed {
+                                        reason: format!(
+                                            "review loop aborted by stage \"{member_stage}\" \
+                                             /work apply failure: {member_reason}"
+                                        ),
+                                        death: Some(MemberDeath {
+                                            iteration,
+                                            member,
+                                            stage: member_stage,
+                                            member_reason,
+                                        }),
+                                    },
+                                    view,
+                                ));
+                            }
+                        }
                         match self.member_output_validity(&member_stage, raw_envelope)? {
                             Ok(envelope) => {
                                 occurrence = at;
@@ -1879,6 +1912,15 @@ impl WorkflowRunner {
                             nested.path.program_operation_stage_id()
                         ))
                     })?;
+                // The topology's MERGED delta must have landed before the loop's
+                // next member maps the head it advanced.
+                match db.work_apply_settlement(spec.occurrence.occurrence(), &output)? {
+                    WorkApplySettlement::NotRequired | WorkApplySettlement::Accepted => {}
+                    WorkApplySettlement::Owed => return Ok(NestedMember::Live),
+                    WorkApplySettlement::Failed { reason } => {
+                        return Ok(NestedMember::Dead(reason));
+                    }
+                }
                 let record = ExpansionRecord::from_output(&output).map_err(|error| {
                     KataError::Storage(format!(
                         "the accepted outcome of nested topology {} is not an expansion record: \
@@ -2110,6 +2152,30 @@ impl WorkflowRunner {
                     expansion.path.program_operation_stage_id(),
                 ))
             })?;
+        // The member's `/work` delta must have landed before the topology
+        // retries its root, dispatches a requested child, or merges: each maps
+        // or folds over the head that delta advances.
+        match db.work_apply_settlement(&occurrence, &envelope)? {
+            WorkApplySettlement::NotRequired | WorkApplySettlement::Accepted => {}
+            WorkApplySettlement::Owed => {
+                view.live = true;
+                return Ok(());
+            }
+            WorkApplySettlement::Failed { reason } => {
+                view.rows.insert(
+                    member,
+                    TopologyMemberRow {
+                        stage_name: member_stage.clone(),
+                        attempt_id: accepted.attempt_id,
+                        status_tag: "failed",
+                        output: None,
+                        terminal_failure_reason: Some(reason.clone()),
+                    },
+                );
+                view.apply_failure.get_or_insert((member_stage, reason));
+                return Ok(());
+            }
+        }
         view.members.push(ExpansionMember {
             iteration: 0,
             member,
@@ -2167,6 +2233,9 @@ impl WorkflowRunner {
             }
             let mut probe = TopologyView::default();
             self.read_topology_member(db, expansion, &seat, 0, &mut probe)?;
+            if let Some(failure) = probe.apply_failure.take() {
+                view.apply_failure.get_or_insert(failure);
+            }
             if !probe.missing.is_empty() {
                 view.missing.push(0);
                 view.root_retry = last_error.map(|error| (retry, error));
@@ -2399,7 +2468,18 @@ impl WorkflowRunner {
             self.read_topology_member(&db, expansion, &lowered, child.member(), &mut view)?;
         }
         view.children.clone_from(&children);
-        // The decision, in order:
+        // A member whose accepted `/work` delta's `#apply` settled without
+        // acceptance fails the topology before anything else: its branch never
+        // took the write, so no retry, child or merge may run over it.
+        if let Some((stage, reason)) = view.apply_failure.clone() {
+            return Ok((
+                TopologyDrive::Failed {
+                    reason: format!("topology member \"{stage}\" /work apply failure: {reason}"),
+                },
+                view,
+            ));
+        }
+        // The decision, in order (past the apply failure above):
         //
         // 1. the root unminted → dispatch IT ALONE — children mint only once
         //    the parent itself dispatched — unless the run walked away;
@@ -2609,38 +2689,22 @@ impl WorkflowRunner {
         seat: TopologySeat,
         outputs: &BTreeMap<SmolStr, serde_json::Value>,
     ) -> KataResult<()> {
+        // Settle-first: a member's freshly accepted `/work` delta lands before
+        // the derive reads its apply's settlement, so the derive itself stays a
+        // pure read of durable rows. A member apply still owed derives `Wait`
+        // (`read_topology_member`), one that failed derives `Failed` — a
+        // dispatch never maps, and a settle never merges, a branch that does
+        // not hold every accepted member's write.
+        self.drive_pending_work_applies()?;
         let (drive, view) = self.derive_topology(expansion, seat)?;
         let db = std::sync::Arc::clone(self.dispatcher.execution_lifecycle().db());
         match drive {
             TopologyDrive::Dispatch { members } => {
-                // Settle-first, the loop's Dispatch rule: a member maps its own
-                // `/work` branch, and the branch's fork point is frozen at
-                // the first member's dispatch.
-                self.drive_pending_work_applies()?;
                 self.dispatch_topology_members(expansion, seat, &members, &view, outputs)
                     .await
             }
             TopologyDrive::Wait => Ok(()),
             TopologyDrive::Decided(record) => {
-                // The settle MERGES the members' `/work` branches, so every
-                // member's own apply must have advanced its branch first — a
-                // member apply still owed is a wait, never a merge over a branch
-                // that does not yet hold the member's write.
-                self.drive_pending_work_applies()?;
-                let owed = db
-                    .pending_work_applies(self.execution_id)?
-                    .iter()
-                    .any(|row| {
-                        OperationPath::from_canonical_bytes(&row.operation_path).is_some_and(
-                            |path| {
-                                path.0.len() == expansion.path.0.len() + 1
-                                    && path.0.starts_with(&expansion.path.0)
-                            },
-                        )
-                    });
-                if owed {
-                    return Ok(());
-                }
                 let fanin = self.topology_fan_in(expansion, seat.stage_index(), &view)?;
                 match db.resolve_expansion_attempt_merging(
                     pending.attempt_id,
@@ -3261,6 +3325,10 @@ impl WorkflowRunner {
                 expansion.path.program_operation_stage_id()
             )));
         };
+        // Settle-first: a member's freshly accepted `/work` delta lands before
+        // the derive reads its apply's settlement — an owed apply derives
+        // `Wait`, a failed one the member's death (`derive_expansion`).
+        self.drive_pending_work_applies()?;
         let (drive, view) = self.derive_expansion(&expansion, loop_index)?;
         self.act_on_expansion_drive(pending, &expansion, loop_index, drive, view, outputs)
             .await

@@ -10,6 +10,7 @@ use super::{
     SmolStr, StageId, StageOutput, Ulid, WorkflowRunner, info, json, loops,
     preflight_derived_dispatch,
 };
+use kata_core::operational::WorkApplySettlement;
 
 /// Outcome of `inject_parsed_if_declared`. The caller
 /// (`apply_event`) uses this to distinguish
@@ -154,6 +155,10 @@ impl<'a> PanelWalk<'a> {
 struct ChainHistory<'a> {
     /// The ACCEPTED seats walked: the validation retries' causes.
     validations: u32,
+    /// Each accepted seat walked, as its occurrence and accepting attempt —
+    /// what the retry's `/work` apply gate reads
+    /// ([`WorkflowRunner::capsule_chain_work_apply`]).
+    accepted_seats: Vec<(kata_types::execution_contract::OccurrenceRef, Ulid)>,
     /// The walk; its `member` is the one seat `upto` runs on.
     walk: PanelWalk<'a>,
     /// The provider failure class and the step of the last seat walked, when
@@ -789,6 +794,7 @@ impl WorkflowRunner {
             .map_or(&[][..], |stage| stage.op.agent_panel.as_slice());
         let mut history = ChainHistory {
             validations: 0,
+            accepted_seats: Vec::new(),
             walk: PanelWalk::new(panel),
             last_failure: None,
         };
@@ -808,8 +814,11 @@ impl WorkflowRunner {
                     stage_id.0
                 ))
             })?;
-            if row.accepted.is_some() {
+            if let Some(accepted) = row.accepted {
                 history.validations += 1;
+                history
+                    .accepted_seats
+                    .push((occurrence, accepted.attempt_id));
                 history.last_failure = None;
             } else {
                 let class = db
@@ -1190,6 +1199,7 @@ impl WorkflowRunner {
             std::mem::take(&mut *q)
         };
         let mut drained = drained.into_iter();
+        let mut owed = Vec::new();
         while let Some(retry) = drained.next() {
             let settled = match &walked_away {
                 Some(row) => self.fail_retry_seat_after_walk_away(
@@ -1198,17 +1208,104 @@ impl WorkflowRunner {
                     "structured-output retry",
                     &retry.error,
                 ),
-                None => {
-                    self.dispatch_capsule_validation_retry(&retry, outputs)
-                        .await
-                }
+                None => match self.capsule_chain_work_apply(&retry) {
+                    Err(error) => Err(error),
+                    Ok(WorkApplySettlement::NotRequired | WorkApplySettlement::Accepted) => {
+                        self.dispatch_capsule_validation_retry(&retry, outputs)
+                            .await
+                    }
+                    Ok(WorkApplySettlement::Owed) => {
+                        owed.push(retry);
+                        Ok(())
+                    }
+                    Ok(WorkApplySettlement::Failed { reason }) => {
+                        self.fail_retry_seat_after_work_apply_failure(&retry, &reason)
+                    }
+                },
             };
             if let Err(error) = settled {
-                self.requeue_unprocessed_validate_retries(drained);
+                owed.extend(drained);
+                self.requeue_unprocessed_validate_retries(owed);
                 return Err(error);
             }
         }
+        self.requeue_unprocessed_validate_retries(owed);
         Ok(true)
+    }
+
+    /// Where the `/work` applies of plain stage `retry.base`'s accepted seats
+    /// before `retry.attempt` stand, combined: the retry seat maps the
+    /// execution head those seats' deltas advance, so it dispatches only once
+    /// every one landed (`Accepted` / `NotRequired`). The first seat whose
+    /// apply settled unaccepted is `Failed`; else any still owed is `Owed`.
+    fn capsule_chain_work_apply(
+        &self,
+        retry: &super::PendingValidateRetry,
+    ) -> KataResult<WorkApplySettlement> {
+        let db = std::sync::Arc::clone(self.dispatcher.execution_lifecycle().db());
+        let stage_id = StageId(retry.base.clone());
+        let stage_path = self.capsule_stage_path(&stage_id)?;
+        let history = self.capsule_chain_history(&stage_id, &stage_path, retry.attempt)?;
+        let mut combined = WorkApplySettlement::NotRequired;
+        for (occurrence, attempt_id) in &history.accepted_seats {
+            let output = db
+                .accepted_attempt_output(self.execution_id, *attempt_id)?
+                .ok_or_else(|| {
+                    KataError::Storage(format!(
+                        "stage \"{}\"'s accepted retry-chain seat {} carries no output",
+                        retry.base,
+                        occurrence.id().0
+                    ))
+                })?;
+            match db.work_apply_settlement(occurrence, &output)? {
+                failed @ WorkApplySettlement::Failed { .. } => return Ok(failed),
+                WorkApplySettlement::Owed => combined = WorkApplySettlement::Owed,
+                WorkApplySettlement::Accepted if combined != WorkApplySettlement::Owed => {
+                    combined = WorkApplySettlement::Accepted;
+                }
+                WorkApplySettlement::Accepted | WorkApplySettlement::NotRequired => {}
+            }
+        }
+        Ok(combined)
+    }
+
+    /// A plain stage's queued structured-output retry whose earlier seat's
+    /// `/work` apply settled unaccepted (`reason`): the retry is not
+    /// dispatched — it would map a head that never took the seat's delta — and
+    /// the stage FAILS, its dependents skipped, as
+    /// [`Self::fail_retry_seat_after_walk_away`] fails a walked-away seat. The
+    /// queue entry is re-derived from the durable chain on every fold, so a
+    /// replay reaches the same failed apply and fails the stage the same way.
+    fn fail_retry_seat_after_work_apply_failure(
+        &self,
+        retry: &super::PendingValidateRetry,
+        reason: &str,
+    ) -> KataResult<()> {
+        info!(
+            execution_id = %self.execution_id,
+            stage = %retry.base,
+            "runner: an earlier seat's /work apply failed; the structured-output retry is not \
+             dispatched"
+        );
+        if matches!(
+            self.orchestrator.stage_state(&retry.base),
+            Some(
+                kata_program::orchestrator::StageState::Ready
+                    | kata_program::orchestrator::StageState::Dispatched { .. }
+                    | kata_program::orchestrator::StageState::AwaitingApproval { .. }
+            )
+        ) {
+            self.orchestrator.fail_stage(
+                &retry.base,
+                format!(
+                    "stage \"{}\" /work apply failure, so its structured-output retry was not \
+                     dispatched: {reason}",
+                    retry.base
+                ),
+            )?;
+        }
+        self.orchestrator.skip_dependents(&retry.base);
+        Ok(())
     }
 }
 

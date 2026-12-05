@@ -492,7 +492,11 @@ applies the same classify-only discipline on ambiguous `apply_work_delta` failur
 as a `kata-effects` RPC timeout): `Dispatcher::classify_and_settle_ambiguous_apply`
 classifies the workspace rather than re-issuing the delta, adopting a landed apply
 (`Applied`) or recording the attempt failed under `work_apply_unclassified` so the runner
-never latches `Terminalizing` with a `pending` apply. On restart or closeout of a
+never latches `Terminalizing` with a `pending` apply. That failed apply then reads
+`WorkApplySettlement::Failed` at every successor gate (`### /work apply`): neither a
+static successor, an expansion member's successor (`derive_expansion`,
+`nested_topology_member`, `derive_topology`) nor a structured-output retry
+(`execute_validate_retries`) dispatches over the un-applied head. On restart or closeout of a
 `Terminalizing` (`Failed` or `Cancelled`) execution with no non-terminal worker or corrupt
 attempt (`Dispatcher::has_non_terminal_worker_or_corrupt_attempt`),
 `Dispatcher::reconcile_abandoned_main_work_for_terminalizing` settles abandoned main-owned
@@ -684,7 +688,19 @@ too.
 A completed capsule stage's recorded delta is applied at the main as a typed
 `MainOperation::WorkApply` attempt at `#apply/<stage>` — claimed, its effect published,
 and the `execution_work_tree_heads` row advanced inside the resolving transaction, with
-the stage's dependents gated until that acceptance. An isolated root head applies
+every successor that maps the head the delta advances gated until that acceptance. One
+durable read answers the gate, `OperationalDb::work_apply_settlement` over the derived
+`#apply` occurrence — `NotRequired` (no delta), `Accepted`, `Owed` (unminted, or a live
+main attempt) or `Failed` (settled `failed` / `cancelled`), read with no execution-state
+filter so a replay reads what the live run acted on — and every successor reads it: the
+static DAG successor (`pending_work_apply_for_stage`), a review loop's next member, a
+member's validation-retry seat and the gate's resolution (`derive_expansion`), a nested
+topology's outer-loop successor (`nested_topology_member`), a topology's root retry,
+requested child and settle merge (`read_topology_member` → `derive_topology`), and a
+plain stage's structured-output retry seat over its earlier accepted seats
+(`execute_validate_retries`). `Owed` waits; `Failed` never dispatches over the stale head
+— the loop or topology fails naming the stage's apply failure, a plain stage fails with its
+dependents skipped. An isolated root head applies
 through jj (refused `work_apply_candidate_diverged` when `@` moved); a non-isolated root
 and every `parallel()` branch head advance CAS-only. The crash windows
 `after_work_apply_claimed_before_apply` and `after_work_apply_published_before_resolve`

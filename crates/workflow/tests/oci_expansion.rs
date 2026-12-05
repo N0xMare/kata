@@ -11717,3 +11717,965 @@ fn an_accept_quorum_gate_routing_its_verdict_without_the_refine_tag_is_refused_b
     )
     .unwrap_or_else(|error| panic!("a verdict field that carries `refine` compiles: {error}"));
 }
+
+// -- /work apply failure gates ------------------------------------------------
+
+/// The real jj backend with `apply_work_delta` answering `KataError::Timeout`
+/// — a `kata-effects` socket read timeout — without landing anything: the
+/// ambiguous-apply classifier finds nothing applied and settles the `#apply`
+/// `failed` with `work_apply_unclassified`. Every other call is delegated.
+struct TimeoutApply {
+    inner: Arc<kata_vcs::JjBackend>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl kata_effects_contract::ExecutionWorkspaceProvider for TimeoutApply {
+    fn backend(&self) -> kata_effects_contract::ExecutionWorkspaceBackend {
+        kata_effects_contract::ExecutionWorkspaceProvider::backend(self.inner.as_ref())
+    }
+
+    fn resolve_target(
+        &self,
+        execution_id: Ulid,
+        spec: &kata_types::target::TargetSpec,
+        forge: Option<&dyn kata_effects_contract::Forge>,
+    ) -> kata_types::error::KataResult<kata_types::target::ExecutionTarget> {
+        kata_effects_contract::ExecutionWorkspaceProvider::resolve_target(
+            self.inner.as_ref(),
+            execution_id,
+            spec,
+            forge,
+        )
+    }
+
+    fn release_target_pins(&self, execution_id: Ulid) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::release_target_pins(
+            self.inner.as_ref(),
+            execution_id,
+        )
+    }
+
+    fn sweep_target_pins(
+        &self,
+        claim: &dyn Fn(Ulid) -> kata_effects_contract::TargetPinClaim,
+    ) -> kata_types::error::KataResult<kata_effects_contract::TargetPinSweep> {
+        kata_effects_contract::ExecutionWorkspaceProvider::sweep_target_pins(
+            self.inner.as_ref(),
+            claim,
+        )
+    }
+
+    fn create_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        target: &kata_types::target::ExecutionTarget,
+    ) -> kata_types::error::KataResult<kata_effects_contract::ExecutionWorkspaceHandle> {
+        kata_effects_contract::ExecutionWorkspaceProvider::create_workspace(
+            self.inner.as_ref(),
+            key,
+            target,
+        )
+    }
+
+    fn workspace_status(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<Option<kata_effects_contract::ExecutionWorkspaceStatus>>
+    {
+        kata_effects_contract::ExecutionWorkspaceProvider::workspace_status(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn remove_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::remove_workspace(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn promote_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        pin: &kata_types::execution::CandidateTreePin,
+        landing_branch: Option<&str>,
+    ) -> kata_types::error::KataResult<kata_effects_contract::PromotedWorkspace> {
+        kata_effects_contract::ExecutionWorkspaceProvider::promote_workspace(
+            self.inner.as_ref(),
+            key,
+            pin,
+            landing_branch,
+        )
+    }
+
+    fn park_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        label: Option<&str>,
+    ) -> kata_types::error::KataResult<kata_effects_contract::ParkedWorkspace> {
+        kata_effects_contract::ExecutionWorkspaceProvider::park_workspace(
+            self.inner.as_ref(),
+            key,
+            label,
+        )
+    }
+
+    fn parked_ref_name(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        label: Option<&str>,
+    ) -> String {
+        kata_effects_contract::ExecutionWorkspaceProvider::parked_ref_name(
+            self.inner.as_ref(),
+            key,
+            label,
+        )
+    }
+
+    fn lookup_parked_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        ref_name: &str,
+    ) -> kata_types::error::KataResult<Option<kata_effects_contract::ParkedWorkspace>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::lookup_parked_workspace(
+            self.inner.as_ref(),
+            key,
+            ref_name,
+        )
+    }
+
+    fn lookup_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<Option<kata_effects_contract::ExecutionWorkspaceHandle>>
+    {
+        kata_effects_contract::ExecutionWorkspaceProvider::lookup_workspace(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn repair_stale_checkout(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::repair_stale_checkout(
+            self.inner.as_ref(),
+            handle,
+        )
+    }
+
+    fn classify_workspace_effect(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        handle: Option<&kata_effects_contract::ExecutionWorkspaceHandle>,
+        op: kata_types::workflow::WorkspaceEffectOp,
+        recorded_candidate: &str,
+        delivered_commit: &str,
+        landing_branch: Option<&str>,
+    ) -> kata_types::error::KataResult<kata_effects_contract::WorkspaceEffectClass> {
+        self.inner.classify_workspace_effect(
+            key,
+            handle,
+            op,
+            recorded_candidate,
+            delivered_commit,
+            landing_branch,
+        )
+    }
+
+    fn commit_workspace_effect(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        expected_wc_commit: &str,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<kata_effects_contract::CommittedEffect> {
+        kata_effects_contract::ExecutionWorkspaceProvider::commit_workspace_effect(
+            self.inner.as_ref(),
+            key,
+            expected_wc_commit,
+            effect_tag,
+        )
+    }
+    fn promotion_snapshots_dirty(&self) -> bool {
+        kata_effects_contract::ExecutionWorkspaceProvider::promotion_snapshots_dirty(
+            self.inner.as_ref(),
+        )
+    }
+
+    fn refuse_unsupported_repository_features(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::refuse_unsupported_repository_features(
+            self.inner.as_ref(),
+            handle,
+        )
+    }
+
+    fn committed_base_tree(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+        bounds: kata_types::tree_artifact::WorkTreeInputBounds,
+        put_member: &mut dyn FnMut(
+            &[u8],
+        ) -> kata_types::error::KataResult<
+            kata_types::primitives::ObjectId,
+        >,
+    ) -> kata_types::error::KataResult<kata_types::tree_artifact::CommittedBaseTree> {
+        kata_effects_contract::ExecutionWorkspaceProvider::committed_base_tree(
+            self.inner.as_ref(),
+            handle,
+            bounds,
+            put_member,
+        )
+    }
+
+    fn committed_base_git_history(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+        target: &kata_types::target::ExecutionTarget,
+        history_depth: Option<u32>,
+        history_bytes_ceiling: u64,
+        put_member: &mut dyn FnMut(
+            &[u8],
+        ) -> kata_types::error::KataResult<
+            kata_types::primitives::ObjectId,
+        >,
+    ) -> kata_types::error::KataResult<kata_types::tree_artifact::CommittedBaseGitView> {
+        kata_effects_contract::ExecutionWorkspaceProvider::committed_base_git_history(
+            self.inner.as_ref(),
+            handle,
+            target,
+            history_depth,
+            history_bytes_ceiling,
+            put_member,
+        )
+    }
+
+    fn reap_terminal_workspaces(
+        &self,
+        policy: kata_effects_contract::TerminalWorkspaceReapPolicy,
+        classify: &dyn Fn(Ulid) -> kata_effects_contract::ExecutionLiveness,
+    ) -> kata_types::error::KataResult<usize> {
+        kata_effects_contract::ExecutionWorkspaceProvider::reap_terminal_workspaces(
+            self.inner.as_ref(),
+            policy,
+            classify,
+        )
+    }
+
+    fn lookup_promoted_workspace(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        base_ref: &str,
+        candidate_commit_sha: &str,
+    ) -> kata_types::error::KataResult<Option<kata_effects_contract::PromotedWorkspace>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::lookup_promoted_workspace(
+            self.inner.as_ref(),
+            key,
+            base_ref,
+            candidate_commit_sha,
+        )
+    }
+
+    fn apply_work_delta(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+        expected_wc_commit: &str,
+        delta: &kata_types::tree_delta::TreeDelta,
+        members: &dyn Fn(
+            kata_types::primitives::ObjectId,
+            u64,
+        ) -> kata_types::error::KataResult<Vec<u8>>,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<kata_effects_contract::AppliedCandidate> {
+        let _ = (handle, expected_wc_commit, delta, members, effect_tag);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(kata_types::error::KataError::Timeout(
+            "kata-effects rpc apply_work_delta timed out waiting for response after 330s"
+                .to_owned(),
+        ))
+    }
+
+    fn classify_work_apply(
+        &self,
+        handle: &kata_effects_contract::ExecutionWorkspaceHandle,
+        recorded_head_commit: &str,
+        effect_tag: &str,
+        delta: &kata_types::tree_delta::TreeDelta,
+        since_ms: i64,
+    ) -> kata_types::error::KataResult<kata_effects_contract::WorkApplyState> {
+        kata_effects_contract::ExecutionWorkspaceProvider::classify_work_apply(
+            self.inner.as_ref(),
+            handle,
+            recorded_head_commit,
+            effect_tag,
+            delta,
+            since_ms,
+        )
+    }
+
+    fn park_workspace_effect(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        expected_wc_commit: &str,
+        delivered_commit: &str,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<kata_effects_contract::ParkedWorkspace> {
+        kata_effects_contract::ExecutionWorkspaceProvider::park_workspace_effect(
+            self.inner.as_ref(),
+            key,
+            expected_wc_commit,
+            delivered_commit,
+            effect_tag,
+        )
+    }
+
+    fn promote_workspace_effect(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        pin: &kata_types::execution::CandidateTreePin,
+        expected_wc_commit: &str,
+        delivered_commit: &str,
+        effect_tag: &str,
+        landing_branch: Option<&str>,
+    ) -> kata_types::error::KataResult<kata_effects_contract::PromotedWorkspace> {
+        kata_effects_contract::ExecutionWorkspaceProvider::promote_workspace_effect(
+            self.inner.as_ref(),
+            key,
+            pin,
+            expected_wc_commit,
+            delivered_commit,
+            effect_tag,
+            landing_branch,
+        )
+    }
+
+    fn workspace_effect_delivered_commit(
+        &self,
+        op: kata_types::workflow::WorkspaceEffectOp,
+        candidate_commit: &str,
+        committed_commit: &str,
+    ) -> kata_types::error::KataResult<String> {
+        kata_effects_contract::ExecutionWorkspaceProvider::workspace_effect_delivered_commit(
+            self.inner.as_ref(),
+            op,
+            candidate_commit,
+            committed_commit,
+        )
+    }
+
+    fn require_clean_recorded_candidate(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        expected_wc_commit: &str,
+    ) -> kata_types::error::KataResult<kata_effects_contract::ExecutionWorkspaceStatus> {
+        kata_effects_contract::ExecutionWorkspaceProvider::require_clean_recorded_candidate(
+            self.inner.as_ref(),
+            key,
+            expected_wc_commit,
+        )
+    }
+
+    fn ensure_workspace_ref(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        ref_name: &str,
+        commit_sha: &str,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::ensure_workspace_ref(
+            self.inner.as_ref(),
+            key,
+            ref_name,
+            commit_sha,
+            effect_tag,
+        )
+    }
+
+    fn teardown_workspace_effect(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::teardown_workspace_effect(
+            self.inner.as_ref(),
+            key,
+            effect_tag,
+        )
+    }
+
+    fn write_workspace_effect_forge_ref(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        branch: &str,
+        expected_wc_commit: &str,
+        delivered_commit: &str,
+        effect_tag: &str,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::write_workspace_effect_forge_ref(
+            self.inner.as_ref(),
+            key,
+            branch,
+            expected_wc_commit,
+            delivered_commit,
+            effect_tag,
+        )
+    }
+
+    fn push_workspace_effect_ref_expecting(
+        &self,
+        remote: &str,
+        branch: &str,
+        commit: &str,
+        expected_remote: Option<&str>,
+    ) -> kata_types::error::KataResult<()> {
+        kata_effects_contract::ExecutionWorkspaceProvider::push_workspace_effect_ref_expecting(
+            self.inner.as_ref(),
+            remote,
+            branch,
+            commit,
+            expected_remote,
+        )
+    }
+
+    fn park_workspace_recorded(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+        label: Option<&str>,
+        expected_wc_commit: &str,
+    ) -> kata_types::error::KataResult<kata_effects_contract::ParkedWorkspace> {
+        kata_effects_contract::ExecutionWorkspaceProvider::park_workspace_recorded(
+            self.inner.as_ref(),
+            key,
+            label,
+            expected_wc_commit,
+        )
+    }
+
+    fn recorded_workspace_status(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<Option<kata_effects_contract::RecordedWorkspaceStatus>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::recorded_workspace_status(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn recorded_commit_diff(
+        &self,
+        base_commit: &str,
+        head_commit: &str,
+    ) -> kata_types::error::KataResult<Vec<kata_effects_contract::RecordedPathChange>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::recorded_commit_diff(
+            self.inner.as_ref(),
+            base_commit,
+            head_commit,
+        )
+    }
+
+    fn recorded_commit_text_diff(
+        &self,
+        base_commit: &str,
+        head_commit: &str,
+        max_bytes: usize,
+    ) -> kata_types::error::KataResult<kata_effects_contract::RecordedTextDiff> {
+        kata_effects_contract::ExecutionWorkspaceProvider::recorded_commit_text_diff(
+            self.inner.as_ref(),
+            base_commit,
+            head_commit,
+            max_bytes,
+        )
+    }
+
+    fn workspace_effect_candidate_commit(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<Option<String>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::workspace_effect_candidate_commit(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn commit_tree_id(&self, commit_sha: &str) -> kata_types::error::KataResult<String> {
+        kata_effects_contract::ExecutionWorkspaceProvider::commit_tree_id(
+            self.inner.as_ref(),
+            commit_sha,
+        )
+    }
+
+    fn workspace_effect_candidate_tree(
+        &self,
+        key: &kata_effects_contract::ExecutionWorkspaceKey,
+    ) -> kata_types::error::KataResult<Option<String>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::workspace_effect_candidate_tree(
+            self.inner.as_ref(),
+            key,
+        )
+    }
+
+    fn forge_export_remote(&self, branch: &str) -> kata_types::error::KataResult<String> {
+        kata_effects_contract::ExecutionWorkspaceProvider::forge_export_remote(
+            self.inner.as_ref(),
+            branch,
+        )
+    }
+
+    fn forge_export_repository(&self, remote: &str) -> kata_types::error::KataResult<String> {
+        kata_effects_contract::ExecutionWorkspaceProvider::forge_export_repository(
+            self.inner.as_ref(),
+            remote,
+        )
+    }
+
+    fn forge_remote_head(
+        &self,
+        remote: &str,
+        branch: &str,
+        timeout: std::time::Duration,
+    ) -> kata_types::error::KataResult<Option<String>> {
+        kata_effects_contract::ExecutionWorkspaceProvider::forge_remote_head(
+            self.inner.as_ref(),
+            remote,
+            branch,
+            timeout,
+        )
+    }
+
+    fn query_revset(
+        &self,
+        worktree: &Path,
+        revset: &str,
+        limit: usize,
+    ) -> kata_types::error::KataResult<kata_effects_contract::RevsetQueryResult> {
+        kata_effects_contract::ExecutionWorkspaceProvider::query_revset(
+            self.inner.as_ref(),
+            worktree,
+            revset,
+            limit,
+        )
+    }
+}
+
+/// A runner over `rig` whose `/work` applies time out ([`TimeoutApply`]),
+/// sharing `calls` with the caller.
+fn timeout_apply_runner(
+    rig: &OciNodeRig,
+    backend: &Arc<kata_vcs::JjBackend>,
+    program: &ExecutionProgram,
+    execution: Ulid,
+    calls: &Arc<std::sync::atomic::AtomicUsize>,
+) -> kata_workflow::runner::WorkflowRunner {
+    kata_workflow::runner::WorkflowRunner::new_from_program(
+        program.clone(),
+        Arc::clone(&rig.dispatcher),
+        execution,
+    )
+    .expect("the runner builds")
+    .with_cache_store(Arc::clone(&rig.store))
+    .with_workspace_provider(Arc::new(TimeoutApply {
+        inner: Arc::clone(backend),
+        calls: Arc::clone(calls),
+    })
+        as Arc<dyn kata_effects_contract::ExecutionWorkspaceProvider>)
+}
+
+/// Drive `runner` to its terminal answering every capsule frame with
+/// `answer(stage_id)`'s stdout and a `/work` delta writing `<attempt>.txt` —
+/// every stage of these packs maps `/work` (`worktree_isolated`), so every
+/// frame must report one. Returns the outcome and each frame's stage id in
+/// dispatch order.
+async fn drive_apply_failing(
+    rig: &OciNodeRig,
+    runner: &kata_workflow::runner::WorkflowRunner,
+    execution: Ulid,
+    answer: impl Fn(&str) -> &'static str,
+) -> (
+    kata_types::error::KataResult<std::collections::BTreeMap<SmolStr, serde_json::Value>>,
+    Vec<String>,
+) {
+    let reactor = reactor(rig);
+    let mut frames = Vec::new();
+    let run = runner.run();
+    tokio::pin!(run);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                outcome = &mut run => break outcome,
+                frame = next_frame(rig) => {
+                    let stage_id = frame_stage_id(rig, &frame);
+                    let delta = Some(named_work_delta(
+                            rig,
+                            execution,
+                            &frame,
+                            &format!("{}.txt", frame.attempt_id),
+                            b"written\n",
+                        ));
+                    complete_frame_with(rig, &reactor, &frame, answer(&stage_id).as_bytes(), delta);
+                    frames.push(stage_id);
+                }
+            }
+        }
+    })
+    .await
+    .expect("the drive reaches a terminal within the budget");
+    (outcome, frames)
+}
+
+/// The attempt states of every attempt whose durable `stage_id` matches the
+/// SQL `LIKE` pattern `stage_like`, read off a second handle.
+fn attempt_states_like(rig: &OciNodeRig, execution: Ulid, stage_like: &str) -> Vec<String> {
+    raw(&rig.op_path)
+        .prepare(
+            "SELECT p.state FROM attempts a
+               JOIN attempt_projection p
+                 ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id
+                AND p.attempt_ordinal = a.attempt_ordinal
+              WHERE a.execution_id = ?1 AND a.stage_id LIKE ?2
+              ORDER BY a.attempt_id",
+        )
+        .expect("the attempt query prepares")
+        .query_map(
+            rusqlite::params![execution.to_bytes().as_slice(), stage_like],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("the attempts read")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("the rows decode")
+}
+
+/// The number of attempts recorded for `execution`, off a second handle.
+fn attempt_count(rig: &OciNodeRig, execution: Ulid) -> i64 {
+    raw(&rig.op_path)
+        .query_row(
+            "SELECT COUNT(*) FROM attempts WHERE execution_id = ?1",
+            [execution.to_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .expect("the attempt count reads")
+}
+
+/// The execution's `/work` head sequence, off a second handle.
+fn work_head_seq(rig: &OciNodeRig, execution: Ulid) -> i64 {
+    raw(&rig.op_path)
+        .query_row(
+            "SELECT head_seq FROM execution_work_tree_heads WHERE execution_id = ?1",
+            [execution.to_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .expect("the head row reads")
+}
+
+/// A fresh runner over the same durable rows replays to the same failure,
+/// dispatching nothing and never refusing `expansion_decision_diverged`.
+async fn assert_replay_converges(
+    rig: &OciNodeRig,
+    backend: &Arc<kata_vcs::JjBackend>,
+    program: &ExecutionProgram,
+    execution: Ulid,
+    calls: &Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let before = attempt_count(rig, execution);
+    let replay = timeout_apply_runner(rig, backend, program, execution, calls);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), replay.run())
+        .await
+        .expect("the replay reaches a terminal within the budget")
+        .expect_err("the replay converges on the failure");
+    assert!(
+        !error.to_string().contains("expansion_decision_diverged"),
+        "the replay agrees with the live decision: {error}"
+    );
+    assert_eq!(
+        attempt_count(rig, execution),
+        before,
+        "the replay dispatches nothing"
+    );
+}
+
+const APPLY_FAIL_LOOP_PACK: &str = r#"
+implement = stage(
+    id = "implement",
+    agent = "shell",
+    run = "printf i",
+    sandbox = sandbox_profile(workspace = "rw"),
+    outputs = {"stage": "string"},
+)
+verify = stage(
+    id = "verify",
+    agent = "shell",
+    run = "printf v",
+    depends_on = ["implement"],
+    outputs = {"stage": "string"},
+)
+review = stage(
+    id = "review",
+    agent = "shell",
+    run = "printf r",
+    depends_on = ["verify"],
+    outputs = {"decision": "string", "feedback": "string"},
+)
+after = stage(
+    id = "after",
+    agent = "shell",
+    run = "printf a",
+    depends_on = ["review"],
+)
+loop(
+    body = sequence(implement, verify),
+    gate = review,
+    max_iterations = 2,
+    on_exhaustion = "fail",
+    gate_verdict = {
+        "field": "decision",
+        "approve": ["promote"],
+        "refine": ["continue"],
+        "block": ["stop"],
+    },
+)
+workflow("apply-fail-loop", root = [implement, verify, review, after], worktree_isolated = True)
+"#;
+
+/// The loop answers: `implement` / `verify` report a valid stage envelope,
+/// `review` promotes, anything else prints nothing structured.
+fn apply_fail_answer(stage: &str) -> &'static str {
+    match stage {
+        "review" => "{\"decision\":\"promote\",\"feedback\":\"ok\"}",
+        "after" => "after",
+        _ => "{\"stage\":\"s\"}",
+    }
+}
+
+/// The production P0: a loop member's `/work` apply FAILS (the effects RPC
+/// times out and the classifier finds nothing landed —
+/// `work_apply_unclassified`). The loop must abort right there: `verify`
+/// would otherwise map the stale, un-applied head. Read off a second handle:
+/// no `verify` / `review` / `after` attempt, `#apply/implement…` `failed`,
+/// the loop's `#op` `failed`, the head never advanced — and a replay over the
+/// same rows agrees without dispatching anything.
+///
+/// **Watched red:** without the `work_apply_settlement` gate in
+/// `derive_expansion`, `verify` dispatches over the stale head.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_work_apply_on_a_loop_member_aborts_the_loop_without_dispatching_successors() {
+    kata_types::node_profile::mark_node_installed();
+    let program =
+        compile_starlark_execution_program(APPLY_FAIL_LOOP_PACK, "apply-fail-loop.star", &[])
+            .expect("the loop compiles under oci");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let execution = Ulid::new();
+    let (rig, backend, _) = effect_member_fixture(&dir, execution, &program);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = timeout_apply_runner(&rig, &backend, &program, execution, &calls);
+    let (outcome, frames) = drive_apply_failing(&rig, &runner, execution, apply_fail_answer).await;
+    drop(runner);
+    let error = outcome.expect_err("the failed apply fails the run");
+    assert_eq!(
+        frames,
+        vec!["implement".to_owned()],
+        "only implement ran: {error}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one apply tried"
+    );
+    for stage in ["verify", "review", "after"] {
+        assert!(
+            attempt_states_like(&rig, execution, stage).is_empty(),
+            "{stage} never dispatched over the stale head"
+        );
+    }
+    let applies = attempt_states_like(&rig, execution, "#apply/implement%");
+    assert_eq!(
+        applies,
+        vec!["failed".to_owned()],
+        "the apply settled failed"
+    );
+    let loop_op = expansion(&program).path.program_operation_stage_id();
+    assert_eq!(
+        attempt_states_like(&rig, execution, loop_op.as_str()),
+        vec!["failed".to_owned()],
+        "the loop's #op settled failed"
+    );
+    assert_eq!(work_head_seq(&rig, execution), 0, "the head never advanced");
+    assert_replay_converges(&rig, &backend, &program, execution, &calls).await;
+}
+
+/// A loop member's INVALID seat 0 carries a `/work` delta whose apply fails:
+/// the validation retry at seat 1 would map the stale head, so it never
+/// dispatches — the loop fails instead. Read off a second handle: one
+/// `implement` attempt, the loop's `#op` `failed`.
+///
+/// **Watched red:** with the gate placed after `member_output_validity`, the
+/// retry seat dispatches.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_work_apply_on_a_loop_member_validation_retry_aborts_without_retrying_stale_head()
+{
+    kata_types::node_profile::mark_node_installed();
+    let source = APPLY_FAIL_LOOP_PACK.replacen(
+        "    outputs = {\"stage\": \"string\"},\n)\nverify",
+        "    validate_retries = 1,\n    outputs = {\"stage\": \"string\"},\n)\nverify",
+        1,
+    );
+    assert_ne!(source, APPLY_FAIL_LOOP_PACK, "the retry budget is authored");
+    let program = compile_starlark_execution_program(&source, "apply-fail-loop.star", &[])
+        .expect("the loop compiles under oci");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let execution = Ulid::new();
+    let (rig, backend, _) = effect_member_fixture(&dir, execution, &program);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = timeout_apply_runner(&rig, &backend, &program, execution, &calls);
+    let (outcome, frames) = drive_apply_failing(&rig, &runner, execution, |stage| match stage {
+        "implement" => "{\"stage\":5}",
+        other => apply_fail_answer(other),
+    })
+    .await;
+    drop(runner);
+    outcome.expect_err("the failed apply fails the run");
+    assert_eq!(
+        frames,
+        vec!["implement".to_owned()],
+        "no retry seat dispatched"
+    );
+    assert_eq!(
+        attempt_states_like(&rig, execution, "implement").len(),
+        1,
+        "seat 1 never minted an attempt"
+    );
+    assert_eq!(
+        attempt_states_like(&rig, execution, "#apply/implement%"),
+        vec!["failed".to_owned()]
+    );
+    let loop_op = expansion(&program).path.program_operation_stage_id();
+    assert_eq!(
+        attempt_states_like(&rig, execution, loop_op.as_str()),
+        vec!["failed".to_owned()],
+        "the loop's #op settled failed"
+    );
+    assert_eq!(work_head_seq(&rig, execution), 0, "the head never advanced");
+    assert_replay_converges(&rig, &backend, &program, execution, &calls).await;
+}
+
+/// A PLAIN stage's invalid seat 0 carries a `/work` delta whose apply fails:
+/// the structured-output retry would map the stale head, so it never
+/// dispatches — the stage fails and `after` is skipped. Read off a second
+/// handle: one `probe` attempt, none for `after`; a replay agrees.
+///
+/// **Watched red:** without the gate in `execute_validate_retries`, the retry
+/// seat dispatches over the un-applied head.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_work_apply_on_an_invalid_plain_stage_aborts_validation_retry() {
+    const PACK: &str = r#"
+probe = stage(
+    id = "probe",
+    agent = "shell",
+    run = "printf p",
+    sandbox = sandbox_profile(workspace = "rw"),
+    validate_retries = 1,
+    outputs = {"ok": "bool"},
+)
+after = stage(
+    id = "after",
+    agent = "shell",
+    run = "printf a",
+    depends_on = ["probe"],
+)
+workflow("apply-fail-plain", root = [probe, after], worktree_isolated = True)
+"#;
+    kata_types::node_profile::mark_node_installed();
+    let program = compile_starlark_execution_program(PACK, "apply-fail-plain.star", &[])
+        .expect("the plain pack compiles under oci");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let execution = Ulid::new();
+    let (rig, backend, _) = effect_member_fixture(&dir, execution, &program);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = timeout_apply_runner(&rig, &backend, &program, execution, &calls);
+    let (outcome, frames) = drive_apply_failing(&rig, &runner, execution, |stage| {
+        if stage == "probe" {
+            "{\"ok\":\"nope\"}"
+        } else {
+            "after"
+        }
+    })
+    .await;
+    drop(runner);
+    outcome.expect_err("the failed apply fails the run");
+    assert_eq!(frames, vec!["probe".to_owned()], "no retry seat dispatched");
+    assert_eq!(attempt_states_like(&rig, execution, "probe").len(), 1);
+    assert!(attempt_states_like(&rig, execution, "after").is_empty());
+    assert_eq!(
+        attempt_states_like(&rig, execution, "#apply/probe%"),
+        vec!["failed".to_owned()]
+    );
+    assert_eq!(work_head_seq(&rig, execution), 0, "the head never advanced");
+    assert_replay_converges(&rig, &backend, &program, execution, &calls).await;
+}
+
+/// A loop whose body is a nested static TOPOLOGY: the topology's `/work`
+/// writes never land (every apply times out), so the loop's next member must
+/// not map the stale head — the outer loop fails. Read off a second handle:
+/// no `verify` attempt, the outer `#op` `failed`, the head never advanced.
+///
+/// **Watched red:** without the gates in `nested_topology_member` /
+/// `read_topology_member`, `verify` dispatches.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_work_apply_on_a_nested_topology_aborts_outer_loop_without_dispatching_successors()
+{
+    kata_types::node_profile::mark_node_installed();
+    let source = APPLY_FAIL_LOOP_PACK.replacen(
+        "    outputs = {\"stage\": \"string\"},\n)\nverify",
+        "    topology = topology(\n        \"root_with_parallel_workers\",\n        \
+         root = role(\"impl_root\", agent = \"shell\"),\n        \
+         workers = [role(\"w1\", agent = \"shell\")],\n        max_concurrency = 2,\n    ),\n)\nverify",
+        1,
+    );
+    assert_ne!(source, APPLY_FAIL_LOOP_PACK, "the topology is authored");
+    let program = compile_starlark_execution_program(&source, "apply-fail-loop.star", &[])
+        .expect("the loop compiles under oci");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let execution = Ulid::new();
+    let (rig, backend, _) = effect_member_fixture(&dir, execution, &program);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = timeout_apply_runner(&rig, &backend, &program, execution, &calls);
+    let (outcome, frames) = drive_apply_failing(&rig, &runner, execution, |stage| {
+        if stage.starts_with("implement") {
+            "{}"
+        } else {
+            apply_fail_answer(stage)
+        }
+    })
+    .await;
+    drop(runner);
+    let error = outcome.expect_err("the failed apply fails the run");
+    assert!(
+        frames.iter().all(|stage| stage.starts_with("implement")),
+        "only the topology's members ran: {frames:?} ({error})"
+    );
+    for stage in ["verify", "review", "after"] {
+        assert!(
+            attempt_states_like(&rig, execution, stage).is_empty(),
+            "{stage} never dispatched over the stale head"
+        );
+    }
+    let loop_op = expansion(&program).path.program_operation_stage_id();
+    assert_eq!(
+        attempt_states_like(&rig, execution, loop_op.as_str()),
+        vec!["failed".to_owned()],
+        "the outer loop's #op settled failed"
+    );
+    assert!(
+        attempt_states_like(&rig, execution, "#apply/%")
+            .iter()
+            .any(|state| state == "failed"),
+        "an apply settled failed"
+    );
+    assert_eq!(work_head_seq(&rig, execution), 0, "the head never advanced");
+    assert_replay_converges(&rig, &backend, &program, execution, &calls).await;
+}

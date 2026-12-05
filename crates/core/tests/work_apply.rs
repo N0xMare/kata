@@ -30,7 +30,7 @@ const STAGE: &str = "digest";
 const MEMBER: &[u8] = b"the worker wrote this\n";
 
 struct Planes {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     db: Arc<OperationalDb>,
     cas: Arc<CasStore>,
 }
@@ -41,7 +41,7 @@ fn planes() -> Planes {
     let db = Arc::new(
         OperationalDb::open_with_cas(dir.path().join("operational.db"), Arc::clone(&cas)).unwrap(),
     );
-    Planes { _dir: dir, db, cas }
+    Planes { dir, db, cas }
 }
 
 fn program() -> ProgramRecord {
@@ -778,5 +778,235 @@ fn the_head_advance_is_checked_against_the_read() {
             .work_apply_accepted(execution_id, row.operation_contract_id, &row.operation_path)
             .unwrap(),
         "a refused resolve does not accept the occurrence"
+    );
+}
+
+/// `work_apply_settlement` — the one durable answer every successor gate
+/// reads — across its four arms, each cross-checked against the
+/// `occurrences` / `attempts` rows read through a SECOND read-only handle
+/// on `operational.db`, never through the API under test.
+#[test]
+fn work_apply_settlement_reads_every_arm_off_the_apply_occurrence() {
+    use kata_core::operational::{
+        AttemptLifecycle, MainResolution, MainResolvePremise, WorkApplySettlement,
+    };
+    let (planes, execution_id, row, _delta, head) = rig_with_pending_apply();
+    let source = occurrence_ref(execution_id);
+    let apply_occurrence = apply_spec(execution_id, &row)
+        .occurrence
+        .occurrence()
+        .clone();
+    let observer = rusqlite::Connection::open_with_flags(
+        planes.dir.path().join("operational.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let apply_attempt_states = || -> Vec<String> {
+        let mut statement = observer
+            .prepare(
+                "SELECT p.state FROM attempts a JOIN attempt_projection p \
+                   ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id \
+                  AND p.attempt_ordinal = a.attempt_ordinal \
+                 WHERE a.occurrence_id = ?1 ORDER BY a.attempt_ordinal",
+            )
+            .unwrap();
+        statement
+            .query_map([apply_occurrence.id().0.0.to_vec()], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let head_seq = || -> i64 {
+        observer
+            .query_row(
+                "SELECT head_seq FROM execution_work_tree_heads WHERE execution_id = ?1",
+                [execution_id.to_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let accepted_attempt = planes
+        .db
+        .occurrence(source.id().0.0)
+        .unwrap()
+        .unwrap()
+        .accepted
+        .unwrap()
+        .attempt_id;
+    let output = planes
+        .db
+        .accepted_attempt_output(execution_id, accepted_attempt)
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.get("work_delta_artifact_id").is_some(),
+        "the rig's accepted output names its delta: {output}"
+    );
+
+    // NotRequired: an output naming no delta owes no apply at all.
+    assert_eq!(
+        planes
+            .db
+            .work_apply_settlement(&source, &serde_json::json!({"exit_code": 0}))
+            .unwrap(),
+        WorkApplySettlement::NotRequired
+    );
+    // Owed (unminted): no `#apply` occurrence exists yet.
+    assert!(apply_attempt_states().is_empty(), "nothing minted yet");
+    assert_eq!(
+        planes.db.work_apply_settlement(&source, &output).unwrap(),
+        WorkApplySettlement::Owed
+    );
+    // Owed (pending): the apply's main attempt is live.
+    let attempt_id = Ulid::new();
+    planes
+        .db
+        .claim_work_apply_attempt(
+            attempt_id,
+            &apply_spec(execution_id, &row),
+            "",
+            head.work_tree_artifact_id,
+        )
+        .unwrap();
+    assert_eq!(apply_attempt_states(), vec!["pending".to_owned()]);
+    assert_eq!(
+        planes.db.work_apply_settlement(&source, &output).unwrap(),
+        WorkApplySettlement::Owed
+    );
+    // Failed: the apply settled `failed`, its reason the recorded one.
+    planes
+        .db
+        .fail_work_apply_attempt(attempt_id, "work_apply_unclassified: timed out")
+        .unwrap();
+    assert_eq!(apply_attempt_states(), vec!["failed".to_owned()]);
+    assert_eq!(head_seq(), head.head_seq, "a failed apply moves no head");
+    assert_eq!(
+        planes.db.work_apply_settlement(&source, &output).unwrap(),
+        WorkApplySettlement::Failed {
+            reason: "work_apply_unclassified: timed out".to_owned()
+        }
+    );
+
+    // Failed from `cancelled`, on a second rig.
+    let (planes, execution_id, row, _delta, head) = rig_with_pending_apply();
+    let source = occurrence_ref(execution_id);
+    let accepted_attempt = planes
+        .db
+        .occurrence(source.id().0.0)
+        .unwrap()
+        .unwrap()
+        .accepted
+        .unwrap()
+        .attempt_id;
+    let output = planes
+        .db
+        .accepted_attempt_output(execution_id, accepted_attempt)
+        .unwrap()
+        .unwrap();
+    let attempt_id = Ulid::new();
+    planes
+        .db
+        .claim_work_apply_attempt(
+            attempt_id,
+            &apply_spec(execution_id, &row),
+            "",
+            head.work_tree_artifact_id,
+        )
+        .unwrap();
+    planes
+        .db
+        .resolve_main_attempt(
+            attempt_id,
+            MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
+            &MainResolution::Cancel {
+                reason: "the operator cancelled the apply",
+                terminal_charge: None,
+            },
+        )
+        .unwrap()
+        .expect("the pending apply cancels");
+    let observer = rusqlite::Connection::open_with_flags(
+        planes.dir.path().join("operational.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let state: String = observer
+        .query_row(
+            "SELECT p.state FROM attempts a JOIN attempt_projection p \
+               ON p.execution_id = a.execution_id AND p.stage_id = a.stage_id \
+              AND p.attempt_ordinal = a.attempt_ordinal WHERE a.attempt_id = ?1",
+            [attempt_id.to_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "cancelled");
+    assert_eq!(
+        planes.db.work_apply_settlement(&source, &output).unwrap(),
+        WorkApplySettlement::Failed {
+            reason: "the operator cancelled the apply".to_owned()
+        }
+    );
+
+    // Accepted: a third rig resolves its apply.
+    let (planes, execution_id, row, _delta, head) = rig_with_pending_apply();
+    let source = occurrence_ref(execution_id);
+    let accepted_attempt = planes
+        .db
+        .occurrence(source.id().0.0)
+        .unwrap()
+        .unwrap()
+        .accepted
+        .unwrap()
+        .attempt_id;
+    let output = planes
+        .db
+        .accepted_attempt_output(execution_id, accepted_attempt)
+        .unwrap()
+        .unwrap();
+    let attempt_id = Ulid::new();
+    planes
+        .db
+        .claim_work_apply_attempt(
+            attempt_id,
+            &apply_spec(execution_id, &row),
+            "",
+            head.work_tree_artifact_id,
+        )
+        .unwrap();
+    let new_artifact = applied_artifact(&planes, execution_id);
+    planes
+        .db
+        .resolve_work_apply_attempt(
+            attempt_id,
+            "",
+            Some(&WorkTreeHeadAdvance {
+                work_tree_artifact_id: new_artifact,
+                candidate_commit_id: "appliedwc".to_owned(),
+                expected_head_seq: head.head_seq,
+                expected_artifact_id: head.work_tree_artifact_id,
+            }),
+            &serde_json::json!({"ok": true}),
+        )
+        .unwrap();
+    let observer = rusqlite::Connection::open_with_flags(
+        planes.dir.path().join("operational.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let advanced: i64 = observer
+        .query_row(
+            "SELECT head_seq FROM execution_work_tree_heads WHERE execution_id = ?1",
+            [execution_id.to_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        advanced,
+        head.head_seq + 1,
+        "the accepted apply moved the head"
+    );
+    assert_eq!(
+        planes.db.work_apply_settlement(&source, &output).unwrap(),
+        WorkApplySettlement::Accepted
     );
 }

@@ -199,7 +199,9 @@ pub use stage_records::{
     UNDISPATCHED_STAGE_RECORD_KIND, UndispatchedStageAppend, UndispatchedStageRecord,
     UndispatchedStageRecordPayload,
 };
-pub use work_apply::{PendingWorkApply, WORK_DELTA_BASE_STALE, WorkApplyClaimOutcome};
+pub use work_apply::{
+    PendingWorkApply, WORK_DELTA_BASE_STALE, WorkApplyClaimOutcome, WorkApplySettlement,
+};
 pub use work_tree_head::{
     ExecutionWorkTreeHead, WORK_TREE_HEAD_DIVERGENT, WORK_TREE_HEAD_UNRECORDED,
 };

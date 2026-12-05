@@ -261,6 +261,12 @@ impl WorkflowRunner {
                 // than letting them map a head that has not advanced.
                 self.drive_pending_work_applies()?;
                 self.drive_pending_workspace_effects()?;
+                // Fold the applies' and effects' transitions before anything
+                // reads the gates they open: the validation-retry drain and
+                // the expansion drive below read each `#apply` settlement, and
+                // the orchestrator must already hold what those resolutions
+                // terminalized.
+                self.fold_to_head(&mut applied, &mut outputs)?;
                 // Stage-boundary pause gate: any in-flight stage finishes cleanly
                 // and its `/work` delta applies above, then while paused we stop
                 // dispatching retries, expansions, or newly ready stages until
@@ -360,6 +366,28 @@ impl WorkflowRunner {
                 continue;
             }
 
+            // Owed work before any park or verdict — ask the DERIVED
+            // obligation plane: a stage's `/work` apply is owed from the
+            // moment its completed outcome records a delta, and the obligation
+            // carries NO chain row until the drive claims it. A completion this
+            // pass's last fold landed — after `drive_pending_work_applies`
+            // already ran — leaves exactly this: A == H, the stage terminal,
+            // its successor gated on an apply nothing has driven. Undriven
+            // owed work is not a stuck execution — fold and drive it on the
+            // next pass. Asked BEFORE the in-flight park: an expansion stage is
+            // in flight while its member's apply is owed (the derive `Wait`s on
+            // it, `derive_expansion`), and parking there would sit out
+            // `CHAIN_WAKE_BUDGET` for work this runner drives itself.
+            if !self
+                .dispatcher
+                .execution_lifecycle()
+                .db()
+                .pending_work_applies(self.execution_id)?
+                .is_empty()
+            {
+                continue;
+            }
+
             // `A == H`: every durable event is folded. Is anything still in
             // flight? We ask the ORCHESTRATOR, not the ledger DashMap: a stage
             // that has completed in the DashMap but whose event is not yet
@@ -449,25 +477,6 @@ impl WorkflowRunner {
                         ));
                     }
                 }
-                continue;
-            }
-
-            // BLOCKED — or is it? Before the verdict, ask the DERIVED
-            // obligation plane: a stage's `/work` apply is owed from the
-            // moment its completed outcome records a delta, and the obligation
-            // carries NO chain row until the drive claims it. A completion this
-            // pass's last fold landed — after `drive_pending_work_applies`
-            // already ran — leaves exactly this: A == H, the stage terminal,
-            // its successor gated on an apply nothing has driven. Undriven
-            // owed work is not a stuck execution — fold and drive it on the
-            // next pass.
-            if !self
-                .dispatcher
-                .execution_lifecycle()
-                .db()
-                .pending_work_applies(self.execution_id)?
-                .is_empty()
-            {
                 continue;
             }
 

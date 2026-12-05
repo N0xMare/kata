@@ -48,13 +48,13 @@ use kata_types::error::{KataError, KataResult};
 use rusqlite::{OptionalExtension, params};
 use ulid::Ulid;
 
-use super::OperationalDb;
-use super::attempt_state::AttemptLifecycle;
+use super::attempt_state::{AttemptCustody, AttemptLifecycle};
 use super::main_attempt::{
     Converged, MainAttemptSpec, MainOperation, MainResolution, MainResolutionPayload,
     MainResolvePremise, converge_in_tx, insert_claim_in_tx, refuse_a_capsule_binding,
 };
 use super::work_tree_head::{ExecutionWorkTreeHead, WorkTreeHeadAdvance};
+use super::{AttemptExecutor, OccurrenceSettlement, OperationalDb};
 
 /// The refusal a second branch's apply is answered with when the recorded
 /// `/work` head is no longer the artifact its delta was built against.
@@ -106,6 +106,29 @@ pub enum WorkApplyClaimOutcome {
         /// The resolving transition's seq.
         resolve_seq: i64,
         /// The durable reason.
+        reason: String,
+    },
+}
+
+/// Where an accepted occurrence's `/work` apply stands — the ONE durable
+/// answer every successor gate reads before it lets work map the head the
+/// occurrence's delta was meant to advance: an expansion member's successor
+/// (`derive_expansion`, `nested_topology_member`, `derive_topology`) and a
+/// plain stage's structured-output retry (`execute_validate_retries`), beside
+/// the static DAG successor gate (`pending_work_apply_for_stage`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkApplySettlement {
+    /// Accepted output carries no `work_delta_artifact_id`.
+    NotRequired,
+    /// Derived `#apply` occurrence is accepted.
+    Accepted,
+    /// Derived `#apply` occurrence is unminted or holds a live
+    /// (`custody() != Settled`) main attempt.
+    Owed,
+    /// Derived `#apply` occurrence settled without acceptance (`failed` /
+    /// `cancelled`).
+    Failed {
+        /// The settled apply attempt's recorded reason.
         reason: String,
     },
 }
@@ -349,6 +372,68 @@ impl OperationalDb {
                 MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
                 &payload,
             )
+        })
+    }
+
+    /// Where `source_occurrence`'s `/work` apply stands, given its ACCEPTED
+    /// output `accepted_output` (the envelope `accepted_attempt_output`
+    /// returns). An output naming no `work_delta_artifact_id` owes nothing and
+    /// reads no row; otherwise the derived `#apply` occurrence's settlement is
+    /// read in ONE snapshot (`occurrence_settlement`) and, unlike
+    /// [`Self::pending_work_applies`], with no `execution_lifecycle` filter, so
+    /// a `terminalizing` or `terminal` execution's replay reads the same
+    /// answer the live run acted on.
+    ///
+    /// # Errors
+    ///
+    /// A plane read or decode fault.
+    pub fn work_apply_settlement(
+        &self,
+        source_occurrence: &kata_types::execution_contract::OccurrenceRef,
+        accepted_output: &serde_json::Value,
+    ) -> KataResult<WorkApplySettlement> {
+        if accepted_output
+            .get("work_delta_artifact_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            return Ok(WorkApplySettlement::NotRequired);
+        }
+        let apply_occurrence = kata_types::execution_contract::OccurrenceRef::new(
+            source_occurrence.execution,
+            source_occurrence.program,
+            kata_types::execution_contract::work_apply_operation_contract(
+                source_occurrence.operation,
+            ),
+            source_occurrence.path.clone(),
+        );
+        let Some(settlement) = self.occurrence_settlement(apply_occurrence.id().0.0)? else {
+            return Ok(WorkApplySettlement::Owed);
+        };
+        let attempts = match settlement {
+            OccurrenceSettlement::Accepted { .. } => return Ok(WorkApplySettlement::Accepted),
+            OccurrenceSettlement::Unaccepted { attempts, .. } => attempts,
+        };
+        let main: Vec<_> = attempts
+            .into_iter()
+            .filter(|attempt| attempt.executor == AttemptExecutor::Main)
+            .collect();
+        if main.is_empty()
+            || main
+                .iter()
+                .any(|attempt| attempt.state.custody() != AttemptCustody::Settled)
+        {
+            return Ok(WorkApplySettlement::Owed);
+        }
+        let dead = main.last().expect("main is non-empty when none is live");
+        Ok(WorkApplySettlement::Failed {
+            reason: dead.terminal_reason.clone().unwrap_or_else(|| {
+                format!(
+                    "/work apply attempt {} resolved `{}` without a recorded reason",
+                    dead.attempt_id,
+                    dead.state.as_str()
+                )
+            }),
         })
     }
 
