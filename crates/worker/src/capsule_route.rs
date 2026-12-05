@@ -87,8 +87,8 @@ pub fn declared_oci_provider() -> KataResult<OciProviderInstallation> {
     let declaration = crate::execution_route::declared_external_provider()?.ok_or_else(|| {
         refused(&format!(
             "{OCI_PROVIDER_UNDECLARED}: the capsule route spawns kata's OCI provider, and this \
-             node declares none. `kata sandbox install-external-provider` prints the three \
-             exports (store root, provider name, content address) that install one"
+             node declares none. `kata-worker sandbox install-external-provider` prints the \
+             three exports (store root, provider name, content address) that install one"
         ))
     })?;
     let store_root = crate::provider_store::declared_provider_store_root()?.ok_or_else(|| {
@@ -264,8 +264,9 @@ impl CapsuleRoute {
                 removed = ?swept.removed,
                 retained_with_live_container = ?swept.retained,
                 "capsule route: swept attempt roots no live worker owned; a root whose container \
-                 still has a live process is kept and listed by `kata doctor` if it was marked \
-                 teardown_ambiguous"
+                 still has a live process is kept; inspect a teardown_ambiguous one with \
+                 `kata-worker execution-provider inspect oci` and remove it once its \
+                 container is gone"
             );
         }
         Ok(Self {

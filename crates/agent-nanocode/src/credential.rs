@@ -244,13 +244,13 @@ impl LoginFile {
     #[must_use]
     pub const fn login_command(self) -> &'static str {
         match self {
-            Self::OpenAiChatGpt => "kata login openai",
-            Self::OpenAiApiKey => "kata login openai --api-key",
-            Self::AnthropicClaude => "kata login anthropic",
-            Self::AnthropicApiKey => "kata login anthropic --api-key",
-            Self::GoogleAntigravity => "kata login google",
-            Self::GoogleAiPlan => "kata login google --ai-plan",
-            Self::GoogleApiKey => "kata login google --api-key",
+            Self::OpenAiChatGpt => "kata-worker login openai",
+            Self::OpenAiApiKey => "kata-worker login openai --api-key",
+            Self::AnthropicClaude => "kata-worker login anthropic",
+            Self::AnthropicApiKey => "kata-worker login anthropic --api-key",
+            Self::GoogleAntigravity => "kata-worker login google",
+            Self::GoogleAiPlan => "kata-worker login google --ai-plan",
+            Self::GoogleApiKey => "kata-worker login google --api-key",
         }
     }
 
@@ -402,7 +402,7 @@ impl std::fmt::Display for KataLoginError {
         match self {
             Self::ModeUnavailable { provider, mode } => write!(
                 formatter,
-                "kata holds no `{}` login for {}; this build logs {} in with `kata login {} \
+                "kata holds no `{}` login for {}; this build logs {} in with `kata-worker login {} \
                  --api-key` only",
                 mode.as_label(),
                 provider.as_label(),
@@ -435,24 +435,26 @@ impl std::fmt::Display for KataLoginError {
             ),
             Self::NotSignedIn { path } => write!(
                 formatter,
-                "kata's ChatGPT login at {} holds no completed login; run `kata login openai`",
+                "kata's ChatGPT login at {} holds no completed login; run \
+                 `kata-worker login openai`",
                 path.display()
             ),
             Self::Expired { path } => write!(
                 formatter,
                 "kata's ChatGPT login at {} is expired and its refresh did not renew it; run \
-                 `kata login openai`",
+                 `kata-worker login openai`",
                 path.display()
             ),
             Self::Harness { path, source } => write!(
                 formatter,
-                "kata's ChatGPT login at {} cannot be used ({source}); run `kata login openai`",
+                "kata's ChatGPT login at {} cannot be used ({source}); run \
+                 `kata-worker login openai`",
                 path.display()
             ),
             Self::ClaudeHarness { path, source } => write!(
                 formatter,
                 "kata's Claude subscription login at {} cannot be used ({source}); run \
-                 `kata login anthropic`",
+                 `kata-worker login anthropic`",
                 path.display()
             ),
             Self::Login(source) => {
@@ -2165,7 +2167,7 @@ impl std::fmt::Display for DeviceLoginFailure {
                 formatter,
                 "device_code_not_enabled: the issuer answered HTTP 404 to {}, which codex \
                  reports as \"device code login is not enabled for this Codex server. Use the \
-                 browser login or verify the server URL.\"; log in with `kata login openai \
+                 browser login or verify the server URL.\"; log in with `kata-worker login openai \
                  --browser` instead",
                 DeviceStep::UserCode.as_label()
             ),
@@ -3373,7 +3375,7 @@ mod tests {
             }
         ));
         assert!(
-            error.to_string().contains("run `kata login openai`"),
+            error.to_string().contains("run `kata-worker login openai`"),
             "{error}"
         );
         let error = load(
@@ -3394,7 +3396,9 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.to_string().contains("run `kata login anthropic`"),
+            error
+                .to_string()
+                .contains("run `kata-worker login anthropic`"),
             "{error}"
         );
     }
@@ -4430,7 +4434,7 @@ mod tests {
                     "device_code_not_enabled",
                     "\"device code login is not enabled for this Codex server. Use the browser \
                      login or verify the server URL.\"",
-                    "`kata login openai --browser`",
+                    "`kata-worker login openai --browser`",
                 ],
             ),
             (

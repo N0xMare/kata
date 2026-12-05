@@ -36,8 +36,6 @@ pub use types::{
     SkillCmd, SkillHost, SteerCmd, WorkflowsCmd,
 };
 
-pub(crate) use kata_types::config::DELEGATED_SCOPE;
-
 use self::context::{ClientConfig, ContextEntry, config_path, resolve_current_endpoint};
 
 #[derive(Debug, Parser)]

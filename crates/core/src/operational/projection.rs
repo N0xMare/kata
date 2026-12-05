@@ -102,7 +102,7 @@ impl NucleusMismatch {
         match self {
             NucleusMismatch::Projection => {
                 "REPAIRABLE: the transition chain is the authority and the projection is a pure \
-                 fold of it, so an explicit projection rebuild reconciles this. Run `kata \
+                 fold of it, so an explicit projection rebuild reconciles this. Run `kata-control \
                  repair-nucleus --apply --data-dir <dir>` with the main stopped."
             }
             NucleusMismatch::Lifecycle => {

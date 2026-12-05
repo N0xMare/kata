@@ -253,8 +253,7 @@ fn too_old_and_too_new_name_opposite_recourse() {
         "the too-OLD refusal must send the operator to the provider; got {old_text}"
     );
     for recourse in [
-        "kata host setup",
-        "kata sandbox install-external-provider --name youki",
+        "kata-worker sandbox install-external-provider --name youki",
         "KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS",
     ] {
         assert!(

@@ -546,7 +546,7 @@ pub fn fold_cgroup_delegation(observation: CgroupObservation) -> CgroupDelegatio
                 "run the worker under a cgroup that is DELEGATED to this uid — a systemd unit \
                  with `Delegate=yes` (`systemctl --user edit kata-worker.service`, add \
                  `[Service]\\nDelegate=yes`), or a transient `systemd-run --user --scope -p \
-                 Delegate=yes -- kata worker …`. Verify with `mkdir {own}/probe` succeeding.",
+                 Delegate=yes -- kata-worker …`. Verify with `mkdir {own}/probe` succeeding.",
                 own = own.display()
             )),
             observation,

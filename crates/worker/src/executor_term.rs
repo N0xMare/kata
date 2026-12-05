@@ -598,11 +598,12 @@ mod tests {
             );
         }
         // Re-pinned for `tool_host` moving: `crates/provider-protocol/src` folds into
-        // `TOOLHOST_SOURCE_DIGEST`, and Provider Protocol v11 typed
-        // `OciBundlePlan::rootfs_mountpoints` as `RootfsMountpoint`s.
+        // `TOOLHOST_SOURCE_DIGEST`, and `ProviderRefusal::ProtocolTooOld`'s recourse text
+        // in `crates/provider-protocol/src/lib.rs` now names
+        // `kata-worker sandbox install-external-provider`.
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "e831f626552b95b2a1b588b442dbbbefe3b50661367799c35dd5765035eb287d",
+            "02d458e7f06c132da107425ee6efb5145038b6ea8f9f7c763c70a1f0f06206dc",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

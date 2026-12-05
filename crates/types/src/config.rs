@@ -258,13 +258,6 @@ pub const HEARTBEAT_GRACE_BELOW_INTERVAL: &str = "heartbeat_grace_below_interval
 /// The refusal token for an `oci` node that declares no `[node] environment`.
 pub const NODE_ENVIRONMENT_UNDECLARED: &str = "node_environment_undeclared";
 
-/// The prefix that starts a command in a cgroup delegated to the operator.
-///
-/// kata places each container's cgroup inside the one it runs in, so `kata host
-/// setup` and `kata serve` refuse from an undelegated login shell. Every recourse
-/// kata prints that tells an operator to run either carries this in front.
-pub const DELEGATED_SCOPE: &str = "systemd-run --user --scope -p Delegate=yes --";
-
 impl NodeConfig {
     /// The node environment this node REQUIRES, or a refusal at boot.
     ///
@@ -287,9 +280,9 @@ impl NodeConfig {
                  stage as a capsule bound to ONE declared Nix closure, and it \
                  declares none — kata will not invent one. Declare a `[node.environment]` \
                  table with label, system, nixpkgs_attribute, store_paths, and \
-                 integrity_policy — the operator guide's `Execution profiles` section \
-                 walks the declaration, and `{DELEGATED_SCOPE} kata host setup` writes \
-                 one end to end"
+                 integrity_policy in `kata.toml` — the operator guide's `Execution \
+                 profiles` section walks the declaration, and `deploy/install-linux.sh` \
+                 installs the `kata.toml` that carries it"
             ))
         })
     }
@@ -624,9 +617,9 @@ enum WorkerTransportSpelling {
 /// The refusal of a `type = "in_process"` transport, with its recourse.
 pub const WORKER_TRANSPORT_IN_PROCESS_REMOVED: &str = "worker_transport_in_process_removed: \
      `type = \"in_process\"` is removed: the main hosts no worker, a worker is always a \
-     separate `kata-worker` process. Declare `{ type = \"supervised_node\" }` for `kata serve` \
-     to start and supervise one beside it, or `{ type = \"local_socket\", path = \
-     \"<data_dir>/<name>\" }` for `kata-worker` daemons you start yourself";
+     separate `kata-worker` process. Declare `{ type = \"supervised_node\" }` for \
+     `kata-control serve` to start and supervise one beside it, or `{ type = \"local_socket\", \
+     path = \"<data_dir>/<name>\" }` for `kata-worker` daemons you start yourself";
 
 /// Refused set: exactly a transport table whose `type` is the string
 /// `"in_process"`, whatever else it holds. Every other table is decoded by
@@ -2629,7 +2622,7 @@ impl KataConfig {
             .count();
         if supervised_count > 1 {
             return Err(KataError::Validation(
-                "workers.transports may contain at most one type = \"supervised_node\" entry; kata serve starts exactly one node for it"
+                "workers.transports may contain at most one type = \"supervised_node\" entry; kata-control serve starts exactly one node for it"
                     .into(),
             ));
         }

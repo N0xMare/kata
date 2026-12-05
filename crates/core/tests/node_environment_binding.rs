@@ -313,7 +313,7 @@ fn a_different_live_environment_from_a_previous_boot_refuses_boot_rather_than_be
         Some(old_path.as_str())
     );
     assert!(
-        refusal.contains("kata node environment release"),
+        refusal.contains("kata-control node environment release"),
         "{refusal}"
     );
     assert_eq!(

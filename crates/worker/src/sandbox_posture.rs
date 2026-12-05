@@ -281,7 +281,7 @@ impl ContainmentLever {
                 "sites this node's by-hash EXTERNAL PROVIDER store, so \
                  `KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS` resolves to `<root>/<hex>` and the \
                  executable inside it is what kata spawns carrying kata's seccomp floor. \
-                 Provision into it with `kata sandbox install-external-provider`"
+                 Provision into it with `kata-worker sandbox install-external-provider`"
             }
         }
     }
@@ -727,7 +727,7 @@ pub fn userns_fact(
                 evidence,
             )
             .with("refusal", refusal.token())
-            .with("remediation", "sudo kata host apparmor-install")
+            .with("remediation", "sudo kata-worker host apparmor-install")
         }
         Ok(prerequisite) => match (restriction, prerequisite.profile) {
             (_, ApparmorProfile::NotEnabled) => ContainmentFact::new(
@@ -759,8 +759,8 @@ pub fn userns_fact(
                  unprivileged user namespaces; the exact-path AppArmor profile is installed \
                  byte-identical to the render, but the kernel's loaded-profile list needs \
                  CAP_MAC_ADMIN to read, so whether it is LOADED is unknown from here — never \
-                 assumed. `kata execution-provider certify oci` starts a container and settles \
-                 it",
+                 assumed. `kata-worker execution-provider certify oci` starts a container \
+                 and settles it",
             ),
         },
     };
@@ -1173,7 +1173,7 @@ pub fn log_containment_posture(posture: &ContainmentPosture) {
                 declared_required = fact.declared_required,
                 evidence = %fact.evidence,
                 "containment control is WEAKER than the shipped posture — run \
-                 `kata execution-provider inspect oci` for the full report"
+                 `kata-worker execution-provider inspect oci` for the full report"
             );
         }
     }

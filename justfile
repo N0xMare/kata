@@ -144,7 +144,7 @@ oci-live-smoke: _workspace-bins
     if [ "$rc" -ne 0 ]; then
         echo "oci-live-smoke: kata-worker's OCI live binaries FAILED (exit $rc)." >&2
         echo "  If the failure names \`profile_file_differs\`, the pinned youki's AppArmor" >&2
-        echo "  profile is not installed:  sudo kata host apparmor-install" >&2
+        echo "  profile is not installed:  sudo kata-worker host apparmor-install" >&2
         echo "  The containment lane's own preconditions step diagnoses it in one line." >&2
         exit "$rc"
     fi
@@ -2422,7 +2422,7 @@ _containment-preconditions:
         note "" "    nix build -o .kata/youki-root -f nix/youki.nix"
         note "" "      # NOT \`nix profile install nixpkgs#youki\`: that build has no libseccomp"
         note "" "      # and silently ignores linux.seccomp. \`-o\` roots it against nix gc."
-        note "" "    sudo kata host apparmor-install"
+        note "" "    sudo kata-worker host apparmor-install"
         bad=1
     fi
 
@@ -3743,7 +3743,7 @@ first-live-proof out_dir="target/dist/evidence/first-live-proof":
     oci_smoke_inject_environment "$cfg" "first-live-proof" \
         "$OCI_SMOKE_BUSYBOX" "$OCI_SMOKE_GETENT" "$OCI_SMOKE_GIT"
     cargo build -p kata-provider-youki -p kata-oci-hook
-    oci_smoke_provision_provider "$tmp" "$(pwd)/target/debug/kata" "$(pwd)/target/debug"
+    oci_smoke_provision_provider "$tmp" "$(pwd)/target/debug/kata-worker" "$(pwd)/target/debug"
     # Kernel-assigned listeners: the init default 8400/9400 collide with any
     # other main on this uid.
     perl -0pi -e 's/bind = "127\.0\.0\.1:8400"/bind = "127.0.0.1:0"/; s/metrics_bind = "127\.0\.0\.1:9400"/metrics_bind = "127.0.0.1:0"/' "$cfg"
@@ -3788,7 +3788,7 @@ first-live-proof out_dir="target/dist/evidence/first-live-proof":
     # `wait_for_api` resolves the kernel-assigned listener off the discovery
     # descriptor and exports the endpoint, so the calls below need no port.
     systemd-run $(oci_smoke_delegate_args 900) \
-        target/debug/kata serve --config "$cfg" >"$tmp/solo.log" 2>&1 &
+        target/debug/kata-control serve --config "$cfg" >"$tmp/solo.log" 2>&1 &
     pid="$!"
     remember_solo
     api="http://127.0.0.1:0"
@@ -4860,7 +4860,7 @@ redeploy: build
     # bound by `kill-kata`, not by a smoke's deadline. `disown` survives
     # because the scope object outlives this shell either way.
     KATA_API_URL="{{api_url}}" systemd-run --user --scope --quiet -p Delegate=yes -- \
-        target/release/kata serve --config {{config}} \
+        target/release/kata-control serve --config {{config}} \
         > /tmp/kata-redeploy.log 2>&1 &
     disown
     expected=$(git rev-parse HEAD)

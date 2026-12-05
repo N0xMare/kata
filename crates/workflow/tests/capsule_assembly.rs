@@ -796,9 +796,12 @@ fn a_nanocode_block_with_no_credential_is_refused_at_assembly() {
         .expect("the agent pack compiles");
     let bindings = bindings();
     for (adapter, login) in [
-        ("nanocode_openai", "`kata login openai`"),
-        ("nanocode_anthropic", "`kata login anthropic --api-key`"),
-        ("nanocode_antigravity", "`kata login google`"),
+        ("nanocode_openai", "`kata-worker login openai`"),
+        (
+            "nanocode_anthropic",
+            "`kata-worker login anthropic --api-key`",
+        ),
+        ("nanocode_antigravity", "`kata-worker login google`"),
     ] {
         kata_types::node_profile::install_node_agents(std::collections::BTreeMap::from([(
             "codex".to_owned(),

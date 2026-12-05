@@ -44,14 +44,16 @@ pub fn run_install_external_provider(
     let root = match store {
         Some(root) => root.to_path_buf(),
         None => crate::declared_provider_store_root()
-            .map_err(|error| anyhow::anyhow!("kata sandbox install-external-provider: {error}"))?
+            .map_err(|error| {
+                anyhow::anyhow!("kata-worker sandbox install-external-provider: {error}")
+            })?
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "kata sandbox install-external-provider: no store root. Pass `--store <dir>` or \
-                     export `{env}=<dir>`. This command will not choose a location on your behalf: \
-                     the store root is where this node keeps provider bytes it will spawn, and a \
-                     default picked here would be a path kata invented and an operator never \
-                     declared.",
+                    "kata-worker sandbox install-external-provider: no store root. Pass \
+                     `--store <dir>` or export `{env}=<dir>`. This command will not choose a \
+                     location on your behalf: the store root is where this node keeps provider \
+                     bytes it will spawn, and a default picked here would be a path kata invented \
+                     and an operator never declared.",
                     env = crate::EXTERNAL_PROVIDER_STORE_ENV,
                 )
             })?,
@@ -76,7 +78,7 @@ pub fn run_install_external_provider(
 pub fn render_provider_install(report: &ProviderInstallReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let _ = writeln!(out, "--- kata sandbox install-external-provider ---");
+    let _ = writeln!(out, "--- kata-worker sandbox install-external-provider ---");
     let _ = writeln!(out, "provider   {}", report.name); // kata-spacing: intentional
     let _ = writeln!(out, "address    {}", report.address); // kata-spacing: intentional
     let _ = writeln!(out, "entry      {}", report.entry); // kata-spacing: intentional

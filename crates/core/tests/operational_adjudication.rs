@@ -894,7 +894,11 @@ fn adjudication_the_classifier_discriminates_the_three_representations() {
         .class;
     assert_eq!(projection_class, NucleusMismatch::Projection);
     assert!(projection_class.is_repairable_by_projection_rebuild());
-    assert!(projection_class.recourse().contains("kata repair-nucleus"));
+    assert!(
+        projection_class
+            .recourse()
+            .contains("kata-control repair-nucleus --apply")
+    );
     projection_db.rebuild_projection(projection_exec).unwrap();
     projection_db
         .verify_projection_integrity(projection_exec)

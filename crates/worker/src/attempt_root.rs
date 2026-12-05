@@ -140,7 +140,8 @@ impl OwnedAttemptRoot {
                     why,
                     %error,
                     "the attempt root could NOT be removed; nothing will read its bytes, \
-                     `kata doctor` lists it, and the next worker start's sweep retries it"
+                     `kata-worker execution-provider inspect oci` reports it, and the next \
+                     worker start's sweep retries it"
                 );
                 if let Err(write_error) = std::fs::write(&marker, format!("{error}\n")) {
                     tracing::warn!(
@@ -148,7 +149,8 @@ impl OwnedAttemptRoot {
                         marker = %marker.display(),
                         error = %write_error,
                         "could not record the failed removal beside its attempt root; \
-                         `kata doctor` will not list it"
+                         `kata-worker execution-provider inspect oci` will not report it — \
+                         remove the attempt root by hand once nothing holds it"
                     );
                 }
                 return;
@@ -167,8 +169,9 @@ impl OwnedAttemptRoot {
                 attempt = attempt_tag,
                 marker = %marker.display(),
                 %error,
-                "could not record the ambiguous teardown beside its attempt root; `kata doctor` \
-                 will not list it"
+                "could not record the ambiguous teardown beside its attempt root; \
+                 `kata-worker execution-provider inspect oci` will not report it — inspect \
+                 its container, then remove the attempt root by hand"
             );
         }
         tracing::warn!(

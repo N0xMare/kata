@@ -144,10 +144,10 @@ impl ExternalProviderAddress {
             return Err(KataError::Validation(format!(
                 "sandbox: `{EXTERNAL_PROVIDER_ADDRESS_ENV}={raw}` is not a provider content \
                  address. A provider address is `{prefix}` followed by the 64 lowercase hex \
-                 characters of a by-hash provider-store entry — the value `kata sandbox \
-                 install-external-provider` prints. It is never a filesystem PATH: a path names \
-                 whatever bytes currently sit there, which is identification by location, and \
-                 it would only resolve on the host that wrote it.",
+                 characters of a by-hash provider-store entry — the value `kata-worker \
+                 sandbox install-external-provider` prints. It is never a filesystem PATH: a \
+                 path names whatever bytes currently sit there, which is identification by \
+                 location, and it would only resolve on the host that wrote it.",
                 prefix = Self::PREFIX,
             )));
         }
@@ -306,7 +306,7 @@ pub fn declared_external_provider() -> KataResult<Option<ExternalProviderDeclara
              which BYTES, and kata resolves the address through this node's by-hash provider \
              store. It does not search `PATH`, because `PATH` is the environment of whatever \
              process the worker happens to be and so answers differently on the same node. \
-             Install the provider with `kata sandbox \
+             Install the provider with `kata-worker sandbox \
              install-external-provider --name {name} <directory>` and export the address it \
              prints, or unset `{EXTERNAL_PROVIDER_ENV}` to declare no provider."
         ))),

@@ -138,7 +138,7 @@ file while its scan is in flight.
 - **kata inherits the host's answer and refuses when there is none.** Identity,
   trunk, credentials, toolchains: kata never invents one and never guesses. The one
   credential kata holds itself is the embedded harness's login: created only by an
-  explicit `kata login`, stored in kata's own owner-only file, refreshed by kata, and
+  explicit `kata-worker login`, stored in kata's own owner-only file, refreshed by kata, and
   never shared with or read from another tool; without it the turn refuses and names
   the login command.
 - **Four gate layers, each required at its moment.** **L0** — `just verify`,

@@ -213,13 +213,13 @@ fn a_nanocode_block_with_no_credential_is_refused_credential_undeclared_at_check
     for (kind, login, mode, source) in [
         (
             AdapterKind::NanocodeOpenai,
-            "`kata login openai`",
+            "`kata-worker login openai`",
             "subscription",
             "kata_login",
         ),
         (
             AdapterKind::NanocodeAnthropic,
-            "`kata login anthropic --api-key`",
+            "`kata-worker login anthropic --api-key`",
             "api_key",
             "env:ANTHROPIC_API_KEY",
         ),

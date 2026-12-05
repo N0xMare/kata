@@ -624,13 +624,13 @@ impl std::fmt::Display for OciPrerequisiteRefusal {
                 "no AppArmor profile named `{profile_name}` is among the {loaded_profiles} the \
                  kernel has loaded. With the userns restriction on, an unprofiled youki \
                  transitions into the kernel's `unprivileged_userns` profile, which denies \
-                 `capability`. Load it: `sudo kata host apparmor-install`."
+                 `capability`. Load it: `sudo kata-worker host apparmor-install`."
             ),
             OciPrerequisiteRefusal::ProfileFileAbsent { path } => write!(
                 f,
                 "`{path}` does not exist, so nothing binds the profile NAME to the pinned \
                  executable's path — the kernel's loaded list is keyed by name alone. Install it \
-                 with `sudo kata host apparmor-install`."
+                 with `sudo kata-worker host apparmor-install`."
             ),
             OciPrerequisiteRefusal::ProfileFileUnreadable { path, error } => write!(
                 f,
@@ -645,7 +645,7 @@ impl std::fmt::Display for OciPrerequisiteRefusal {
                 f,
                 "`{path}` is not the profile this pin renders, so the loaded profile of that \
                  name may attach to a different executable. Expected:\n{expected}\nfound:\n\
-                 {observed}\nRe-render and reload with `sudo kata host apparmor-install`."
+                 {observed}\nRe-render and reload with `sudo kata-worker host apparmor-install`."
             ),
             OciPrerequisiteRefusal::DelegationIncomplete { missing, evidence } => write!(
                 f,

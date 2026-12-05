@@ -2012,18 +2012,19 @@ pub fn harness_credential_undeclared(subject: &str, kind: crate::agent::AdapterK
     use crate::agent::AdapterKind;
     let recourse = match kind {
         AdapterKind::NanocodeOpenai => {
-            "Run `kata login openai` and declare `credential = { mode = \"subscription\", \
-             source = \"kata_login\" }` (or `kata login openai --api-key` with `mode = \
+            "Run `kata-worker login openai` and declare `credential = { mode = \"subscription\", \
+             source = \"kata_login\" }` (or `kata-worker login openai --api-key` with `mode = \
              \"api_key\"`, or `mode = \"api_key\", source = \"env:OPENAI_API_KEY\"`)"
         }
         AdapterKind::NanocodeAnthropic => {
-            "Run `kata login anthropic` and declare `credential = { mode = \"subscription\", \
-             source = \"kata_login\" }` (or `kata login anthropic --api-key` with `mode = \
-             \"api_key\"`, or `mode = \"api_key\", source = \"env:ANTHROPIC_API_KEY\"`)"
+            "Run `kata-worker login anthropic` and declare `credential = { mode = \
+             \"subscription\", source = \"kata_login\" }` (or `kata-worker login anthropic \
+             --api-key` with `mode = \"api_key\"`, or `mode = \"api_key\", source = \
+             \"env:ANTHROPIC_API_KEY\"`)"
         }
         AdapterKind::NanocodeAntigravity => {
-            "Run `kata login google` and declare `credential = { mode = \"subscription\", \
-             source = \"kata_login\" }` (or `kata login google --api-key` with `mode = \
+            "Run `kata-worker login google` and declare `credential = { mode = \"subscription\", \
+             source = \"kata_login\" }` (or `kata-worker login google --api-key` with `mode = \
              \"api_key\"`, or `mode = \"api_key\", source = \"env:GEMINI_API_KEY\"`)"
         }
     };

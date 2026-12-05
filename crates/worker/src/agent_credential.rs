@@ -538,9 +538,9 @@ mod tests {
             );
             spec.credential = None;
             let login = match adapter {
-                AdapterKind::NanocodeOpenai => "`kata login openai`",
-                AdapterKind::NanocodeAnthropic => "`kata login anthropic --api-key`",
-                AdapterKind::NanocodeAntigravity => "`kata login google`",
+                AdapterKind::NanocodeOpenai => "`kata-worker login openai`",
+                AdapterKind::NanocodeAnthropic => "`kata-worker login anthropic --api-key`",
+                AdapterKind::NanocodeAntigravity => "`kata-worker login google`",
             };
             let refusal = resolve_agent_credential(&spec, &source)
                 .err()
@@ -799,7 +799,7 @@ mod tests {
             .expect("the owner never logged in to ChatGPT")
             .to_string();
         assert!(error.contains("credential_unavailable"), "{error}");
-        assert!(error.contains("run `kata login openai`"), "{error}");
+        assert!(error.contains("run `kata-worker login openai`"), "{error}");
         assert!(error.contains(&logins.display().to_string()), "{error}");
     }
 

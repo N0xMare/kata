@@ -224,7 +224,7 @@ async fn boot_names_the_reachable_repair_for_a_projection_that_drifted_from_its_
         "the refusal must name the mismatch CLASS: {message}"
     );
     assert!(
-        message.contains("REPAIRABLE") && message.contains("kata repair-nucleus --apply"),
+        message.contains("REPAIRABLE") && message.contains("kata-control repair-nucleus --apply"),
         "the refusal must name a repair the operator can actually run: {message}"
     );
 

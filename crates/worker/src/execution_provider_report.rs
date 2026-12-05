@@ -216,7 +216,11 @@ pub fn render_report(report: &ProviderReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
 
-    let _ = writeln!(out, "kata {}", report.summary_kind.replace('_', " "));
+    let _ = writeln!(
+        out,
+        "kata-worker {}",
+        report.summary_kind.replacen('_', "-", 1).replace('_', " ")
+    );
     let _ = writeln!(out, "\nthis BUILD ships:");
     for provider in &report.providers {
         let _ = writeln!(out, "  [{}] {}", provider.posture, provider.exec);

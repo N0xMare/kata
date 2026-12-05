@@ -274,7 +274,7 @@ impl ResolvedProvider {
                  init, bound read-only at `/.kata` from the entry's `{TOOLHOST_DIRECTORY}/` \
                  directory, which must hold exactly one regular file `{TOOLHOST_PROGRAM}` its \
                  owner may execute. Re-provision the provider from a source directory holding \
-                 `{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` (`kata sandbox \
+                 `{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` (`kata-worker sandbox \
                  install-external-provider`) and export the address it prints.",
                 entry = self.entry.display(),
             ))
@@ -576,7 +576,7 @@ impl ProviderStore {
                      does NOT hash to its own name: it claims `{claimed}` and its contents produce \
                      `{observed}`. Those bytes are not the bytes the address names, and running \
                      them would be exactly the substitution content addressing exists to refuse. \
-                     Nothing was spawned. Re-provision the provider (`kata sandbox \
+                     Nothing was spawned. Re-provision the provider (`kata-worker sandbox \
                      install-external-provider`), which mints a fresh address, and set \
                      `{EXTERNAL_PROVIDER_ADDRESS_ENV}` to it.",
                     name = declaration.name(),
@@ -590,8 +590,8 @@ impl ProviderStore {
                      `{EXTERNAL_PROVIDER_ADDRESS_ENV}={address}`, and its store entry `{entry}` \
                      could not be read: {why} This node's provider store root is \
                      `{EXTERNAL_PROVIDER_STORE_ENV}={root}`. Install the provider there with \
-                     `kata sandbox install-external-provider --name {name} <directory holding \
-                     {PROVIDER_BINARY_PREFIX}{name}>`, then export the address it prints. \
+                     `kata-worker sandbox install-external-provider --name {name} <directory \
+                     holding {PROVIDER_BINARY_PREFIX}{name}>`, then export the address it prints. \
                      Refusing rather than searching anywhere else: a provider found by looking \
                      around is a provider identified by LOCATION.",
                     name = declaration.name(),

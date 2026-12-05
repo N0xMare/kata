@@ -49,7 +49,7 @@ const NO_WRITING_BINARY_MOVES: &str = "Every program named here has a header tha
 
 const BLOCKING_PROGRAMS_NO_FORCING: &str = "Do not hand-edit or delete rows to force it. Run \
      `kata-control upgrade --dry-run --data-dir <dir>` for the per-execution reasons; see \
-     docs/architecture/0001-replacement-architecture.md";
+     docs/spec/0001-replacement-architecture.md";
 
 /// Shared refusal phrasing for both `kata-control serve` boot and `kata-control upgrade`.
 pub fn blocking_programs_refusal(blocking: &[IncompatibleExecutionProgram]) -> String {

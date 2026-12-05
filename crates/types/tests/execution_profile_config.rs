@@ -49,9 +49,9 @@ fn the_node_environment_parses_through_the_environment_planes_own_types() {
     );
 }
 
-/// The refusal names itself and the recourse an operator can paste: `kata host
-/// setup` refuses from an undelegated login shell, so the recourse carries the
-/// delegated-scope prefix every other `kata host setup` recourse prints.
+/// The refusal names itself and a recourse that exists: the `[node.environment]`
+/// table in `kata.toml` and the installer that writes that file — never the
+/// deleted `kata host setup`.
 #[test]
 fn a_node_without_an_environment_is_refused_by_name() {
     let cfg = node(&node_config_text(""));
@@ -64,8 +64,14 @@ fn a_node_without_an_environment_is_refused_by_name() {
         "refused by name: {refusal}"
     );
     assert!(
-        refusal.contains("`systemd-run --user --scope -p Delegate=yes -- kata host setup`"),
-        "the recourse runs under a delegated scope: {refusal}"
+        refusal.contains("`[node.environment]`")
+            && refusal.contains("`kata.toml`")
+            && refusal.contains("`deploy/install-linux.sh`"),
+        "the recourse names the declaration and its installer: {refusal}"
+    );
+    assert!(
+        !refusal.contains("kata host setup"),
+        "the recourse names no deleted command: {refusal}"
     );
 }
 

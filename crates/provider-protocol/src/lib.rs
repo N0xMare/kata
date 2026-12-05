@@ -1399,9 +1399,9 @@ impl std::fmt::Display for ProviderRefusal {
             ProviderRefusal::ProtocolTooOld { claimed, minimum } => write!(
                 f,
                 "the external provider announced protocol version {c} and this build's floor is \
-                 {m}. Upgrade the PROVIDER: re-provision it from this build with `kata host \
-                 setup`, or with `kata sandbox install-external-provider --name youki <dir>` \
-                 and re-export `KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS` as the address it \
+                 {m}. Upgrade the PROVIDER: re-provision it from this build with \
+                 `kata-worker sandbox install-external-provider --name youki <dir>` and \
+                 re-export `KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS` as the address it \
                  prints.",
                 c = claimed.0,
                 m = minimum.0,

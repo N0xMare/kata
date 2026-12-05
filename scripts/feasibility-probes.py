@@ -396,7 +396,7 @@ def probe_youki() -> Result:
             "surface reported it present. Realise a runtime that has it, from the kata checkout, "
             f"with `{pin.realised_by}`, "
             "then re-pin config/youki-pin.toml and re-install the AppArmor profile "
-            "with `sudo kata host apparmor-install`",
+            "with `sudo kata-worker host apparmor-install`",
         )
     identity = (
         f"{reported}; {sanitized(pin.store_path)}; sha256 {digest} matches config/youki-pin.toml; "

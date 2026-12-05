@@ -934,28 +934,32 @@ mod tests {
         let dir = credential::logins_dir(home.path());
         let absent = render_status(&dir);
         assert!(
-            absent.contains("openai-chatgpt.json: absent (`kata login openai` writes it)"),
+            absent.contains("openai-chatgpt.json: absent (`kata-worker login openai` writes it)"),
             "{absent}"
         );
         assert!(
-            absent.contains("anthropic-claude.json: absent (`kata login anthropic` writes it)"),
+            absent.contains(
+                "anthropic-claude.json: absent (`kata-worker login anthropic` writes it)"
+            ),
             "{absent}"
         );
         assert!(
-            absent.contains("anthropic-api-key: absent (`kata login anthropic --api-key`"),
-            "{absent}"
-        );
-        assert!(
-            absent.contains("google-antigravity.json: absent (`kata login google` writes it)"),
+            absent.contains("anthropic-api-key: absent (`kata-worker login anthropic --api-key`"),
             "{absent}"
         );
         assert!(
             absent
-                .contains("google-ai-plan.json: absent (`kata login google --ai-plan` writes it)"),
+                .contains("google-antigravity.json: absent (`kata-worker login google` writes it)"),
             "{absent}"
         );
         assert!(
-            absent.contains("google-api-key: absent (`kata login google --api-key`"),
+            absent.contains(
+                "google-ai-plan.json: absent (`kata-worker login google --ai-plan` writes it)"
+            ),
+            "{absent}"
+        );
+        assert!(
+            absent.contains("google-api-key: absent (`kata-worker login google --api-key`"),
             "{absent}"
         );
 

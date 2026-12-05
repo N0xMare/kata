@@ -153,9 +153,8 @@ fn operator_client_error(api_url: &str, err: KataClientError, action: &str) -> a
     match err {
         KataClientError::Http(source) => anyhow!(
             "{action} failed: cannot reach the Kata API at {api_url}. \
-             Start a local node with `{scope} kata serve --config .kata/kata.toml`, \
-             or pass --api-url for the running node. Source error: {source}",
-            scope = crate::cli::DELEGATED_SCOPE,
+             Start a local control plane with `kata-control serve --config .kata/kata.toml`, \
+             or pass --api-url for the running node. Source error: {source}"
         ),
         KataClientError::NoCurrentExecution => anyhow!(
             "{action} failed: no current execution is recorded. \

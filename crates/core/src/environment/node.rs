@@ -189,9 +189,9 @@ pub fn bind_node_environment(
              from a previous boot, and `[node] environment` now declares {} ({}). kata will not \
              choose which closure this node's containers read. Either restore the previous \
              declaration (printed above, as TOML), or stop the node and release the previous \
-             environment with `kata node environment release <id> --config <path>` (refused \
-             while any non-terminal attempt still binds it), then start again. Nothing was \
-             rooted or written",
+             environment with `kata-control node environment release <id> --config <path>` \
+             (refused while any non-terminal attempt still binds it), then start again. \
+             Nothing was rooted or written",
             roots::hex(&wanted.0.0),
             declaration.label,
         )));
