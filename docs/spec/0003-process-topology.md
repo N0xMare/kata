@@ -622,6 +622,12 @@ draining); containment certified (`CAPSULE_PLACEMENT`, fail-closed); budgets fit
 slot and the read set the cache; the environment realized, by that node, or realizable
 in the start deadline; a free slot, least loaded first. Drain waits for settlement.
 
+Today's placement is the in-memory scheduler's (`DispatchScheduler`): a node registers
+with its advertised `NodeHello` slots clamped to its enrolled `--slots` grant (never
+below 1), and candidates order unsaturated before saturated, then by utilization
+`active / slots`, then by more slots, then by worker id. A saturated node is ranked last,
+never excluded: the main has no wait queue to park an assignment in.
+
 ## Consequences
 
 Once S4, A3 and X1 have landed, no defect that model output reaches sits in a process

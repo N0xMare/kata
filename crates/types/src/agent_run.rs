@@ -111,9 +111,10 @@ impl Default for AgentRunSandboxFeatureFlags {
 
 /// Live local capacity summary for agent-run capability data.
 ///
-/// A slot is a live worker capsule placement can put the run on — one claiming
-/// certified containment; no `agent:<label>` is demanded of it — counted only for
-/// a label the main declares as `[agents.<label>]`.
+/// `live_slots` sums the registered `slots` of every live worker placement can put
+/// the run on — one claiming certified containment; no `agent:<label>` is demanded
+/// of it — counted only for a label the main declares as `[agents.<label>]`. A worker
+/// registered with N slots contributes N; current assignments are not subtracted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRunLocalCapacity {
     /// True when at least one live local slot can accept this scope.

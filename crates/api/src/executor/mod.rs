@@ -5232,15 +5232,16 @@ impl WorkflowExecutor {
 
     /// Capability/preflight data for the BYO agent-run public surface.
     ///
-    /// A label's slots are capsule placement's count
-    /// (`Dispatcher::capsule_worker_count`: live workers with certified
-    /// containment, no label demanded) when this main declares `[agents.<label>]`,
+    /// A label's slots are capsule placement's slot count
+    /// (`Dispatcher::capsule_slot_count`: the summed registered `slots` of live
+    /// workers with certified containment, no label demanded) when this main
+    /// declares `[agents.<label>]`,
     /// and zero when it does not — the two facts `run_agent` admits on. The aggregate is the
     /// largest label's figure: every declared label is placed on the same pool.
     #[must_use]
     pub fn agent_run_capabilities(&self) -> AgentRunCapabilities {
         // ONE read of the pool, so the per-label and aggregate figures agree.
-        let capsule_slots = self.dispatcher.capsule_worker_count();
+        let capsule_slots = self.dispatcher.capsule_slot_count();
         let agents = SUPPORTED_AGENT_RUN_LABELS
             .iter()
             .map(|label| {
@@ -9974,6 +9975,7 @@ mod chain_failure_history_tests {
             Arc::new(home),
             vec!["agent:shell".into()],
             kata_workflow::test_harness::rig_worker_containment(),
+            1,
             *kata_workflow::test_harness::oci_rig_executor_term().digest(),
             domain,
         );

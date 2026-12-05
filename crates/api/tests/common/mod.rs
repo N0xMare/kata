@@ -359,6 +359,7 @@ fn oci_node_spine(
             Arc::clone(&main_side) as Arc<dyn WorkerTransport>,
             caps.unwrap_or_else(|| rig_worker_caps(agent_labels, &[])),
             rig_worker_containment(),
+            1,
             // In-process: the main's own term — the one its store keys under, or
             // this build's for a caller store that carries none.
             *store

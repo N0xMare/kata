@@ -1119,6 +1119,15 @@ workflow("graph-loop-smoke", root = [body])
     assert_eq!(dag_graph["status"], "completed", "{dag_graph}");
     assert_eq!(dag_graph["nodes"][0]["id"], "only");
     assert_eq!(dag_graph["nodes"][0]["state"], "completed");
+    assert!(
+        dag_graph["stats"]["slots_total"].as_u64().is_some(),
+        "execution graph stats must expose slots_total: {dag_graph}"
+    );
+    assert!(
+        dag_graph["stats"]["slots_total"].as_u64().unwrap()
+            >= dag_graph["stats"]["workers_alive"].as_u64().unwrap(),
+        "live slots_total must be at least workers_alive: {dag_graph}"
+    );
 
     // 2. Cyclic review_loop graph
     let loop_id = run_workflow(&engine.executor, "graph-loop-smoke").await;

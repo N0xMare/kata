@@ -395,7 +395,8 @@ pub const ISOLATION_OCI_CAPABILITY: &str = "isolation:oci";
 /// worker that claims none would hand an operator the wrap they declined.
 ///
 /// The ONE definition both [`Dispatcher::select_capsule_worker`] (placement) and
-/// [`Dispatcher::capsule_worker_count`] (the capacity preflight's read) pass.
+/// [`Dispatcher::capsule_worker_count`] / [`Dispatcher::capsule_slot_count`] (the
+/// capacity preflight's reads) pass.
 const CAPSULE_PLACEMENT: (&[String], kata_transport::scheduler::PlacementContainment) = (
     &[],
     kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired,
@@ -1152,6 +1153,17 @@ impl Dispatcher {
         self.scheduler
             .eligible_worker_count(requirements, containment)
     }
+
+    /// The summed registered `slots` of the workers [`Self::capsule_worker_count`]
+    /// counts — the same predicate over [`CAPSULE_PLACEMENT`]. A capacity figure:
+    /// in-flight assignments are not subtracted, since placement never refuses a
+    /// saturated worker.
+    #[must_use]
+    pub fn capsule_slot_count(&self) -> usize {
+        let (requirements, containment) = CAPSULE_PLACEMENT;
+        self.scheduler
+            .eligible_slot_count(requirements, containment)
+    }
 }
 
 /// Emit the `kata_worker_heartbeat_lag_seconds{worker_id}` gauge for
@@ -1260,6 +1272,7 @@ mod worker_assignments_metric_tests {
             Arc::new(home) as Arc<dyn WorkerTransport>,
             Vec::new(),
             crate::test_harness::rig_worker_containment(),
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             dispatcher
                 .enroll_worker_membrane(
@@ -2280,6 +2293,7 @@ mod queue_plane_metrics_tests {
             kata_types::containment_claim::ClaimedContainment::Available {
                 evidence: "certified rootless-OCI".to_owned(),
             },
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             oci_domain,
         );
@@ -2327,6 +2341,7 @@ mod queue_plane_metrics_tests {
             kata_types::containment_claim::ClaimedContainment::Available {
                 evidence: "certified Firecracker microVM".to_owned(),
             },
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             fc_domain,
         );

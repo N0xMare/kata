@@ -1118,6 +1118,7 @@ fn rig_assembled(
         main_side,
         vec![],
         containment,
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         domain,
     );

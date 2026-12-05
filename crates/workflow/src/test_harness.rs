@@ -636,6 +636,7 @@ impl OciNodeRig {
             Arc::clone(&main_side) as Arc<dyn kata_transport::WorkerTransport>,
             worker_caps,
             rig_worker_containment(),
+            1,
             *worker_executor_term.digest(),
             domain,
         );

@@ -397,13 +397,20 @@ impl NodeRegistry {
         )
         .map_err(|err| SessionError::Storage(format!("consume join token: {err}")))?;
 
+        let slots = u32::try_from(slots_i64).unwrap_or(1).max(1);
         tx.execute(
             "INSERT INTO admitted_nodes (
                 node_id, node_name, public_key_hex, slots, state,
                 generation, current_incarnation, admitted_at_unix,
                 revoked_at_unix, gateway_mirrored_at_unix
              ) VALUES (?1, ?2, ?3, ?4, 'admitted', 0, 0, ?5, NULL, NULL)",
-            params![node_id, node_name, public_key_hex, slots_i64, now_i64],
+            params![
+                node_id,
+                node_name,
+                public_key_hex,
+                i64::from(slots),
+                now_i64
+            ],
         )
         .map_err(|err| SessionError::Storage(format!("insert admitted node: {err}")))?;
 
@@ -414,7 +421,7 @@ impl NodeRegistry {
             node_id,
             node_name,
             public_key_hex,
-            slots: u32::try_from(slots_i64).unwrap_or(1),
+            slots,
             state: NodeState::Admitted,
             generation: 0,
             current_incarnation: 0,
@@ -707,7 +714,7 @@ impl NodeRegistry {
             node_id,
             node_name,
             public_key_hex,
-            slots: u32::try_from(slots).unwrap_or(1),
+            slots: u32::try_from(slots).unwrap_or(1).max(1),
             state,
             generation: u64::try_from(generation).unwrap_or(0),
             current_incarnation: u64::try_from(current_incarnation).unwrap_or(0),

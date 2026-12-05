@@ -137,6 +137,12 @@ pub struct WorkerInfo {
     /// argument and for why acting on a peer's claim is sound in the
     /// fail-closed direction only.
     pub containment: ClaimedContainment,
+    /// Concurrent-assignment capacity this registration was granted; always `>= 1`.
+    ///
+    /// A placement preference, not an admission limit: the scheduler ranks
+    /// workers by `active_assignments / slots` but keeps a saturated worker
+    /// eligible, because the main has no wait queue to park an assignment in.
+    pub slots: u32,
     /// The digest of the executor term this registration runs capsules
     /// under: the term the worker stated on Hello
     /// (`crate::enrollment::EnrollmentProbe::executor_term`), or, for a test
@@ -302,7 +308,7 @@ impl WorkerPoolSupervisor {
     /// statement either way, and every placement that needs a certified
     /// container refuses this worker BY NAME. Use
     /// [`Self::register_worker_with_containment`] for a double whose rig states
-    /// a claim. A shipped main has none of the three no-Hello registrations: it
+    /// a claim. A shipped main has none of the no-Hello registrations: it
     /// registers a worker only through
     /// [`Self::register_worker_with_effect_domain`], after the worker's Hello
     /// was authenticated and its membrane enrolled.
@@ -359,20 +365,71 @@ impl WorkerPoolSupervisor {
         capabilities: Vec<String>,
         containment: ClaimedContainment,
     ) {
-        self.register_worker_inner(id, transport, capabilities, containment, None, None);
+        self.register_worker_with_containment_and_slots(
+            id,
+            transport,
+            capabilities,
+            containment,
+            1,
+        );
+    }
+
+    /// Register a test double with `slots` concurrent-assignment capacity and
+    /// no stated containment claim. Compiled only under `test-support`.
+    ///
+    /// Containment is [`ClaimedContainment::unstated_no_handshake`]; see
+    /// [`Self::register_worker`]. A `slots` of `0` is registered as `1`.
+    ///
+    /// If a worker with the same `id` already exists it is replaced.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_worker_with_slots(
+        &self,
+        id: SmolStr,
+        transport: Arc<dyn WorkerTransport>,
+        capabilities: Vec<String>,
+        slots: u32,
+    ) {
+        self.register_worker_with_containment_and_slots(
+            id,
+            transport,
+            capabilities,
+            ClaimedContainment::unstated_no_handshake(),
+            slots,
+        );
+    }
+
+    /// Register a test double under the containment claim its rig states, with
+    /// `slots` concurrent-assignment capacity, no effect domain and no executor
+    /// term. Compiled only under `test-support`. A `slots` of `0` is
+    /// registered as `1`.
+    ///
+    /// If a worker with the same `id` already exists it is replaced.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_worker_with_containment_and_slots(
+        &self,
+        id: SmolStr,
+        transport: Arc<dyn WorkerTransport>,
+        capabilities: Vec<String>,
+        containment: ClaimedContainment,
+        slots: u32,
+    ) {
+        self.register_worker_inner(id, transport, capabilities, containment, slots, None, None);
     }
 
     /// Register only after the caller has authenticated the peer and durably
     /// enrolled its membrane in the owning main's operational authority.
     ///
     /// `executor_term` is the term the peer stated on Hello (a test double's rig
-    /// passes the main's own) — see [`WorkerInfo::executor_term`].
+    /// passes the main's own) — see [`WorkerInfo::executor_term`]. `slots` is the
+    /// peer's granted concurrent-assignment capacity — see [`WorkerInfo::slots`];
+    /// `0` is registered as `1`.
     pub fn register_worker_with_effect_domain(
         &self,
         id: SmolStr,
         transport: Arc<dyn WorkerTransport>,
         capabilities: Vec<String>,
         containment: ClaimedContainment,
+        slots: u32,
         executor_term: kata_types::primitives::ContentHash,
         domain: kata_types::identity::WorkerEffectDomain,
     ) -> WorkerRecoveryPeer {
@@ -381,6 +438,7 @@ impl WorkerPoolSupervisor {
             Arc::clone(&transport),
             capabilities,
             containment,
+            slots,
             Some(executor_term),
             Some(domain.clone()),
         );
@@ -398,6 +456,7 @@ impl WorkerPoolSupervisor {
         transport: Arc<dyn WorkerTransport>,
         capabilities: Vec<String>,
         containment: ClaimedContainment,
+        slots: u32,
         executor_term: Option<kata_types::primitives::ContentHash>,
         effect_domain: Option<kata_types::identity::WorkerEffectDomain>,
     ) -> Ulid {
@@ -411,6 +470,7 @@ impl WorkerPoolSupervisor {
                 transport,
                 capabilities,
                 containment,
+                slots: slots.max(1),
                 executor_term,
                 active_assignments: Arc::new(AtomicU32::new(0)),
             },
@@ -744,6 +804,7 @@ impl WorkerPoolSupervisor {
                     capabilities,
                     alive: info.transport.is_alive(),
                     active_assignment_count: info.active_assignments.load(Ordering::Relaxed),
+                    slots: info.slots,
                 }
             })
             .collect::<Vec<_>>();
@@ -786,6 +847,7 @@ mod recovery_peer_tests {
             Arc::new(main),
             vec![],
             ClaimedContainment::unstated_no_handshake(),
+            1,
             kata_types::primitives::ContentHash::new([0x7E; 32]),
             kata_types::identity::WorkerEffectDomain {
                 source_main: "main".into(),

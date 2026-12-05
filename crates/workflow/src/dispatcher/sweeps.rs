@@ -781,6 +781,7 @@ mod bookkeeper_tests {
             Arc::new(home),
             Vec::new(),
             crate::test_harness::rig_worker_containment(),
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             domain,
         );

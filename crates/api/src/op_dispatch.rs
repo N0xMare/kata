@@ -1011,6 +1011,13 @@ fn cluster_status(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Va
     let inventory = engine.list_workers();
     let workers_total = inventory.len();
     let workers_alive = inventory.iter().filter(|w| w.alive).count();
+    let slots_total = inventory
+        .iter()
+        .filter(|w| w.alive)
+        .fold(0u32, |sum, w| sum.saturating_add(w.slots));
+    let slots_available = inventory.iter().filter(|w| w.alive).fold(0u32, |sum, w| {
+        sum.saturating_add(w.slots.saturating_sub(w.active_assignment_count))
+    });
     let workers = inventory
         .into_iter()
         .map(|w| WorkerBrief {
@@ -1019,6 +1026,7 @@ fn cluster_status(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Va
             capabilities: w.capabilities,
             alive: w.alive,
             active_assignments: w.active_assignment_count,
+            slots: w.slots,
         })
         .collect();
     let workflows = engine
@@ -1033,6 +1041,8 @@ fn cluster_status(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Va
         pending_approvals,
         workers_total,
         workers_alive,
+        slots_total,
+        slots_available,
         workers,
         workflows,
     })

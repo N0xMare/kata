@@ -626,6 +626,8 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
     assert_eq!(during[0].id, format!("remote:node-alpha:{node_id}"));
     assert_eq!(during[0].transport, "remote_ws");
     assert!(during[0].alive);
+    // Enrolled with `--slots 4` and advertising 4: registered with 4 slots.
+    assert_eq!(during[0].slots, 4);
 
     // 6. Revoke the node via `kata-control node revoke`, close session, verify unregister + refusal.
     let revoke_out = StdCommand::new(&control_bin)

@@ -263,6 +263,10 @@ pub struct WorkerBrief {
     pub alive: bool,
     /// Currently executing assignments on this worker.
     pub active_assignments: u32,
+    /// Concurrent-assignment capacity the worker was registered with (`>= 1`).
+    /// `active_assignments` may exceed it: placement never refuses a saturated
+    /// worker.
+    pub slots: u32,
 }
 
 /// Response for `Operation::ClusterStatus`.
@@ -278,6 +282,11 @@ pub struct ClusterStatusResponse {
     pub workers_total: usize,
     /// Live workers with active heartbeats.
     pub workers_alive: usize,
+    /// Sum of `slots` over live workers.
+    pub slots_total: u32,
+    /// Sum over live workers of their slots not taken by an in-flight
+    /// assignment (`slots - active_assignments`, floored at zero per worker).
+    pub slots_available: u32,
     /// Per-worker brief summaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workers: Vec<WorkerBrief>,

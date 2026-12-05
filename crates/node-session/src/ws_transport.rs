@@ -62,6 +62,16 @@ pub trait GatewaySliceMinter: Send + Sync {
 
 const CHANNEL_CAPACITY: usize = 256;
 
+/// Concurrent-assignment capacity a connected node is registered with.
+///
+/// The enrolled grant (`kata node token create --slots N`) is the ceiling; a node may
+/// advertise fewer slots in its signed `NodeHello` but never more. An advertised or
+/// granted `0` is treated as `1`, so the result is always `>= 1`.
+#[must_use]
+pub fn effective_session_slots(advertised_slots: u32, granted_slots: u32) -> u32 {
+    advertised_slots.max(1).min(granted_slots.max(1))
+}
+
 /// Policy and identity configuration for `kata-control`'s session server.
 #[derive(Clone)]
 pub struct ControlSessionConfig {
@@ -116,6 +126,9 @@ pub struct ConnectedNodeSession {
     pub executor_term_hex: String,
     /// Isolation class attested in the node's signed `NodeHello` (`oci` or `microvm`).
     pub isolation_class: NodeIsolationClass,
+    /// Concurrent-assignment slots the node is registered with: its advertised
+    /// `NodeHello` slots clamped to the enrolled grant (see [`effective_session_slots`]).
+    pub slots: u32,
     /// Settled verdicts for any open attempts from the node's prior incarnation.
     pub settled_attempts: Vec<SettledAttempt>,
     /// Main-side transport implementing [`WorkerTransport`].
@@ -354,6 +367,17 @@ impl RemoteNodeSessionServer {
 
         match self.validate_and_commit_hello(&hello) {
             Ok((node, settled_attempts, welcome)) => {
+                let slots = effective_session_slots(hello.payload.slots, node.slots);
+                if hello.payload.slots == 0 || hello.payload.slots > node.slots {
+                    tracing::warn!(
+                        node_id = %node.node_id,
+                        node_name = %node.node_name,
+                        advertised_slots = hello.payload.slots,
+                        granted_slots = node.slots,
+                        effective_slots = slots,
+                        "node advertised slots outside its enrolled grant; clamping"
+                    );
+                }
                 let encoded = serde_json::to_string(&ControlHandshakeResponse::Welcome(welcome))
                     .map_err(|err| SessionError::Storage(format!("encode Welcome: {err}")))?;
                 ws.send(Message::Text(encoded.into()))
@@ -458,6 +482,7 @@ impl RemoteNodeSessionServer {
                     node,
                     executor_term_hex: hello.payload.executor_term_hex,
                     isolation_class: hello.payload.isolation_class,
+                    slots,
                     settled_attempts,
                     transport,
                 })
@@ -1024,5 +1049,36 @@ fn parse_ws_authority(ws_url: &str) -> Result<String, SessionError> {
         Ok(format!("{authority}:443"))
     } else {
         Ok(format!("{authority}:80"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_session_slots;
+
+    #[test]
+    fn effective_session_slots_takes_advertised_below_grant() {
+        assert_eq!(effective_session_slots(2, 4), 2);
+    }
+
+    #[test]
+    fn effective_session_slots_takes_advertised_equal_to_grant() {
+        assert_eq!(effective_session_slots(4, 4), 4);
+    }
+
+    #[test]
+    fn effective_session_slots_clamps_advertised_above_grant() {
+        assert_eq!(effective_session_slots(8, 4), 4);
+    }
+
+    #[test]
+    fn effective_session_slots_normalizes_zero_advertised_to_one() {
+        assert_eq!(effective_session_slots(0, 4), 1);
+    }
+
+    #[test]
+    fn effective_session_slots_normalizes_zero_grant_to_one() {
+        assert_eq!(effective_session_slots(4, 0), 1);
+        assert_eq!(effective_session_slots(0, 0), 1);
     }
 }

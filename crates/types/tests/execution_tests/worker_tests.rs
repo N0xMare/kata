@@ -10,6 +10,7 @@ fn worker_snapshot_round_trips_json_shape() {
         capabilities: vec!["agent:codex".to_string(), "shell".to_string()],
         alive: true,
         active_assignment_count: 2,
+        slots: 4,
     };
 
     let json = serde_json::to_value(&snapshot).unwrap();
@@ -21,6 +22,7 @@ fn worker_snapshot_round_trips_json_shape() {
     );
     assert_eq!(json["alive"], true);
     assert_eq!(json["active_assignment_count"], 2);
+    assert_eq!(json["slots"], 4);
 
     let decoded: WorkerSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(decoded, snapshot);
@@ -34,9 +36,11 @@ fn worker_inventory_is_a_json_array() {
         capabilities: vec![],
         alive: false,
         active_assignment_count: 0,
+        slots: 1,
     }];
 
     let json = serde_json::to_value(&inventory).unwrap();
     assert!(json.is_array(), "{json:?}");
     assert_eq!(json[0]["id"], "w1");
+    assert_eq!(json[0]["slots"], 1);
 }

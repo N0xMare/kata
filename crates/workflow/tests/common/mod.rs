@@ -127,6 +127,7 @@ pub fn register_worker_with_agent_cap(
         Arc::clone(&home) as Arc<dyn WorkerTransport>,
         vec![format!("agent:{agent_label}")],
         rig_worker_containment(),
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         enroll_fake_worker_domain(dispatcher),
     );
@@ -587,6 +588,7 @@ pub fn register_worker(
         Arc::clone(&home) as Arc<dyn WorkerTransport>,
         Vec::new(),
         rig_worker_containment(),
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         enroll_fake_worker_domain(dispatcher),
     );
@@ -617,6 +619,7 @@ pub fn register_worker_with_caps(
         Arc::clone(&home) as Arc<dyn WorkerTransport>,
         caps,
         rig_worker_containment(),
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         enroll_fake_worker_domain(dispatcher),
     );

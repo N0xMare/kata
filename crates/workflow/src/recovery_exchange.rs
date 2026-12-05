@@ -309,6 +309,7 @@ mod tests {
                 Arc::clone(&main),
                 vec![],
                 ClaimedContainment::unstated_no_handshake(),
+                1,
                 *crate::test_harness::oci_rig_executor_term().digest(),
                 domain,
             );
@@ -434,6 +435,7 @@ mod tests {
             Arc::new(replacement),
             vec![],
             ClaimedContainment::unstated_no_handshake(),
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             rig.peer.domain().clone(),
         );
@@ -504,6 +506,7 @@ mod tests {
             Arc::new(main),
             vec![],
             ClaimedContainment::unstated_no_handshake(),
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             WorkerEffectDomain {
                 source_main: "main".into(),
@@ -569,6 +572,7 @@ mod tests {
                 Arc::new(transport),
                 vec![],
                 ClaimedContainment::unstated_no_handshake(),
+                1,
                 *crate::test_harness::oci_rig_executor_term().digest(),
                 domain.clone(),
             )
@@ -616,6 +620,7 @@ mod tests {
             Arc::new(main),
             vec![],
             ClaimedContainment::unstated_no_handshake(),
+            1,
             *crate::test_harness::oci_rig_executor_term().digest(),
             WorkerEffectDomain {
                 source_main: "main".into(),

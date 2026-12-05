@@ -60,10 +60,11 @@ async fn sdk_list_workers_decodes_inventory() {
     let supervisor = Arc::new(WorkerPoolSupervisor::new());
     let (home, _worker) = InProcessTransport::pair(8);
     let home: Arc<dyn WorkerTransport> = Arc::new(home);
-    supervisor.register_worker_with_caps(
+    supervisor.register_worker_with_slots(
         SmolStr::new("sdk-worker"),
         home,
         vec!["shell".to_string(), "agent:codex".to_string()],
+        3,
     );
     supervisor
         .get_worker("sdk-worker")
@@ -83,6 +84,7 @@ async fn sdk_list_workers_decodes_inventory() {
     assert_eq!(inventory[0].transport, "in_process");
     assert!(inventory[0].alive);
     assert_eq!(inventory[0].active_assignment_count, 4);
+    assert_eq!(inventory[0].slots, 3);
 }
 
 #[kata_test_utils::kata_timeout]

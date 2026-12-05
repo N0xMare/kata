@@ -1293,6 +1293,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             Arc::clone(&transport),
                             vec!["agent:shell".to_owned(), isolation_cap.to_owned()],
                             containment,
+                            connected.slots,
                             executor_term,
                             domain,
                         );
@@ -1301,6 +1302,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             %worker_id,
                             %node_id,
                             %node_name,
+                            slots = connected.slots,
                             "remote kata-node authenticated and registered in worker pool"
                         );
                         let reactor = ResultReactor::new(

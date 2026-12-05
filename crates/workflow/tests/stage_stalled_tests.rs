@@ -581,6 +581,7 @@ impl HeartbeatRig {
             Arc::clone(&home) as Arc<dyn kata_transport::WorkerTransport>,
             Vec::new(),
             common::rig_worker_containment(),
+            1,
             *kata_workflow::test_harness::oci_rig_executor_term().digest(),
             common::enroll_fake_worker_domain(&dispatcher),
         );

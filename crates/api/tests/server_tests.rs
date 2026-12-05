@@ -1008,6 +1008,44 @@ async fn agent_run_neither_counts_nor_accepts_an_uncertified_worker_advertising_
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+/// `live_slots` sums the registered `slots` of the certified workers placement
+/// could use, not their number: the rig's one-slot worker plus a three-slot
+/// certified worker read as four slots, and a saturated worker's slots still count
+/// because placement never refuses it.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn agent_run_capabilities_sum_multi_slot_worker_capacity() {
+    let stack = common::boot_executor_for_agent_run("default", MockAgentBackend::new());
+    let (home, _worker_end) = kata_transport::InProcessTransport::pair(64);
+    stack.supervisor.register_worker_with_containment_and_slots(
+        SmolStr::new("certified-wide"),
+        Arc::new(home),
+        vec![],
+        kata_workflow::test_harness::rig_worker_containment(),
+        3,
+    );
+    stack
+        .supervisor
+        .get_worker("certified-wide")
+        .unwrap()
+        .active_assignments
+        .store(3, std::sync::atomic::Ordering::Relaxed);
+    let executor = stack.into_executor();
+
+    let capabilities = executor.agent_run_capabilities();
+    assert_eq!(label_slots(&capabilities, "default"), 4, "{capabilities:?}");
+    assert_eq!(
+        label_slots(&capabilities, "reviewer"),
+        0,
+        "{capabilities:?}"
+    );
+    assert_eq!(
+        capabilities.local_capacity.live_slots, 4,
+        "{capabilities:?}"
+    );
+    assert!(capabilities.local_capacity.available, "{capabilities:?}");
+}
+
 /// An agent EXISTS when the main declares `[agents.<label>]`,
 /// whatever a worker advertises. This main declares only `[agents.default]`; a
 /// certified worker advertising `agent:reviewer` joins the pool. The capability

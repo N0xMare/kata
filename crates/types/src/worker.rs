@@ -36,6 +36,10 @@ pub struct WorkerSnapshot {
     pub alive: bool,
     /// Number of assignments currently attributed to this worker.
     pub active_assignment_count: u32,
+    /// Concurrent-assignment capacity this worker was registered with (always `>= 1`).
+    /// Placement prefers the least-utilized worker by `active_assignment_count / slots`
+    /// but never refuses a saturated one.
+    pub slots: u32,
 }
 
 /// Ordered worker inventory response.

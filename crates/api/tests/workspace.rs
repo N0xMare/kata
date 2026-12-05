@@ -115,6 +115,7 @@ async fn workspace_endpoint_projects_worker_inventory_summary() {
         home,
         vec!["shell".to_string(), "agent:codex".to_string()],
         kata_workflow::test_harness::rig_worker_containment(),
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         executor
             .dispatcher_for_test()

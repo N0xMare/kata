@@ -20,6 +20,44 @@ use crate::supervisor::WorkerPoolSupervisor;
 pub struct WorkerPlacementCandidate {
     pub worker_id: SmolStr,
     pub active_assignment_count: u32,
+    /// The worker's registered concurrent-assignment capacity (`>= 1`).
+    pub slots: u32,
+}
+
+impl WorkerPlacementCandidate {
+    /// Slots not yet taken by an in-flight assignment; `0` once saturated.
+    #[must_use]
+    pub const fn free_slots(&self) -> u32 {
+        self.slots.saturating_sub(self.active_assignment_count)
+    }
+
+    /// Whether every slot is taken. A saturated worker stays a placement
+    /// candidate — it is only ranked after every unsaturated one.
+    #[must_use]
+    pub const fn is_saturated(&self) -> bool {
+        self.active_assignment_count >= self.slots
+    }
+}
+
+/// The placement order: a strict total order over candidates with distinct ids.
+///
+/// 1. Unsaturated before saturated.
+/// 2. Lower utilization `active / slots`, compared exactly by `u64`
+///    cross-multiplication (two `u32` factors cannot overflow a `u64`).
+/// 3. On equal utilization, more slots first.
+/// 4. Worker id, so the order is deterministic.
+fn cmp_placement_candidate(
+    a: &WorkerPlacementCandidate,
+    b: &WorkerPlacementCandidate,
+) -> std::cmp::Ordering {
+    a.is_saturated()
+        .cmp(&b.is_saturated())
+        .then_with(|| {
+            (u64::from(a.active_assignment_count) * u64::from(b.slots.max(1)))
+                .cmp(&(u64::from(b.active_assignment_count) * u64::from(a.slots.max(1))))
+        })
+        .then_with(|| b.slots.cmp(&a.slots))
+        .then_with(|| a.worker_id.cmp(&b.worker_id))
 }
 
 /// What a placement DEMANDS of a worker's containment.
@@ -86,8 +124,12 @@ impl DispatchScheduler {
     ///      `transport.is_alive()` (in-process tests that never register
     ///      with the heartbeat monitor still need to be routable).
     /// 3. Filter on the containment demand — see [`PlacementContainment`].
-    /// 4. Among survivors, pick the worker with the fewest active
-    ///    assignments (least-loaded).
+    /// 4. Among survivors, pick the first in placement order: an unsaturated
+    ///    worker (`active_assignments < slots`) before a saturated one, then
+    ///    the lowest utilization `active_assignments / slots`, then the most
+    ///    slots, then the worker id. Saturation never EXCLUDES a worker: the
+    ///    main has no wait queue, so a saturated worker still takes the
+    ///    assignment when no unsaturated one is eligible.
     ///
     /// Returns `KataError::Network` if no eligible worker is found.
     ///
@@ -107,7 +149,7 @@ impl DispatchScheduler {
     /// Like [`Self::select_worker`] but prefers `preferred_worker_id` when
     /// that worker is still eligible for the same capability/liveness
     /// predicate. If the preferred worker is missing, dead, disconnected, or
-    /// lacks capabilities, selection falls back to normal least-loaded routing.
+    /// lacks capabilities, selection falls back to normal least-utilized routing.
     #[cfg(any(test, feature = "test-support"))]
     pub fn select_worker_with_preference(
         &self,
@@ -188,11 +230,35 @@ impl DispatchScheduler {
             .count()
     }
 
+    /// Sum the registered `slots` of every worker the scheduler would consider
+    /// for the given capability requirements.
+    ///
+    /// Shares [`Self::eligible_worker_count`]'s predicate, so it counts no
+    /// worker POST routing would reject. It is a capacity figure, not a free-slot
+    /// figure: current assignments are not subtracted, because a saturated
+    /// worker remains placeable.
+    #[must_use]
+    pub fn eligible_slot_count(
+        &self,
+        requirements: &[String],
+        containment: PlacementContainment,
+    ) -> usize {
+        self.supervisor
+            .iter_workers()
+            .filter(|entry| {
+                self.worker_is_eligible(entry.key(), entry.value(), requirements, containment)
+            })
+            .map(|entry| usize::try_from(entry.value().slots.max(1)).unwrap_or(usize::MAX))
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Return scheduler-visible placement candidates for a requirement set.
     ///
     /// This is a read-only planning view: it uses the same capability,
     /// containment, heartbeat, and transport-liveness predicate as dispatch,
-    /// then orders candidates by current load and worker id. Callers may layer
+    /// then orders candidates as dispatch does (see `cmp_placement_candidate`):
+    /// unsaturated first, then by utilization `active / slots`, larger capacity,
+    /// and worker id. Saturated workers are kept, last. Callers may layer
     /// their own simulated reservations on top, but this method does not reserve
     /// worker capacity or mutate assignment counters.
     #[must_use]
@@ -228,14 +294,11 @@ impl DispatchScheduler {
                         .value()
                         .active_assignments
                         .load(Ordering::Relaxed),
+                    slots: entry.value().slots.max(1),
                 })
             })
             .collect::<Vec<_>>();
-        candidates.sort_by(|a, b| {
-            a.active_assignment_count
-                .cmp(&b.active_assignment_count)
-                .then_with(|| a.worker_id.cmp(&b.worker_id))
-        });
+        candidates.sort_by(cmp_placement_candidate);
         candidates
     }
 

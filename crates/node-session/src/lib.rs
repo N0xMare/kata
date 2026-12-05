@@ -47,5 +47,5 @@ pub use protocol::{
 };
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, NodeSessionClientConfig,
-    RemoteNodeClient, RemoteNodeSessionServer, RemoteNodeTransport,
+    RemoteNodeClient, RemoteNodeSessionServer, RemoteNodeTransport, effective_session_slots,
 };

@@ -56,7 +56,8 @@ pub const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 /// stops draining the socket rather than dropping or refusing anything.
 ///
 /// Nothing in the scheduler caps per-worker in-flight assignments —
-/// `placement_candidates_excluding` only load-ORDERS by `active_assignments` —
+/// `placement_candidates_excluding` only ORDERS by saturation and utilization
+/// `active_assignments / slots`, and keeps a saturated worker eligible —
 /// and `max_concurrent_dispatches` does NOT cap them either: its own
 /// documentation says the permit is released when the dispatcher's
 /// insert+dispatch critical section returns, so it bounds concurrent submission

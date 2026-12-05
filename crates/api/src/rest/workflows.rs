@@ -822,6 +822,10 @@ async fn get_execution_graph(
     let elapsed_ms = end_ms.saturating_sub(start_ms);
     let workers_alive = workers.iter().filter(|w| w.alive).count();
     let active_assignments: u32 = workers.iter().map(|w| w.active_assignment_count).sum();
+    let slots_total = workers
+        .iter()
+        .filter(|w| w.alive)
+        .fold(0u32, |sum, w| sum.saturating_add(w.slots));
 
     let approvals_json: Vec<serde_json::Value> = pending_approvals
         .iter()
@@ -857,6 +861,7 @@ async fn get_execution_graph(
             "completed_stages": completed_stages,
             "failed_stages": failed_stages,
             "workers_alive": workers_alive,
+            "slots_total": slots_total,
             "active_assignments": active_assignments,
         },
     }))

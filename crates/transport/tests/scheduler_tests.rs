@@ -698,3 +698,188 @@ fn capsule_frame(
     let kata_transport::types::DispatchFrame::Capsule(capsule) = frame;
     *capsule
 }
+
+/// Register `(id, slots, active)` workers with no capabilities on a fresh
+/// supervisor and return a scheduler over them. The transports' worker halves
+/// are returned so they stay alive for the test.
+fn slot_rig(workers: &[(&str, u32, u32)]) -> (DispatchScheduler, Vec<InProcessTransport>) {
+    let supervisor = Arc::new(WorkerPoolSupervisor::new());
+    let heartbeat = Arc::new(HeartbeatMonitor::new(
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+    ));
+    let mut worker_sides = Vec::new();
+    for &(id, slots, active) in workers {
+        let (home, worker) = InProcessTransport::pair(8);
+        supervisor.register_worker_with_slots(SmolStr::new(id), Arc::new(home), vec![], slots);
+        supervisor
+            .get_worker(id)
+            .unwrap()
+            .active_assignments
+            .store(active, Ordering::Relaxed);
+        worker_sides.push(worker);
+    }
+    (DispatchScheduler::new(supervisor, heartbeat), worker_sides)
+}
+
+fn candidate_order(scheduler: &DispatchScheduler) -> Vec<String> {
+    scheduler
+        .placement_candidates(&[], PlacementContainment::Unconstrained)
+        .into_iter()
+        .map(|candidate| candidate.worker_id.to_string())
+        .collect()
+}
+
+#[test]
+fn unsaturated_worker_beats_saturated_one() {
+    // small 1/1 is saturated; big 2/4 still has free slots.
+    let (scheduler, _sides) = slot_rig(&[("small", 1, 1), ("big", 4, 2)]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "big");
+    assert_eq!(candidate_order(&scheduler), vec!["big", "small"]);
+}
+
+#[test]
+fn idle_small_worker_beats_busy_big_worker() {
+    // small 0/1 has utilization 0; big 1/4 has 1/4.
+    let (scheduler, _sides) = slot_rig(&[("small", 1, 0), ("big", 4, 1)]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "small");
+}
+
+#[test]
+fn equal_utilization_prefers_larger_capacity() {
+    let (scheduler, _sides) = slot_rig(&[("a-small", 1, 0), ("z-big", 4, 0)]);
+    assert_eq!(candidate_order(&scheduler), vec!["z-big", "a-small"]);
+
+    let (scheduler, _sides) = slot_rig(&[("a-half", 2, 1), ("z-half", 4, 2)]);
+    assert_eq!(candidate_order(&scheduler), vec!["z-half", "a-half"]);
+}
+
+#[test]
+fn all_saturated_workers_stay_candidates_and_overflow_proportionally() {
+    // Both saturated at ratio 1: both kept, the larger capacity first.
+    let (scheduler, _sides) = slot_rig(&[("small", 1, 1), ("big", 4, 4)]);
+    assert_eq!(candidate_order(&scheduler), vec!["big", "small"]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "big");
+
+    // big 5/4 (1.25) is more over-committed than small 1/1 (1.0).
+    let (scheduler, _sides) = slot_rig(&[("big", 4, 5), ("small", 1, 1)]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "small");
+
+    // small 2/1 (2.0) is more over-committed than big 5/4 (1.25).
+    let (scheduler, _sides) = slot_rig(&[("small", 1, 2), ("big", 4, 5)]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "big");
+    assert_eq!(
+        scheduler.eligible_worker_count(&[], PlacementContainment::Unconstrained),
+        2
+    );
+}
+
+#[test]
+fn single_busy_one_slot_worker_stays_selectable() {
+    let (scheduler, _sides) = slot_rig(&[("only", 1, 3)]);
+    assert_eq!(scheduler.select_worker(&[]).unwrap(), "only");
+    let candidates = scheduler.placement_candidates(&[], PlacementContainment::Unconstrained);
+    assert_eq!(candidates.len(), 1);
+    assert!(candidates[0].is_saturated());
+    assert_eq!(candidates[0].free_slots(), 0);
+    assert_eq!(candidates[0].slots, 1);
+}
+
+#[tokio::test]
+async fn eligible_slot_count_sums_registered_slots_of_eligible_workers() {
+    let supervisor = Arc::new(WorkerPoolSupervisor::new());
+    let heartbeat = Arc::new(HeartbeatMonitor::new(
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+    ));
+    let (big_home, _big) = InProcessTransport::pair(8);
+    let (small_home, _small) = InProcessTransport::pair(8);
+    let (cpu_home, _cpu) = InProcessTransport::pair(8);
+    let (dead_home, _dead) = InProcessTransport::pair(8);
+    supervisor.register_worker_with_slots(
+        SmolStr::new("big"),
+        Arc::new(big_home),
+        vec!["gpu".to_string()],
+        4,
+    );
+    supervisor.register_worker_with_slots(
+        SmolStr::new("small"),
+        Arc::new(small_home),
+        vec!["gpu".to_string()],
+        0,
+    );
+    supervisor.register_worker_with_slots(
+        SmolStr::new("cpu"),
+        Arc::new(cpu_home),
+        vec!["cpu".to_string()],
+        8,
+    );
+    let dead_home = Arc::new(dead_home);
+    supervisor.register_worker_with_slots(
+        SmolStr::new("dead"),
+        dead_home.clone(),
+        vec!["gpu".to_string()],
+        16,
+    );
+    dead_home.shutdown().await.unwrap();
+    supervisor
+        .get_worker("big")
+        .unwrap()
+        .active_assignments
+        .store(9, Ordering::Relaxed);
+
+    let scheduler = DispatchScheduler::new(supervisor, heartbeat);
+    let gpu = ["gpu".to_string()];
+    // big (4, saturated but still eligible) + small (0 normalized to 1); the
+    // cpu-only and dead workers are excluded.
+    assert_eq!(
+        scheduler.eligible_slot_count(&gpu, PlacementContainment::Unconstrained),
+        5
+    );
+    assert_eq!(
+        scheduler.eligible_worker_count(&gpu, PlacementContainment::Unconstrained),
+        2
+    );
+    assert_eq!(
+        scheduler.eligible_slot_count(&gpu, PlacementContainment::CertifiedContainerRequired),
+        0
+    );
+}
+
+#[test]
+fn placement_order_is_overflow_safe_at_u32_max() {
+    let (scheduler, _sides) = slot_rig(&[
+        ("max-full", u32::MAX, u32::MAX),
+        ("max-almost", u32::MAX, u32::MAX - 1),
+        ("one-idle", 1, 0),
+    ]);
+    assert_eq!(
+        candidate_order(&scheduler),
+        vec!["one-idle", "max-almost", "max-full"]
+    );
+    assert_eq!(
+        scheduler.eligible_slot_count(&[], PlacementContainment::Unconstrained),
+        usize::try_from(u32::MAX).unwrap() * 2 + 1
+    );
+
+    // Over-commit beyond u32::MAX / 1 versus near-full u32::MAX capacity.
+    let (scheduler, _sides) = slot_rig(&[("tiny", 1, u32::MAX), ("huge", u32::MAX, u32::MAX)]);
+    assert_eq!(candidate_order(&scheduler), vec!["huge", "tiny"]);
+}
+
+#[test]
+fn unsaturated_fractional_utilization_and_equal_slot_worker_id_tie_break() {
+    // Both workers are non-idle and unsaturated with the same free slot count
+    // (1 free), but small (1/2 = 50%) is less utilized than big (3/4 = 75%).
+    let (scheduler, _sides) = slot_rig(&[("big", 4, 3), ("small", 2, 1)]);
+    assert_eq!(candidate_order(&scheduler), vec!["small", "big"]);
+
+    // Big has higher absolute active count (2 > 1) yet lower utilization
+    // (2/8 = 25% < 1/2 = 50%), so big comes first.
+    let (scheduler, _sides) = slot_rig(&[("small", 2, 1), ("big", 8, 2)]);
+    assert_eq!(candidate_order(&scheduler), vec!["big", "small"]);
+
+    // Equal utilization and equal slots break ties deterministically by worker_id.
+    let (scheduler, _sides) = slot_rig(&[("b-worker", 4, 2), ("a-worker", 4, 2)]);
+    assert_eq!(candidate_order(&scheduler), vec!["a-worker", "b-worker"]);
+}

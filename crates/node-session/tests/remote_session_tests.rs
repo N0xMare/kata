@@ -108,6 +108,7 @@ async fn outbound_ws_session_mutually_authenticates_renews_leases_and_carries_fr
 
     let connected = accept_task.await.unwrap();
     assert_eq!(connected.node.node_id, admitted.node_id);
+    assert_eq!(connected.slots, 4);
     assert_eq!(connected.transport.kind(), "remote_ws");
     assert_eq!(connected.transport.peer_pid(), None);
     assert!(connected.transport.is_alive());
@@ -298,6 +299,8 @@ async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncert
     hello_cfg.prior_intake = full_intake;
     let client = RemoteNodeClient::connect(hello_cfg).await.unwrap();
     let connected = t3.await.unwrap();
+    // The node advertises 4 slots against an enrolled grant of 2: admitted, clamped to 2.
+    assert_eq!(connected.slots, 2);
 
     assert_eq!(
         connected.settled_attempts,
@@ -403,4 +406,64 @@ async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncert
     );
     wiped_client.shutdown().await.unwrap();
     wiped_conn.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connected_session_slots_are_advertised_slots_clamped_to_enrolled_grant() {
+    // (advertised in NodeHello, enrolled grant, expected registered slots)
+    let cases: [(u32, u32, u32); 4] = [(2, 4, 2), (4, 4, 4), (8, 4, 4), (0, 4, 1)];
+    for (index, (advertised, granted, expected)) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("nodes.db")).unwrap());
+        let control_sk = SigningKey::from_seed([40u8; 32]);
+        let seed = 41u8 + u8::try_from(index).unwrap();
+        let node_sk = SigningKey::from_seed([seed; 32]);
+        let node_name = format!("slots-node-{index}");
+
+        let token = registry
+            .create_join_token(
+                &node_name,
+                granted,
+                &control_sk.verifying_key(),
+                None,
+                None,
+                1_700_000_000,
+                JOIN_TOKEN_TTL_SECS,
+            )
+            .unwrap();
+        let admitted = registry
+            .admit_node(
+                &token.token_id,
+                &token.secret_hex,
+                &node_sk.verifying_key(),
+                1_700_000_005,
+            )
+            .unwrap();
+        assert_eq!(admitted.slots, granted);
+
+        let server = Arc::new(
+            RemoteNodeSessionServer::bind(
+                "127.0.0.1:0",
+                Arc::clone(&registry),
+                test_control_config(control_sk.clone(), 1, 1),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = Arc::clone(&server);
+        let accept_task = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+        let mut cfg = base_client_config(server.ws_url(), node_sk, control_sk.verifying_key());
+        cfg.slots = advertised;
+        let client = RemoteNodeClient::connect(cfg).await.unwrap();
+        let connected = accept_task.await.unwrap();
+
+        assert_eq!(
+            connected.slots, expected,
+            "advertised {advertised} against grant {granted} must register {expected} slots"
+        );
+        assert_eq!(connected.node.slots, granted);
+
+        client.shutdown().await.unwrap();
+        connected.transport.shutdown().await.unwrap();
+    }
 }

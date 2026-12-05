@@ -37,6 +37,7 @@ async fn same_name_replacement_cannot_receive_predecessor_membrane_dispatch() {
         Arc::new(sender),
         vec![],
         kata_types::containment_claim::ClaimedContainment::unstated_no_handshake(),
+        1,
         kata_types::primitives::ContentHash::new([0x7E; 32]),
         replacement,
     );
@@ -466,8 +467,27 @@ fn multi_worker_inventory_is_sorted_and_normalized() {
             assert_eq!(inventory[0].transport, "in_process");
             assert!(inventory[0].alive);
             assert_eq!(inventory[0].active_assignment_count, 3);
+            assert_eq!(inventory[0].slots, 1);
+            assert_eq!(inventory[1].slots, 1);
         },
     );
+}
+
+#[test]
+fn worker_inventory_reports_registered_slots_and_normalizes_zero_to_one() {
+    let supervisor = WorkerPoolSupervisor::new();
+    let (big_home, _big_worker) = InProcessTransport::pair(8);
+    let (zero_home, _zero_worker) = InProcessTransport::pair(8);
+    supervisor.register_worker_with_slots(SmolStr::new("big"), Arc::new(big_home), vec![], 4);
+    supervisor.register_worker_with_slots(SmolStr::new("zero"), Arc::new(zero_home), vec![], 0);
+
+    let inventory = supervisor.worker_inventory();
+    let slots = inventory
+        .iter()
+        .map(|w| (w.id.as_str(), w.slots))
+        .collect::<Vec<_>>();
+    assert_eq!(slots, vec![("big", 4), ("zero", 1)]);
+    assert_eq!(supervisor.get_worker("zero").unwrap().slots, 1);
 }
 
 #[test]

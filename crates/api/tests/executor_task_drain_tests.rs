@@ -128,6 +128,7 @@ async fn drain_reports_task_registered_by_real_submit() {
         // `tiny_definition`'s stage binds `agent = "default"` → `agent:default`.
         vec!["agent:default".to_string()],
         kata_workflow::test_harness::rig_worker_containment(),
+        1,
         *kata_workflow::test_harness::oci_rig_executor_term().digest(),
         common::fake_worker_domain(&fixture_lifecycle),
     );
