@@ -604,6 +604,7 @@ impl HeartbeatRig {
             )),
             heartbeat.send_period(),
             (None, None),
+            1,
         ));
         let sweep = Arc::clone(&dispatcher);
         tokio::spawn(async move {

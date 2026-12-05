@@ -177,7 +177,9 @@ pub async fn worker_run_loop(
     // shutdown signal fires. We await BOTH
     // SIGTERM and SIGINT so `just kill-kata` (SIGTERM-based) gets
     // the same graceful path as interactive Ctrl+C.
-    let loop_handle = {
+    // ONE slot: a local daemon advertises no slot count, and its main places on
+    // it as a single-slot worker.
+    let mut loop_handle = {
         let transport = Arc::clone(&transport);
         tokio::spawn(async move {
             if let Err(e) = worker_loop(
@@ -185,6 +187,7 @@ pub async fn worker_run_loop(
                 capsule_route,
                 heartbeat_period,
                 (Some(domain), Some(store)),
+                1,
             )
             .await
             {
@@ -201,28 +204,31 @@ pub async fn worker_run_loop(
         let mut sigint =
             signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
         tokio::select! {
-            _ = loop_handle => {
+            _ = &mut loop_handle => {
                 info!("worker loop exited");
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM; worker exiting");
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
             _ = sigint.recv() => {
                 info!("received SIGINT; worker exiting");
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
         }
     }
     #[cfg(not(unix))]
     {
         tokio::select! {
-            _ = loop_handle => {
+            _ = &mut loop_handle => {
                 info!("worker loop exited");
             }
             _ = tokio::signal::ctrl_c() => {
                 info!("received shutdown signal; worker exiting");
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
         }
     }

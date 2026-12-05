@@ -1,6 +1,6 @@
 /// Epoch-ms sentinel for "the worker has been free to pick up work since
-/// forever" — i.e. it has never held a live slot yet (fresh boot, or idle
-/// after draining its queue). Passing this to
+/// forever" — i.e. it has never yet been saturated (every slot busy) and had a
+/// slot free up (fresh boot, or capacity never exhausted). Passing this to
 /// [`expired_start_deadline_reason_at`] makes the reaper behave exactly like a
 /// pure time-in-queue check: nothing is exempt, so an idle/dead worker still
 /// trips an already-expired deadline.
@@ -10,19 +10,20 @@ pub(crate) const SLOT_NEVER_OCCUPIED: u64 = 0;
 /// start deadline, given when the worker's slot last became free.
 ///
 /// The head-of-line exemption. The start deadline is meant to
-/// measure worker *unresponsiveness*, not time-in-queue. With a single
-/// worker slot (the supervised node alone), a second submitted run sits queued behind a
-/// long-running stage; naively comparing `now` against the dispatch-time
-/// deadline reaps that queued run even though the worker was healthy and busy
-/// the entire time.
+/// measure worker *unresponsiveness*, not time-in-queue. When every one of a
+/// worker's slots is busy (one slot, for the supervised node alone), a further
+/// submitted run sits queued behind long-running stages; naively comparing `now`
+/// against the dispatch-time deadline reaps that queued run even though the
+/// worker was healthy and busy the entire time.
 ///
-/// `slot_free_since_ms` is the epoch-ms instant at which the worker's slot
-/// last became free to pick up this attempt — the moment its previous stage
-/// finished executing, or [`SLOT_NEVER_OCCUPIED`] when the worker has not yet
-/// held a live slot (fresh boot / idle after draining). The reaper exempts the
-/// attempt only when the deadline elapsed *at or before* the slot became
-/// free: in that window a live slot-holder occupied the worker, so the queue
-/// delay is legitimate backpressure and the slot picks the attempt up now.
+/// `slot_free_since_ms` is the epoch-ms instant at which a SATURATED worker last
+/// had a slot become free to pick up this attempt — the moment a stage finished
+/// while every slot was busy, or [`SLOT_NEVER_OCCUPIED`] when that has not yet
+/// happened. A slot freeing while another was already idle does not move it: the
+/// worker had capacity before then, so it proves nothing about the queue. The
+/// reaper exempts the attempt only when the deadline elapsed *at or before* that
+/// instant: in that window live slot-holders filled the worker, so the queue
+/// delay is legitimate backpressure and the freed slot picks the attempt up now.
 ///
 /// A worker that had a free slot *before* the deadline yet still never started
 /// the attempt (`deadline_ms > slot_free_since_ms`) is genuinely

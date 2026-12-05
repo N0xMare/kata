@@ -139,7 +139,22 @@ impl RemotePlaneBackend {
             .spawn(async move {
                 let _ = tx.send(fut.await);
             });
-        rx.recv().expect("kata-remote-planes HTTP task panicked")
+        // A capsule attempt calls this from a worker-loop slot task. On a
+        // multi-threaded runtime the blocking wait is announced to Tokio, which hands
+        // this thread's other tasks to another worker thread: otherwise `slots`
+        // concurrent waits on `slots >= worker_threads` would park every runtime
+        // thread and starve the WebSocket, heartbeat and lease tasks. A
+        // current-thread runtime (a test) or a caller outside Tokio cannot
+        // `block_in_place`, and waits plainly.
+        let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        let received = if multi_thread {
+            tokio::task::block_in_place(|| rx.recv())
+        } else {
+            rx.recv()
+        };
+        received.expect("kata-remote-planes HTTP task panicked")
     }
 
     fn auth_header(&self) -> String {

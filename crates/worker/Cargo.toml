@@ -120,6 +120,9 @@ gix.workspace = true
 # become a second production door — is reachable from `tests/`. Same shape as
 # `kata-transport`'s and `kata-workflow`'s.
 kata-worker = { path = ".", features = ["test-support"] }
+# `InProcessTransport`, the channel test double `worker_loop`'s own slot cells drive
+# the loop over.
+kata-transport = { path = "../transport", features = ["test-support"] }
 # A test binary whose nanocode turns run Code Mode cells re-executes itself as
 # their interpreter process (`kata_code_mode_host::interpreter_entry!`), and the
 # executor term's harness cell reads the interpreter's filter digest.

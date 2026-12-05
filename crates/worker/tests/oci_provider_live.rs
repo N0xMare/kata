@@ -3018,3 +3018,408 @@ async fn a_regular_file_bind_mountpoint_body() {
         modes = modes.replace('\n', ";"),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Two slots, two real containers, at once
+// ---------------------------------------------------------------------------
+
+/// **A two-slot `worker_loop` runs two rootless containers CONCURRENTLY through the
+/// production `OciStageDriver`, and both tear down completely.**
+///
+/// Two capsule frames are dispatched over an in-process transport to
+/// `worker_loop(.., slots = 2)`; its route hands each one to the SAME
+/// `OciStageDriver` (a provider, sweep root and attempt root per drive). Each
+/// container prints its tag, then the kernel's `/proc/uptime` before and after a
+/// two-second sleep. `/proc/uptime` is host-wide (no time namespace is planned), so
+/// the two intervals are read off the containers' own spooled stdout and compared:
+/// they OVERLAP only if both containers were alive at once. Read back from the host:
+/// each spool's distinct tag, every attempt root removed, and no `kata.provider.*` /
+/// `kata.oci.*` cgroup left under this scope.
+///
+/// **Would red if:** the loop executed its slots one after the other (the intervals
+/// would be disjoint), or a slot's teardown leaked its cgroup or attempt root.
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki certified, its installed AppArmor profile, a \
+            delegated user scope, the fixture closure's store path realised) AND \
+            instrument-dependent (`cargo build -p kata-provider-youki`). Runs in the \
+            containment lane's `oci-live-smoke` step. Run it with `cargo build -p             kata-provider-youki --bin kata-provider-youki && cargo nextest run -p kata-worker -P             live-smoke -E 'binary(oci_provider_live) and test(multi_slot)' --run-ignored all`."]
+fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_live() {
+    delegated(
+        "two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_live",
+        two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_body(),
+    );
+}
+
+async fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_body() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use kata_transport::types::{
+        AttemptFence, CapsuleAssignment, CapsuleRef, CheckedDispatchFrame, DispatchFrame,
+        TraceContext, WorkerMessage,
+    };
+    use kata_transport::{InProcessTransport, WorkerTransport};
+    use kata_types::execution_contract::{ArtifactRef, CapsuleId};
+    use kata_types::primitives::FixedBytes;
+    use kata_worker::capsule_execution::CapsuleAttemptRefusal;
+    use kata_worker::capsule_route::{CapsuleRoute, StandInExecution};
+    use kata_worker::execution_route::{ExternalProviderAddress, OciRoute};
+    use kata_worker::oci_driver::{
+        OCI_PROVIDER_NAME, OciProviderInstallation, OciStageDriver, OciStageRequest,
+    };
+
+    const TEST: &str =
+        "two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_live";
+
+    struct EmptyTrees;
+    impl kata_worker::materialize::TreeResolver for EmptyTrees {
+        fn tree_manifest(
+            &self,
+            _artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<kata_types::tree_artifact::TreeManifest> {
+            kata_types::tree_artifact::TreeManifest::new(vec![])
+        }
+
+        fn tree_reference(
+            &self,
+            artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<ArtifactRef> {
+            panic!("the driver looked up the reference for tree artifact {artifact:?}")
+        }
+    }
+    struct BytesForbidden;
+    impl kata_worker::materialize::BlobSource for BytesForbidden {
+        fn read_verified(
+            &self,
+            object: kata_types::primitives::ObjectId,
+            _expected: u64,
+            _maximum: u64,
+        ) -> kata_types::error::KataResult<Vec<u8>> {
+            panic!("every mapped tree is empty; no member's bytes are read ({object:?})")
+        }
+    }
+    struct RealStore;
+    impl kata_worker::materialize::StorePathProbe for RealStore {
+        fn inspect(
+            &self,
+            path: &StorePath,
+        ) -> kata_types::error::KataResult<Option<kata_worker::materialize::StorePathKind>>
+        {
+            Ok(Path::new(path.as_str())
+                .is_dir()
+                .then_some(kata_worker::materialize::StorePathKind::Directory))
+        }
+    }
+
+    /// The route's execution: the frame's tag picks the container's script, the
+    /// production driver runs it, and the spooled stdout is kept for the host-side
+    /// read below before the attempt root is removed.
+    struct OverOci {
+        driver: OciStageDriver,
+        scripts: HashMap<ulid::Ulid, (u8, String)>,
+        stdout: Mutex<HashMap<ulid::Ulid, String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StandInExecution for OverOci {
+        async fn execute(
+            &self,
+            frame: &CapsuleAssignment,
+            cancel: tokio::sync::oneshot::Receiver<String>,
+            _progress: Option<&kata_worker::capsule_progress::CapsuleProgress>,
+        ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
+            let (occurrence, script) = self.scripts[&frame.attempt_id].clone();
+            let capsule = Capsule::new(
+                OccurrenceId(hash(occurrence)),
+                PreparedActionId(hash(2)),
+                EnvironmentId(hash(3)),
+                PlatformRef::new("x86_64-linux", hash(11)).id(),
+                vec![
+                    mapping("/work", GuestAccess::ReadWrite, 20),
+                    mapping("/out", GuestAccess::ReadWrite, 21),
+                    mapping("/tmp", GuestAccess::ReadWrite, 22),
+                ],
+                CapsuleProcess::Command {
+                    argv: vec![
+                        smol_str::SmolStr::new(format!("{BUSYBOX}/bin/busybox")),
+                        smol_str::SmolStr::new("sh"),
+                        smol_str::SmolStr::new("-c"),
+                        smol_str::SmolStr::new(script),
+                    ],
+                },
+                CapsuleNetwork::Offline,
+                None,
+                CapsuleBudgets {
+                    wall_time_ms: 30_000,
+                    output_bytes: 1 << 20,
+                    memory_bytes: 512 * 1024 * 1024,
+                    process_count: 64,
+                    result_bytes: 4 * 1024 * 1024,
+                    result_entries: 128,
+                    work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                    work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+                },
+                None,
+            )
+            .expect("the fixture capsule is well formed");
+            let tag = format!("multi-slot-{}", frame.attempt_id);
+            let refused = |reason: String| CapsuleAttemptRefusal {
+                reason,
+                performed: kata_types::effect::DeliveryFailureProvenance::ProvenAmbiguous,
+                usage: None,
+                provider_failure: None,
+            };
+            let output = self
+                .driver
+                .drive_cancellable(
+                    &tag,
+                    &OciStageRequest {
+                        capsule: &capsule,
+                        environment: &environment(),
+                        network: NetPolicy::Offline,
+                        trees: &EmptyTrees,
+                        source: &BytesForbidden,
+                        probe: &RealStore,
+                        execution_id: frame.execution_id,
+                    },
+                    std::time::Instant::now() + Duration::from_secs(60),
+                    cancel,
+                )
+                .await
+                .map_err(|refusal| refused(format!("{}: {refusal}", refusal.label())))?;
+            let stdout =
+                std::fs::read_to_string(output.attempt_root.join("capture").join("stdout"))
+                    .map_err(|error| refused(format!("the stdout spool is unreadable: {error}")))?;
+            self.stdout
+                .lock()
+                .expect("stdout map")
+                .insert(frame.attempt_id, stdout);
+            let exit_code = output.exit_code;
+            output
+                .attempt_root
+                .remove(&tag, "multi-slot live cell read its spool");
+            let blob = ArtifactRef::new(FixedBytes([9u8; 32]), 0, ArtifactPrivacy::Private);
+            Ok(WorkerMessage::CompletedCapsule {
+                attempt_id: frame.attempt_id,
+                fence: AttemptFence::echoing_capsule(frame),
+                result: blob.clone(),
+                work_delta: None,
+                exit_code,
+                stdout: blob.clone(),
+                stderr: blob,
+                capture_exceeded: false,
+                agent: None,
+                provenance:
+                    kata_types::execution_provenance::ExecutionProvenance::local_oci_runtime(
+                        "multi-slot-live",
+                    ),
+                egress_refusals: Vec::new(),
+            })
+        }
+    }
+
+    assert!(
+        Path::new(BUSYBOX).join("bin/busybox").is_file(),
+        "{TEST}: the closure's only store object is not realised at {BUSYBOX}; realise it with \
+         `nix-store --realise {BUSYBOX}`."
+    );
+    let certification = certify_youki(YoukiPin::embedded()).unwrap_or_else(|refusal| {
+        panic!(
+            "{TEST}: this host cannot deliver the rootless-OCI prerequisite: {refusal}. \
+             `just _containment-preconditions` gives the one-line diagnosis."
+        )
+    });
+    let root = tempfile::tempdir().expect("a temporary worker state root");
+    let _unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let binary = workspace_bin("kata-provider-youki");
+    let source = root.path().join("provider-src");
+    std::fs::create_dir_all(&source).expect("the provider source directory");
+    std::fs::copy(
+        &binary,
+        source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
+    )
+    .expect("the provider bytes copy");
+    let store_root = root.path().join("provider-store");
+    let provisioned = kata_worker::ProviderStore::new(&store_root)
+        .provision(OCI_PROVIDER_NAME, &source)
+        .expect("the provider provisions into a by-hash store");
+    let worker_state = root.path().join("worker-state");
+    let driver = OciStageDriver::new(
+        OciRoute::new(certification),
+        worker_state.clone(),
+        OciProviderInstallation::new(
+            store_root,
+            ExternalProviderAddress::parse(&provisioned.address.to_string())
+                .expect("a minted address parses"),
+        ),
+    );
+
+    let assignment = || CapsuleAssignment {
+        attempt_id: ulid::Ulid::new(),
+        execution_id: ulid::Ulid::new(),
+        occurrence_id: OccurrenceId(hash(0x70)),
+        capsule: CapsuleRef {
+            id: CapsuleId(hash(0x71)),
+            object: hash(0x72),
+            size_bytes: 128,
+        },
+        lease_epoch: 1,
+        placed_on: smol_str::SmolStr::new("multi-slot-live"),
+        command_id: None,
+        effect_domain: None,
+        start_deadline_ms: None,
+        progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+        trace: TraceContext::default(),
+        isolation: None,
+    };
+    let script = |tag: &str| {
+        format!("echo {tag}; cat /proc/uptime; {BUSYBOX}/bin/busybox sleep 2; cat /proc/uptime")
+    };
+    let (a, b) = (assignment(), assignment());
+    let route = Arc::new(OverOci {
+        driver,
+        scripts: HashMap::from([
+            (a.attempt_id, (0x61, script("slot-alpha"))),
+            (b.attempt_id, (0x62, script("slot-bravo"))),
+        ]),
+        stdout: Mutex::new(HashMap::new()),
+    });
+
+    let (main, worker_side) = InProcessTransport::pair(16);
+    let worker = tokio::spawn(kata_worker::worker_loop(
+        Arc::new(worker_side),
+        Arc::new(CapsuleRoute::stand_in_for_test(
+            Arc::clone(&route) as Arc<dyn StandInExecution>
+        )),
+        Duration::from_secs(3600),
+        (None, None),
+        2,
+    ));
+    for capsule in [&a, &b] {
+        WorkerTransport::dispatch(
+            &main,
+            CheckedDispatchFrame::new(DispatchFrame::Capsule(Box::new(capsule.clone())))
+                .expect("a well-formed capsule frame"),
+        )
+        .await
+        .expect("the frame is dispatched");
+    }
+    let mut completed = Vec::new();
+    while completed.len() < 2 {
+        let message = tokio::time::timeout(Duration::from_secs(90), WorkerTransport::recv(&main))
+            .await
+            .expect("both containers finished in time")
+            .expect("the worker side is open");
+        match message {
+            WorkerMessage::CompletedCapsule {
+                attempt_id,
+                exit_code,
+                ..
+            } => {
+                assert_eq!(exit_code, Some(0), "{TEST}: {attempt_id} exited non-zero");
+                completed.push(attempt_id);
+            }
+            WorkerMessage::Failed { reason, .. } => panic!("{TEST}: a slot failed: {reason}"),
+            _ => {}
+        }
+    }
+    WorkerTransport::shutdown(&main)
+        .await
+        .expect("the main side shuts down");
+    tokio::time::timeout(Duration::from_secs(30), worker)
+        .await
+        .expect("the worker loop returned")
+        .expect("the worker loop did not panic")
+        .expect("the worker loop ended cleanly");
+
+    // Read back from the HOST: the two spools, the intervals, the residue.
+    let stdout = route.stdout.lock().expect("stdout map").clone();
+    let interval = |attempt: ulid::Ulid, tag: &str| -> (f64, f64) {
+        let text = &stdout[&attempt];
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some(tag),
+            "{TEST}: the spool is another slot's: {text}"
+        );
+        let uptime = |line: Option<&str>| -> f64 {
+            line.and_then(|line| line.split_whitespace().next())
+                .and_then(|seconds| seconds.parse().ok())
+                .unwrap_or_else(|| panic!("{TEST}: no /proc/uptime reading in {text}"))
+        };
+        (uptime(lines.next()), uptime(lines.next()))
+    };
+    let (a_start, a_end) = interval(a.attempt_id, "slot-alpha");
+    let (b_start, b_end) = interval(b.attempt_id, "slot-bravo");
+    assert!(
+        a_start.max(b_start) < a_end.min(b_end),
+        "{TEST}: the two containers never ran at the same time: alpha [{a_start}, {a_end}] \
+         bravo [{b_start}, {b_end}]"
+    );
+    let attempts = std::fs::read_dir(worker_state.join("attempts"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(
+        attempts.is_empty(),
+        "{TEST}: attempt roots survive: {attempts:?}"
+    );
+    let scope = kata_cgroup_scope();
+    let residue = kata_cgroup_residue(&scope);
+    assert!(
+        residue.is_empty(),
+        "{TEST}: kata cgroup director(ies) survive under {}: {residue:?}",
+        scope.display()
+    );
+    println!(
+        "MULTI-SLOT-OCI alpha=[{a_start},{a_end}] bravo=[{b_start},{b_end}] attempt-roots=0 \
+         cgroup-residue=0"
+    );
+}
+
+/// The cgroup directory this delegated scope's containers go under — read from
+/// `/proc/self/cgroup`, with a kata-made leaf of our own stepped out of.
+fn kata_cgroup_scope() -> PathBuf {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let rel = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .unwrap_or("/")
+        .trim()
+        .to_owned();
+    let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    if dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with("kata."))
+        && let Some(parent) = dir.parent()
+    {
+        return parent.to_path_buf();
+    }
+    dir
+}
+
+/// Every `kata.provider.*` / `kata.oci.*` directory under `root`.
+fn kata_cgroup_residue(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("kata.provider.") || name.starts_with("kata.oci.") {
+                found.push(path.display().to_string());
+            }
+            stack.push(path);
+        }
+    }
+    found.sort_unstable();
+    found
+}

@@ -321,12 +321,16 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let transport: Arc<dyn WorkerSideTransport> = Arc::new(client);
     let loop_transport = Arc::clone(&transport);
     let heartbeat_period = cfg.heartbeat_period;
-    let loop_handle = tokio::spawn(async move {
+    // The SAME slot count the Hello advertised: the main places up to this many
+    // attempts here at once, and the loop runs them concurrently.
+    let slots = cfg.slots.max(1);
+    let mut loop_handle = tokio::spawn(async move {
         if let Err(err) = worker_loop(
             loop_transport,
             capsule_route,
             heartbeat_period,
             (None, None),
+            slots,
         )
         .await
         {
@@ -342,31 +346,34 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         let mut sigint =
             signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
         tokio::select! {
-            _ = loop_handle => {
+            _ = &mut loop_handle => {
                 info!("remote worker loop exited");
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM; remote worker exiting");
                 let _ = kata_types::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
             _ = sigint.recv() => {
                 info!("received SIGINT; remote worker exiting");
                 let _ = kata_types::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
         }
     }
     #[cfg(not(unix))]
     {
         tokio::select! {
-            _ = loop_handle => {
+            _ = &mut loop_handle => {
                 info!("remote worker loop exited");
             }
             _ = tokio::signal::ctrl_c() => {
                 info!("received shutdown signal; remote worker exiting");
                 let _ = kata_types::systemd_notify::notify_stopping();
                 transport.shutdown().await.ok();
+                crate::worker_loop::drain_worker_loop(loop_handle).await;
             }
         }
     }
