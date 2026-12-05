@@ -848,3 +848,144 @@ fn malformed_repo_arguments_are_refused_before_anything_is_written() {
         );
     }
 }
+
+/// Writes a fake `systemctl` into `<dir>/fake-systemctl` that appends its argv, one
+/// invocation per line, to `<dir>/systemctl.log` and never reaches host systemd.
+/// Returns the stub directory and the log path.
+fn write_systemctl_stub(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let stub_dir = dir.join("fake-systemctl");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let log = dir.join("systemctl.log");
+    let stub = stub_dir.join("systemctl");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!{}\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            bash_path().display(),
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (stub_dir, log)
+}
+
+/// `run_staged` with the fake `systemctl` first on `PATH`.
+fn run_staged_with_stub(
+    home: &Path,
+    root: &Path,
+    mock_bin: &Path,
+    stub_dir: &Path,
+    extra: &[&str],
+) -> Output {
+    let mut args = staged_args(root, mock_bin);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    let path = std::env::join_paths(std::iter::once(stub_dir.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    Command::new("bash")
+        .arg(workspace_root().join("deploy/install-linux.sh"))
+        .args(&args)
+        .env("HOME", home)
+        .env("PATH", path)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("KATA_GATEWAY_CONTROL_TOKEN")
+        .output()
+        .expect("run deploy/install-linux.sh")
+}
+
+/// `enable --now` is a no-op on an already-active unit, so an upgrade re-run would
+/// leave the old binaries and env files running: `--enable` must daemon-reload,
+/// enable, then RESTART the installed units in dependency order — on every run,
+/// re-runs included. `--dry-run` must run no `systemctl` at all.
+#[test]
+fn enable_reloads_enables_and_restarts_units_and_dry_run_runs_no_systemctl() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mock_bin = write_mock_bins(tmp.path());
+    let (stub_dir, log) = write_systemctl_stub(tmp.path());
+    let root = tmp.path().join("stack");
+    let units =
+        "kata-effects.service kata-gateway.service kata-control.service kata-worker.service";
+    let expected = format!("--user daemon-reload\n--user enable {units}\n--user restart {units}\n");
+
+    // Fresh install, then an in-place upgrade over the (notionally active) stack.
+    for run in 1..=2 {
+        assert_success(&run_staged_with_stub(
+            &home,
+            &root,
+            &mock_bin,
+            &stub_dir,
+            &["--role", "all", "--enable"],
+        ));
+        let calls = std::fs::read_to_string(&log).expect("systemctl was never invoked");
+        assert_eq!(
+            calls,
+            expected.repeat(run),
+            "systemctl calls after run {run}"
+        );
+        assert!(
+            !calls.contains("--now"),
+            "enable --now no-ops on active units"
+        );
+    }
+
+    // A worker-only host restarts only what it installed.
+    std::fs::remove_file(&log).unwrap();
+    let worker_root = tmp.path().join("worker-only");
+    assert_success(&run_staged_with_stub(
+        &home,
+        &worker_root,
+        &mock_bin,
+        &stub_dir,
+        &["--role", "worker", "--enable"],
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "--user daemon-reload\n--user enable kata-worker.service\n--user restart kata-worker.service\n"
+    );
+
+    // --dry-run: zero systemctl invocations and nothing written.
+    std::fs::remove_file(&log).unwrap();
+    let dry_root = tmp.path().join("dry");
+    let out = run_staged_with_stub(
+        &home,
+        &dry_root,
+        &mock_bin,
+        &stub_dir,
+        &["--role", "all", "--enable", "--dry-run"],
+    );
+    assert_success(&out);
+    assert!(!log.exists(), "--dry-run invoked systemctl");
+    assert!(!dry_root.exists(), "--dry-run wrote {}", dry_root.display());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("DRY-RUN systemctl --user restart {units}")),
+        "--dry-run does not report the planned restart:\n{stdout}"
+    );
+}
+
+/// The installer's own `systemctl` calls are exactly the `--enable` block's
+/// daemon-reload / enable / restart: no `enable --now` survives anywhere.
+#[test]
+fn installer_enable_block_restarts_instead_of_enable_now() {
+    let script = std::fs::read_to_string(workspace_root().join("deploy/install-linux.sh")).unwrap();
+    assert!(
+        !script.contains("--now \"${INSTALLED_UNITS[@]}\""),
+        "install-linux.sh still runs enable --now"
+    );
+    for verb in [
+        "daemon-reload",
+        "enable \"${INSTALLED_UNITS[@]}\"",
+        "restart \"${INSTALLED_UNITS[@]}\"",
+    ] {
+        assert!(
+            script.contains(&format!("\"${{SYSTEMCTL[@]}}\" {verb}")),
+            "install-linux.sh --enable does not run systemctl {verb}"
+        );
+    }
+}

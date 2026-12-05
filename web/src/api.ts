@@ -25,6 +25,7 @@ export interface WorkerSnapshot {
   capabilities: string[];
   alive: boolean;
   active_assignment_count: number;
+  slots: number;
 }
 
 export interface PendingApproval {
@@ -99,6 +100,7 @@ export interface ExecutionGraph {
     completed_stages: number;
     failed_stages: number;
     workers_alive: number;
+    slots_total: number;
     active_assignments: number;
   };
 }

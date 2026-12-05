@@ -78,7 +78,8 @@ Options:
   --effects-socket PATH         kata-effects socket (default: <runtime-dir>/effects.sock); emitted into
                                 control.env when the effects role is installed or this flag is passed
   --slots N                     Concurrent capsule slots for kata-worker (default: 2)
-  --enable                      Run systemctl daemon-reload and enable --now for installed services
+  --enable                      Run systemctl daemon-reload, enable, then restart the installed services,
+                                so a re-run over active units brings up the new binaries and env files
   --dry-run                     Print planned operations without writing files
   --self-test                   Run isolated end-to-end staging verification in a temp directory
   -h, --help                    Show this help message
@@ -979,14 +980,23 @@ if has_role worker; then
   INSTALLED_UNITS+=("kata-worker.service")
 fi
 
-# 8. Optional systemctl enable --now
-if [[ "$ENABLE_SERVICES" == "1" && "$DRY_RUN" != "1" ]]; then
+# 8. Optional service activation. `enable --now` is a no-op for a unit that is
+# already active, so an upgrade would keep the old binaries and env files
+# running; `restart` starts an inactive unit and restarts an active one, in the
+# dependency order of INSTALLED_UNITS.
+if [[ "$ENABLE_SERVICES" == "1" ]]; then
+  SYSTEMCTL=(systemctl)
   if [[ "$MODE" == "user" ]]; then
-    systemctl --user daemon-reload
-    systemctl --user enable --now "${INSTALLED_UNITS[@]}"
+    SYSTEMCTL+=(--user)
+  fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "DRY-RUN ${SYSTEMCTL[*]} daemon-reload"
+    log "DRY-RUN ${SYSTEMCTL[*]} enable ${INSTALLED_UNITS[*]}"
+    log "DRY-RUN ${SYSTEMCTL[*]} restart ${INSTALLED_UNITS[*]}"
   else
-    systemctl daemon-reload
-    systemctl enable --now "${INSTALLED_UNITS[@]}"
+    "${SYSTEMCTL[@]}" daemon-reload
+    "${SYSTEMCTL[@]}" enable "${INSTALLED_UNITS[@]}"
+    "${SYSTEMCTL[@]}" restart "${INSTALLED_UNITS[@]}"
   fi
 fi
 

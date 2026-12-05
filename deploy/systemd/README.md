@@ -77,6 +77,11 @@ kata workers
   control (`After=`), control before workers. In user mode control `Wants=` effects
   and the worker `Wants=` control; no unit `Requires=` another, and none pulls in
   the gateway, which may be remote.
+- **`--enable`** runs `systemctl [--user] daemon-reload`, then `enable` and
+  `restart` of the installed units in that dependency order. `restart` (not
+  `enable --now`, a no-op on an active unit) makes a re-run over a running stack
+  an in-place upgrade onto the new binaries, units and env files. With
+  `--dry-run` it only logs the `systemctl` commands it would run.
 
 ### Gateway topologies
 

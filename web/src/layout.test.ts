@@ -49,11 +49,12 @@ describe("computeGraphLayout", () => {
       pending_approvals: [],
       stats: {
         total_stages: 4,
+        active_stages: 1,
         completed_stages: 2,
-        running_stages: 1,
         failed_stages: 0,
-        active_agents: 0,
-        active_processes: 1,
+        workers_alive: 1,
+        slots_total: 2,
+        active_assignments: 1,
       },
     };
 
@@ -118,11 +119,12 @@ describe("computeGraphLayout", () => {
       pending_approvals: [],
       stats: {
         total_stages: 3,
+        active_stages: 1,
         completed_stages: 1,
-        running_stages: 1,
         failed_stages: 0,
-        active_agents: 0,
-        active_processes: 1,
+        workers_alive: 1,
+        slots_total: 2,
+        active_assignments: 1,
       },
     };
 
@@ -166,11 +168,12 @@ describe("computeGraphLayout", () => {
       pending_approvals: [],
       stats: {
         total_stages: 0,
+        active_stages: 0,
         completed_stages: 0,
-        running_stages: 0,
         failed_stages: 0,
-        active_agents: 0,
-        active_processes: 0,
+        workers_alive: 1,
+        slots_total: 2,
+        active_assignments: 0,
       },
     };
 
