@@ -230,8 +230,32 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      `kata-provider-protocol` to v10 adding `AssignStage::lease_until_boottime_ns` and
      `SupervisorFrame::LeaseUntil`; `bin/kata-provider-youki` refuses pre-expired
      assignments before `youki run` and kills live containers via `cgroup.kill` on
-     `CLOCK_BOOTTIME` lease expiry inside its 50 ms watch loop; `ProviderSupervisor`
-     exposes `set_lease_until_boottime_ns` and `send_lease_until`. The protocol is
+     `CLOCK_BOOTTIME` lease expiry inside its 50 ms watch loop, advancing its deadline
+     monotonically on every `LeaseUntil` (`bin/kata-provider-firecracker` likewise, by
+     `fetch_max`). **Wired end-to-end (ADR 0003 §4):** `remote_node_loop` opens the
+     node's `intake_journal.db`, reports its snapshot in `NodeHello`, and only after a
+     verified `ControlWelcome` for a fresh `Hello` calls
+     `NodeIntakeJournal::prune_before(generation, incarnation)` (never on `Resume`,
+     never on an attempt's completion mid-incarnation), then binds a
+     `node_intake::NodeIntakeContext` and the client's live lease watch
+     (`subscribe_lease_deadlines`) onto the `CapsuleRoute`. `worker_loop::admit`
+     journals each attempt ACCEPTED (fail-closed, a negative `lease_epoch` refused)
+     after the start-deadline, queued-Stop and slot checks and strictly before the
+     start checkpoint. Every stage driver (`OciStageDriver::run`,
+     `InteractiveCapsule::launch`, the Firecracker driver) runs one pre-assignment
+     gate: bind the lease watch, refuse `lease_expired` if `CLOCK_BOOTTIME` is past the
+     current deadline, journal STARTED (`AttemptIntake::record_started`, refusing
+     `intake_refused`), then assign — so a pre-container refusal leaves the entry
+     ACCEPTED. `ProviderSupervisor::bind_lease_deadlines` stamps the current deadline
+     on `Assign`; after the `Assign` frame is flushed a lease pump forwards each
+     strictly later deadline as `LeaseUntil` over the provider's shared stdin
+     (bounded 5 s writes), and `shutdown` aborts and joins it before closing stdin.
+     Firecracker clamps initial and forwarded deadlines to the stage's wall-clock bound. A
+     container the provider killed at the last deadline flushed to that provider (no exit
+     code, no capture overrun, a confirmed teardown) is `lease_expired_in_flight`, never a
+     partial completion.
+     `ProviderSupervisor` also keeps `set_lease_until_boottime_ns` and
+     `send_lease_until`. The protocol is
      now v11: `OciBundlePlan::rootfs_mountpoints` carries typed `RootfsMountpoint`s
      (`directory` | `regular_file`), so a regular-file Nix closure entry is bound
      (`bind,ro,nosuid,nodev,rprivate`) over an empty `0644` file mountpoint, and

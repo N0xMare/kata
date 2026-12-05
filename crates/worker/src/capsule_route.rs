@@ -108,6 +108,9 @@ pub fn declared_oci_provider() -> KataResult<OciProviderInstallation> {
 /// The facts a worker needs to run a capsule, admitted once.
 pub struct CapsuleRoute {
     backing: Backing,
+    /// The node's intake journal context (ADR 0003 §4), bound once a remote node
+    /// session's `ControlWelcome` is verified. Unbound on a co-located worker.
+    intake: std::sync::OnceLock<crate::node_intake::NodeIntakeContext>,
 }
 
 enum Backing {
@@ -270,6 +273,7 @@ impl CapsuleRoute {
             );
         }
         Ok(Self {
+            intake: std::sync::OnceLock::new(),
             backing: Backing::Oci(Box::new(OciBacking {
                 driver: OciStageDriver::new(
                     OciRoute::new(certification),
@@ -318,6 +322,7 @@ impl CapsuleRoute {
             );
         }
         Ok(std::sync::Arc::new(Self {
+            intake: std::sync::OnceLock::new(),
             backing: Backing::Oci(Box::new(OciBacking {
                 driver: OciStageDriver::new(
                     OciRoute::new(certification),
@@ -374,6 +379,7 @@ impl CapsuleRoute {
             driver = driver.with_erofs_cache_dir(cache_dir);
         }
         Ok(std::sync::Arc::new(Self {
+            intake: std::sync::OnceLock::new(),
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
                 driver,
                 planes: PlaneBacking::Local {
@@ -412,6 +418,7 @@ impl CapsuleRoute {
             driver = driver.with_erofs_cache_dir(cache_dir);
         }
         Ok(std::sync::Arc::new(Self {
+            intake: std::sync::OnceLock::new(),
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
                 driver,
                 planes: PlaneBacking::Remote(remote_planes),
@@ -493,6 +500,7 @@ impl CapsuleRoute {
     pub fn stand_in_for_test(stand_in: std::sync::Arc<dyn StandInExecution>) -> Self {
         Self {
             backing: Backing::StandIn(stand_in),
+            intake: std::sync::OnceLock::new(),
         }
     }
 
@@ -502,6 +510,35 @@ impl CapsuleRoute {
         match &self.backing {
             Backing::Oci(oci) => oci.credentials.bind_remote_gateway(ctx),
             Backing::Firecracker(fc) => fc.credentials.bind_remote_gateway(ctx),
+            #[cfg(any(test, feature = "test-support"))]
+            Backing::StandIn(_) => {}
+        }
+    }
+
+    /// Bind the node's intake journal context once the remote session's welcome is
+    /// verified. Uniform across every backing: the worker loop journals each
+    /// admitted attempt ACCEPTED through [`Self::intake`], whatever runs it.
+    pub fn bind_remote_intake(&self, intake: crate::node_intake::NodeIntakeContext) {
+        if self.intake.set(intake).is_err() {
+            tracing::warn!(
+                "capsule route: the node intake journal was already bound; keeping the first \
+                 binding"
+            );
+        }
+    }
+
+    /// The bound node intake journal context, `None` on a co-located worker.
+    #[must_use]
+    pub fn intake(&self) -> Option<&crate::node_intake::NodeIntakeContext> {
+        self.intake.get()
+    }
+
+    /// Bind the node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4) onto the
+    /// admitted route's stage driver. A stand-in starts no process, so it holds none.
+    pub fn bind_remote_lease(&self, rx: tokio::sync::watch::Receiver<u64>) {
+        match &self.backing {
+            Backing::Oci(oci) => oci.driver.bind_lease_deadlines(rx),
+            Backing::Firecracker(fc) => fc.driver.bind_lease_deadlines(rx),
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(_) => {}
         }
@@ -560,8 +597,14 @@ impl CapsuleRoute {
         progress: Option<&crate::capsule_progress::CapsuleProgress>,
     ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
         match &self.backing {
-            Backing::Oci(oci) => oci.execute(frame, started, cancel, progress).await,
-            Backing::Firecracker(fc) => fc.execute(frame, started, cancel, progress).await,
+            Backing::Oci(oci) => {
+                oci.execute(frame, started, cancel, progress, self.intake())
+                    .await
+            }
+            Backing::Firecracker(fc) => {
+                fc.execute(frame, started, cancel, progress, self.intake())
+                    .await
+            }
             #[cfg(any(test, feature = "test-support"))]
             Backing::StandIn(stand_in) => stand_in.execute(frame, cancel, progress).await,
         }
@@ -575,6 +618,7 @@ impl FirecrackerBacking {
         started: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
         progress: Option<&crate::capsule_progress::CapsuleProgress>,
+        intake: Option<&crate::node_intake::NodeIntakeContext>,
     ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
         match &self.planes {
             PlaneBacking::Local { planes, store } => {
@@ -589,6 +633,7 @@ impl FirecrackerBacking {
                         sink: &sink,
                         adapters: &self.adapters,
                         credentials: &self.credentials,
+                        intake,
                     },
                     frame,
                     started,
@@ -608,6 +653,7 @@ impl FirecrackerBacking {
                         sink: remote.as_ref(),
                         adapters: &self.adapters,
                         credentials: &self.credentials,
+                        intake,
                     },
                     frame,
                     started,
@@ -627,6 +673,7 @@ impl OciBacking {
         started: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
         progress: Option<&crate::capsule_progress::CapsuleProgress>,
+        intake: Option<&crate::node_intake::NodeIntakeContext>,
     ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
         match &self.planes {
             PlaneBacking::Local { planes, store } => {
@@ -641,6 +688,7 @@ impl OciBacking {
                         sink: &sink,
                         adapters: &self.adapters,
                         credentials: &self.credentials,
+                        intake,
                     },
                     frame,
                     started,
@@ -660,6 +708,7 @@ impl OciBacking {
                         sink: remote.as_ref(),
                         adapters: &self.adapters,
                         credentials: &self.credentials,
+                        intake,
                     },
                     frame,
                     started,

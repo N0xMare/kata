@@ -20,7 +20,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use kata_firecracker_protocol::{
     FIRECRACKER_PROTOCOL_VERSION, FirecrackerMeasuredBasis, FirecrackerVmPlan, PinnedArtifact,
@@ -187,7 +188,45 @@ pub struct FirecrackerStageOutcome {
 /// `VmProviderHello` has already been verified against host measurement.
 pub struct FirecrackerProviderHandle {
     child: Child,
+    /// The provider's stdin, detached from `child` and SHARED with the
+    /// [`FirecrackerLeaseWriter`]s this handle hands out, so a `LeaseUntil`
+    /// renewal lands while a blocking `wait_completed` owns the handle. `None`
+    /// once closed — the provider reads that EOF as its cancel.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     basis: FirecrackerMeasuredBasis,
+}
+
+/// Writes `VmSupervisorFrame::LeaseUntil` renewals to one provider's stdin
+/// (ADR 0003 §4), independently of the handle that owns the provider.
+#[derive(Clone, Debug)]
+pub struct FirecrackerLeaseWriter {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+}
+
+impl FirecrackerLeaseWriter {
+    /// Write and flush one `LeaseUntil` frame. BLOCKING: call it from the blocking
+    /// pool.
+    ///
+    /// # Errors
+    ///
+    /// The provider's stdin is already closed, or the write failed.
+    pub fn send_lease_until(&self, lease_until_boottime_ns: u64) -> KataResult<()> {
+        let mut guard = self.stdin.lock().map_err(|_| {
+            KataError::Internal("firecracker provider stdin lock poisoned".to_owned())
+        })?;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            KataError::Protocol(
+                "firecracker provider stdin is already closed; cannot send LeaseUntil".to_owned(),
+            )
+        })?;
+        write_frame(
+            stdin,
+            &VmSupervisorFrame::LeaseUntil {
+                lease_until_boottime_ns,
+            },
+        )
+        .map_err(|e| KataError::Internal(format!("send LeaseUntil to firecracker provider: {e}")))
+    }
 }
 
 impl FirecrackerProviderHandle {
@@ -238,13 +277,33 @@ impl FirecrackerProviderHandle {
             }
         }
 
-        Ok(Self { child, basis })
+        let stdin = child.stdin.take();
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            basis,
+        })
     }
 
     /// Provider child PID (useful for abrupt `SIGKILL` double-fault proofs).
     #[must_use]
     pub fn provider_pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// A writer for this provider's `LeaseUntil` renewals.
+    #[must_use]
+    pub fn lease_writer(&self) -> FirecrackerLeaseWriter {
+        FirecrackerLeaseWriter {
+            stdin: Arc::clone(&self.stdin),
+        }
+    }
+
+    /// Close the provider's stdin — its EOF, which it reads as cancel.
+    fn close_stdin(&self) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            drop(guard.take());
+        }
     }
 
     /// Send `Assign` and wait until `Accepted { vmm_pid }` arrives, returning
@@ -261,22 +320,27 @@ impl FirecrackerProviderHandle {
                 "FirecrackerVmPlan measured_basis disagrees with certified provider".to_owned(),
             ));
         }
-        let stdin = self
-            .child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| KataError::Internal("provider stdin unavailable".to_owned()))?;
-        write_frame(
-            stdin,
-            &VmSupervisorFrame::Assign {
-                protocol_version: FIRECRACKER_PROTOCOL_VERSION,
-                assignment_id: assignment_id.to_owned(),
-                plan,
-                capture,
-                lease_until_boottime_ns,
-            },
-        )
-        .map_err(|e| KataError::Internal(format!("send Assign to firecracker provider: {e}")))?;
+        {
+            let mut guard = self.stdin.lock().map_err(|_| {
+                KataError::Internal("firecracker provider stdin lock poisoned".to_owned())
+            })?;
+            let stdin = guard
+                .as_mut()
+                .ok_or_else(|| KataError::Internal("provider stdin unavailable".to_owned()))?;
+            write_frame(
+                stdin,
+                &VmSupervisorFrame::Assign {
+                    protocol_version: FIRECRACKER_PROTOCOL_VERSION,
+                    assignment_id: assignment_id.to_owned(),
+                    plan,
+                    capture,
+                    lease_until_boottime_ns,
+                },
+            )
+            .map_err(|e| {
+                KataError::Internal(format!("send Assign to firecracker provider: {e}"))
+            })?;
+        }
 
         let stdout = self
             .child
@@ -314,7 +378,7 @@ impl FirecrackerProviderHandle {
         let frame: VmProviderFrame = read_frame(stdout).map_err(|e| {
             KataError::Internal(format!("read Completed from firecracker provider: {e}"))
         })?;
-        drop(self.child.stdin.take());
+        self.close_stdin();
         let _ = self.child.wait();
 
         match frame {
@@ -348,6 +412,7 @@ impl FirecrackerProviderHandle {
 
     /// Immediately SIGKILL the provider child (used by abrupt double-fault proofs).
     pub fn kill_provider_now(&mut self) {
+        self.close_stdin();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -355,6 +420,7 @@ impl FirecrackerProviderHandle {
 
 impl Drop for FirecrackerProviderHandle {
     fn drop(&mut self) {
+        self.close_stdin();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -459,5 +525,44 @@ mod tests {
         std::fs::write(&fake, b"not-a-char-device").unwrap();
         let err = probe_kvm_device(&fake).unwrap_err().to_string();
         assert!(err.contains("firecracker_kvm_unavailable"), "{err}");
+    }
+
+    #[test]
+    fn firecracker_lease_writer_encodes_lease_until_frame_and_fails_after_close() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("fc-stdin.rec");
+        let mut child = Command::new("sh")
+            .args(["-c", &format!("cat > \"{}\"", rec.display())])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat recorder");
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let writer = FirecrackerLeaseWriter {
+            stdin: Arc::clone(&stdin),
+        };
+        writer
+            .send_lease_until(12_345_678_900)
+            .expect("send LeaseUntil");
+        drop(stdin.lock().unwrap().take());
+        let status = child.wait().expect("wait recorder");
+        assert!(status.success(), "{status}");
+
+        let bytes = std::fs::read(&rec).expect("read recorded stdin");
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let frame: VmSupervisorFrame = read_frame(&mut cursor).expect("decode VmSupervisorFrame");
+        assert!(matches!(
+            frame,
+            VmSupervisorFrame::LeaseUntil {
+                lease_until_boottime_ns: 12_345_678_900
+            }
+        ));
+        assert!(
+            writer.send_lease_until(99_999).is_err(),
+            "writing after stdin close must error"
+        );
     }
 }

@@ -482,6 +482,7 @@ impl Rig {
             source: &BytesForbidden,
             probe: &RealStore,
             execution_id: ulid::Ulid::new(),
+            intake: None,
         };
         let capsule = InteractiveCapsule::launch(&self.driver, tag, &request)
             .await

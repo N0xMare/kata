@@ -485,6 +485,28 @@ async fn admit(
     let started = std::time::Instant::now();
     // The slot is OCCUPIED from here for the whole capsule attempt.
     let stage_guard = ActiveStageGuard::occupy(active_stages);
+    // THE NODE INTAKE JOURNAL (ADR 0003 §4), BEFORE the start checkpoint: once the
+    // main can fold this attempt `running`, a crash of this node incarnation must be
+    // able to report it in its next `NodeHello`. Fail-closed — an attempt the journal
+    // could not record is refused here, before anything was started, so nothing ran.
+    if let Some(intake) = capsule_route.intake()
+        && let Err(error) = intake
+            .record_accepted(attempt_id, capsule.lease_epoch)
+            .await
+    {
+        drop(stage_guard);
+        warn!(%attempt_id, %error, "refusing a capsule the node intake journal could not record");
+        return send_not_performed(
+            transport,
+            attempt_id,
+            format!("node intake journal refused the attempt before launch: {error}"),
+            fence,
+        )
+        .await
+        .inspect_err(|send_err| {
+            error!(%attempt_id, "failed to send the intake-journal refusal: {send_err}");
+        });
+    }
     // THE START CHECKPOINT, the sequence-0 marker: the main folds it through the
     // occurrence binding as `running` with `started_at_ms`, the anchor its capsule
     // wall-time sweep measures from — so an attempt queued behind this worker's busy
@@ -784,6 +806,11 @@ mod tests {
         gates: StdMutex<HashMap<Ulid, Gate>>,
         panic_on: StdMutex<std::collections::HashSet<Ulid>>,
         events: mpsc::UnboundedSender<Event>,
+        /// When set, the node intake journal file each execution reads its own
+        /// attempt's row out of, through a SECOND, read-only SQLite connection.
+        journal: Option<std::path::PathBuf>,
+        /// What that read saw, per attempt: `(phase, lease_epoch, incarnation)`.
+        journal_seen: StdMutex<HashMap<Ulid, Option<IntakeRow>>>,
     }
 
     impl Scripted {
@@ -814,6 +841,12 @@ mod tests {
             _progress: Option<&crate::capsule_progress::CapsuleProgress>,
         ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
             let attempt = frame.attempt_id;
+            if let Some(path) = &self.journal {
+                self.journal_seen
+                    .lock()
+                    .expect("journal_seen")
+                    .insert(attempt, read_intake_row(path, attempt));
+            }
             let now_running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now_running, Ordering::SeqCst);
             self.executed.lock().expect("executed").push(attempt);
@@ -883,6 +916,17 @@ mod tests {
                 Option<Arc<kata_core::IdempotencyStore>>,
             ),
         ) -> Self {
+            Self::start_with_intake(slots, recovery_binding, None)
+        }
+
+        fn start_with_intake(
+            slots: u32,
+            recovery_binding: (
+                Option<kata_types::identity::WorkerEffectDomain>,
+                Option<Arc<kata_core::IdempotencyStore>>,
+            ),
+            intake: Option<(std::path::PathBuf, crate::node_intake::NodeIntakeContext)>,
+        ) -> Self {
             let (main, worker_side) = InProcessTransport::pair(16);
             let (events_tx, events) = mpsc::unbounded_channel();
             let script = Arc::new(Scripted {
@@ -893,10 +937,15 @@ mod tests {
                 gates: StdMutex::new(HashMap::new()),
                 panic_on: StdMutex::new(std::collections::HashSet::new()),
                 events: events_tx,
+                journal: intake.as_ref().map(|(path, _)| path.clone()),
+                journal_seen: StdMutex::new(HashMap::new()),
             });
             let route = Arc::new(CapsuleRoute::stand_in_for_test(
                 Arc::clone(&script) as Arc<dyn StandInExecution>
             ));
+            if let Some((_, context)) = intake {
+                route.bind_remote_intake(context);
+            }
             let worker = tokio::spawn(worker_loop(
                 Arc::new(worker_side),
                 route,
@@ -1031,6 +1080,203 @@ mod tests {
                 .expect("worker loop panicked")
                 .expect("worker loop errored");
         }
+    }
+
+    /// `(phase, lease_epoch, incarnation)` of one intake journal row.
+    type IntakeRow = (String, i64, i64);
+
+    /// One attempt's intake row, read through a SECOND, read-only connection to the
+    /// journal file — never through the journal the loop writes with.
+    fn read_intake_row(path: &std::path::Path, attempt: Ulid) -> Option<IntakeRow> {
+        use rusqlite::OptionalExtension as _;
+        let observer = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open the intake journal read-only");
+        observer
+            .query_row(
+                "SELECT phase, lease_epoch, incarnation FROM intake_entries WHERE attempt_id = ?1",
+                [attempt.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .expect("read the intake row")
+    }
+
+    #[tokio::test]
+    async fn multi_slot_intake_journal_records_accepted_before_start_checkpoint_for_all_slots() {
+        const INCARNATION: u64 = 11;
+        const GENERATION: u64 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intake_journal.db");
+        let journal = Arc::new(kata_node_session::NodeIntakeJournal::open(&path).unwrap());
+        let context = crate::node_intake::NodeIntakeContext::new(
+            Arc::clone(&journal),
+            INCARNATION,
+            GENERATION,
+        );
+        let mut rig = Rig::start_with_intake(2, (None, None), Some((path.clone(), context)));
+
+        // TWO SLOTS AT ONCE: both attempts run concurrently (a two-party rendezvous
+        // inside execution), and each saw its own ACCEPTED row while running.
+        let [a, b] = [Rig::capsule(None), Rig::capsule(None)];
+        let barrier = Arc::new(Barrier::new(2));
+        let release_a = rig.script.gate(a.attempt_id, Some(Arc::clone(&barrier)));
+        let release_b = rig.script.gate(b.attempt_id, Some(barrier));
+        rig.dispatch(&a).await;
+        rig.dispatch(&b).await;
+        // Each start checkpoint is preceded by its ACCEPTED row: read when the
+        // checkpoint arrives, off the file.
+        let mut checkpointed = Vec::new();
+        while checkpointed.len() < 2 {
+            if let WorkerMessage::Checkpoint(checkpoint) = rig.next_message().await {
+                let row = read_intake_row(&path, checkpoint.assignment_id);
+                assert!(
+                    row.is_some(),
+                    "{} checkpointed before its intake row was journaled",
+                    checkpoint.assignment_id
+                );
+                checkpointed.push(checkpoint.assignment_id);
+            }
+        }
+        rig.await_started(&[a.attempt_id, b.attempt_id]).await;
+        assert_eq!(rig.script.peak.load(Ordering::SeqCst), 2);
+        {
+            let seen = rig.script.journal_seen.lock().unwrap();
+            for attempt in [a.attempt_id, b.attempt_id] {
+                assert_eq!(
+                    seen.get(&attempt),
+                    Some(&Some((
+                        "accepted".to_owned(),
+                        LEASE_EPOCH,
+                        i64::try_from(INCARNATION).unwrap()
+                    ))),
+                    "attempt {attempt} ran without its ACCEPTED intake row"
+                );
+            }
+        }
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        let mut completed = 0;
+        while completed < 2 {
+            if completed_id(&rig.next_message().await).is_some() {
+                completed += 1;
+            }
+        }
+        // A completion mid-incarnation deletes nothing: a crash after it must still
+        // be able to report the attempt.
+        for attempt in [a.attempt_id, b.attempt_id] {
+            assert!(
+                read_intake_row(&path, attempt).is_some(),
+                "{attempt} was pruned"
+            );
+        }
+
+        // REFUSALS BEFORE THE JOURNAL write nothing: an expired start deadline ...
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let expired = Rig::capsule(Some(kata_types::time::now_ms().saturating_sub(10)));
+        rig.dispatch(&expired).await;
+        let message = rig.next_message().await;
+        assert_eq!(
+            failed(&message),
+            Some((
+                expired.attempt_id,
+                DeliveryFailureProvenance::ProvenNotPerformed
+            )),
+            "{message:?}"
+        );
+        assert_eq!(read_intake_row(&path, expired.attempt_id), None);
+
+        // ... and a Stop that arrived while the attempt was queued.
+        let blocker_a = Rig::capsule(None);
+        let blocker_b = Rig::capsule(None);
+        let release_blocker_a = rig.script.gate(blocker_a.attempt_id, None);
+        let release_blocker_b = rig.script.gate(blocker_b.attempt_id, None);
+        let stopped = Rig::capsule(None);
+        for capsule in [&blocker_a, &blocker_b, &stopped] {
+            rig.dispatch(capsule).await;
+        }
+        rig.await_started(&[blocker_a.attempt_id, blocker_b.attempt_id])
+            .await;
+        rig.send_control(Rig::stop(
+            stopped.attempt_id,
+            WORKER,
+            "stopped while queued",
+        ))
+        .await;
+        rig.control_barrier().await;
+        release_blocker_a.send(()).unwrap();
+        let mut blockers_done = 0;
+        loop {
+            let message = rig.next_message().await;
+            if completed_id(&message).is_some() {
+                blockers_done += 1;
+            }
+            if let Some((id, verdict)) = failed(&message) {
+                assert_eq!(id, stopped.attempt_id);
+                assert_eq!(verdict, DeliveryFailureProvenance::ProvenNotPerformed);
+                break;
+            }
+        }
+        assert_eq!(read_intake_row(&path, stopped.attempt_id), None);
+        release_blocker_b.send(()).unwrap();
+        while blockers_done < 2 {
+            if completed_id(&rig.next_message().await).is_some() {
+                blockers_done += 1;
+            }
+        }
+
+        // FAIL-CLOSED: a negative lease epoch the journal cannot record ...
+        let mut negative = Rig::capsule(None);
+        negative.lease_epoch = -1;
+        rig.dispatch(&negative).await;
+        let message = rig.next_message().await;
+        assert_eq!(
+            failed(&message),
+            Some((
+                negative.attempt_id,
+                DeliveryFailureProvenance::ProvenNotPerformed
+            )),
+            "{message:?}"
+        );
+        assert_eq!(read_intake_row(&path, negative.attempt_id), None);
+
+        // ... and a journal that refuses to regress a STARTED entry to ACCEPTED.
+        let regressed = Rig::capsule(None);
+        let attempt_str = regressed.attempt_id.to_string();
+        let epoch = u64::try_from(LEASE_EPOCH).unwrap();
+        journal
+            .record_accepted(&attempt_str, INCARNATION, GENERATION, epoch, 1)
+            .unwrap();
+        journal
+            .record_started(&attempt_str, INCARNATION, GENERATION, epoch, 2)
+            .unwrap();
+        rig.dispatch(&regressed).await;
+        let message = rig.next_message().await;
+        assert_eq!(
+            failed(&message),
+            Some((
+                regressed.attempt_id,
+                DeliveryFailureProvenance::ProvenNotPerformed
+            )),
+            "{message:?}"
+        );
+        assert_eq!(
+            read_intake_row(&path, regressed.attempt_id).map(|row| row.0),
+            Some("started".to_owned())
+        );
+
+        let executed = rig.script.executed();
+        for refused in [
+            expired.attempt_id,
+            stopped.attempt_id,
+            negative.attempt_id,
+            regressed.attempt_id,
+        ] {
+            assert!(!executed.contains(&refused), "{refused} ran");
+        }
+        rig.finish().await;
     }
 
     fn completed_id(message: &WorkerMessage) -> Option<Ulid> {

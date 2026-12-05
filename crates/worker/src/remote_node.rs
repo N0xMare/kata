@@ -255,12 +255,16 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
 
     let node_signing_key = load_or_create_node_key(&cfg.node_key_file)?;
     let (generation, incarnation) = next_durable_incarnation(&cfg.state_dir)?;
-    let intake_journal = NodeIntakeJournal::open(cfg.state_dir.join("intake_journal.db"))
-        .map_err(|err| anyhow::anyhow!("open node intake journal: {err}"))?;
+    let intake_journal = Arc::new(
+        NodeIntakeJournal::open(cfg.state_dir.join("intake_journal.db"))
+            .map_err(|err| anyhow::anyhow!("open node intake journal: {err}"))?,
+    );
     let prior_intake = intake_journal
         .snapshot()
         .map_err(|err| anyhow::anyhow!("read node intake journal snapshot: {err}"))?;
 
+    let mode = HelloMode::Hello;
+    let is_fresh_hello = matches!(mode, HelloMode::Hello);
     let session_cfg = NodeSessionClientConfig {
         control_ws_url: cfg.control_url.clone(),
         node_signing_key: node_signing_key.clone(),
@@ -274,7 +278,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         subtree_clean: true,
         slots: cfg.slots.max(1),
         prior_intake,
-        mode: HelloMode::Hello,
+        mode,
     };
 
     let client = RemoteNodeClient::connect(session_cfg)
@@ -286,6 +290,26 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         node_incarnation: welcome.incarnation,
         slices: client.gateway_slices(),
     });
+    // ADR 0003 §4, once the welcome is VERIFIED (`connect` refused anything else) and
+    // only for a fresh `Hello`: the welcome settled every prior-incarnation attempt
+    // the `Hello` reported, so their journal entries are spent. From here every
+    // admitted attempt is journaled under THIS incarnation, and every stage driver
+    // forwards the node's renewed `CLOCK_BOOTTIME` lease to its provider.
+    if is_fresh_hello {
+        intake_journal
+            .prune_before(welcome.generation, welcome.incarnation)
+            .map_err(|err| anyhow::anyhow!("prune settled node intake entries: {err}"))?;
+    }
+    capsule_route.bind_remote_intake(crate::node_intake::NodeIntakeContext::new(
+        Arc::clone(&intake_journal),
+        welcome.incarnation,
+        welcome.generation,
+    ));
+    capsule_route.bind_remote_lease(client.subscribe_lease_deadlines());
+    info!(
+        initial_lease_deadline_ns = client.current_lease_deadline_ns(),
+        "node lease deadlines bound to the capsule route"
+    );
     eprintln!(
         "KATA_WORKER_CONNECTED={}:{}",
         welcome.node_id, welcome.node_name

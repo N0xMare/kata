@@ -381,6 +381,7 @@ impl Rig {
             source: &source,
             probe: &probe,
             execution_id: ulid::Ulid::new(),
+            intake: None,
         };
         match self.driver.drive(&tag, &request).await {
             Ok(output) => {

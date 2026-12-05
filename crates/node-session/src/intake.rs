@@ -356,14 +356,30 @@ impl NodeIntakeJournal {
         Ok(out)
     }
 
-    /// Drop entries older than `keep_generation` when a node starts a fresh generation.
-    pub fn prune_older_generations(&self, keep_generation: u64) -> Result<(), SessionError> {
+    /// Drop every entry a VERIFIED `ControlWelcome` has settled: those of an older
+    /// generation, and those of an older incarnation within `keep_generation`.
+    ///
+    /// Called only after a `HelloMode::Hello` handshake verified the control plane's
+    /// signed welcome — that welcome settled every prior-incarnation attempt the
+    /// `Hello` reported, so their entries are spent. Never after `Resume` (the same
+    /// incarnation's entries are still live) and never on an attempt's completion
+    /// mid-incarnation (a crash after it must still report the entry). Entries of the
+    /// current incarnation, and of any newer one, are preserved.
+    pub fn prune_before(
+        &self,
+        keep_generation: u64,
+        keep_incarnation: u64,
+    ) -> Result<(), SessionError> {
         let conn = self.conn.lock();
         conn.execute(
-            "DELETE FROM intake_entries WHERE generation < ?1",
-            params![i64::try_from(keep_generation).unwrap_or(i64::MAX)],
+            "DELETE FROM intake_entries
+             WHERE generation < ?1 OR (generation = ?1 AND incarnation < ?2)",
+            params![
+                i64::try_from(keep_generation).unwrap_or(i64::MAX),
+                i64::try_from(keep_incarnation).unwrap_or(i64::MAX),
+            ],
         )
-        .map_err(|err| SessionError::Storage(format!("prune intake generations: {err}")))?;
+        .map_err(|err| SessionError::Storage(format!("prune settled intake entries: {err}")))?;
         Ok(())
     }
 }
@@ -371,6 +387,58 @@ impl NodeIntakeJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_before_drops_prior_incarnations_and_preserves_current_and_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intake.db");
+        let journal = NodeIntakeJournal::open(&path).unwrap();
+        // (attempt, generation, incarnation)
+        let rows = [
+            ("old-gen", 1, 9),
+            ("prior-inc", 2, 3),
+            ("prior-inc-started", 2, 4),
+            ("current", 2, 5),
+            ("newer-inc", 2, 6),
+            ("newer-gen", 3, 1),
+        ];
+        for (attempt, generation, incarnation) in rows {
+            journal
+                .record_accepted(attempt, incarnation, generation, 7, 100)
+                .unwrap();
+        }
+        journal
+            .record_started("prior-inc-started", 4, 2, 7, 101)
+            .unwrap();
+
+        journal.prune_before(2, 5).unwrap();
+
+        // External observer: a second, read-only connection to the same file.
+        let observer = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let mut stmt = observer
+            .prepare(
+                "SELECT attempt_id, generation, incarnation FROM intake_entries
+                 ORDER BY attempt_id ASC",
+            )
+            .unwrap();
+        let left: Vec<(String, i64, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            left,
+            vec![
+                ("current".to_owned(), 2, 5),
+                ("newer-gen".to_owned(), 3, 1),
+                ("newer-inc".to_owned(), 2, 6),
+            ]
+        );
+    }
 
     #[test]
     fn intake_journal_enforces_accepted_before_started_and_persists_across_reopen() {

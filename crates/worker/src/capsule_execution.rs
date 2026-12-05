@@ -106,6 +106,10 @@ pub struct CapsuleExecution<'a> {
     /// dispatch stays generic over, so a kind gaining its capsule tier needs no
     /// worker plumbing: it gains an adapter in the registry.
     pub adapters: &'a dyn kata_agent::adapter::capsule_registry::AgentAdapterRegistry,
+    /// The node's intake journal on a remote node (ADR 0003 §4): each attempt's
+    /// entry is marked STARTED by its stage driver right before the assignment.
+    /// `None` on a co-located worker, which keeps no intake journal.
+    pub intake: Option<&'a crate::node_intake::NodeIntakeContext>,
 }
 
 /// RESOLVE, DRIVE, PUBLISH, REPORT — the whole of one capsule attempt on this worker.
@@ -171,6 +175,13 @@ async fn execute_resolved_capsule(
     cancel: tokio::sync::oneshot::Receiver<String>,
     progress: Option<&crate::capsule_progress::CapsuleProgress>,
 ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
+    // THE ATTEMPT'S INTAKE ENTRY, resolved before anything is driven: a lease epoch
+    // the journal cannot record is refused here, where nothing has run.
+    let attempt_intake = execution
+        .intake
+        .map(|intake| intake.for_attempt(frame.attempt_id, frame.lease_epoch))
+        .transpose()
+        .map_err(CapsuleAttemptRefusal::before_the_container)?;
     // THE CAPSULE'S OWN SHAPE — an `Agent` process routes to `agent_turn`'s
     // composition; every other shape runs the shell arm's RESOLVE / DRIVE /
     // PUBLISH below, with `Egress` reading its own arm inside the drive.
@@ -194,6 +205,7 @@ async fn execute_resolved_capsule(
             source: execution.source,
             probe: execution.probe,
             execution_id: frame.execution_id,
+            intake: attempt_intake,
         };
         return crate::agent_turn::execute_agent_turn(
             execution,
@@ -264,6 +276,7 @@ async fn execute_resolved_capsule(
                 source: execution.source,
                 probe: execution.probe,
                 execution_id: frame.execution_id,
+                intake: attempt_intake,
             },
             // THE PREPARE BUDGET runs from `started`, the anchor the worker loop took
             // before it sent the start checkpoint the main measures from.

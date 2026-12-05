@@ -2281,6 +2281,7 @@ async fn the_prepare_budget_is_checked_again_after_the_provider_handshake_body()
                 source: &BytesForbidden,
                 probe: &ClosurePresent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
             std::time::Instant::now() + Duration::from_millis(1_500),
             cancel,
@@ -3187,6 +3188,7 @@ async fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loo
                         source: &BytesForbidden,
                         probe: &RealStore,
                         execution_id: frame.execution_id,
+                        intake: None,
                     },
                     std::time::Instant::now() + Duration::from_secs(60),
                     cancel,
@@ -3428,4 +3430,410 @@ fn kata_cgroup_residue(root: &Path) -> Vec<String> {
     }
     found.sort_unstable();
     found
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0003 §4: the node's CLOCK_BOOTTIME lease and intake journal, live
+// ---------------------------------------------------------------------------
+
+/// **A remote node's lease keeps a live container alive past its INITIAL deadline
+/// while renewals arrive, kills it when they stop, and its intake journal settles
+/// across a restart.**
+///
+/// * **Arm A — renewal.** The lease starts at `D0 = now + 3 s` and a renewal_task
+///   advances it every 500 ms. A container that sleeps 6 s — far past `D0` —
+///   completes with exit 0, read off its own spooled stdout; the journal row, read
+///   through a second read-only connection, is STARTED.
+/// * **Arm B — partition.** A fresh lease of `now + 3 s` that is never renewed (the
+///   sender stays alive: a partition, not a closed session). A container that would
+///   sleep 60 s is killed by the PROVIDER at the deadline: the drive returns
+///   `lease_expired_in_flight` (never a partial completion) within 20 s, and no
+///   attempt root and no `kata.provider.*`/`kata.oci.*` cgroup survives.
+/// * **Arm C — settlement.** The journal FILE is reopened as a restarted node would;
+///   its snapshot is what the next `NodeHello` carries — both arms' attempts STARTED
+///   and an accepted-only one — and the ADR's verdict table settles them. A verified
+///   welcome for the next incarnation then prunes every one of them, read off the
+///   file through a second connection.
+///
+/// **Would red if:** the lease pump never forwarded a renewal (Arm A's container is
+/// killed at `D0`), the provider ignored the lease (Arm B runs 60 s), a lease kill
+/// were published as a completion, or `prune_before` kept a settled incarnation.
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki certified, its installed AppArmor profile, a \
+            delegated user scope, the fixture closure's store path realised) AND \
+            instrument-dependent (`cargo build -p kata-provider-youki`). Runs in the \
+            containment lane's `oci-live-smoke` step. Run it with `cargo build -p \
+            kata-provider-youki --bin kata-provider-youki && cargo nextest run -p kata-worker -P \
+            live-smoke -E 'binary(oci_provider_live) and test(remote_lease)' --run-ignored all`."]
+fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_settlement_live() {
+    delegated(
+        "remote_lease_renews_live_container_and_kills_on_partition_with_intake_settlement_live",
+        remote_lease_renews_live_container_and_kills_on_partition_with_intake_settlement_body(),
+    );
+}
+
+async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_settlement_body() {
+    use std::sync::Arc;
+
+    use kata_node_session::{
+        IntakeRecordState, NodeIntakeJournal, SettlementVerdict, boottime_ns, settle_open_attempt,
+    };
+    use kata_types::execution_contract::ArtifactRef;
+    use kata_worker::execution_route::{ExternalProviderAddress, OciRoute};
+    use kata_worker::node_intake::NodeIntakeContext;
+    use kata_worker::oci_driver::{
+        OCI_PROVIDER_NAME, OciDriveRefusal, OciProviderInstallation, OciStageDriver,
+        OciStageRequest,
+    };
+
+    const TEST: &str =
+        "remote_lease_renews_live_container_and_kills_on_partition_with_intake_settlement_live";
+    const LEASE: u64 = 3_000_000_000;
+    const INCARNATION: u64 = 5;
+    const GENERATION: u64 = 2;
+
+    struct EmptyTrees;
+    impl kata_worker::materialize::TreeResolver for EmptyTrees {
+        fn tree_manifest(
+            &self,
+            _artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<kata_types::tree_artifact::TreeManifest> {
+            kata_types::tree_artifact::TreeManifest::new(vec![])
+        }
+
+        fn tree_reference(
+            &self,
+            artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<ArtifactRef> {
+            panic!("the driver looked up the reference for tree artifact {artifact:?}")
+        }
+    }
+    struct BytesForbidden;
+    impl kata_worker::materialize::BlobSource for BytesForbidden {
+        fn read_verified(
+            &self,
+            object: kata_types::primitives::ObjectId,
+            _expected: u64,
+            _maximum: u64,
+        ) -> kata_types::error::KataResult<Vec<u8>> {
+            panic!("every mapped tree is empty; no member's bytes are read ({object:?})")
+        }
+    }
+    struct RealStore;
+    impl kata_worker::materialize::StorePathProbe for RealStore {
+        fn inspect(
+            &self,
+            path: &StorePath,
+        ) -> kata_types::error::KataResult<Option<kata_worker::materialize::StorePathKind>>
+        {
+            Ok(Path::new(path.as_str())
+                .is_dir()
+                .then_some(kata_worker::materialize::StorePathKind::Directory))
+        }
+    }
+    fn sleeper(occurrence: u8, script: &str) -> Capsule {
+        Capsule::new(
+            OccurrenceId(hash(occurrence)),
+            PreparedActionId(hash(2)),
+            EnvironmentId(hash(3)),
+            PlatformRef::new("x86_64-linux", hash(11)).id(),
+            vec![
+                mapping("/work", GuestAccess::ReadWrite, 20),
+                mapping("/out", GuestAccess::ReadWrite, 21),
+                mapping("/tmp", GuestAccess::ReadWrite, 22),
+            ],
+            CapsuleProcess::Command {
+                argv: vec![
+                    smol_str::SmolStr::new(format!("{BUSYBOX}/bin/busybox")),
+                    smol_str::SmolStr::new("sh"),
+                    smol_str::SmolStr::new("-c"),
+                    smol_str::SmolStr::new(script),
+                ],
+            },
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 90_000,
+                output_bytes: 1 << 20,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: 4 * 1024 * 1024,
+                result_entries: 128,
+                work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .expect("the fixture capsule is well formed")
+    }
+    /// Every journal row, read through a SECOND, read-only connection.
+    fn journal_rows(path: &Path) -> Vec<(String, String, i64)> {
+        let observer = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open the intake journal read-only");
+        let mut stmt = observer
+            .prepare(
+                "SELECT attempt_id, phase, incarnation FROM intake_entries ORDER BY attempt_id",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    assert!(
+        Path::new(BUSYBOX).join("bin/busybox").is_file(),
+        "{TEST}: the closure's only store object is not realised at {BUSYBOX}"
+    );
+    let root = tempfile::tempdir().expect("a temporary worker state root");
+    let _unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let binary = workspace_bin("kata-provider-youki");
+    let source = root.path().join("provider-src");
+    std::fs::create_dir_all(&source).expect("the provider source directory");
+    std::fs::copy(
+        &binary,
+        source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
+    )
+    .expect("the provider bytes copy");
+    let store_root = root.path().join("provider-store");
+    let provisioned = kata_worker::ProviderStore::new(&store_root)
+        .provision(OCI_PROVIDER_NAME, &source)
+        .expect("the provider provisions into a by-hash store");
+    let worker_state = root.path().join("worker-state");
+    // One driver per arm: a driver binds ONE node session's lease, once.
+    let driver = |rx: tokio::sync::watch::Receiver<u64>| {
+        let certification = certify_youki(YoukiPin::embedded()).unwrap_or_else(|refusal| {
+            panic!("{TEST}: this host cannot deliver the rootless-OCI prerequisite: {refusal}")
+        });
+        OciStageDriver::new(
+            OciRoute::new(certification),
+            worker_state.clone(),
+            OciProviderInstallation::new(
+                store_root.clone(),
+                ExternalProviderAddress::parse(&provisioned.address.to_string())
+                    .expect("a minted address parses"),
+            ),
+        )
+        .with_lease_deadlines(rx)
+    };
+    let journal_path = root.path().join("intake_journal.db");
+    let journal =
+        Arc::new(NodeIntakeJournal::open(&journal_path).expect("the intake journal opens"));
+    let context = NodeIntakeContext::new(Arc::clone(&journal), INCARNATION, GENERATION);
+
+    // ARM A: renewed past D0.
+    let d0 = boottime_ns() + LEASE;
+    let (renew_tx, renew_rx) = tokio::sync::watch::channel(d0);
+    let renewal_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if renew_tx.send(boottime_ns() + LEASE).is_err() {
+                return;
+            }
+        }
+    });
+    let renewed = ulid::Ulid::new();
+    context
+        .record_accepted(renewed, 1)
+        .await
+        .expect("ACCEPTED is journaled");
+    let renewing_driver = driver(renew_rx);
+    let output = renewing_driver
+        .drive(
+            "remote-lease-renewed",
+            &OciStageRequest {
+                capsule: &sleeper(
+                    0x81,
+                    &format!("{BUSYBOX}/bin/busybox sleep 6; echo renewed"),
+                ),
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(context.for_attempt(renewed, 1).expect("a lease epoch")),
+            },
+        )
+        .await
+        .unwrap_or_else(|refusal| {
+            panic!(
+                "{TEST}: the renewed container was refused ({}): {refusal}",
+                refusal.label()
+            )
+        });
+    let finished_ns = boottime_ns();
+    renewal_task.abort();
+    assert_eq!(output.exit_code, Some(0), "{TEST}: arm A exited non-zero");
+    assert!(
+        finished_ns > d0 + 1_000_000_000,
+        "{TEST}: non-vacuity — the container must outlive its initial lease D0"
+    );
+    let stdout = std::fs::read_to_string(output.attempt_root.join("capture").join("stdout"))
+        .expect("the stdout spool");
+    assert_eq!(
+        stdout.trim(),
+        "renewed",
+        "{TEST}: the container's own stdout"
+    );
+    output.attempt_root.remove(
+        "remote-lease-renewed",
+        "remote lease live cell read its spool",
+    );
+
+    // ARM B: partitioned — the sender lives, no renewal ever comes. Record ACCEPTED
+    // and build the driver BEFORE minting the 5 s deadline so pre-assignment work
+    // under load cannot expire the lease before `youki run`.
+    const PARTITION_LEASE: u64 = 5_000_000_000;
+    let killed = ulid::Ulid::new();
+    context
+        .record_accepted(killed, 1)
+        .await
+        .expect("ACCEPTED is journaled");
+    let (partitioned_tx, partitioned_rx) =
+        tokio::sync::watch::channel(boottime_ns() + 60_000_000_000);
+    let partitioned_driver = driver(partitioned_rx);
+    let _ = partitioned_tx.send(boottime_ns() + PARTITION_LEASE);
+    let began = std::time::Instant::now();
+    let refusal = partitioned_driver
+        .drive(
+            "remote-lease-partitioned",
+            &OciStageRequest {
+                capsule: &sleeper(0x82, &format!("{BUSYBOX}/bin/busybox sleep 60; echo late")),
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(context.for_attempt(killed, 1).expect("a lease epoch")),
+            },
+        )
+        .await
+        .err()
+        .expect("a partitioned lease kills the container");
+    drop(partitioned_tx);
+    assert!(
+        matches!(refusal, OciDriveRefusal::LeaseExpiredInFlight { .. }),
+        "{TEST}: a lease kill is `lease_expired_in_flight`, never a partial completion; got {}: \
+         {refusal}",
+        refusal.label()
+    );
+    assert!(!refusal.rules_out_a_container(), "{TEST}: the stage ran");
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "{TEST}: the provider killed at the 5 s lease, not the 60 s sleep: {:?}",
+        began.elapsed()
+    );
+    let attempts = std::fs::read_dir(worker_state.join("attempts"))
+        .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        attempts.is_empty(),
+        "{TEST}: attempt roots survive: {attempts:?}"
+    );
+    let residue = kata_cgroup_residue(&kata_cgroup_scope());
+    assert!(residue.is_empty(), "{TEST}: cgroup residue: {residue:?}");
+
+    // ARM C: pre-assignment gate + restart. Drive `never_started` through the real
+    // `OciStageDriver::drive` with an already-lapsed lease (refused `lease_expired`
+    // BEFORE `record_started`), and drive an unaccepted attempt with a fresh lease
+    // (refused `intake_refused` BEFORE `Assign`).
+    let never_started = ulid::Ulid::new();
+    context
+        .record_accepted(never_started, 1)
+        .await
+        .expect("ACCEPTED is journaled");
+    let (_lapsed_tx, lapsed_rx) = tokio::sync::watch::channel(1_u64);
+    let lapsed_refusal = driver(lapsed_rx)
+        .drive(
+            "remote-lease-pre-assign-lapsed",
+            &OciStageRequest {
+                capsule: &sleeper(0x83, "echo should-never-run"),
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(
+                    context
+                        .for_attempt(never_started, 1)
+                        .expect("a lease epoch"),
+                ),
+            },
+        )
+        .await
+        .err()
+        .expect("already-lapsed lease must be refused before assignment");
+    assert_eq!(lapsed_refusal.label(), "lease_expired", "{lapsed_refusal}");
+    assert!(lapsed_refusal.rules_out_a_container(), "{lapsed_refusal}");
+
+    let unaccepted = ulid::Ulid::new();
+    let (_fresh_tx, fresh_rx) = tokio::sync::watch::channel(boottime_ns() + 60_000_000_000);
+    let intake_refusal = driver(fresh_rx)
+        .drive(
+            "remote-lease-pre-assign-unaccepted",
+            &OciStageRequest {
+                capsule: &sleeper(0x84, "echo should-never-run"),
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &RealStore,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(context.for_attempt(unaccepted, 1).expect("a lease epoch")),
+            },
+        )
+        .await
+        .err()
+        .expect("unaccepted attempt must be refused before assignment");
+    assert_eq!(intake_refusal.label(), "intake_refused", "{intake_refusal}");
+    assert!(intake_refusal.rules_out_a_container(), "{intake_refusal}");
+
+    drop(context);
+    drop(journal);
+    let reopened = NodeIntakeJournal::open(&journal_path).expect("the journal reopens");
+    let hello = reopened.snapshot().expect("the NodeHello snapshot");
+    let phase_of = |attempt: ulid::Ulid| {
+        hello
+            .iter()
+            .find(|entry| entry.attempt_id == attempt.to_string())
+            .unwrap_or_else(|| panic!("{TEST}: {attempt} is missing from the NodeHello"))
+    };
+    for started in [renewed, killed] {
+        let entry = phase_of(started);
+        assert!(matches!(
+            entry.state,
+            IntakeRecordState::Started { lease_epoch: 1 }
+        ));
+        assert_eq!(
+            settle_open_attempt(Some(entry), false, false, true),
+            SettlementVerdict::ProvenAmbiguous
+        );
+    }
+    let entry = phase_of(never_started);
+    assert!(matches!(
+        entry.state,
+        IntakeRecordState::Accepted { lease_epoch: 1 }
+    ));
+    assert_eq!(
+        settle_open_attempt(Some(entry), false, false, true),
+        SettlementVerdict::ProvenNotPerformed
+    );
+    assert_eq!(journal_rows(&journal_path).len(), 3);
+    // The verified welcome for the NEXT incarnation settles all three.
+    reopened
+        .prune_before(GENERATION, INCARNATION + 1)
+        .expect("the settled entries prune");
+    let left = journal_rows(&journal_path);
+    assert!(left.is_empty(), "{TEST}: settled entries survive: {left:?}");
+    println!(
+        "REMOTE-LEASE-OCI renewed-past-d0=1 partition-kill={} attempt-roots=0 cgroup-residue=0 \
+         settled=3",
+        refusal.label()
+    );
 }

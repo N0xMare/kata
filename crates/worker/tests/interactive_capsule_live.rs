@@ -510,6 +510,7 @@ async fn an_interactive_capsule_body(state_file: StateFileAtSignal) {
         source: &source,
         probe: &probe,
         execution_id: ulid::Ulid::new(),
+        intake: None,
     };
 
     // `vendor-live`: the tag the verbatim `youki kill` reports
@@ -830,4 +831,169 @@ fn fixture_basis() -> kata_provider_protocol::OciMeasuredBasis {
         functional_probe_id: "kata-frame-ordering-fixture".to_owned(),
         residue_denied: false,
     }
+}
+
+/// **An interactive agent turn outlives its INITIAL lease while the node renews it,
+/// and is killed by the provider once renewals stop.**
+///
+/// The lease starts at `D0 = now + 3 s` and a renewer advances it every 500 ms. Six
+/// seconds in — past `D0` — the init still answers a prompt on its live stdio:
+/// the supervisor's lease pump forwarded every renewal while the capsule's mutex
+/// was held. The renewer then stops (its sender stays alive: a partition), and the
+/// provider kills the container at the last deadline it read: `wait` returns no
+/// exit status of the init's own within 20 s, the teardown is confirmed, and the
+/// runtime's own `list` no longer names the container.
+///
+/// **Would red if:** `launch` assigned without binding the lease (the provider kills
+/// at the 20 s default or never), the pump never forwarded a renewal (the prompt at
+/// 6 s finds a dead init), or the provider ignored the lease (`wait` times out).
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its INSTALLED AppArmor profile, a delegated user \
+            scope, the fixture closure's store path realised) AND instrument-dependent \
+            (`cargo build -p kata-provider-youki`). Runs in the containment lane's \
+            `oci-live-smoke` step. Run it with `cargo build -p kata-provider-youki --bin \
+            kata-provider-youki && cargo nextest run -p kata-worker -P live-smoke -E \
+            'binary(interactive_capsule_live) and test(boottime_lease)' --run-ignored all`."]
+fn boottime_lease_renews_and_expires_interactive_capsule_live() {
+    delegated(
+        "boottime_lease_renews_and_expires_interactive_capsule_live",
+        boottime_lease_body(),
+    );
+}
+
+async fn boottime_lease_body() {
+    use kata_node_session::boottime_ns;
+    const LEASE: u64 = 3_000_000_000;
+
+    assert!(
+        Path::new(BUSYBOX).join("bin/busybox").is_file(),
+        "the closure's only store object is not realised at {BUSYBOX}"
+    );
+    let certification = certify_youki(YoukiPin::embedded()).unwrap_or_else(|refusal| {
+        panic!("this host cannot deliver the rootless-OCI prerequisite: {refusal}")
+    });
+    let root = tempfile::tempdir().expect("a temporary worker state root");
+    let _unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let d0 = boottime_ns() + LEASE;
+    let (lease_tx, lease_rx) = tokio::sync::watch::channel(d0);
+    let driver = OciStageDriver::new(
+        OciRoute::new(certification),
+        root.path().join("worker-state"),
+        install_provider(root.path()),
+    )
+    .with_lease_deadlines(lease_rx);
+    let lease_tx = std::sync::Arc::new(lease_tx);
+    let renewing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let renewer = {
+        let lease_tx = std::sync::Arc::clone(&lease_tx);
+        let renewing = std::sync::Arc::clone(&renewing);
+        tokio::spawn(async move {
+            while renewing.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if renewing.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = lease_tx.send(boottime_ns() + LEASE);
+                }
+            }
+        })
+    };
+
+    let journal_path = root.path().join("intake_journal.db");
+    let journal = std::sync::Arc::new(
+        kata_node_session::NodeIntakeJournal::open(&journal_path).expect("journal opens"),
+    );
+    let intake_ctx = kata_worker::node_intake::NodeIntakeContext::new(journal, 3, 1);
+    let attempt_id = ulid::Ulid::new();
+    intake_ctx
+        .record_accepted(attempt_id, 1)
+        .await
+        .expect("ACCEPTED journaled");
+
+    let environment = environment();
+    let capsule = capsule(vec![
+        smol_str::SmolStr::new(format!("{BUSYBOX}/bin/busybox")),
+        smol_str::SmolStr::new("sh"),
+        smol_str::SmolStr::new("-c"),
+        smol_str::SmolStr::new("while read line; do echo \"got:$line\"; done"),
+    ]);
+    let request = OciStageRequest {
+        capsule: &capsule,
+        environment: &environment,
+        network: NetPolicy::Offline,
+        trees: &EmptyTrees,
+        source: &BytesForbidden,
+        probe: &RealStore,
+        execution_id: ulid::Ulid::new(),
+        intake: Some(intake_ctx.for_attempt(attempt_id, 1).expect("lease epoch")),
+    };
+    let launched = InteractiveCapsule::launch(&driver, "lease-live", &request)
+        .await
+        .unwrap_or_else(|refusal| panic!("the interactive container did not start: {refusal}"));
+    // Verify via a second read-only SQLite connection that InteractiveCapsule::launch
+    // journaled STARTED before assigning the container.
+    {
+        let observer = rusqlite::Connection::open_with_flags(
+            &journal_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open intake journal read-only");
+        let phase: String = observer
+            .query_row(
+                "SELECT phase FROM intake_entries WHERE attempt_id = ?1",
+                [attempt_id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("interactive attempt intake row exists");
+        assert_eq!(
+            phase, "started",
+            "InteractiveCapsule::launch must transition ACCEPTED -> STARTED"
+        );
+    }
+    let state = launched.runtime_state().to_path_buf();
+    let container = launched.container_id().to_owned();
+    let (mut process, placement) =
+        kata_worker::interactive_capsule::InteractivePlacement::into_halves(Box::new(launched));
+    let mut stdin = process.take_stdin().expect("the init's stdin");
+    let mut lines =
+        tokio::io::BufReader::new(process.take_stdout().expect("the init's stdout")).lines();
+
+    // PAST D0, still alive.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        boottime_ns() > d0,
+        "non-vacuity: the prompt is sent past D0"
+    );
+    stdin
+        .write_all(b"past-d0\n")
+        .await
+        .expect("the prompt is written");
+    stdin.flush().await.expect("the prompt is flushed");
+    let answer = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("the init answered past its initial lease")
+        .expect("UTF-8 lines")
+        .expect("the init answered before EOF");
+    assert_eq!(answer, "got:past-d0");
+
+    // PARTITION: renewals stop, the sender lives on.
+    renewing.store(false, std::sync::atomic::Ordering::SeqCst);
+    renewer.await.expect("the renewer stops");
+    let began = std::time::Instant::now();
+    let status = tokio::time::timeout(Duration::from_secs(20), process.wait())
+        .await
+        .expect("the provider killed the container at its last lease deadline")
+        .expect("the terminal frame decodes");
+    assert!(
+        status.code().is_none(),
+        "a lease kill reports no exit status of the init's own; got {status} after {:?}",
+        began.elapsed()
+    );
+    let teardown = kata_worker::interactive_capsule::InteractiveTeardown::teardown(placement).await;
+    assert!(teardown.is_confirmed(), "{teardown:?}");
+    let listed = youki_list(&state);
+    assert!(
+        !listed.contains(&container),
+        "container `{container}` is still registered after the lease kill:\n{listed}"
+    );
+    drop(lease_tx);
+    println!("BOOTTIME-LEASE-INTERACTIVE renewed-past-d0=1 partition-kill=1");
 }

@@ -260,6 +260,7 @@ async fn an_absent_closure_entry_refuses_before_any_provider_spawn() {
                 source: &BytesForbidden,
                 probe: &EverythingAbsent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
         )
         .await
@@ -454,6 +455,7 @@ async fn a_refusal_after_materialization_removes_the_attempt_root() {
                 source: &source,
                 probe: &EverythingPresent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
         )
         .await
@@ -530,6 +532,7 @@ async fn a_root_holding_a_previous_drives_files_is_refused_untouched_and_ambiguo
                 source: &BytesForbidden,
                 probe: &EverythingAbsent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
         )
         .await
@@ -638,6 +641,7 @@ async fn an_elapsed_prepare_budget_refuses_before_the_provider_is_launched() {
                 source: &source,
                 probe: &EverythingPresent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
             // Already past by the time any step can check it.
             std::time::Instant::now(),
@@ -756,6 +760,7 @@ async fn the_capsule_route_launches_its_provider_with_the_capsules_own_wall_cloc
                 source: &source,
                 probe: &ClosurePresent,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
         )
         .await
@@ -874,4 +879,201 @@ fn the_driver_seam_answers_the_attempt_root_the_driver_binds() {
         "the seam's attempt root is the driver's own `<worker_state>/attempts/<tag>`"
     );
     drop(unseal);
+}
+
+/// One attempt's intake phase, read through a SECOND, read-only SQLite connection to
+/// the journal file — never through the journal the driver holds.
+fn intake_phase(path: &Path, attempt: ulid::Ulid) -> Option<String> {
+    use rusqlite::OptionalExtension as _;
+    let observer = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open the intake journal read-only");
+    observer
+        .query_row(
+            "SELECT phase FROM intake_entries WHERE attempt_id = ?1",
+            [attempt.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("read the intake row")
+}
+
+/// **A refusal before any container exists leaves the attempt's intake entry at
+/// ACCEPTED: the journal is marked STARTED only at the pre-assignment gate, right
+/// before the stage is assigned.** A crashed node then reports the attempt as
+/// accepted-never-started, which the control plane may re-dispatch without fencing a
+/// container that never ran.
+///
+/// Two pre-container arms, both with a lease bound that had ALREADY lapsed and an
+/// intake entry the worker loop journaled ACCEPTED: a closure absent from this worker
+/// (refused before the provider is spawned), and a provider that answers no
+/// handshake (spawned, refused before anything is assigned). Read off the journal file
+/// through a second connection.
+///
+/// **Would red if:** the driver marked the attempt STARTED anywhere before the
+/// pre-assignment gate — at the top of the drive, before materialization, or before
+/// the provider's handshake.
+#[tokio::test]
+async fn pre_container_refusal_keeps_intake_at_accepted_and_never_marks_started() {
+    struct ClosurePresent;
+    impl StorePathProbe for ClosurePresent {
+        fn inspect(
+            &self,
+            _path: &StorePath,
+        ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+            Ok(Some(kata_worker::materialize::StorePathKind::Directory))
+        }
+    }
+    let root = tempfile::tempdir().expect("a tempdir");
+    let unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let (installation, marker) = install_fake_provider(root.path());
+    let journal_path = root.path().join("intake_journal.db");
+    let journal = std::sync::Arc::new(
+        kata_node_session::NodeIntakeJournal::open(&journal_path).expect("the journal opens"),
+    );
+    let context = kata_worker::node_intake::NodeIntakeContext::new(journal, 4, 2);
+    // A lease that lapsed long ago: were the gate reached, it would refuse
+    // `lease_expired` — neither arm below may get that far.
+    let (_lease_tx, lease_rx) = tokio::sync::watch::channel(1_u64);
+    let driver = OciStageDriver::new(
+        OciRoute::new(fixture_certification(root.path())),
+        root.path().join("worker-state"),
+        installation,
+    )
+    .with_lease_deadlines(lease_rx);
+
+    // ARM 1: the closure is absent — refused before any provider exists.
+    let absent = ulid::Ulid::new();
+    context
+        .record_accepted(absent, 7)
+        .await
+        .expect("ACCEPTED is journaled");
+    let refusal = driver
+        .drive(
+            "intake-absent-closure",
+            &OciStageRequest {
+                capsule: &capsule(),
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &TreesForbidden,
+                source: &BytesForbidden,
+                probe: &EverythingAbsent,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(context.for_attempt(absent, 7).expect("a lease epoch")),
+            },
+        )
+        .await
+        .err()
+        .expect("an absent closure is refused");
+    assert_eq!(refusal.label(), "materialization_refused", "{refusal}");
+    assert!(!marker.exists(), "no provider was spawned");
+    assert_eq!(
+        intake_phase(&journal_path, absent).as_deref(),
+        Some("accepted"),
+        "a refusal before the provider existed marked the attempt STARTED"
+    );
+
+    // ARM 2: the provider is spawned and answers no handshake — refused before the
+    // gate, so before anything was assigned.
+    let cas_db = root.path().join("cas.db");
+    let cas_blobs = root.path().join("cas");
+    let cas = kata_core::store::cas::CasStore::open(&cas_db, &cas_blobs).expect("a fresh CAS");
+    let empty = publish(
+        &cas,
+        &TreeManifest::new(Vec::new()).expect("an empty manifest"),
+    );
+    let runnable = Capsule::new(
+        OccurrenceId(hash(1)),
+        PreparedActionId(hash(2)),
+        EnvironmentId(hash(3)),
+        PlatformRef::new("x86_64-linux", hash(11)).id(),
+        ["/work", "/out", "/tmp"]
+            .into_iter()
+            .map(|guest| GuestMapping {
+                artifact: empty.id(),
+                guest_path: GuestPath::new(guest).expect("a guest path"),
+                access: GuestAccess::ReadWrite,
+            })
+            .collect(),
+        CapsuleProcess::Command {
+            argv: vec!["/bin/true".into()],
+        },
+        CapsuleNetwork::Offline,
+        None,
+        CapsuleBudgets {
+            wall_time_ms: 5_000,
+            output_bytes: 1 << 20,
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 64,
+            result_bytes: kata_types::execution_contract::CAPSULE_RESULT_BYTES,
+            result_entries: kata_types::execution_contract::CAPSULE_RESULT_ENTRIES,
+            work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+            work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+        },
+        None,
+    )
+    .expect("the fixture capsule is well formed");
+    let source = kata_worker::materialize::LocalCasBlobSource::open(&cas_db, &cas_blobs)
+        .expect("the CAS opens read-only");
+    let trees = kata_worker::materialize::DeclaredTreeResolver::new(vec![empty], &source);
+    let handshake = ulid::Ulid::new();
+    context
+        .record_accepted(handshake, 7)
+        .await
+        .expect("ACCEPTED is journaled");
+    let refusal = driver
+        .drive(
+            "intake-no-handshake",
+            &OciStageRequest {
+                capsule: &runnable,
+                environment: &environment(),
+                network: NetPolicy::Offline,
+                trees: &trees,
+                source: &source,
+                probe: &ClosurePresent,
+                execution_id: ulid::Ulid::new(),
+                intake: Some(context.for_attempt(handshake, 7).expect("a lease epoch")),
+            },
+        )
+        .await
+        .err()
+        .expect("the fake provider answers no handshake");
+    assert!(
+        marker.exists(),
+        "non-vacuity: the drive reached the launch and SPAWNED the provider; got {refusal}"
+    );
+    assert_ne!(refusal.label(), "lease_expired", "{refusal}");
+    assert_ne!(refusal.label(), "intake_refused", "{refusal}");
+    assert_eq!(
+        intake_phase(&journal_path, handshake).as_deref(),
+        Some("accepted"),
+        "a refusal before anything was assigned marked the attempt STARTED"
+    );
+    drop(unseal);
+    drop(root);
+}
+
+/// The three ADR 0003 §4 refusals carry their labels and their classification: the
+/// two the gate returns before anything was assigned rule a container out; the
+/// in-flight lease kill does not — the stage ran.
+#[test]
+fn the_lease_and_intake_refusals_are_named_and_classified() {
+    use kata_worker::oci_driver::OciDriveRefusal;
+    let expired = OciDriveRefusal::LeaseExpired {
+        deadline_ns: 10,
+        now_ns: 11,
+    };
+    assert_eq!(expired.label(), "lease_expired");
+    assert!(expired.rules_out_a_container());
+    let intake = OciDriveRefusal::IntakeRefused("journal full".to_owned());
+    assert_eq!(intake.label(), "intake_refused");
+    assert!(intake.rules_out_a_container());
+    let in_flight = OciDriveRefusal::LeaseExpiredInFlight {
+        deadline_ns: 10,
+        now_ns: 11,
+    };
+    assert_eq!(in_flight.label(), "lease_expired_in_flight");
+    assert!(!in_flight.rules_out_a_container());
 }

@@ -1570,7 +1570,7 @@ fn spawn_stdin_lease_watcher(
                 Ok(VmSupervisorFrame::LeaseUntil {
                     lease_until_boottime_ns,
                 }) => {
-                    lease_deadline_ns.store(lease_until_boottime_ns, Ordering::SeqCst);
+                    lease_deadline_ns.fetch_max(lease_until_boottime_ns, Ordering::SeqCst);
                 }
                 Ok(_) => {}
                 Err(_) => {

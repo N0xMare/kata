@@ -369,3 +369,177 @@ async fn an_unframeable_assignment_names_the_provider_protocol_once() {
     );
     let _ = supervisor.kill_and_contain(error).await;
 }
+
+/// Every supervisor frame recorded in `path`, decoded in order.
+fn recorded_frames(path: &Path) -> Vec<kata_provider_protocol::SupervisorFrame> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let mut frames = Vec::new();
+    while usize::try_from(cursor.position()).expect("a small file") < bytes.len() {
+        match kata_provider_protocol::read_frame(&mut cursor) {
+            Ok(frame) => frames.push(frame),
+            // A frame still being written: the caller polls again.
+            Err(_) => break,
+        }
+    }
+    frames
+}
+
+/// Poll the recorded stdin until it holds `count` complete frames.
+async fn await_recorded(path: &Path, count: usize) -> Vec<kata_provider_protocol::SupervisorFrame> {
+    let began = Instant::now();
+    loop {
+        let frames = recorded_frames(path);
+        if frames.len() >= count {
+            return frames;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "the provider's stdin recorded {} frames, waiting for {count}: {frames:?}",
+            frames.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn lease_frame(lease_until_boottime_ns: u64) -> kata_provider_protocol::SupervisorFrame {
+    kata_provider_protocol::SupervisorFrame::LeaseUntil(kata_provider_protocol::LeaseUntilFrame {
+        lease_until_boottime_ns,
+    })
+}
+
+/// A fake provider that answers `accepted` and then RECORDS its whole stdin into
+/// `stdin.rec` until EOF, after which it writes `eof.marker` and exits.
+fn recording_provider(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let rec = dir.join("stdin.rec");
+    let marker = dir.join("eof.marker");
+    let provider = fake_provider(
+        dir,
+        &format!(
+            "cat \"$ACCEPTED\"\ncat > \"{rec}\"\necho eof > \"{marker}\"\nexec cat > /dev/null",
+            rec = rec.display(),
+            marker = marker.display(),
+        ),
+    );
+    (provider, rec, marker)
+}
+
+fn capture_in(dir: &Path) -> kata_provider_protocol::CaptureSpec {
+    kata_provider_protocol::CaptureSpec {
+        spool_dir: dir.join("capture").to_string_lossy().into_owned(),
+        limit_bytes: 64 * 1024 * 1024,
+    }
+}
+
+/// **The node's lease reaches the provider: the CURRENT deadline is stamped on
+/// `Assign`, and every strictly later renewal after it is forwarded as a
+/// `LeaseUntil` frame — a stale or repeated one never is.** Read off the provider's
+/// own recording of its stdin, not off the supervisor.
+///
+/// **Would red if:** the bound deadline were not stamped on `Assign`, the pump were
+/// never spawned (no renewal reaches the provider and a live container is killed at
+/// the initial 20 s lease), or it forwarded a non-increasing deadline.
+#[tokio::test]
+async fn provider_supervisor_stamps_initial_lease_and_forwards_live_lease_until_renewals() {
+    let dir = tempfile::tempdir().expect("a tempdir");
+    let (provider, rec, marker) = recording_provider(dir.path());
+    let mut supervisor = ProviderSupervisor::launch(&spec(provider, Duration::from_secs(30)))
+        .await
+        .expect("the fake provider's hello is admitted");
+    const D0: u64 = 1_000_000_000_000;
+    let (lease_tx, lease_rx) = tokio::sync::watch::channel(D0);
+    assert_eq!(supervisor.bind_lease_deadlines(lease_rx), D0);
+    let capture = capture_in(dir.path());
+    supervisor
+        .assign_stage(
+            StageAssignment {
+                assignment_id: ASSIGNMENT,
+                capture: &capture,
+            },
+            plan(),
+        )
+        .await
+        .expect("the fake accepts");
+
+    let frames = await_recorded(&rec, 1).await;
+    match &frames[0] {
+        kata_provider_protocol::SupervisorFrame::Assign(assign) => {
+            assert_eq!(assign.lease_until_boottime_ns, Some(D0));
+        }
+        other @ kata_provider_protocol::SupervisorFrame::LeaseUntil(_) => {
+            panic!("the first frame is the Assign: {other:?}")
+        }
+    }
+    // A renewal, forwarded.
+    lease_tx.send(D0 + 1_000).unwrap();
+    let frames = await_recorded(&rec, 2).await;
+    assert_eq!(frames[1], lease_frame(D0 + 1_000));
+    // A regression and a repeat: never forwarded.
+    lease_tx.send(D0).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    lease_tx.send(D0 + 1_000).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // A later renewal, forwarded.
+    lease_tx.send(D0 + 5_000).unwrap();
+    let frames = await_recorded(&rec, 3).await;
+    assert_eq!(frames[2], lease_frame(D0 + 5_000));
+
+    let _ = supervisor.shutdown().await;
+    assert!(marker.exists(), "the provider read its stdin's EOF");
+    let frames = recorded_frames(&rec);
+    assert_eq!(
+        frames.len(),
+        3,
+        "exactly the Assign and two strictly later renewals: {frames:?}"
+    );
+    drop(lease_tx);
+}
+
+/// **`shutdown` delivers the provider a clean EOF while the lease pump is still
+/// live** — the node's lease sender has not gone away, so the pump would wait on it
+/// forever. The pump is aborted and joined before stdin is closed: the provider reads
+/// EOF on its own (its `eof.marker` is written), and `shutdown` returns promptly.
+///
+/// **Would red if:** `shutdown` joined the pump without aborting it (it would hang
+/// on the live sender), or left a holder of the provider's stdin behind.
+#[tokio::test]
+async fn provider_supervisor_shutdown_delivers_eof_cleanly_while_lease_pump_is_active() {
+    let dir = tempfile::tempdir().expect("a tempdir");
+    let (provider, rec, marker) = recording_provider(dir.path());
+    let mut supervisor = ProviderSupervisor::launch(&spec(provider, Duration::from_secs(30)))
+        .await
+        .expect("the fake provider's hello is admitted");
+    let (lease_tx, lease_rx) = tokio::sync::watch::channel(7_000_000_000_000u64);
+    supervisor.bind_lease_deadlines(lease_rx);
+    let capture = capture_in(dir.path());
+    supervisor
+        .assign_stage(
+            StageAssignment {
+                assignment_id: ASSIGNMENT,
+                capture: &capture,
+            },
+            plan(),
+        )
+        .await
+        .expect("the fake accepts");
+    lease_tx.send(7_000_000_001_000).unwrap();
+    await_recorded(&rec, 2).await;
+
+    let began = Instant::now();
+    let teardown = tokio::time::timeout(Duration::from_secs(15), supervisor.shutdown())
+        .await
+        .expect("shutdown returns while the lease sender is still alive");
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "the EOF was delivered at once, below DEFAULT_TEARDOWN_GRACE (5 s): {:?} ({})",
+        began.elapsed(),
+        teardown.label()
+    );
+    assert!(
+        marker.exists(),
+        "the provider read EOF on its own stdin rather than being killed"
+    );
+    assert_eq!(recorded_frames(&rec).len(), 2);
+    // The sender outlived the shutdown: nothing it sends now reaches anyone.
+    let _ = lease_tx.send(7_000_000_009_000);
+}

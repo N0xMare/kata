@@ -398,6 +398,7 @@ async fn drive(
                 source: &BytesForbidden,
                 probe: &RealStore,
                 execution_id: ulid::Ulid::new(),
+                intake: None,
             },
         )
         .await
@@ -878,6 +879,7 @@ fn a_worker_death_after_the_handoff_leaves_no_orphan_listener_live() {
                             source: &BytesForbidden,
                             probe: &RealStore,
                             execution_id: ulid::Ulid::new(),
+                            intake: None,
                         },
                     )
                     .await;

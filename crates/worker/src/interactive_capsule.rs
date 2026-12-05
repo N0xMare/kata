@@ -445,6 +445,7 @@ impl InteractiveCapsule {
             roots.work_snapshot.clone(),
             roots.work_overlay.clone(),
             owned_root,
+            driver.subscribe_lease_deadlines(),
         )
         .await
     }
@@ -467,6 +468,7 @@ impl InteractiveCapsule {
         work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
         work_overlay: Option<crate::overlay_work::WorkOverlayDirs>,
         owned_root: crate::attempt_root::OwnedAttemptRoot,
+        lease_deadlines: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> Result<Self, InteractiveLaunchRefusal> {
         macro_rules! shut_down_and_refuse {
             ($supervisor:expr, $refusal:expr) => {{
@@ -586,6 +588,34 @@ impl InteractiveCapsule {
             }
             None => None,
         };
+
+        // THE PRE-ASSIGNMENT GATE (ADR 0003 §4), the shell arm's order: bind the
+        // node's lease deadlines — the supervisor's lease pump then forwards every
+        // renewal for the whole multi-minute turn, far past the initial lease — refuse
+        // a lease that already lapsed, and only then journal the attempt STARTED.
+        if let Some(rx) = lease_deadlines {
+            let deadline_ns = supervisor.bind_lease_deadlines(rx);
+            let now_ns = kata_node_session::boottime_ns();
+            if now_ns >= deadline_ns {
+                shut_down_and_refuse!(
+                    supervisor,
+                    InteractiveLaunchRefusal::Placement(OciDriveRefusal::LeaseExpired {
+                        deadline_ns,
+                        now_ns,
+                    })
+                );
+            }
+        }
+        if let Some(intake) = &request.intake
+            && let Err(error) = intake.record_started().await
+        {
+            shut_down_and_refuse!(
+                supervisor,
+                InteractiveLaunchRefusal::Placement(OciDriveRefusal::IntakeRefused(
+                    error.to_string()
+                ))
+            );
+        }
 
         let assignment = StageAssignment {
             assignment_id: attempt_tag,

@@ -58,6 +58,70 @@ use kata_types::error::{KataError, KataResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
+/// The provider's stdin as the supervisor and its lease pump share it.
+type SharedStdin = std::sync::Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
+
+/// How long one `LeaseUntil` write (lock, write, flush) may take. A provider that
+/// stops reading its stdin cannot wedge the pump; its own watcher then kills at the
+/// last deadline it did read.
+const LEASE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Write and flush one [`SupervisorFrame::LeaseUntil`] frame, bounded by
+/// [`LEASE_WRITE_TIMEOUT`].
+async fn write_lease_until(stdin: &SharedStdin, lease_until_boottime_ns: u64) -> KataResult<()> {
+    let frame = SupervisorFrame::LeaseUntil(LeaseUntilFrame {
+        lease_until_boottime_ns,
+    });
+    let bytes = encode_frame(&frame).map_err(|e| frame_fault(&e))?;
+    tokio::time::timeout(LEASE_WRITE_TIMEOUT, async {
+        let mut guard = stdin.lock().await;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            KataError::Protocol(
+                "sandbox: this provider's stdin is already closed; cannot send LeaseUntil"
+                    .to_owned(),
+            )
+        })?;
+        stdin.write_all(&bytes).await?;
+        stdin.flush().await?;
+        Ok::<(), KataError>(())
+    })
+    .await
+    .map_err(|_| {
+        KataError::Protocol(format!(
+            "sandbox: the external provider did not read a LeaseUntil frame within \
+             {LEASE_WRITE_TIMEOUT:?}"
+        ))
+    })?
+}
+
+/// Forward every STRICTLY LATER lease deadline as a `LeaseUntil` frame until the
+/// watch's sender is gone (the node session ended: the provider then kills at the
+/// last deadline it read) or a write fails.
+async fn pump_lease_deadlines(
+    stdin: SharedStdin,
+    mut rx: tokio::sync::watch::Receiver<u64>,
+    mut last_sent: u64,
+    delivered: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    while rx.changed().await.is_ok() {
+        let next = *rx.borrow_and_update();
+        if next <= last_sent {
+            continue;
+        }
+        if let Err(error) = write_lease_until(&stdin, next).await {
+            tracing::warn!(
+                lease_until_boottime_ns = next,
+                %error,
+                "lease pump: could not forward a renewed lease deadline; the provider \
+                 keeps the last deadline it read"
+            );
+            return;
+        }
+        delivered.fetch_max(next, std::sync::atomic::Ordering::Release);
+        last_sent = next;
+    }
+}
+
 use crate::execution_route::EXTERNAL_PROVIDER_ENV;
 use crate::sandbox_bounds::CgroupDelegation;
 
@@ -1212,7 +1276,11 @@ pub struct StageOutcome {
 /// accessors, never folded into one "provider status".
 pub struct ProviderSupervisor {
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// The provider's stdin, SHARED with the lease pump: the pump's
+    /// `LeaseUntil` writes take this lock, never `&mut self`, so a renewal lands
+    /// while `run_stage`/`await_stage_completion` (or an interactive capsule's
+    /// mutex) holds the supervisor. `None` once `shutdown` closed it.
+    stdin: SharedStdin,
     stdout: BufReader<ChildStdout>,
     admitted: AdmittedProvider,
     provider_name: String,
@@ -1229,6 +1297,19 @@ pub struct ProviderSupervisor {
     /// Optional host `CLOCK_BOOTTIME` lease deadline `D` (ns) forwarded on
     /// `AssignStage` and extended via [`Self::send_lease_until`] (ADR 0003 §4).
     lease_until_boottime_ns: Option<u64>,
+    /// The node's live `CLOCK_BOOTTIME` lease deadlines, bound by
+    /// [`Self::bind_lease_deadlines`]; [`Self::assign_stage`] spawns the pump that
+    /// forwards each strictly later one as a `LeaseUntil` frame.
+    lease_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    /// The pump forwarding `lease_rx` to the provider's stdin, spawned only AFTER the
+    /// `Assign` frame was written and flushed, aborted (and awaited) by every
+    /// terminal path before stdin is closed.
+    lease_pump: Option<tokio::task::JoinHandle<()>>,
+    /// The highest `CLOCK_BOOTTIME` deadline (ns) actually flushed to THIS provider's
+    /// stdin (`Assign` or `LeaseUntil`), `0` when no lease was stamped. Observed after
+    /// `shutdown()` joins `lease_pump` so a pump exit or delayed `LeaseGranted` on the
+    /// node-wide watch cannot mask an in-flight provider lease kill.
+    last_delivered_lease_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// How many frames kata has DECODED from this provider, hello included.
     ///
     /// The crash proof's precondition is *the provider produced at least one
@@ -1284,6 +1365,9 @@ impl Drop for ProviderSupervisor {
     /// synchronous drop can reach than `kill_on_drop` already does; that is said
     /// loudly rather than passed off as a teardown.
     fn drop(&mut self) {
+        if let Some(pump) = self.lease_pump.take() {
+            pump.abort();
+        }
         // Whatever happened below, no live supervisor owns this root any more: a
         // directory left behind is the next launch's to reclaim.
         if let Some(cgroup) = &self.outer_cgroup {
@@ -1513,7 +1597,7 @@ impl ProviderSupervisor {
 
         Ok(Self {
             child,
-            stdin: Some(stdin),
+            stdin: std::sync::Arc::new(tokio::sync::Mutex::new(Some(stdin))),
             stdout,
             admitted,
             provider_name: spec.provider_name.clone(),
@@ -1524,6 +1608,9 @@ impl ProviderSupervisor {
             teardown_grace: spec.teardown_grace,
             assignment_deadline: None,
             lease_until_boottime_ns: None,
+            lease_rx: None,
+            lease_pump: None,
+            last_delivered_lease_ns: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // The hello frame. Read, decoded and admitted — so a peer that wrote
             // nothing can never present as having produced one.
             frames_read: 1,
@@ -1662,19 +1749,33 @@ impl ProviderSupervisor {
                     cur.max(lease_until_boottime_ns)
                 }),
         );
-        let frame = SupervisorFrame::LeaseUntil(LeaseUntilFrame {
+        write_lease_until(&self.stdin, lease_until_boottime_ns).await?;
+        self.last_delivered_lease_ns.fetch_max(
             lease_until_boottime_ns,
-        });
-        let bytes = encode_frame(&frame).map_err(|e| frame_fault(&e))?;
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            KataError::Protocol(
-                "sandbox: this provider's stdin is already closed; cannot send LeaseUntil"
-                    .to_owned(),
-            )
-        })?;
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await?;
+            std::sync::atomic::Ordering::Release,
+        );
         Ok(())
+    }
+
+    /// Shared atomic holding the highest `CLOCK_BOOTTIME` deadline (ns) actually
+    /// flushed to this provider (`0` when no lease was delivered).
+    #[must_use]
+    pub(crate) fn delivered_lease_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.last_delivered_lease_ns)
+    }
+
+    /// BIND the node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4).
+    ///
+    /// The receiver's CURRENT value becomes the deadline stamped on the next
+    /// `Assign` frame, and is returned so the caller can refuse an already-lapsed
+    /// lease before anything is written. Every strictly later value the receiver
+    /// yields after that assignment is forwarded as a `LeaseUntil` frame by the
+    /// pump [`Self::assign_stage`] spawns.
+    pub fn bind_lease_deadlines(&mut self, mut rx: tokio::sync::watch::Receiver<u64>) -> u64 {
+        let current = *rx.borrow_and_update();
+        self.lease_until_boottime_ns = Some(current);
+        self.lease_rx = Some(rx);
+        current
     }
 
     pub async fn assign_stage(
@@ -1708,6 +1809,21 @@ impl ProviderSupervisor {
                 capture.spool_dir
             ))
         })?;
+        // Stop any previous assignment's lease pump BEFORE touching stdin so a
+        // prior renewal write can never interleave with or be aborted mid-frame
+        // during this `Assign`. Refresh the stamped deadline from the watch if one
+        // is bound so reused supervisors never stamp a stale initial deadline.
+        if let Some(previous) = self.lease_pump.take() {
+            previous.abort();
+            let _ = previous.await;
+        }
+        if let Some(rx) = self.lease_rx.as_mut() {
+            let latest = *rx.borrow_and_update();
+            self.lease_until_boottime_ns = Some(
+                self.lease_until_boottime_ns
+                    .map_or(latest, |cur| cur.max(latest)),
+            );
+        }
         let assign = SupervisorFrame::Assign(AssignStage {
             protocol_version: PROTOCOL_VERSION,
             assignment_id: assignment_id.to_owned(),
@@ -1716,18 +1832,23 @@ impl ProviderSupervisor {
             lease_until_boottime_ns: self.lease_until_boottime_ns,
         });
         let bytes = encode_frame(&assign).map_err(|e| frame_fault(&e))?;
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            KataError::Protocol(
-                "sandbox: this provider's stdin is already closed; it cannot be assigned more work"
-                    .to_owned(),
-            )
-        })?;
         // BOUNDED: a provider that stops reading its stdin would otherwise hold this write
-        // forever once the pipe fills.
+        // forever once the pipe fills. The lock is released at the end of this block,
+        // BEFORE the lease pump exists — the `Assign` frame is always the first frame
+        // of the assignment on the wire.
         let budget = self.stage_timeout;
         let written = tokio::time::timeout_at(deadline, async {
+            let mut guard = self.stdin.lock().await;
+            let stdin = guard.as_mut().ok_or_else(|| {
+                KataError::Protocol(
+                    "sandbox: this provider's stdin is already closed; it cannot be assigned \
+                     more work"
+                        .to_owned(),
+                )
+            })?;
             stdin.write_all(&bytes).await?;
-            stdin.flush().await
+            stdin.flush().await?;
+            Ok::<(), KataError>(())
         })
         .await
         .map_err(|_| {
@@ -1737,6 +1858,18 @@ impl ProviderSupervisor {
             ))
         })?;
         written?;
+        if let Some(stamped) = self.lease_until_boottime_ns {
+            self.last_delivered_lease_ns
+                .fetch_max(stamped, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(rx) = self.lease_rx.clone() {
+            self.lease_pump = Some(tokio::spawn(pump_lease_deadlines(
+                std::sync::Arc::clone(&self.stdin),
+                rx,
+                self.lease_until_boottime_ns.unwrap_or(0),
+                std::sync::Arc::clone(&self.last_delivered_lease_ns),
+            )));
+        }
 
         let accepted = match self.read_frame(deadline).await? {
             ProviderFrame::Accepted(accepted) => accepted,
@@ -1852,8 +1985,15 @@ impl ProviderSupervisor {
     /// success, because reaping the direct child says the direct child is gone
     /// and says NOTHING about a descendant the provider forked.
     pub async fn shutdown(mut self) -> TeardownOutcome {
+        // The lease pump is the only other holder of stdin: it is aborted AND joined
+        // first, so the `take` below drops the last `ChildStdin` and the provider
+        // reads a clean EOF rather than one a pending renewal write could delay.
+        if let Some(pump) = self.lease_pump.take() {
+            pump.abort();
+            let _ = pump.await;
+        }
         // Closing stdin is the provider's EOF, which is its orderly exit signal.
-        drop(self.stdin.take());
+        drop(self.stdin.lock().await.take());
         let orderly = tokio::time::timeout(self.teardown_grace, self.child.wait()).await;
         let grace = self.teardown_grace;
         let exited_within_grace = match orderly {
@@ -1917,6 +2057,9 @@ impl ProviderSupervisor {
     /// carried rather than re-derived so the operator-facing line names the real
     /// symptom instead of a category.
     pub async fn kill_and_contain(mut self, loss: impl Into<String>) -> ProviderCrashReport {
+        if let Some(pump) = self.lease_pump.take() {
+            pump.abort();
+        }
         let budget = crate::process::teardown_confirm_budget();
         let residue = contain(&mut self.child, self.outer_cgroup.as_deref(), budget).await;
         self.contained = true;

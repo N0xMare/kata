@@ -359,6 +359,28 @@ pub enum OciDriveRefusal {
     /// The provider is then killed and contained exactly like a refusal that
     /// arrived mid-flight, because the create IS mid-flight.
     EgressListenerUnavailable(String),
+    /// The node's `CLOCK_BOOTTIME` lease (ADR 0003 §4) had already lapsed when the
+    /// stage was about to be assigned: the control plane may already have re-dispatched
+    /// the attempt, so nothing is assigned and the journal is never marked STARTED.
+    LeaseExpired {
+        /// The lease deadline the gate read, in `CLOCK_BOOTTIME` nanoseconds.
+        deadline_ns: u64,
+        /// `CLOCK_BOOTTIME` when the gate read it.
+        now_ns: u64,
+    },
+    /// The node's intake journal refused to mark the attempt STARTED — fail-closed:
+    /// an attempt whose start a crash could not report is never assigned.
+    IntakeRefused(String),
+    /// The lease lapsed WHILE the container ran: the provider killed it at the
+    /// deadline (no exit code, no capture overrun) and the teardown confirmed the
+    /// subtree empty. The stage may have done anything before the kill, so this never
+    /// rules a container out, and no partial output is published.
+    LeaseExpiredInFlight {
+        /// The last lease deadline the node granted, in `CLOCK_BOOTTIME` nanoseconds.
+        deadline_ns: u64,
+        /// `CLOCK_BOOTTIME` when the drive read the stage's outcome.
+        now_ns: u64,
+    },
 }
 
 impl OciDriveRefusal {
@@ -378,6 +400,9 @@ impl OciDriveRefusal {
             Self::TeardownAmbiguous { .. } => "teardown_ambiguous",
             Self::Stopped { .. } => "stopped",
             Self::EgressListenerUnavailable(_) => "egress_listener_unavailable",
+            Self::LeaseExpired { .. } => "lease_expired",
+            Self::IntakeRefused(_) => "intake_refused",
+            Self::LeaseExpiredInFlight { .. } => "lease_expired_in_flight",
         }
     }
 
@@ -408,11 +433,14 @@ impl OciDriveRefusal {
             | Self::PlanRefused(_)
             | Self::ProviderLaunchRefused(_)
             | Self::PrepareBudgetElapsed { .. }
-            | Self::EgressListenerUnavailable(_) => true,
+            | Self::EgressListenerUnavailable(_)
+            | Self::LeaseExpired { .. }
+            | Self::IntakeRefused(_) => true,
             Self::AttemptRootUnavailable(_)
             | Self::ProviderRefusedStage(_)
             | Self::TeardownAmbiguous { .. }
-            | Self::Stopped { .. } => false,
+            | Self::Stopped { .. }
+            | Self::LeaseExpiredInFlight { .. } => false,
         }
     }
 }
@@ -488,6 +516,30 @@ impl std::fmt::Display for OciDriveRefusal {
                  createContainer hook ({reason}). The ack that would release the hook was never \
                  sent, so the create cannot have completed and the stage never ran — the provider \
                  was killed and its subtree contained"
+            ),
+            Self::LeaseExpired {
+                deadline_ns,
+                now_ns,
+            } => write!(
+                f,
+                "the node's CLOCK_BOOTTIME lease had lapsed before the stage was assigned \
+                 (deadline {deadline_ns} ns, now {now_ns} ns); the control plane may already \
+                 have re-dispatched the attempt, so nothing was assigned and the provider was \
+                 shut down"
+            ),
+            Self::IntakeRefused(reason) => write!(
+                f,
+                "the node's intake journal refused to record the attempt STARTED ({reason}); an \
+                 attempt whose start a crash could not report is never assigned"
+            ),
+            Self::LeaseExpiredInFlight {
+                deadline_ns,
+                now_ns,
+            } => write!(
+                f,
+                "the node's CLOCK_BOOTTIME lease lapsed while the container ran (deadline \
+                 {deadline_ns} ns, now {now_ns} ns): the provider killed it and the teardown \
+                 confirmed the subtree empty; no partial output is published"
             ),
         }
     }
@@ -586,6 +638,10 @@ pub struct OciStageRequest<'a> {
     /// the name [`crate::git_view::scratch_ref_name`] writes at materialize and
     /// the evidence read walks back after the turn).
     pub execution_id: ulid::Ulid,
+    /// The attempt's node intake journal entry on a remote node (ADR 0003 §4),
+    /// marked STARTED right before the stage is assigned. `None` on a node with no
+    /// intake journal (a co-located worker).
+    pub intake: Option<crate::node_intake::AttemptIntake>,
 }
 
 /// WHO drives one capsule's container.
@@ -801,6 +857,10 @@ pub struct OciStageDriver {
     /// [`crate::egress_proxy::UpstreamDial`] for what the seam covers and what
     /// it deliberately does not.
     upstream_dial: Option<crate::egress_proxy::UpstreamDial>,
+    /// The node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4), bound once a
+    /// remote node session's welcome is verified; unbound on a co-located worker,
+    /// whose stages carry no lease.
+    lease_deadlines: std::sync::Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>>,
 }
 
 impl OciStageDriver {
@@ -816,7 +876,32 @@ impl OciStageDriver {
             worker_state: worker_state.into(),
             provider,
             upstream_dial: None,
+            lease_deadlines: std::sync::Arc::default(),
         }
+    }
+
+    /// Bind the node's live lease deadlines. The first binding wins: one worker
+    /// process serves one node session's incarnation.
+    pub fn bind_lease_deadlines(&self, rx: tokio::sync::watch::Receiver<u64>) {
+        if self.lease_deadlines.set(rx).is_err() {
+            tracing::warn!(
+                "oci stage driver: lease deadlines were already bound; keeping the first binding"
+            );
+        }
+    }
+
+    /// `self` with the lease deadlines bound — the constructor form of
+    /// [`Self::bind_lease_deadlines`].
+    #[must_use]
+    pub fn with_lease_deadlines(self, rx: tokio::sync::watch::Receiver<u64>) -> Self {
+        self.bind_lease_deadlines(rx);
+        self
+    }
+
+    /// A fresh receiver on the bound lease deadlines, or `None` when no lease binds
+    /// this driver's stages.
+    pub(crate) fn subscribe_lease_deadlines(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.lease_deadlines.get().cloned()
     }
 
     /// `self` with the proxy's upstream dial replaced — the live-cells seam.
@@ -1270,29 +1355,17 @@ impl OciStageDriver {
             assignment_id: attempt_tag,
             capture: &capture,
         };
-        // RACED AGAINST THE FENCED STOP. The stage future is dropped before the
-        // supervisor is consumed, so the kill below owns it; `kill_and_contain` sweeps the
-        // kata-owned subtree the container's cgroup is inside, which is what reaps the
-        // container (`oci_provider_live.rs` proves that sweep reaches it).
-        //
-        // THE TWO ARMS. `Offline` is the unchanged `run_stage` pair. `Egress` is
-        // the STAGED version of it — assign (which triggers the provider's
-        // create and its hooks), gate on the handoff's listener fd (the create
-        // cannot complete without this side's ack), then await the terminal
-        // frame — all inside the same cancel race, so a stop lands identically
-        // on either arm.
-        let raced = if let Some(attempt) = &egress {
-            // THE HANDOFF ENDPOINT, bound BEFORE the assignment goes out: the
-            // `hand-listener` hook the assignment triggers connects to it
-            // during the acceptance wait itself, so binding late would refuse a
-            // healthy create. A bind refusal is still PRE-assignment, so the
-            // provider that answered everything is shut down in order — the
-            // same arm the plan refusal above takes.
-            let receiver = match egress_handoff::Receiver::bind(
+        // THE HANDOFF ENDPOINT, bound BEFORE the assignment goes out: the
+        // `hand-listener` hook the assignment triggers connects to it during the
+        // acceptance wait itself, so binding late would refuse a healthy create. A bind
+        // refusal is still PRE-assignment, so the provider that answered everything is
+        // shut down in order — the same arm the plan refusal above takes.
+        let receiver = match &egress {
+            Some(attempt) => match egress_handoff::Receiver::bind(
                 attempt.plumbing.socket_path(),
                 SocketAddrV4::new(Ipv4Addr::LOCALHOST, attempt.plumbing.guest_port()),
             ) {
-                Ok(receiver) => receiver,
+                Ok(receiver) => Some(receiver),
                 Err(refusal) => {
                     let teardown = supervisor.shutdown().await;
                     tracing::warn!(
@@ -1307,7 +1380,46 @@ impl OciStageDriver {
                         refusal.to_string(),
                     ));
                 }
-            };
+            },
+            None => None,
+        };
+
+        // THE PRE-ASSIGNMENT GATE (ADR 0003 §4), the last step before the assignment,
+        // in this order: bind the node's lease deadlines (the current one is stamped on
+        // the `Assign` frame), refuse a lease that has already lapsed, and only then
+        // journal the attempt STARTED — a lapsed lease is never recorded as a start.
+        let lease_rx = self.subscribe_lease_deadlines();
+        let gate =
+            run_pre_assignment_gate(&mut supervisor, lease_rx.as_ref(), request.intake.as_ref())
+                .await;
+        if let Err(refusal) = gate {
+            // No `Assign` frame was ever written to the provider, so no container
+            // existed — `rules_out_a_container() == true` holds regardless of
+            // `teardown`, matching `plan_under` / `PrepareBudgetElapsed` above.
+            let teardown = supervisor.shutdown().await;
+            tracing::warn!(
+                provider = OCI_PROVIDER_NAME,
+                attempt = attempt_tag,
+                refusal = refusal.label(),
+                teardown = teardown.label(),
+                "oci stage driver: refused at the lease/intake gate; the provider was shut down \
+                 before anything was assigned"
+            );
+            return Err(refusal);
+        }
+
+        // RACED AGAINST THE FENCED STOP. The stage future is dropped before the
+        // supervisor is consumed, so the kill below owns it; `kill_and_contain` sweeps the
+        // kata-owned subtree the container's cgroup is inside, which is what reaps the
+        // container (`oci_provider_live.rs` proves that sweep reaches it).
+        //
+        // THE TWO ARMS. `Offline` is the unchanged `run_stage` pair. `Egress` is
+        // the STAGED version of it — assign (which triggers the provider's
+        // create and its hooks), gate on the handoff's listener fd (the create
+        // cannot complete without this side's ack), then await the terminal
+        // frame — all inside the same cancel race, so a stop lands identically
+        // on either arm.
+        let raced = if let (Some(attempt), Some(receiver)) = (&egress, receiver) {
             let staged = async {
                 let accepted = supervisor
                     .assign_stage(assignment, plan.clone())
@@ -1446,6 +1558,7 @@ impl OciStageDriver {
         };
 
         let accounting = parent.read_accounting();
+        let delivered_lease = supervisor.delivered_lease_handle();
         let teardown = supervisor.shutdown().await;
         tracing::info!(
             provider = OCI_PROVIDER_NAME,
@@ -1507,6 +1620,28 @@ impl OciStageDriver {
             stderr_bytes,
             capture_exceeded,
         } = completed;
+        // A LEASE KILL, not a stage outcome: the provider killed the container at the
+        // last deadline actually flushed to THIS provider (not the node-wide watch,
+        // which may have advanced after a pump write failure or a delayed
+        // `LeaseGranted` during shutdown), so there is no exit code and nothing a
+        // partial `CompletedCapsule` could honestly report. Only a CONFIRMED teardown
+        // is reported this way; an unconfirmed one stays `TeardownAmbiguous` (below,
+        // in `drive_under`), which keeps the attempt root.
+        let delivered_deadline_ns = delivered_lease.load(std::sync::atomic::Ordering::Acquire);
+        if lease_rx.is_some() && delivered_deadline_ns > 0 {
+            let now_ns = kata_node_session::boottime_ns();
+            if exit_code.is_none()
+                && !capture_exceeded
+                && now_ns >= delivered_deadline_ns
+                && teardown.is_confirmed()
+            {
+                drop(parent);
+                return Err(OciDriveRefusal::LeaseExpiredInFlight {
+                    deadline_ns: delivered_deadline_ns,
+                    now_ns,
+                });
+            }
+        }
         // The guard is dropped HERE, after the teardown verdict was read: its `Drop`
         // `rmdir`s the directory the container was living in.
         drop(parent);
@@ -1663,4 +1798,196 @@ pub(crate) fn adapt_roots(
         return Ok(mounts);
     }
     Ok(mounts)
+}
+
+/// ADR 0003 §4 pre-assignment gate: bind the node's lease deadlines on `supervisor`,
+/// refuse an already-lapsed lease BEFORE journaling `STARTED`, and then journal
+/// `STARTED` before the caller writes `Assign` to the provider.
+async fn run_pre_assignment_gate(
+    supervisor: &mut ProviderSupervisor,
+    lease_rx: Option<&tokio::sync::watch::Receiver<u64>>,
+    intake: Option<&crate::node_intake::AttemptIntake>,
+) -> Result<(), OciDriveRefusal> {
+    if let Some(rx) = lease_rx {
+        let deadline_ns = supervisor.bind_lease_deadlines(rx.clone());
+        let now_ns = kata_node_session::boottime_ns();
+        if now_ns >= deadline_ns {
+            return Err(OciDriveRefusal::LeaseExpired {
+                deadline_ns,
+                now_ns,
+            });
+        }
+    }
+    if let Some(intake) = intake {
+        intake
+            .record_started()
+            .await
+            .map_err(|error| OciDriveRefusal::IntakeRefused(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_supervisor::{ProviderLaunchSpec, ProviderSupervisor};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn read_intake_phase(db: &Path, attempt_id: ulid::Ulid) -> Option<String> {
+        use rusqlite::OptionalExtension as _;
+        let conn = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("intake db opens read-only");
+        conn.query_row(
+            "SELECT phase FROM intake_entries WHERE attempt_id = ?1",
+            [attempt_id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .expect("read intake_entries row")
+    }
+
+    fn spawn_hello_recording_spec(root: &Path) -> (ProviderLaunchSpec, PathBuf) {
+        let store_path = root.join("pinned-runtime");
+        let bytes = b"fixture runtime bytes\n";
+        std::fs::write(&store_path, bytes).expect("write fixture runtime");
+        let route = OciRoute::new(crate::oci_runtime::YoukiCertification {
+            store_path,
+            sha256: crate::oci_runtime::sha256_hex(bytes),
+            version: (0, 7, 0),
+            spec_version: (1, 0, 2),
+            libseccomp_version: "2.6.1".to_owned(),
+            profile: crate::oci_runtime::ApparmorProfile::Loaded,
+            installed_profile_sha256: "e".repeat(64),
+            userns_restriction: crate::oci_runtime::UsernsRestriction::Restricted,
+            delegation: crate::sandbox_bounds::cgroup_delegation().clone(),
+            functional_probe_id: "kata-oci-pre-assign-gate-test".to_owned(),
+        });
+        let basis = route.measured_basis().clone();
+        let hello_path = root.join("hello.frame");
+        let hello_bytes = kata_provider_protocol::encode_frame(
+            &kata_provider_protocol::ProviderFrame::Hello(kata_provider_protocol::ProviderHello {
+                protocol_version: kata_provider_protocol::PROTOCOL_VERSION,
+                certificate_version: kata_provider_protocol::CERTIFICATE_VERSION,
+                certificate: kata_provider_protocol::measured_certificate(
+                    OCI_PROVIDER_NAME,
+                    basis.clone(),
+                ),
+            }),
+        )
+        .expect("hello frame encodes");
+        std::fs::write(&hello_path, hello_bytes).expect("write hello frame");
+        let rec = root.join("stdin.rec");
+        let binary = root.join(format!("kata-provider-{OCI_PROVIDER_NAME}"));
+        let path_env = std::env::var("PATH").expect("UTF-8 PATH");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!{sh}\nexport PATH='{path}'\ncat \"{hello}\"\ncat > \"{rec}\"\n",
+                sh = crate::resolve_in_path("sh").display(),
+                path = path_env.replace('\'', r"'\''"),
+                hello = hello_path.display(),
+                rec = rec.display(),
+            ),
+        )
+        .expect("write hello provider");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hello provider");
+        let mut spec = ProviderLaunchSpec::production(
+            binary,
+            OCI_PROVIDER_NAME,
+            std::time::Duration::from_secs(5),
+        );
+        spec.measured_basis = Some(basis);
+        (spec, rec)
+    }
+
+    #[tokio::test]
+    async fn pre_assignment_gate_enforces_lease_before_started_and_intake_before_assign() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (spec, rec) = spawn_hello_recording_spec(root.path());
+        let journal_path = root.path().join("intake_journal.db");
+        let journal = std::sync::Arc::new(
+            kata_node_session::NodeIntakeJournal::open(&journal_path).expect("journal opens"),
+        );
+        let context = crate::node_intake::NodeIntakeContext::new(journal, 4, 2);
+
+        // Arm 1: expired lease refuses `lease_expired` BEFORE `record_started` and writes 0 bytes.
+        let expired_attempt = ulid::Ulid::new();
+        context
+            .record_accepted(expired_attempt, 7)
+            .await
+            .expect("ACCEPTED");
+        let mut sup1 = ProviderSupervisor::launch(&spec).await.expect("launch 1");
+        let (_tx1, rx1) = tokio::sync::watch::channel(1_u64);
+        let intake1 = context.for_attempt(expired_attempt, 7).expect("epoch");
+        let err1 = run_pre_assignment_gate(&mut sup1, Some(&rx1), Some(&intake1))
+            .await
+            .expect_err("expired lease refused");
+        let _ = sup1.shutdown().await;
+        assert_eq!(err1.label(), "lease_expired", "{err1}");
+        assert!(err1.rules_out_a_container(), "{err1}");
+        assert_eq!(
+            read_intake_phase(&journal_path, expired_attempt).as_deref(),
+            Some("accepted"),
+            "expired lease must never transition intake to STARTED"
+        );
+        assert_eq!(
+            std::fs::read(&rec).expect("stdin.rec").len(),
+            0,
+            "expired lease must write zero bytes to provider stdin"
+        );
+
+        // Arm 2: fresh lease + unaccepted attempt refuses `intake_refused` and writes 0 bytes.
+        let _ = std::fs::remove_file(&rec);
+        let unaccepted = ulid::Ulid::new();
+        let mut sup2 = ProviderSupervisor::launch(&spec).await.expect("launch 2");
+        let (_tx2, rx2) =
+            tokio::sync::watch::channel(kata_node_session::boottime_ns() + 60_000_000_000);
+        let intake2 = context.for_attempt(unaccepted, 7).expect("epoch");
+        let err2 = run_pre_assignment_gate(&mut sup2, Some(&rx2), Some(&intake2))
+            .await
+            .expect_err("unaccepted attempt refused");
+        let _ = sup2.shutdown().await;
+        assert_eq!(err2.label(), "intake_refused", "{err2}");
+        assert!(err2.rules_out_a_container(), "{err2}");
+        assert_eq!(
+            read_intake_phase(&journal_path, unaccepted),
+            None,
+            "unaccepted attempt must leave no journal row"
+        );
+        assert_eq!(
+            std::fs::read(&rec).expect("stdin.rec").len(),
+            0,
+            "intake refusal must write zero bytes to provider stdin"
+        );
+
+        // Arm 3: fresh lease + accepted attempt transitions to STARTED (still 0 bytes before Assign).
+        let _ = std::fs::remove_file(&rec);
+        let ok_attempt = ulid::Ulid::new();
+        context
+            .record_accepted(ok_attempt, 7)
+            .await
+            .expect("ACCEPTED");
+        let mut sup3 = ProviderSupervisor::launch(&spec).await.expect("launch 3");
+        let (_tx3, rx3) =
+            tokio::sync::watch::channel(kata_node_session::boottime_ns() + 60_000_000_000);
+        let intake3 = context.for_attempt(ok_attempt, 7).expect("epoch");
+        run_pre_assignment_gate(&mut sup3, Some(&rx3), Some(&intake3))
+            .await
+            .expect("fresh lease + accepted attempt passes gate");
+        let _ = sup3.shutdown().await;
+        assert_eq!(
+            read_intake_phase(&journal_path, ok_attempt).as_deref(),
+            Some("started"),
+            "passing gate must transition intake to STARTED"
+        );
+        assert_eq!(
+            std::fs::read(&rec).expect("stdin.rec").len(),
+            0,
+            "gate alone must not write Assign bytes"
+        );
+    }
 }

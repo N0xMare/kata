@@ -475,6 +475,9 @@ pub struct FirecrackerStageDriver {
     erofs_cache_dir_override: Option<PathBuf>,
     boot_args: String,
     env_erofs: Option<FirecrackerEnvErofs>,
+    /// The node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4), bound once a
+    /// remote node session's welcome is verified; unbound on a co-located worker.
+    lease_deadlines: Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>>,
 }
 
 impl FirecrackerStageDriver {
@@ -493,7 +496,40 @@ impl FirecrackerStageDriver {
             erofs_cache_dir_override: None,
             boot_args,
             env_erofs: None,
+            lease_deadlines: Arc::default(),
         })
+    }
+
+    /// Bind the node's live lease deadlines. The first binding wins.
+    pub fn bind_lease_deadlines(&self, rx: tokio::sync::watch::Receiver<u64>) {
+        if self.lease_deadlines.set(rx).is_err() {
+            tracing::warn!(
+                "firecracker stage driver: lease deadlines were already bound; keeping the \
+                 first binding"
+            );
+        }
+    }
+
+    /// The pre-assignment lease gate, the OCI driver's: refuse a node lease that has
+    /// already lapsed, and return the deadline to stamp on `Assign` — the node's
+    /// current one clamped to the stage's own wall-clock bound — with the receiver
+    /// the lease pump forwards renewals from.
+    fn lease_gate(
+        &self,
+        wall_deadline_ns: Option<u64>,
+    ) -> Result<(Option<u64>, Option<tokio::sync::watch::Receiver<u64>>), OciDriveRefusal> {
+        let Some(mut rx) = self.lease_deadlines.get().cloned() else {
+            return Ok((wall_deadline_ns, None));
+        };
+        let deadline_ns = *rx.borrow_and_update();
+        let now_ns = kata_node_session::boottime_ns();
+        if now_ns >= deadline_ns {
+            return Err(OciDriveRefusal::LeaseExpired {
+                deadline_ns,
+                now_ns,
+            });
+        }
+        Ok((Some(clamp_lease(deadline_ns, wall_deadline_ns)), Some(rx)))
     }
 
     /// Attach a prebuilt or ContentPlane/R2-cached read-only `/nix/store` EROFS
@@ -737,6 +773,58 @@ fn compute_lease_deadline_ns(wall_time_ms: u64) -> Option<u64> {
     Some(now_ns.saturating_add(budget_ns))
 }
 
+/// A node lease deadline clamped to the stage's own wall-clock bound: a renewal
+/// never extends a VM past the budget the stage was assigned with.
+fn clamp_lease(remote_ns: u64, wall_deadline_ns: Option<u64>) -> u64 {
+    wall_deadline_ns.map_or(remote_ns, |wall| remote_ns.min(wall))
+}
+
+/// Forward every strictly later (clamped) node lease deadline to the provider as a
+/// `LeaseUntil` frame, until the node session's sender is gone or the provider's
+/// stdin closes. Aborted by the drive's every terminal path.
+fn spawn_lease_pump(
+    writer: crate::firecracker_runtime::FirecrackerLeaseWriter,
+    mut rx: tokio::sync::watch::Receiver<u64>,
+    mut last_sent: u64,
+    wall_deadline_ns: Option<u64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let next = clamp_lease(*rx.borrow_and_update(), wall_deadline_ns);
+            if next <= last_sent {
+                continue;
+            }
+            let writer = writer.clone();
+            let sent = tokio::task::spawn_blocking(move || writer.send_lease_until(next)).await;
+            match sent {
+                Ok(Ok(())) => last_sent = next,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        lease_until_boottime_ns = next,
+                        %error,
+                        "firecracker lease pump: could not forward a renewed lease; the \
+                         provider keeps the last deadline it read"
+                    );
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    })
+}
+
+/// Aborts the lease pump it holds when dropped, so every exit from a drive —
+/// including an early `return` — stops forwarding.
+struct LeasePumpGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for LeasePumpGuard {
+    fn drop(&mut self) {
+        if let Some(pump) = self.0.take() {
+            pump.abort();
+        }
+    }
+}
+
 #[async_trait]
 impl CapsuleDriver for FirecrackerStageDriver {
     async fn drive_capsule(
@@ -841,8 +929,31 @@ impl CapsuleDriver for FirecrackerStageDriver {
             spool_dir: spool_dir.to_string_lossy().into_owned(),
             limit_bytes: request.capsule.budgets().output_bytes,
         };
-        let lease_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
+        let wall_deadline_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
         let assignment_id = format!("fc-assign-{attempt_tag}");
+        // THE PRE-ASSIGNMENT GATE (ADR 0003 §4): a lapsed lease is refused before the
+        // journal records a start, and the start is recorded before the VM boots.
+        let gate = match self.lease_gate(wall_deadline_ns) {
+            Ok(gate) => match &request.intake {
+                Some(intake) => intake
+                    .record_started()
+                    .await
+                    .map(|()| gate)
+                    .map_err(|error| OciDriveRefusal::IntakeRefused(error.to_string())),
+                None => Ok(gate),
+            },
+            Err(refusal) => Err(refusal),
+        };
+        let (lease_ns, lease_rx) = match gate {
+            Ok(gate) => gate,
+            Err(refusal) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                attempt_root.remove(attempt_tag, refusal.label());
+                return Err(refusal);
+            }
+        };
 
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
@@ -880,6 +991,14 @@ impl CapsuleDriver for FirecrackerStageDriver {
         };
 
         let provider_pid = handle.provider_pid();
+        let _lease_pump = LeasePumpGuard(lease_rx.map(|rx| {
+            spawn_lease_pump(
+                handle.lease_writer(),
+                rx,
+                lease_ns.unwrap_or(0),
+                wall_deadline_ns,
+            )
+        }));
         let wait_id = assignment_id.clone();
         let mut wait_task =
             tokio::task::spawn_blocking(move || handle.wait_completed(&wait_id, vmm_pid));
@@ -1130,8 +1249,29 @@ impl CapsuleDriver for FirecrackerStageDriver {
             spool_dir: spool_dir.to_string_lossy().into_owned(),
             limit_bytes: request.capsule.budgets().output_bytes,
         };
-        let lease_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
+        let wall_deadline_ns = compute_lease_deadline_ns(request.capsule.budgets().wall_time_ms);
         let assignment_id = format!("fc-agent-{attempt_tag}");
+        let gate = match self.lease_gate(wall_deadline_ns) {
+            Ok(gate) => match &request.intake {
+                Some(intake) => intake
+                    .record_started()
+                    .await
+                    .map(|()| gate)
+                    .map_err(|error| OciDriveRefusal::IntakeRefused(error.to_string())),
+                None => Ok(gate),
+            },
+            Err(refusal) => Err(refusal),
+        };
+        let (lease_ns, lease_rx) = match gate {
+            Ok(gate) => gate,
+            Err(refusal) => {
+                if let Some(ref dir) = vm_cgroup {
+                    let _ = fs::remove_dir(dir);
+                }
+                owned_root.remove(attempt_tag, refusal.label());
+                return Err(InteractiveLaunchRefusal::Placement(refusal));
+            }
+        };
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
         let assign_id_clone = assignment_id.clone();
@@ -1168,7 +1308,16 @@ impl CapsuleDriver for FirecrackerStageDriver {
         };
 
         let provider_pid = handle.provider_pid();
+        let lease_pump = LeasePumpGuard(lease_rx.map(|rx| {
+            spawn_lease_pump(
+                handle.lease_writer(),
+                rx,
+                lease_ns.unwrap_or(0),
+                wall_deadline_ns,
+            )
+        }));
         Ok(Box::new(FirecrackerInteractivePlacement {
+            lease_pump,
             handle: Arc::new(tokio::sync::Mutex::new(Some(handle))),
             assignment_id,
             container_id: sanitize_vm_id(attempt_tag),
@@ -1208,6 +1357,8 @@ struct FirecrackerInteractivePlacement {
     stdout: Option<pipe::Receiver>,
     stderr: Option<pipe::Receiver>,
     _env_pin: Option<EnvCachePinGuard>,
+    /// Forwards the node's lease renewals for the whole turn; aborted at teardown.
+    lease_pump: LeasePumpGuard,
 }
 
 impl InteractivePlacement for FirecrackerInteractivePlacement {
@@ -1239,6 +1390,7 @@ impl InteractivePlacement for FirecrackerInteractivePlacement {
             vm_cgroup: self.vm_cgroup,
             provider_pid: self.provider_pid,
             vmm_pid: self.vmm_pid,
+            lease_pump: self.lease_pump,
         };
         (Box::new(proc_half), Box::new(td_half))
     }
@@ -1330,6 +1482,7 @@ struct FirecrackerInteractiveTeardown {
     vm_cgroup: Option<PathBuf>,
     provider_pid: u32,
     vmm_pid: u32,
+    lease_pump: LeasePumpGuard,
 }
 
 #[async_trait]
@@ -1350,7 +1503,11 @@ impl InteractiveTeardown for FirecrackerInteractiveTeardown {
         self.owned_root.take()
     }
 
-    async fn teardown(self: Box<Self>) -> TeardownOutcome {
+    async fn teardown(mut self: Box<Self>) -> TeardownOutcome {
+        if let Some(pump) = self.lease_pump.0.take() {
+            pump.abort();
+            let _ = pump.await;
+        }
         if let Some(mut handle) = self.handle.lock().await.take() {
             handle.kill_provider_now();
         } else {
@@ -1455,5 +1612,13 @@ mod tests {
         assert_eq!(fs::read(&resolved3.erofs_path).unwrap(), erofs_bytes);
         drop(resolved3);
         assert_eq!(cache.stats().pinned_object_count, 0);
+    }
+
+    #[test]
+    fn clamp_lease_respects_wall_deadline_bound() {
+        assert_eq!(clamp_lease(500, None), 500);
+        assert_eq!(clamp_lease(500, Some(300)), 300);
+        assert_eq!(clamp_lease(200, Some(300)), 200);
+        assert_eq!(clamp_lease(300, Some(300)), 300);
     }
 }

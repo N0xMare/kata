@@ -75,6 +75,10 @@ pub mod interactive_capsule;
 /// references become real `work`/`out`/`tmp` directories on this worker, through
 /// `openat`-relative writes, or are refused by name. Nothing executes here.
 pub mod materialize;
+/// The worker's side of the node's `NodeIntakeJournal` (ADR 0003 §4): an attempt is
+/// journaled ACCEPTED before its start checkpoint and STARTED right before its stage
+/// is assigned, so a crashed incarnation's next `NodeHello` reports it.
+pub mod node_intake;
 /// PLAN the rootless OCI container: the `config.json` kata derives from a
 /// capsule and its authorized Nix closure, and the refusals that keep it from
 /// describing anything else. The provider applies the plan.
