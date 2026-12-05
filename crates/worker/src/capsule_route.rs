@@ -426,9 +426,10 @@ impl CapsuleRoute {
     pub fn firecracker_measured_basis(
         &self,
     ) -> Option<&kata_firecracker_protocol::FirecrackerMeasuredBasis> {
-        match &self.backing {
-            Backing::Firecracker(fc) => Some(fc.driver.measured_basis()),
-            _ => None,
+        if let Backing::Firecracker(fc) = &self.backing {
+            Some(fc.driver.measured_basis())
+        } else {
+            None
         }
     }
 

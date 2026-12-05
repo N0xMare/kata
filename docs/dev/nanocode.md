@@ -778,7 +778,10 @@ them. Under the wire:
 - Every attempt is **metered on the wire**, never read off nanocode's events: a
   completed attempt is charged the usage its response states (a Responses `usage`; a
   Messages stream's `message_start` and `message_delta` usage through its
-  `message_stop`); an attempt the provider refused with a 4xx answer (or a WebSocket
+  `message_stop`; a Messages 2xx `application/json` answer's `usage` object, as a
+  non-streaming call such as nanocode's prompt-cache keep-warm `create_prepared` gets —
+  summed over its `iterations` when its top-level counts are all zero); an attempt the
+  provider refused with a 4xx answer (or a WebSocket
   `error` event stating a 4xx), or that never left, nothing; every other attempt — a
   5xx, a stream cut or ended early, a transport failure after the request left, a
   completed response that states no usage — UNKNOWN, which makes the turn's charge

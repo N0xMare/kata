@@ -66,7 +66,9 @@
 //! Every attempt is charged at the wire, never read off nanocode's events: an
 //! attempt that completed its response is charged the usage the response
 //! states (a Responses `usage`; a Messages stream's `message_start` and
-//! `message_delta` usage, through its `message_stop`); one the provider
+//! `message_delta` usage, through its `message_stop`; a Messages 2xx
+//! `application/json` answer's `usage` object, as a non-streaming call such
+//! as nanocode's prompt-cache keep-warm gets); one the provider
 //! refused with a 4xx error answer (or a WebSocket `error` event stating a 4xx),
 //! or that never left, is charged nothing;
 //! every other attempt (a 5xx, a stream cut or ended early, an error event, a
@@ -695,6 +697,12 @@ pub(crate) fn send_messages<'a>(
                 );
                 Err(error)
             }
+            Ok(response)
+                if (200..=299).contains(&response.status.as_u16())
+                    && is_json(&response.headers) =>
+            {
+                json_answer(&wire, response).await
+            }
             Ok(response) if (200..=299).contains(&response.status.as_u16()) => {
                 let (status, headers, body, events) = response.into_parts();
                 let body = MessagesStream {
@@ -711,6 +719,18 @@ pub(crate) fn send_messages<'a>(
             Ok(response) => error_answer(&wire, key, response).await,
         }
     })
+}
+
+/// Whether `headers` state the media type `application/json`: a
+/// non-streaming Messages answer. Any other type is read as an event stream,
+/// whose metering fails closed on a body that is not one.
+fn is_json(headers: &nanocode_http::header::HeaderMap) -> bool {
+    headers
+        .get(nanocode_http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/json"))
 }
 
 fn with_events(
@@ -798,6 +818,82 @@ async fn error_answer(
         ),
         events,
     ))
+}
+
+/// Reads a Messages 2xx `application/json` answer whole (a non-streaming
+/// call's `MessageResponse`), records it completed with the `usage` its body
+/// states (unknown when it states none or is not JSON), or failed with an
+/// unknown charge when its body is cut, and hands it on unchanged.
+async fn json_answer(
+    wire: &Wire,
+    response: layer::Response,
+) -> Result<layer::Response, layer::Error> {
+    use nanocode_sync::StreamExt as _;
+    let (status, headers, mut body, events) = response.into_parts();
+    let pending = PendingJson(Some(wire));
+    let mut bytes = Vec::new();
+    let mut cut = None;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend(chunk),
+            Err(error) => {
+                cut = Some(error);
+                break;
+            }
+        }
+    }
+    pending.disarm();
+    if let Some(error) = &cut {
+        wire.failed(
+            Failure::Messages(ClaudeError::Transport(HttpError::from(error.clone()))),
+            Charge::Unknown,
+            None,
+        );
+    } else {
+        let usage = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("usage")
+                    .and_then(serde_json::Value::as_object)
+                    .map(messages_usage)
+            });
+        wire.completed(usage);
+    }
+    Ok(with_events(
+        layer::Response::new(
+            status,
+            headers,
+            Box::pin(Buffered {
+                bytes: Some(bytes),
+                cut,
+            }),
+        ),
+        events,
+    ))
+}
+
+/// A JSON answer [`json_answer`] is still reading: dropped before it is
+/// disarmed (the read cancelled mid-body), the attempt is recorded failed with
+/// an unknown charge, as a dropped [`MessagesStream`] is.
+struct PendingJson<'a>(Option<&'a Wire>);
+
+impl PendingJson<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingJson<'_> {
+    fn drop(&mut self) {
+        if let Some(wire) = self.0.take() {
+            wire.failed(
+                Failure::Messages(ClaudeError::IncompleteStream),
+                Charge::Unknown,
+                None,
+            );
+        }
+    }
 }
 
 /// A body read whole: its bytes, then the failure that cut it, if one did.
@@ -960,23 +1056,51 @@ impl Sse {
         }
     }
 
-    /// The usage the stream stated: the Messages API's four input and output
-    /// classes, disjoint as kata's are.
+    /// The usage the stream stated ([`messages_usage`]).
     fn usage(&self) -> Option<TokenUsage> {
-        let usage = self.usage.as_ref()?;
+        self.usage.as_ref().map(messages_usage)
+    }
+}
+
+/// A Messages `usage` object's charge: the Messages API's four input and
+/// output classes, disjoint as kata's are. When all four are zero they are
+/// summed over its `iterations`, as nanocode's `Usage::count_iterations`
+/// does; never added to non-zero top-level counts.
+fn messages_usage(usage: &serde_json::Map<String, serde_json::Value>) -> TokenUsage {
+    fn stated(usage: &serde_json::Map<String, serde_json::Value>) -> TokenUsage {
         let count = |field: &str| {
             usage
                 .get(field)
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        Some(TokenUsage {
+        TokenUsage {
             input: count("input_tokens"),
             output: count("output_tokens"),
             cache_read: count("cache_read_input_tokens"),
             cache_write: count("cache_creation_input_tokens"),
-        })
+        }
     }
+    let top = stated(usage);
+    if top != TokenUsage::default() {
+        return top;
+    }
+    let Some(iterations) = usage
+        .get("iterations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return top;
+    };
+    iterations
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .map(stated)
+        .fold(top, |sum, one| TokenUsage {
+            input: sum.input.saturating_add(one.input),
+            output: sum.output.saturating_add(one.output),
+            cache_read: sum.cache_read.saturating_add(one.cache_read),
+            cache_write: sum.cache_write.saturating_add(one.cache_write),
+        })
 }
 
 // ── Antigravity / Gemini ─────────────────────────────────────────────────────
@@ -1379,8 +1503,15 @@ impl AntigravitySse {
     }
 }
 
+/// The mock Messages endpoint the client cell runs against (loopback only).
+#[cfg(test)]
+#[path = "../../tests/fixtures/mock_provider.rs"]
+#[allow(dead_code)]
+mod mock_provider;
+
 #[cfg(test)]
 mod tests {
+    use super::mock_provider;
     use super::*;
 
     /// Stream that yields a single chunk and then stays `Pending` indefinitely,
@@ -1443,5 +1574,331 @@ mod tests {
         drop(stream);
         let usage_after_drop = wire.usage().expect("usage after drop");
         assert_eq!(usage_after_drop, usage);
+    }
+
+    /// A transport that answers the one request it is handed with `response`.
+    struct Answers(Mutex<Option<layer::Response>>);
+
+    impl layer::Sender for Answers {
+        fn send(
+            &self,
+            _request: layer::Request,
+        ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
+            let response = self.0.lock().expect("answer").take().expect("one request");
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    /// A 200 answer of `content_type` whose body is `body`.
+    fn answer(content_type: &'static str, body: layer::Body) -> layer::Response {
+        let mut headers = nanocode_http::header::HeaderMap::new();
+        headers.insert(
+            nanocode_http::header::CONTENT_TYPE,
+            nanocode_http::header::HeaderValue::from_static(content_type),
+        );
+        layer::Response::new(nanocode_http::StatusCode::OK, headers, body)
+    }
+
+    /// A body of these chunks, in order.
+    fn chunks(chunks: Vec<Result<Vec<u8>, layer::Error>>) -> layer::Body {
+        Box::pin(nanocode_sync::stream::iter(chunks))
+    }
+
+    /// Hands `response` to [`send_messages`] as the transport's answer to a
+    /// non-streaming Messages request (`keep.rs`'s cache refresh).
+    async fn sent(wire: &Arc<Wire>, response: layer::Response) -> layer::Response {
+        let request = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: br#"{"model":"claude-mock","max_tokens":0,"stream":false,"messages":[]}"#
+                .to_vec()
+                .into(),
+        };
+        let transport = Answers(Mutex::new(Some(response)));
+        send_messages(wire, None, request, layer::Next::new(&transport))
+            .await
+            .expect("the answer is handed on")
+    }
+
+    /// Reads a body whole: its bytes and the detail of the failure that cut
+    /// it, if one did.
+    async fn drained(response: layer::Response) -> (Vec<u8>, Option<String>) {
+        use nanocode_sync::StreamExt as _;
+        let (_, _, mut body, _) = response.into_parts();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(chunk) => bytes.extend(chunk),
+                Err(error) => return (bytes, Some(error.detail().to_owned())),
+            }
+        }
+        (bytes, None)
+    }
+
+    /// A Messages stream through `message_stop` whose `message_start` states
+    /// `usage` and whose `message_delta` states `delta`.
+    fn sse(usage: &serde_json::Value, delta: &serde_json::Value) -> Vec<u8> {
+        format!(
+            "event: message_start\ndata: {}\n\nevent: message_delta\ndata: {}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            serde_json::json!({"type": "message_start", "message": {"usage": usage}}),
+            serde_json::json!({"type": "message_delta", "usage": delta}),
+        )
+        .into_bytes()
+    }
+
+    /// A non-streaming `MessageResponse` stating `usage`.
+    fn message_response(usage: &serde_json::Value) -> Vec<u8> {
+        serde_json::json!({
+            "id": "msg_keep", "type": "message", "role": "assistant",
+            "model": "claude-mock", "content": [], "stop_reason": "max_tokens",
+            "stop_sequence": null, "usage": usage,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// **A 2xx `application/json` Messages answer is metered from its
+    /// `usage`, beside the turn's streams.** One streaming call and one
+    /// non-streaming call (nanocode's prompt-cache keep-warm, `max_tokens: 0`,
+    /// answered `application/json; charset=utf-8`) on one wire: the JSON body
+    /// is handed on byte for byte and the turn's usage is the sum of both.
+    ///
+    /// **Would red if:** every 2xx were read as an event stream (watched: the
+    /// JSON answer ended without `message_stop`, its charge unknown, and
+    /// `wire.usage()` `None`).
+    #[tokio::test]
+    async fn send_messages_meters_200_application_json_without_poisoning_wire() {
+        let wire = Arc::new(Wire::default());
+        let stream = sse(
+            &serde_json::json!({"input_tokens": 4, "cache_creation_input_tokens": 8984,
+                "cache_read_input_tokens": 8782, "output_tokens": 1}),
+            &serde_json::json!({"output_tokens": 964}),
+        );
+        let streamed = sent(
+            &wire,
+            answer("text/event-stream", chunks(vec![Ok(stream.clone())])),
+        )
+        .await;
+        assert_eq!(drained(streamed).await, (stream, None));
+        let refresh = message_response(&serde_json::json!({"input_tokens": 3,
+            "cache_read_input_tokens": 17766, "cache_creation_input_tokens": 0,
+            "output_tokens": 0}));
+        let (head, tail) = refresh.split_at(10);
+        let refreshed = sent(
+            &wire,
+            answer(
+                "Application/JSON; charset=utf-8",
+                chunks(vec![Ok(head.to_vec()), Ok(tail.to_vec())]),
+            ),
+        )
+        .await;
+        assert_eq!(drained(refreshed).await, (refresh, None));
+        assert_eq!(
+            wire.usage(),
+            Some(TokenUsage {
+                input: 4 + 3,
+                output: 964,
+                cache_read: 8782 + 17766,
+                cache_write: 8984,
+            })
+        );
+    }
+
+    /// **A JSON answer that states no usage, or is cut, or is dropped unread,
+    /// fails closed.** On a wire that already metered one answer: a 200
+    /// `application/json` `{}`, one that is not JSON, one cut mid-body, one
+    /// whose read is dropped mid-body, and a 200 `text/plain` dropped unread
+    /// each make the turn's charge unknown.
+    ///
+    /// **Would red if:** an answer stating no usage were charged nothing, or a
+    /// cut or cancelled read recorded nothing.
+    #[tokio::test]
+    async fn send_messages_200_json_fail_closed_on_missing_usage_or_cut() {
+        use nanocode_sync::FutureExt as _;
+
+        let metered = || async {
+            let wire = Arc::new(Wire::default());
+            let body =
+                message_response(&serde_json::json!({"input_tokens": 3, "output_tokens": 0}));
+            drained(sent(&wire, answer("application/json", chunks(vec![Ok(body)]))).await).await;
+            assert!(wire.usage().is_some(), "the first answer is metered");
+            wire
+        };
+
+        let wire = metered().await;
+        let (bytes, cut) = drained(
+            sent(
+                &wire,
+                answer("application/json", chunks(vec![Ok(b"{}".to_vec())])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!((bytes.as_slice(), cut.is_none()), (&b"{}"[..], true));
+        assert_eq!(wire.usage(), None, "an answer stating no usage");
+
+        let wire = metered().await;
+        let body = b"{\"usage\": {\"input_tokens\": 3".to_vec();
+        drained(sent(&wire, answer("application/json", chunks(vec![Ok(body)]))).await).await;
+        assert_eq!(wire.usage(), None, "an answer that is not JSON");
+
+        let wire = metered().await;
+        let body = chunks(vec![
+            Ok(b"{\"usage\":".to_vec()),
+            Err(layer::Error::new("reset")),
+        ]);
+        let (bytes, cut) = drained(sent(&wire, answer("application/json", body)).await).await;
+        assert_eq!(bytes, b"{\"usage\":");
+        assert_eq!(cut.as_deref(), Some("reset"));
+        assert_eq!(wire.usage(), None, "an answer cut mid-body");
+
+        let wire = metered().await;
+        let body = Box::pin(YieldThenPending(Some(b"{\"usage\":".to_vec())));
+        let request = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: br#"{"model":"claude-mock","max_tokens":0,"messages":[]}"#
+                .to_vec()
+                .into(),
+        };
+        let transport = Answers(Mutex::new(Some(answer("application/json", body))));
+        let read = send_messages(&wire, None, request, layer::Next::new(&transport));
+        assert!(
+            read.now_or_never().is_none(),
+            "the read is pending mid-body"
+        );
+        assert_eq!(
+            wire.usage(),
+            None,
+            "an answer whose read was dropped mid-body"
+        );
+
+        let wire = metered().await;
+        let body = chunks(vec![Ok(b"usage: none".to_vec())]);
+        drop(sent(&wire, answer("text/plain", body)).await);
+        assert_eq!(
+            wire.usage(),
+            None,
+            "an unexpected content type dropped unread"
+        );
+    }
+
+    /// **A `usage` whose top-level counts are all zero is summed over its
+    /// `iterations`, on a stream and a JSON answer alike; one with non-zero
+    /// counts is not summed again.** As nanocode's `Usage::count_iterations`.
+    ///
+    /// **Would red if:** the iterations were ignored (charged zero) or added
+    /// to the top-level counts (charged twice).
+    #[tokio::test]
+    async fn messages_usage_sums_iterations_when_top_level_counts_are_zero() {
+        let iterations = serde_json::json!([
+            {"input_tokens": 2, "output_tokens": 5, "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 7},
+            {"input_tokens": 1, "output_tokens": 3, "cache_read_input_tokens": 50,
+                "cache_creation_input_tokens": 0},
+        ]);
+        let summed = TokenUsage {
+            input: 3,
+            output: 8,
+            cache_read: 150,
+            cache_write: 7,
+        };
+        let zero = serde_json::json!({"input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "iterations": iterations});
+        let stated = serde_json::json!({"input_tokens": 3, "output_tokens": 8,
+            "cache_read_input_tokens": 150, "cache_creation_input_tokens": 7,
+            "iterations": iterations});
+
+        for usage in [&zero, &stated] {
+            let wire = Arc::new(Wire::default());
+            let stream = sse(
+                usage,
+                &serde_json::json!({"output_tokens": usage["output_tokens"]}),
+            );
+            drained(sent(&wire, answer("text/event-stream", chunks(vec![Ok(stream)]))).await).await;
+            assert_eq!(wire.usage(), Some(summed), "a stream stating {usage}");
+
+            let wire = Arc::new(Wire::default());
+            let body = message_response(usage);
+            drained(sent(&wire, answer("application/json", chunks(vec![Ok(body)]))).await).await;
+            assert_eq!(wire.usage(), Some(summed), "a JSON answer stating {usage}");
+        }
+    }
+
+    /// **A real nanocode Messages client's streaming and non-streaming calls
+    /// are both metered through kata's [`MessagesMark`].** A
+    /// `ClaudeClient` whose layer is the mark, against the mock provider: one
+    /// `stream` call (answered `text/event-stream`) and one `create` call
+    /// (answered `200 application/json`, as the keep-warm refresh is) on one
+    /// wire; the turn's usage is the exact sum, read off the wire, and the
+    /// mock logged both requests.
+    ///
+    /// **Would red if:** a 2xx `application/json` answer were read as an event
+    /// stream (watched: `wire.usage()` `None`).
+    ///
+    /// [`MessagesMark`]: super::super::session::MessagesMark
+    #[tokio::test]
+    async fn a_claude_client_stream_and_create_through_the_mark_meter_their_sum() {
+        use nanocode_sync::StreamExt as _;
+
+        super::super::platform::install().expect("kata's platform host installs");
+        let created = serde_json::json!({"input_tokens": 3, "cache_read_input_tokens": 17766,
+            "cache_creation_input_tokens": 0, "output_tokens": 0});
+        let provider = mock_provider::MockProvider::start(vec![
+            mock_provider::claude_text_reply_using(
+                "hello",
+                serde_json::json!({"input_tokens": 10, "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 20, "output_tokens": 1}),
+                5,
+            ),
+            mock_provider::Reply::Status(
+                200,
+                serde_json::from_slice(&message_response(&created)).expect("JSON"),
+            ),
+        ])
+        .await;
+        let wire = Arc::new(Wire::default());
+        let client = nanocode_backend_claude::ClaudeClient::with_api_key(
+            format!("{}/messages", provider.url),
+            "sk-ant-unit-not-a-key".to_owned(),
+        )
+        .with_http_layer(super::super::session::MessagesMark {
+            gate: Arc::new(TurnGate::new()),
+            wire: Arc::clone(&wire),
+            gateway: None,
+        });
+        let request: nanocode_backend_claude::MessagesRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "claude-mock", "max_tokens": 64,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            }))
+            .expect("a Messages request");
+
+        let mut stream = client.stream(&request).await.expect("the stream opens");
+        while let Some(event) = stream.next().await {
+            event.expect("a stream event");
+        }
+        drop(stream);
+        let response = client.create(&request).await.expect("the create answers");
+        assert_eq!(response.usage.cache_read_input_tokens, 17766);
+
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "one stream and one create sent"
+        );
+        assert_eq!(
+            wire.usage(),
+            Some(TokenUsage {
+                input: 10 + 3,
+                output: 5,
+                cache_read: 100 + 17766,
+                cache_write: 20,
+            })
+        );
     }
 }
