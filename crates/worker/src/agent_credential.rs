@@ -389,12 +389,6 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// The mock token issuer the `kata_login` rotation cells refresh against
-/// (loopback only).
-#[cfg(test)]
-#[path = "../tests/fixtures/mock_issuer.rs"]
-mod mock_issuer;
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -856,86 +850,6 @@ mod tests {
         let resolved =
             resolve_agent_credential(&spec, &source).expect("an env: key needs no owner home");
         assert_eq!(openai_bearer(&resolved), "sk-env");
-    }
-
-    /// **Two refreshes of one login file rotate it once.** Two credential
-    /// sources over the SAME ChatGPT login (two loads, each its own nanocode
-    /// subscription and its own open of the lock file, as two processes have)
-    /// resolve at once a login whose access token is already expired, against a
-    /// MOCK issuer that rotates the refresh token on each exchange, holds each
-    /// rotation for 400 ms, and refuses a rotated token as reused. The issuer
-    /// rotates exactly once and sees no reuse; both turns present the token
-    /// that one rotation minted; and the file, read raw, holds the rotated
-    /// refresh token at nanocode generation 1.
-    ///
-    /// **Would red if:** the refresh did not hold the store's lock across the
-    /// issuer round trip, or presented a refresh token the store no longer
-    /// holds (two rotations, or one refused as reuse).
-    #[test]
-    fn two_refreshes_of_one_file_rotate_once() {
-        let issuer = mock_issuer::MockIssuer::start(
-            "acct-owner",
-            "rt-0",
-            std::time::Duration::from_millis(400),
-        );
-        let owner = tempfile::tempdir().unwrap();
-        let logins = kata_agent_nanocode::credential::logins_dir(owner.path());
-        let local = kata_agent_nanocode::credential::Issuer::local_for_test(&issuer.url);
-        kata_agent_nanocode::credential::store_chatgpt_seed_for_test(
-            &logins,
-            &mock_issuer::access_token("acct-owner", mock_issuer::now_secs() - 60, 0),
-            "rt-0",
-            "acct-owner",
-            &local,
-        )
-        .expect("the seeded login");
-        let spec = turn(
-            AdapterKind::NanocodeOpenai,
-            CredentialMode::Subscription,
-            CredentialSource::KataLogin,
-        );
-        let start = std::sync::Barrier::new(2);
-        let bearers = std::thread::scope(|scope| {
-            let turns = [0, 1].map(|_| {
-                let source = AgentCredentialSource::for_test(BTreeMap::new())
-                    .with_logins_dir(crate::owner_home::KataLoginsDir::Resolved(logins.clone()))
-                    .with_login_issuer(local.clone());
-                let (spec, start) = (&spec, &start);
-                scope.spawn(move || {
-                    start.wait();
-                    resolve_agent_credential(spec, &source)
-                        .map(|resolved| openai_bearer(&resolved))
-                        .map_err(|error| error.to_string())
-                })
-            });
-            turns.map(|turn| turn.join().expect("the turn's thread"))
-        });
-        assert_eq!(
-            (issuer.rotations(), issuer.reused()),
-            (1, 0),
-            "one rotation and no reuse: {bearers:?}"
-        );
-        let payload = |token: &str| token.split('.').nth(1).map(str::to_owned);
-        for bearer in &bearers {
-            let bearer = bearer.as_ref().expect("both turns load the login");
-            let claims: serde_json::Value = serde_json::from_slice(
-                &base64::Engine::decode(
-                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                    payload(bearer).expect("a JWT"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(claims["serial"], 1, "the one rotation's token: {claims}");
-        }
-        assert_eq!(bearers[0], bearers[1]);
-        let stored: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(logins.join("openai-chatgpt.json")).unwrap())
-                .unwrap();
-        let state: serde_json::Value =
-            serde_json::from_str(stored["state"].as_str().expect("the opaque state")).unwrap();
-        assert_eq!(state["credential"]["refresh_token"], "rt-1", "{state}");
-        assert_eq!(state["credential"]["generation"], 1, "{state}");
     }
 
     /// The variable whose value the non-UTF-8 cell plants as an `env:` key.

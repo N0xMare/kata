@@ -1957,6 +1957,39 @@ fn youki_command(youki: &PinnedRuntime, staged: &Materialized) -> Command {
 mod tests {
     use super::*;
 
+    /// The executable `program` resolves to on this process's `PATH`, as the
+    /// shell would find it — a Nix-only capsule has no `/bin/sh` or `/bin/cat`.
+    ///
+    /// Never canonicalized: when `sh` is a symlink to a multi-call `busybox`, the
+    /// link's own name is what dispatches the applet. Panics, naming `program` and
+    /// `PATH`, when nothing matches — a missing tool must red, never skip.
+    fn resolve_in_path(program: &str) -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(program);
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let resolved = if candidate.is_relative() {
+                std::env::current_dir()
+                    .expect("the current directory")
+                    .join(candidate)
+            } else {
+                candidate
+            };
+            assert!(
+                !resolved.to_string_lossy().chars().any(char::is_whitespace),
+                "{program} resolves to `{}`, which a shebang line cannot carry",
+                resolved.display()
+            );
+            return resolved;
+        }
+        panic!("no executable `{program}` on PATH `{}`", path.display());
+    }
+
     /// A file on disk standing in for the `kata-oci-hook` member, with its real
     /// sha256 — the pin and the path are the two halves the check holds apart.
     fn hook_file(bytes: &[u8]) -> (PathBuf, String) {
@@ -2292,10 +2325,15 @@ mod tests {
         std::fs::create_dir_all(&root).expect("a scratch root");
         let record = root.join("environ");
         let script = root.join("youki");
+        // The trailing `exit 0` keeps `cat` a child: bash and busybox ash exec a sole
+        // final command in place of the shell, which would make `$$` `cat`, whose
+        // environment the shell populated.
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n/bin/cat /proc/$$/environ > {}\n",
+                "#!{}\n{} /proc/$$/environ > {}\nexit 0\n",
+                resolve_in_path("sh").display(),
+                resolve_in_path("cat").display(),
                 record.display()
             ),
         )
@@ -2358,7 +2396,11 @@ mod tests {
         let container_dir = state_root.join("leased-container");
         std::fs::create_dir_all(&container_dir).expect("create container dir");
         let fake_youki = root.join("fake-youki");
-        std::fs::write(&fake_youki, "#!/bin/sh\nexit 0\n").expect("write fake youki");
+        std::fs::write(
+            &fake_youki,
+            format!("#!{}\nexit 0\n", resolve_in_path("sh").display()),
+        )
+        .expect("write fake youki");
         std::fs::set_permissions(&fake_youki, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake youki");
 

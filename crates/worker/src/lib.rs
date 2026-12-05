@@ -153,3 +153,40 @@ pub use sandbox_posture::{
     LeverDirection, log_containment_posture, log_containment_posture_once,
 };
 pub use worker_loop::worker_loop;
+
+/// The executable `program` resolves to on this process's `PATH`, as the shell
+/// would find it — a Nix-only capsule has no `/bin/sh`, `/bin/cat` or `/bin/true`.
+///
+/// Follows symlinks to test the target is an executable file, but returns the
+/// UNcanonicalized path: when `sh` is a symlink to a multi-call `busybox`, the
+/// link's own name is what dispatches the applet. Panics, naming `program` and
+/// `PATH`, when nothing matches — a test missing its tool reds, never skips.
+#[cfg(any(test, feature = "test-support"))]
+pub fn resolve_in_path(program: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        let resolved = if candidate.is_relative() {
+            std::env::current_dir()
+                .expect("the current directory")
+                .join(candidate)
+        } else {
+            candidate
+        };
+        // A shebang line ends its interpreter at the first whitespace.
+        assert!(
+            !resolved.to_string_lossy().chars().any(char::is_whitespace),
+            "{program} resolves to `{}`, which a shebang line cannot carry",
+            resolved.display()
+        );
+        return resolved;
+    }
+    panic!("no executable `{program}` on PATH `{}`", path.display());
+}

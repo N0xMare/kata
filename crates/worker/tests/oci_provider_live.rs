@@ -2211,7 +2211,12 @@ async fn the_prepare_budget_is_checked_again_after_the_provider_handshake_body()
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\ntouch {launched}\nsleep 3\ncat {hello}\nhead -c 1 > {assigned}\n",
+            "#!{sh}\nexport PATH='{path}'\n: > {launched}\nsleep 3\ncat {hello}\nhead -c 1 > {assigned}\n",
+            sh = kata_worker::resolve_in_path("sh").display(),
+            // The supervisor launches the provider with a cleared environment.
+            path = std::env::var("PATH")
+                .expect("this process holds a UTF-8 PATH")
+                .replace('\'', r"'\''"),
             launched = launched.display(),
             hello = hello.display(),
             assigned = assigned.display(),
@@ -2719,7 +2724,8 @@ fn recording_runtime(record: &Path, real: &str) -> PinnedRuntime {
     use std::os::unix::fs::PermissionsExt as _;
     let script = record.join("youki");
     let body = format!(
-        "#!/bin/sh\n{BUSYBOX}/bin/busybox cp /proc/$$/environ {record}/environ.$$\nexec {real} \"$@\"\n",
+        "#!{sh}\n{BUSYBOX}/bin/busybox cp /proc/$$/environ {record}/environ.$$\nexec {real} \"$@\"\n",
+        sh = kata_worker::resolve_in_path("sh").display(),
         record = record.display(),
     );
     std::fs::write(&script, body.as_bytes()).expect("writing the recording runtime");

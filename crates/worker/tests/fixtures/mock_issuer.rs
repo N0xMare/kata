@@ -8,8 +8,10 @@
 //! serializes two refreshes is the caller's, never the mock's. It binds
 //! `127.0.0.1` only; no cell built on it reaches a real issuer.
 //!
-//! Included by `#[path]` into `agent_credential`'s cells, its only user, so a
-//! change here routes to this crate; not every item is used by every cell.
+//! Included by `#[path]` into the `agent_credential_rotation` test binary, its
+//! only user — never into the lib's cells, which stay loopback-free so they run
+//! in an offline network namespace — so a change here routes to this crate; not
+//! every item is used by every cell.
 #![allow(dead_code)]
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};

@@ -1916,8 +1916,10 @@ Error: container rt-2965160 does not exist.
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n/bin/cat /proc/$$/environ > {dir}/environ.$3\n\
+                "#!{sh}\n{cat} /proc/$$/environ > {dir}/environ.$3\n\
                  [ \"$3\" = state ] && echo '{{\"status\":\"running\"}}'\nexit 0\n",
+                sh = crate::resolve_in_path("sh").display(),
+                cat = crate::resolve_in_path("cat").display(),
                 dir = root.path().display(),
             ),
         )

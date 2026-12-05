@@ -5751,8 +5751,8 @@ pins = "a `kata_login` turn's bearer is the key in the logins directory the bina
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "lib"
-test = "agent_credential::tests::two_refreshes_of_one_file_rotate_once"
+binary = "agent_credential_rotation"
+test = "two_refreshes_of_one_file_rotate_once"
 kind = "host-free"
 layer = "L1"
 pins = "two loads of one expired ChatGPT login (two subscriptions, two opens of its lock, as two processes) against a MOCK rotating issuer rotate it exactly once with no reuse; both turns present the one minted token, and the raw file holds the rotated refresh token at generation 1"
@@ -13758,8 +13758,8 @@ pins = "over both harness kinds and both modes, the worker's `LoginProvider::fil
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "lib"
-test = "agent_credential::tests::two_refreshes_of_one_file_rotate_once"
+binary = "agent_credential_rotation"
+test = "two_refreshes_of_one_file_rotate_once"
 kind = "host-free"
 layer = "L1"
 pins = "two concurrent resolves (two threads, two credential sources over one logins directory) of one expired ChatGPT login against a MOCK rotating issuer rotate it exactly once with no reuse; both bearers are the one rotation's token (serial 1), and the file read raw holds refresh token `rt-1` at generation 1"
@@ -13994,7 +13994,7 @@ binary = "lib"
 test = "oci_runtime::tests::the_watchdogs_unit_kill_keeps_only_the_user_manager_variables"
 kind = "host-free"
 layer = "L1"
-pins = "`unit_kill_command(\"youki-probe.scope\")`, built while the test process holds `HOME`, is program `systemctl` with args `--user kill --signal=KILL youki-probe.scope`, its `Debug` form starts `env -i ` (the environment is cleared), and every variable it sets is one of `SYSTEMD_RUN_ENV` with a value; every `SYSTEMD_RUN_ENV` name is in `CREDENTIAL_ENV_RESERVED`. Watched red with the watchdog's command built by `Command::new(\"systemctl\")` (no `env -i`), and with a scratch name added to `SYSTEMD_RUN_ENV`."
+pins = "`unit_kill_command(\"youki-probe.scope\")`, built while the test process holds a variable outside `SYSTEMD_RUN_ENV` (cargo's; `HOME` may be unset in a command capsule), is program `systemctl` with args `--user kill --signal=KILL youki-probe.scope`, its `Debug` form starts `env -i ` (the environment is cleared), and every variable it sets is one of `SYSTEMD_RUN_ENV` with a value; every `SYSTEMD_RUN_ENV` name is in `CREDENTIAL_ENV_RESERVED`. Watched red with the watchdog's command built by `Command::new(\"systemctl\")` (no `env -i`), and with a scratch name added to `SYSTEMD_RUN_ENV`."
 
 [[construct.cell]]
 package = "kata-provider-youki"

@@ -39,6 +39,19 @@ use kata_worker::provider_supervisor::{ProviderLaunchSpec, ProviderSupervisor, S
 const NAME: &str = "deadline-fixture";
 const ASSIGNMENT: &str = "deadline-assignment";
 
+/// A fake provider's first lines: the shebang of the `sh` on this process's `PATH`
+/// (a Nix-only host has no `/bin/sh`), then that `PATH` exported, because
+/// [`ProviderSupervisor::launch`] clears the environment and the fakes run `cat`,
+/// `head` and `sleep`.
+fn script_preamble() -> String {
+    let path = std::env::var("PATH").expect("this process holds a UTF-8 PATH");
+    format!(
+        "#!{sh}\nexport PATH='{path}'\n",
+        sh = kata_worker::resolve_in_path("sh").display(),
+        path = path.replace('\'', r"'\''"),
+    )
+}
+
 /// The measured basis the supervisor hands the fake and the fake's hello echoes. Literal:
 /// these cells run on any host, and the property under test is the frame budget.
 fn basis() -> OciMeasuredBasis {
@@ -103,7 +116,8 @@ fn fake_provider(dir: &Path, body: &str) -> PathBuf {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nACCEPTED={accepted}\nCOMPLETED={completed}\ncat {hello}\n{body}\n",
+            "{preamble}ACCEPTED={accepted}\nCOMPLETED={completed}\ncat {hello}\n{body}\n",
+            preamble = script_preamble(),
             accepted = accepted.display(),
             completed = completed.display(),
             hello = hello.display(),
@@ -285,7 +299,8 @@ async fn a_provider_from_another_certificate_vocabulary_is_refused_by_name_at_th
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\ncat {hello}\nexec cat > /dev/null\n",
+            "{preamble}cat {hello}\nexec cat > /dev/null\n",
+            preamble = script_preamble(),
             hello = hello.display()
         ),
     )

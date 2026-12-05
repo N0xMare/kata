@@ -649,11 +649,14 @@ mod tests {
             .collect()
     }
 
-    /// A prefix that runs `/bin/true` with no argv, carrying `floor` as the kata
+    /// A prefix that runs `true` with no argv, carrying `floor` as the kata
     /// floor. `None` is the "no floor requested" state.
     fn floor_prefix(floor: Option<Vec<u8>>) -> CommandPrefix {
         CommandPrefix {
-            program: "/bin/true".into(),
+            program: crate::resolve_in_path("true")
+                .to_string_lossy()
+                .into_owned()
+                .into(),
             args: vec![],
             kata_floor_bpf: floor,
             resource_bounds: ResourceBounds::default(),
@@ -668,7 +671,7 @@ mod tests {
     /// zero-filled buffer is not valid cBPF (the last instruction must be a
     /// `BPF_RET`), so the kernel rejects it with `EINVAL` whether or not kata's
     /// parent-side guard exists. With an allow-all program, deleting a guard
-    /// lets the kernel LOAD the filter and `/bin/true` run, so the cell reds on
+    /// lets the kernel LOAD the filter and `true` run, so the cell reds on
     /// the spawn succeeding rather than on an errno the kernel happened to pick.
     fn allow_all_program(instructions: usize) -> Vec<u8> {
         const RET_ALLOW: [u8; 8] = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x7f];
@@ -704,7 +707,7 @@ mod tests {
     /// without one: `Some(empty)` fails the spawn closed with `EINVAL`.
     ///
     /// **Would red if:** the guard became `if bytes.is_empty() { return; }` —
-    /// `/bin/true` would then run unfloored and `expect_err` fails. **Would NOT
+    /// `true` would then run unfloored and `expect_err` fails. **Would NOT
     /// red if** the guard were deleted outright: `seccomp(2)` rejects a
     /// zero-length program with `EINVAL` too. The parent-side guard buys a NAMED,
     /// logged, kernel-independent refusal; the two cells below are the
@@ -729,7 +732,7 @@ mod tests {
     /// The fixture is the worst case: a whole, loadable allow-all instruction
     /// plus seven trailing bytes. `as_chunks` silently DISCARDS a trailing partial
     /// chunk, so without the guard the kernel accepts the one-instruction prefix
-    /// and `/bin/true` exits 0.
+    /// and `true` exits 0.
     ///
     /// **Would red if:** the `% SOCK_FILTER_BYTES` guard were dropped or
     /// short-circuited — the spawn then SUCCEEDS and `expect_err` fails.
@@ -787,10 +790,10 @@ mod tests {
             .expect("a prefix with no floor must spawn")
             .wait()
             .await
-            .expect("wait for /bin/true");
+            .expect("wait for true");
         assert!(
             status.success(),
-            "/bin/true must run to completion when no floor is requested, got {status:?}"
+            "true must run to completion when no floor is requested, got {status:?}"
         );
     }
 }

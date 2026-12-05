@@ -202,7 +202,8 @@ fn install_fake_provider(root: &Path) -> (OciProviderInstallation, PathBuf) {
     std::fs::write(
         &binary,
         format!(
-            "#!/bin/sh\ntouch {marker}\nexit 0\n",
+            "#!{sh}\n: > {marker}\nexit 0\n",
+            sh = kata_worker::resolve_in_path("sh").display(),
             marker = marker.display()
         ),
     )

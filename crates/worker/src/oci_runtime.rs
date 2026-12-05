@@ -2091,8 +2091,9 @@ mod tests {
     /// The command is read before it is spawned (a timeout is what spawns it, and
     /// `systemctl` is resolved off `PATH`, so no recording stand-in can take its
     /// place): its `Debug` form opens `env -i` only when the environment is
-    /// cleared, and every variable it sets is named. This test process holds `HOME`
-    /// and cargo's variables, so an inherited environment would carry them.
+    /// cleared, and every variable it sets is named. This test process holds a
+    /// variable outside [`SYSTEMD_RUN_ENV`] (cargo's, at least — `HOME` may be unset
+    /// in a command capsule), so an inherited environment would carry it.
     ///
     /// **Would red if:** the watchdog's `systemctl` were built without clearing the
     /// environment (measured: with the clear absent, the `Debug` form has no
@@ -2100,8 +2101,8 @@ mod tests {
     #[test]
     fn the_watchdogs_unit_kill_keeps_only_the_user_manager_variables() {
         assert!(
-            std::env::var_os("HOME").is_some(),
-            "this process holds no HOME, so its absence would prove nothing"
+            std::env::vars_os().any(|(name, _)| !SYSTEMD_RUN_ENV.iter().any(|kept| name == *kept)),
+            "this process holds nothing beyond {SYSTEMD_RUN_ENV:?}, so its absence would prove nothing"
         );
         let command = unit_kill_command("youki-probe.scope");
         assert_eq!(command.get_program(), "systemctl");
@@ -2150,7 +2151,9 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n/bin/cat /proc/$$/environ > {}\necho 'youki version 0.7.0'\n",
+                "#!{}\n{} /proc/$$/environ > {}\necho 'youki version 0.7.0'\n",
+                crate::resolve_in_path("sh").display(),
+                crate::resolve_in_path("cat").display(),
                 record.display()
             ),
         )

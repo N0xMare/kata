@@ -54,7 +54,8 @@
 //! `flock` locks belong to an open file description, so two loads in ONE
 //! process contend exactly as two processes do: each turn loads its own source
 //! and the lock, not a process-local cache, is what serializes them
-//! (`two_refreshes_of_one_file_rotate_once`, in the worker's credential lift).
+//! (`two_refreshes_of_one_file_rotate_once`, in the worker's
+//! `agent_credential_rotation` test binary).
 //!
 //! Stated residuals: a process that dies between the issuer's answer and the
 //! commit loses the rotated token, and the next refresh is refused as reuse
@@ -3250,13 +3251,13 @@ mod tests {
         .expect("restored to owner-only, the key loads again");
     }
 
-    /// The command after a refusal's `fix: `, run by `/bin/sh` exactly as
+    /// The command after a refusal's `fix: `, run by the `sh` on `PATH` exactly as
     /// printed: the remedy is proven by the shell and the filesystem.
     fn run_printed_fix(refusal: &str) {
         let (_, command) = refusal
             .rsplit_once("fix: ")
             .unwrap_or_else(|| panic!("the refusal prints no fix: {refusal}"));
-        let status = std::process::Command::new("/bin/sh")
+        let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(command)
             .status()

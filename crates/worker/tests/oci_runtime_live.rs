@@ -1420,7 +1420,9 @@ fn the_certification_runtime_keeps_only_the_allowlisted_environment_live() {
             std::fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\n/bin/cat /proc/$$/environ > {dir}/environ.$1\nexec {real} \"$@\"\n",
+                    "#!{sh}\n{cat} /proc/$$/environ > {dir}/environ.$1\nexec {real} \"$@\"\n",
+                    sh = kata_worker::resolve_in_path("sh").display(),
+                    cat = kata_worker::resolve_in_path("cat").display(),
                     dir = record.path().display(),
                     real = pin.store_path(),
                 ),
