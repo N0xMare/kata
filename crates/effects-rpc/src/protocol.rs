@@ -492,6 +492,67 @@ pub enum EffectsRpcRequest {
     },
 }
 
+impl EffectsRpcRequest {
+    /// The wire method name: exactly this variant's serde `method` tag.
+    #[must_use]
+    pub const fn method_name(&self) -> &'static str {
+        match self {
+            Self::Ping => "ping",
+            Self::ListRepos => "list_repos",
+            Self::Backend => "backend",
+            Self::PromotionSnapshotsDirty => "promotion_snapshots_dirty",
+            Self::ResolveTarget { .. } => "resolve_target",
+            Self::ReleaseTargetPins { .. } => "release_target_pins",
+            Self::SweepTargetPins => "sweep_target_pins",
+            Self::CreateWorkspace { .. } => "create_workspace",
+            Self::RefuseUnsupportedRepositoryFeatures { .. } => {
+                "refuse_unsupported_repository_features"
+            }
+            Self::CommittedBaseTree { .. } => "committed_base_tree",
+            Self::CommittedBaseGitHistory { .. } => "committed_base_git_history",
+            Self::LookupWorkspace { .. } => "lookup_workspace",
+            Self::WorkspaceStatus { .. } => "workspace_status",
+            Self::RemoveWorkspace { .. } => "remove_workspace",
+            Self::ReapTerminalWorkspaces { .. } => "reap_terminal_workspaces",
+            Self::PromoteWorkspace { .. } => "promote_workspace",
+            Self::ParkWorkspace { .. } => "park_workspace",
+            Self::ParkedRefName { .. } => "parked_ref_name",
+            Self::LookupParkedWorkspace { .. } => "lookup_parked_workspace",
+            Self::LookupPromotedWorkspace { .. } => "lookup_promoted_workspace",
+            Self::ApplyWorkDelta { .. } => "apply_work_delta",
+            Self::ClassifyWorkApply { .. } => "classify_work_apply",
+            Self::RepairStaleCheckout { .. } => "repair_stale_checkout",
+            Self::CommitWorkspaceEffect { .. } => "commit_workspace_effect",
+            Self::ParkWorkspaceEffect { .. } => "park_workspace_effect",
+            Self::PromoteWorkspaceEffect { .. } => "promote_workspace_effect",
+            Self::WorkspaceEffectDeliveredCommit { .. } => "workspace_effect_delivered_commit",
+            Self::RequireCleanRecordedCandidate { .. } => "require_clean_recorded_candidate",
+            Self::ClassifyWorkspaceEffect { .. } => "classify_workspace_effect",
+            Self::EnsureWorkspaceRef { .. } => "ensure_workspace_ref",
+            Self::TeardownWorkspaceEffect { .. } => "teardown_workspace_effect",
+            Self::WriteWorkspaceEffectForgeRef { .. } => "write_workspace_effect_forge_ref",
+            Self::PushWorkspaceEffectRefExpecting { .. } => "push_workspace_effect_ref_expecting",
+            Self::ParkWorkspaceRecorded { .. } => "park_workspace_recorded",
+            Self::RecordedWorkspaceStatus { .. } => "recorded_workspace_status",
+            Self::RecordedCommitDiff { .. } => "recorded_commit_diff",
+            Self::RecordedCommitTextDiff { .. } => "recorded_commit_text_diff",
+            Self::WorkspaceEffectCandidateCommit { .. } => "workspace_effect_candidate_commit",
+            Self::CommitTreeId { .. } => "commit_tree_id",
+            Self::WorkspaceEffectCandidateTree { .. } => "workspace_effect_candidate_tree",
+            Self::ForgeExportRemote { .. } => "forge_export_remote",
+            Self::ForgeExportRepository { .. } => "forge_export_repository",
+            Self::ForgeRemoteHead { .. } => "forge_remote_head",
+            Self::QueryRevset { .. } => "query_revset",
+            Self::ForgeCreatePullRequest { .. } => "forge_create_pull_request",
+            Self::ForgeConfirmRepository { .. } => "forge_confirm_repository",
+            Self::ForgeFindOpenPr { .. } => "forge_find_open_pr",
+            Self::ForgeFindMarkedPullRequest { .. } => "forge_find_marked_pull_request",
+            Self::ForgeResolvePullRequest { .. } => "forge_resolve_pull_request",
+            Self::ForgeRepositoryUrl { .. } => "forge_repository_url",
+        }
+    }
+}
+
 /// Typed RPC success payloads returned by `kata-effects`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "result_type", rename_all = "snake_case")]

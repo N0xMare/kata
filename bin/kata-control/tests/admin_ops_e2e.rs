@@ -381,3 +381,107 @@ fn config_check_backup_restore_repair_and_environment_release_roundtrip() {
         "expected identified-directory refusal"
     );
 }
+
+/// `serve` refuses a zero `kata-effects` I/O timeout — from the flag and from
+/// `KATA_EFFECTS_IO_TIMEOUT_SECS`, with or without an effects endpoint — before
+/// it loads config or touches a data directory.
+#[test]
+fn serve_refuses_zero_effects_io_timeout_from_flag_and_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_cfg = tmp.path().join("does-not-exist.toml");
+    let fake_sock = tmp.path().join("unused.sock");
+
+    let flag = StdCommand::new(control_bin())
+        .args(["serve", "--config", missing_cfg.to_str().unwrap()])
+        .args(["--effects-io-timeout-secs", "0"])
+        .env_remove("KATA_EFFECTS_IO_TIMEOUT_SECS")
+        .output()
+        .expect("run kata-control serve");
+    let flag_with_sock = StdCommand::new(control_bin())
+        .args(["serve", "--config", missing_cfg.to_str().unwrap()])
+        .args(["--effects-socket", fake_sock.to_str().unwrap()])
+        .args(["--effects-io-timeout-secs", "0"])
+        .env_remove("KATA_EFFECTS_IO_TIMEOUT_SECS")
+        .output()
+        .expect("run kata-control serve");
+    let env = StdCommand::new(control_bin())
+        .args(["serve", "--config", missing_cfg.to_str().unwrap()])
+        .args(["--effects-socket", fake_sock.to_str().unwrap()])
+        .env("KATA_EFFECTS_IO_TIMEOUT_SECS", "0")
+        .output()
+        .expect("run kata-control serve");
+    for out in [flag, flag_with_sock, env] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "zero timeout must be refused: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "--effects-io-timeout-secs (KATA_EFFECTS_IO_TIMEOUT_SECS) must be non-zero"
+            ),
+            "{stderr}"
+        );
+    }
+}
+
+/// `serve` forwards `--effects-io-timeout-secs` and `KATA_EFFECTS_IO_TIMEOUT_SECS`
+/// into `RemoteEffectsClient`: against a silent `kata-effects` peer, the startup
+/// `ping` times out after `1s` instead of waiting for the 330s default.
+#[test]
+fn serve_wires_effects_io_timeout_to_remote_client() {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    for via_env in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_path = tmp.path().join("kata.toml");
+        write_config(&cfg_path, &data_dir, "effects-timeout-wire", "");
+
+        let sock_path = tmp.path().join("silent-effects.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind silent effects socket");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_peer = Arc::clone(&accepts);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_peer.fetch_add(1, Ordering::SeqCst);
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).expect("read ping frame len");
+            let mut body = vec![0u8; usize::try_from(u32::from_be_bytes(len)).unwrap()];
+            stream.read_exact(&mut body).expect("read ping frame body");
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            drop(stream);
+            listener.set_nonblocking(true).expect("nonblocking");
+            while listener.accept().is_ok() {
+                accepts_peer.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut cmd = StdCommand::new(control_bin());
+        cmd.args(["serve", "--config", cfg_path.to_str().unwrap()])
+            .args(["--effects-socket", sock_path.to_str().unwrap()]);
+        if via_env {
+            cmd.env("KATA_EFFECTS_IO_TIMEOUT_SECS", "1");
+        } else {
+            cmd.env_remove("KATA_EFFECTS_IO_TIMEOUT_SECS")
+                .args(["--effects-io-timeout-secs", "1"]);
+        }
+        let out = cmd.output().expect("run kata-control serve");
+        drop(release_tx);
+        peer.join().unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "silent peer must fail: {stderr}");
+        assert!(
+            stderr.contains("kata-effects rpc ping")
+                && stderr.contains("timed out waiting for response after 1s"),
+            "expected wired 1s timeout in stderr (via_env={via_env}): {stderr}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+}

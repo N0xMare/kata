@@ -113,6 +113,9 @@ pub const REPOSITORY_NOT_DURABLE: &str = "repository_not_durable";
 /// barrier. Refused by name wherever kata reads such a commit; never repaired.
 pub const REPOSITORY_TORN: &str = "repository_torn";
 
+/// A single `syncfs` at least this long is logged (and only logged).
+const SLOW_SYNCFS_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `syncfs(2)` over every filesystem holding a repository.
 pub(crate) struct RepositoryBarrier {
     /// One open directory per distinct filesystem (by device), opened before
@@ -171,7 +174,20 @@ impl RepositoryBarrier {
     /// failed.
     pub(crate) fn sync(&self, what: &str) -> KataResult<()> {
         for (dir, file) in &self.filesystems {
-            nix::unistd::syncfs(file.as_raw_fd()).map_err(|errno| {
+            let started = std::time::Instant::now();
+            let synced = nix::unistd::syncfs(file.as_raw_fd());
+            let elapsed = started.elapsed();
+            // Observation only: a slow barrier is still the barrier. It is the
+            // usual cause of a kata-effects RPC outliving its client's timeout.
+            if elapsed >= SLOW_SYNCFS_WARN_AFTER {
+                tracing::warn!(
+                    what,
+                    dir = %dir.display(),
+                    elapsed_ms = elapsed.as_millis(),
+                    "repository durability syncfs barrier was slow"
+                );
+            }
+            synced.map_err(|errno| {
                 KataError::Storage(format!(
                     "{REPOSITORY_NOT_DURABLE}: {what}: syncfs of the filesystem holding {} \
                      failed ({errno}); nothing that depends on this repository write is recorded",

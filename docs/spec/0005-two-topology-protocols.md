@@ -281,11 +281,18 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      serving 100% of `ExecutionWorkspaceProvider` and `Forge` (including bidirectional
      callbacks for `committed_base_tree`, `committed_base_git_history`,
      `apply_work_delta`, `reap_terminal_workspaces`, and `sweep_target_pins`) over
-     Unix domain sockets or TCP with optional idle-timeout exit; standalone
-     `bin/kata-effects` daemon with `cargo tree` guard forbidding authority/worker/
-     agent/gateway/SQLite crates; live Unix-socket conformance suite verified by an
-     independent `git` process (`crates/effects-rpc/tests/effects_rpc_e2e.rs`); and
-     declarative NixOS module `nix/modules/kata-effects.nix` (`nixosModules.kata-effects`).
+     Unix domain sockets or TCP with optional idle-timeout exit. Each RPC is one
+     attempt bounded by a per-RPC socket I/O timeout (`DEFAULT_EFFECTS_IO_TIMEOUT_SECS`
+     = 330, `kata-control serve --effects-io-timeout-secs` / `KATA_EFFECTS_IO_TIMEOUT_SECS`,
+     zero refused): a timeout is `KataError::Timeout` naming the method, endpoint, and
+     phase — ambiguous once the request was sent, since the effect may still complete on
+     `kata-effects` — and a disconnect is `KataError::Network`; the client never
+     retries either, leaving reconciliation to the workflow/API layer (ADR 0002), and
+     the server logs a warning when an effect finishes after its client disconnects.
+     Includes standalone `bin/kata-effects` daemon with `cargo tree` guard forbidding
+     authority/worker/agent/gateway/SQLite crates; live Unix-socket conformance suite
+     verified by an independent `git` process (`crates/effects-rpc/tests/effects_rpc_e2e.rs`);
+     and declarative NixOS module `nix/modules/kata-effects.nix` (`nixosModules.kata-effects`).
    - **5C (Substitution-only on-demand Nix realization & LRU cache):**
      `realise_substitute_only` / `build_substitute_only_argv` in
      `crates/core/src/environment/nix.rs` enforcing `nix-store --realise --max-jobs 0

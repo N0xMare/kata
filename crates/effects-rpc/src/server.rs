@@ -311,6 +311,8 @@ impl EffectsRpcServer {
         let provider = Arc::clone(&target.provider);
         let forge = target.forge.clone();
 
+        let method = request.method_name();
+        let started = std::time::Instant::now();
         let mut exec_handle = tokio::task::spawn_blocking(move || {
             dispatch_blocking(provider.as_ref(), forge.as_deref(), request, &cb_req_tx)
         });
@@ -336,7 +338,35 @@ impl EffectsRpcServer {
             Ok(resp) => ServerFrame::FinalOk(Box::new(resp)),
             Err(err) => ServerFrame::FinalErr(err),
         };
-        write_frame_async(&mut stream, &final_frame).await?;
+        // The effect has run; a client that timed out (or vanished) never
+        // learns its outcome, and must reconcile it (ADR 0002).
+        if let Err(err) = write_frame_async(&mut stream, &final_frame).await {
+            let outcome = match final_frame {
+                ServerFrame::FinalOk(_) => "ok",
+                ServerFrame::FinalErr(_) => "err",
+                ServerFrame::Callback(_) => "callback",
+            };
+            if matches!(err, KataError::Io(_)) {
+                tracing::warn!(
+                    method,
+                    repo = ?repo_name,
+                    outcome,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %err,
+                    "kata-effects rpc finished after client disconnected"
+                );
+            } else {
+                tracing::warn!(
+                    method,
+                    repo = ?repo_name,
+                    outcome,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %err,
+                    "kata-effects rpc finished but response frame could not be written"
+                );
+            }
+            return Err(err);
+        }
         Ok(())
     }
 }

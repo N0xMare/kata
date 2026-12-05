@@ -12,7 +12,10 @@ pub mod client;
 pub mod protocol;
 pub mod server;
 
-pub use client::{EffectsEndpoint, RemoteEffectsClient};
+pub use client::{
+    DEFAULT_EFFECTS_IO_TIMEOUT, DEFAULT_EFFECTS_IO_TIMEOUT_SECS, EffectsEndpoint,
+    RemoteEffectsClient,
+};
 pub use protocol::{
     DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS, EFFECTS_RPC_PROTOCOL_VERSION, MAX_FRAME_BYTES,
     SignedRequestEnvelope, build_signing_preimage,

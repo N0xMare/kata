@@ -102,6 +102,16 @@ struct ServeArgs {
     #[arg(long, env = "KATA_EFFECTS_REPO_NAME")]
     effects_repo: Option<String>,
 
+    /// Per-RPC socket read/write timeout, in seconds, for `kata-effects`. A
+    /// timed-out effect may still complete on `kata-effects`; it is never
+    /// retried, only reconciled. Zero is refused.
+    #[arg(
+        long,
+        env = "KATA_EFFECTS_IO_TIMEOUT_SECS",
+        default_value_t = kata_effects_rpc::DEFAULT_EFFECTS_IO_TIMEOUT_SECS
+    )]
+    effects_io_timeout_secs: u64,
+
     /// Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).
     #[arg(long, env = "KATA_GATEWAY_URL")]
     gateway_url: Option<String>,
@@ -358,6 +368,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_socket,
                 effects_addr,
                 effects_repo,
+                effects_io_timeout_secs,
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
@@ -376,6 +387,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_socket,
                 effects_addr,
                 effects_repo,
+                effects_io_timeout_secs,
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
@@ -809,6 +821,7 @@ struct ServeOpts {
     effects_socket: Option<PathBuf>,
     effects_addr: Option<SocketAddr>,
     effects_repo: Option<String>,
+    effects_io_timeout_secs: u64,
     gateway_url: Option<String>,
     gateway_control_token: String,
     gateway_slice_max_tokens: u64,
@@ -879,8 +892,23 @@ fn emit_facts(config_path: &Path, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// The `kata-effects` per-RPC I/O timeout `--effects-io-timeout-secs` names.
+/// Zero is refused: a socket cannot wait zero seconds, and "no timeout" would
+/// let one wedged effect hang the control plane forever.
+fn effects_io_timeout(secs: u64) -> Result<Duration> {
+    if secs == 0 {
+        bail!(
+            "--effects-io-timeout-secs (KATA_EFFECTS_IO_TIMEOUT_SECS) must be non-zero; \
+             the default is {}",
+            kata_effects_rpc::DEFAULT_EFFECTS_IO_TIMEOUT_SECS
+        );
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn serve(opts: ServeOpts) -> Result<()> {
+    let effects_io_timeout = effects_io_timeout(opts.effects_io_timeout_secs)?;
     let manager = ConfigManager::load(&opts.config_path)
         .with_context(|| format!("load config {}", opts.config_path.display()))?;
     let cfg = manager.get();
@@ -955,7 +983,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 let mut client = RemoteEffectsClient::new(
                     EffectsEndpoint::Unix(sock.clone()),
                     control_signing_key.clone(),
-                );
+                )
+                .with_io_timeout(effects_io_timeout);
                 if let Some(repo) = opts.effects_repo.as_deref() {
                     client = client.with_repo(repo);
                 }
@@ -973,6 +1002,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 tracing::info!(
                     socket = %sock.display(),
                     repo = ?opts.effects_repo,
+                    io_timeout_secs = opts.effects_io_timeout_secs,
                     "connected to isolated kata-effects"
                 );
                 Some(client)
@@ -981,7 +1011,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 let mut client = RemoteEffectsClient::new(
                     EffectsEndpoint::Tcp(addr),
                     control_signing_key.clone(),
-                );
+                )
+                .with_io_timeout(effects_io_timeout);
                 if let Some(repo) = opts.effects_repo.as_deref() {
                     client = client.with_repo(repo);
                 }
@@ -994,6 +1025,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 tracing::info!(
                     %addr,
                     repo = ?opts.effects_repo,
+                    io_timeout_secs = opts.effects_io_timeout_secs,
                     "connected to isolated kata-effects"
                 );
                 Some(client)
@@ -1438,5 +1470,61 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(extra: &[&str]) -> std::result::Result<ServeArgs, clap::Error> {
+        let argv = ["kata-control", "serve", "--config", "kata.toml"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Command::Serve(serve) => Ok(*serve),
+            other => panic!("parsed {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effects_io_timeout_defaults_to_the_client_default() {
+        // Only meaningful when the operator has not exported the variable.
+        if std::env::var_os("KATA_EFFECTS_IO_TIMEOUT_SECS").is_some() {
+            return;
+        }
+        let args = serve_args(&[]).expect("parse");
+        assert_eq!(
+            args.effects_io_timeout_secs,
+            kata_effects_rpc::DEFAULT_EFFECTS_IO_TIMEOUT_SECS
+        );
+        assert_eq!(
+            effects_io_timeout(args.effects_io_timeout_secs).unwrap(),
+            kata_effects_rpc::DEFAULT_EFFECTS_IO_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn effects_io_timeout_flag_is_honoured() {
+        let args = serve_args(&["--effects-io-timeout-secs", "45"]).expect("parse");
+        assert_eq!(args.effects_io_timeout_secs, 45);
+        assert_eq!(
+            effects_io_timeout(args.effects_io_timeout_secs).unwrap(),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn zero_effects_io_timeout_is_refused() {
+        let args = serve_args(&["--effects-io-timeout-secs", "0"]).expect("parse");
+        let err = effects_io_timeout(args.effects_io_timeout_secs).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--effects-io-timeout-secs"), "{msg}");
+        assert!(msg.contains("must be non-zero"), "{msg}");
+    }
+
+    #[test]
+    fn non_numeric_effects_io_timeout_is_a_parse_error() {
+        assert!(serve_args(&["--effects-io-timeout-secs", "soon"]).is_err());
     }
 }

@@ -33,6 +33,14 @@ use crate::protocol::{
     read_frame_sync, unix_now_ms, write_frame_sync,
 };
 
+/// Default per-RPC socket read/write timeout, in seconds: one RPC — the
+/// durability barrier's `syncfs` included — must answer within it.
+pub const DEFAULT_EFFECTS_IO_TIMEOUT_SECS: u64 = 330;
+
+/// [`DEFAULT_EFFECTS_IO_TIMEOUT_SECS`] as a [`Duration`].
+pub const DEFAULT_EFFECTS_IO_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_EFFECTS_IO_TIMEOUT_SECS);
+
 /// Where [`RemoteEffectsClient`] dials `kata-effects`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectsEndpoint {
@@ -40,6 +48,15 @@ pub enum EffectsEndpoint {
     Unix(PathBuf),
     /// TCP socket address (loopback or mTLS tunnel).
     Tcp(SocketAddr),
+}
+
+impl std::fmt::Display for EffectsEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unix(path) => write!(f, "unix:{}", path.display()),
+            Self::Tcp(addr) => write!(f, "tcp:{addr}"),
+        }
+    }
 }
 
 enum SyncStream {
@@ -105,7 +122,7 @@ impl RemoteEffectsClient {
             endpoint,
             signing_key,
             repo: None,
-            io_timeout: Duration::from_secs(330),
+            io_timeout: DEFAULT_EFFECTS_IO_TIMEOUT,
         }
     }
 
@@ -125,11 +142,18 @@ impl RemoteEffectsClient {
         self.repo.as_deref()
     }
 
-    /// Override the per-RPC socket read/write timeout.
+    /// Override the per-RPC socket read/write timeout. A zero timeout is
+    /// refused at the next call with `KataError::Config`.
     #[must_use]
     pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
         self
+    }
+
+    /// The per-RPC socket read/write timeout.
+    #[must_use]
+    pub const fn io_timeout(&self) -> Duration {
+        self.io_timeout
     }
 
     /// List all repository names mounted on the connected `kata-effects` daemon.
@@ -154,7 +178,21 @@ impl RemoteEffectsClient {
     }
 
     fn connect(&self) -> KataResult<SyncStream> {
-        match &self.endpoint {
+        // `set_read_timeout(Some(ZERO))` is an `InvalidInput` error, and
+        // `None` would block forever: neither is a timeout.
+        if self.io_timeout.is_zero() {
+            return Err(KataError::Config(
+                "kata-effects rpc io_timeout must be non-zero".to_owned(),
+            ));
+        }
+        let endpoint = &self.endpoint;
+        let socket_option = |what: &str, err: std::io::Error| {
+            KataError::Network(format!(
+                "kata-effects rpc ({endpoint}): set {what} timeout {}: {err}",
+                format_timeout(self.io_timeout)
+            ))
+        };
+        match endpoint {
             EffectsEndpoint::Unix(path) => {
                 let stream = UnixStream::connect(path).map_err(|err| {
                     KataError::Network(format!(
@@ -162,22 +200,72 @@ impl RemoteEffectsClient {
                         path.display()
                     ))
                 })?;
-                stream.set_read_timeout(Some(self.io_timeout))?;
-                stream.set_write_timeout(Some(self.io_timeout))?;
+                stream
+                    .set_read_timeout(Some(self.io_timeout))
+                    .map_err(|err| socket_option("read", err))?;
+                stream
+                    .set_write_timeout(Some(self.io_timeout))
+                    .map_err(|err| socket_option("write", err))?;
                 Ok(SyncStream::Unix(stream))
             }
             EffectsEndpoint::Tcp(addr) => {
-                let stream =
-                    TcpStream::connect_timeout(addr, Duration::from_secs(10)).map_err(|err| {
-                        KataError::Network(format!("connect kata-effects tcp {addr}: {err}"))
-                    })?;
-                stream.set_read_timeout(Some(self.io_timeout))?;
-                stream.set_write_timeout(Some(self.io_timeout))?;
+                let stream = TcpStream::connect_timeout(addr, TCP_CONNECT_TIMEOUT).map_err(
+                    |err| match err.kind() {
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                            KataError::Timeout(format!(
+                                "connect kata-effects tcp {addr} timed out after {}: {err}",
+                                format_timeout(TCP_CONNECT_TIMEOUT)
+                            ))
+                        }
+                        _ => KataError::Network(format!("connect kata-effects tcp {addr}: {err}")),
+                    },
+                )?;
+                stream
+                    .set_read_timeout(Some(self.io_timeout))
+                    .map_err(|err| socket_option("read", err))?;
+                stream
+                    .set_write_timeout(Some(self.io_timeout))
+                    .map_err(|err| socket_option("write", err))?;
                 Ok(SyncStream::Tcp(stream))
             }
         }
     }
 
+    /// Classify a transport failure of `method` during `phase`. A socket
+    /// timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO` surface as `WouldBlock` on Linux)
+    /// becomes `KataError::Timeout`; any other I/O failure becomes
+    /// `KataError::Network`; every non-I/O error passes through unchanged.
+    fn map_transport_error(&self, method: &str, phase: RpcPhase, err: KataError) -> KataError {
+        let KataError::Io(ref io_err) = err else {
+            return err;
+        };
+        let repo = self
+            .repo
+            .as_deref()
+            .map_or_else(String::new, |r| format!(" repo={r}"));
+        let endpoint = &self.endpoint;
+        let phase_str = phase.as_str();
+        match io_err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                let ambiguity = if phase.is_outcome_ambiguous() {
+                    "; the operation on kata-effects may still be running or have completed"
+                } else {
+                    ""
+                };
+                KataError::Timeout(format!(
+                    "kata-effects rpc {method}{repo} ({endpoint}) timed out {phase_str} after {}{ambiguity} ({io_err})",
+                    format_timeout(self.io_timeout)
+                ))
+            }
+            _ => KataError::Network(format!(
+                "kata-effects rpc {method}{repo} ({endpoint}) {phase_str} failed: {io_err}"
+            )),
+        }
+    }
+
+    /// One RPC exchange, attempted exactly once. A timeout or disconnect is
+    /// never retried here: the request may have taken effect on kata-effects,
+    /// and ADR 0002 leaves its reconciliation to the workflow/API layer.
     fn call_raw<F>(
         &self,
         request: &EffectsRpcRequest,
@@ -186,6 +274,7 @@ impl RemoteEffectsClient {
     where
         F: FnMut(CallbackRequest) -> CallbackResponse,
     {
+        let method = request.method_name();
         let mut stream = self
             .connect()
             .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
@@ -197,15 +286,18 @@ impl RemoteEffectsClient {
         )
         .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
         write_frame_sync(&mut stream, &envelope)
+            .map_err(|e| self.map_transport_error(method, RpcPhase::Sending, e))
             .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
 
         loop {
             let frame: ServerFrame = read_frame_sync(&mut stream)
+                .map_err(|e| self.map_transport_error(method, RpcPhase::Waiting, e))
                 .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
             match frame {
                 ServerFrame::Callback(cb_req) => {
                     let reply = on_callback(cb_req);
                     write_frame_sync(&mut stream, &ClientFrame::CallbackReply(reply))
+                        .map_err(|e| self.map_transport_error(method, RpcPhase::CallbackReply, e))
                         .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
                 }
                 ServerFrame::FinalOk(resp) => return Ok(*resp),
@@ -236,6 +328,41 @@ impl RemoteEffectsClient {
                 message: format!("unexpected callback {cb:?}"),
             },
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcPhase {
+    Sending,
+    Waiting,
+    CallbackReply,
+}
+
+impl RpcPhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sending => "sending request",
+            Self::Waiting => "waiting for response",
+            Self::CallbackReply => "sending callback reply",
+        }
+    }
+
+    const fn is_outcome_ambiguous(self) -> bool {
+        matches!(self, Self::Waiting | Self::CallbackReply)
+    }
+}
+
+/// Bound on establishing a TCP connection (independent of the per-RPC I/O timeout).
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `330s` for whole seconds, `80ms` for whole milliseconds, else `Debug`.
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else if timeout.subsec_nanos().is_multiple_of(1_000_000) {
+        format!("{}ms", timeout.as_millis())
+    } else {
+        format!("{timeout:?}")
     }
 }
 
@@ -1053,5 +1180,464 @@ impl Forge for RemoteEffectsClient {
                 format!("effects rpc failure: {}", k.message),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    fn client(repo: Option<&str>, timeout: Duration) -> RemoteEffectsClient {
+        let client = RemoteEffectsClient::new(
+            EffectsEndpoint::Unix(PathBuf::from("/run/kata/effects.sock")),
+            SigningKey::from_seed([7u8; 32]),
+        )
+        .with_io_timeout(timeout);
+        match repo {
+            Some(repo) => client.with_repo(repo),
+            None => client,
+        }
+    }
+
+    fn io(kind: ErrorKind) -> KataError {
+        KataError::Io(Error::new(kind, "socket said no"))
+    }
+
+    #[test]
+    fn default_io_timeout_is_330_seconds() {
+        assert_eq!(DEFAULT_EFFECTS_IO_TIMEOUT, Duration::from_secs(330));
+        let fresh = RemoteEffectsClient::new(
+            EffectsEndpoint::Tcp("127.0.0.1:9".parse().unwrap()),
+            SigningKey::from_seed([7u8; 32]),
+        );
+        assert_eq!(fresh.io_timeout(), Duration::from_secs(330));
+        assert_eq!(
+            client(None, Duration::from_millis(80)).io_timeout(),
+            Duration::from_millis(80)
+        );
+    }
+
+    #[test]
+    fn endpoint_display_names_transport() {
+        assert_eq!(
+            EffectsEndpoint::Unix(PathBuf::from("/run/x.sock")).to_string(),
+            "unix:/run/x.sock"
+        );
+        assert_eq!(
+            EffectsEndpoint::Tcp("127.0.0.1:4100".parse().unwrap()).to_string(),
+            "tcp:127.0.0.1:4100"
+        );
+    }
+
+    #[test]
+    fn timeout_formatting_is_human_readable() {
+        assert_eq!(format_timeout(Duration::from_secs(330)), "330s");
+        assert_eq!(format_timeout(Duration::from_millis(80)), "80ms");
+        assert_eq!(format_timeout(Duration::from_millis(1500)), "1500ms");
+        assert_eq!(format_timeout(Duration::from_micros(1500)), "1.5ms");
+    }
+
+    #[test]
+    fn would_block_while_waiting_maps_to_ambiguous_timeout() {
+        let c = client(Some("alpha"), Duration::from_secs(330));
+        let mapped = c.map_transport_error(
+            "park_workspace_effect",
+            RpcPhase::Waiting,
+            io(ErrorKind::WouldBlock),
+        );
+        let KataError::Timeout(msg) = mapped else {
+            panic!("expected Timeout, got {mapped:?}");
+        };
+        for needle in [
+            "kata-effects rpc park_workspace_effect repo=alpha",
+            "(unix:/run/kata/effects.sock)",
+            "waiting for response",
+            "330s",
+            "may still be running or have completed",
+            "(socket said no)",
+        ] {
+            assert!(msg.contains(needle), "{needle:?} missing from {msg:?}");
+        }
+    }
+
+    #[test]
+    fn timed_out_sending_request_is_not_ambiguous() {
+        let c = client(None, Duration::from_millis(80));
+        let mapped = c.map_transport_error("ping", RpcPhase::Sending, io(ErrorKind::TimedOut));
+        let KataError::Timeout(msg) = mapped else {
+            panic!("expected Timeout, got {mapped:?}");
+        };
+        assert!(msg.contains("kata-effects rpc ping ("), "{msg}");
+        assert!(msg.contains("sending request"), "{msg}");
+        assert!(msg.contains("80ms"), "{msg}");
+        assert!(!msg.contains("repo="), "{msg}");
+        assert!(!msg.contains("may still be running"), "{msg}");
+    }
+
+    #[test]
+    fn timed_out_sending_callback_reply_is_ambiguous() {
+        let c = client(None, Duration::from_secs(5));
+        let mapped = c.map_transport_error(
+            "apply_work_delta",
+            RpcPhase::CallbackReply,
+            io(ErrorKind::TimedOut),
+        );
+        let KataError::Timeout(msg) = mapped else {
+            panic!("expected Timeout, got {mapped:?}");
+        };
+        assert!(msg.contains("sending callback reply"), "{msg}");
+        assert!(msg.contains("5s"), "{msg}");
+        assert!(
+            msg.contains("may still be running or have completed"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn other_io_failures_map_to_network() {
+        let c = client(Some("beta"), Duration::from_secs(330));
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+        ] {
+            let mapped = c.map_transport_error("promote_workspace", RpcPhase::Waiting, io(kind));
+            let KataError::Network(msg) = mapped else {
+                panic!("expected Network for {kind:?}, got {mapped:?}");
+            };
+            assert_eq!(
+                msg,
+                "kata-effects rpc promote_workspace repo=beta (unix:/run/kata/effects.sock) \
+                 waiting for response failed: socket said no"
+            );
+        }
+    }
+
+    #[test]
+    fn non_io_errors_pass_through_unchanged() {
+        let c = client(None, Duration::from_secs(330));
+        let protocol = c.map_transport_error(
+            "ping",
+            RpcPhase::Waiting,
+            KataError::Protocol("decode effects rpc frame: bad".to_owned()),
+        );
+        assert!(
+            matches!(&protocol, KataError::Protocol(m) if m == "decode effects rpc frame: bad"),
+            "{protocol:?}"
+        );
+        let serialization = c.map_transport_error(
+            "ping",
+            RpcPhase::Sending,
+            KataError::Serialization("encode".to_owned()),
+        );
+        assert!(
+            matches!(&serialization, KataError::Serialization(m) if m == "encode"),
+            "{serialization:?}"
+        );
+    }
+
+    #[test]
+    fn zero_io_timeout_is_refused_before_dialing() {
+        let Err(err) = client(None, Duration::ZERO).connect() else {
+            panic!("a zero io_timeout must be refused");
+        };
+        assert!(matches!(err, KataError::Config(_)), "{err:?}");
+    }
+
+    /// Exhaustive variant index over [`EffectsRpcRequest`]: adding a new
+    /// variant without adding it here (and to `method_name_matches_serde_tag`)
+    /// fails to compile.
+    const fn request_variant_index(request: &EffectsRpcRequest) -> usize {
+        match request {
+            EffectsRpcRequest::Ping => 0,
+            EffectsRpcRequest::ListRepos => 1,
+            EffectsRpcRequest::Backend => 2,
+            EffectsRpcRequest::PromotionSnapshotsDirty => 3,
+            EffectsRpcRequest::ResolveTarget { .. } => 4,
+            EffectsRpcRequest::ReleaseTargetPins { .. } => 5,
+            EffectsRpcRequest::SweepTargetPins => 6,
+            EffectsRpcRequest::CreateWorkspace { .. } => 7,
+            EffectsRpcRequest::RefuseUnsupportedRepositoryFeatures { .. } => 8,
+            EffectsRpcRequest::CommittedBaseTree { .. } => 9,
+            EffectsRpcRequest::CommittedBaseGitHistory { .. } => 10,
+            EffectsRpcRequest::LookupWorkspace { .. } => 11,
+            EffectsRpcRequest::WorkspaceStatus { .. } => 12,
+            EffectsRpcRequest::RemoveWorkspace { .. } => 13,
+            EffectsRpcRequest::ReapTerminalWorkspaces { .. } => 14,
+            EffectsRpcRequest::PromoteWorkspace { .. } => 15,
+            EffectsRpcRequest::ParkWorkspace { .. } => 16,
+            EffectsRpcRequest::ParkedRefName { .. } => 17,
+            EffectsRpcRequest::LookupParkedWorkspace { .. } => 18,
+            EffectsRpcRequest::LookupPromotedWorkspace { .. } => 19,
+            EffectsRpcRequest::ApplyWorkDelta { .. } => 20,
+            EffectsRpcRequest::ClassifyWorkApply { .. } => 21,
+            EffectsRpcRequest::RepairStaleCheckout { .. } => 22,
+            EffectsRpcRequest::CommitWorkspaceEffect { .. } => 23,
+            EffectsRpcRequest::ParkWorkspaceEffect { .. } => 24,
+            EffectsRpcRequest::PromoteWorkspaceEffect { .. } => 25,
+            EffectsRpcRequest::WorkspaceEffectDeliveredCommit { .. } => 26,
+            EffectsRpcRequest::RequireCleanRecordedCandidate { .. } => 27,
+            EffectsRpcRequest::ClassifyWorkspaceEffect { .. } => 28,
+            EffectsRpcRequest::EnsureWorkspaceRef { .. } => 29,
+            EffectsRpcRequest::TeardownWorkspaceEffect { .. } => 30,
+            EffectsRpcRequest::WriteWorkspaceEffectForgeRef { .. } => 31,
+            EffectsRpcRequest::PushWorkspaceEffectRefExpecting { .. } => 32,
+            EffectsRpcRequest::ParkWorkspaceRecorded { .. } => 33,
+            EffectsRpcRequest::RecordedWorkspaceStatus { .. } => 34,
+            EffectsRpcRequest::RecordedCommitDiff { .. } => 35,
+            EffectsRpcRequest::RecordedCommitTextDiff { .. } => 36,
+            EffectsRpcRequest::WorkspaceEffectCandidateCommit { .. } => 37,
+            EffectsRpcRequest::CommitTreeId { .. } => 38,
+            EffectsRpcRequest::WorkspaceEffectCandidateTree { .. } => 39,
+            EffectsRpcRequest::ForgeExportRemote { .. } => 40,
+            EffectsRpcRequest::ForgeExportRepository { .. } => 41,
+            EffectsRpcRequest::ForgeRemoteHead { .. } => 42,
+            EffectsRpcRequest::QueryRevset { .. } => 43,
+            EffectsRpcRequest::ForgeCreatePullRequest { .. } => 44,
+            EffectsRpcRequest::ForgeConfirmRepository { .. } => 45,
+            EffectsRpcRequest::ForgeFindOpenPr { .. } => 46,
+            EffectsRpcRequest::ForgeFindMarkedPullRequest { .. } => 47,
+            EffectsRpcRequest::ForgeResolvePullRequest { .. } => 48,
+            EffectsRpcRequest::ForgeRepositoryUrl { .. } => 49,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn method_name_matches_serde_tag() {
+        const VARIANT_COUNT: usize = 50;
+        let key = || ExecutionWorkspaceKey::execution(Ulid::nil());
+        let handle = || ExecutionWorkspaceHandle {
+            key: key(),
+            path: PathBuf::from("/w"),
+            backend: ExecutionWorkspaceBackend::Jj,
+        };
+        let target = || ExecutionTarget {
+            spec: TargetSpec::Trunk,
+            head: kata_types::target::TargetHead::Unborn,
+            branch: None,
+            compare: None,
+            pull_request: None,
+        };
+        let delta = || {
+            TreeDelta::new(
+                kata_types::execution_contract::ArtifactRef::new(
+                    ObjectId::new([0u8; 32]),
+                    0,
+                    kata_types::execution_contract::ArtifactPrivacy::Public,
+                ),
+                vec![],
+            )
+            .expect("empty tree delta")
+        };
+        let s = String::new;
+        let requests = vec![
+            EffectsRpcRequest::Ping,
+            EffectsRpcRequest::ListRepos,
+            EffectsRpcRequest::Backend,
+            EffectsRpcRequest::PromotionSnapshotsDirty,
+            EffectsRpcRequest::ResolveTarget {
+                execution_id: Ulid::nil(),
+                spec: TargetSpec::Trunk,
+                use_server_forge: false,
+            },
+            EffectsRpcRequest::ReleaseTargetPins {
+                execution_id: Ulid::nil(),
+            },
+            EffectsRpcRequest::SweepTargetPins,
+            EffectsRpcRequest::CreateWorkspace {
+                key: key(),
+                target: target(),
+            },
+            EffectsRpcRequest::RefuseUnsupportedRepositoryFeatures { handle: handle() },
+            EffectsRpcRequest::CommittedBaseTree {
+                handle: handle(),
+                bounds: WorkTreeInputBounds::default(),
+            },
+            EffectsRpcRequest::CommittedBaseGitHistory {
+                handle: handle(),
+                target: target(),
+                history_depth: None,
+                history_bytes_ceiling: 0,
+            },
+            EffectsRpcRequest::LookupWorkspace { key: key() },
+            EffectsRpcRequest::WorkspaceStatus { key: key() },
+            EffectsRpcRequest::RemoveWorkspace { key: key() },
+            EffectsRpcRequest::ReapTerminalWorkspaces {
+                policy: TerminalWorkspaceReapPolicy {
+                    terminal_ttl: Duration::ZERO,
+                    unknown_ttl: Duration::ZERO,
+                    terminal_grace: Duration::ZERO,
+                },
+            },
+            EffectsRpcRequest::PromoteWorkspace {
+                key: key(),
+                pin: CandidateTreePin::Unpinned,
+                landing_branch: None,
+            },
+            EffectsRpcRequest::ParkWorkspace {
+                key: key(),
+                label: None,
+            },
+            EffectsRpcRequest::ParkedRefName {
+                key: key(),
+                label: None,
+            },
+            EffectsRpcRequest::LookupParkedWorkspace {
+                key: key(),
+                ref_name: s(),
+            },
+            EffectsRpcRequest::LookupPromotedWorkspace {
+                key: key(),
+                base_ref: s(),
+                candidate_commit_sha: s(),
+            },
+            EffectsRpcRequest::ApplyWorkDelta {
+                handle: handle(),
+                expected_wc_commit: s(),
+                delta: delta(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::ClassifyWorkApply {
+                handle: handle(),
+                recorded_head_commit: s(),
+                effect_tag: s(),
+                delta: delta(),
+                since_ms: 0,
+            },
+            EffectsRpcRequest::RepairStaleCheckout { handle: handle() },
+            EffectsRpcRequest::CommitWorkspaceEffect {
+                key: key(),
+                expected_wc_commit: s(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::ParkWorkspaceEffect {
+                key: key(),
+                expected_wc_commit: s(),
+                delivered_commit: s(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::PromoteWorkspaceEffect {
+                key: key(),
+                pin: CandidateTreePin::Unpinned,
+                expected_wc_commit: s(),
+                delivered_commit: s(),
+                effect_tag: s(),
+                landing_branch: None,
+            },
+            EffectsRpcRequest::WorkspaceEffectDeliveredCommit {
+                op: WorkspaceEffectOp::Park,
+                candidate_commit: s(),
+                committed_commit: s(),
+            },
+            EffectsRpcRequest::RequireCleanRecordedCandidate {
+                key: key(),
+                expected_wc_commit: s(),
+            },
+            EffectsRpcRequest::ClassifyWorkspaceEffect {
+                key: key(),
+                handle: None,
+                op: WorkspaceEffectOp::Promote,
+                recorded_candidate: s(),
+                delivered_commit: s(),
+                landing_branch: None,
+            },
+            EffectsRpcRequest::EnsureWorkspaceRef {
+                key: key(),
+                ref_name: s(),
+                commit_sha: s(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::TeardownWorkspaceEffect {
+                key: key(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::WriteWorkspaceEffectForgeRef {
+                key: key(),
+                branch: s(),
+                expected_wc_commit: s(),
+                delivered_commit: s(),
+                effect_tag: s(),
+            },
+            EffectsRpcRequest::PushWorkspaceEffectRefExpecting {
+                remote: s(),
+                branch: s(),
+                commit: s(),
+                expected_remote: None,
+            },
+            EffectsRpcRequest::ParkWorkspaceRecorded {
+                key: key(),
+                label: None,
+                expected_wc_commit: s(),
+            },
+            EffectsRpcRequest::RecordedWorkspaceStatus { key: key() },
+            EffectsRpcRequest::RecordedCommitDiff {
+                base_commit: s(),
+                head_commit: s(),
+            },
+            EffectsRpcRequest::RecordedCommitTextDiff {
+                base_commit: s(),
+                head_commit: s(),
+                max_bytes: 0,
+            },
+            EffectsRpcRequest::WorkspaceEffectCandidateCommit { key: key() },
+            EffectsRpcRequest::CommitTreeId { commit_sha: s() },
+            EffectsRpcRequest::WorkspaceEffectCandidateTree { key: key() },
+            EffectsRpcRequest::ForgeExportRemote { branch: s() },
+            EffectsRpcRequest::ForgeExportRepository { remote: s() },
+            EffectsRpcRequest::ForgeRemoteHead {
+                remote: s(),
+                branch: s(),
+                timeout_ms: 0,
+            },
+            EffectsRpcRequest::QueryRevset {
+                worktree: PathBuf::from("/w"),
+                revset: s(),
+                limit: 0,
+            },
+            EffectsRpcRequest::ForgeCreatePullRequest {
+                spec: PullRequestSpec {
+                    repository: s(),
+                    title: s(),
+                    body: s(),
+                    base: s(),
+                    head: s(),
+                },
+            },
+            EffectsRpcRequest::ForgeConfirmRepository { repository: s() },
+            EffectsRpcRequest::ForgeFindOpenPr {
+                repository: s(),
+                head: s(),
+                base: s(),
+            },
+            EffectsRpcRequest::ForgeFindMarkedPullRequest {
+                repository: s(),
+                head: s(),
+                marker: s(),
+            },
+            EffectsRpcRequest::ForgeResolvePullRequest {
+                number: 1,
+                bound_ms: 0,
+            },
+            EffectsRpcRequest::ForgeRepositoryUrl { bound_ms: 0 },
+        ];
+        let mut seen = [false; VARIANT_COUNT];
+        for request in &requests {
+            let idx = request_variant_index(request);
+            assert!(!seen[idx], "duplicate request variant index {idx}");
+            seen[idx] = true;
+            let wire = serde_json::to_value(request).expect("encode request");
+            assert_eq!(
+                wire["method"].as_str(),
+                Some(request.method_name()),
+                "{request:?}"
+            );
+        }
+        assert!(
+            seen.iter().all(|visited| *visited),
+            "every EffectsRpcRequest variant must be tested: {seen:?}"
+        );
     }
 }
