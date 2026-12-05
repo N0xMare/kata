@@ -3272,24 +3272,24 @@ clean:
 
 # Run the one installed durable main in the foreground.
 serve:
-    cargo run -- serve --config {{config}}
+    cargo run --bin kata-control -- serve --config {{config}}
 
 # Point-in-time backup of the durable stores under `node.data_dir`
 # (ledger + native memory + workflow state + config) into an artifact
 # directory. Consistent even while a node is live (VACUUM INTO copies).
 # Usage: just backup /path/to/artifact-dir
 backup out:
-    cargo run -- backup --config {{config}} --out {{out}}
+    cargo run --bin kata-control -- backup --config {{config}} --out {{out}}
 
 # Restore a `node.data_dir` from a `just backup` artifact. Refuses to
 # run while a node is live against the target — `just kill-kata` first.
 # Usage: just restore /path/to/artifact-dir
 restore from:
-    cargo run -- restore --from {{from}} --config {{config}}
+    cargo run --bin kata-control -- restore --from {{from}} --config {{config}}
 
 # Validate the kata TOML config (syntax + field ranges).
 config-check:
-    cargo run -- config check --config {{config}}
+    cargo run --bin kata-control -- config check --config {{config}}
 
 # ─── Workflow library ────────────────────────────────────────
 
