@@ -107,9 +107,14 @@ pub trait NormalizePaths {
 pub struct NodeConfig {
     /// Stable node identifier. Free-form string; operators pick it.
     pub id: String,
-    /// Root directory for persistent state (storage, identity keys,
-    /// per-agent worktrees).
+    /// Root directory for persistent state (durable operational/ledger/CAS stores).
     pub data_dir: PathBuf,
+    /// Separate owner-only (`0700`) identity directory (`IDENTITY_FORMAT = 1`,
+    /// ADR 0003 §2) holding `control.ed25519.{key,pub}` and `admission.db`.
+    /// When omitted, defaults to the sibling directory derived by
+    /// [`crate::identity_dir::default_sibling_identity_dir`].
+    #[serde(default)]
+    pub identity_dir: Option<PathBuf>,
     /// The ONE Nix closure every capsule stage on this node runs in.
     /// See [`NodeEnvironmentConfig`].
     ///
@@ -322,9 +327,24 @@ pub struct NodeEnvironmentConfig {
     pub integrity_policy: crate::nix_environment::IntegrityPolicy,
 }
 
+impl NodeConfig {
+    /// Resolve the effective separate identity directory (`[node] identity_dir`,
+    /// or the default sibling directory next to `data_dir`).
+    #[must_use]
+    pub fn resolved_identity_dir(&self) -> PathBuf {
+        match self.identity_dir.as_ref() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.clone(),
+            _ => crate::identity_dir::default_sibling_identity_dir(&self.data_dir),
+        }
+    }
+}
+
 impl NormalizePaths for NodeConfig {
     fn normalize_paths(&mut self) {
         self.data_dir = expand_tilde(&self.data_dir);
+        if let Some(dir) = self.identity_dir.as_mut() {
+            *dir = expand_tilde(dir);
+        }
     }
 }
 
@@ -2068,7 +2088,14 @@ pub fn node_knob_registry() -> &'static [(&'static str, KnobStatus)] {
         (
             "data_dir",
             KnobStatus::Consumed(
-                "bin/kata main persistent-state root (storage, identity keys, worktrees)",
+                "bin/kata-control persistent-state root (operational/ledger/CAS stores)",
+            ),
+        ),
+        (
+            "identity_dir",
+            KnobStatus::Consumed(
+                "bin/kata-control separate owner-only identity directory (IDENTITY_FORMAT, \
+                 control.ed25519.{key,pub}, admission.db — ADR 0003 §2)",
             ),
         ),
         (

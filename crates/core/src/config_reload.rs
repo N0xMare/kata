@@ -118,6 +118,7 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
     let NodeConfig {
         id,
         data_dir,
+        identity_dir,
         environment,
         output_bytes_ceiling,
         work_delta_bytes_ceiling,
@@ -132,6 +133,12 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
     let new_node = &new.node;
     note(&mut cold, "node.id", id, &new_node.id);
     note(&mut cold, "node.data_dir", data_dir, &new_node.data_dir);
+    note(
+        &mut cold,
+        "node.identity_dir",
+        identity_dir,
+        &new_node.identity_dir,
+    );
     note(
         &mut cold,
         "node.environment",

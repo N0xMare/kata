@@ -45,15 +45,24 @@ const REQUIRED_AUTHORITY_FILES: &[&str] = &[
     "memory.db",
     "cas.db",
 ];
-/// Files legitimately pre-provisioned inside `<data_dir>` by `kata-control keygen`
-/// and `kata-control node {token-create, admit}` before the first `kata-control serve`.
-const ALLOWED_PRE_BOOT_ENTRIES: &[&str] = &[
+/// Only the authority lock file itself may pre-exist before `<data_dir>` is
+/// initialized: keys and `admission.db` live in the separate `<identity_dir>`
+/// (ADR 0003 §2).
+const ALLOWED_PRE_BOOT_ENTRIES: &[&str] = &[LOCK_FILE];
+/// Exact top-level entries permitted in an identity-less directory produced by
+/// `kata-control restore` before its first `kata-control serve` mints a fresh
+/// `main-identity.json`.
+const ALLOWED_RESTORED_ENTRIES: &[&str] = &[
     LOCK_FILE,
-    "control.ed25519.key",
-    "control.ed25519.pub",
-    "node_registry.db",
-    "node_registry.db-wal",
-    "node_registry.db-shm",
+    "ledger_events.db",
+    "operational.db",
+    "idempotency.db",
+    "memory.db",
+    "stage_cache.db",
+    "cas.db",
+    "cas",
+    "recovery-evidence",
+    "recovery-generations",
 ];
 
 /// Product mode holding the data-directory authority lock.
@@ -194,7 +203,7 @@ impl DataDirLock {
                 .expect("identity path exists after successful inspection");
             preflight_clean_installed_engine(&canonical_data_dir)?;
         }
-        if !identity_path.exists() {
+        if !identity_path.exists() && !is_clean_offline_restored_dir(&canonical_data_dir)? {
             refuse_identityless_residue(&canonical_data_dir)?;
         }
         let lock_path = canonical_data_dir.join(LOCK_FILE);
@@ -232,7 +241,7 @@ impl DataDirLock {
         };
 
         verify_lock_contention(&lock_path)?;
-        if !identity_path.exists() {
+        if !identity_path.exists() && !is_clean_offline_restored_dir(&canonical_data_dir)? {
             refuse_identityless_residue(&canonical_data_dir)?;
         }
         let identity = load_or_initialize_identity(&canonical_data_dir, mode)?;
@@ -369,9 +378,14 @@ fn load_or_initialize_identity(data_dir: &Path, mode: MainMode) -> Result<DataDi
             Ok(identity)
         }
         Err(error) if is_not_found(&error) => {
-            refuse_identityless_residue(data_dir)?;
-            initialize_clean_installed_engine(data_dir)?;
-            preflight_clean_installed_engine(data_dir)?;
+            if is_clean_offline_restored_dir(data_dir)? {
+                preflight_clean_installed_engine(data_dir)?;
+                validate_clean_engine_store_set(data_dir)?;
+            } else {
+                refuse_identityless_residue(data_dir)?;
+                initialize_clean_installed_engine(data_dir)?;
+                preflight_clean_installed_engine(data_dir)?;
+            }
             let identity = DataDirIdentity {
                 directory_id: Ulid::new().to_string(),
                 format_generation: FORMAT_GENERATION,
@@ -528,6 +542,41 @@ fn validate_identity(identity: &DataDirIdentity, path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Detect a clean directory produced by `kata-control restore` (no
+/// `main-identity.json` yet, zero foreign entries, every authoritative store
+/// at current schema, and `operational.db::control_plane_meta.restored_at_ms`
+/// populated by `mint_restored_control_generation`).
+fn is_clean_offline_restored_dir(data_dir: &Path) -> Result<bool> {
+    let op_path = data_dir.join("operational.db");
+    if !op_path.is_file() {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(data_dir).with_context(|| {
+        format!(
+            "inspecting candidate restored data directory {}",
+            data_dir.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
+            format!(
+                "reading candidate restored data-directory entry in {}",
+                data_dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        if !ALLOWED_RESTORED_ENTRIES
+            .iter()
+            .any(|allowed| name == std::ffi::OsStr::new(allowed))
+        {
+            return Ok(false);
+        }
+    }
+    preflight_clean_installed_engine(data_dir)?;
+    let meta = OperationalDb::read_control_plane_meta_readonly(&op_path)
+        .with_context(|| format!("query control_plane_meta in {}", op_path.display()))?;
+    Ok(meta.is_some_and(|m| m.restored_at_ms.is_some()))
 }
 
 #[allow(
@@ -800,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn acquire_refuses_identityless_foreign_residue_and_allows_pre_provisioned_control_files() {
+    fn acquire_refuses_identityless_foreign_residue_including_misplaced_control_keys() {
         let dir = tempfile::tempdir().unwrap();
         let dirty = dir.path().join("dirty");
         std::fs::create_dir(&dirty).unwrap();
@@ -809,13 +858,14 @@ mod tests {
             DataDirLock::acquire(&dirty, None).expect_err("identityless residue must be refused");
         assert!(format!("{err:#}").contains("no clean-format main identity"));
 
-        let pre = dir.path().join("pre-provisioned");
-        std::fs::create_dir(&pre).unwrap();
-        std::fs::write(pre.join("control.ed25519.key"), "00".repeat(32)).unwrap();
-        std::fs::write(pre.join("control.ed25519.pub"), "11".repeat(32)).unwrap();
-        let lock = DataDirLock::acquire(&pre, None)
-            .expect("pre-provisioned control keypair is allowed before first serve");
-        assert!(lock.data_dir().join("main-identity.json").is_file());
+        // ADR 0003 §2: Ed25519 keys belong in the separate identity_dir, never data_dir.
+        let misplaced = dir.path().join("misplaced-keys");
+        std::fs::create_dir(&misplaced).unwrap();
+        std::fs::write(misplaced.join("control.ed25519.key"), "00".repeat(32)).unwrap();
+        std::fs::write(misplaced.join("control.ed25519.pub"), "11".repeat(32)).unwrap();
+        let err = DataDirLock::acquire(&misplaced, None)
+            .expect_err("control keys placed in data_dir must be refused as foreign residue");
+        assert!(format!("{err:#}").contains("no clean-format main identity"));
     }
 
     #[test]

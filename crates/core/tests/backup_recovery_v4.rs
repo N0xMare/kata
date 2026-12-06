@@ -222,6 +222,7 @@ fn recovery_source(
         let rebind = match location {
             "main-identity.json" => Some(RecoveryRebindTarget::MainIdentity),
             "control.ed25519.key" => Some(RecoveryRebindTarget::ControlSigningKey),
+            "admission.db" => Some(RecoveryRebindTarget::ControlAdmissionRegistry),
             "subordinate-worker:credential_path" => {
                 Some(RecoveryRebindTarget::SubordinateWorkerCredential)
             }

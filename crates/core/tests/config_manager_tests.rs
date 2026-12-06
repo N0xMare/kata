@@ -67,6 +67,7 @@ fn sample_config() -> KataConfig {
             capsule_process_count_ceiling: None,
             id: "test-node".into(),
             data_dir: "/tmp/kata-test".into(),
+            identity_dir: None,
             work_tree_max_bytes: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_BYTES,
             work_tree_max_entries: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_ENTRIES,
             egress_allow: Vec::new(),

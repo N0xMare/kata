@@ -80,6 +80,11 @@ pub enum AssetLocation {
     /// A family of files under `<data_dir>` matched by a stable prefix — names
     /// that carry a generated part, such as a publish's ULID-named temporary.
     DataDirPrefix(&'static str),
+    /// A file directly under `kata-control`'s separate owner-only (`0700`)
+    /// `<identity_dir>` (`IDENTITY_FORMAT = 1`, ADR 0003 §2) — kept outside
+    /// `<data_dir>` so data-directory schema upgrades never erase keys or
+    /// enrolled node identities.
+    ControlIdentityFile(&'static str),
     /// A path the operator names in configuration; the registry knows the
     /// config field, never the value.
     ConfigDeclared(&'static str),
@@ -107,6 +112,7 @@ impl AssetLocation {
             Self::DataDirFile(name)
             | Self::DataDirTree(name)
             | Self::DataDirPrefix(name)
+            | Self::ControlIdentityFile(name)
             | Self::ConfigDeclared(name)
             | Self::SubordinateWorkerFile(name)
             | Self::External(name) => name,
@@ -124,6 +130,7 @@ impl AssetLocation {
             Self::DataDirFile(_) | Self::DataDirTree(_) | Self::DataDirPrefix(_) => {
                 AssetRoot::MainDataDir
             }
+            Self::ControlIdentityFile(_) => AssetRoot::ControlIdentityDir,
             Self::SubordinateWorkerFile(_) => AssetRoot::SubordinateWorker,
             Self::ConfigDeclared(_) => AssetRoot::OperatorDeclared,
             Self::External(_) => AssetRoot::External,
@@ -167,6 +174,8 @@ impl AssetLocation {
 pub enum AssetRoot {
     /// The main's `<data_dir>`.
     MainDataDir,
+    /// `kata-control`'s separate owner-only (`0700`) `<identity_dir>` (ADR 0003 §2).
+    ControlIdentityDir,
     /// A worker node's own directory — the parent of its `credential_path`.
     SubordinateWorker,
     /// A path the operator declares in configuration.
@@ -604,15 +613,18 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         snapshot_rank: SnapshotRank::Authoritative,
     },
     DurableAsset {
-        family: "node_registry.db (admitted remote execution nodes & revocations)",
-        location: AssetLocation::DataDirFile("node_registry.db"),
+        family: "admission.db (admitted remote execution nodes & revocations)",
+        location: AssetLocation::ControlIdentityFile("admission.db"),
         owner: "kata_node_session::enrollment::NodeRegistry",
-        // Holds single-use enrollment tokens, admitted Ed25519 node public keys,
-        // incarnation/generation watermarks, and durable revocations.
+        // Lives inside `<control_identity_dir>` (outside `<data_dir>`) so
+        // data-dir schema upgrades preserve fleet enrollment. `backup_data_dir`
+        // resolves `<data_dir>` alone; `kata-control backup` / `restore`
+        // snapshots `admission.db` separately without private keys and adopts
+        // the gateway revocation mirror on restore (ADR 0003 §2).
         authority: AssetAuthority::Authoritative,
         capture: CaptureRule::Sqlite,
         retention: RetentionRule::Unbounded,
-        registration: Registration::Backup,
+        registration: Registration::Unregistered,
         snapshot_rank: SnapshotRank::Authoritative,
     },
     DurableAsset {
@@ -678,7 +690,7 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     },
     DurableAsset {
         family: "main identity and worker credentials",
-        location: AssetLocation::DataDirFile("control.ed25519.key"),
+        location: AssetLocation::ControlIdentityFile("control.ed25519.key"),
         owner: "kata_control::authority_file",
         authority: AssetAuthority::Authoritative,
         capture: CaptureRule::SealedOrRebound,
@@ -688,13 +700,27 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
     },
     DurableAsset {
         family: "main identity and worker credentials",
-        location: AssetLocation::DataDirFile("control.ed25519.pub"),
+        location: AssetLocation::ControlIdentityFile("control.ed25519.pub"),
         owner: "kata_control::authority_file",
         authority: AssetAuthority::Rebuildable {
             from: "control.ed25519.key",
         },
         capture: CaptureRule::Excluded {
             because: "public key derived from `control.ed25519.key`",
+        },
+        retention: RetentionRule::Indefinite,
+        registration: Registration::Unregistered,
+        snapshot_rank: SnapshotRank::NotCaptured,
+    },
+    DurableAsset {
+        family: "main identity and worker credentials",
+        location: AssetLocation::ControlIdentityFile("IDENTITY_FORMAT"),
+        owner: "kata_types::identity_dir",
+        authority: AssetAuthority::Rebuildable {
+            from: "kata_types::identity_dir::IDENTITY_FORMAT_VERSION",
+        },
+        capture: CaptureRule::Excluded {
+            because: "constant identity directory format stamp written at initialization",
         },
         retention: RetentionRule::Indefinite,
         registration: Registration::Unregistered,

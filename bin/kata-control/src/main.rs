@@ -2,7 +2,8 @@
 //! ADR 0003 §1 & S1, ADR 0005 Layers 1–5).
 //!
 //! Owns durable workflow authority (`operational.db`, `stage_cache.db`/CAS,
-//! `memory.db`, `ledger_events.db`, `node_registry.db`), serves the REST/SSE
+//! `memory.db`, `ledger_events.db`) and `<identity_dir>` (`IDENTITY_FORMAT`,
+//! `control.ed25519.{key,pub}`, `admission.db`), serves the REST/SSE
 //! API and `GET /api/v1/deployment/facts`, compiles submitted [`SourceBundle`]s
 //! inside a re-executed, seccomp-confined `kata-eval-child`, and wires the
 //! backend-neutral protocol seams:
@@ -84,8 +85,14 @@ struct ServeArgs {
     #[arg(long)]
     config: PathBuf,
 
+    /// Separate owner-only (`0700`) identity directory holding `IDENTITY_FORMAT`,
+    /// `control.ed25519.{key,pub}`, and `admission.db` (ADR 0003 §2).
+    /// Overrides `[node] identity_dir` in `kata.toml` when set.
+    #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
+
     /// Optional path to the owner-only Ed25519 signing seed file (64 hex chars).
-    /// Defaults to `<node.data_dir>/control.ed25519.key` (created if absent).
+    /// Defaults to `<identity_dir>/control.ed25519.key` (created if absent).
     #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
     control_key_file: Option<PathBuf>,
 
@@ -177,7 +184,7 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
-    /// Manage remote execution nodes in `<node.data_dir>/node_registry.db`
+    /// Manage remote execution nodes in `<identity_dir>/admission.db`
     /// and declared node Nix environments.
     Node {
         #[command(subcommand)]
@@ -188,7 +195,7 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// Capture an offline database + CAS snapshot of `<node.data_dir>`.
+    /// Capture an offline database + CAS snapshot of `<node.data_dir>` and `<identity_dir>/admission.db`.
     Backup {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
@@ -196,6 +203,9 @@ enum Command {
         /// Output directory for the backup artifact.
         #[arg(long)]
         out: PathBuf,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
     },
     /// Restore a verified database + CAS snapshot into an empty offline target.
     Restore {
@@ -208,6 +218,14 @@ enum Command {
         /// Also restore the bundled `kata.toml` file from the artifact.
         #[arg(long)]
         restore_config: bool,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
+        /// Explicitly restore without an existing gateway revocation mirror (new host or
+        /// lost gateway identity): drops all admitted node keys while preserving revocations
+        /// and advancing `admission_seq` (ADR 0003 §2, `Restore.tla`).
+        #[arg(long)]
+        no_gateway_mirror: bool,
     },
     /// Preview or validate durable store & checked-program compatibility before boot.
     Upgrade {
@@ -273,7 +291,10 @@ enum NodeCommand {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
-        /// Optional path to the control signing key (defaults to `<node.data_dir>/control.ed25519.key`).
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
+        /// Optional path to the control signing key (defaults to `<identity_dir>/control.ed25519.key`).
         #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
         control_key_file: Option<PathBuf>,
         /// Unique operator-chosen node name.
@@ -297,6 +318,9 @@ enum NodeCommand {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
         /// Path to the `JoinToken` JSON file produced by `node token-create`.
         #[arg(long)]
         token_file: PathBuf,
@@ -304,17 +328,23 @@ enum NodeCommand {
         #[arg(long)]
         pubkey: String,
     },
-    /// List all admitted and revoked nodes in `node_registry.db` as JSON.
+    /// List all admitted and revoked nodes in `admission.db` as JSON.
     List {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
     },
     /// Update the granted concurrent execution slot ceiling for an admitted node.
     SetSlots {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
         /// Admitted node name (mutually exclusive with `--pubkey`).
         #[arg(long, required_unless_present = "pubkey", conflicts_with = "pubkey")]
         name: Option<String>,
@@ -330,6 +360,9 @@ enum NodeCommand {
         /// Control-plane configuration file (`kata.toml`).
         #[arg(long)]
         config: PathBuf,
+        /// Separate owner-only identity directory override (ADR 0003 §2).
+        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+        identity_dir: Option<PathBuf>,
         /// Node name to revoke.
         #[arg(long)]
         name: String,
@@ -378,6 +411,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Serve(args) => {
             let ServeArgs {
                 config,
+                identity_dir,
                 control_key_file,
                 effects_socket,
                 effects_addr,
@@ -397,6 +431,7 @@ async fn run(cli: Cli) -> Result<()> {
             } = *args;
             serve(ServeOpts {
                 config_path: config,
+                identity_dir,
                 control_key_file,
                 effects_socket,
                 effects_addr,
@@ -418,6 +453,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Facts { config, out } => emit_facts(&config, out.as_deref()),
         Command::Keygen { out_dir } => {
+            kata_types::identity_dir::ensure_or_verify_identity_dir(&out_dir).with_context(
+                || format!("verify control identity directory {}", out_dir.display()),
+            )?;
             let key_path = out_dir.join("control.ed25519.key");
             let signing_key = load_or_create_control_key(&key_path)?;
             println!("{}", hex::encode(signing_key.verifying_key().to_bytes()));
@@ -427,12 +465,24 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Config {
             action: ConfigCommand::Check { config },
         } => kata_control::admin::config_check::config_check(&config),
-        Command::Backup { config, out } => kata_control::admin::backup::run_backup_cmd(config, out),
+        Command::Backup {
+            config,
+            out,
+            identity_dir,
+        } => kata_control::admin::backup::run_backup_cmd(config, out, identity_dir),
         Command::Restore {
             from,
             config,
             restore_config,
-        } => kata_control::admin::backup::run_restore_cmd(from, config, restore_config),
+            identity_dir,
+            no_gateway_mirror,
+        } => kata_control::admin::backup::run_restore_cmd(
+            from,
+            config,
+            restore_config,
+            identity_dir,
+            no_gateway_mirror,
+        ),
         Command::Upgrade {
             data_dir,
             config,
@@ -468,21 +518,40 @@ fn decode_verifying_key_arg(raw: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(arr).map_err(|err| anyhow::anyhow!("invalid Ed25519 key: {err}"))
 }
 
-fn open_node_registry_for_config(config_path: &Path) -> Result<(PathBuf, NodeRegistry)> {
+fn resolve_identity_dir_for_config(
+    cfg: &kata_types::KataConfig,
+    override_dir: Option<&Path>,
+) -> PathBuf {
+    match override_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => cfg.node.resolved_identity_dir(),
+    }
+}
+
+fn open_node_registry_for_config(
+    config_path: &Path,
+    identity_dir_override: Option<&Path>,
+) -> Result<(PathBuf, NodeRegistry)> {
     let manager = ConfigManager::load(config_path)
         .with_context(|| format!("load config {}", config_path.display()))?;
-    let data_dir = manager.get().node.data_dir.clone();
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("create data dir {}", data_dir.display()))?;
-    let registry = NodeRegistry::open(data_dir.join("node_registry.db"))
-        .map_err(|err| anyhow::anyhow!("open node_registry.db: {err}"))?;
-    Ok((data_dir, registry))
+    let cfg = manager.get();
+    let identity_dir = resolve_identity_dir_for_config(&cfg, identity_dir_override);
+    kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(|| {
+        format!(
+            "verify control identity directory {}",
+            identity_dir.display()
+        )
+    })?;
+    let registry = NodeRegistry::open(identity_dir.join("admission.db"))
+        .map_err(|err| anyhow::anyhow!("open admission.db: {err}"))?;
+    Ok((identity_dir, registry))
 }
 
 async fn run_node_command(action: NodeCommand) -> Result<()> {
     match action {
         NodeCommand::TokenCreate {
             config,
+            identity_dir,
             control_key_file,
             name,
             slots,
@@ -490,8 +559,10 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             gateway_url,
             out,
         } => {
-            let (data_dir, registry) = open_node_registry_for_config(&config)?;
-            let key_path = control_key_file.unwrap_or_else(|| data_dir.join("control.ed25519.key"));
+            let (identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
+            let key_path =
+                control_key_file.unwrap_or_else(|| identity_dir.join("control.ed25519.key"));
             let control_key = load_or_create_control_key(&key_path)?;
             let token = registry
                 .create_join_token(
@@ -524,10 +595,12 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
         }
         NodeCommand::Admit {
             config,
+            identity_dir,
             token_file,
             pubkey,
         } => {
-            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let (_identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let token_raw = std::fs::read_to_string(&token_file)
                 .with_context(|| format!("read join token {}", token_file.display()))?;
             let token: JoinToken = serde_json::from_str(&token_raw)
@@ -547,8 +620,12 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             );
             Ok(())
         }
-        NodeCommand::List { config } => {
-            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+        NodeCommand::List {
+            config,
+            identity_dir,
+        } => {
+            let (_identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let nodes = registry
                 .list_nodes()
                 .map_err(|err| anyhow::anyhow!("list nodes: {err}"))?;
@@ -560,11 +637,13 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
         }
         NodeCommand::SetSlots {
             config,
+            identity_dir,
             name,
             pubkey,
             slots,
         } => {
-            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let (_identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let updated = if let Some(node_name) = name {
                 registry
                     .set_node_slots(&node_name, slots)
@@ -585,14 +664,19 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
         }
         NodeCommand::Revoke {
             config,
+            identity_dir,
             name,
             gateway_url,
             gateway_control_token,
         } => {
-            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let (_identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let mut record = registry
                 .revoke_node(&name, unix_now_secs())
                 .map_err(|err| anyhow::anyhow!("revoke node {name:?}: {err}"))?;
+            let admission_seq = registry
+                .admission_seq()
+                .map_err(|err| anyhow::anyhow!("read admission_seq: {err}"))?;
             if let Some(gw_url) = gateway_url {
                 let gw = GatewayControlClient::new(&gw_url, gateway_control_token)
                     .map_err(|err| anyhow::anyhow!("build gateway control client: {err}"))?;
@@ -600,7 +684,7 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
                     node_id: record.node_id.clone(),
                     node_public_key_hex: record.public_key_hex.clone(),
                     revoked_at_unix_ms: record.revoked_at_unix.saturating_mul(1000),
-                    admission_seq: 0,
+                    admission_seq,
                 })
                 .await
                 .map_err(|err| {
@@ -860,6 +944,7 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
 
 struct ServeOpts {
     config_path: PathBuf,
+    identity_dir: Option<PathBuf>,
     control_key_file: Option<PathBuf>,
     effects_socket: Option<PathBuf>,
     effects_addr: Option<SocketAddr>,
@@ -990,6 +1075,41 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
     kata_types::node_profile::install_node_egress_allow(egress_allow);
 
+    // Verify the separate owner-only control identity directory (`IDENTITY_FORMAT = 1`)
+    // BEFORE opening any durable database (ADR 0003 §2).
+    let identity_dir = resolve_identity_dir_for_config(&cfg, opts.identity_dir.as_deref());
+    kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(|| {
+        format!(
+            "verify control identity directory {}",
+            identity_dir.display()
+        )
+    })?;
+
+    // Open `<identity_dir>/admission.db` early so a restored control plane whose
+    // mirror adoption is still pending fails closed BEFORE publishing a fresh
+    // runtime `main-identity.json` if `--gateway-url` was omitted (ADR 0003 §2).
+    let admission_registry = Arc::new(
+        NodeRegistry::open(identity_dir.join("admission.db"))
+            .map_err(|err| anyhow::anyhow!("open admission.db: {err}"))?,
+    );
+    let has_gateway_url = opts
+        .gateway_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if !has_gateway_url
+        && admission_registry
+            .is_restore_adoption_pending()
+            .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?
+    {
+        bail!(
+            "control-plane startup refused: admission.db is pending post-restore gateway \
+             mirror adoption (pass --gateway-url / KATA_GATEWAY_URL so kata-control can \
+             adopt post-backup revocations from the live gateway, or re-run \
+             `kata-control restore --no-gateway-mirror` to drop all admitted keys and \
+             re-admit nodes manually)"
+        );
+    }
+
     // Acquire the exclusive kernel `flock(2)` on `<data_dir>/main.lock` before
     // opening any durable store. Every subsequent path derives from the
     // canonical locked directory.
@@ -1019,7 +1139,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
 
     let key_path = opts
         .control_key_file
-        .unwrap_or_else(|| data_dir.join("control.ed25519.key"));
+        .unwrap_or_else(|| identity_dir.join("control.ed25519.key"));
     let control_signing_key = load_or_create_control_key(&key_path)?;
     let control_pubkey_hex = hex::encode(control_signing_key.verifying_key().to_bytes());
     eprintln!("KATA_CONTROL_PUBKEY={control_pubkey_hex}");
@@ -1101,6 +1221,15 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     } else {
         None
     };
+
+    // 2b. Reconcile `<identity_dir>/admission.db` with the gateway's
+    //     revocation mirror BEFORE accepting any node `Hello` or opening the API
+    //     (ADR 0003 §2, `Restore.tla` M0 F4/F6).
+    reconcile_admission_mirror_on_boot(
+        &admission_registry,
+        gateway_live.as_ref().map(|(_, gw)| gw.as_ref()),
+    )
+    .await?;
 
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
@@ -1265,10 +1394,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     // driven by a `ResultReactor` so heartbeats, checkpoints, and stage results route
     // directly into `Dispatcher` / `WorkflowExecutor`.
     let node_session_task = if let Some(listen) = opts.node_session_listen.as_deref() {
-        let registry = Arc::new(
-            NodeRegistry::open(data_dir.join("node_registry.db"))
-                .map_err(|err| anyhow::anyhow!("open node_registry.db: {err}"))?,
-        );
+        let registry = Arc::clone(&admission_registry);
         let session_cfg = ControlSessionConfig {
             control_signing_key: control_signing_key.clone(),
             control_incarnation: 1,
@@ -1529,6 +1655,166 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     delivery_task.abort();
     bookkeeper_task.abort();
     drop(authority_lock);
+    Ok(())
+}
+
+fn build_admission_mirror_sync_request(
+    registry: &NodeRegistry,
+) -> Result<kata_gateway_contract::AdmissionMirrorSyncRequest> {
+    let (admission_seq, nodes) = registry
+        .snapshot_for_mirror()
+        .map_err(|err| anyhow::anyhow!("snapshot admission.db for gateway mirror: {err}"))?;
+    let mut admitted_nodes = Vec::new();
+    let mut revoked_nodes = Vec::new();
+    for node in nodes {
+        match node.state {
+            kata_node_session::NodeState::Admitted => {
+                admitted_nodes.push(kata_gateway_contract::MirroredAdmittedNode {
+                    node_id: node.node_id,
+                    node_name: node.node_name,
+                    public_key_hex: node.public_key_hex,
+                    slots: node.slots,
+                    admitted_at_unix_ms: node.admitted_at_unix.saturating_mul(1000),
+                });
+            }
+            kata_node_session::NodeState::Revoked => {
+                revoked_nodes.push(kata_gateway_contract::MirroredRevocation {
+                    node_id: node.node_id,
+                    node_name: node.node_name,
+                    public_key_hex: node.public_key_hex,
+                    revoked_at_unix_ms: node
+                        .revoked_at_unix
+                        .unwrap_or(node.admitted_at_unix)
+                        .saturating_mul(1000),
+                    mirrored_at_unix_ms: node
+                        .gateway_mirrored_at_unix
+                        .unwrap_or(0)
+                        .saturating_mul(1000),
+                });
+            }
+        }
+    }
+    Ok(kata_gateway_contract::AdmissionMirrorSyncRequest {
+        admission_seq,
+        admitted_nodes,
+        revoked_nodes,
+    })
+}
+
+fn mirror_revocations_to_inputs(
+    revoked: &[kata_gateway_contract::MirroredRevocation],
+) -> Vec<kata_node_session::MirrorRevocationInput> {
+    revoked
+        .iter()
+        .map(|r| kata_node_session::MirrorRevocationInput {
+            node_id: r.node_id.clone(),
+            node_name: r.node_name.clone(),
+            public_key_hex: r.public_key_hex.clone(),
+            revoked_at_unix: r.revoked_at_unix_ms / 1000,
+        })
+        .collect()
+}
+
+/// Reconcile `<identity_dir>/admission.db` against the live Model Gateway's
+/// durable admission mirror before accepting any node `Hello` or API traffic
+/// (ADR 0003 §2, `Restore.tla` M0 F4/F6).
+async fn reconcile_admission_mirror_on_boot(
+    registry: &NodeRegistry,
+    gateway: Option<&GatewayControlClient>,
+) -> Result<()> {
+    let pending = registry
+        .is_restore_adoption_pending()
+        .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?;
+    let Some(gw) = gateway else {
+        if pending {
+            bail!(
+                "control-plane startup refused: admission.db is pending post-restore gateway \
+                 mirror adoption (pass --gateway-url / KATA_GATEWAY_URL so kata-control can \
+                 adopt post-backup revocations from the live gateway, or re-run \
+                 `kata-control restore --no-gateway-mirror` to drop all admitted keys and \
+                 re-admit nodes manually)"
+            );
+        }
+        return Ok(());
+    };
+
+    // Always inspect the gateway's mirror first so even a manually rolled-back
+    // `admission.db` or a legacy zero-seq revocation cannot re-admit a revoked key.
+    let mirror = gw
+        .get_admission_mirror()
+        .await
+        .map_err(|err| anyhow::anyhow!("fetch gateway admission mirror on boot: {err}"))?;
+    let (local_seq, local_nodes) = registry
+        .snapshot_for_mirror()
+        .map_err(|err| anyhow::anyhow!("read local admission snapshot: {err}"))?;
+    let local_revoked_keys: std::collections::BTreeSet<String> = local_nodes
+        .iter()
+        .filter(|n| n.state == kata_node_session::NodeState::Revoked)
+        .map(|n| n.public_key_hex.to_ascii_lowercase())
+        .collect();
+    let mirror_has_unadopted_revocation = mirror
+        .revoked_nodes
+        .iter()
+        .any(|r| !local_revoked_keys.contains(&r.public_key_hex.to_ascii_lowercase()));
+
+    if pending || mirror.admission_seq > local_seq || mirror_has_unadopted_revocation {
+        let rev_inputs = mirror_revocations_to_inputs(&mirror.revoked_nodes);
+        let outcome = registry
+            .adopt_gateway_mirror(mirror.admission_seq, &rev_inputs, unix_now_secs())
+            .map_err(|err| anyhow::anyhow!("adopt gateway admission mirror on boot: {err}"))?;
+        tracing::info!(
+            previous_seq = outcome.previous_seq,
+            adopted_seq = outcome.adopted_seq,
+            added_revocations = outcome.added_revocations,
+            was_pending_restore = pending,
+            "adopted gateway admission/revocation mirror before opening node sessions"
+        );
+    }
+
+    // Push the reconciled admission snapshot back to the gateway mirror; if the
+    // gateway advanced concurrently, adopt once more and re-sync.
+    for attempt in 0..2 {
+        let req = build_admission_mirror_sync_request(registry)?;
+        match gw
+            .sync_admission_mirror(&req)
+            .await
+            .map_err(|err| anyhow::anyhow!("sync admission mirror to gateway on boot: {err}"))?
+        {
+            kata_gateway_contract::AdmissionMirrorSyncResponse::Accepted {
+                admission_seq,
+                gateway_generation,
+                ..
+            } => {
+                tracing::info!(
+                    admission_seq,
+                    gateway_generation,
+                    "synchronized admission mirror with Model Gateway"
+                );
+                return Ok(());
+            }
+            kata_gateway_contract::AdmissionMirrorSyncResponse::AdmissionRolledBack {
+                mirror: newer,
+            } => {
+                if attempt == 1 {
+                    bail!(
+                        "gateway admission mirror stayed ahead of control plane after adoption \
+                         (mirror_seq={})",
+                        newer.admission_seq
+                    );
+                }
+                let rev_inputs = mirror_revocations_to_inputs(&newer.revoked_nodes);
+                let outcome = registry
+                    .adopt_gateway_mirror(newer.admission_seq, &rev_inputs, unix_now_secs())
+                    .map_err(|err| anyhow::anyhow!("adopt rolled-back gateway mirror: {err}"))?;
+                tracing::warn!(
+                    previous_seq = outcome.previous_seq,
+                    adopted_seq = outcome.adopted_seq,
+                    added_revocations = outcome.added_revocations,
+                    "gateway detected admission rollback; adopted newer revocation mirror"
+                );
+            }
+        }
+    }
     Ok(())
 }
 

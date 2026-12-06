@@ -133,10 +133,44 @@ pub fn parse_verifying_key_or_file(raw: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(arr).map_err(|err| anyhow::anyhow!("invalid Ed25519 key: {err}"))
 }
 
-/// Durably advance the node's monotonic incarnation counter inside `state_dir`.
+/// Load or mint the durable node storage `generation` inside `state_dir`, and
+/// durably advance the monotonic `incarnation` counter within that generation.
+///
+/// Wiping `state_dir` while preserving the separate `<identity_dir>` mints a
+/// fresh positive `generation` (distinct from the previous one), matching
+/// ADR 0003 §2 & §4.
 fn next_durable_incarnation(state_dir: &Path) -> Result<(u64, u64)> {
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("create node state dir {}", state_dir.display()))?;
+
+    let gen_path = state_dir.join("generation.txt");
+    let generation: u64 = if gen_path.exists() {
+        let parsed: u64 = std::fs::read_to_string(&gen_path)
+            .with_context(|| format!("read {}", gen_path.display()))?
+            .trim()
+            .parse()
+            .with_context(|| format!("parse generation in {}", gen_path.display()))?;
+        parsed.max(1)
+    } else {
+        // Fresh storage generation combining wall time and ULID entropy (positive u63).
+        let bytes = ulid::Ulid::new().to_bytes();
+        let raw = u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[14], bytes[15],
+        ]);
+        let minted = (raw & 0x7FFF_FFFF_FFFF_FFFF).max(1);
+        let tmp = state_dir.join("generation.txt.tmp");
+        {
+            use std::io::Write as _;
+            let mut f =
+                std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+            writeln!(f, "{minted}")?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &gen_path)
+            .with_context(|| format!("commit generation {}", gen_path.display()))?;
+        minted
+    };
+
     let path = state_dir.join("incarnation.txt");
     let prev: u64 = if path.exists() {
         std::fs::read_to_string(&path)
@@ -158,7 +192,7 @@ fn next_durable_incarnation(state_dir: &Path) -> Result<(u64, u64)> {
     }
     std::fs::rename(&tmp, &path)
         .with_context(|| format!("commit incarnation {}", path.display()))?;
-    Ok((1, next))
+    Ok((generation, next))
 }
 
 /// Blocking entry point for `kata-worker connect`.

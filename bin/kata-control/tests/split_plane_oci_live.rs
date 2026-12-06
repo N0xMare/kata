@@ -239,9 +239,11 @@ fn split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_
     )
     .unwrap();
 
-    // 3. Keygen for control plane and execution node; admit node into node_registry.db.
+    // 3. Keygen for control plane and execution node in separate identity dirs; admit node into admission.db.
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
     let ctrl_kg = Command::new(&control_bin)
-        .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+        .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
         .output()
         .expect("kata-control keygen");
     assert!(
@@ -252,7 +254,7 @@ fn split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_
     let ctrl_pub_hex = String::from_utf8(ctrl_kg.stdout).unwrap().trim().to_owned();
 
     let node_kg = Command::new(&worker_bin)
-        .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+        .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
         .output()
         .expect("kata-worker keygen");
     assert!(
@@ -633,9 +635,10 @@ fn split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git
     )
     .unwrap();
 
-    // Keygen control plane + both nodes; admit both nodes into node_registry.db.
+    // Keygen control plane + both nodes in separate identity dirs; admit both nodes into admission.db.
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
     let ctrl_kg = Command::new(&control_bin)
-        .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+        .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
         .output()
         .expect("kata-control keygen");
     assert!(ctrl_kg.status.success());
@@ -649,8 +652,9 @@ fn split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git
         ),
         ("fc-node-1", &fc_node_state, root.path().join("tok-fc.json")),
     ] {
+        let node_identity = kata_types::identity_dir::default_sibling_identity_dir(state_dir);
         let kg = Command::new(&worker_bin)
-            .args(["keygen", "--out-dir", state_dir.to_str().unwrap()])
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
             .output()
             .expect("kata-worker keygen");
         assert!(kg.status.success());

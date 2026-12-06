@@ -33,13 +33,15 @@ pub use clock::{
     PROVIDER_WATCH_INTERVAL_MS, boot_id, boottime_ms, boottime_ns,
 };
 pub use enrollment::{
-    AdmittedNode, JOIN_TOKEN_TTL_SECS, JoinToken, NODE_REGISTRY_SCHEMA_VERSION, NodeRegistry,
-    NodeState, RevocationOutcome, RevocationRecord, SessionError,
+    AdmittedNode, JOIN_TOKEN_TTL_SECS, JoinToken, MirrorAdoptionOutcome, MirrorRevocationInput,
+    NODE_REGISTRY_SCHEMA_VERSION, NodeRegistry, NodeState, RevocationOutcome, RevocationRecord,
+    SessionError,
 };
 pub use intake::{
     INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, IntakeRecordState, NodeIntakeJournal,
     SettlementVerdict, settle_open_attempt,
 };
+pub use kata_types::identity_dir;
 pub use protocol::{
     ControlRefusalCode, ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode,
     NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeIsolationClass,

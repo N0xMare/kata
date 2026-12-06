@@ -75,7 +75,7 @@ kata workers
   are preserved; a secret found in `worker.env` is dropped. Existing `KATA_NODE_SLOTS`
   is preserved when `--slots` is omitted; on co-located `control` + `worker` hosts,
   re-running with `--slots N` also syncs the local worker's granted ceiling in
-  `node_registry.db` via `kata-control node set-slots --pubkey`.
+  `admission.db` via `kata-control node set-slots --pubkey`.
 - **`--repo NAME=PATH`** is validated (non-empty name and path) before anything is
   written. `--stdlib-dir PATH` sets `KATA_STDLIB_DIR` for `kata-control` (refused
   under `/home` in system mode, which `ProtectHome=yes` hides).
@@ -128,9 +128,9 @@ Then admit each execution node with the single-use `JoinToken` handshake:
 
 ```bash
 # On the worker host: mint the node identity (prints its public key hex)
-sudo -u kata-node kata-worker keygen --out-dir /var/lib/kata-node
+sudo -u kata-node kata-worker keygen --out-dir /var/lib/kata-node/identity
 
-# Copy /var/lib/kata-control/control.ed25519.pub from the control host to
+# Copy /var/lib/kata-control/identity/control.ed25519.pub from the control host to
 # /var/lib/kata-node/control.ed25519.pub on the worker host (KATA_CONTROL_PUBKEY).
 
 # On the control host: create the join token and admit the node's public key

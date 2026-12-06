@@ -46,6 +46,7 @@ fn write_mock_bins(dir: &Path) -> PathBuf {
         "#!{}\n\
          if [[ \"${{1:-}}\" == \"keygen\" && \"${{2:-}}\" == \"--out-dir\" ]]; then\n\
            mkdir -p \"$3\"\n\
+           printf '1\\n' > \"$3/IDENTITY_FORMAT\"\n\
            printf '0000000000000000000000000000000000000000000000000000000000000000\\n' > \"$3/control.ed25519.key\"\n\
            printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' > \"$3/control.ed25519.pub\"\n\
            printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'\n\
@@ -565,7 +566,7 @@ fn default_user_install_keeps_specifiers_and_custom_paths_are_rewritten() {
         );
     }
     assert!(
-        home.join(".local/share/kata/control/control.ed25519.pub")
+        home.join(".local/share/kata/control/identity/control.ed25519.pub")
             .is_file()
     );
 
@@ -1097,10 +1098,10 @@ fn installer_syncs_and_preserves_local_worker_slots_in_node_registry() {
         Some("2")
     );
 
-    // 3. Enroll a local worker key with initial slots=2 and place its pubkey in state/worker.
+    // 3. Enroll a local worker key with initial slots=2 and place its pubkey in state/worker/identity.
     let node_sk = kata_crypto::SigningKey::from_seed([0x55; 32]);
     let node_pub_hex = hex::encode(node_sk.verifying_key().to_bytes());
-    let worker_pub_path = state_dir.join("worker/node.ed25519.pub");
+    let worker_pub_path = state_dir.join("worker/identity/node.ed25519.pub");
     std::fs::write(&worker_pub_path, format!("{node_pub_hex}\n")).unwrap();
     let token_path = tmp.path().join("join.json");
     let cfg_path = cfg_dir.join("kata.toml");
@@ -1137,10 +1138,10 @@ fn installer_syncs_and_preserves_local_worker_slots_in_node_registry() {
 
     let read_db_slots = || -> i64 {
         let ro = rusqlite::Connection::open_with_flags(
-            state_dir.join("control/node_registry.db"),
+            state_dir.join("control/identity/admission.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
-        .expect("open node_registry.db read-only");
+        .expect("open admission.db read-only");
         ro.query_row(
             "SELECT slots FROM admitted_nodes WHERE node_name = 'local-oci'",
             [],

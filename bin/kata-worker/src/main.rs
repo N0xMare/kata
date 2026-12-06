@@ -192,10 +192,15 @@ struct ConnectArgs {
     /// Pinned Ed25519 verifying key of `kata-control` (64 hex chars or `.pub` path).
     #[arg(long, env = "KATA_CONTROL_PUBKEY")]
     control_pubkey: String,
-    /// Owner-only state directory holding `node.ed25519.key`, `intake_journal.db`, and `incarnation.txt`.
+    /// Owner-only state directory holding `intake_journal.db`, `generation.txt`, and `incarnation.txt`.
     #[arg(long, env = "KATA_STATE_DIR")]
     state_dir: PathBuf,
-    /// Optional path to the node's Ed25519 key file (defaults to `<state_dir>/node.ed25519.key`).
+    /// Separate owner-only (`0700`) identity directory holding `IDENTITY_FORMAT`
+    /// and `node.ed25519.{key,pub}` (ADR 0003 §2). Defaults to the sibling
+    /// identity directory next to `--state-dir`.
+    #[arg(long, env = "KATA_NODE_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
+    /// Optional path to the node's Ed25519 key file (defaults to `<identity_dir>/node.ed25519.key`).
     #[arg(long, env = "KATA_NODE_KEY_FILE")]
     node_key_file: Option<PathBuf>,
     /// Main/shared data directory whose `cas.db`/`operational.db` planes the capsule route uses.
@@ -385,6 +390,8 @@ fn main() -> Result<()> {
             kata_worker::daemon::provision_worker(main, secret, out, capability, main_data_dir)
         }
         Command::Keygen { out_dir } => {
+            kata_types::identity_dir::ensure_or_verify_identity_dir(&out_dir)
+                .with_context(|| format!("verify node identity directory {}", out_dir.display()))?;
             let key_path = out_dir.join("node.ed25519.key");
             let sk = kata_worker::remote_node::load_or_create_node_key(&key_path)?;
             println!("{}", hex::encode(sk.verifying_key().to_bytes()));
@@ -395,6 +402,7 @@ fn main() -> Result<()> {
                 control_url,
                 control_pubkey,
                 state_dir,
+                identity_dir,
                 node_key_file,
                 main_data_dir,
                 content_plane_url,
@@ -413,9 +421,15 @@ fn main() -> Result<()> {
                 r2_region,
                 node_cache_bytes,
             } = *args;
+            let identity_dir = identity_dir.unwrap_or_else(|| {
+                kata_types::identity_dir::default_sibling_identity_dir(&state_dir)
+            });
+            kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(
+                || format!("verify node identity directory {}", identity_dir.display()),
+            )?;
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
-            let key_path = node_key_file.unwrap_or_else(|| state_dir.join("node.ed25519.key"));
+            let key_path = node_key_file.unwrap_or_else(|| identity_dir.join("node.ed25519.key"));
             let planes = match (content_plane_url, main_data_dir) {
                 (Some(url), _) if !url.trim().is_empty() => {
                     kata_worker::remote_node::RemoteNodePlanesMode::RemoteHttp {

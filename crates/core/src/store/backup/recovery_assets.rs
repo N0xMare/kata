@@ -134,6 +134,7 @@ pub enum RecoveryTreatment {
 pub enum RecoveryRebindTarget {
     MainIdentity,
     ControlSigningKey,
+    ControlAdmissionRegistry,
     SubordinateWorkerCredential,
     WorkflowRoots,
     OperatorBackend,
@@ -276,6 +277,7 @@ fn expected_rebind(location: &str) -> Option<RecoveryRebindTarget> {
     Some(match location {
         "main-identity.json" => RecoveryRebindTarget::MainIdentity,
         "control.ed25519.key" => RecoveryRebindTarget::ControlSigningKey,
+        "admission.db" => RecoveryRebindTarget::ControlAdmissionRegistry,
         "subordinate-worker:credential_path" => RecoveryRebindTarget::SubordinateWorkerCredential,
         "workflow roots" => RecoveryRebindTarget::WorkflowRoots,
         "operator secret/proxy backend" => RecoveryRebindTarget::OperatorBackend,

@@ -395,9 +395,11 @@ fn worker_sigkill_mid_oci_container_settles_ambiguous_and_recovers() {
     let cfg_path = root.path().join("kata.toml");
     write_control_config(&cfg_path, &control_data);
 
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
     let ctrl_pub = String::from_utf8(
         Command::new(&control_bin)
-            .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+            .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -407,7 +409,7 @@ fn worker_sigkill_mid_oci_container_settles_ambiguous_and_recovers() {
     .to_owned();
     let node_pub = String::from_utf8(
         Command::new(&worker_bin)
-            .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -650,9 +652,11 @@ fn control_sigkill_mid_stage_recovers_durably_on_restart() {
     let cfg_path = root.path().join("kata.toml");
     write_control_config(&cfg_path, &control_data);
 
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
     let ctrl_pub = String::from_utf8(
         Command::new(&control_bin)
-            .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+            .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -662,7 +666,7 @@ fn control_sigkill_mid_stage_recovers_durably_on_restart() {
     .to_owned();
     let node_pub = String::from_utf8(
         Command::new(&worker_bin)
-            .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -881,7 +885,8 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
     let cfg_path = root.path().join("kata.toml");
     write_control_config(&cfg_path, &control_data);
 
-    let gw_db = root.path().join("gateway.db");
+    let gw_db = root.path().join("gateway/data/gateway.db");
+    let gw_identity = root.path().join("gateway/identity");
     let gw_token = "revoke-mirror-secret";
     let mut gw_child = Command::new(&gateway_bin)
         .args([
@@ -889,6 +894,8 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
             "127.0.0.1:0",
             "--db",
             gw_db.to_str().unwrap(),
+            "--identity-dir",
+            gw_identity.to_str().unwrap(),
             "--control-token",
             gw_token,
             "--anthropic-api-key",
@@ -905,16 +912,18 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
     let _gw = ChildGuard::new(gw_child);
     let gw_url = format!("http://{gw_addr}");
 
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
     assert!(
         Command::new(&control_bin)
-            .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+            .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
             .status()
             .unwrap()
             .success()
     );
     let node_pub = String::from_utf8(
         Command::new(&worker_bin)
-            .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -1013,19 +1022,26 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
         String::from_utf8_lossy(&revoke_out.stderr)
     );
 
-    // External observer 1: second read-only SQLite handle on `gateway.db` confirms revocation row.
-    let ro = Connection::open_with_flags(&gw_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    // External observer 1: second read-only SQLite handle on `admission_mirror.db` confirms revocation row.
+    let ro = Connection::open_with_flags(
+        gw_identity.join("admission_mirror.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let revoked_rows: i64 = ro
         .query_row(
-            "SELECT COUNT(*) FROM revoked_nodes WHERE node_public_key_hex = ?1",
+            "SELECT COUNT(*) FROM mirrored_revocations WHERE public_key_hex = ?1",
             [&node_pub],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(revoked_rows, 1, "revocation must be durable in gateway.db");
+    assert_eq!(
+        revoked_rows, 1,
+        "revocation must be durable in admission_mirror.db"
+    );
 
     // External observer 2: validly Ed25519-signed POST /v1/messages as the revoked node is refused 403!
-    let key_hex = std::fs::read_to_string(node_state.join("node.ed25519.key")).unwrap();
+    let key_hex = std::fs::read_to_string(node_identity.join("node.ed25519.key")).unwrap();
     let seed: [u8; 32] = hex::decode(key_hex.trim()).unwrap().try_into().unwrap();
     let sk = kata_crypto::SigningKey::from_seed(seed);
     let body = br#"{"model":"claude-haiku-4-5-20251001","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -1123,9 +1139,11 @@ fn all_four_daemons_deliver_live_sd_notify_ready_watchdog_and_stopping_datagrams
     let cfg_path = root.path().join("kata.toml");
     write_control_config(&cfg_path, &control_data);
 
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
     let ctrl_pub = String::from_utf8(
         Command::new(&control_bin)
-            .args(["keygen", "--out-dir", control_data.to_str().unwrap()])
+            .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -1135,7 +1153,7 @@ fn all_four_daemons_deliver_live_sd_notify_ready_watchdog_and_stopping_datagrams
     .to_owned();
     let node_pub = String::from_utf8(
         Command::new(&worker_bin)
-            .args(["keygen", "--out-dir", node_state.to_str().unwrap()])
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
             .output()
             .unwrap()
             .stdout,
@@ -1217,7 +1235,7 @@ fn all_four_daemons_deliver_live_sd_notify_ready_watchdog_and_stopping_datagrams
 
     // 2. kata-gateway: READY=1, WATCHDOG=1, SIGTERM -> STOPPING=1
     let (gw_notify_path, gw_notify) = bind_notify("gateway");
-    let gw_db = root.path().join("gateway.db");
+    let gw_db = root.path().join("gateway/data/gateway.db");
     let mut gw_child = Command::new(&gateway_bin)
         .args([
             "--listen",

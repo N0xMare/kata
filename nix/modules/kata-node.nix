@@ -58,7 +58,14 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/kata-node";
-      description = "Owner-only (0700) state directory holding intake journal, attempt roots, provider store, and local NVMe cache.";
+      description = "Owner-only (0700) state root holding `data/` (intake journal, attempt roots, local NVMe cache), `providers/`, and `identity/`.";
+    };
+
+    identityDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.stateDir}/identity";
+      defaultText = lib.literalExpression ''"\${config.services.kata.node.stateDir}/identity"'';
+      description = "Owner-only (0700) identity directory holding `IDENTITY_FORMAT`, `node.ed25519.{key,pub}`, and pinned `control.ed25519.pub` (ADR 0003 §2).";
     };
 
     controlUrl = lib.mkOption {
@@ -69,7 +76,8 @@ in
 
     controlPubkeyFile = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/kata-node/control.ed25519.pub";
+      default = "${cfg.stateDir}/control.ed25519.pub";
+      defaultText = lib.literalExpression ''"\${config.services.kata.node.stateDir}/control.ed25519.pub"'';
       description = "Path to the pinned Ed25519 verifying key (`.pub`) of `kata-control`.";
     };
 
@@ -282,7 +290,8 @@ in
 
         Environment =
           [
-            "KATA_STATE_DIR=${cfg.stateDir}"
+            "KATA_STATE_DIR=${cfg.stateDir}/data"
+            "KATA_NODE_IDENTITY_DIR=${cfg.identityDir}"
             "KATA_CONTROL_URL=${cfg.controlUrl}"
             "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
             "KATA_NODE_SLOTS=${toString cfg.slots}"

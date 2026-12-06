@@ -38,7 +38,14 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/kata-control";
-      description = "Owner-only (0700) state directory holding operational.db, cas.db, node registry, and keys.";
+      description = "Owner-only (0700) state root holding `data/` (operational.db, cas.db, memory.db) and `identity/`.";
+    };
+
+    identityDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.stateDir}/identity";
+      defaultText = lib.literalExpression ''"\${config.services.kata.control.stateDir}/identity"'';
+      description = "Owner-only (0700) identity directory holding `IDENTITY_FORMAT`, `control.ed25519.{key,pub}`, and `admission.db` (ADR 0003 §2).";
     };
 
     listenAddress = lib.mkOption {
@@ -171,7 +178,10 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = [ cfg.stateDir ];
+        ReadWritePaths = lib.unique [
+          cfg.stateDir
+          cfg.identityDir
+        ];
         Restart = "on-failure";
         RestartSec = "2s";
         LimitNOFILE = 65536;
@@ -181,6 +191,7 @@ in
         LoadCredential = lib.optional (cfg.r2.credentialsFile != null) "r2-credentials:${toString cfg.r2.credentialsFile}";
 
         Environment = [
+          "KATA_CONTROL_IDENTITY_DIR=${cfg.identityDir}"
           "KATA_NODE_SESSION_LISTEN=${cfg.nodeSessionListenAddress}"
         ]
         ++ lib.optional (

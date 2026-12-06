@@ -51,6 +51,53 @@ fn fresh_random_generation(avoid: Option<u64>) -> u64 {
 }
 
 impl OperationalDb {
+    /// Read `control_plane_meta` strictly read-only (`immutable=1`) without
+    /// creating `-wal` / `-shm` sidecars or mutating `path` (used by
+    /// `DataDirLock::acquire` preflight to recognize a clean offline-restored
+    /// `data_dir`).
+    pub fn read_control_plane_meta_readonly(
+        path: &std::path::Path,
+    ) -> KataResult<Option<ControlPlaneMeta>> {
+        let raw = path.to_str().ok_or_else(|| {
+            KataError::Storage(format!("non-UTF-8 operational.db path {}", path.display()))
+        })?;
+        let encoded = raw
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        let uri = format!("file:{encoded}?immutable=1");
+        let conn = rusqlite::Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| {
+            KataError::Storage(format!(
+                "open {} read-only for control_plane_meta: {err}",
+                path.display()
+            ))
+        })?;
+        conn.query_row(
+            "SELECT control_generation, control_incarnation, restored_at_ms
+               FROM control_plane_meta
+              WHERE id = 1",
+            [],
+            |row| {
+                let generation: i64 = row.get(0)?;
+                let incarnation: i64 = row.get(1)?;
+                let restored_at_ms: Option<i64> = row.get(2)?;
+                Ok(ControlPlaneMeta {
+                    control_generation: u64::try_from(generation).unwrap_or(1),
+                    control_incarnation: u64::try_from(incarnation).unwrap_or(0),
+                    restored_at_ms,
+                })
+            },
+        )
+        .optional()
+        .map_err(|err| KataError::Storage(format!("read control_plane_meta: {err}")))
+    }
+
     /// Read the current `control_plane_meta` row, or `None` if no control plane
     /// has booted against this database yet.
     pub fn control_plane_meta(&self) -> KataResult<Option<ControlPlaneMeta>> {

@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
-/// Durable SQLite `PRAGMA user_version` for the node registry database.
-pub const NODE_REGISTRY_SCHEMA_VERSION: i64 = 1;
+/// Durable SQLite `PRAGMA user_version` for the node registry (`admission.db`).
+pub const NODE_REGISTRY_SCHEMA_VERSION: i64 = 2;
 
 /// Default join-token lifetime (15 minutes, ADR 0003 §3).
 pub const JOIN_TOKEN_TTL_SECS: u64 = 15 * 60;
@@ -84,6 +84,41 @@ pub enum SessionError {
         /// Current binary's expected schema version.
         expected: i64,
     },
+    /// `admission.db` was restored from a backup and MUST adopt the gateway's
+    /// revocation mirror (or explicitly drop admitted keys via `--no-gateway-mirror`)
+    /// before any handshake (`Hello`/`Resume`) or admission write (ADR 0003 §2, M0 F6).
+    #[error(
+        "restore_adoption_pending: admission.db awaits gateway revocation mirror adoption before \
+         any handshake or admission write"
+    )]
+    RestoreMirrorAdoptionPending,
+    /// Separate identity directory failed `IDENTITY_FORMAT` validation.
+    #[error(transparent)]
+    IdentityFormat(#[from] kata_types::identity_dir::IdentityDirError),
+}
+
+/// One revoked key received from the gateway's admission mirror during restore adoption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorRevocationInput {
+    /// Revoked node ULID.
+    pub node_id: String,
+    /// Operator-chosen node name (may be empty for single-revocation pushes).
+    pub node_name: String,
+    /// Revoked node Ed25519 public key (64 hex chars).
+    pub public_key_hex: String,
+    /// Unix epoch seconds when revocation committed.
+    pub revoked_at_unix: u64,
+}
+
+/// Summary of committing gateway mirror adoption into `admission.db` (ADR 0003 §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MirrorAdoptionOutcome {
+    /// Local `admission_seq` before adoption.
+    pub previous_seq: u64,
+    /// Resulting `admission_seq` after adoption.
+    pub adopted_seq: u64,
+    /// Number of nodes newly transitioned to (or inserted as) `revoked`.
+    pub added_revocations: usize,
 }
 
 /// Lifecycle state of a registered node.
@@ -242,7 +277,15 @@ impl NodeRegistry {
         }
 
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS join_tokens (
+            "CREATE TABLE IF NOT EXISTS registry_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                admission_seq INTEGER NOT NULL DEFAULT 0 CHECK (admission_seq >= 0),
+                restore_adoption_pending INTEGER NOT NULL DEFAULT 0
+                    CHECK (restore_adoption_pending IN (0, 1))
+            );
+            INSERT OR IGNORE INTO registry_meta (id, admission_seq, restore_adoption_pending)
+            VALUES (1, 0, 0);
+            CREATE TABLE IF NOT EXISTS join_tokens (
                 token_id TEXT PRIMARY KEY,
                 node_name TEXT NOT NULL,
                 slots INTEGER NOT NULL,
@@ -311,6 +354,7 @@ impl NodeRegistry {
         let expires_at_unix = now_unix.saturating_add(ttl);
 
         let conn = self.conn.lock();
+        Self::assert_not_pending_restore(&conn)?;
         conn.execute(
             "INSERT INTO join_tokens (token_id, node_name, slots, secret_blake3, expires_at_unix, consumed_at_unix)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
@@ -360,6 +404,7 @@ impl NodeRegistry {
         let tx = conn
             .transaction()
             .map_err(|err| SessionError::Storage(format!("begin admit tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
 
         type JoinTokenRow = (String, i64, Vec<u8>, i64, Option<i64>);
         let row: Option<JoinTokenRow> = tx
@@ -425,6 +470,7 @@ impl NodeRegistry {
             ],
         )
         .map_err(|err| SessionError::Storage(format!("insert admitted node: {err}")))?;
+        Self::bump_admission_seq_tx(&tx)?;
 
         tx.commit()
             .map_err(|err| SessionError::Storage(format!("commit admit tx: {err}")))?;
@@ -458,6 +504,7 @@ impl NodeRegistry {
         let tx = conn
             .transaction()
             .map_err(|err| SessionError::Storage(format!("begin revoke tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
 
         let existing = Self::query_node_by_name_tx(&tx, node_name)?
             .ok_or_else(|| SessionError::UnknownNode(format!("no node named {node_name:?}")))?;
@@ -472,6 +519,7 @@ impl NodeRegistry {
                 params![now_i64, existing.node_id],
             )
             .map_err(|err| SessionError::Storage(format!("update revoked state: {err}")))?;
+            Self::bump_admission_seq_tx(&tx)?;
             now_unix
         };
 
@@ -549,6 +597,7 @@ impl NodeRegistry {
         let tx = conn
             .transaction()
             .map_err(|err| SessionError::Storage(format!("begin set_node_slots tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
         let existing = Self::query_node_by_name_tx(&tx, node_name)?
             .ok_or_else(|| SessionError::UnknownNode(format!("no node named {node_name:?}")))?;
         let updated = Self::set_node_slots_tx(&tx, existing, slots)?;
@@ -575,6 +624,7 @@ impl NodeRegistry {
         let tx = conn
             .transaction()
             .map_err(|err| SessionError::Storage(format!("begin set_node_slots tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
         let existing =
             Self::query_node_by_key(&tx, &key_hex)?.ok_or(SessionError::UnknownNode(key_hex))?;
         let updated = Self::set_node_slots_tx(&tx, existing, slots)?;
@@ -600,18 +650,21 @@ impl NodeRegistry {
                 params![i64::from(slots), existing.node_id],
             )
             .map_err(|err| SessionError::Storage(format!("update node slots: {err}")))?;
+            Self::bump_admission_seq_tx(tx)?;
             existing.slots = slots;
         }
         Ok(existing)
     }
 
-    /// Look up a node by its Ed25519 verifying key and refuse if unknown or revoked.
+    /// Look up a node by its Ed25519 verifying key and refuse if unknown, revoked,
+    /// or awaiting post-restore gateway mirror adoption.
     pub fn verify_admitted_key(
         &self,
         public_key: &VerifyingKey,
     ) -> Result<AdmittedNode, SessionError> {
         let key_hex = hex::encode(public_key.to_bytes());
         let conn = self.conn.lock();
+        Self::assert_not_pending_restore(&conn)?;
         let node = Self::query_node_by_key(&conn, &key_hex)?
             .ok_or_else(|| SessionError::UnknownNode(key_hex.clone()))?;
         if node.state == NodeState::Revoked {
@@ -639,6 +692,7 @@ impl NodeRegistry {
         let tx = conn
             .transaction()
             .map_err(|err| SessionError::Storage(format!("begin commit_incarnation tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
 
         let existing = Self::query_node_by_key(&tx, &key_hex)?
             .ok_or_else(|| SessionError::UnknownNode(key_hex.clone()))?;
@@ -726,6 +780,275 @@ impl NodeRegistry {
             out.push(row.map_err(|err| SessionError::Storage(err.to_string()))??);
         }
         Ok(out)
+    }
+
+    /// Capture a consistent, self-contained SQLite snapshot of `admission.db`
+    /// at `dst` (WAL folded in, zero private keys).
+    pub fn snapshot_to_path(&self, dst: &Path) -> Result<(), SessionError> {
+        if let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                SessionError::Storage(format!(
+                    "create admission snapshot dir {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let tmp = dst.with_extension(format!("db.tmp.{}", std::process::id()));
+        if tmp.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| SessionError::Storage("non-UTF-8 snapshot path".to_owned()))?;
+        {
+            let conn = self.conn.lock();
+            conn.execute("VACUUM INTO ?1", params![tmp_str])
+                .map_err(|err| {
+                    let _ = std::fs::remove_file(&tmp);
+                    SessionError::Storage(format!("VACUUM INTO {}: {err}", tmp.display()))
+                })?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
+                |err| {
+                    let _ = std::fs::remove_file(&tmp);
+                    SessionError::Storage(format!("chmod 0600 {}: {err}", tmp.display()))
+                },
+            )?;
+        }
+        std::fs::rename(&tmp, dst).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            SessionError::Storage(format!(
+                "commit admission snapshot {} -> {}: {err}",
+                tmp.display(),
+                dst.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Current monotonic `admission_seq` persisted in `admission.db`.
+    pub fn admission_seq(&self) -> Result<u64, SessionError> {
+        let conn = self.conn.lock();
+        Self::read_admission_seq(&conn)
+    }
+
+    /// Whether `admission.db` was restored from a backup and still awaits gateway
+    /// revocation mirror adoption before accepting handshakes or admission writes.
+    pub fn is_restore_adoption_pending(&self) -> Result<bool, SessionError> {
+        let conn = self.conn.lock();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT restore_adoption_pending FROM registry_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| {
+                SessionError::Storage(format!("read restore_adoption_pending: {err}"))
+            })?;
+        Ok(pending != 0)
+    }
+
+    /// Latch `restore_adoption_pending = 1` (called by `kata-control restore`
+    /// when a live gateway mirror exists to adopt on boot, M0 F6 / `Restore.tla`).
+    pub fn mark_restore_adoption_pending(&self) -> Result<(), SessionError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE registry_meta SET restore_adoption_pending = 1 WHERE id = 1",
+            [],
+        )
+        .map_err(|err| SessionError::Storage(format!("set restore_adoption_pending: {err}")))?;
+        Ok(())
+    }
+
+    /// Read `(admission_seq, all_nodes)` atomically for syncing to `kata-gateway`'s
+    /// admission mirror (`POST /control/v1/admission-mirror`).
+    pub fn snapshot_for_mirror(&self) -> Result<(u64, Vec<AdmittedNode>), SessionError> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| SessionError::Storage(format!("begin snapshot_for_mirror tx: {err}")))?;
+        let seq = Self::read_admission_seq(&tx)?;
+        let nodes = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT node_id, node_name, public_key_hex, slots, state,
+                            generation, current_incarnation, admitted_at_unix,
+                            revoked_at_unix, gateway_mirrored_at_unix
+                     FROM admitted_nodes ORDER BY node_name ASC",
+                )
+                .map_err(|err| {
+                    SessionError::Storage(format!("prepare snapshot_for_mirror: {err}"))
+                })?;
+            let rows = stmt.query_map([], Self::row_to_node).map_err(|err| {
+                SessionError::Storage(format!("query snapshot_for_mirror: {err}"))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| SessionError::Storage(err.to_string()))??);
+            }
+            out
+        };
+        Ok((seq, nodes))
+    }
+
+    /// Atomically adopt the gateway mirror's revocations into `admission.db` and
+    /// clear `restore_adoption_pending` (ADR 0003 §2, `Restore.tla`).
+    ///
+    /// Any key present in `mirror_revoked` is marked `state = 'revoked'` (or
+    /// inserted as a revoked tombstone if admitted & revoked after the backup was
+    /// taken!), `admission_seq` advances to `max(local_seq, mirror_seq)`, and
+    /// `restore_adoption_pending` clears to `0`.
+    pub fn adopt_gateway_mirror(
+        &self,
+        mirror_seq: u64,
+        mirror_revoked: &[MirrorRevocationInput],
+        now_unix: u64,
+    ) -> Result<MirrorAdoptionOutcome, SessionError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(|err| {
+            SessionError::Storage(format!("begin adopt_gateway_mirror tx: {err}"))
+        })?;
+        let previous_seq = Self::read_admission_seq(&tx)?;
+        let now_i64 = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        let mut added_revocations = 0usize;
+
+        for rev in mirror_revoked {
+            let key_hex = rev.public_key_hex.to_ascii_lowercase();
+            let rev_at_i64 = i64::try_from(rev.revoked_at_unix).unwrap_or(now_i64);
+            if let Some(existing) = Self::query_node_by_key(&tx, &key_hex)? {
+                if existing.state != NodeState::Revoked {
+                    added_revocations += 1;
+                }
+                tx.execute(
+                    "UPDATE admitted_nodes
+                     SET state = 'revoked',
+                         revoked_at_unix = COALESCE(revoked_at_unix, ?1),
+                         gateway_mirrored_at_unix = ?2
+                     WHERE node_id = ?3",
+                    params![rev_at_i64, now_i64, existing.node_id],
+                )
+                .map_err(|err| {
+                    SessionError::Storage(format!("adopt existing revocation: {err}"))
+                })?;
+            } else {
+                added_revocations += 1;
+                let candidate_name = if rev.node_name.trim().is_empty() {
+                    format!("revoked-{}", rev.node_id)
+                } else {
+                    rev.node_name.clone()
+                };
+                // Avoid UNIQUE(node_name) collision if another node later reused the name.
+                let final_name = if Self::query_node_by_name_tx(&tx, &candidate_name)?.is_some() {
+                    format!("{candidate_name}-revoked-{}", rev.node_id)
+                } else {
+                    candidate_name
+                };
+                let final_id = if Self::query_node_by_id_tx(&tx, &rev.node_id)?.is_some() {
+                    Ulid::new().to_string()
+                } else {
+                    rev.node_id.clone()
+                };
+                tx.execute(
+                    "INSERT INTO admitted_nodes (
+                        node_id, node_name, public_key_hex, slots, state,
+                        generation, current_incarnation, admitted_at_unix,
+                        revoked_at_unix, gateway_mirrored_at_unix
+                     ) VALUES (?1, ?2, ?3, 1, 'revoked', 0, 0, ?4, ?4, ?5)",
+                    params![final_id, final_name, key_hex, rev_at_i64, now_i64],
+                )
+                .map_err(|err| {
+                    SessionError::Storage(format!("insert adopted revocation tombstone: {err}"))
+                })?;
+            }
+        }
+
+        let adopted_seq = previous_seq.max(mirror_seq);
+        tx.execute(
+            "UPDATE registry_meta
+             SET admission_seq = ?1, restore_adoption_pending = 0
+             WHERE id = 1",
+            params![i64::try_from(adopted_seq).unwrap_or(i64::MAX)],
+        )
+        .map_err(|err| SessionError::Storage(format!("commit adopt_gateway_mirror meta: {err}")))?;
+
+        tx.commit().map_err(|err| {
+            SessionError::Storage(format!("commit adopt_gateway_mirror tx: {err}"))
+        })?;
+
+        Ok(MirrorAdoptionOutcome {
+            previous_seq,
+            adopted_seq,
+            added_revocations,
+        })
+    }
+
+    /// Drop every `state = 'admitted'` node key and unconsumed join token while
+    /// preserving every `state = 'revoked'` tombstone, bumping `admission_seq += 1`,
+    /// and clearing `restore_adoption_pending` (`kata-control restore --no-gateway-mirror`,
+    /// `Restore.tla` M0 `keep_keys_without_mirror` + `drop_without_seq_bump`).
+    pub fn drop_all_admitted_keys_for_no_mirror_restore(
+        &self,
+    ) -> Result<(u64, usize), SessionError> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| SessionError::Storage(format!("begin no-mirror key drop tx: {err}")))?;
+        let dropped = tx
+            .execute("DELETE FROM admitted_nodes WHERE state = 'admitted'", [])
+            .map_err(|err| SessionError::Storage(format!("drop admitted keys: {err}")))?;
+        tx.execute("DELETE FROM join_tokens WHERE consumed_at_unix IS NULL", [])
+            .map_err(|err| SessionError::Storage(format!("drop pending join tokens: {err}")))?;
+        let next_seq = Self::bump_admission_seq_tx(&tx)?;
+        tx.execute(
+            "UPDATE registry_meta SET restore_adoption_pending = 0 WHERE id = 1",
+            [],
+        )
+        .map_err(|err| SessionError::Storage(format!("clear restore pending: {err}")))?;
+        tx.commit()
+            .map_err(|err| SessionError::Storage(format!("commit no-mirror key drop tx: {err}")))?;
+        Ok((next_seq, dropped))
+    }
+
+    fn read_admission_seq(conn: &Connection) -> Result<u64, SessionError> {
+        let seq: i64 = conn
+            .query_row(
+                "SELECT admission_seq FROM registry_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| SessionError::Storage(format!("read admission_seq: {err}")))?;
+        Ok(u64::try_from(seq).unwrap_or(0))
+    }
+
+    fn bump_admission_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, SessionError> {
+        let next = Self::read_admission_seq(tx)?.saturating_add(1);
+        tx.execute(
+            "UPDATE registry_meta SET admission_seq = ?1 WHERE id = 1",
+            params![i64::try_from(next).unwrap_or(i64::MAX)],
+        )
+        .map_err(|err| SessionError::Storage(format!("bump admission_seq: {err}")))?;
+        Ok(next)
+    }
+
+    fn assert_not_pending_restore(conn: &Connection) -> Result<(), SessionError> {
+        let pending: i64 = conn
+            .query_row(
+                "SELECT restore_adoption_pending FROM registry_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| {
+                SessionError::Storage(format!("check restore_adoption_pending: {err}"))
+            })?;
+        if pending != 0 {
+            return Err(SessionError::RestoreMirrorAdoptionPending);
+        }
+        Ok(())
     }
 
     fn query_node_by_name_tx(
@@ -1017,6 +1340,138 @@ mod tests {
         ));
         assert!(matches!(
             registry.set_node_slots_by_key(&node_sk.verifying_key(), 5),
+            Err(SessionError::NodeRevoked { .. })
+        ));
+    }
+
+    #[test]
+    fn restore_adoption_pending_blocks_handshakes_and_writes_until_mirror_adopted_or_dropped() {
+        let registry = NodeRegistry::open_in_memory().unwrap();
+        let control_sk = SigningKey::from_seed([41u8; 32]);
+        let alpha_sk = SigningKey::from_seed([42u8; 32]);
+        let beta_sk = SigningKey::from_seed([43u8; 32]);
+        let gamma_sk = SigningKey::from_seed([44u8; 32]);
+        let now = 1_760_000_000u64;
+
+        let tok_a = registry
+            .create_join_token(
+                "alpha",
+                2,
+                &control_sk.verifying_key(),
+                None,
+                None,
+                now,
+                900,
+            )
+            .unwrap();
+        let node_a = registry
+            .admit_node(
+                &tok_a.token_id,
+                &tok_a.secret_hex,
+                &alpha_sk.verifying_key(),
+                now + 1,
+            )
+            .unwrap();
+        assert_eq!(registry.admission_seq().unwrap(), 1);
+
+        let tok_b = registry
+            .create_join_token("beta", 2, &control_sk.verifying_key(), None, None, now, 900)
+            .unwrap();
+        let _node_b = registry
+            .admit_node(
+                &tok_b.token_id,
+                &tok_b.secret_hex,
+                &beta_sk.verifying_key(),
+                now + 2,
+            )
+            .unwrap();
+        assert_eq!(registry.admission_seq().unwrap(), 2);
+
+        // Simulate restore: latch `restore_adoption_pending = 1`.
+        registry.mark_restore_adoption_pending().unwrap();
+        assert!(registry.is_restore_adoption_pending().unwrap());
+
+        // M0 F6 & `hello_before_adoption`: EVERY read/write is refused while pending!
+        assert_eq!(
+            registry.verify_admitted_key(&alpha_sk.verifying_key()),
+            Err(SessionError::RestoreMirrorAdoptionPending)
+        );
+        assert_eq!(
+            registry.commit_session_incarnation(&alpha_sk.verifying_key(), 1, 1, false),
+            Err(SessionError::RestoreMirrorAdoptionPending)
+        );
+        assert_eq!(
+            registry.create_join_token("new", 1, &control_sk.verifying_key(), None, None, now, 900),
+            Err(SessionError::RestoreMirrorAdoptionPending)
+        );
+        assert_eq!(
+            registry.revoke_node("alpha", now + 10),
+            Err(SessionError::RestoreMirrorAdoptionPending)
+        );
+        assert_eq!(
+            registry.set_node_slots("alpha", 4),
+            Err(SessionError::RestoreMirrorAdoptionPending)
+        );
+
+        // Adopt gateway mirror carrying:
+        // 1. Revocation of `alpha` (known in backup)
+        // 2. Revocation of `gamma` (admitted & revoked AFTER backup -> unknown in backup!)
+        let outcome = registry
+            .adopt_gateway_mirror(
+                7,
+                &[
+                    MirrorRevocationInput {
+                        node_id: node_a.node_id.clone(),
+                        node_name: "alpha".to_owned(),
+                        public_key_hex: node_a.public_key_hex.clone(),
+                        revoked_at_unix: now + 50,
+                    },
+                    MirrorRevocationInput {
+                        node_id: "01GAMMAREVOKED000000000000".to_owned(),
+                        node_name: "gamma".to_owned(),
+                        public_key_hex: hex::encode(gamma_sk.verifying_key().to_bytes()),
+                        revoked_at_unix: now + 60,
+                    },
+                ],
+                now + 70,
+            )
+            .unwrap();
+        assert_eq!(outcome.previous_seq, 2);
+        assert_eq!(outcome.adopted_seq, 7);
+        assert_eq!(outcome.added_revocations, 2);
+        assert!(!registry.is_restore_adoption_pending().unwrap());
+        assert_eq!(registry.admission_seq().unwrap(), 7);
+
+        // Both `alpha` and `gamma` are immediately refused `NodeRevoked`; `beta` stays admitted!
+        assert!(matches!(
+            registry.verify_admitted_key(&alpha_sk.verifying_key()),
+            Err(SessionError::NodeRevoked { .. })
+        ));
+        assert!(matches!(
+            registry.verify_admitted_key(&gamma_sk.verifying_key()),
+            Err(SessionError::NodeRevoked { .. })
+        ));
+        assert!(
+            registry
+                .verify_admitted_key(&beta_sk.verifying_key())
+                .is_ok()
+        );
+
+        // Now test `--no-gateway-mirror` restore: drops admitted keys (`beta`), keeps
+        // revoked tombstones (`alpha`, `gamma`), AND advances `admission_seq` 7 -> 8!
+        registry.mark_restore_adoption_pending().unwrap();
+        let (seq_after_drop, dropped) = registry
+            .drop_all_admitted_keys_for_no_mirror_restore()
+            .unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(seq_after_drop, 8);
+        assert!(!registry.is_restore_adoption_pending().unwrap());
+        assert!(matches!(
+            registry.verify_admitted_key(&beta_sk.verifying_key()),
+            Err(SessionError::UnknownNode(_))
+        ));
+        assert!(matches!(
+            registry.verify_admitted_key(&alpha_sk.verifying_key()),
             Err(SessionError::NodeRevoked { .. })
         ));
     }

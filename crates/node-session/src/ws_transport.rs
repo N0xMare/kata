@@ -565,6 +565,13 @@ impl RemoteNodeSessionServer {
                     format!("node {node_name:?} ({node_id}) is revoked"),
                 ));
             }
+            Err(SessionError::RestoreMirrorAdoptionPending) => {
+                return Err((
+                    ControlRefusalCode::RestoreAdoptionPending,
+                    "control plane is awaiting gateway revocation mirror adoption after restore"
+                        .to_owned(),
+                ));
+            }
             Err(err) => return Err((ControlRefusalCode::UnknownNode, err.to_string())),
         };
 

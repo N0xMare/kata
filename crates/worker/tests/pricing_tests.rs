@@ -50,6 +50,7 @@ fn config_with_pricing(model: &str, input_rate: f64) -> String {
             capsule_process_count_ceiling: None,
             id: "pricing-test".into(),
             data_dir: "/tmp/kata-pricing-test".into(),
+            identity_dir: None,
             work_tree_max_bytes: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_BYTES,
             work_tree_max_entries: kata_types::tree_artifact::DEFAULT_WORK_TREE_MAX_ENTRIES,
             egress_allow: Vec::new(),

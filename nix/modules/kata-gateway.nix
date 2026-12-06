@@ -41,7 +41,14 @@ in
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/kata-gateway";
-      description = "Owner-only (0700) directory holding durable `gateway.db`.";
+      description = "Owner-only (0700) state root holding `data/gateway.db` and `identity/admission_mirror.db`.";
+    };
+
+    identityDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.stateDir}/identity";
+      defaultText = lib.literalExpression ''"\${config.services.kata.gateway.stateDir}/identity"'';
+      description = "Owner-only (0700) identity directory holding `IDENTITY_FORMAT` and `admission_mirror.db` (ADR 0003 §2).";
     };
 
     listenAddress = lib.mkOption {
@@ -106,7 +113,10 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = [ cfg.stateDir ];
+        ReadWritePaths = lib.unique [
+          cfg.stateDir
+          cfg.identityDir
+        ];
         Restart = "on-failure";
         RestartSec = "2s";
         LimitNOFILE = 65536;
@@ -115,7 +125,8 @@ in
 
         Environment = [
           "KATA_GATEWAY_LISTEN=${cfg.listenAddress}"
-          "KATA_GATEWAY_DB=${cfg.stateDir}/gateway.db"
+          "KATA_GATEWAY_DB=${cfg.stateDir}/data/gateway.db"
+          "KATA_GATEWAY_IDENTITY_DIR=${cfg.identityDir}"
           "KATA_OPENAI_BASE_URL=${cfg.openaiBaseUrl}"
           "KATA_ANTHROPIC_BASE_URL=${cfg.anthropicBaseUrl}"
         ];

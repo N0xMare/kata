@@ -1234,6 +1234,7 @@ fn the_authoritative_assets_nothing_reaches_are_named_not_counted() {
         .map(|asset| asset.location.name())
         .collect();
     let expected: BTreeSet<&str> = [
+        "admission.db",
         "control.ed25519.key",
         "main-identity.json",
         "operator secret/proxy backend",
@@ -1306,6 +1307,7 @@ const OWNER_CRATE_ROOTS: &[(&str, &str)] = &[
     ("kata_program", "crates/program/src"),
     ("kata_worker", "crates/worker/src"),
     ("kata_transport", "crates/transport/src"),
+    ("kata_types", "crates/types/src"),
     ("kata_vcs", "crates/vcs/src"),
     ("kata_control", "bin/kata-control/src"),
     ("kata", "bin/kata/src"),

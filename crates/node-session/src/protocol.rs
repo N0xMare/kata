@@ -163,6 +163,8 @@ pub enum ControlRefusalCode {
     LeaseLapsed,
     /// Stale node generation or incarnation.
     StaleIncarnation,
+    /// Control plane is restoring from backup and awaiting gateway revocation mirror adoption (M0 F6).
+    RestoreAdoptionPending,
 }
 
 impl ControlRefusalCode {
@@ -180,6 +182,7 @@ impl ControlRefusalCode {
             Self::SubtreeNotClean => "subtree_not_clean",
             Self::LeaseLapsed => "lease_lapsed",
             Self::StaleIncarnation => "stale_incarnation",
+            Self::RestoreAdoptionPending => "restore_adoption_pending",
         }
     }
 }

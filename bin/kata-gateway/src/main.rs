@@ -15,8 +15,8 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use clap::Parser;
 use kata_gateway::{
-    GatewayJournal, GatewayServerConfig, GatewayServerState, ModelProtocol, UpstreamProvider,
-    gateway_router, unix_now_ms,
+    AdmissionMirror, GatewayJournal, GatewayServerConfig, GatewayServerState, ModelProtocol,
+    UpstreamProvider, gateway_router, unix_now_ms,
 };
 use tokio::net::TcpListener;
 
@@ -35,9 +35,15 @@ struct Cli {
     #[arg(
         long,
         env = "KATA_GATEWAY_DB",
-        default_value = "/var/lib/kata-gateway/gateway.db"
+        default_value = "/var/lib/kata-gateway/data/gateway.db"
     )]
     db: PathBuf,
+
+    /// Separate owner-only (`0700`) identity directory holding `IDENTITY_FORMAT`
+    /// and `admission_mirror.db` (ADR 0003 §2). Defaults to the sibling identity
+    /// directory next to `--db`'s parent directory.
+    #[arg(long, env = "KATA_GATEWAY_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
 
     /// Print the canonical `schemars` JSON Schema bundle (`cloudflare/generated/gateway-schemas.json`) and exit.
     #[arg(long)]
@@ -108,8 +114,26 @@ async fn main() -> anyhow::Result<()> {
     if cli.control_token.is_empty() {
         anyhow::bail!("--control-token / KATA_GATEWAY_CONTROL_TOKEN must be non-empty");
     }
+    let identity_dir = cli.identity_dir.unwrap_or_else(|| {
+        let db_parent = cli.db.parent().unwrap_or_else(|| std::path::Path::new("."));
+        kata_types::identity_dir::default_sibling_identity_dir(db_parent)
+    });
+    kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(|| {
+        format!(
+            "verify gateway identity directory {}",
+            identity_dir.display()
+        )
+    })?;
+    let mirror = Arc::new(
+        AdmissionMirror::open(identity_dir.join("admission_mirror.db")).with_context(|| {
+            format!(
+                "open gateway admission mirror at {}",
+                identity_dir.join("admission_mirror.db").display()
+            )
+        })?,
+    );
     let journal = Arc::new(
-        GatewayJournal::open(&cli.db, unix_now_ms())
+        GatewayJournal::open_with_mirror(&cli.db, mirror, unix_now_ms())
             .with_context(|| format!("open gateway journal at {}", cli.db.display()))?,
     );
 

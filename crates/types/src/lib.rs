@@ -56,6 +56,8 @@ pub mod identity;
 // (program/stage/invocation/attempt/effect/input-set/output-set/tree/cache).
 // Distinct from `identity` (the auth/membership plane).
 pub mod identity_algebra;
+// Separate owner-only service identity directories (`IDENTITY_FORMAT = 1`, ADR 0003 §2).
+pub mod identity_dir;
 // ADR-0001 trust boundary 5: WHICH exact Nix closure kata authorized,
 // as a versioned manifest with its own schema version and closure digest. Pure
 // types and hashing — no store I/O and no `nix` invocation. Path-qualified

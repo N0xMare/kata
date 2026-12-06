@@ -295,6 +295,8 @@ write_mock_bin() {
     cat <<'MOCK'
 if [[ "${1:-}" == "keygen" && "${2:-}" == "--out-dir" && -n "${3:-}" ]]; then
   mkdir -p "$3"
+  printf '1\n' > "$3/IDENTITY_FORMAT"
+  chmod 0600 "$3/IDENTITY_FORMAT"
   printf '0000000000000000000000000000000000000000000000000000000000000000\n' > "$3/control.ed25519.key"
   chmod 0600 "$3/control.ed25519.key"
   printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$3/control.ed25519.pub"
@@ -381,7 +383,8 @@ run_self_test() {
     "${u_bin}/kata" "${u_bin}/kata-control" "${u_bin}/kata-worker" "${u_bin}/kata-effects" \
     "${u_bin}/kata-gateway" "${u_bin}/kata-toolhost" \
     "${u_cfg}/kata.toml" "${u_cfg}/control.env" "${u_cfg}/worker.env" "${u_cfg}/effects.env" \
-    "${u_cfg}/gateway.env" "${u_state}/control/control.ed25519.pub" "${u_state}/worker/provider.env" \
+    "${u_cfg}/gateway.env" "${u_state}/control/identity/control.ed25519.pub" \
+    "${u_state}/control/identity/IDENTITY_FORMAT" "${u_state}/worker/provider.env" \
     "${u_units}/kata-capsules.slice" "${u_units}/kata-control.service" \
     "${u_units}/kata-worker.service" "${u_units}/kata-effects.service" \
     "${u_units}/kata-gateway.service"; do
@@ -413,8 +416,13 @@ run_self_test() {
   tok_gw="$(read_existing_env "${u_cfg}/gateway.env" KATA_GATEWAY_CONTROL_TOKEN)"
   tok_ctl="$(read_existing_env "${u_cfg}/control.env" KATA_GATEWAY_CONTROL_TOKEN)"
   [[ -n "$tok_gw" && "$tok_gw" == "$tok_ctl" ]] || st_fail "control.env and gateway.env disagree on KATA_GATEWAY_CONTROL_TOKEN"
+  st_expect_line "${u_cfg}/control.env" "^KATA_CONTROL_IDENTITY_DIR=${u_state}/control/identity$"
   st_expect_line "${u_cfg}/control.env" '^KATA_GATEWAY_URL=http://127\.0\.0\.1:8460$'
   st_expect_line "${u_cfg}/control.env" "^KATA_EFFECTS_SOCKET=${u_run}/effects.sock$"
+  st_expect_line "${u_cfg}/gateway.env" "^KATA_GATEWAY_DB=${u_state}/gateway/data/gateway.db$"
+  st_expect_line "${u_cfg}/gateway.env" "^KATA_GATEWAY_IDENTITY_DIR=${u_state}/gateway/identity$"
+  st_expect_line "${u_cfg}/worker.env" "^KATA_STATE_DIR=${u_state}/worker/data$"
+  st_expect_line "${u_cfg}/worker.env" "^KATA_NODE_IDENTITY_DIR=${u_state}/worker/identity$"
 
   # Deterministic PATH in every daemon env that shells out.
   for f in control.env effects.env worker.env; do
@@ -664,6 +672,12 @@ else
   GATEWAY_STATE_DIR="${STATE_DIR}/kata-gateway"
   UNIT_SRC_DIR="${SCRIPT_DIR}/systemd/system"
 fi
+CONTROL_DATA_DIR="${CONTROL_STATE_DIR}/data"
+CONTROL_IDENTITY_DIR="${CONTROL_STATE_DIR}/identity"
+WORKER_DATA_DIR="${WORKER_STATE_DIR}/data"
+WORKER_IDENTITY_DIR="${WORKER_STATE_DIR}/identity"
+GATEWAY_DATA_DIR="${GATEWAY_STATE_DIR}/data"
+GATEWAY_IDENTITY_DIR="${GATEWAY_STATE_DIR}/identity"
 
 : "${CONTROL_URL:=ws://${NODE_SESSION_BIND}}"
 : "${CONTENT_PLANE_URL:=http://${CONTENT_PLANE_BIND}}"
@@ -763,22 +777,23 @@ fi
 CONTROL_PUBKEY_HEX=""
 if has_role control; then
   if [[ "$DRY_RUN" != "1" ]]; then
-    mkdir -p "$CONTROL_STATE_DIR"
-    chmod 0700 "$CONTROL_STATE_DIR"
-    if [[ ! -f "${CONTROL_STATE_DIR}/control.ed25519.key" ]]; then
-      CONTROL_PUBKEY_HEX="$("${INSTALL_BIN_DIR}/kata-control" keygen --out-dir "$CONTROL_STATE_DIR")"
+    mkdir -p "$CONTROL_STATE_DIR" "$CONTROL_DATA_DIR" "$CONTROL_IDENTITY_DIR"
+    chmod 0700 "$CONTROL_STATE_DIR" "$CONTROL_DATA_DIR" "$CONTROL_IDENTITY_DIR"
+    if [[ ! -f "${CONTROL_IDENTITY_DIR}/control.ed25519.key" ]]; then
+      CONTROL_PUBKEY_HEX="$("${INSTALL_BIN_DIR}/kata-control" keygen --out-dir "$CONTROL_IDENTITY_DIR")"
     else
-      CONTROL_PUBKEY_HEX="$(tr -d ' \r\n' < "${CONTROL_STATE_DIR}/control.ed25519.pub" || true)"
+      CONTROL_PUBKEY_HEX="$(tr -d ' \r\n' < "${CONTROL_IDENTITY_DIR}/control.ed25519.pub" || true)"
     fi
   else
-    log "DRY-RUN keygen in ${CONTROL_STATE_DIR}"
+    log "DRY-RUN keygen in ${CONTROL_IDENTITY_DIR}"
   fi
 
   if [[ ! -f "${CONFIG_DIR}/kata.toml" ]]; then
     CONFIG_TOML="$(cat <<EOF
 [node]
 id = "kata-control-$(hostname -s 2>/dev/null || echo linux)"
-data_dir = "${CONTROL_STATE_DIR}"
+data_dir = "${CONTROL_DATA_DIR}"
+identity_dir = "${CONTROL_IDENTITY_DIR}"
 
 [workers]
 dispatch_deadline_ms = 30000
@@ -802,6 +817,7 @@ EOF
 
   CONTROL_ENV="$(cat <<EOF
 PATH=${SERVICE_PATH}
+KATA_CONTROL_IDENTITY_DIR=${CONTROL_IDENTITY_DIR}
 KATA_NODE_SESSION_LISTEN=${NODE_SESSION_BIND}
 KATA_CONTENT_PLANE_LISTEN=${CONTENT_PLANE_BIND}
 KATA_CONTENT_PLANE_TOKEN=${CONTENT_PLANE_TOKEN}
@@ -820,8 +836,8 @@ EOF
     CONTROL_ENV+=$'\n'"KATA_STDLIB_DIR=${STDLIB_DIR}"
   fi
   write_env "${CONFIG_DIR}/control.env" 0 "$CONTROL_ENV" \
-    PATH KATA_NODE_SESSION_LISTEN KATA_CONTENT_PLANE_LISTEN KATA_CONTENT_PLANE_TOKEN \
-    KATA_EFFECTS_SOCKET KATA_GATEWAY_URL KATA_GATEWAY_CONTROL_TOKEN
+    PATH KATA_CONTROL_IDENTITY_DIR KATA_NODE_SESSION_LISTEN KATA_CONTENT_PLANE_LISTEN \
+    KATA_CONTENT_PLANE_TOKEN KATA_EFFECTS_SOCKET KATA_GATEWAY_URL KATA_GATEWAY_CONTROL_TOKEN
 fi
 
 # 4. Effects worker env (dedicated VCS/forge plane)
@@ -834,8 +850,8 @@ if has_role effects; then
   if [[ ${#REPOS[@]} -gt 0 ]]; then
     REPOS_CSV="$(IFS=,; printf '%s' "${REPOS[*]}")"
   fi
-  if [[ -z "$CONTROL_PUBKEY_HEX" && -f "${CONTROL_STATE_DIR}/control.ed25519.pub" ]]; then
-    CONTROL_PUBKEY_HEX="$(tr -d ' \r\n' < "${CONTROL_STATE_DIR}/control.ed25519.pub")"
+  if [[ -z "$CONTROL_PUBKEY_HEX" && -f "${CONTROL_IDENTITY_DIR}/control.ed25519.pub" ]]; then
+    CONTROL_PUBKEY_HEX="$(tr -d ' \r\n' < "${CONTROL_IDENTITY_DIR}/control.ed25519.pub")"
   fi
   EFFECTS_ENV="$(cat <<EOF
 PATH=${SERVICE_PATH}
@@ -857,12 +873,13 @@ fi
 # 5. Model Gateway env (holds provider keys, isolated from execution workers)
 if has_role gateway; then
   if [[ "$DRY_RUN" != "1" ]]; then
-    mkdir -p "$GATEWAY_STATE_DIR"
-    chmod 0700 "$GATEWAY_STATE_DIR"
+    mkdir -p "$GATEWAY_STATE_DIR" "$GATEWAY_DATA_DIR" "$GATEWAY_IDENTITY_DIR"
+    chmod 0700 "$GATEWAY_STATE_DIR" "$GATEWAY_DATA_DIR" "$GATEWAY_IDENTITY_DIR"
   fi
   GATEWAY_ENV="$(cat <<EOF
 KATA_GATEWAY_LISTEN=${GATEWAY_BIND}
-KATA_GATEWAY_DB=${GATEWAY_STATE_DIR}/gateway.db
+KATA_GATEWAY_DB=${GATEWAY_DATA_DIR}/gateway.db
+KATA_GATEWAY_IDENTITY_DIR=${GATEWAY_IDENTITY_DIR}
 KATA_GATEWAY_CONTROL_TOKEN=${GATEWAY_CONTROL_TOKEN}
 EOF
 )"
@@ -875,18 +892,18 @@ EOF
     GATEWAY_ENV+=$'\n'"KATA_ANTHROPIC_BASE_URL=https://api.anthropic.com"
   fi
   write_env "${CONFIG_DIR}/gateway.env" 0 "$GATEWAY_ENV" \
-    KATA_GATEWAY_LISTEN KATA_GATEWAY_DB KATA_GATEWAY_CONTROL_TOKEN
+    KATA_GATEWAY_LISTEN KATA_GATEWAY_DB KATA_GATEWAY_IDENTITY_DIR KATA_GATEWAY_CONTROL_TOKEN
 fi
 
 # 6. Execution node (kata-worker) env — ZERO provider/forge/R2 secrets
 if has_role worker; then
   if [[ "$DRY_RUN" != "1" ]]; then
-    mkdir -p "$WORKER_STATE_DIR"
-    chmod 0700 "$WORKER_STATE_DIR"
+    mkdir -p "$WORKER_STATE_DIR" "$WORKER_DATA_DIR" "$WORKER_IDENTITY_DIR"
+    chmod 0700 "$WORKER_STATE_DIR" "$WORKER_DATA_DIR" "$WORKER_IDENTITY_DIR"
   fi
   WORKER_CONTROL_PUBKEY="${WORKER_STATE_DIR}/control.ed25519.pub"
-  if [[ "$DRY_RUN" != "1" && -f "${CONTROL_STATE_DIR}/control.ed25519.pub" && ! -f "$WORKER_CONTROL_PUBKEY" ]]; then
-    install -m 0644 "${CONTROL_STATE_DIR}/control.ed25519.pub" "$WORKER_CONTROL_PUBKEY"
+  if [[ "$DRY_RUN" != "1" && -f "${CONTROL_IDENTITY_DIR}/control.ed25519.pub" && ! -f "$WORKER_CONTROL_PUBKEY" ]]; then
+    install -m 0644 "${CONTROL_IDENTITY_DIR}/control.ed25519.pub" "$WORKER_CONTROL_PUBKEY"
   fi
   if [[ "$NODE_SLOTS_EXPLICIT" != "1" ]]; then
     existing_slots="$(read_existing_env "${CONFIG_DIR}/worker.env" KATA_NODE_SLOTS)"
@@ -896,7 +913,8 @@ if has_role worker; then
   fi
   WORKER_ENV="$(cat <<EOF
 PATH=${SERVICE_PATH}
-KATA_STATE_DIR=${WORKER_STATE_DIR}
+KATA_STATE_DIR=${WORKER_DATA_DIR}
+KATA_NODE_IDENTITY_DIR=${WORKER_IDENTITY_DIR}
 KATA_CONTROL_URL=${CONTROL_URL}
 KATA_CONTROL_PUBKEY=${WORKER_CONTROL_PUBKEY}
 KATA_NODE_SLOTS=${NODE_SLOTS}
@@ -920,7 +938,7 @@ EOF
     fi
   fi
   write_env "${CONFIG_DIR}/worker.env" 1 "$WORKER_ENV" \
-    PATH KATA_STATE_DIR KATA_CONTROL_URL KATA_CONTROL_PUBKEY KATA_NODE_SLOTS \
+    PATH KATA_STATE_DIR KATA_NODE_IDENTITY_DIR KATA_CONTROL_URL KATA_CONTROL_PUBKEY KATA_NODE_SLOTS \
     KATA_CONTENT_PLANE_URL KATA_CONTENT_PLANE_TOKEN KATA_EXTERNAL_PROVIDER_STORE \
     KATA_EXTERNAL_EXECUTION_PROVIDER KATA_ISOLATION_CLASS KATA_FIRECRACKER_PROVIDER_BIN \
     KATA_FIRECRACKER_INIT_BIN KATA_FIRECRACKER_TOOLHOST_BIN
@@ -956,31 +974,31 @@ EOF
     fi
   fi
 
-  # Sync the co-located control plane's granted slot ceiling in node_registry.db
+  # Sync the co-located control plane's granted slot ceiling in admission.db
   # when this worker is already enrolled, so `--slots N` takes effect without
   # staying silently capped at the node's initial admission grant.
-  if has_role control && [[ -f "${CONTROL_STATE_DIR}/node_registry.db" && -f "${WORKER_STATE_DIR}/node.ed25519.pub" ]]; then
-    worker_pubkey="$(tr -d ' \r\n' < "${WORKER_STATE_DIR}/node.ed25519.pub")"
+  if has_role control && [[ -f "${CONTROL_IDENTITY_DIR}/admission.db" && -f "${WORKER_IDENTITY_DIR}/node.ed25519.pub" ]]; then
+    worker_pubkey="$(tr -d ' \r\n' < "${WORKER_IDENTITY_DIR}/node.ed25519.pub")"
     if [[ -n "$worker_pubkey" ]]; then
       if [[ "$DRY_RUN" == "1" ]]; then
-        log "DRY-RUN sync node_registry.db slots=${NODE_SLOTS} for local worker pubkey ${worker_pubkey:0:12}..."
+        log "DRY-RUN sync admission.db slots=${NODE_SLOTS} for local worker pubkey ${worker_pubkey:0:12}..."
       else
         set_slots_cmd=("${INSTALL_BIN_DIR}/kata-control" node set-slots \
           --config "${CONFIG_DIR}/kata.toml" \
           --pubkey "$worker_pubkey" \
           --slots "${NODE_SLOTS}")
         if [[ "$MODE" == "system" && "$(id -u)" == "0" ]]; then
-          db_owner="$(stat -c '%U' "${CONTROL_STATE_DIR}/node_registry.db" 2>/dev/null || true)"
+          db_owner="$(stat -c '%U' "${CONTROL_IDENTITY_DIR}/admission.db" 2>/dev/null || true)"
           if [[ -n "$db_owner" && "$db_owner" != "root" && "$db_owner" != "UNKNOWN" ]] && command -v runuser >/dev/null 2>&1; then
             set_slots_cmd=(runuser -u "$db_owner" -- "${set_slots_cmd[@]}")
           fi
         fi
         if set_slots_out="$("${set_slots_cmd[@]}" 2>&1)"; then
-          log "Synced local worker slot grant in ${CONTROL_STATE_DIR}/node_registry.db to slots=${NODE_SLOTS}"
+          log "Synced local worker slot grant in ${CONTROL_IDENTITY_DIR}/admission.db to slots=${NODE_SLOTS}"
         elif [[ "$set_slots_out" == *"unknown node key"* ]]; then
-          warn "local worker key is not yet admitted in ${CONTROL_STATE_DIR}/node_registry.db; enroll with: kata-control node token-create --config ${CONFIG_DIR}/kata.toml --name <name> --slots ${NODE_SLOTS}"
+          warn "local worker key is not yet admitted in ${CONTROL_IDENTITY_DIR}/admission.db; enroll with: kata-control node token-create --config ${CONFIG_DIR}/kata.toml --name <name> --slots ${NODE_SLOTS}"
         else
-          die "failed to sync local worker slots in ${CONTROL_STATE_DIR}/node_registry.db:"$'\n'"${set_slots_out}"
+          die "failed to sync local worker slots in ${CONTROL_IDENTITY_DIR}/admission.db:"$'\n'"${set_slots_out}"
         fi
       fi
     fi
