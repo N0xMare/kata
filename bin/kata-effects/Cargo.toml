@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 kata-types.workspace = true
+kata-release-digest.workspace = true
 kata-effects-contract.workspace = true
 kata-effects-rpc.workspace = true
 kata-vcs.workspace = true

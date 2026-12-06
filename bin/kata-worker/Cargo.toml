@@ -33,6 +33,7 @@ kata-content-contract.workspace = true
 kata-content-plane.workspace = true
 kata-core.workspace = true
 kata-firecracker-protocol.workspace = true
+kata-release-digest.workspace = true
 kata-types.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

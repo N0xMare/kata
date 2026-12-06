@@ -1264,7 +1264,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             control_signing_key: control_signing_key.clone(),
             control_incarnation: 1,
             control_generation: 1,
-            expected_release: env!("CARGO_PKG_VERSION").to_owned(),
+            expected_release: kata_release_digest::RELEASE_ID.to_owned(),
             expected_executor_term_hex: None,
             lease_ttl_ms: 20_000,
             renew_interval_ms: 5_000,

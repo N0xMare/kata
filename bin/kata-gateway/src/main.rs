@@ -176,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         listen = %bound_addr,
         gateway_generation = journal.gateway_generation(),
+        release_id = kata_release_digest::RELEASE_ID,
         "kata-gateway listening"
     );
     axum::serve(listener, gateway_router(state))

@@ -32,4 +32,8 @@ pub struct VersionInfo {
     pub build_time: String,
     /// `Cargo.toml`'s `[package].version`.
     pub pkg_version: String,
+    /// Deterministic BLAKE3 digest over workspace sources, `Cargo.lock`, and
+    /// `config/youki-pin.toml` (ADR 0003 §9).
+    #[serde(default)]
+    pub release_digest: String,
 }

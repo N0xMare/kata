@@ -31,6 +31,7 @@ pub fn version_info() -> kata_api::version::VersionInfo {
         git_dirty: git_dirty(),
         build_time: BUILD_TIME.to_string(),
         pkg_version: PKG_VERSION.to_string(),
+        release_digest: kata_release_digest::RELEASE_DIGEST.to_string(),
     }
 }
 

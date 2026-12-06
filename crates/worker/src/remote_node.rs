@@ -51,6 +51,8 @@ pub struct RemoteNodeConnectConfig {
     pub node_key_file: PathBuf,
     /// Owner-only state directory holding `intake_journal.db`, `incarnation.txt`, and cache.
     pub state_dir: PathBuf,
+    /// Embedded build release identity (`<semver>+<blake3_digest>`) from `kata-release-digest`.
+    pub release: String,
     /// Content/index plane resolution mode (local data dir or remote HTTP Content Plane).
     pub planes: RemoteNodePlanesMode,
     /// Concurrent stage execution slots advertised to `kata-control`.
@@ -271,7 +273,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         pinned_control_key: cfg.control_public_key,
         generation,
         incarnation,
-        release: env!("CARGO_PKG_VERSION").to_owned(),
+        release: cfg.release.clone(),
         executor_term_hex,
         isolation_class: cfg.isolation_class.into(),
         containment_certified: true,

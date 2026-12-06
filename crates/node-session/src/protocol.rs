@@ -372,6 +372,55 @@ fn decode_signature(hex_str: &str) -> Result<Signature, SessionError> {
     Ok(Signature::from_bytes(arr))
 }
 
+/// Format an actionable [`ControlRefusalCode::ReleaseMismatch`] diagnostic that
+/// compares `<semver>+<digest>` release identities and explicitly names which
+/// side is older when versions differ (ADR 0003 §9).
+#[must_use]
+pub fn describe_release_mismatch(node_release: &str, control_release: &str) -> String {
+    fn parse_semver(release: &str) -> Option<(u64, u64, u64, &str)> {
+        let ver_part = release.split('+').next().unwrap_or(release).trim();
+        let (core, pre) = match ver_part.split_once('-') {
+            Some((c, p)) => (c, p),
+            None => (ver_part, ""),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch, pre))
+    }
+
+    let detail = match (parse_semver(node_release), parse_semver(control_release)) {
+        (Some((nmaj, nmin, npat, npre)), Some((cmaj, cmin, cpat, cpre))) => {
+            // SemVer ordering: release (empty pre) > pre-release (non-empty pre).
+            let ord = (nmaj, nmin, npat, npre.is_empty(), npre).cmp(&(
+                cmaj,
+                cmin,
+                cpat,
+                cpre.is_empty(),
+                cpre,
+            ));
+            match ord {
+                std::cmp::Ordering::Less => format!(
+                    "older side: node ({nmaj}.{nmin}.{npat} < {cmaj}.{cmin}.{cpat}); upgrade kata-worker to match kata-control"
+                ),
+                std::cmp::Ordering::Greater => format!(
+                    "older side: control ({cmaj}.{cmin}.{cpat} < {nmaj}.{nmin}.{npat}); upgrade kata-control to match kata-worker"
+                ),
+                std::cmp::Ordering::Equal => format!(
+                    "same version {nmaj}.{nmin}.{npat} with different build digest (rebuilt workspace sources, Cargo.lock, or config/youki-pin.toml); deploy matching release binaries"
+                ),
+            }
+        }
+        _ => "uncomparable release identifiers; deploy matching release binaries".to_owned(),
+    };
+
+    format!("node release {node_release:?} != control release {control_release:?} ({detail})")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +502,23 @@ mod tests {
         let schema_json = serde_json::to_string(&schema).unwrap();
         assert!(schema_json.contains("containment_certified"));
         assert!(schema_json.contains("prior_intake"));
+    }
+
+    #[test]
+    fn release_mismatch_names_older_side_and_same_version_digest_drift() {
+        let older_node = describe_release_mismatch("0.0.1+aaaa", "0.0.2+bbbb");
+        assert!(older_node.contains("older side: node"), "{older_node}");
+
+        let older_control = describe_release_mismatch("0.0.3+aaaa", "0.0.2+bbbb");
+        assert!(
+            older_control.contains("older side: control"),
+            "{older_control}"
+        );
+
+        let same_ver_diff_digest = describe_release_mismatch("0.0.2+aaaa", "0.0.2+bbbb");
+        assert!(
+            same_ver_diff_digest.contains("same version 0.0.2 with different build digest"),
+            "{same_ver_diff_digest}"
+        );
     }
 }

@@ -579,6 +579,34 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
         .expect("list_workers before");
     assert_eq!(before.len(), 0);
 
+    // 5a. A mismatched BLAKE3 release digest is refused loudly (`release_mismatch`)
+    //     naming which side is older (ADR 0003 §9).
+    let mismatch_err = RemoteNodeClient::connect(NodeSessionClientConfig {
+        control_ws_url: format!("ws://{ws_addr}"),
+        node_signing_key: node_signing_key.clone(),
+        pinned_control_key,
+        generation: 1,
+        incarnation: 1,
+        release: format!("0.0.0+{}", "00".repeat(32)),
+        executor_term_hex: "aa".repeat(32),
+        isolation_class: kata_node_session::NodeIsolationClass::Oci,
+        containment_certified: true,
+        subtree_clean: true,
+        slots: 4,
+        prior_intake: Vec::new(),
+        mode: HelloMode::Hello,
+    })
+    .await
+    .expect_err("mismatched release digest must be refused");
+    assert!(
+        mismatch_err.to_string().contains("release_mismatch"),
+        "expected release_mismatch, got: {mismatch_err}"
+    );
+    assert!(
+        mismatch_err.to_string().contains("older side: node"),
+        "expected older side diagnostic, got: {mismatch_err}"
+    );
+
     // 5. Dial `kata-control` outbound as the admitted node over WebSocket.
     let client = RemoteNodeClient::connect(NodeSessionClientConfig {
         control_ws_url: format!("ws://{ws_addr}"),
@@ -586,7 +614,7 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
         pinned_control_key,
         generation: 1,
         incarnation: 1,
-        release: env!("CARGO_PKG_VERSION").to_owned(),
+        release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "aa".repeat(32),
         isolation_class: kata_node_session::NodeIsolationClass::Oci,
         containment_certified: true,
@@ -787,7 +815,7 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
         pinned_control_key,
         generation: 1,
         incarnation: 2,
-        release: env!("CARGO_PKG_VERSION").to_owned(),
+        release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "aa".repeat(32),
         isolation_class: kata_node_session::NodeIsolationClass::Oci,
         containment_certified: true,

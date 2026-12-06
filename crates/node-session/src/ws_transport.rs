@@ -571,9 +571,9 @@ impl RemoteNodeSessionServer {
         if hello.payload.release != self.config.expected_release {
             return Err((
                 ControlRefusalCode::ReleaseMismatch,
-                format!(
-                    "node release {:?} != control release {:?}",
-                    hello.payload.release, self.config.expected_release
+                crate::protocol::describe_release_mismatch(
+                    &hello.payload.release,
+                    &self.config.expected_release,
                 ),
             ));
         }

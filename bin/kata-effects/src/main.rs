@@ -290,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
                 repos = ?mounted_names,
                 default_repo = ?default_repo,
                 explicit_identity = explicit_identity.is_some(),
+                release_id = kata_release_digest::RELEASE_ID,
                 "kata-effects listening on tcp"
             );
             server.serve_tcp_listener(listener, shutdown_rx).await?;

@@ -1,0 +1,20 @@
+[package]
+name = "kata-release-digest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Deterministic build-time BLAKE3 release digest over workspace sources, Cargo.lock, and config/youki-pin.toml (ADR 0003 §9)."
+
+[dependencies]
+
+[build-dependencies]
+blake3.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

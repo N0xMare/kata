@@ -31,6 +31,7 @@ fn fixture_version() -> VersionInfo {
         git_dirty: false,
         build_time: "2026-05-01T12:34:56Z".to_string(),
         pkg_version: "0.0.1".to_string(),
+        release_digest: "ab".repeat(32),
     }
 }
 
@@ -66,6 +67,7 @@ async fn version_endpoint_returns_200_with_full_shape() {
     assert_eq!(parsed["git_dirty"], info.git_dirty);
     assert_eq!(parsed["build_time"], info.build_time);
     assert_eq!(parsed["pkg_version"], info.pkg_version);
+    assert_eq!(parsed["release_digest"], info.release_digest);
 }
 
 #[kata_test_utils::kata_timeout]

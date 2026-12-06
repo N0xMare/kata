@@ -459,6 +459,7 @@ fn main() -> Result<()> {
                 control_public_key,
                 node_key_file: key_path,
                 state_dir,
+                release: kata_release_digest::RELEASE_ID.to_owned(),
                 planes,
                 slots,
                 heartbeat_period: std::time::Duration::from_millis(heartbeat_ms.max(100)),

@@ -3717,6 +3717,7 @@ dependencies = [
  "kata-node-session",
  "kata-op-contract",
  "kata-program",
+ "kata-release-digest",
  "kata-test-utils",
  "kata-transport",
  "kata-types",
@@ -3802,6 +3803,7 @@ dependencies = [
  "clap",
  "kata-effects-contract",
  "kata-effects-rpc",
+ "kata-release-digest",
  "kata-types",
  "kata-vcs",
  "tokio",
@@ -3910,6 +3912,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "kata-gateway",
+ "kata-release-digest",
  "kata-types",
  "serde_json",
  "tokio",
@@ -4027,6 +4030,14 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "kata-release-digest"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "tempfile",
 ]
 
 [[package]]
@@ -4258,6 +4269,7 @@ dependencies = [
  "kata-content-plane",
  "kata-core",
  "kata-firecracker-protocol",
+ "kata-release-digest",
  "kata-types",
  "kata-worker",
  "libc",

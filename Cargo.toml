@@ -51,6 +51,8 @@ members = [
     # The worker <-> kata-toolhost wire: the frames an agent capsule's init
     # speaks. A leaf like the provider protocol, whose codec it reuses.
     "crates/toolhost-protocol",
+    # Deterministic build-time BLAKE3 release digest shared by all binaries (ADR 0003 §9).
+    "crates/release-digest",
     "crates/types",
     "crates/op-contract",
     "crates/crypto",
@@ -442,6 +444,7 @@ kata-op-contract = { path = "crates/op-contract" }
 kata-provider-protocol = { path = "crates/provider-protocol" }
 kata-firecracker-protocol = { path = "crates/firecracker-protocol" }
 kata-toolhost-protocol = { path = "crates/toolhost-protocol" }
+kata-release-digest = { path = "crates/release-digest" }
 kata-code-mode-host = { path = "crates/code-mode-host" }
 kata-eval-child = { path = "crates/eval-child" }
 kata-crypto = { path = "crates/crypto" }
