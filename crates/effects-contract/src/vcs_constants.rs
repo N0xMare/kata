@@ -61,6 +61,10 @@ pub const REPOSITORY_TORN: &str = "repository_torn";
 /// Maximum result count used when callers do not provide a tighter bound.
 pub const DEFAULT_REVSET_LIMIT: usize = 64;
 
+/// Hard upper bound on revset query results so confined prompt templates cannot
+/// request unbounded commit scans in the parent or `kata-effects` process.
+pub const MAX_REVSET_LIMIT: usize = 1024;
+
 /// A commit returned from a bounded revset query.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RevsetCommit {

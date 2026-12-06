@@ -437,6 +437,9 @@ impl WorkflowRunner {
         // built without `with_max_concurrent_dispatches`). The permit is held through
         // the delivery below — a gated stage that parks releases it on return, which
         // is correct: its submission section is over.
+        // ADR 0003 §4 / M0 F5 (`Restore.tla`): never select a worker or commit
+        // a capsule dispatch while a post-restore dispatch hold `W` is active.
+        self.dispatcher.await_restore_dispatch_hold().await;
         let _permit = self.dispatcher.acquire_dispatch_permit().await;
         // THE PLACEMENT is chosen by the authorization itself, and only when it dispatches
         // (before any byte is published): a GATED stage is parked, and its placement is
@@ -491,7 +494,11 @@ impl WorkflowRunner {
                 }
             };
         let authorized = match authorization {
-            crate::authorization::Authorization::Dispatched(authorized) => authorized,
+            crate::authorization::Authorization::Dispatched(authorized) => {
+                self.dispatcher
+                    .mark_attempt_known_unsent(authorized.attempt_id);
+                authorized
+            }
             // A GATED stage: parked (or re-presented) awaiting an operator's approval, and
             // NOT delivered. Its `awaiting_approval` claim reaches the runner through the
             // delivery projector like any other lifecycle edge; the approval door

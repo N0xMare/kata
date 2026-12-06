@@ -83,6 +83,12 @@ pub struct WorkerLoopHooks {
     /// Live set of attempt ULIDs currently executing in worker slots (read by
     /// `ResumableNodeTransport` when constructing `HelloMode::Resume::held_attempts`).
     pub active_attempts: Option<Arc<Mutex<HashSet<Ulid>>>>,
+    /// Attempt ULIDs buffered between `ResumableNodeTransport` and `worker_loop::admit`
+    /// so `Resume.held_attempts` never omits a queued dispatch frame.
+    pub queued_attempts: Option<Arc<Mutex<HashSet<Ulid>>>>,
+    /// Attempt ULIDs explicitly reported settled in `ControlWelcome` so `admit`
+    /// never launches a container for an already-settled attempt.
+    pub settled_attempts: Option<Arc<Mutex<HashSet<Ulid>>>>,
 }
 
 /// Run the worker loop: receive capsule frames, execute up to `slots` of them
@@ -352,9 +358,7 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("worker assignment channel closed")
                             .await;
-                        if let Some(active) = &hooks.active_attempts {
-                            active.lock().clear();
-                        }
+                        clear_hook_attempts(&hooks);
                         return Ok(());
                     }
                 };
@@ -365,7 +369,7 @@ async fn coordinate(
                     active_stages,
                     slot_free_since_ms,
                     current_control_plane(&hooks),
-                    hooks.active_attempts.as_ref(),
+                    &hooks,
                     &mut pending_stops,
                     &mut slots,
                 )
@@ -374,9 +378,7 @@ async fn coordinate(
                     slots
                         .cancel_all_and_drain("worker transport refused a frame")
                         .await;
-                    if let Some(active) = &hooks.active_attempts {
-                        active.lock().clear();
-                    }
+                    clear_hook_attempts(&hooks);
                     return Err(error);
                 }
             }
@@ -404,9 +406,7 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("worker transport refused a capsule terminal")
                             .await;
-                        if let Some(active) = &hooks.active_attempts {
-                            active.lock().clear();
-                        }
+                        clear_hook_attempts(&hooks);
                         return Err(send_err);
                     }
                     Err(join_err) => {
@@ -417,9 +417,7 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("a sibling capsule attempt task failed")
                             .await;
-                        if let Some(active) = &hooks.active_attempts {
-                            active.lock().clear();
-                        }
+                        clear_hook_attempts(&hooks);
                         return Err(KataError::Protocol(format!(
                             "capsule attempt task failed: {join_err}"
                         )));
@@ -437,9 +435,7 @@ async fn coordinate(
                             slots
                                 .cancel_all_and_drain("worker transport refused a recovery reply")
                                 .await;
-                            if let Some(active) = &hooks.active_attempts {
-                                active.lock().clear();
-                            }
+                            clear_hook_attempts(&hooks);
                             return Err(error);
                         }
                     }
@@ -455,9 +451,7 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("enrollment frame after admission")
                             .await;
-                        if let Some(active) = &hooks.active_attempts {
-                            active.lock().clear();
-                        }
+                        clear_hook_attempts(&hooks);
                         return Err(KataError::Network(
                             "enrollment frame after admission".into(),
                         ));
@@ -476,15 +470,22 @@ async fn coordinate(
                                 "worker lost its control channel to the main mid-stage: {e}"
                             ))
                             .await;
-                        if let Some(active) = &hooks.active_attempts {
-                            active.lock().clear();
-                        }
+                        clear_hook_attempts(&hooks);
                         return Ok(());
                     }
                 }
             }
             () = tokio::time::sleep(Duration::from_millis(25)), if held => {}
         }
+    }
+}
+
+fn clear_hook_attempts(hooks: &WorkerLoopHooks) {
+    if let Some(active) = &hooks.active_attempts {
+        active.lock().clear();
+    }
+    if let Some(queued) = &hooks.queued_attempts {
+        queued.lock().clear();
     }
 }
 
@@ -502,11 +503,23 @@ async fn admit(
     active_stages: &Arc<AtomicU32>,
     slot_free_since_ms: u64,
     control_plane: (u64, u64),
-    active_attempts: Option<&Arc<Mutex<HashSet<Ulid>>>>,
+    hooks: &WorkerLoopHooks,
     pending_stops: &mut PendingStops,
     slots: &mut Slots,
 ) -> KataResult<()> {
     let attempt_id = capsule.attempt_id;
+    let remove_queued = || {
+        if let Some(queued) = &hooks.queued_attempts {
+            queued.lock().remove(&attempt_id);
+        }
+    };
+    if let Some(settled) = &hooks.settled_attempts
+        && settled.lock().contains(&attempt_id)
+    {
+        remove_queued();
+        warn!(%attempt_id, "dropping queued capsule attempt already reported settled by kata-control");
+        return Ok(());
+    }
     let fence = AttemptFence::echoing_capsule(&capsule);
     // THE START DEADLINE, on the capsule's own field, and FIRST: an attempt that
     // waited past it with a free slot is refused before anything is asked of the
@@ -516,11 +529,13 @@ async fn admit(
         slot_free_since_ms,
     ) {
         warn!(%attempt_id, %reason, "capsule start deadline elapsed");
-        return send_not_performed(transport, attempt_id, reason, fence)
+        let res = send_not_performed(transport, attempt_id, reason, fence)
             .await
             .inspect_err(|send_err| {
                 error!(%attempt_id, "failed to send the capsule start-deadline failure: {send_err}");
             });
+        remove_queued();
+        return res;
     }
     // A STOP THAT ARRIVED WHILE THIS ATTEMPT WAS QUEUED — remembered by
     // [`route_stop`] — and that passes the worker-side fence for THIS generation: the
@@ -528,7 +543,7 @@ async fn admit(
     // planned, so nothing ran.
     if let Some(reason) = pending_stops.take_for_control(attempt_id, &fence, control_plane) {
         warn!(%attempt_id, %reason, "refusing to launch a capsule stopped while it was queued");
-        return send_not_performed(
+        let res = send_not_performed(
             transport,
             attempt_id,
             format!("capsule attempt stopped while queued, before launch: {reason}"),
@@ -538,6 +553,8 @@ async fn admit(
         .inspect_err(|send_err| {
             error!(%attempt_id, "failed to send the queued-stop refusal: {send_err}");
         });
+        remove_queued();
+        return res;
     }
     // THE PREPARE ANCHOR, taken BEFORE the checkpoint is sent, so it precedes the
     // main's fold of it: the worker's assignment deadline and the main's wall-time
@@ -556,7 +573,7 @@ async fn admit(
     {
         drop(stage_guard);
         warn!(%attempt_id, %error, "refusing a capsule the node intake journal could not record");
-        return send_not_performed(
+        let res = send_not_performed(
             transport,
             attempt_id,
             format!("node intake journal refused the attempt before launch: {error}"),
@@ -566,19 +583,23 @@ async fn admit(
         .inspect_err(|send_err| {
             error!(%attempt_id, "failed to send the intake-journal refusal: {send_err}");
         });
+        remove_queued();
+        return res;
     }
-    // Record in `active_attempts` BEFORE sending the start checkpoint so any
-    // concurrent `Resume` handshake after admission includes `attempt_id`.
-    if let Some(active) = active_attempts {
+    // Hand off `queued_attempts` -> `active_attempts` atomically with zero gap
+    // BEFORE sending the start checkpoint so any concurrent `Resume` handshake
+    // continuously includes `attempt_id`.
+    if let Some(active) = &hooks.active_attempts {
         active.lock().insert(attempt_id);
     }
+    remove_queued();
     if let Err(error) = transport
         .send_result(WorkerMessage::Checkpoint(StageCheckpoint::capsule_started(
             &capsule,
         )))
         .await
     {
-        if let Some(active) = active_attempts {
+        if let Some(active) = &hooks.active_attempts {
             active.lock().remove(&attempt_id);
         }
         drop(stage_guard);
@@ -779,13 +800,41 @@ impl PendingStops {
     /// The most stops remembered at once.
     pub(crate) const CAPACITY: usize = 1024;
 
-    /// Remember a `Stop` (anything else is ignored). A later stop for the same attempt
-    /// replaces the earlier one.
+    /// Remember a `Stop` (anything else is ignored). A stale/older `Stop`
+    /// never overwrites a newer valid `Stop` for the same attempt.
     pub(crate) fn remember(&mut self, stop: kata_transport::types::WorkerControl) {
-        let kata_transport::types::WorkerControl::Stop { assignment_id, .. } = &stop else {
+        let kata_transport::types::WorkerControl::Stop {
+            assignment_id,
+            fence,
+            ..
+        } = &stop
+        else {
             return;
         };
+        if fence.protocol_version < kata_transport::control_fence::MIN_FENCED_COMMAND_VERSION
+            || fence.protocol_version > kata_transport::control_fence::MAX_SUPPORTED_COMMAND_VERSION
+        {
+            return;
+        }
         let attempt = *assignment_id;
+        if let Some(kata_transport::types::WorkerControl::Stop {
+            fence: existing, ..
+        }) = self.stops.get(&attempt)
+        {
+            let incoming_key = (
+                fence.control_generation,
+                fence.control_incarnation,
+                fence.lease_epoch,
+            );
+            let existing_key = (
+                existing.control_generation,
+                existing.control_incarnation,
+                existing.lease_epoch,
+            );
+            if incoming_key < existing_key {
+                return;
+            }
+        }
         if self.stops.insert(attempt, stop).is_none() {
             self.order.push_back(attempt);
         }

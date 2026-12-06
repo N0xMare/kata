@@ -256,14 +256,33 @@ pub fn run_restore_cmd(
         }
     };
 
-    // ADR 0003 §2 / `Restore.tla`: restore `<from>/identity/admission.db` into
-    // `<identity_dir>/admission.db` (if carried by the artifact) and either latch
-    // `restore_adoption_pending = 1` (requiring gateway mirror adoption before any
-    // Hello or admission write) or drop all admitted keys + bump `admission_seq`
-    // when `--no-gateway-mirror` is explicitly passed.
+    // ADR 0003 §2 / `Restore.tla`: `<identity_dir>` is separate from `<data_dir>`
+    // and survives a `<data_dir>` restore. If `<identity_dir>/admission.db`
+    // already exists on disk, preserve it (never clobber post-backup revocations
+    // with an older backup copy) and apply the restore policy in place. When
+    // restoring into a fresh `<identity_dir>` that carries no `admission.db`,
+    // stage the artifact copy into a `0600` temp file, apply the restore policy
+    // and checkpoint/fsync it BEFORE atomically renaming into place (closing the
+    // M0 F6 crash window).
     let artifact_admission = from.join(BACKUP_ADMISSION_DB_REL);
     let target_admission = identity_dir.join("admission.db");
-    let admission_status = if artifact_admission.is_file() {
+    let admission_status = if target_admission.is_file() {
+        kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(
+            || {
+                format!(
+                    "verify surviving identity directory {}",
+                    identity_dir.display()
+                )
+            },
+        )?;
+        let status = apply_restore_admission_policy(&target_admission, no_gateway_mirror)?;
+        kata_core::store::sqlite_backed::checkpoint_and_sync_initialized_file(
+            &target_admission,
+            "admission.db",
+        )
+        .context("checkpoint surviving admission.db after applying restore policy")?;
+        status
+    } else if artifact_admission.is_file() {
         kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(
             || {
                 format!(
@@ -286,6 +305,22 @@ pub fn run_restore_cmd(
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
         }
+        let status = match apply_restore_admission_policy(&tmp, no_gateway_mirror) {
+            Ok(status) => status,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
+                return Err(err);
+            }
+        };
+        kata_core::store::sqlite_backed::checkpoint_and_sync_initialized_file(
+            &tmp,
+            "staged admission.db",
+        )
+        .context("checkpoint staged admission.db before atomic install")?;
+        let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
         // Remove any stale WAL/SHM sidecars before swapping in the clean snapshot.
         let _ = std::fs::remove_file(identity_dir.join("admission.db-wal"));
         let _ = std::fs::remove_file(identity_dir.join("admission.db-shm"));
@@ -296,9 +331,10 @@ pub fn run_restore_cmd(
                 target_admission.display()
             )
         })?;
-        apply_restore_admission_policy(&target_admission, no_gateway_mirror)?
-    } else if target_admission.is_file() {
-        apply_restore_admission_policy(&target_admission, no_gateway_mirror)?
+        if let Ok(dir_handle) = std::fs::File::open(&identity_dir) {
+            let _ = dir_handle.sync_all();
+        }
+        status
     } else {
         RestoreAdmissionStatus::NoAdmissionDb
     };

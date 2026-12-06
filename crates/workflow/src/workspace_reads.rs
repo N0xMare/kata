@@ -38,7 +38,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kata_effects_contract::{
-    DEFAULT_REVSET_LIMIT, ExecutionWorkspaceProvider, RecordedChangeKind, RecordedPathChange,
+    DEFAULT_REVSET_LIMIT, ExecutionWorkspaceProvider, MAX_REVSET_LIMIT, RecordedChangeKind,
+    RecordedPathChange,
 };
 use minijinja::value::{Enumerator, Object, from_args};
 use minijinja::{Error, ErrorKind, State, Value};
@@ -145,7 +146,9 @@ impl WorkspaceReads {
         let provider = self.provider.as_ref().ok_or_else(|| {
             "workspace.query failed: no ExecutionWorkspaceProvider is attached".to_owned()
         })?;
-        let limit = limit.unwrap_or(DEFAULT_REVSET_LIMIT).max(1);
+        let limit = limit
+            .unwrap_or(DEFAULT_REVSET_LIMIT)
+            .clamp(1, MAX_REVSET_LIMIT);
         let result = provider
             .query_revset(&self.worktree, revset, limit)
             .map_err(|err| format!("workspace.query failed: {err}"))?;
@@ -197,7 +200,9 @@ impl Object for WorkspaceReads {
         match method {
             "query" => {
                 let (revset, limit): (String, Option<usize>) = from_args(args)?;
-                let limit = limit.unwrap_or(DEFAULT_REVSET_LIMIT).max(1);
+                let limit = limit
+                    .unwrap_or(DEFAULT_REVSET_LIMIT)
+                    .clamp(1, MAX_REVSET_LIMIT);
                 self.run_query(&revset, limit)
             }
             other => Err(Error::new(

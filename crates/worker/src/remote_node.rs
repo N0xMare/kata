@@ -317,10 +317,21 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
             }
             let handle = self.current.lock().clone();
             if let Some(h) = handle {
-                match h
-                    .request_slice_refill(slice_id.to_owned(), attempt_id.to_owned(), None, None)
-                    .await
+                let rpc = match tokio::time::timeout_at(
+                    deadline,
+                    h.request_slice_refill(slice_id.to_owned(), attempt_id.to_owned(), None, None),
+                )
+                .await
                 {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                            reason: "timed out awaiting SliceRefillResult from kata-control"
+                                .to_owned(),
+                        };
+                    }
+                };
+                match rpc {
                     Ok(kata_node_session::SliceRefillOutcome::Granted {
                         granted_tokens,
                         granted_cost_micros,
@@ -379,6 +390,8 @@ struct ResumableSupervisorArgs {
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     refiller: Arc<ResumableSliceRefiller>,
     active_attempts: Arc<Mutex<HashSet<Ulid>>>,
+    queued_attempts: Arc<Mutex<HashSet<Ulid>>>,
+    settled_attempts: Arc<Mutex<HashSet<Ulid>>>,
     lease_deadline_tx: watch::Sender<u64>,
     control_identity_tx: watch::Sender<(u64, u64)>,
     process_shutdown_rx: watch::Receiver<bool>,
@@ -438,6 +451,8 @@ impl ResumableNodeTransport {
             gateway_slices,
             refiller,
             active_attempts,
+            queued_attempts,
+            settled_attempts,
             lease_deadline_tx,
             control_identity_tx,
             mut process_shutdown_rx,
@@ -451,90 +466,152 @@ impl ResumableNodeTransport {
         let _ = lease_deadline_tx.send(current_deadline_ns);
         let _ = control_identity_tx.send((control_generation, last_control_incarnation));
         let mut retry_buffer: VecDeque<WorkerMessage> = VecDeque::new();
+        let mut already_disconnected = false;
 
         loop {
-            let mut lease_rx = active_client.subscribe_lease_deadlines();
-            let closed_notify = active_client.closed_notify();
+            if !already_disconnected {
+                let mut lease_rx = active_client.subscribe_lease_deadlines();
+                let closed_notify = active_client.closed_notify();
+                let closed_fut = closed_notify.notified();
+                tokio::pin!(closed_fut);
+                closed_fut.as_mut().enable();
 
-            // Inner pump for the currently live WebSocket connection.
-            loop {
-                if *process_shutdown_rx.borrow() || *local_shutdown_rx.borrow() {
-                    let _ = active_client.shutdown().await;
-                    return ReconnectOutcome::Shutdown;
-                }
-                tokio::select! {
-                    biased;
-                    _ = process_shutdown_rx.changed() => {
-                        if *process_shutdown_rx.borrow() {
+                // Inner pump for the currently live WebSocket connection.
+                if active_client.is_alive() {
+                    loop {
+                        if *process_shutdown_rx.borrow() || *local_shutdown_rx.borrow() {
                             let _ = active_client.shutdown().await;
                             return ReconnectOutcome::Shutdown;
                         }
-                    }
-                    _ = local_shutdown_rx.changed() => {
-                        if *local_shutdown_rx.borrow() {
-                            let _ = active_client.shutdown().await;
-                            return ReconnectOutcome::Shutdown;
-                        }
-                    }
-                    () = closed_notify.notified() => {
-                        break;
-                    }
-                    changed = lease_rx.changed() => {
-                        if changed.is_ok() {
-                            let next_d = *lease_rx.borrow_and_update();
-                            if next_d > current_deadline_ns {
-                                current_deadline_ns = next_d;
-                                let _ = lease_deadline_tx.send(current_deadline_ns);
-                            }
-                        }
-                    }
-                    frame = active_client.recv_frame() => {
-                        match frame {
-                            Ok(dispatch) => {
-                                if dispatch_tx.send(dispatch).await.is_err() {
+                        tokio::select! {
+                            biased;
+                            _ = process_shutdown_rx.changed() => {
+                                if *process_shutdown_rx.borrow() {
                                     let _ = active_client.shutdown().await;
                                     return ReconnectOutcome::Shutdown;
                                 }
                             }
-                            Err(_) => {
-                                break;
-                            }
-                        }
-                    }
-                    ctrl = active_client.recv_control() => {
-                        match ctrl {
-                            Ok(control) => {
-                                if control_tx.send(control).await.is_err() {
+                            _ = local_shutdown_rx.changed() => {
+                                if *local_shutdown_rx.borrow() {
                                     let _ = active_client.shutdown().await;
                                     return ReconnectOutcome::Shutdown;
                                 }
                             }
-                            Err(_) => {
+                            () = &mut closed_fut => {
                                 break;
                             }
-                        }
-                    }
-                    maybe_out = outbound_rx.recv() => {
-                        let Some(msg) = maybe_out else {
-                            let _ = active_client.shutdown().await;
-                            return ReconnectOutcome::Shutdown;
-                        };
-                        if !active_client.is_alive() {
-                            if is_durable_worker_message(&msg) {
-                                retry_buffer.push_back(msg);
+                            changed = lease_rx.changed() => {
+                                match changed {
+                                    Ok(()) => {
+                                        let next_d = *lease_rx.borrow_and_update();
+                                        if next_d > current_deadline_ns {
+                                            current_deadline_ns = next_d;
+                                            let _ = lease_deadline_tx.send(current_deadline_ns);
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
                             }
-                            break;
-                        }
-                        if active_client.send_result(msg.clone()).await.is_err() {
-                            if is_durable_worker_message(&msg) {
-                                retry_buffer.push_back(msg);
+                            frame = active_client.recv_frame() => {
+                                match frame {
+                                    Ok(dispatch) => {
+                                        let DispatchFrame::Capsule(ref c) = dispatch;
+                                        let attempt_id = c.attempt_id;
+                                        // Record in `queued_attempts` BEFORE pushing to `dispatch_tx`
+                                        // so `Resume.held_attempts` covers queued frames with zero gap.
+                                        queued_attempts.lock().insert(attempt_id);
+                                        let permit = loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = process_shutdown_rx.changed() => {
+                                                    if *process_shutdown_rx.borrow() {
+                                                        queued_attempts.lock().remove(&attempt_id);
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                                _ = local_shutdown_rx.changed() => {
+                                                    if *local_shutdown_rx.borrow() {
+                                                        queued_attempts.lock().remove(&attempt_id);
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                                res = dispatch_tx.reserve() => match res {
+                                                    Ok(permit) => break permit,
+                                                    Err(_) => {
+                                                        queued_attempts.lock().remove(&attempt_id);
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        permit.send(dispatch);
+                                    }
+                                    Err(_) => {
+                                        break;
+                                    }
+                                }
                             }
-                            break;
+                            ctrl = active_client.recv_control() => {
+                                match ctrl {
+                                    Ok(control) => {
+                                        let permit = loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = process_shutdown_rx.changed() => {
+                                                    if *process_shutdown_rx.borrow() {
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                                _ = local_shutdown_rx.changed() => {
+                                                    if *local_shutdown_rx.borrow() {
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                                res = control_tx.reserve() => match res {
+                                                    Ok(permit) => break permit,
+                                                    Err(_) => {
+                                                        let _ = active_client.shutdown().await;
+                                                        return ReconnectOutcome::Shutdown;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        permit.send(control);
+                                    }
+                                    Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                            maybe_out = outbound_rx.recv() => {
+                                let Some(msg) = maybe_out else {
+                                    let _ = active_client.shutdown().await;
+                                    return ReconnectOutcome::Shutdown;
+                                };
+                                if !active_client.is_alive() {
+                                    if is_durable_worker_message(&msg) {
+                                        retry_buffer.push_back(msg);
+                                    }
+                                    break;
+                                }
+                                if active_client.send_result(msg.clone()).await.is_err() {
+                                    if is_durable_worker_message(&msg) {
+                                        retry_buffer.push_back(msg);
+                                    }
+                                    break;
+                                }
+                                dec_pending_delivery(&pending_delivery, &msg);
+                            }
                         }
-                        dec_pending_delivery(&pending_delivery, &msg);
                     }
                 }
             }
+            already_disconnected = false;
 
             let was_revoked = active_client.is_revoked();
             refiller.set_handle(None);
@@ -606,7 +683,8 @@ impl ResumableNodeTransport {
                         }
                     }
                 }
-                if boottime_ns() >= current_deadline_ns {
+                let dial_now_ns = boottime_ns();
+                if dial_now_ns >= current_deadline_ns {
                     warn!(
                         incarnation = base_client_cfg.incarnation,
                         "local CLOCK_BOOTTIME lease deadline expired during Resume backoff"
@@ -614,9 +692,10 @@ impl ResumableNodeTransport {
                     return ReconnectOutcome::LeaseLapsed;
                 }
 
-                // Collect held attempts = running slots ∪ attempts with buffered terminals.
+                // Collect held attempts = running slots ∪ queued dispatches ∪ buffered terminals.
                 let held_attempts: Vec<String> = {
                     let mut ids: HashSet<Ulid> = active_attempts.lock().clone();
+                    ids.extend(queued_attempts.lock().iter().copied());
                     ids.extend(pending_delivery.lock().keys().copied());
                     let mut v: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
                     v.sort();
@@ -638,12 +717,50 @@ impl ResumableNodeTransport {
                     expected_control_generation: control_generation,
                 };
 
-                match RemoteNodeClient::connect_with_shared_slices(
+                // Bound dial/handshake strictly by the remaining local lease deadline
+                // while continuing to drain `outbound_rx` and honour shutdown watches.
+                let dial_remaining =
+                    Duration::from_nanos(current_deadline_ns.saturating_sub(dial_now_ns));
+                let dial_deadline = tokio::time::sleep(dial_remaining);
+                tokio::pin!(dial_deadline);
+                let connect_fut = RemoteNodeClient::connect_with_shared_slices(
                     resume_cfg,
                     Arc::clone(&gateway_slices),
-                )
-                .await
-                {
+                );
+                tokio::pin!(connect_fut);
+                let connect_outcome = loop {
+                    tokio::select! {
+                        biased;
+                        _ = process_shutdown_rx.changed() => {
+                            if *process_shutdown_rx.borrow() {
+                                return ReconnectOutcome::Shutdown;
+                            }
+                        }
+                        _ = local_shutdown_rx.changed() => {
+                            if *local_shutdown_rx.borrow() {
+                                return ReconnectOutcome::Shutdown;
+                            }
+                        }
+                        maybe_out = outbound_rx.recv() => {
+                            let Some(msg) = maybe_out else {
+                                return ReconnectOutcome::Shutdown;
+                            };
+                            if is_durable_worker_message(&msg) {
+                                retry_buffer.push_back(msg);
+                            }
+                        }
+                        () = &mut dial_deadline => {
+                            warn!(
+                                incarnation = base_client_cfg.incarnation,
+                                "local CLOCK_BOOTTIME lease deadline expired during Resume dial/handshake"
+                            );
+                            return ReconnectOutcome::LeaseLapsed;
+                        }
+                        res = &mut connect_fut => break res,
+                    }
+                };
+
+                match connect_outcome {
                     Ok(new_client) => {
                         let wp = &new_client.welcome().payload;
                         if wp.control_generation != control_generation
@@ -681,6 +798,14 @@ impl ResumableNodeTransport {
             };
 
             let wp = resumed.welcome().payload.clone();
+            {
+                let mut settled = settled_attempts.lock();
+                for entry in &wp.settled_attempts {
+                    if let Ok(id) = Ulid::from_string(&entry.attempt_id) {
+                        settled.insert(id);
+                    }
+                }
+            }
             last_control_incarnation = wp.control_incarnation;
             let _ = control_identity_tx.send((control_generation, last_control_incarnation));
             let next_deadline = resumed.current_lease_deadline_ns();
@@ -709,11 +834,11 @@ impl ResumableNodeTransport {
                 dec_pending_delivery(&pending_delivery, &msg);
             }
             active_client = resumed;
-            refiller.set_handle(Some(active_client.slice_refill_handle()));
             if flush_failed {
-                refiller.set_handle(None);
-                let _ = active_client.shutdown().await;
+                already_disconnected = true;
+                continue;
             }
+            refiller.set_handle(Some(active_client.slice_refill_handle()));
         }
     }
 }
@@ -891,6 +1016,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     capsule_route.bind_remote_lease(lease_deadline_rx);
     let (control_identity_tx, control_identity_rx) = watch::channel((0u64, 0u64));
     let active_attempts: Arc<Mutex<HashSet<Ulid>>> = Arc::new(Mutex::new(HashSet::new()));
+    let queued_attempts: Arc<Mutex<HashSet<Ulid>>> = Arc::new(Mutex::new(HashSet::new()));
+    let settled_attempts: Arc<Mutex<HashSet<Ulid>>> = Arc::new(Mutex::new(HashSet::new()));
 
     // Process-wide shutdown watch driven by SIGTERM / SIGINT (Ctrl-C).
     let (process_shutdown_tx, mut process_shutdown_rx) = watch::channel(false);
@@ -933,6 +1060,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         gateway_incarnation.store(incarnation, Ordering::Release);
         gateway_slices.lock().clear();
         active_attempts.lock().clear();
+        queued_attempts.lock().clear();
+        settled_attempts.lock().clear();
 
         let prior_intake = intake_journal
             .snapshot()
@@ -988,6 +1117,14 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         };
 
         let welcome = client.welcome().payload.clone();
+        {
+            let mut settled = settled_attempts.lock();
+            for entry in &welcome.settled_attempts {
+                if let Ok(id) = Ulid::from_string(&entry.attempt_id) {
+                    settled.insert(id);
+                }
+            }
+        }
         intake_journal
             .prune_before(welcome.generation, welcome.incarnation)
             .map_err(|err| anyhow::anyhow!("prune settled node intake entries: {err}"))?;
@@ -1040,6 +1177,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 gateway_slices: Arc::clone(&gateway_slices),
                 refiller: Arc::clone(&slice_refiller),
                 active_attempts: Arc::clone(&active_attempts),
+                queued_attempts: Arc::clone(&queued_attempts),
+                settled_attempts: Arc::clone(&settled_attempts),
                 lease_deadline_tx: lease_deadline_tx.clone(),
                 control_identity_tx: control_identity_tx.clone(),
                 process_shutdown_rx: process_shutdown_rx.clone(),
@@ -1053,6 +1192,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         let hooks = WorkerLoopHooks {
             control_identity_rx: Some(control_identity_rx.clone()),
             active_attempts: Some(Arc::clone(&active_attempts)),
+            queued_attempts: Some(Arc::clone(&queued_attempts)),
+            settled_attempts: Some(Arc::clone(&settled_attempts)),
         };
         let mut loop_handle = tokio::spawn(async move {
             if let Err(err) = worker_loop_with_hooks(

@@ -392,6 +392,12 @@ struct PreparedRecoveryResume {
     recovered_workflow_failure: bool,
 }
 
+struct PreparedDeferredTerminalize {
+    execution_id: Ulid,
+    execution_program: ExecutionProgram,
+    lifecycle: ExecutionLifecycleRecord,
+}
+
 /// Linear installed-main recovery plan. Preparing this value performs only
 /// durable reconciliation; it does not poll a runner. Boot must finish claimed
 /// side-effect reconciliation before consuming
@@ -403,6 +409,7 @@ pub struct ExecutionRecoveryPlan {
     startup_guard: Option<StartupRecoveryGuard>,
     outcome: ExecutionRecoveryOutcome,
     prepared: Vec<PreparedRecoveryResume>,
+    deferred_terminalize: Vec<PreparedDeferredTerminalize>,
 }
 
 impl std::fmt::Debug for ExecutionRecoveryPlan {
@@ -1574,6 +1581,10 @@ impl WorkflowExecutor {
                 lifecycle: ExecutionLifecycleRecord,
                 invocation: ExecutionInvocation,
             },
+            DeferredRepairTerminalizing {
+                lifecycle: ExecutionLifecycleRecord,
+                invocation: ExecutionInvocation,
+            },
         }
 
         struct ValidatedRecovery {
@@ -1604,6 +1615,7 @@ impl WorkflowExecutor {
                 startup_guard: None,
                 outcome: ExecutionRecoveryOutcome::default(),
                 prepared: Vec::new(),
+                deferred_terminalize: Vec::new(),
             });
         }
         info!(
@@ -1842,9 +1854,19 @@ impl WorkflowExecutor {
                             ),
                         ));
                     }
-                    ValidatedRecoveryAction::RepairTerminalizing {
-                        lifecycle,
-                        invocation,
+                    if self.is_non_cancel_terminalizing_with_deferred_remote_work(
+                        execution_id,
+                        &lifecycle,
+                    )? {
+                        ValidatedRecoveryAction::DeferredRepairTerminalizing {
+                            lifecycle,
+                            invocation,
+                        }
+                    } else {
+                        ValidatedRecoveryAction::RepairTerminalizing {
+                            lifecycle,
+                            invocation,
+                        }
                     }
                 }
                 Some(lifecycle) => {
@@ -1867,6 +1889,7 @@ impl WorkflowExecutor {
         // idempotent and may now write durable state, but runners remain
         // unpolled until the complete batch has reconciled successfully.
         let mut prepared = Vec::new();
+        let mut deferred_terminalize = Vec::new();
         let mut terminalized = Vec::new();
         for recovery in validated {
             let ValidatedRecovery {
@@ -2004,12 +2027,39 @@ impl WorkflowExecutor {
                     })?;
                     terminalized.push(execution_id);
                 }
+                ValidatedRecoveryAction::DeferredRepairTerminalizing {
+                    lifecycle,
+                    invocation,
+                } => {
+                    persist_execution_admission_evidence(
+                        self.dispatcher.ledger(),
+                        execution_id,
+                        &execution_program,
+                        &invocation,
+                        &kata_types::params::param_provenance_evidence(
+                            &invocation.params,
+                            &execution_program.params,
+                            kata_types::params::ParamProvenance::Resume,
+                        ),
+                    )
+                    .map_err(|error| {
+                        ExecutorError::DurabilityFailed(format!(
+                            "repair admission evidence for deferred Terminalizing execution {execution_id}: {error}"
+                        ))
+                    })?;
+                    deferred_terminalize.push(PreparedDeferredTerminalize {
+                        execution_id,
+                        execution_program,
+                        lifecycle,
+                    });
+                }
             }
         }
 
         let resumed = prepared.iter().map(|resume| resume.execution_id).collect();
         info!(
             prepared_count = prepared.len(),
+            deferred_terminalize_count = deferred_terminalize.len(),
             reconciled_count = candidates.len(),
             "resume_in_flight_runs: reconciled recovery batch without polling runnable executions"
         );
@@ -2023,6 +2073,7 @@ impl WorkflowExecutor {
                 terminalized_execution_ids: terminalized,
             },
             prepared,
+            deferred_terminalize,
         })
     }
 
@@ -2064,6 +2115,58 @@ impl WorkflowExecutor {
             // submitted runners. Retain their handles so a second graceful
             // shutdown cannot take a drain snapshot that omits recovery work.
             self.spawn_authoritative_workflow_task(resume.execution_id, task);
+        }
+        for deferred in plan.deferred_terminalize {
+            let executor = self.clone();
+            let execution_id = deferred.execution_id;
+            let execution_program = deferred.execution_program;
+            let lifecycle = deferred.lifecycle;
+            use tracing::Instrument as _;
+            let task = async move {
+                let mut wake = executor.dispatcher.chain_liveness();
+                loop {
+                    match executor
+                        .dispatcher
+                        .has_non_terminal_worker_or_corrupt_attempt(execution_id)
+                    {
+                        Ok(false) => break,
+                        Ok(true) => {
+                            let _ = wake.wait(Duration::from_millis(200)).await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                %execution_id,
+                                error = %err,
+                                "deferred terminalizing repair failed checking live attempts"
+                            );
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+                if let Err(error) = executor.repair_terminalizing_execution(
+                    execution_id,
+                    &execution_program,
+                    &lifecycle,
+                ) {
+                    let _ = executor
+                        .execution_lifecycle
+                        .defer_cleanup(execution_id, &error.to_string());
+                    warn!(
+                        %execution_id,
+                        %error,
+                        "deferred terminalizing repair failed after remote attempts settled"
+                    );
+                    Err(error.to_string())
+                } else {
+                    info!(
+                        %execution_id,
+                        "completed deferred terminalizing repair after remote attempts settled"
+                    );
+                    Ok(())
+                }
+            }
+            .in_current_span();
+            self.spawn_authoritative_workflow_task(execution_id, task);
         }
         info!(
             resumed_count,
@@ -2453,11 +2556,8 @@ impl WorkflowExecutor {
         execution_id: Ulid,
         lifecycle: &ExecutionLifecycleRecord,
     ) -> Result<bool, ExecutorError> {
-        if lifecycle.state != ExecutionLifecycleState::Terminalizing {
-            return Ok(false);
-        }
-        if lifecycle.terminal_outcome != Some(ExecutionLifecycleState::Cancelled)
-            && !self.dispatcher.is_remote_lease_hold_active()
+        if lifecycle.state != ExecutionLifecycleState::Terminalizing
+            || lifecycle.terminal_outcome != Some(ExecutionLifecycleState::Cancelled)
         {
             return Ok(false);
         }
@@ -2466,6 +2566,26 @@ impl WorkflowExecutor {
             .map_err(|error| {
                 ExecutorError::DurabilityFailed(format!(
                     "read the authority chain of terminalizing execution {execution_id}: {error}"
+                ))
+            })
+    }
+
+    fn is_non_cancel_terminalizing_with_deferred_remote_work(
+        &self,
+        execution_id: Ulid,
+        lifecycle: &ExecutionLifecycleRecord,
+    ) -> Result<bool, ExecutorError> {
+        if lifecycle.state != ExecutionLifecycleState::Terminalizing
+            || lifecycle.terminal_outcome == Some(ExecutionLifecycleState::Cancelled)
+            || !self.dispatcher.is_remote_lease_hold_active()
+        {
+            return Ok(false);
+        }
+        self.dispatcher
+            .has_non_terminal_worker_or_corrupt_attempt(execution_id)
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!(
+                    "read the authority chain of deferred terminalizing execution {execution_id}: {error}"
                 ))
             })
     }
@@ -6765,6 +6885,7 @@ impl WorkflowExecutor {
                 Err(refusal) => Err(refusal),
             },
             GateRoute::WorkspaceEffect => {
+                self.dispatcher.await_restore_dispatch_hold().await;
                 let provider = self.workspace_provider.as_ref().ok_or_else(|| {
                     ExecutorError::approval(
                         ApprovalFailure::Internal,

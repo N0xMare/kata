@@ -60,7 +60,15 @@ impl ModelMicroUsdRates {
         cache_write_multiplier: f64,
     ) -> Self {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let to_micro = |usd: f64| -> u64 { (usd.max(0.0) * 1_000_000.0).ceil() as u64 };
+        let to_micro = |usd: f64| -> u64 {
+            let scaled = usd.max(0.0) * 1_000_000.0;
+            let rounded = scaled.round();
+            if (scaled - rounded).abs() <= 1e-6 {
+                rounded as u64
+            } else {
+                scaled.ceil() as u64
+            }
+        };
         Self {
             input_micro_usd_per_mtok: to_micro(input_usd_per_mtok),
             output_micro_usd_per_mtok: to_micro(output_usd_per_mtok),
@@ -276,8 +284,10 @@ pub fn rate_row_with_origin(
     backend: BillingBackend,
     model: &str,
 ) -> Option<((f64, f64, f64, f64), RateOrigin)> {
+    // Iterate in reverse so the first matching override in `kata.toml` wins,
+    // matching `rate_row_with_origin`.
     let overrides = current_overrides();
-    for row in overrides.iter() {
+    for row in overrides.iter().rev() {
         if row.backend == backend && row.model == model {
             return Some((
                 (
@@ -340,8 +350,10 @@ pub fn effective_micro_usd_rates_for_backend(
             );
         }
     }
+    // Iterate in reverse so the first matching override in `kata.toml` wins,
+    // matching `rate_row_with_origin`.
     let overrides = current_overrides();
-    for row in overrides.iter() {
+    for row in overrides.iter().rev() {
         if row.backend == backend {
             out.insert(
                 row.model.clone(),
@@ -389,7 +401,7 @@ pub fn estimate_usd_with_basis_pure(
     let output_cost =
         usage.output as f64 * UNKNOWN_MODEL_FALLBACK_OUTPUT_RATE_PER_MTOK / 1_000_000.0;
     #[allow(clippy::cast_precision_loss)]
-    let cache_cost = (usage.cache_read + usage.cache_write) as f64
+    let cache_cost = (usage.cache_read.saturating_add(usage.cache_write)) as f64
         * UNKNOWN_MODEL_FALLBACK_INPUT_RATE_PER_MTOK
         / 1_000_000.0;
     (
@@ -462,6 +474,24 @@ mod tests {
             rate.price_tokens_ceil_micros(1_000_000, 500_000, 0, 0),
             7_000_000
         );
+        // Snap binary-float noise ($3.00 * 0.1 = 0.30000000000000004) cleanly to 300_000.
+        let snapped = ModelMicroUsdRates::from_usd_per_mtok(3.0, 15.0, 0.1, 1.25);
+        assert_eq!(snapped.cache_read_micro_usd_per_mtok, 300_000);
+        assert_eq!(snapped.cache_write_micro_usd_per_mtok, 3_750_000);
+    }
+
+    #[test]
+    fn unknown_model_cache_tokens_use_saturating_add() {
+        let usage = TokenUsage {
+            input: 0,
+            output: 0,
+            cache_read: u64::MAX,
+            cache_write: 10,
+        };
+        let (usd, _, is_fallback) =
+            estimate_usd_with_basis_pure(BillingBackend::Anthropic, "unknown-saturating", usage);
+        assert!(is_fallback);
+        assert!(usd.is_finite() && usd > 0.0);
     }
 
     #[test]

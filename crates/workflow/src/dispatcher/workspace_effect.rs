@@ -700,6 +700,9 @@ impl Dispatcher {
         provider: Option<&Arc<dyn ExecutionWorkspaceProvider>>,
         forge: Option<&Arc<dyn Forge>>,
     ) -> KataResult<usize> {
+        if self.is_restore_dispatch_hold_active() {
+            return Ok(0);
+        }
         let lifecycle = self.execution_lifecycle();
         let db = lifecycle.db();
         let pending = db.pending_workspace_effects(execution_id)?;

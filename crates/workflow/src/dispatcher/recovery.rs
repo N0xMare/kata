@@ -163,6 +163,14 @@ impl Dispatcher {
         if !self.startup_recovery_dispatch_is_open() {
             return Ok(Vec::new());
         }
+        if self.is_remote_lease_managed_worker(worker_id) {
+            info!(
+                %worker_id,
+                %loss,
+                "dispatcher: skipping HeartbeatMonitor worker-death settlement for lease-managed remote node"
+            );
+            return Ok(Vec::new());
+        }
         let _one_death_at_a_time = self.worker_deaths.lock().await;
         let pid = self
             .supervisor
@@ -265,6 +273,7 @@ impl Dispatcher {
             {
                 continue;
             }
+            self.await_restore_dispatch_hold().await;
             if let Err(error) = self.dispatch_stored_claim(&claim) {
                 if let Err(settle_error) = self.settle_unsent_capsule_claim(
                     attempt_id,
@@ -277,6 +286,7 @@ impl Dispatcher {
                 }
                 return Err(error);
             }
+            self.mark_attempt_known_unsent(attempt_id);
             info!(
                 %execution_id,
                 %attempt_id,

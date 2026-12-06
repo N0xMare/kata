@@ -115,6 +115,7 @@ impl Dispatcher {
         attempt_id: Ulid,
         principal: &ApprovalPrincipal,
     ) -> KataResult<CapsuleApprovalOutcome> {
+        self.await_restore_dispatch_hold().await;
         let subject = self.capsule_gate_subject(attempt_id)?;
         let choose = || {
             let worker = self.select_capsule_worker_for(subject.frame.isolation)?;
@@ -134,6 +135,7 @@ impl Dispatcher {
             },
         )?;
         if let CapsuleApprovalOutcome::Approved { decision_seq, .. } = outcome {
+            self.mark_attempt_known_unsent(attempt_id);
             info!(
                 %attempt_id,
                 execution_id = %subject.execution_id,

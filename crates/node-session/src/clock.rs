@@ -120,6 +120,7 @@ pub struct ControlLeaseTracker {
     kill_bound_ms: u64,
     slack_ms: u64,
     last_grant_recv_ns: u64,
+    lapsed: bool,
 }
 
 impl ControlLeaseTracker {
@@ -132,14 +133,43 @@ impl ControlLeaseTracker {
             kill_bound_ms,
             slack_ms,
             last_grant_recv_ns: t_recv_ns,
+            lapsed: false,
         }
     }
 
     /// Record a granted lease renewal received at `t_recv_ns`.
-    pub fn record_grant(&mut self, t_recv_ns: u64) {
+    ///
+    /// Returns `false` if this lease has already been latched lapsed by the
+    /// settlement sweep (`try_mark_lapsed`), preventing any `LeaseGranted` from
+    /// being issued after settlement begins (`LeaseOrder.tla::NoCapsuleAfterSettlement`).
+    pub fn record_grant(&mut self, t_recv_ns: u64) -> bool {
+        if self.lapsed {
+            return false;
+        }
         if t_recv_ns > self.last_grant_recv_ns {
             self.last_grant_recv_ns = t_recv_ns;
         }
+        true
+    }
+
+    /// Atomically latch this lease as lapsed if `now_ns >= settle_after_ns()`.
+    ///
+    /// Once latched, subsequent [`Self::record_grant`] calls return `false`.
+    pub fn try_mark_lapsed(&mut self, now_ns: u64) -> bool {
+        if self.lapsed {
+            return true;
+        }
+        if self.may_settle(now_ns) {
+            self.lapsed = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether this tracker has already been latched lapsed.
+    #[must_use]
+    pub const fn is_lapsed(&self) -> bool {
+        self.lapsed
     }
 
     /// Settlement threshold `t_recv + L * (1 + ρ) + K + slack` in control
@@ -209,5 +239,14 @@ mod tests {
         // Newer grant advances deadline monotonically.
         let extended = node.advance_from_grant(t_send + 5_000 * NS_PER_MS, LEASE_TTL_MS);
         assert_eq!(extended, before + 5_000 * NS_PER_MS);
+
+        // Once latched lapsed, no subsequent renewal may be granted.
+        let mut latched = control;
+        assert!(!latched.try_mark_lapsed(settle - 1));
+        assert!(latched.record_grant(t_recv + 1_000 * NS_PER_MS));
+        let new_settle = latched.settle_after_ns();
+        assert!(latched.try_mark_lapsed(new_settle));
+        assert!(latched.is_lapsed());
+        assert!(!latched.record_grant(new_settle + NS_PER_MS));
     }
 }

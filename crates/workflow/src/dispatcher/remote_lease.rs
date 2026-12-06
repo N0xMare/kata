@@ -116,6 +116,7 @@ pub(super) struct RemoteLeaseHold {
     next_session_token: AtomicU64,
     prior_seeds: Mutex<HashMap<SmolStr, PriorRemoteNodeSeed>>,
     nodes: Mutex<HashMap<SmolStr, TrackedRemoteLease>>,
+    node_ops: Mutex<HashMap<SmolStr, Arc<tokio::sync::Mutex<()>>>>,
     /// Attempts dispatched in THIS control-plane process whose frame has NOT
     /// yet been handed to the transport (`frame_written = false`). Cleared
     /// immediately before wire write, and starts empty on every boot so any
@@ -139,6 +140,7 @@ impl RemoteLeaseHold {
             next_session_token: AtomicU64::new(1),
             prior_seeds: Mutex::new(HashMap::new()),
             nodes: Mutex::new(HashMap::new()),
+            node_ops: Mutex::new(HashMap::new()),
             known_unsent_in_this_boot: Mutex::new(HashSet::new()),
         }
     }
@@ -168,6 +170,35 @@ impl Dispatcher {
     #[must_use]
     pub fn is_remote_lease_hold_active(&self) -> bool {
         self.remote_lease_hold.is_some()
+    }
+
+    /// Whether `worker_id` is governed by `CLOCK_BOOTTIME` remote lease settlement
+    /// (`RemoteLeaseHold` / `W`) rather than local `HeartbeatMonitor` or start-deadline sweeps.
+    #[must_use]
+    pub fn is_remote_lease_managed_worker(&self, worker_id: &str) -> bool {
+        self.remote_lease_hold.is_some() && worker_id.starts_with("remote:")
+    }
+
+    /// Whether a post-restore dispatch hold `W` is currently active (M0 F5).
+    #[must_use]
+    pub fn is_restore_dispatch_hold_active(&self) -> bool {
+        self.remote_lease_hold
+            .as_ref()
+            .is_some_and(|hold| hold.is_restore_dispatch_hold_active())
+    }
+
+    /// Return the per-node async lifecycle mutex serializing `Hello`/`Resume`
+    /// handshakes and lease registration against `sweep_expired_remote_leases_once`.
+    #[must_use]
+    pub fn remote_node_lifecycle_lock(&self, worker_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let Some(hold) = &self.remote_lease_hold else {
+            return Arc::new(tokio::sync::Mutex::new(()));
+        };
+        let mut ops = hold.node_ops.lock();
+        Arc::clone(
+            ops.entry(SmolStr::new(worker_id))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Seed previously admitted remote nodes from `admission.db` BEFORE
@@ -229,7 +260,11 @@ impl Dispatcher {
         }
         let worker_smol = SmolStr::new(worker_id);
         let mut nodes = hold.nodes.lock();
-        nodes.entry(worker_smol.clone()).or_insert_with(|| {
+        if let Some(existing) = nodes.get_mut(&worker_smol) {
+            existing.node_incarnation = existing.node_incarnation.max(worker_incarnation);
+            return true;
+        }
+        nodes.insert(worker_smol.clone(), {
             let seed = hold.prior_seeds.lock().get(&worker_smol).cloned();
             let node_id = seed
                 .as_ref()
@@ -264,9 +299,9 @@ impl Dispatcher {
         true
     }
 
-    /// Block any new capsule dispatch during the post-restore dispatch hold `W`
-    /// (M0 F5 / `Restore.tla::NoDispatchDuringRestoreHold`).
-    pub(crate) async fn await_restore_dispatch_hold(&self) {
+    /// Block any new capsule or workspace-effect dispatch during the post-restore
+    /// dispatch hold `W` (M0 F5 / `Restore.tla::NoDispatchDuringRestoreHold`).
+    pub async fn await_restore_dispatch_hold(&self) {
         let Some(hold) = &self.remote_lease_hold else {
             return;
         };
@@ -427,6 +462,11 @@ impl Dispatcher {
 
     /// Commit prior-incarnation attempt settlements computed during `Hello`
     /// BEFORE `ControlWelcome` is sent to the node (ADR 0003 §4, §5).
+    ///
+    /// Non-mark-judged verdicts (`ProvenNotPerformed`, `ProvenAmbiguous`) commit
+    /// synchronously before `Welcome`; mark-judged attempts (`DeferToMarks`)
+    /// settle asynchronously when their gateway slice closes or at `G` so a
+    /// down gateway never delays `Welcome`.
     pub async fn settle_hello_prior_attempts(
         &self,
         worker_id: &str,
@@ -435,6 +475,37 @@ impl Dispatcher {
         let mut settled = Vec::new();
         for &(attempt_id, hello_verdict) in verdicts {
             self.clear_attempt_known_unsent(attempt_id);
+            if hello_verdict == RemoteHelloVerdict::DeferToMarks {
+                let disp = self.clone();
+                let worker_owned = worker_id.to_owned();
+                tokio::spawn(async move {
+                    let cause = format!(
+                        "remote node {worker_owned} reconnected with fresh Hello after prior \
+                         incarnation lost sight of gateway-sliced attempt {attempt_id}"
+                    );
+                    let gateway_outcome = disp
+                        .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+                        .await;
+                    if let Err(err) = disp.settle_capsule_attempt_with_gateway(
+                        attempt_id,
+                        &cause,
+                        Some(&worker_owned),
+                        SettlementVerdict::ProvenAmbiguous,
+                        SettlementReport::Unreported,
+                        SettlementPremise::Live,
+                        SettledAs::FailedUnlessStopped,
+                        Some(&gateway_outcome),
+                    ) {
+                        warn!(
+                            %attempt_id,
+                            worker_id = %worker_owned,
+                            error = %err,
+                            "deferred Hello mark-judged prior-attempt settlement failed"
+                        );
+                    }
+                });
+                continue;
+            }
             let (verdict, cause) = match hello_verdict {
                 RemoteHelloVerdict::ProvenNotPerformed => (
                     SettlementVerdict::ProvenNotPerformed,
@@ -443,13 +514,14 @@ impl Dispatcher {
                          proved attempt {attempt_id} never started"
                     ),
                 ),
-                RemoteHelloVerdict::ProvenAmbiguous | RemoteHelloVerdict::DeferToMarks => (
+                RemoteHelloVerdict::ProvenAmbiguous => (
                     SettlementVerdict::ProvenAmbiguous,
                     format!(
                         "remote node {worker_id} reconnected with fresh Hello after prior \
                          incarnation lost sight of attempt {attempt_id}"
                     ),
                 ),
+                RemoteHelloVerdict::DeferToMarks => unreachable!(),
             };
             let gateway_outcome = self
                 .close_gateway_slice_before_settlement(attempt_id, false, &cause)
@@ -498,51 +570,48 @@ impl Dispatcher {
         }
         self.clear_restore_hold_if_elapsed();
 
-        struct ExpiredRemoteLease {
-            worker_id: SmolStr,
-            token: u64,
-            node_id: String,
-            node_generation: u64,
-            node_incarnation: u64,
-            stalled_transport: Option<Arc<dyn WorkerTransport>>,
-        }
-
-        let now_ns = hold.now_ns();
-        let expired: Vec<ExpiredRemoteLease> = {
+        let candidates: Vec<(SmolStr, u64)> = {
             let nodes = hold.nodes.lock();
             nodes
                 .iter()
-                .filter_map(|(worker_id, tracked)| {
-                    if (tracked.may_settle_at_ns)(now_ns) {
-                        Some(ExpiredRemoteLease {
-                            worker_id: worker_id.clone(),
-                            token: tracked.session_token,
-                            node_id: tracked.node_id.clone(),
-                            node_generation: tracked.node_generation,
-                            node_incarnation: tracked.node_incarnation,
-                            stalled_transport: if tracked.connected {
-                                tracked.transport.clone()
-                            } else {
-                                None
-                            },
-                        })
-                    } else {
-                        None
-                    }
-                })
+                .map(|(worker_id, tracked)| (worker_id.clone(), tracked.session_token))
                 .collect()
         };
 
         let mut settled = Vec::new();
-        for ExpiredRemoteLease {
-            worker_id,
-            token,
-            node_id,
-            node_generation,
-            node_incarnation,
-            stalled_transport,
-        } in expired
-        {
+        for (worker_id, token) in candidates {
+            // Serialize lapse + settlement against any concurrent `Hello`/`Resume`
+            // for this node so neither can interleave with `mark_node_incarnation_lapsed`
+            // or a wiped-node generation jump (`LeaseOrder.tla::NoCapsuleAfterSettlement`).
+            let _node_guard = self
+                .remote_node_lifecycle_lock(&worker_id)
+                .lock_owned()
+                .await;
+
+            let now_ns = hold.now_ns();
+            let (node_id, node_generation, node_incarnation, stalled_transport) = {
+                let nodes = hold.nodes.lock();
+                let Some(tracked) = nodes.get(&worker_id) else {
+                    continue;
+                };
+                if tracked.session_token != token {
+                    continue;
+                }
+                if !(tracked.may_settle_at_ns)(now_ns) {
+                    continue;
+                }
+                (
+                    tracked.node_id.clone(),
+                    tracked.node_generation,
+                    tracked.node_incarnation,
+                    if tracked.connected {
+                        tracked.transport.clone()
+                    } else {
+                        None
+                    },
+                )
+            };
+
             if let Some(transport) = stalled_transport {
                 warn!(
                     %worker_id,
@@ -579,6 +648,7 @@ impl Dispatcher {
             }
 
             let live = self.execution_lifecycle().db().live_attempts()?;
+            let mut had_settlement_error = false;
             for recovered in live {
                 if recovered.row.dispatched_at_ms.is_none()
                     || recovered.row.worker_id.as_deref() != Some(worker_id.as_str())
@@ -627,6 +697,7 @@ impl Dispatcher {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        had_settlement_error = true;
                         warn!(
                             %attempt_id,
                             %worker_id,
@@ -637,12 +708,14 @@ impl Dispatcher {
                 }
             }
 
-            let mut nodes = hold.nodes.lock();
-            if nodes
-                .get(&worker_id)
-                .is_some_and(|cur| cur.session_token == token)
-            {
-                nodes.remove(&worker_id);
+            if !had_settlement_error {
+                let mut nodes = hold.nodes.lock();
+                if nodes
+                    .get(&worker_id)
+                    .is_some_and(|cur| cur.session_token == token)
+                {
+                    nodes.remove(&worker_id);
+                }
             }
         }
         Ok(settled)

@@ -1962,6 +1962,9 @@ impl Dispatcher {
             ) else {
                 continue;
             };
+            if self.is_remote_lease_managed_worker(worker) {
+                continue;
+            }
             // A cheap PRE-FILTER over the snapshot; the premise itself — unstarted, an
             // idle worker, overdue from the later of the dispatch and the worker's last
             // freed slot — is re-read under the writer lock by the settlement, because

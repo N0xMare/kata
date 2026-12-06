@@ -668,7 +668,7 @@ impl JjBackend {
         let settings = Self::user_settings_at(workspace.workspace_root())?;
         let repo = Self::block_on(workspace.repo_loader().load_at_head())
             .map_err(|err| KataError::Internal(format!("failed to load jj repo head: {err}")))?;
-        let limit = limit.max(1);
+        let limit = limit.clamp(1, kata_effects_contract::MAX_REVSET_LIMIT);
         let mut diagnostics = Vec::new();
         let workspace_root = workspace.workspace_root().to_path_buf();
         let Some(expression) = (match Self::revset_expression(

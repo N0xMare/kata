@@ -430,10 +430,15 @@ fn decode_signature(hex_str: &str) -> Result<Signature, SessionError> {
 /// side is older when versions differ (ADR 0003 §9).
 #[must_use]
 pub fn describe_release_mismatch(node_release: &str, control_release: &str) -> String {
-    fn parse_semver(release: &str) -> Option<(u64, u64, u64, &str)> {
+    fn parse_semver(release: &str) -> Option<(u64, u64, u64, &str, &str)> {
         let ver_part = release.split('+').next().unwrap_or(release).trim();
         let (core, pre) = match ver_part.split_once('-') {
-            Some((c, p)) => (c, p),
+            Some((c, p)) => {
+                if p.is_empty() || p.split('.').any(str::is_empty) {
+                    return None;
+                }
+                (c, p)
+            }
             None => (ver_part, ""),
         };
         let mut parts = core.split('.');
@@ -443,28 +448,54 @@ pub fn describe_release_mismatch(node_release: &str, control_release: &str) -> S
         if parts.next().is_some() {
             return None;
         }
-        Some((major, minor, patch, pre))
+        Some((major, minor, patch, pre, ver_part))
+    }
+
+    fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (a.is_empty(), b.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let mut ai = a.split('.');
+                let mut bi = b.split('.');
+                loop {
+                    match (ai.next(), bi.next()) {
+                        (None, None) => return Ordering::Equal,
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (Some(ap), Some(bp)) => {
+                            let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                                (Ok(an), Ok(bn)) => an.cmp(&bn),
+                                (Ok(_), Err(_)) => Ordering::Less,
+                                (Err(_), Ok(_)) => Ordering::Greater,
+                                (Err(_), Err(_)) => ap.cmp(bp),
+                            };
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let detail = match (parse_semver(node_release), parse_semver(control_release)) {
-        (Some((nmaj, nmin, npat, npre)), Some((cmaj, cmin, cpat, cpre))) => {
-            // SemVer ordering: release (empty pre) > pre-release (non-empty pre).
-            let ord = (nmaj, nmin, npat, npre.is_empty(), npre).cmp(&(
-                cmaj,
-                cmin,
-                cpat,
-                cpre.is_empty(),
-                cpre,
-            ));
+        (Some((nmaj, nmin, npat, npre, nver)), Some((cmaj, cmin, cpat, cpre, cver))) => {
+            let ord = (nmaj, nmin, npat)
+                .cmp(&(cmaj, cmin, cpat))
+                .then_with(|| cmp_prerelease(npre, cpre));
             match ord {
                 std::cmp::Ordering::Less => format!(
-                    "older side: node ({nmaj}.{nmin}.{npat} < {cmaj}.{cmin}.{cpat}); upgrade kata-worker to match kata-control"
+                    "older side: node ({nver} < {cver}); upgrade kata-worker to match kata-control"
                 ),
                 std::cmp::Ordering::Greater => format!(
-                    "older side: control ({cmaj}.{cmin}.{cpat} < {nmaj}.{nmin}.{npat}); upgrade kata-control to match kata-worker"
+                    "older side: control ({cver} < {nver}); upgrade kata-control to match kata-worker"
                 ),
                 std::cmp::Ordering::Equal => format!(
-                    "same version {nmaj}.{nmin}.{npat} with different build digest (rebuilt workspace sources, Cargo.lock, or config/youki-pin.toml); deploy matching release binaries"
+                    "same version {nver} with different build digest (rebuilt workspace sources, Cargo.lock, or config/youki-pin.toml); deploy matching release binaries"
                 ),
             }
         }
@@ -573,6 +604,20 @@ mod tests {
         assert!(
             same_ver_diff_digest.contains("same version 0.0.2 with different build digest"),
             "{same_ver_diff_digest}"
+        );
+
+        // SemVer 2.0.0 §11.4 numeric pre-release comparison: rc.2 < rc.10, and full
+        // pre-release label appears in the diagnostic.
+        let prerelease_num = describe_release_mismatch("0.0.2-rc.2+aaaa", "0.0.2-rc.10+bbbb");
+        assert!(
+            prerelease_num.contains("older side: node (0.0.2-rc.2 < 0.0.2-rc.10)"),
+            "{prerelease_num}"
+        );
+
+        let empty_pre = describe_release_mismatch("0.0.2-+aaaa", "0.0.2+bbbb");
+        assert!(
+            empty_pre.contains("uncomparable release identifiers"),
+            "{empty_pre}"
         );
     }
 }

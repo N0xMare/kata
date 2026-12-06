@@ -676,33 +676,18 @@ impl NodeRegistry {
         Ok(node)
     }
 
-    /// Advance a node's committed `(generation, current_incarnation)` atomically
-    /// during `Hello` / `Resume` handshake.
-    ///
-    /// Returns `(previous_generation, previous_incarnation, updated_node)`.
-    pub fn commit_session_incarnation(
-        &self,
-        public_key: &VerifyingKey,
+    fn check_session_incarnation(
+        existing: &AdmittedNode,
         new_generation: u64,
         new_incarnation: u64,
         is_resume: bool,
-    ) -> Result<(u64, u64, AdmittedNode), SessionError> {
-        let key_hex = hex::encode(public_key.to_bytes());
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|err| SessionError::Storage(format!("begin commit_incarnation tx: {err}")))?;
-        Self::assert_not_pending_restore(&tx)?;
-
-        let existing = Self::query_node_by_key(&tx, &key_hex)?
-            .ok_or_else(|| SessionError::UnknownNode(key_hex.clone()))?;
+    ) -> Result<(), SessionError> {
         if existing.state == NodeState::Revoked {
             return Err(SessionError::NodeRevoked {
-                node_id: existing.node_id,
-                node_name: existing.node_name,
+                node_id: existing.node_id.clone(),
+                node_name: existing.node_name.clone(),
             });
         }
-
         if new_generation < existing.generation {
             return Err(SessionError::HandshakeRefused {
                 code: "stale_generation".to_owned(),
@@ -712,7 +697,6 @@ impl NodeRegistry {
                 ),
             });
         }
-
         if is_resume {
             if new_generation != existing.generation
                 || new_incarnation != existing.current_incarnation
@@ -737,6 +721,51 @@ impl NodeRegistry {
                 ),
             });
         }
+        Ok(())
+    }
+
+    /// Read-only pre-validation of `(new_generation, new_incarnation)` BEFORE
+    /// running `Hello` prior-attempt settlement so a failed settlement never
+    /// leaves `admission.db` advanced past the node's incarnation.
+    ///
+    /// Returns `(previous_generation, previous_incarnation, existing_node)`.
+    pub fn validate_session_incarnation(
+        &self,
+        public_key: &VerifyingKey,
+        new_generation: u64,
+        new_incarnation: u64,
+        is_resume: bool,
+    ) -> Result<(u64, u64, AdmittedNode), SessionError> {
+        let key_hex = hex::encode(public_key.to_bytes());
+        let conn = self.conn.lock();
+        Self::assert_not_pending_restore(&conn)?;
+        let existing = Self::query_node_by_key(&conn, &key_hex)?
+            .ok_or_else(|| SessionError::UnknownNode(key_hex.clone()))?;
+        Self::check_session_incarnation(&existing, new_generation, new_incarnation, is_resume)?;
+        Ok((existing.generation, existing.current_incarnation, existing))
+    }
+
+    /// Advance a node's committed `(generation, current_incarnation)` atomically
+    /// during `Hello` / `Resume` handshake.
+    ///
+    /// Returns `(previous_generation, previous_incarnation, updated_node)`.
+    pub fn commit_session_incarnation(
+        &self,
+        public_key: &VerifyingKey,
+        new_generation: u64,
+        new_incarnation: u64,
+        is_resume: bool,
+    ) -> Result<(u64, u64, AdmittedNode), SessionError> {
+        let key_hex = hex::encode(public_key.to_bytes());
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| SessionError::Storage(format!("begin commit_incarnation tx: {err}")))?;
+        Self::assert_not_pending_restore(&tx)?;
+
+        let existing = Self::query_node_by_key(&tx, &key_hex)?
+            .ok_or_else(|| SessionError::UnknownNode(key_hex.clone()))?;
+        Self::check_session_incarnation(&existing, new_generation, new_incarnation, is_resume)?;
 
         tx.execute(
             "UPDATE admitted_nodes SET generation = ?1, current_incarnation = ?2

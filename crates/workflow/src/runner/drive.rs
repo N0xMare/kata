@@ -183,7 +183,9 @@ impl WorkflowRunner {
         // The pending-`workspace_effect` sweep rides the same pre-fold slot: a
         // crash between an effect's claim and its resolve leaves `pending`, and
         // neither the fold nor a dispatch may observe the workspace before the
-        // sweep classifies it.
+        // sweep classifies it. During a post-restore dispatch hold `W` (M0 F5),
+        // wait before executing workspace mutations.
+        self.dispatcher.await_restore_dispatch_hold().await;
         self.drive_pending_workspace_effects()?;
         // kata_workflow_active_count gauge — RAII balance held for the whole
         // future, released on every exit (Ok, Err, panic, cancellation).
@@ -260,6 +262,7 @@ impl WorkflowRunner {
                 // whose delta is still owed holds its successors gated rather
                 // than letting them map a head that has not advanced.
                 self.drive_pending_work_applies()?;
+                self.dispatcher.await_restore_dispatch_hold().await;
                 self.drive_pending_workspace_effects()?;
                 // Fold the applies' and effects' transitions before anything
                 // reads the gates they open: the validation-retry drain and

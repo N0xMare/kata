@@ -836,7 +836,6 @@ impl Dispatcher {
         // ADR 0003 §4 / M0 F5 (`Restore.tla`): never write any dispatch frame
         // while a post-restore dispatch hold `W` is active.
         self.await_restore_dispatch_hold().await;
-        self.mark_attempt_known_unsent(attempt_id);
         let row = self
             .execution_lifecycle
             .read()
@@ -899,6 +898,7 @@ impl Dispatcher {
         // compares against its own read of the same worker.
         let checked = match self.frame_for_dispatch(&frame).and_then(|mut outgoing| {
             let DispatchFrame::Capsule(capsule) = &mut outgoing;
+            capsule.worker_incarnation = row.row.worker_incarnation;
             capsule.effect_domain = Some(
                 self.supervisor
                     .get_worker(&worker_id_smol)

@@ -14,10 +14,10 @@
 //!   `RemoteNodeClient` implements [`kata_transport::WorkerSideTransport`]
 //!   (with cancel-safe `mpsc::Receiver`-backed `recv_control`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -115,9 +115,23 @@ pub trait SessionAuthorityHook: Send + Sync {
         prev_incarnation: u64,
         settled: &[SettledAttempt],
     ) -> Result<(), String>;
+
+    /// Return the per-node async mutex serializing `Hello`/`Resume` against
+    /// lease-expiry settlement sweeps (`LeaseOrder.tla::NoCapsuleAfterSettlement`).
+    fn node_lifecycle_lock(&self, _node_id: &str, _node_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
 }
 
 const CHANNEL_CAPACITY: usize = 256;
+const MAX_UNCONFIRMED_DURABLE_MESSAGES: usize = 256;
+
+fn is_durable_worker_message(msg: &WorkerMessage) -> bool {
+    !matches!(
+        msg,
+        WorkerMessage::Heartbeat(_) | WorkerMessage::CapsuleProgress { .. }
+    )
+}
 
 /// Concurrent-assignment capacity a connected node is registered with.
 ///
@@ -197,6 +211,9 @@ pub struct ConnectedNodeSession {
     pub prior_intake: Vec<IntakeEntry>,
     /// Main-side transport implementing [`WorkerTransport`].
     pub transport: Arc<RemoteNodeTransport>,
+    /// Per-node lifecycle mutex guard held across handshake -> lease registration
+    /// so `sweep_expired_remote_leases_once` cannot race a live `Hello`/`Resume`.
+    pub lifecycle_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Main-side WebSocket transport for one authenticated remote `kata-node`.
@@ -282,7 +299,9 @@ impl RemoteNodeTransport {
         self.effective_slots_rx.clone()
     }
 
-    /// Immediately terminate this live session upon node revocation.
+    /// Immediately terminate this live session upon node revocation, giving the
+    /// WebSocket I/O task a bounded window to flush the `Revoked` frame on the
+    /// wire before aborting it.
     pub async fn terminate_revoked(&self, reason: impl Into<String>) {
         let _ = self
             .outbound_tx
@@ -291,7 +310,12 @@ impl RemoteNodeTransport {
             })
             .await;
         self.alive.store(false, Ordering::Release);
-        if let Some(handle) = self.io_task.lock().take() {
+        let handle = self.io_task.lock().take();
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+        {
             handle.abort();
         }
     }
@@ -431,18 +455,28 @@ impl RemoteNodeSessionServer {
         self.prior_open_attempts.lock().insert(node_id.into(), open);
     }
 
-    /// Accept the next incoming TCP connection, upgrade to WebSocket, run the
-    /// mutual Ed25519 `Hello`/`Resume` handshake, and return the live session.
-    pub async fn accept_one(&self) -> Result<ConnectedNodeSession, SessionError> {
+    /// Accept the next raw incoming TCP connection so callers can spawn
+    /// [`Self::handshake_stream`] concurrently without blocking the accept loop.
+    pub async fn accept_tcp(&self) -> Result<TcpStream, SessionError> {
         let (stream, _peer) = self
             .listener
             .accept()
             .await
             .map_err(|err| SessionError::Transport(format!("accept tcp: {err}")))?;
+        Ok(stream)
+    }
+
+    /// Accept the next incoming TCP connection, upgrade to WebSocket, run the
+    /// mutual Ed25519 `Hello`/`Resume` handshake, and return the live session.
+    pub async fn accept_one(&self) -> Result<ConnectedNodeSession, SessionError> {
+        let stream = self.accept_tcp().await?;
         self.handshake_stream(stream).await
     }
 
-    async fn handshake_stream(
+    /// Upgrade an accepted TCP stream to WebSocket and run the mutual Ed25519
+    /// `Hello`/`Resume` handshake.
+    #[allow(clippy::too_many_lines)]
+    pub async fn handshake_stream(
         &self,
         stream: TcpStream,
     ) -> Result<ConnectedNodeSession, SessionError> {
@@ -472,7 +506,7 @@ impl RemoteNodeSessionServer {
             .map_err(|err| SessionError::Transport(format!("decode NodeHello: {err}")))?;
 
         match self.validate_and_commit_hello(&hello).await {
-            Ok((node, settled_attempts, welcome)) => {
+            Ok((node, settled_attempts, welcome, lifecycle_guard)) => {
                 let (is_resume, held_attempts) = match &hello.payload.mode {
                     HelloMode::Hello => (false, Vec::new()),
                     HelloMode::Resume { held_attempts, .. } => (true, held_attempts.clone()),
@@ -491,9 +525,13 @@ impl RemoteNodeSessionServer {
                 }
                 let encoded = serde_json::to_string(&ControlHandshakeResponse::Welcome(welcome))
                     .map_err(|err| SessionError::Storage(format!("encode Welcome: {err}")))?;
-                ws.send(Message::Text(encoded.into()))
-                    .await
-                    .map_err(|err| SessionError::Transport(format!("send Welcome: {err}")))?;
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ws.send(Message::Text(encoded.into())),
+                )
+                .await
+                .map_err(|_| SessionError::Transport("timed out sending Welcome".to_owned()))?
+                .map_err(|err| SessionError::Transport(format!("send Welcome: {err}")))?;
 
                 let t_recv_ns = boottime_ns();
                 let lease_tracker = Arc::new(Mutex::new(ControlLeaseTracker::new(
@@ -551,11 +589,19 @@ impl RemoteNodeSessionServer {
                                         match frame {
                                             NodeToControlFrame::LeaseRenew { seq, .. } => {
                                                 // Refuse lease renewal immediately if the node was revoked live,
-                                                // and propagate any updated slot ceiling from NodeRegistry.
+                                                // flushing `Revoked` directly on `ws_sink` before closing so the
+                                                // node observes revocation instead of dropping into `Resume`.
                                                 let Ok(admitted) = registry.verify_admitted_key(&node_key) else {
-                                                    let _ = outbound_tx_for_renew.try_send(ControlToNodeFrame::Revoked {
-                                                        reason: "node_revoked during lease renewal".to_owned(),
-                                                    });
+                                                    if let Ok(revoked_text) = serde_json::to_string(
+                                                        &ControlToNodeFrame::Revoked {
+                                                            reason: "node_revoked during lease renewal".to_owned(),
+                                                        },
+                                                    ) {
+                                                        let _ = ws_sink
+                                                            .send(Message::Text(revoked_text.into()))
+                                                            .await;
+                                                        let _ = ws_sink.close().await;
+                                                    }
                                                     break;
                                                 };
                                                 let updated_slots = effective_session_slots(
@@ -571,7 +617,12 @@ impl RemoteNodeSessionServer {
                                                     }
                                                 });
                                                 let now_ns = boottime_ns();
-                                                task_lease.lock().record_grant(now_ns);
+                                                if !task_lease.lock().record_grant(now_ns) {
+                                                    // Lease sweep already latched this session lapsed;
+                                                    // NEVER send `LeaseGranted` after settlement begins.
+                                                    let _ = ws_sink.close().await;
+                                                    break;
+                                                }
                                                 let _ = outbound_tx_for_renew.try_send(ControlToNodeFrame::LeaseGranted {
                                                     seq,
                                                     lease_ttl_ms,
@@ -657,6 +708,7 @@ impl RemoteNodeSessionServer {
                     held_attempts,
                     prior_intake: hello.payload.prior_intake,
                     transport,
+                    lifecycle_guard,
                 })
             }
             Err((code, reason)) => {
@@ -676,11 +728,19 @@ impl RemoteNodeSessionServer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn validate_and_commit_hello(
         &self,
         hello: &NodeHello,
-    ) -> Result<(AdmittedNode, Vec<SettledAttempt>, ControlWelcome), (ControlRefusalCode, String)>
-    {
+    ) -> Result<
+        (
+            AdmittedNode,
+            Vec<SettledAttempt>,
+            ControlWelcome,
+            Option<tokio::sync::OwnedMutexGuard<()>>,
+        ),
+        (ControlRefusalCode, String),
+    > {
         if hello.payload.protocol_version != NODE_SESSION_PROTOCOL_VERSION {
             return Err((
                 ControlRefusalCode::UnsupportedProtocol,
@@ -756,6 +816,17 @@ impl RemoteNodeSessionServer {
             ));
         }
 
+        // Serialize this node's handshake against `sweep_expired_remote_leases_once`
+        // BEFORE reading lapse state or committing settlements (`LeaseOrder.tla`).
+        let lifecycle_guard = match &self.authority_hook {
+            Some(hook) => Some(
+                hook.node_lifecycle_lock(&existing.node_id, &existing.node_name)
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+
         let is_resume = match &hello.payload.mode {
             HelloMode::Hello => {
                 if !hello.payload.subtree_clean {
@@ -819,36 +890,44 @@ impl RemoteNodeSessionServer {
             }
         };
 
-        let (prev_gen, prev_inc, updated_node) = self
+        let map_registry_err = |err: SessionError| match err {
+            SessionError::NodeRevoked { .. } => (ControlRefusalCode::NodeRevoked, err.to_string()),
+            SessionError::RestoreMirrorAdoptionPending => (
+                ControlRefusalCode::RestoreAdoptionPending,
+                "control plane is awaiting gateway revocation mirror adoption after restore"
+                    .to_owned(),
+            ),
+            SessionError::HandshakeRefused { code, reason } if code == "lease_lapsed" => {
+                (ControlRefusalCode::LeaseLapsed, reason)
+            }
+            SessionError::HandshakeRefused { reason, .. } => {
+                (ControlRefusalCode::StaleIncarnation, reason)
+            }
+            other => (ControlRefusalCode::UnknownNode, other.to_string()),
+        };
+
+        // Pre-validate `(generation, incarnation)` read-only BEFORE running
+        // `commit_hello_settlement` so a failed settlement never advances
+        // `admission.db` past the node's incarnation.
+        let (prev_gen, prev_inc, _) = self
             .registry
-            .commit_session_incarnation(
+            .validate_session_incarnation(
                 &node_key,
                 hello.payload.generation,
                 hello.payload.incarnation,
                 is_resume,
             )
-            .map_err(|err| match err {
-                SessionError::NodeRevoked { .. } => {
-                    (ControlRefusalCode::NodeRevoked, err.to_string())
-                }
-                SessionError::HandshakeRefused { code, reason } if code == "lease_lapsed" => {
-                    (ControlRefusalCode::LeaseLapsed, reason)
-                }
-                SessionError::HandshakeRefused { reason, .. } => {
-                    (ControlRefusalCode::StaleIncarnation, reason)
-                }
-                other => (ControlRefusalCode::UnknownNode, other.to_string()),
-            })?;
+            .map_err(map_registry_err)?;
 
         // Settle prior-incarnation open attempts on `Hello` (not `Resume`) and
-        // commit every verdict + lapse marker BEFORE signing/sending `ControlWelcome`
-        // (ADR 0003 §4).
+        // commit every non-mark verdict + lapse marker BEFORE committing the
+        // new incarnation and signing/sending `ControlWelcome` (ADR 0003 §4).
         let mut settled_attempts = Vec::new();
         if !is_resume {
             let open_attempts = if let Some(hook) = &self.authority_hook {
                 hook.open_attempts_for_node(
-                    &updated_node.node_id,
-                    &updated_node.node_name,
+                    &existing.node_id,
+                    &existing.node_name,
                     prev_gen,
                     prev_inc,
                 )
@@ -885,8 +964,8 @@ impl RemoteNodeSessionServer {
             }
             if let Some(hook) = &self.authority_hook {
                 hook.commit_hello_settlement(
-                    &updated_node.node_id,
-                    &updated_node.node_name,
+                    &existing.node_id,
+                    &existing.node_name,
                     prev_gen,
                     prev_inc,
                     &settled_attempts,
@@ -900,6 +979,16 @@ impl RemoteNodeSessionServer {
                 })?;
             }
         }
+
+        let (_prev_gen, _prev_inc, updated_node) = self
+            .registry
+            .commit_session_incarnation(
+                &node_key,
+                hello.payload.generation,
+                hello.payload.incarnation,
+                is_resume,
+            )
+            .map_err(map_registry_err)?;
 
         let mut control_nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut control_nonce);
@@ -926,7 +1015,7 @@ impl RemoteNodeSessionServer {
                 )
             })?;
 
-        Ok((updated_node, settled_attempts, welcome))
+        Ok((updated_node, settled_attempts, welcome, lifecycle_guard))
     }
 }
 
@@ -982,11 +1071,13 @@ pub struct RemoteNodeClient {
     control_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerControl>>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>>,
-    unflushed_messages: Arc<Mutex<std::collections::VecDeque<WorkerMessage>>>,
+    unconfirmed_durable: Arc<Mutex<VecDeque<(u64, WorkerMessage)>>>,
+    unflushed_messages: Arc<Mutex<VecDeque<WorkerMessage>>>,
     lease_deadline_rx: watch::Receiver<u64>,
     alive: Arc<AtomicBool>,
     revoked: Arc<AtomicBool>,
     closed_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     io_task: Mutex<Option<JoinHandle<()>>>,
     renew_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1101,18 +1192,23 @@ impl RemoteNodeClient {
         )));
         let initial_deadline = lease_window.lock().deadline_ns();
         let (lease_tx, lease_deadline_rx) = watch::channel(initial_deadline);
-        let pending_renewals: Arc<Mutex<HashMap<u64, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_renewals: Arc<Mutex<HashMap<u64, (u64, u64)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let durable_send_seq = Arc::new(AtomicU64::new(0));
 
         let alive = Arc::new(AtomicBool::new(true));
         let revoked = Arc::new(AtomicBool::new(false));
         let closed_notify = Arc::new(Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<NodeToControlFrame>(CHANNEL_CAPACITY);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<DispatchFrame>(CHANNEL_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel::<WorkerControl>(CHANNEL_CAPACITY);
         let pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let unflushed_messages: Arc<Mutex<std::collections::VecDeque<WorkerMessage>>> =
-            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let unconfirmed_durable: Arc<Mutex<VecDeque<(u64, WorkerMessage)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let unflushed_messages: Arc<Mutex<VecDeque<WorkerMessage>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
 
         // Background IO loop: pumps outbound frames and routes inbound Dispatch,
         // GatewaySlice, Control, LeaseGranted, SliceRefillResult, and Revoked frames.
@@ -1123,11 +1219,22 @@ impl RemoteNodeClient {
         let io_pending = Arc::clone(&pending_renewals);
         let io_slices = Arc::clone(&gateway_slices);
         let io_refills = Arc::clone(&pending_refills);
+        let io_durable_seq = Arc::clone(&durable_send_seq);
+        let io_unconfirmed = Arc::clone(&unconfirmed_durable);
         let io_unflushed = Arc::clone(&unflushed_messages);
         let io_task = tokio::spawn(async move {
             let (mut ws_sink, mut ws_stream) = ws.split();
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     maybe_out = outbound_rx.recv() => {
                         let Some(frame) = maybe_out else {
                             break;
@@ -1141,6 +1248,16 @@ impl RemoteNodeClient {
                             }
                             break;
                         }
+                        if let NodeToControlFrame::WorkerMessage(msg) = frame
+                            && is_durable_worker_message(&msg)
+                        {
+                            let seq = io_durable_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            let mut buf = io_unconfirmed.lock();
+                            buf.push_back((seq, *msg));
+                            while buf.len() > MAX_UNCONFIRMED_DURABLE_MESSAGES {
+                                buf.pop_front();
+                            }
+                        }
                     }
                     maybe_in = ws_stream.next() => {
                         let Some(Ok(msg)) = maybe_in else {
@@ -1153,11 +1270,17 @@ impl RemoteNodeClient {
                                 };
                                 match frame {
                                     ControlToNodeFrame::LeaseGranted { seq, lease_ttl_ms, .. } => {
-                                        if let Some(t_send_ns) = io_pending.lock().remove(&seq) {
+                                        if let Some((t_send_ns, watermark)) =
+                                            io_pending.lock().remove(&seq)
+                                        {
                                             let new_deadline = io_lease
                                                 .lock()
                                                 .advance_from_grant(t_send_ns, lease_ttl_ms);
                                             let _ = lease_tx.send(new_deadline);
+                                            let mut buf = io_unconfirmed.lock();
+                                            while buf.front().is_some_and(|(s, _)| *s <= watermark) {
+                                                buf.pop_front();
+                                            }
                                         }
                                     }
                                     ControlToNodeFrame::GatewaySlice(grant) => {
@@ -1217,6 +1340,7 @@ impl RemoteNodeClient {
         let renew_alive = Arc::clone(&alive);
         let renew_tx = outbound_tx.clone();
         let renew_pending = Arc::clone(&pending_renewals);
+        let renew_durable_seq = Arc::clone(&durable_send_seq);
         let renew_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(renew_interval_ms));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1230,7 +1354,8 @@ impl RemoteNodeClient {
                 }
                 seq = seq.saturating_add(1);
                 let t_send = boottime_ns();
-                renew_pending.lock().insert(seq, t_send);
+                let watermark = renew_durable_seq.load(Ordering::Acquire);
+                renew_pending.lock().insert(seq, (t_send, watermark));
                 if renew_tx
                     .send(NodeToControlFrame::LeaseRenew {
                         seq,
@@ -1251,11 +1376,13 @@ impl RemoteNodeClient {
             control_rx: tokio::sync::Mutex::new(control_rx),
             gateway_slices,
             pending_refills,
+            unconfirmed_durable,
             unflushed_messages,
             lease_deadline_rx,
             alive,
             revoked,
             closed_notify,
+            shutdown_tx,
             io_task: Mutex::new(Some(io_task)),
             renew_task: Mutex::new(Some(renew_task)),
         })
@@ -1273,12 +1400,20 @@ impl RemoteNodeClient {
         Arc::clone(&self.closed_notify)
     }
 
-    /// Drain any [`WorkerMessage`]s that were queued or mid-write when the
+    /// Drain any [`WorkerMessage`]s that were written without a subsequent
+    /// `LeaseGranted` acknowledgement or were still queued/mid-write when the
     /// WebSocket disconnected so `ResumableNodeTransport` can replay them FIFO
     /// upon a successful `Resume`.
     #[must_use]
     pub fn take_unflushed_messages(&self) -> Vec<WorkerMessage> {
-        self.unflushed_messages.lock().drain(..).collect()
+        let mut out: Vec<WorkerMessage> = self
+            .unconfirmed_durable
+            .lock()
+            .drain(..)
+            .map(|(_, msg)| msg)
+            .collect();
+        out.extend(self.unflushed_messages.lock().drain(..));
+        out
     }
 
     /// Request an incremental spend refill for `slice_id` / `attempt_id` over
@@ -1290,38 +1425,14 @@ impl RemoteNodeClient {
         requested_tokens: Option<u64>,
         requested_cost_micros: Option<u64>,
     ) -> Result<SliceRefillOutcome, SessionError> {
-        if !self.is_alive() {
-            return Err(SessionError::Transport(
-                "remote node session is closed".to_owned(),
-            ));
-        }
-        let mut req_nonce = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut req_nonce);
-        let request_id = hex::encode(req_nonce);
-        let (tx, rx) = oneshot::channel();
-        self.pending_refills.lock().insert(request_id.clone(), tx);
-        if self
-            .outbound_tx
-            .send(NodeToControlFrame::SliceRefillRequest {
-                request_id: request_id.clone(),
+        self.slice_refill_handle()
+            .request_slice_refill(
                 slice_id,
                 attempt_id,
                 requested_tokens,
                 requested_cost_micros,
-            })
-            .await
-            .is_err()
-        {
-            self.pending_refills.lock().remove(&request_id);
-            return Err(SessionError::Transport(
-                "remote node outbound channel closed".to_owned(),
-            ));
-        }
-        rx.await.map_err(|_| {
-            SessionError::Transport(
-                "remote node session closed before SliceRefillResult arrived".to_owned(),
             )
-        })
+            .await
     }
 
     /// Cheap clonable handle for issuing `SliceRefillRequest` frames on this
@@ -1391,6 +1502,12 @@ impl RemoteSliceRefillHandle {
         let request_id = hex::encode(req_nonce);
         let (tx, rx) = oneshot::channel();
         self.pending_refills.lock().insert(request_id.clone(), tx);
+        if !self.alive.load(Ordering::Acquire) {
+            self.pending_refills.lock().remove(&request_id);
+            return Err(SessionError::Transport(
+                "remote node session is closed".to_owned(),
+            ));
+        }
         if self
             .outbound_tx
             .send(NodeToControlFrame::SliceRefillRequest {
@@ -1448,9 +1565,22 @@ impl WorkerSideTransport for RemoteNodeClient {
         if let Some(handle) = self.renew_task.lock().take() {
             handle.abort();
         }
-        if let Some(handle) = self.io_task.lock().take() {
+        // Signal `io_task` gracefully so it drains remaining `outbound_rx` into
+        // `unflushed_messages` before exiting, and clear `pending_refills` so
+        // any in-flight `request_slice_refill` wakes immediately instead of
+        // deadlocking on an aborted task.
+        let _ = self.shutdown_tx.send(true);
+        self.pending_refills.lock().clear();
+        let io_handle = self.io_task.lock().take();
+        if let Some(mut handle) = io_handle
+            && tokio::time::timeout(Duration::from_millis(250), &mut handle)
+                .await
+                .is_err()
+        {
             handle.abort();
         }
+        self.pending_refills.lock().clear();
+        self.closed_notify.notify_waiters();
         Ok(())
     }
 

@@ -733,3 +733,300 @@ async fn resume_succeeds_across_control_restart_and_refuses_lapsed_incarnation()
     c4.shutdown().await.unwrap();
     s4.transport.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_revocation_during_lease_renewal_flushes_revoked_frame_to_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([81u8; 32]);
+    let node_sk = SigningKey::from_seed([82u8; 32]);
+
+    let token = registry
+        .create_join_token(
+            "node-live-revoke",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            3600,
+        )
+        .unwrap();
+    let _admitted = registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let mut cfg = test_control_config(control_sk.clone(), 1, 1);
+    cfg.lease_ttl_ms = 5_000;
+    cfg.renew_interval_ms = 50;
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind("127.0.0.1:0", Arc::clone(&registry), cfg)
+            .await
+            .unwrap(),
+    );
+    let accept = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let client = RemoteNodeClient::connect(base_client_config(
+        server.ws_url(),
+        node_sk,
+        control_sk.verifying_key(),
+    ))
+    .await
+    .unwrap();
+    let session = accept.await.unwrap();
+
+    // Revoke live in admission.db: the next 50ms LeaseRenew MUST flush `Revoked`
+    // directly on the WebSocket sink so the client observes `is_revoked() == true`.
+    registry
+        .revoke_node("node-live-revoke", 1_700_000_002)
+        .unwrap();
+
+    let closed = client.closed_notify();
+    if client.is_alive() {
+        tokio::time::timeout(Duration::from_secs(2), closed.notified())
+            .await
+            .expect("client must close upon live revocation");
+    }
+    assert!(
+        client.is_revoked(),
+        "live revocation during LeaseRenew must deliver ControlToNodeFrame::Revoked before closing"
+    );
+    client.shutdown().await.unwrap();
+    session.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_shutdown_wakes_pending_slice_refill_and_preserves_unconfirmed_durable_messages() {
+    use kata_transport::WorkerSideTransport as _;
+    use kata_transport::types::{AttemptFence, WorkerMessage};
+
+    struct BlockingRefiller;
+    #[async_trait::async_trait]
+    impl kata_node_session::GatewaySliceRefiller for BlockingRefiller {
+        async fn refill_slice(
+            &self,
+            _node: &kata_node_session::AdmittedNode,
+            _slice_id: &str,
+            _attempt_id: &str,
+            _requested_tokens: Option<u64>,
+            _requested_cost_micros: Option<u64>,
+        ) -> kata_node_session::SliceRefillOutcome {
+            // Hold open until test shuts down client.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            kata_node_session::SliceRefillOutcome::Denied {
+                code: "timeout".to_owned(),
+                reason: "test".to_owned(),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([83u8; 32]);
+    let node_sk = SigningKey::from_seed([84u8; 32]);
+    let token = registry
+        .create_join_token(
+            "node-shutdown-drain",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            3600,
+        )
+        .unwrap();
+    registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let mut cfg = test_control_config(control_sk.clone(), 1, 1);
+    cfg.lease_ttl_ms = 20_000;
+    cfg.renew_interval_ms = 10_000;
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind("127.0.0.1:0", Arc::clone(&registry), cfg)
+            .await
+            .unwrap(),
+    );
+    let accept = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let client = RemoteNodeClient::connect(base_client_config(
+        server.ws_url(),
+        node_sk,
+        control_sk.verifying_key(),
+    ))
+    .await
+    .unwrap();
+    let session = accept.await.unwrap();
+    session
+        .transport
+        .set_slice_refiller(Arc::new(BlockingRefiller));
+
+    // Enqueue a durable Failed message (without any subsequent LeaseGranted).
+    let att_id = ulid::Ulid::new();
+    client
+        .send_result(WorkerMessage::Failed {
+            assignment_id: att_id,
+            reason: "pre-drop terminal".to_owned(),
+            fence: AttemptFence::commanding(1, "remote:node-shutdown-drain:id".into()),
+            verdict: kata_types::effect::DeliveryFailureProvenance::ProvenAmbiguous,
+            usage: None,
+            provider_failure: None,
+        })
+        .await
+        .unwrap();
+
+    // Start an in-flight SliceRefill request, then immediately call shutdown().
+    let handle = client.slice_refill_handle();
+    let refill_task = tokio::spawn(async move {
+        handle
+            .request_slice_refill("slice-1".to_owned(), att_id.to_string(), Some(100), None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    client.shutdown().await.unwrap();
+
+    let refill_res = tokio::time::timeout(Duration::from_secs(2), refill_task)
+        .await
+        .expect("RemoteNodeClient::shutdown must wake in-flight request_slice_refill without deadlocking")
+        .unwrap();
+    assert!(refill_res.is_err());
+
+    let unflushed = client.take_unflushed_messages();
+    assert!(
+        unflushed.iter().any(
+            |m| matches!(m, WorkerMessage::Failed { assignment_id, .. } if *assignment_id == att_id)
+        ),
+        "unconfirmed durable WorkerMessage must be retained across shutdown for Resume replay, got {unflushed:?}"
+    );
+    session.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_hello_settlement_does_not_advance_admission_incarnation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailOnceHook {
+        fail_first: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl kata_node_session::SessionAuthorityHook for FailOnceHook {
+        fn is_incarnation_lapsed(
+            &self,
+            _node_id: &str,
+            _node_generation: u64,
+            _node_incarnation: u64,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn open_attempts_for_node(
+            &self,
+            _node_id: &str,
+            _node_name: &str,
+            _prev_generation: u64,
+            _prev_incarnation: u64,
+        ) -> Result<Vec<PriorOpenAttempt>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn commit_hello_settlement(
+            &self,
+            _node_id: &str,
+            _node_name: &str,
+            _prev_generation: u64,
+            _prev_incarnation: u64,
+            _settled: &[SettledAttempt],
+        ) -> Result<(), String> {
+            if self.fail_first.swap(false, Ordering::AcqRel) {
+                return Err("transient db busy".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([85u8; 32]);
+    let node_sk = SigningKey::from_seed([86u8; 32]);
+    let token = registry
+        .create_join_token(
+            "node-retry-inc",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            3600,
+        )
+        .unwrap();
+    registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let hook = Arc::new(FailOnceHook {
+        fail_first: AtomicBool::new(true),
+    });
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap()
+        .with_authority_hook(hook),
+    );
+
+    // First Hello with incarnation=1 fails in commit_hello_settlement -> refused,
+    // and admission.db MUST remain at incarnation 0.
+    let a1 = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move { s.accept_one().await }
+    });
+    let first = RemoteNodeClient::connect(base_client_config(
+        server.ws_url(),
+        node_sk.clone(),
+        control_sk.verifying_key(),
+    ))
+    .await;
+    assert!(first.is_err());
+    assert!(a1.await.unwrap().is_err());
+
+    // Retry with the exact SAME incarnation=1 MUST succeed (not hit StaleIncarnation)!
+    let a2 = tokio::spawn({
+        let s = Arc::clone(&server);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let second = RemoteNodeClient::connect(base_client_config(
+        server.ws_url(),
+        node_sk,
+        control_sk.verifying_key(),
+    ))
+    .await
+    .expect("retry Hello with same incarnation after failed settlement must succeed");
+    let s2 = a2.await.unwrap();
+    assert_eq!(s2.node.current_incarnation, 1);
+    second.shutdown().await.unwrap();
+    s2.transport.shutdown().await.unwrap();
+}

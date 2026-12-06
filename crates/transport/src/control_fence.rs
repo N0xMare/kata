@@ -180,8 +180,10 @@ impl<'a> HeldAttempt<'a> {
         min_control_incarnation: u64,
     ) -> Self {
         if control_generation != 0 {
-            self.control_generation = control_generation;
-            if min_control_incarnation > self.min_control_incarnation {
+            if control_generation != self.control_generation {
+                self.control_generation = control_generation;
+                self.min_control_incarnation = min_control_incarnation;
+            } else if min_control_incarnation > self.min_control_incarnation {
                 self.min_control_incarnation = min_control_incarnation;
             }
         }

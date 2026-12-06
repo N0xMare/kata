@@ -133,7 +133,8 @@ write_file() {
     return 0
   fi
   mkdir -p "$(dirname "$path")"
-  local tmp="${path}.tmp.$$"
+  local tmp
+  tmp="$(umask 0077 && mktemp "${path}.tmp.XXXXXX")"
   printf '%s' "$content" > "$tmp"
   chmod "$mode" "$tmp"
   mv -f "$tmp" "$path"
@@ -494,7 +495,7 @@ run_self_test() {
     fi
   done
   [[ ! -e "${t_root}/badrepo" ]] || st_fail "refused --repo still wrote files"
-  for bad in "0" "-1" "abc"; do
+  for bad in "0" "-1" "abc" "4294967296"; do
     if topo_install "badslots" --role worker --slots "$bad" >/dev/null 2>&1; then
       st_fail "--slots '${bad}' was accepted"
     fi
@@ -607,8 +608,8 @@ case "$ISOLATION" in
   *) die "invalid --isolation '$ISOLATION': expected 'oci' or 'microvm'" ;;
 esac
 
-if ! [[ "$NODE_SLOTS" =~ ^[1-9][0-9]*$ ]]; then
-  die "invalid --slots '${NODE_SLOTS}': expected a positive integer (>= 1)"
+if ! [[ "$NODE_SLOTS" =~ ^[1-9][0-9]*$ ]] || (( ${#NODE_SLOTS} > 10 || NODE_SLOTS > 4294967295 )); then
+  die "invalid --slots '${NODE_SLOTS}': expected an integer in 1..=4294967295"
 fi
 
 if [[ ${#ROLES[@]} -eq 0 ]]; then
@@ -975,9 +976,10 @@ EOF
   fi
 
   # Sync the co-located control plane's granted slot ceiling in admission.db
-  # when this worker is already enrolled, so `--slots N` takes effect without
-  # staying silently capped at the node's initial admission grant.
-  if has_role control && [[ -f "${CONTROL_IDENTITY_DIR}/admission.db" && -f "${WORKER_IDENTITY_DIR}/node.ed25519.pub" ]]; then
+  # when `--slots N` was explicitly requested and this worker is already
+  # enrolled, so routine upgrades without `--slots` never clobber live
+  # `kata-control node set-slots` adjustments.
+  if [[ "$NODE_SLOTS_EXPLICIT" == "1" ]] && has_role control && [[ -f "${CONTROL_IDENTITY_DIR}/admission.db" && -f "${WORKER_IDENTITY_DIR}/node.ed25519.pub" ]]; then
     worker_pubkey="$(tr -d ' \r\n' < "${WORKER_IDENTITY_DIR}/node.ed25519.pub")"
     if [[ -n "$worker_pubkey" ]]; then
       if [[ "$DRY_RUN" == "1" ]]; then
@@ -985,18 +987,27 @@ EOF
       else
         set_slots_cmd=("${INSTALL_BIN_DIR}/kata-control" node set-slots \
           --config "${CONFIG_DIR}/kata.toml" \
+          --identity-dir "${CONTROL_IDENTITY_DIR}" \
           --pubkey "$worker_pubkey" \
           --slots "${NODE_SLOTS}")
         if [[ "$MODE" == "system" && "$(id -u)" == "0" ]]; then
           db_owner="$(stat -c '%U' "${CONTROL_IDENTITY_DIR}/admission.db" 2>/dev/null || true)"
-          if [[ -n "$db_owner" && "$db_owner" != "root" && "$db_owner" != "UNKNOWN" ]] && command -v runuser >/dev/null 2>&1; then
-            set_slots_cmd=(runuser -u "$db_owner" -- "${set_slots_cmd[@]}")
+          if [[ -n "$db_owner" && "$db_owner" != "root" && "$db_owner" != "UNKNOWN" ]]; then
+            if command -v runuser >/dev/null 2>&1; then
+              set_slots_cmd=(runuser -u "$db_owner" -- "${set_slots_cmd[@]}")
+            elif command -v su >/dev/null 2>&1; then
+              quoted_cmd=""
+              printf -v quoted_cmd '%q ' "${set_slots_cmd[@]}"
+              set_slots_cmd=(su -s /bin/sh "$db_owner" -c "$quoted_cmd")
+            else
+              die "cannot sync ${CONTROL_IDENTITY_DIR}/admission.db owned by ${db_owner}: neither runuser nor su is available"
+            fi
           fi
         fi
         if set_slots_out="$("${set_slots_cmd[@]}" 2>&1)"; then
           log "Synced local worker slot grant in ${CONTROL_IDENTITY_DIR}/admission.db to slots=${NODE_SLOTS}"
         elif [[ "$set_slots_out" == *"unknown node key"* ]]; then
-          warn "local worker key is not yet admitted in ${CONTROL_IDENTITY_DIR}/admission.db; enroll with: kata-control node token-create --config ${CONFIG_DIR}/kata.toml --name <name> --slots ${NODE_SLOTS}"
+          warn "local worker key is not yet admitted in ${CONTROL_IDENTITY_DIR}/admission.db; enroll with: kata-control node token-create --config ${CONFIG_DIR}/kata.toml --identity-dir ${CONTROL_IDENTITY_DIR} --name <name> --slots ${NODE_SLOTS}"
         else
           die "failed to sync local worker slots in ${CONTROL_IDENTITY_DIR}/admission.db:"$'\n'"${set_slots_out}"
         fi

@@ -2084,6 +2084,11 @@ impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
         }
         Ok(())
     }
+
+    fn node_lifecycle_lock(&self, node_id: &str, node_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let worker_id = format!("remote:{node_name}:{node_id}");
+        self.dispatcher.remote_node_lifecycle_lock(&worker_id)
+    }
 }
 
 fn validate_lease_timings(
@@ -2501,7 +2506,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         ),
         None => dispatcher_base,
     };
-    let dispatcher_base = if opts.node_session_listen.is_some() {
+    let dispatcher_base = if opts.node_session_listen.is_some() || is_restored_boot {
         dispatcher_base.with_remote_lease_hold(kata_workflow::dispatcher::RemoteLeaseConfig {
             lease_ttl_ms: opts.node_lease_ttl_ms,
             kill_bound_ms: opts.node_kill_bound_ms,
@@ -2606,48 +2611,70 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         Some(tokio::spawn(async move {
             accept_dispatcher.wait_for_startup_recovery_dispatch().await;
             loop {
-                match node_server.accept_one().await {
-                    Ok(connected) => {
-                        if let Some(minter) = &slice_minter {
-                            connected.transport.set_slice_minter(Arc::clone(minter));
+                let stream = match node_server.accept_tcp().await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "remote kata-node TCP accept error");
+                        continue;
+                    }
+                };
+                let conn_server = Arc::clone(&node_server);
+                let conn_slice_minter = slice_minter.clone();
+                let conn_slice_refiller = slice_refiller.clone();
+                let conn_supervisor = Arc::clone(&accept_supervisor);
+                let conn_dispatcher = Arc::clone(&accept_dispatcher);
+                let conn_heartbeat = Arc::clone(&accept_heartbeat);
+                let conn_source_main_id = source_main_id.clone();
+                // Spawn per-connection handshake & reconciliation so one slow
+                // node handshake never stalls cluster-wide accepts or renewals.
+                tokio::spawn(async move {
+                    let connected = match conn_server.handshake_stream(stream).await {
+                        Ok(connected) => connected,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "remote kata-node handshake rejected");
+                            return;
                         }
-                        if let Some(refiller) = &slice_refiller {
-                            connected.transport.set_slice_refiller(Arc::clone(refiller));
-                        }
-                        let node_id = connected.node.node_id.clone();
-                        let node_name = connected.node.node_name.clone();
-                        let worker_id = SmolStr::new(format!("remote:{node_name}:{node_id}"));
-                        let enrollment =
-                            Ulid::from_string(&node_id).unwrap_or_else(|_| Ulid::new());
-                        let domain = WorkerEffectDomain {
-                            source_main: source_main_id.clone(),
-                            membrane: WorkerMembraneId(enrollment),
-                            enrollment,
-                        };
-                        let executor_term =
-                            parse_or_hash_executor_term(&connected.executor_term_hex);
-                        let (isolation_cap, isolation_desc) = match connected.isolation_class {
-                            kata_node_session::NodeIsolationClass::Oci => (
-                                kata_workflow::dispatcher::ISOLATION_OCI_CAPABILITY,
-                                "rootless-OCI",
-                            ),
-                            kata_node_session::NodeIsolationClass::MicroVm => (
-                                kata_workflow::dispatcher::ISOLATION_MICROVM_CAPABILITY,
-                                "Firecracker microVM",
-                            ),
-                        };
-                        let containment = ClaimedContainment::Available {
-                            evidence: format!(
-                                "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
-                            ),
-                        };
-                        let node_generation = connected.node.generation;
-                        let node_incarnation = connected.node.current_incarnation;
-                        let mut slots_rx = connected.transport.subscribe_effective_slots();
-                        let initial_slots = *slots_rx.borrow_and_update();
-                        let lease_handle = connected.transport.lease_tracker_handle();
-                        let transport: Arc<dyn WorkerTransport> = connected.transport;
-                        let recovery_peer = accept_supervisor.register_worker_with_effect_domain(
+                    };
+                    let lifecycle_guard = connected.lifecycle_guard;
+                    if let Some(minter) = &conn_slice_minter {
+                        connected.transport.set_slice_minter(Arc::clone(minter));
+                    }
+                    if let Some(refiller) = &conn_slice_refiller {
+                        connected.transport.set_slice_refiller(Arc::clone(refiller));
+                    }
+                    let node_id = connected.node.node_id.clone();
+                    let node_name = connected.node.node_name.clone();
+                    let worker_id = SmolStr::new(format!("remote:{node_name}:{node_id}"));
+                    let enrollment = Ulid::from_string(&node_id).unwrap_or_else(|_| Ulid::new());
+                    let domain = WorkerEffectDomain {
+                        source_main: conn_source_main_id,
+                        membrane: WorkerMembraneId(enrollment),
+                        enrollment,
+                    };
+                    let executor_term = parse_or_hash_executor_term(&connected.executor_term_hex);
+                    let (isolation_cap, isolation_desc) = match connected.isolation_class {
+                        kata_node_session::NodeIsolationClass::Oci => (
+                            kata_workflow::dispatcher::ISOLATION_OCI_CAPABILITY,
+                            "rootless-OCI",
+                        ),
+                        kata_node_session::NodeIsolationClass::MicroVm => (
+                            kata_workflow::dispatcher::ISOLATION_MICROVM_CAPABILITY,
+                            "Firecracker microVM",
+                        ),
+                    };
+                    let containment = ClaimedContainment::Available {
+                        evidence: format!(
+                            "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
+                        ),
+                    };
+                    let node_generation = connected.node.generation;
+                    let node_incarnation = connected.node.current_incarnation;
+                    let mut slots_rx = connected.transport.subscribe_effective_slots();
+                    let initial_slots = *slots_rx.borrow_and_update();
+                    let lease_handle = connected.transport.lease_tracker_handle();
+                    let transport: Arc<dyn WorkerTransport> = connected.transport;
+                    let recovery_peer = conn_supervisor
+                        .register_worker_with_effect_domain_and_incarnation(
                             worker_id.clone(),
                             Arc::clone(&transport),
                             vec!["agent:shell".to_owned(), isolation_cap.to_owned()],
@@ -2655,103 +2682,98 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             initial_slots,
                             executor_term,
                             domain,
-                        );
-                        accept_supervisor
-                            .update_worker_incarnation(&recovery_peer, node_incarnation);
-                        accept_dispatcher.register_remote_node_lease(
-                            worker_id.clone(),
-                            node_id.clone(),
-                            node_generation,
                             node_incarnation,
-                            Arc::new(move |now_ns| lease_handle.lock().may_settle(now_ns)),
-                            Arc::clone(&transport),
                         );
-                        if connected.is_resume {
-                            let held: std::collections::HashSet<String> =
-                                connected.held_attempts.into_iter().collect();
-                            let intake: std::collections::HashMap<
-                                String,
-                                kata_workflow::dispatcher::RemoteIntakePhase,
-                            > = connected
-                                .prior_intake
-                                .into_iter()
-                                .map(|entry| {
-                                    let phase = match entry.state {
-                                        kata_node_session::IntakeRecordState::Accepted {
-                                            ..
-                                        } => kata_workflow::dispatcher::RemoteIntakePhase::Accepted,
-                                        kata_node_session::IntakeRecordState::Started {
-                                            ..
-                                        } => kata_workflow::dispatcher::RemoteIntakePhase::Started,
-                                    };
-                                    (entry.attempt_id, phase)
-                                })
-                                .collect();
-                            if let Err(err) = accept_dispatcher
-                                .reconcile_resumed_remote_node(
-                                    &worker_id,
-                                    node_incarnation,
-                                    &held,
-                                    &intake,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    %worker_id,
-                                    error = %err,
-                                    "failed to reconcile resumed remote node attempts"
-                                );
-                            }
-                            eprintln!("KATA_NODE_RESUMED={node_id}:{node_name}");
-                        }
-                        eprintln!("KATA_NODE_CONNECTED={node_id}:{node_name}");
-                        tracing::info!(
-                            %worker_id,
-                            %node_id,
-                            %node_name,
-                            node_generation,
-                            node_incarnation,
-                            is_resume = connected.is_resume,
-                            slots = initial_slots,
-                            "remote kata-node authenticated and registered in worker pool"
-                        );
-                        let reactor = ResultReactor::new(
-                            worker_id.clone(),
-                            transport,
-                            Arc::clone(&accept_dispatcher),
-                            Arc::clone(&accept_heartbeat),
-                        )
-                        .with_connection_incarnation(node_incarnation)
-                        .with_lease_managed_disconnect();
-                        let reactor_supervisor = Arc::clone(&accept_supervisor);
-                        tokio::spawn(async move {
-                            let slots_supervisor = Arc::clone(&reactor_supervisor);
-                            let slots_peer = recovery_peer.clone();
-                            let slots_worker_id = worker_id.clone();
-                            let slots_task = tokio::spawn(async move {
-                                while slots_rx.changed().await.is_ok() {
-                                    let updated = *slots_rx.borrow_and_update();
-                                    if !slots_supervisor.update_worker_slots(&slots_peer, updated) {
-                                        break;
+                    conn_dispatcher.register_remote_node_lease(
+                        worker_id.clone(),
+                        node_id.clone(),
+                        node_generation,
+                        node_incarnation,
+                        Arc::new(move |now_ns| lease_handle.lock().try_mark_lapsed(now_ns)),
+                        Arc::clone(&transport),
+                    );
+                    if connected.is_resume {
+                        let held: std::collections::HashSet<String> =
+                            connected.held_attempts.into_iter().collect();
+                        let intake: std::collections::HashMap<
+                            String,
+                            kata_workflow::dispatcher::RemoteIntakePhase,
+                        > = connected
+                            .prior_intake
+                            .into_iter()
+                            .map(|entry| {
+                                let phase = match entry.state {
+                                    kata_node_session::IntakeRecordState::Accepted { .. } => {
+                                        kata_workflow::dispatcher::RemoteIntakePhase::Accepted
                                     }
-                                    tracing::info!(
-                                        worker_id = %slots_worker_id,
-                                        slots = updated,
-                                        "updated live remote kata-node effective slots"
-                                    );
-                                }
-                            });
-                            reactor.run().await;
-                            slots_task.abort();
-                            reactor_supervisor.unregister_recovery_peer(&recovery_peer);
-                            eprintln!("KATA_NODE_DISCONNECTED={node_id}");
-                            tracing::info!(%worker_id, %node_id, "remote kata-node unregistered");
-                        });
+                                    kata_node_session::IntakeRecordState::Started { .. } => {
+                                        kata_workflow::dispatcher::RemoteIntakePhase::Started
+                                    }
+                                };
+                                (entry.attempt_id, phase)
+                            })
+                            .collect();
+                        if let Err(err) = conn_dispatcher
+                            .reconcile_resumed_remote_node(
+                                &worker_id,
+                                node_incarnation,
+                                &held,
+                                &intake,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                %worker_id,
+                                error = %err,
+                                "failed to reconcile resumed remote node attempts"
+                            );
+                        }
+                        eprintln!("KATA_NODE_RESUMED={node_id}:{node_name}");
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "remote kata-node handshake rejected");
-                    }
-                }
+                    // Release per-node lifecycle guard only AFTER lease registration
+                    // and Resume reconciliation have committed.
+                    drop(lifecycle_guard);
+                    eprintln!("KATA_NODE_CONNECTED={node_id}:{node_name}");
+                    tracing::info!(
+                        %worker_id,
+                        %node_id,
+                        %node_name,
+                        node_generation,
+                        node_incarnation,
+                        is_resume = connected.is_resume,
+                        slots = initial_slots,
+                        "remote kata-node authenticated and registered in worker pool"
+                    );
+                    let reactor = ResultReactor::new(
+                        worker_id.clone(),
+                        transport,
+                        Arc::clone(&conn_dispatcher),
+                        Arc::clone(&conn_heartbeat),
+                    )
+                    .with_connection_incarnation(node_incarnation)
+                    .with_lease_managed_disconnect();
+                    let slots_supervisor = Arc::clone(&conn_supervisor);
+                    let slots_peer = recovery_peer.clone();
+                    let slots_worker_id = worker_id.clone();
+                    let slots_task = tokio::spawn(async move {
+                        while slots_rx.changed().await.is_ok() {
+                            let updated = *slots_rx.borrow_and_update();
+                            if !slots_supervisor.update_worker_slots(&slots_peer, updated) {
+                                break;
+                            }
+                            tracing::info!(
+                                worker_id = %slots_worker_id,
+                                slots = updated,
+                                "updated live remote kata-node effective slots"
+                            );
+                        }
+                    });
+                    reactor.run().await;
+                    slots_task.abort();
+                    conn_supervisor.unregister_recovery_peer(&recovery_peer);
+                    eprintln!("KATA_NODE_DISCONNECTED={node_id}");
+                    tracing::info!(%worker_id, %node_id, "remote kata-node unregistered");
+                });
             }
         }))
     } else {

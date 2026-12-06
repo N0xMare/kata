@@ -454,7 +454,16 @@ impl WorkerPoolSupervisor {
         containment: ClaimedContainment,
         slots: u32,
     ) {
-        self.register_worker_inner(id, transport, capabilities, containment, slots, None, None);
+        self.register_worker_inner(
+            id,
+            transport,
+            capabilities,
+            containment,
+            slots,
+            None,
+            None,
+            0,
+        );
     }
 
     /// Register only after the caller has authenticated the peer and durably
@@ -474,6 +483,33 @@ impl WorkerPoolSupervisor {
         executor_term: kata_types::primitives::ContentHash,
         domain: kata_types::identity::WorkerEffectDomain,
     ) -> WorkerRecoveryPeer {
+        self.register_worker_with_effect_domain_and_incarnation(
+            id,
+            transport,
+            capabilities,
+            containment,
+            slots,
+            executor_term,
+            domain,
+            0,
+        )
+    }
+
+    /// Atomically register an authenticated worker together with its committed
+    /// remote `node_incarnation` (ADR 0003 §4), closing any `node_incarnation == 0`
+    /// window between registration and first placement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_worker_with_effect_domain_and_incarnation(
+        &self,
+        id: SmolStr,
+        transport: Arc<dyn WorkerTransport>,
+        capabilities: Vec<String>,
+        containment: ClaimedContainment,
+        slots: u32,
+        executor_term: kata_types::primitives::ContentHash,
+        domain: kata_types::identity::WorkerEffectDomain,
+        node_incarnation: u64,
+    ) -> WorkerRecoveryPeer {
         let registration_id = self.register_worker_inner(
             id.clone(),
             Arc::clone(&transport),
@@ -482,6 +518,7 @@ impl WorkerPoolSupervisor {
             slots,
             Some(executor_term),
             Some(domain.clone()),
+            node_incarnation,
         );
         WorkerRecoveryPeer {
             worker_id: id,
@@ -491,6 +528,7 @@ impl WorkerPoolSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_worker_inner(
         &self,
         id: SmolStr,
@@ -500,6 +538,7 @@ impl WorkerPoolSupervisor {
         slots: u32,
         executor_term: Option<kata_types::primitives::ContentHash>,
         effect_domain: Option<kata_types::identity::WorkerEffectDomain>,
+        node_incarnation: u64,
     ) -> Ulid {
         let kind = transport.kind();
         let registration_id = Ulid::new();
@@ -514,7 +553,7 @@ impl WorkerPoolSupervisor {
                 slots: slots.max(1),
                 executor_term,
                 active_assignments: Arc::new(AtomicU32::new(0)),
-                node_incarnation: 0,
+                node_incarnation,
             },
         );
         if prior.is_none() {
@@ -807,6 +846,9 @@ impl WorkerPoolSupervisor {
     ) -> KataResult<InstanceFencedDispatch> {
         self.validate_dispatch_authority(authority)?;
         let mut frame = frame.into_inner();
+        let expected_incarnation = match &frame {
+            crate::types::DispatchFrame::Capsule(capsule) => capsule.worker_incarnation,
+        };
         let (transport, kind, worker_incarnation) = {
             let entry = self
                 .workers
@@ -817,6 +859,9 @@ impl WorkerPoolSupervisor {
                 return Ok(InstanceFencedDispatch::RegistrationReplaced);
             }
             if info.effect_domain != frame_effect_domain(&frame) {
+                return Ok(InstanceFencedDispatch::RegistrationReplaced);
+            }
+            if expected_incarnation != 0 && info.node_incarnation != expected_incarnation {
                 return Ok(InstanceFencedDispatch::RegistrationReplaced);
             }
             if !info.transport.is_alive() {

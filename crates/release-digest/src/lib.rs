@@ -91,5 +91,25 @@ mod tests {
         .unwrap();
         let after_src = digest_core::compute_workspace_release_digest(root, false).unwrap();
         assert_ne!(after_src, after_lock);
+
+        // Adding/mutating config/firecracker-pin.toml changes the digest.
+        std::fs::write(
+            root.join("config/firecracker-pin.toml"),
+            "sha256 = \"111\"\n",
+        )
+        .unwrap();
+        let after_fc = digest_core::compute_workspace_release_digest(root, false).unwrap();
+        assert_ne!(after_fc, after_src);
+
+        // Adding/mutating bundled Starlark workflow stdlib changes the digest,
+        // while non-.star README files under workflows/examples do not.
+        std::fs::create_dir_all(root.join("workflows/std")).unwrap();
+        std::fs::create_dir_all(root.join("workflows/examples")).unwrap();
+        std::fs::write(root.join("workflows/std/demo.star"), "# v1\n").unwrap();
+        let after_star = digest_core::compute_workspace_release_digest(root, false).unwrap();
+        assert_ne!(after_star, after_fc);
+        std::fs::write(root.join("workflows/examples/README.md"), "# docs\n").unwrap();
+        let after_readme = digest_core::compute_workspace_release_digest(root, false).unwrap();
+        assert_eq!(after_readme, after_star);
     }
 }

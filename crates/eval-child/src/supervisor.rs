@@ -350,9 +350,9 @@ where
     })();
 
     drop(parent_sock);
-    let status = wait_and_reap(&mut child, deadline);
     done.store(true, Ordering::Release);
     let _ = watchdog.join();
+    let status = wait_and_reap(&mut child, deadline);
     let stderr_tail = drain.join().unwrap_or_default();
 
     match io_result {

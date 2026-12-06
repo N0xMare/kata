@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 /// Covered inputs (ADR 0003 §9):
 /// 1. Root `Cargo.toml`
 /// 2. `Cargo.lock`
-/// 3. `config/youki-pin.toml`
+/// 3. `config/youki-pin.toml` and `config/firecracker-pin.toml` (if present)
 /// 4. Every workspace member's `Cargo.toml`, optional `build.rs`, and recursive `src/`
 /// 5. Vendored `vendor/nanocode-code-mode-engine/{Cargo.toml,build.rs,src}` (if present)
+/// 6. Bundled `.star` files under `workflows/{std,kata-factory,examples}` (if present)
 pub fn compute_workspace_release_digest(
     workspace_root: &Path,
     emit_cargo_rerun: bool,
@@ -33,6 +34,9 @@ pub fn compute_workspace_release_digest(
     roots.insert("Cargo.toml".to_owned());
     roots.insert("Cargo.lock".to_owned());
     roots.insert("config/youki-pin.toml".to_owned());
+    if workspace_root.join("config/firecracker-pin.toml").exists() {
+        roots.insert("config/firecracker-pin.toml".to_owned());
+    }
 
     for member in &members {
         let member_dir = workspace_root.join(member);
@@ -63,7 +67,25 @@ pub fn compute_workspace_release_digest(
         if emit_cargo_rerun {
             println!("cargo:rerun-if-changed={}", path.display());
         }
-        collect_regular_files(&path, root.clone(), &mut files)?;
+        collect_regular_files(&path, root.clone(), None, &mut files)?;
+    }
+    for bundled_tier in [
+        "workflows/std",
+        "workflows/kata-factory",
+        "workflows/examples",
+    ] {
+        let tier_path = workspace_root.join(bundled_tier);
+        if tier_path.is_dir() {
+            if emit_cargo_rerun {
+                println!("cargo:rerun-if-changed={}", tier_path.display());
+            }
+            collect_regular_files(
+                &tier_path,
+                bundled_tier.to_owned(),
+                Some("star"),
+                &mut files,
+            )?;
+        }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -155,11 +177,17 @@ fn parse_member_tokens(slice: &str, out: &mut Vec<String>) -> bool {
 fn collect_regular_files(
     path: &Path,
     relative: String,
+    extension_filter: Option<&str>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|err| format!("release digest stat {relative}: {err}"))?;
     if metadata.is_file() {
+        if let Some(ext) = extension_filter
+            && path.extension().and_then(|e| e.to_str()) != Some(ext)
+        {
+            return Ok(());
+        }
         out.push((relative, path.to_path_buf()));
         return Ok(());
     }
@@ -183,7 +211,12 @@ fn collect_regular_files(
     }
     child_entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, child_path) in child_entries {
-        collect_regular_files(&child_path, format!("{relative}/{name}"), out)?;
+        collect_regular_files(
+            &child_path,
+            format!("{relative}/{name}"),
+            extension_filter,
+            out,
+        )?;
     }
     Ok(())
 }

@@ -151,7 +151,9 @@ impl ResultReactor {
         // its first beat — up to one send period after its loop starts — would
         // otherwise hold its attempts with no heartbeat deadline at all. Its
         // enrollment has just completed, which is as good a sign of life as a beat.
-        self.heartbeat.record_heartbeat(&self.worker_id);
+        if !self.lease_managed_disconnect {
+            self.heartbeat.record_heartbeat(&self.worker_id);
+        }
         loop {
             match self.transport.recv().await {
                 Ok(msg) => {
@@ -534,7 +536,9 @@ impl ResultReactor {
                     monotonic_nanos = payload.monotonic_nanos,
                     "reactor: Heartbeat"
                 );
-                self.heartbeat.record_heartbeat(&self.worker_id);
+                if !self.lease_managed_disconnect {
+                    self.heartbeat.record_heartbeat(&self.worker_id);
+                }
                 // Heartbeats are worker liveness/load telemetry only.
                 // Running transitions must be assignment-specific;
                 // otherwise a sequential worker with several queued

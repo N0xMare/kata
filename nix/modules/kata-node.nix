@@ -76,8 +76,8 @@ in
 
     controlPubkeyFile = lib.mkOption {
       type = lib.types.str;
-      default = "${cfg.stateDir}/control.ed25519.pub";
-      defaultText = lib.literalExpression ''"\${config.services.kata.node.stateDir}/control.ed25519.pub"'';
+      default = "${cfg.identityDir}/control.ed25519.pub";
+      defaultText = lib.literalExpression ''"\${config.services.kata.node.identityDir}/control.ed25519.pub"'';
       description = "Path to the pinned Ed25519 verifying key (`.pub`) of `kata-control`.";
     };
 
