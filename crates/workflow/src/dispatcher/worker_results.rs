@@ -7,7 +7,7 @@ use kata_core::operational::{
     WorkerFailureInput, WorkerFailureOffer, WorkerFailurePlan, WorkerFailureResolution,
 };
 
-use super::{Dispatcher, KataError, KataResult};
+use super::{Dispatcher, GatewaySliceCloseOutcome, KataError, KataResult};
 
 impl Dispatcher {
     /// The process-local cleanup an accepted worker result owes: the dispatch
@@ -15,58 +15,20 @@ impl Dispatcher {
     /// is rebuilt from the authority chain by the delivery projector, so there
     /// is nothing here to re-fold — a reconcile failure defers to the next
     /// terminal event, never to a blocking write.
+    ///
+    /// Gateway slices are closed **before** terminal commit across every
+    /// settlement leg (ADR 0003 §5), never asynchronously after settlement.
     pub(super) fn refresh_worker_result_mirror(&self, attempt_id: ulid::Ulid) {
         self.reconcile_dispatch_charge(attempt_id);
         if let Err(error) = self.reconcile_terminal_placement_ownership(attempt_id) {
             tracing::warn!(%error, "worker result committed; placement ownership cleanup deferred");
-        }
-        if let Some(settler) = self.gateway_slice_settler.clone()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let db = std::sync::Arc::clone(self.execution_lifecycle().db());
-            handle.spawn(async move {
-                match settler
-                    .close_and_collect_marks(attempt_id, "attempt_settled")
-                    .await
-                {
-                    Ok(marks) if !marks.is_empty() => match db.adopt_gateway_marks(attempt_id, &marks) {
-                        Ok(summary) => {
-                            tracing::info!(
-                                %attempt_id,
-                                inserted = summary.inserted,
-                                already_present = summary.already_present,
-                                total_marks = summary.total_attempt_marks,
-                                any_delivered = summary.any_delivered,
-                                any_unknown = summary.any_unknown,
-                                input_tokens = summary.total_input_tokens,
-                                output_tokens = summary.total_output_tokens,
-                                "dispatcher: closed gateway slice and adopted authoritative marks"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %attempt_id,
-                                %error,
-                                "dispatcher: failed to durably adopt closed gateway marks"
-                            );
-                        }
-                    },
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            %attempt_id,
-                            %error,
-                            "dispatcher: gateway slice revocation/mark collection failed"
-                        );
-                    }
-                }
-            });
         }
     }
 
     pub(super) fn plan_worker_failure(
         &self,
         input: &WorkerFailureInput,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
     ) -> KataResult<Option<WorkerFailurePlan>> {
         // Keep the checked command alive across the current-placement read and
         // policy lookup. A Ready input can lose its race to a terminal before
@@ -144,11 +106,47 @@ impl Dispatcher {
                 reason: input.reason.clone(),
             }
         };
+        let (verdict_override, terminal_charge_override) = match gateway_outcome {
+            None | Some(GatewaySliceCloseOutcome::NotGatewayAttempt) => (None, None),
+            Some(GatewaySliceCloseOutcome::Closed {
+                verdict,
+                gateway_usage,
+                ..
+            }) => {
+                let v_override =
+                    if *verdict == kata_gateway_contract::SliceEffectVerdict::ProvenNotPerformed {
+                        Some(kata_types::effect::DeliveryFailureProvenance::ProvenNotPerformed)
+                    } else {
+                        None
+                    };
+                (
+                    v_override,
+                    Some(kata_types::metering::TerminalCharge::of_usage(
+                        gateway_usage.clone(),
+                    )),
+                )
+            }
+            Some(
+                GatewaySliceCloseOutcome::TimedOutUnclosed { .. }
+                | GatewaySliceCloseOutcome::Lost { .. },
+            ) => {
+                // ADR 0003 §5 past-G / lost-slice rule: node reported the
+                // failure outcome, so KEEP the reported outcome/verdict and
+                // record an unknown charge (`StageUsage::unmetered`).
+                let unmetered = self.unmetered_gateway_usage_for_occurrence(occurrence);
+                (
+                    None,
+                    Some(kata_types::metering::TerminalCharge::of_usage(unmetered)),
+                )
+            }
+        };
         Ok(Some(WorkerFailurePlan {
             expected: recovered.placement_expectation()?,
             program_hash: kata_types::primitives::ContentHash::new(program_hash),
             resolution,
             expected_standing_stop: !stops.is_empty(),
+            verdict_override,
+            terminal_charge_override,
         }))
     }
 
@@ -158,6 +156,16 @@ impl Dispatcher {
     pub(crate) fn adjudicate_worker_failure_input(
         &self,
         input: &WorkerFailureInput,
+    ) -> KataResult<()> {
+        self.adjudicate_worker_failure_with_gateway_outcome(input, None)
+    }
+
+    /// Same as [`Self::adjudicate_worker_failure_input`], applying an
+    /// authoritative pre-settlement [`GatewaySliceCloseOutcome`] (ADR 0003 §5).
+    pub(crate) fn adjudicate_worker_failure_with_gateway_outcome(
+        &self,
+        input: &WorkerFailureInput,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
     ) -> KataResult<()> {
         let face = self.execution_lifecycle();
         for _ in 0..8 {
@@ -169,7 +177,7 @@ impl Dispatcher {
                 }
                 WorkerFailureOffer::Superseded => return Ok(()),
             }
-            let Some(plan) = self.plan_worker_failure(input)? else {
+            let Some(plan) = self.plan_worker_failure(input, gateway_outcome)? else {
                 continue;
             };
             if face.db().adjudicate_worker_failure(input, &plan)?.is_some() {

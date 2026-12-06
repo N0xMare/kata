@@ -556,6 +556,7 @@ async fn resume_succeeds_across_control_restart_and_refuses_lapsed_incarnation()
         committed: Mutex<Vec<SettledAttempt>>,
     }
 
+    #[async_trait::async_trait]
     impl SessionAuthorityHook for RecordingHook {
         fn is_incarnation_lapsed(
             &self,
@@ -580,7 +581,7 @@ async fn resume_succeeds_across_control_restart_and_refuses_lapsed_incarnation()
             Ok(std::mem::take(&mut *self.open.lock()))
         }
 
-        fn commit_hello_settlement(
+        async fn commit_hello_settlement(
             &self,
             node_id: &str,
             _node_name: &str,

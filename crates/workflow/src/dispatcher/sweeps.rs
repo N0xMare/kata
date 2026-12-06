@@ -513,6 +513,10 @@ impl Dispatcher {
         if let Err(error) = self.settle_abandoned_capsule_claims() {
             warn!(%error, "abandoned capsule-claim sweep failed");
         }
+        // Resend any owed `revoking` / `unclosed` Model Gateway slice revokes
+        // so late `SliceClosed` responses adopt as evidence and return unspent
+        // escrow (`SliceBudget.tla::NewSliceAfterOwedRevokes`).
+        self.flush_owed_gateway_revokes().await;
         // The MAIN-RESOLVED waits, which the registry excludes by
         // name: first a wait whose execution latched its outcome, so a latched execution's
         // timer is cancelled rather than accepted; then every due timer.

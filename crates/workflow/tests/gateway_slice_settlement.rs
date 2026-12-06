@@ -1,7 +1,18 @@
-//! External-observer proof that `Dispatcher` invokes its wired
-//! [`GatewaySliceSettler`] when a capsule attempt settles and durably adopts the
-//! closed gateway marks into `operational.db`'s `adopted_gateway_marks` table
-//! (ADR 0002, ADR 0003 §5).
+//! External-observer proofs for ADR 0003 §5 (`SliceBudget.tla` & `LeaseOrder.tla`)
+//! pre-settlement Model Gateway slice close:
+//!
+//! 1. Pre-settlement close runs BEFORE the attempt's terminal transition commits
+//!    (and marks are durably adopted in `adopted_gateway_marks` before settlement).
+//! 2. Unreported attempt + 0 delivered marks -> `ProvenNotPerformed` (`NotPerformedIsSound`).
+//! 3. Unreported attempt + `Unknown { delivered: false }` -> `ProvenNotPerformed`
+//!    with `Unavailable` charge, NEVER zero (`ChargeNeverZeroForUnknown`).
+//! 4. Unreported attempt + delivered mark -> `ProvenAmbiguous` + authoritative
+//!    gateway wire usage.
+//! 5. Past-`G` (`TimedOutUnclosed`) or `Lost` (`AttemptFenced`):
+//!    - Unreported attempt -> `ProvenAmbiguous` + `Unavailable` charge (`PastGAmbiguousOnlyUnreported`).
+//!    - Reported worker outcome (`Failed`) -> KEPT as reported outcome + `Unavailable` charge (`PastGKeepsReportedOutcome`).
+//! 6. Late clean `SliceClosed` after `unclosed` returns unspent escrow, unfreezes
+//!    the enclosing scope, and leaves the already-committed verdict/charge intact.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,54 +20,63 @@ use std::time::Duration;
 
 use kata_core::ledger::InFlightLedger;
 use kata_core::operational::{
-    AdoptedMarkTerminal, AttemptClaimSpec, AttemptLifecycle, CommandSpec, InvocationKind,
-    InvocationRecord, NewAdoptedGatewayMark, OccurrenceBinding, OperationalDb, ProgramRecord,
-    SubmitOutcome,
+    AdoptedMarkTerminal, AttemptClaimSpec, AttemptLifecycle, CommandSpec, EscrowSliceOutcome,
+    EscrowSliceRequest, GatewayScopeSpec, GatewaySliceStatus, InvocationKind, InvocationRecord,
+    NewAdoptedGatewayMark, OccurrenceBinding, OperationalDb, ProgramRecord, SubmitOutcome,
 };
-use kata_transport::WorkerPoolSupervisor;
+use kata_gateway_contract::SliceEffectVerdict;
 use kata_transport::heartbeat::HeartbeatMonitor;
+use kata_transport::types::{AttemptFence, WorkerMessage};
+use kata_transport::{InProcessTransport, WorkerPoolSupervisor};
+use kata_types::cache::TokenUsage;
+use kata_types::effect::DeliveryFailureProvenance;
 use kata_types::execution_contract::{OccurrenceRef, OperationContractId, OperationPath};
 use kata_types::identity_algebra::AdmissionDigest;
+use kata_types::metering::{MeteredCost, StageUsage};
 use kata_types::primitives::ContentHash;
-use kata_workflow::dispatcher::{Dispatcher, GatewaySliceSettler};
+use kata_workflow::dispatcher::{Dispatcher, GatewaySliceCloseOutcome, GatewaySliceSettler};
 use kata_workflow::execution_lifecycle::ExecutionLifecycleFace;
+use kata_workflow::reactor::ResultReactor;
 use rusqlite::{Connection, OpenFlags};
+use smol_str::SmolStr;
 use ulid::Ulid;
 
-struct RecordingSliceSettler {
+struct ScriptedSliceSettler {
+    db: Arc<OperationalDb>,
     calls: Arc<AtomicUsize>,
-    marks: Vec<NewAdoptedGatewayMark>,
+    outcome: GatewaySliceCloseOutcome,
+    marks_to_adopt: Vec<NewAdoptedGatewayMark>,
 }
 
-impl GatewaySliceSettler for RecordingSliceSettler {
-    fn close_and_collect_marks<'a>(
+impl GatewaySliceSettler for ScriptedSliceSettler {
+    fn close_before_settlement<'a>(
         &'a self,
-        _attempt_id: Ulid,
+        attempt_id: Ulid,
+        _node_reported_outcome: bool,
         _reason: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Vec<NewAdoptedGatewayMark>, String>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = GatewaySliceCloseOutcome> + Send + 'a>>
+    {
+        let db = Arc::clone(&self.db);
         let calls = Arc::clone(&self.calls);
-        let marks = self.marks.clone();
+        let outcome = self.outcome.clone();
+        let marks = self.marks_to_adopt.clone();
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
-            Ok(marks)
+            if !marks.is_empty() {
+                db.adopt_gateway_marks(attempt_id, &marks)
+                    .expect("adopt marks pre-settlement");
+            }
+            outcome
         })
     }
 }
 
-#[tokio::test]
-async fn capsule_settlement_closes_gateway_slice_and_adopts_marks_durably() {
-    let dir = tempfile::tempdir().unwrap();
-    let op_path = dir.path().join("operational.db");
-    let ledger_path = dir.path().join("ledger.db");
-
-    let db = Arc::new(OperationalDb::open(&op_path).unwrap());
-    let ledger = InFlightLedger::open_at(&ledger_path).unwrap();
+fn setup_dispatched_attempt(
+    op_path: &std::path::Path,
+    ledger_path: &std::path::Path,
+) -> (Arc<OperationalDb>, Arc<InFlightLedger>, Ulid, Ulid) {
+    let db = Arc::new(OperationalDb::open(op_path).unwrap());
+    let ledger = InFlightLedger::open_at(ledger_path).unwrap();
     ledger.bind_operational(&db).unwrap();
 
     let exec_id = Ulid::new();
@@ -104,86 +124,455 @@ async fn capsule_settlement_closes_gateway_slice_and_adopts_marks_durably() {
         },
     )
     .unwrap();
+    (db, ledger, exec_id, attempt_id)
+}
+
+fn read_terminal_transition_payload(
+    op_path: &std::path::Path,
+    attempt_id: Ulid,
+) -> serde_json::Value {
+    let ro = Connection::open_with_flags(op_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let raw: Vec<u8> = ro
+        .query_row(
+            "SELECT payload_json FROM transitions
+              WHERE attempt_id = ?1 AND resulting_state IN ('failed', 'cancelled', 'completed')
+              ORDER BY seq DESC LIMIT 1",
+            [attempt_id.to_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn unreported_zero_delivered_marks_proves_not_performed_and_adopts_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_path = dir.path().join("operational.db");
+    let ledger_path = dir.path().join("ledger.db");
+    let (db, ledger, _exec_id, attempt_id) = setup_dispatched_attempt(&op_path, &ledger_path);
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let settler = Arc::new(RecordingSliceSettler {
+    let settler = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db),
         calls: Arc::clone(&calls),
-        marks: vec![
-            NewAdoptedGatewayMark {
-                gateway_generation: 9,
-                mark_seq: 1,
-                slice_id: format!("slice-{attempt_id}"),
-                model: "claude-sonnet-4-6".into(),
-                protocol: "anthropic_messages".into(),
-                opened_at_ms: 1_700_000_010_000,
-                closed_at_ms: Some(1_700_000_011_200),
-                terminal: AdoptedMarkTerminal::Completed {
-                    input_tokens: 4_200,
-                    output_tokens: 310,
-                    cache_read_tokens: 0,
-                    cache_creation_tokens: 0,
-                    cost_micros: Some(14_000),
-                    delivered: true,
-                },
-            },
-            NewAdoptedGatewayMark {
-                gateway_generation: 9,
-                mark_seq: 2,
-                slice_id: format!("slice-{attempt_id}"),
-                model: "claude-sonnet-4-6".into(),
-                protocol: "anthropic_messages".into(),
-                opened_at_ms: 1_700_000_012_000,
-                closed_at_ms: Some(1_700_000_012_100),
-                terminal: AdoptedMarkTerminal::Unknown {
-                    reason: "slice_revoked_cut".into(),
-                    delivered: false,
-                },
-            },
-        ],
+        outcome: GatewaySliceCloseOutcome::Closed {
+            verdict: SliceEffectVerdict::ProvenNotPerformed,
+            has_unknown_usage: false,
+            gateway_usage: StageUsage::unbilled(),
+            total_marks: 1,
+        },
+        marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_generation: 7,
+            mark_seq: 1,
+            slice_id: format!("slice-{attempt_id}"),
+            model: "claude-sonnet-4-6".into(),
+            protocol: "anthropic_messages".into(),
+            opened_at_ms: 1_700_000_010_000,
+            closed_at_ms: Some(1_700_000_010_100),
+            terminal: AdoptedMarkTerminal::Rejected { delivered: false },
+        }],
     });
 
-    let supervisor = Arc::new(WorkerPoolSupervisor::new());
-    let heartbeat = Arc::new(HeartbeatMonitor::new(
+    let dispatcher = Dispatcher::new(
+        Arc::new(WorkerPoolSupervisor::new()),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+        ledger,
+    )
+    .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db)))
+    .with_gateway_slice_settler(settler);
+
+    let settled = dispatcher
+        .settle_capsule_attempts_after_restart_async()
+        .await
+        .unwrap();
+    assert_eq!(settled, vec![attempt_id]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Immediately observable synchronously after settle returns (no background race).
+    let ro = Connection::open_with_flags(&op_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mark_count: i64 = ro
+        .query_row(
+            "SELECT COUNT(*) FROM adopted_gateway_marks WHERE attempt_id = ?1",
+            [attempt_id.to_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mark_count, 1);
+
+    let payload = read_terminal_transition_payload(&op_path, attempt_id);
+    assert_eq!(payload["verdict"], "proven_not_performed");
+    assert_eq!(
+        payload["terminal_charge"]["token_usage"]["cost"]["quality"],
+        "authoritative"
+    );
+    assert_eq!(
+        payload["terminal_charge"]["token_usage"]["cost"]["micro_usd"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn undelivered_unknown_mark_proves_not_performed_but_never_charges_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_path = dir.path().join("operational.db");
+    let ledger_path = dir.path().join("ledger.db");
+    let (db, ledger, _exec_id, attempt_id) = setup_dispatched_attempt(&op_path, &ledger_path);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let settler = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db),
+        calls: Arc::clone(&calls),
+        outcome: GatewaySliceCloseOutcome::Closed {
+            verdict: SliceEffectVerdict::ProvenNotPerformed,
+            has_unknown_usage: true,
+            // Even if a buggy caller handed unbilled, resolve_gateway_settlement
+            // MUST enforce `ChargeNeverZeroForUnknown`!
+            gateway_usage: StageUsage::unbilled(),
+            total_marks: 1,
+        },
+        marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_generation: 9,
+            mark_seq: 1,
+            slice_id: format!("slice-{attempt_id}"),
+            model: "claude-sonnet-4-6".into(),
+            protocol: "anthropic_messages".into(),
+            opened_at_ms: 1_700_000_012_000,
+            closed_at_ms: Some(1_700_000_012_100),
+            terminal: AdoptedMarkTerminal::Unknown {
+                reason: "slice_revoked_cut".into(),
+                delivered: false,
+            },
+        }],
+    });
+
+    let dispatcher = Dispatcher::new(
+        Arc::new(WorkerPoolSupervisor::new()),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+        ledger,
+    )
+    .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db)))
+    .with_gateway_slice_settler(settler);
+
+    let settled = dispatcher
+        .settle_capsule_attempts_after_restart_async()
+        .await
+        .unwrap();
+    assert_eq!(settled, vec![attempt_id]);
+
+    let payload = read_terminal_transition_payload(&op_path, attempt_id);
+    assert_eq!(payload["verdict"], "proven_not_performed");
+    assert_eq!(
+        payload["terminal_charge"]["token_usage"]["cost"]["quality"], "unavailable",
+        "SliceBudget.tla::ChargeNeverZeroForUnknown: unknown mark must NEVER record $0"
+    );
+    assert!(payload["terminal_charge"]["token_usage"]["cost_micro_usd"].is_null());
+}
+
+#[tokio::test]
+async fn unreported_delivered_mark_proves_ambiguous_with_authoritative_wire_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let op_path = dir.path().join("operational.db");
+    let ledger_path = dir.path().join("ledger.db");
+    let (db, ledger, _exec_id, attempt_id) = setup_dispatched_attempt(&op_path, &ledger_path);
+
+    let wire_usage = StageUsage::metered(
+        &TokenUsage {
+            input: 4_200,
+            output: 310,
+            cache_read: 0,
+            cache_write: 0,
+        },
+        MeteredCost::Authoritative { micro_usd: 14_000 },
+        0,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let settler = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db),
+        calls: Arc::clone(&calls),
+        outcome: GatewaySliceCloseOutcome::Closed {
+            verdict: SliceEffectVerdict::ProvenAmbiguous,
+            has_unknown_usage: false,
+            gateway_usage: wire_usage,
+            total_marks: 1,
+        },
+        marks_to_adopt: vec![NewAdoptedGatewayMark {
+            gateway_generation: 9,
+            mark_seq: 1,
+            slice_id: format!("slice-{attempt_id}"),
+            model: "claude-sonnet-4-6".into(),
+            protocol: "anthropic_messages".into(),
+            opened_at_ms: 1_700_000_010_000,
+            closed_at_ms: Some(1_700_000_011_200),
+            terminal: AdoptedMarkTerminal::Completed {
+                input_tokens: 4_200,
+                output_tokens: 310,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_micros: Some(14_000),
+                delivered: true,
+            },
+        }],
+    });
+
+    let dispatcher = Dispatcher::new(
+        Arc::new(WorkerPoolSupervisor::new()),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+        ledger,
+    )
+    .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db)))
+    .with_gateway_slice_settler(settler);
+
+    let settled = dispatcher
+        .settle_capsule_attempts_after_restart_async()
+        .await
+        .unwrap();
+    assert_eq!(settled, vec![attempt_id]);
+
+    let payload = read_terminal_transition_payload(&op_path, attempt_id);
+    assert_eq!(payload["verdict"], "proven_ambiguous");
+    assert_eq!(payload["terminal_charge"]["token_usage"]["input"], 4_200);
+    assert_eq!(payload["terminal_charge"]["token_usage"]["output"], 310);
+    assert_eq!(
+        payload["terminal_charge"]["token_usage"]["cost_micro_usd"],
+        14_000
+    );
+}
+
+#[tokio::test]
+async fn past_g_keeps_reported_worker_outcome_with_unknown_charge_and_settles_unreported_ambiguous()
+{
+    // Leg A: unreported attempt past G -> ProvenAmbiguous + Unavailable charge.
+    let dir_a = tempfile::tempdir().unwrap();
+    let op_a = dir_a.path().join("operational.db");
+    let led_a = dir_a.path().join("ledger.db");
+    let (db_a, ledger_a, _exec_a, att_a) = setup_dispatched_attempt(&op_a, &led_a);
+    let settler_a = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db_a),
+        calls: Arc::new(AtomicUsize::new(0)),
+        outcome: GatewaySliceCloseOutcome::TimedOutUnclosed {
+            slice_id: format!("slice-{att_a}"),
+            reason: "grace G elapsed".into(),
+        },
+        marks_to_adopt: Vec::new(),
+    });
+    let dispatcher_a = Dispatcher::new(
+        Arc::new(WorkerPoolSupervisor::new()),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+        ledger_a,
+    )
+    .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db_a)))
+    .with_gateway_slice_settler(settler_a);
+    let settled_a = dispatcher_a
+        .settle_capsule_attempts_after_restart_async()
+        .await
+        .unwrap();
+    assert_eq!(settled_a, vec![att_a]);
+    let payload_a = read_terminal_transition_payload(&op_a, att_a);
+    assert_eq!(payload_a["verdict"], "proven_ambiguous");
+    assert_eq!(
+        payload_a["terminal_charge"]["token_usage"]["cost"]["quality"],
+        "unavailable"
+    );
+
+    // Leg B: worker-reported Failed outcome past G -> KEPT as reported
+    // (`performed_but_failed`), NEVER degraded to `proven_ambiguous`, while
+    // charge is forced `unavailable` (`LeaseOrder.tla::PastGKeepsReportedOutcome`).
+    let dir_b = tempfile::tempdir().unwrap();
+    let op_b = dir_b.path().join("operational.db");
+    let led_b = dir_b.path().join("ledger.db");
+    let (db_b, ledger_b, _exec_b, att_b) = setup_dispatched_attempt(&op_b, &led_b);
+    let settler_b = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db_b),
+        calls: Arc::new(AtomicUsize::new(0)),
+        outcome: GatewaySliceCloseOutcome::TimedOutUnclosed {
+            slice_id: format!("slice-{att_b}"),
+            reason: "grace G elapsed".into(),
+        },
+        marks_to_adopt: Vec::new(),
+    });
+    let hb_b = Arc::new(HeartbeatMonitor::new(
         Duration::from_secs(1),
         Duration::from_secs(5),
     ));
-    let dispatcher = Dispatcher::new(supervisor, heartbeat, ledger)
-        .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db)))
-        .with_gateway_slice_settler(settler);
+    let dispatcher_b = Arc::new(
+        Dispatcher::new(
+            Arc::new(WorkerPoolSupervisor::new()),
+            Arc::clone(&hb_b),
+            ledger_b,
+        )
+        .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db_b)))
+        .with_gateway_slice_settler(settler_b),
+    );
+    let lease_epoch = db_b
+        .recovered_attempt(att_b)
+        .unwrap()
+        .unwrap()
+        .row
+        .lease_epoch;
+    let (main_t, _worker_t) = InProcessTransport::pair(16);
+    let reactor = ResultReactor::new(
+        SmolStr::new("worker-remote-1"),
+        Arc::new(main_t),
+        dispatcher_b,
+        hb_b,
+    );
+    reactor
+        .handle_message_async_for_test(WorkerMessage::Failed {
+            assignment_id: att_b,
+            reason: "stage exited non-zero".into(),
+            verdict: DeliveryFailureProvenance::PerformedButFailed,
+            usage: Some(StageUsage::metered(
+                &TokenUsage {
+                    input: 500,
+                    output: 50,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                MeteredCost::Authoritative { micro_usd: 1_000 },
+                0,
+            )),
+            provider_failure: None,
+            fence: AttemptFence::commanding(lease_epoch, SmolStr::new("worker-remote-1")),
+        })
+        .await
+        .unwrap();
 
-    let settled = dispatcher.settle_capsule_attempts_after_restart().unwrap();
+    let payload_b = read_terminal_transition_payload(&op_b, att_b);
+    assert_eq!(
+        payload_b["verdict"], "performed_but_failed",
+        "past G must preserve the worker's reported outcome"
+    );
+    assert_eq!(
+        payload_b["terminal_charge"]["token_usage"]["cost"]["quality"], "unavailable",
+        "past G must force an unknown charge even when worker reported usage"
+    );
+}
+
+#[tokio::test]
+async fn lost_slice_attempt_fenced_settles_ambiguous_with_unknown_charge_and_late_clean_close_unfreezes_scope()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let op_path = dir.path().join("operational.db");
+    let ledger_path = dir.path().join("ledger.db");
+    let (db, ledger, exec_id, attempt_id) = setup_dispatched_attempt(&op_path, &ledger_path);
+
+    let slice_id = format!("slice-{attempt_id}");
+    let scope_id = format!("exec:{exec_id}");
+    let escrowed = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: slice_id.clone(),
+            execution_id: exec_id,
+            attempt_id,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![GatewayScopeSpec {
+                scope_id: scope_id.clone(),
+                token_limit: Some(10_000),
+                cost_limit_micros: None,
+            }],
+            desired_chunk_tokens: 4_000,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(escrowed, EscrowSliceOutcome::Escrowed(_)));
+    db.confirm_gateway_slice_open(&slice_id, 3).unwrap();
+
+    // Mark unclosed past G -> freezes scope and holds escrow.
+    db.mark_gateway_slice_unclosed(&slice_id, "grace_g_elapsed")
+        .unwrap();
+    let scopes = db.gateway_budget_scopes_for_execution(exec_id).unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert!(scopes[0].frozen_reason.is_some());
+    assert_eq!(scopes[0].tokens_escrowed, 4_000);
+
+    // Late clean SliceClosed arrives with 1_000 tokens spent and NO unknown marks:
+    // returns 3_000 unspent tokens to scope and unfreezes scope (`SliceBudget.tla::FrozenView`).
+    let commit = db
+        .complete_gateway_slice_close(
+            attempt_id,
+            &slice_id,
+            3,
+            &[NewAdoptedGatewayMark {
+                gateway_generation: 3,
+                mark_seq: 1,
+                slice_id: slice_id.clone(),
+                model: "claude-sonnet-4-6".into(),
+                protocol: "anthropic_messages".into(),
+                opened_at_ms: 1_700_000_010_000,
+                closed_at_ms: Some(1_700_000_010_500),
+                terminal: AdoptedMarkTerminal::Completed {
+                    input_tokens: 800,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_micros: Some(2_000),
+                    delivered: true,
+                },
+            }],
+            1_000,
+            2_000,
+            false,
+        )
+        .unwrap();
+    assert!(commit.was_late_unclosed_close);
+    assert!(commit.escrow_returned);
+    let scopes_after = db.gateway_budget_scopes_for_execution(exec_id).unwrap();
+    assert_eq!(scopes_after[0].tokens_escrowed, 0);
+    assert_eq!(scopes_after[0].tokens_spent, 1_000);
+    assert!(
+        scopes_after[0].frozen_reason.is_none(),
+        "clean late close with zero unknown/unclosed/lost siblings unfreezes scope"
+    );
+    assert_eq!(
+        db.gateway_slice_by_id(&slice_id).unwrap().unwrap().status,
+        GatewaySliceStatus::Closed
+    );
+
+    // Verify Lost outcome settles unreported attempt as ProvenAmbiguous + Unavailable.
+    let settler = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db),
+        calls: Arc::new(AtomicUsize::new(0)),
+        outcome: GatewaySliceCloseOutcome::Lost {
+            slice_id,
+            reason: "gateway returned AttemptFenced".into(),
+        },
+        marks_to_adopt: Vec::new(),
+    });
+    let dispatcher = Dispatcher::new(
+        Arc::new(WorkerPoolSupervisor::new()),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+        ledger,
+    )
+    .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db)))
+    .with_gateway_slice_settler(settler);
+    let settled = dispatcher
+        .settle_capsule_attempts_after_restart_async()
+        .await
+        .unwrap();
     assert_eq!(settled, vec![attempt_id]);
-
-    // Wait briefly for the spawned slice-close & mark-adoption task to commit.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let ro = Connection::open_with_flags(&op_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let count: i64 = ro
-            .query_row(
-                "SELECT COUNT(*) FROM adopted_gateway_marks WHERE attempt_id = ?1",
-                [attempt_id.to_bytes().as_slice()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if count == 2 {
-            let (in_sum, out_sum): (i64, i64) = ro
-                .query_row(
-                    "SELECT SUM(COALESCE(input_tokens, 0)), SUM(COALESCE(output_tokens, 0)) \
-                     FROM adopted_gateway_marks WHERE attempt_id = ?1",
-                    [attempt_id.to_bytes().as_slice()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(in_sum, 4_200);
-            assert_eq!(out_sum, 310);
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for adopted_gateway_marks commit (count={count}, calls={})",
-            calls.load(Ordering::SeqCst)
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let payload = read_terminal_transition_payload(&op_path, attempt_id);
+    assert_eq!(payload["verdict"], "proven_ambiguous");
+    assert_eq!(
+        payload["terminal_charge"]["token_usage"]["cost"]["quality"],
+        "unavailable"
+    );
 }

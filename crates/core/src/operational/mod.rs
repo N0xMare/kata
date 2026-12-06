@@ -142,7 +142,7 @@ pub(crate) use capsule_result::refuse_absent_or_mismeasured_member;
 pub use capsule_result::{
     AcceptedCapsuleOutcome, AdoptedDelta, AdoptedResult, CapsuleResultAdoption, CapsuleReuse,
     CapsuleReuseAdopted, CapsuleReuseMiss, CapsuleReuseVerdict, WorkDeltaDisposition,
-    capsule_result_output,
+    capsule_result_output, capsule_result_output_with_usage_override,
 };
 pub use capsules::{CapsuleDeclaration, CapsuleRow};
 pub use chain::{

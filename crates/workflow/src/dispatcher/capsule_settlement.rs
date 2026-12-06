@@ -99,7 +99,7 @@ use kata_types::error::{KataError, KataResult};
 use tracing::{info, warn};
 use ulid::Ulid;
 
-use super::Dispatcher;
+use super::{Dispatcher, GatewaySliceCloseOutcome};
 
 /// The slack past a capsule's own `wall_time_ms`, measured from its folded start, before
 /// the main settles it — `kata_types::capsule_timing::CAPSULE_WALL_TIME_GRACE_MS`.
@@ -233,7 +233,10 @@ impl Dispatcher {
         cause: &str,
         on_worker: Option<&str>,
     ) -> KataResult<bool> {
-        let Some(settled) = self.settle_capsule_attempt(
+        let gateway_outcome = self
+            .close_gateway_slice_before_settlement(attempt_id, false, cause)
+            .await;
+        let Some(settled) = self.settle_capsule_attempt_with_gateway(
             attempt_id,
             cause,
             on_worker,
@@ -241,6 +244,7 @@ impl Dispatcher {
             SettlementReport::Unreported,
             SettlementPremise::Live,
             SettledAs::FailedUnlessStopped,
+            Some(&gateway_outcome),
         )?
         else {
             return Ok(false);
@@ -264,7 +268,10 @@ impl Dispatcher {
         cause: &str,
         overdue: kata_core::operational::StartOverdue<'_>,
     ) -> KataResult<bool> {
-        let Some(settled) = self.settle_capsule_attempt(
+        let gateway_outcome = self
+            .close_gateway_slice_before_settlement(attempt_id, false, cause)
+            .await;
+        let Some(settled) = self.settle_capsule_attempt_with_gateway(
             attempt_id,
             cause,
             Some(overdue.worker),
@@ -272,6 +279,7 @@ impl Dispatcher {
             SettlementReport::Unreported,
             SettlementPremise::StartOverdue(overdue),
             SettledAs::FailedUnlessStopped,
+            Some(&gateway_outcome),
         )?
         else {
             return Ok(false);
@@ -305,6 +313,26 @@ impl Dispatcher {
         premise: SettlementPremise<'_>,
         settled_as: SettledAs,
     ) -> KataResult<Option<Settled>> {
+        self.settle_capsule_attempt_with_gateway(
+            attempt_id, cause, on_worker, verdict, report, premise, settled_as, None,
+        )
+    }
+
+    /// Same as [`Self::settle_capsule_attempt`], folding an authoritative
+    /// pre-settlement [`GatewaySliceCloseOutcome`] into the recorded verdict
+    /// and `terminal_charge` (ADR 0003 §5, `SliceBudget.tla`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_capsule_attempt_with_gateway(
+        &self,
+        attempt_id: Ulid,
+        cause: &str,
+        on_worker: Option<&str>,
+        base_verdict: SettlementVerdict,
+        report: SettlementReport<'_>,
+        premise: SettlementPremise<'_>,
+        settled_as: SettledAs,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
+    ) -> KataResult<Option<Settled>> {
         let face = self.execution_lifecycle();
         let Some(recovered) = face.db().recovered_attempt(attempt_id)? else {
             return Ok(None);
@@ -328,7 +356,15 @@ impl Dispatcher {
             AttemptArm::Capsule(occurrence) => occurrence,
             AttemptArm::Main(_) => return Ok(None),
         };
-        let charge = self.settlement_charge(occurrence, verdict, report);
+        let node_reported_outcome = matches!(report, SettlementReport::Completion(_));
+        let base_charge = self.settlement_charge(occurrence, base_verdict, report);
+        let (verdict, charge) = self.resolve_gateway_settlement(
+            occurrence,
+            base_verdict,
+            base_charge,
+            gateway_outcome,
+            node_reported_outcome,
+        );
         let stops = self.stops_standing_against_attempt(recovered.row.execution_id, attempt_id)?;
         let verdict_clause = verdict.clause();
         let (state, reason) = match (settled_as, stops.first()) {
@@ -374,6 +410,92 @@ impl Dispatcher {
             lease_epoch: recovered.row.lease_epoch,
             worker_id: recovered.row.worker_id.clone(),
         }))
+    }
+
+    /// Resolve the authoritative `(SettlementVerdict, TerminalCharge)` from a
+    /// pre-settlement [`GatewaySliceCloseOutcome`], upholding every ADR 0003 §5
+    /// and `SliceBudget.tla` invariant:
+    /// * `NotPerformedIsSound`: unreported attempt with 0 delivered marks ->
+    ///   `ProvenNotPerformed`.
+    /// * `ChargeNeverZeroForUnknown`: `has_unknown_usage == true` NEVER records
+    ///   `StageUsage::unbilled()`, even when verdict is `ProvenNotPerformed`.
+    /// * `PastGAmbiguousOnlyUnreported` / `PastGKeepsReportedOutcome`: past `G`
+    ///   or `lost` keeps a reported outcome at unknown charge, and settles an
+    ///   unreported attempt `ProvenAmbiguous` at unknown charge.
+    pub(crate) fn resolve_gateway_settlement(
+        &self,
+        occurrence: kata_types::execution_contract::OccurrenceId,
+        base_verdict: SettlementVerdict,
+        base_charge: kata_types::metering::TerminalCharge,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
+        node_reported_outcome: bool,
+    ) -> (SettlementVerdict, kata_types::metering::TerminalCharge) {
+        use kata_gateway_contract::SliceEffectVerdict;
+        use kata_types::metering::{MeteringQuality, TerminalCharge};
+
+        match gateway_outcome {
+            None | Some(GatewaySliceCloseOutcome::NotGatewayAttempt) => (base_verdict, base_charge),
+            Some(GatewaySliceCloseOutcome::Closed {
+                verdict,
+                has_unknown_usage,
+                gateway_usage,
+                ..
+            }) => {
+                let effective_verdict = if node_reported_outcome {
+                    base_verdict
+                } else {
+                    match verdict {
+                        SliceEffectVerdict::ProvenNotPerformed => {
+                            SettlementVerdict::ProvenNotPerformed
+                        }
+                        SliceEffectVerdict::ProvenAmbiguous
+                        | SliceEffectVerdict::OutcomeReported => SettlementVerdict::ProvenAmbiguous,
+                    }
+                };
+                let effective_usage = if *has_unknown_usage
+                    && gateway_usage.cost.quality() != MeteringQuality::Unavailable
+                {
+                    self.unmetered_gateway_usage_for_occurrence(occurrence)
+                } else {
+                    gateway_usage.clone()
+                };
+                (effective_verdict, TerminalCharge::of_usage(effective_usage))
+            }
+            Some(
+                GatewaySliceCloseOutcome::TimedOutUnclosed { .. }
+                | GatewaySliceCloseOutcome::Lost { .. },
+            ) => {
+                let effective_verdict = if node_reported_outcome {
+                    base_verdict
+                } else {
+                    SettlementVerdict::ProvenAmbiguous
+                };
+                let unmetered = self.unmetered_gateway_usage_for_occurrence(occurrence);
+                (effective_verdict, TerminalCharge::of_usage(unmetered))
+            }
+        }
+    }
+
+    /// Return a guaranteed-`Unavailable` [`StageUsage`] naming the capsule's
+    /// `(adapter, model)` for unknown / past-`G` / lost gateway charges.
+    pub(crate) fn unmetered_gateway_usage_for_occurrence(
+        &self,
+        occurrence: kata_types::execution_contract::OccurrenceId,
+    ) -> kata_types::metering::StageUsage {
+        use kata_types::metering::{MeteringQuality, StageUsage};
+        let usage = match self
+            .execution_lifecycle()
+            .db()
+            .authorized_capsule(occurrence)
+        {
+            Ok(capsule) => kata_types::metering::unreported_capsule_usage(capsule.process()),
+            Err(_) => StageUsage::unmetered("", ""),
+        };
+        if usage.cost.quality() == MeteringQuality::Unavailable {
+            usage
+        } else {
+            StageUsage::unmetered("", "")
+        }
     }
 
     /// The `terminal_charge` a settled capsule attempt records — see the module's
@@ -467,9 +589,10 @@ impl Dispatcher {
         attempt_id: Ulid,
         refusal: &str,
         agent: Option<&kata_types::agent::AgentTurnReport>,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
     ) -> KataResult<bool> {
         Ok(self
-            .settle_capsule_attempt(
+            .settle_capsule_attempt_with_gateway(
                 attempt_id,
                 &format!("the main refused the capsule's reported result: {refusal}"),
                 None,
@@ -477,6 +600,7 @@ impl Dispatcher {
                 SettlementReport::Completion(agent),
                 SettlementPremise::Live,
                 SettledAs::FailedUnlessStopped,
+                gateway_outcome,
             )?
             .is_some())
     }
@@ -528,6 +652,7 @@ impl Dispatcher {
     /// occurrence was authorized under, a stage the program does not hold,
     /// an occurrence with no row — which is not a verdict on the completion, so nothing is
     /// recorded and the attempt stays live; and the recording door's own refusals.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn judge_capsule_completion(
         &self,
         recovered: &kata_core::operational::RecoveredAttempt,
@@ -536,6 +661,7 @@ impl Dispatcher {
         stderr: &kata_types::execution_contract::ArtifactRef,
         capture_exceeded: bool,
         agent: Option<&kata_types::agent::AgentTurnReport>,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
     ) -> KataResult<bool> {
         let policy = self.capsule_stage_exit_policy(recovered, occurrence)?;
         // The judgement's stderr is a bounded TAIL read off the artifact the frame
@@ -553,7 +679,7 @@ impl Dispatcher {
         ) else {
             return Ok(false);
         };
-        self.settle_capsule_attempt(
+        self.settle_capsule_attempt_with_gateway(
             recovered.row.attempt_id,
             &format!("the capsule's process exited and failed its stage: {failure}"),
             None,
@@ -561,6 +687,7 @@ impl Dispatcher {
             SettlementReport::Completion(agent),
             SettlementPremise::Live,
             SettledAs::FailedUnlessStopped,
+            gateway_outcome,
         )?;
         Ok(true)
     }
@@ -792,6 +919,17 @@ impl Dispatcher {
         work_delta: Option<&kata_types::execution_contract::ArtifactRef>,
         agent: Option<&kata_types::agent::AgentTurnReport>,
     ) -> KataResult<bool> {
+        self.judge_work_delta_scope_with_gateway(recovered, occurrence, work_delta, agent, None)
+    }
+
+    pub(crate) fn judge_work_delta_scope_with_gateway(
+        &self,
+        recovered: &kata_core::operational::RecoveredAttempt,
+        occurrence: kata_types::execution_contract::OccurrenceId,
+        work_delta: Option<&kata_types::execution_contract::ArtifactRef>,
+        agent: Option<&kata_types::agent::AgentTurnReport>,
+        gateway_outcome: Option<&GatewaySliceCloseOutcome>,
+    ) -> KataResult<bool> {
         let Some(reference) = work_delta else {
             // No delta reported: adoption refuses a missing delta on a mapped
             // capsule itself; there is nothing here to judge.
@@ -816,7 +954,7 @@ impl Dispatcher {
         {
             let component = change.path.reserved_vcs_component().unwrap_or("<unknown>");
             return Ok(self
-                .settle_capsule_attempt(
+                .settle_capsule_attempt_with_gateway(
                     recovered.row.attempt_id,
                     &format!(
                         "the capsule's /work delta writes `{path}` whose component `{component}` \
@@ -830,6 +968,7 @@ impl Dispatcher {
                     SettlementReport::Completion(agent),
                     SettlementPremise::Live,
                     SettledAs::FailedUnlessStopped,
+                    gateway_outcome,
                 )?
                 .is_some());
         }
@@ -862,7 +1001,7 @@ impl Dispatcher {
                 // settle, and the caller falls through to adoption, whose own
                 // arbitration reads the recorded outcome.
                 return Ok(self
-                    .settle_capsule_attempt(
+                    .settle_capsule_attempt_with_gateway(
                         recovered.row.attempt_id,
                         &format!(
                             "the capsule's /work delta writes `{path}` declaring a checkout \
@@ -875,6 +1014,7 @@ impl Dispatcher {
                         SettlementReport::Completion(agent),
                         SettlementPremise::Live,
                         SettledAs::FailedUnlessStopped,
+                        gateway_outcome,
                     )?
                     .is_some());
             }
@@ -922,7 +1062,7 @@ impl Dispatcher {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Ok(self
-                .settle_capsule_attempt(
+                .settle_capsule_attempt_with_gateway(
                     recovered.row.attempt_id,
                     &format!(
                         "the capsule's /work delta writes under a `workspace = \"ro\"` sandbox, \
@@ -935,6 +1075,7 @@ impl Dispatcher {
                     SettlementReport::Completion(agent),
                     SettlementPremise::Live,
                     SettledAs::FailedUnlessStopped,
+                    gateway_outcome,
                 )?
                 .is_some());
         }
@@ -956,7 +1097,7 @@ impl Dispatcher {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Ok(self
-                .settle_capsule_attempt(
+                .settle_capsule_attempt_with_gateway(
                     recovered.row.attempt_id,
                     &format!(
                         "the capsule's /work delta wrote outside the stage's declared \
@@ -969,6 +1110,7 @@ impl Dispatcher {
                     SettlementReport::Completion(agent),
                     SettlementPremise::Live,
                     SettledAs::FailedUnlessStopped,
+                    gateway_outcome,
                 )?
                 .is_some());
         }
@@ -1037,6 +1179,178 @@ impl Dispatcher {
     ///
     /// Only an unreadable attempt registry; a per-attempt failure is logged and the pass
     /// continues, so one bad row cannot hold every other execution's recovery.
+    /// Async counterpart to [`Self::settle_capsule_attempts_after_restart`]
+    /// used by `kata-control` boot recovery: closes any Model Gateway slices
+    /// concurrently (bounded by `G`, not `N * G`) before committing retained
+    /// worker failures or main-side restart settlements (ADR 0003 §5).
+    pub async fn settle_capsule_attempts_after_restart_async(&self) -> KataResult<Vec<Ulid>> {
+        let face = self.execution_lifecycle();
+        let live = face.db().live_attempts()?;
+        self.adjudicate_failures_retained_before_restart_async(&live)
+            .await;
+
+        let mut settled = Vec::new();
+        let mut to_settle: Vec<Ulid> = Vec::new();
+        for recovered in live {
+            let attempt_id = recovered.row.attempt_id;
+            match recovered.arm() {
+                Ok(AttemptArm::Capsule(_)) => {}
+                Ok(AttemptArm::Main(_)) => continue,
+                Err(error) => {
+                    warn!(%attempt_id, %error, "capsule restart settlement: cannot classify the attempt");
+                    continue;
+                }
+            }
+            if recovered.row.dispatched_at_ms.is_none() {
+                match self.settle_capsule_claim_if_abandoned(&recovered) {
+                    Ok(true) => settled.push(attempt_id),
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(%attempt_id, %error, "restart settlement of an abandoned capsule claim failed");
+                    }
+                }
+                continue;
+            }
+            if self.defer_remote_attempt_on_restart(
+                recovered.row.worker_id.as_deref(),
+                recovered.row.worker_incarnation,
+            ) {
+                continue;
+            }
+            // Skip attempts that retained-failure adjudication just settled.
+            if face
+                .db()
+                .recovered_attempt(attempt_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.is_terminal())
+            {
+                continue;
+            }
+            to_settle.push(attempt_id);
+        }
+
+        // Close gateway slices concurrently across all attempts being settled
+        // on restart so worst-case wait is `G`, not `N * G`.
+        let mut outcomes: std::collections::HashMap<Ulid, GatewaySliceCloseOutcome> =
+            std::collections::HashMap::new();
+        if self.gateway_slice_settler.is_some() && !to_settle.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for attempt_id in &to_settle {
+                if self.has_gateway_slice_for_attempt(*attempt_id) {
+                    let dispatcher = self.clone();
+                    let id = *attempt_id;
+                    join_set.spawn(async move {
+                        let outcome = dispatcher
+                            .close_gateway_slice_before_settlement(
+                                id,
+                                false,
+                                CAPSULE_MAIN_RESTARTED,
+                            )
+                            .await;
+                        (id, outcome)
+                    });
+                }
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((id, outcome)) = joined {
+                    outcomes.insert(id, outcome);
+                }
+            }
+        }
+
+        for attempt_id in to_settle {
+            let gateway_outcome = outcomes.get(&attempt_id);
+            match self.settle_capsule_attempt_with_gateway(
+                attempt_id,
+                CAPSULE_MAIN_RESTARTED,
+                None,
+                SettlementVerdict::ProvenAmbiguous,
+                SettlementReport::Unreported,
+                SettlementPremise::Live,
+                SettledAs::FailedUnlessStopped,
+                gateway_outcome,
+            ) {
+                Ok(Some(_)) => settled.push(attempt_id),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%attempt_id, %error, "restart settlement of a capsule attempt failed");
+                }
+            }
+        }
+        if !settled.is_empty() {
+            info!(
+                count = settled.len(),
+                "settled capsule attempts left live by the previous main"
+            );
+        }
+        Ok(settled)
+    }
+
+    async fn adjudicate_failures_retained_before_restart_async(
+        &self,
+        live: &[kata_core::operational::RecoveredAttempt],
+    ) {
+        const RETAINED_FAILURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+        let executions: std::collections::BTreeSet<Ulid> = live
+            .iter()
+            .filter(|recovered| {
+                recovered.row.dispatched_at_ms.is_some()
+                    && matches!(recovered.arm(), Ok(AttemptArm::Capsule(_)))
+            })
+            .map(|recovered| recovered.row.execution_id)
+            .collect();
+        let deadline = std::time::Instant::now() + RETAINED_FAILURE_BUDGET;
+        let face = self.execution_lifecycle();
+        let mut inputs = Vec::new();
+        for execution_id in executions {
+            match face.db().buffered_worker_failures(execution_id, deadline) {
+                Ok(batch) => inputs.extend(batch),
+                Err(error) => {
+                    warn!(%execution_id, %error, "restart: the retained worker failures cannot be read; their attempts settle without them");
+                }
+            }
+        }
+        if inputs.is_empty() {
+            return;
+        }
+        let mut outcomes: std::collections::HashMap<Ulid, GatewaySliceCloseOutcome> =
+            std::collections::HashMap::new();
+        if self.gateway_slice_settler.is_some() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for input in &inputs {
+                if self.has_gateway_slice_for_attempt(input.attempt_id) {
+                    let dispatcher = self.clone();
+                    let id = input.attempt_id;
+                    join_set.spawn(async move {
+                        let outcome = dispatcher
+                            .close_gateway_slice_before_settlement(
+                                id,
+                                true,
+                                "retained_worker_failure",
+                            )
+                            .await;
+                        (id, outcome)
+                    });
+                }
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((id, outcome)) = joined {
+                    outcomes.insert(id, outcome);
+                }
+            }
+        }
+        for input in inputs {
+            let gateway_outcome = outcomes.get(&input.attempt_id);
+            if let Err(error) =
+                self.adjudicate_worker_failure_with_gateway_outcome(&input, gateway_outcome)
+            {
+                let attempt_id = input.attempt_id;
+                warn!(%attempt_id, %error, "restart: a retained worker failure was not adjudicated; its attempt settles without it");
+            }
+        }
+    }
+
     pub fn settle_capsule_attempts_after_restart(&self) -> KataResult<Vec<Ulid>> {
         let face = self.execution_lifecycle();
         let live = face.db().live_attempts()?;
@@ -1306,14 +1620,17 @@ impl Dispatcher {
     /// frame whose last byte never reached the socket is a truncated frame, which the
     /// worker's reader refuses and drops the connection on, never decoding it. There is no
     /// other worker transport.
-    pub(crate) fn settle_undelivered_capsule_attempt(
+    pub(crate) async fn settle_undelivered_capsule_attempt(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
         error: &KataError,
     ) {
         let cause = format!("the dispatch frame was not delivered to worker {worker_id}: {error}");
-        if let Err(settle_error) = self.settle_capsule_attempt(
+        let gateway_outcome = self
+            .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+            .await;
+        if let Err(settle_error) = self.settle_capsule_attempt_with_gateway(
             attempt_id,
             &cause,
             None,
@@ -1321,6 +1638,7 @@ impl Dispatcher {
             SettlementReport::Unreported,
             SettlementPremise::Live,
             SettledAs::FailedUnlessStopped,
+            Some(&gateway_outcome),
         ) {
             warn!(%attempt_id, %settle_error, "settling an undelivered capsule attempt failed");
         }
@@ -1337,12 +1655,28 @@ impl Dispatcher {
     /// is within the deadline. A worker running an attempt takes its next frame only when
     /// that attempt ends, so a send queued behind it is backpressure and is not settled
     /// here (`false`).
-    pub(crate) fn settle_stalled_capsule_send(
+    pub(crate) async fn settle_stalled_capsule_send(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
         error: &KataError,
     ) -> bool {
+        // Check whether this worker currently holds a started attempt
+        // (backpressure, NOT a stalled connection) before revoking any gateway
+        // slice so a healthy queued send never has its slice cut early.
+        let worker_holds_started =
+            self.execution_lifecycle()
+                .db()
+                .live_attempts()
+                .is_ok_and(|rows| {
+                    rows.iter().any(|r| {
+                        r.row.worker_id.as_deref() == Some(worker_id)
+                            && r.row.started_at_ms.is_some()
+                    })
+                });
+        if worker_holds_started {
+            return false;
+        }
         let deadline_ms = i64::try_from(self.send_timeout.as_millis()).unwrap_or(i64::MAX);
         let overdue = kata_core::operational::StartOverdue {
             worker: worker_id,
@@ -1357,18 +1691,20 @@ impl Dispatcher {
             error,
             SettlementPremise::StartOverdue(overdue),
         )
+        .await
     }
 
     /// SETTLE a capsule attempt whose dispatch send task did not run to an answer, so part
     /// of the frame may have been written — PROVEN AMBIGUOUS, then a fenced stop. Called
     /// from the delivery door.
-    pub(crate) fn settle_unconfirmed_capsule_send(
+    pub(crate) async fn settle_unconfirmed_capsule_send(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
         error: &KataError,
     ) {
-        self.settle_unconfirmed_send_under(attempt_id, worker_id, error, SettlementPremise::Live);
+        self.settle_unconfirmed_send_under(attempt_id, worker_id, error, SettlementPremise::Live)
+            .await;
     }
 
     /// The SEND-DEADLINE leg's recording: the write runs in its own task and is NOT
@@ -1376,7 +1712,7 @@ impl Dispatcher {
     /// main cannot see whether the container will run, which is the ambiguous verdict,
     /// never PROVEN NOT PERFORMED. The stop is sent from a task of its own: on a connection
     /// that is not draining it queues behind the parked write.
-    fn settle_unconfirmed_send_under(
+    async fn settle_unconfirmed_send_under(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
@@ -1386,7 +1722,10 @@ impl Dispatcher {
         let cause = format!(
             "the dispatch frame was not confirmed delivered to worker {worker_id}: {error}"
         );
-        match self.settle_capsule_attempt(
+        let gateway_outcome = self
+            .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+            .await;
+        match self.settle_capsule_attempt_with_gateway(
             attempt_id,
             &cause,
             Some(worker_id),
@@ -1394,6 +1733,7 @@ impl Dispatcher {
             SettlementReport::Unreported,
             premise,
             SettledAs::FailedUnlessStopped,
+            Some(&gateway_outcome),
         ) {
             Ok(Some(settled)) => {
                 let dispatcher = self.clone();

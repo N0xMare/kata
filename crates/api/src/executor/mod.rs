@@ -1488,6 +1488,50 @@ impl WorkflowExecutor {
         Ok(plan)
     }
 
+    /// Async counterpart to [`Self::recover_in_flight_runs`] used by
+    /// `kata-control` boot: closes Model Gateway slices concurrently up to `G`
+    /// before committing restart capsule settlements (ADR 0003 §5).
+    pub async fn recover_in_flight_runs_async(
+        &self,
+        guard: StartupRecoveryGuard,
+    ) -> Result<ExecutionRecoveryPlan, ExecutorError> {
+        if !self.dispatcher.startup_recovery_is_authorized_by(&guard) {
+            return Err(ExecutorError::DurabilityFailed(
+                "durable execution recovery requires the dispatcher-bound closed-before-ready startup guard"
+                    .to_string(),
+            ));
+        }
+        self.prepare_in_flight_recovery_pre_capsule()?;
+        self.dispatcher
+            .settle_capsule_attempts_after_restart_async()
+            .await
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!(
+                    "settle capsule attempts the previous main left live: {error}"
+                ))
+            })?;
+        let mut plan = self.prepare_in_flight_recovery_post_capsule()?;
+        plan.startup_guard = Some(guard);
+        Ok(plan)
+    }
+
+    fn prepare_in_flight_recovery_pre_capsule(&self) -> Result<(), ExecutorError> {
+        self.execution_lifecycle
+            .db()
+            .require_imports_reconciled()
+            .map_err(|error| ExecutorError::DurabilityFailed(error.to_string()))?;
+        self.refuse_on_nucleus_integrity_mismatch()?;
+        self.dispatcher
+            .settle_abandoned_invocations()
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!(
+                    "settle subworkflow invocations the previous main's closeouts abandoned: \
+                     {error}"
+                ))
+            })?;
+        Ok(())
+    }
+
     /// Reconcile every non-terminal lifecycle before installed-main readiness.
     ///
     /// Recovery is deliberately split into three barriers:
@@ -1503,13 +1547,23 @@ impl WorkflowExecutor {
     /// `Terminalizing` completes its already-decided outcome and is never
     /// re-executed. An `Admitting`, `Running` or `Terminalizing` lifecycle with
     /// no immutable invocation envelope is refused, never resumed.
-    #[allow(clippy::too_many_lines)]
     #[tracing::instrument(name = "workflow.recover_in_flight_runs", skip_all)]
     fn prepare_in_flight_recovery(&self) -> Result<ExecutionRecoveryPlan, ExecutorError> {
-        self.execution_lifecycle
-            .db()
-            .require_imports_reconciled()
-            .map_err(|error| ExecutorError::DurabilityFailed(error.to_string()))?;
+        self.prepare_in_flight_recovery_pre_capsule()?;
+        self.dispatcher
+            .settle_capsule_attempts_after_restart()
+            .map_err(|error| {
+                ExecutorError::DurabilityFailed(format!(
+                    "settle capsule attempts the previous main left live: {error}"
+                ))
+            })?;
+        self.prepare_in_flight_recovery_post_capsule()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_in_flight_recovery_post_capsule(
+        &self,
+    ) -> Result<ExecutionRecoveryPlan, ExecutorError> {
         enum ValidatedRecoveryAction {
             Resume {
                 runner: Box<WorkflowRunner>,
@@ -1529,47 +1583,6 @@ impl WorkflowExecutor {
             action: ValidatedRecoveryAction,
         }
 
-        // The integrity check runs FIRST and on its OWN candidate set — never on
-        // the recoverable set below, which is selected by the very column the
-        // check compares. It runs on every boot, including the steady-state boot
-        // where `candidates` is empty.
-        self.refuse_on_nucleus_integrity_mismatch()?;
-        // FIRST, every subworkflow `Invoke` a `terminalizing` parent still has
-        // parked: a main that died between latching the parent's outcome and publishing it
-        // left the wait parked, and the closeout witness below refuses the parent for it;
-        // unsettled, that refusal would fail the whole batch on every boot, so the child
-        // would never resume and nothing would end the wait. Each is settled `cancelled` with its
-        // child's cancel LATCHED in the same commit, down the whole tree, so the child is
-        // closed out below as a `terminalizing` execution instead of resumed. First, so
-        // the two legs after it settle a latched child's capsule claims and parked waits.
-        self.dispatcher
-            .settle_abandoned_invocations()
-            .map_err(|error| {
-                ExecutorError::DurabilityFailed(format!(
-                    "settle subworkflow invocations the previous main's closeouts abandoned: \
-                     {error}"
-                ))
-            })?;
-        // Settle every dispatched capsule attempt the previous main
-        // left live. No other leg reaches one after a restart (the previous main's
-        // reactors died with it, so no worker-death leg runs for its workers' attempts;
-        // the runner's resume population excludes capsule rows and re-submits a second
-        // generation), and the closeout witness reads every
-        // attempt — so an unsettled one would hold its execution in `terminalizing` forever.
-        //
-        // HERE, before the candidate census and its early return, and not in barrier 2:
-        // the attempt table is its own population. An attempt whose execution is not a
-        // resume candidate (a lifecycle already terminal) is still one the previous main
-        // left live, and a boot with nothing to resume must still settle it. Before the
-        // runners resume, so their replay reads the settled plane; the settlement is
-        // idempotent, so a batch that barrier 1 then refuses leaves nothing half-done.
-        self.dispatcher
-            .settle_capsule_attempts_after_restart()
-            .map_err(|error| {
-                ExecutorError::DurabilityFailed(format!(
-                    "settle capsule attempts the previous main left live: {error}"
-                ))
-            })?;
         // The same for a MAIN-RESOLVED wait whose execution latched
         // its outcome before the previous main died: the repair below reads the closeout
         // witness first, which refuses a non-terminal attempt, and the deadline tick that

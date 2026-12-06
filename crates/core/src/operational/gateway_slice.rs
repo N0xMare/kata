@@ -1154,6 +1154,34 @@ impl OperationalDb {
                 KataError::Storage(format!("mark gateway_slices {slice_id} closed: {err}"))
             })?;
 
+            // Exact `SliceBudget.tla::FrozenView` parity: if a slice that went
+            // `unclosed` past `G` later delivers a clean `SliceClosed` with NO
+            // unknown marks, clear `frozen_reason` on any enclosing scope that
+            // has no remaining `unclosed`/`lost`/unknown-usage slice.
+            if was_late_unclosed_close && !effective_unknown {
+                tx.execute(
+                    "UPDATE gateway_budget_scopes
+                        SET frozen_reason = NULL,
+                            frozen_at_ms = NULL
+                      WHERE execution_id = ?1
+                        AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?2)
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM gateway_slices gs
+                              JOIN gateway_slice_scopes j ON j.slice_id = gs.slice_id
+                             WHERE j.execution_id = gateway_budget_scopes.execution_id
+                               AND j.scope_id = gateway_budget_scopes.scope_id
+                               AND (gs.status IN ('unclosed', 'lost') OR gs.has_unknown_usage <> 0)
+                        )",
+                    params![exec_bytes.as_slice(), slice_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "unfreeze scopes on clean late close of {slice_id}: {err}"
+                    ))
+                })?;
+            }
+
             let returned_tokens = slice
                 .grant_tokens
                 .is_some_and(|g| !effective_unknown && g > total_tokens_used);

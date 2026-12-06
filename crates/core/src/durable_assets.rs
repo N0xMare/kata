@@ -1711,10 +1711,16 @@ mod tests {
     ///   `capsule_reuse_v1`, is a hint over the operational plane's accepted
     ///   occurrences that a re-execution re-records and that no reader trusts
     ///   without re-verifying it.
+    /// - `kata_types::identity_dir::IDENTITY_FORMAT_VERSION` — the identity
+    ///   directory's format stamp (`IDENTITY_FORMAT = 1`) is a static constant
+    ///   written on creation of an empty identity directory and verified on
+    ///   every open; an offline restore reconstructs it alongside the restored
+    ///   `admission.db` (ADR 0003 §2).
     const RATIFIED_RECONSTRUCTION_PROCESSES: &[&str] = &[
         "the next clean shutdown",
         "re-running the interrupted restore from its artifact",
         "re-execution of the cached stage",
+        "kata_types::identity_dir::IDENTITY_FORMAT_VERSION",
     ];
 
     /// No asset may be called rebuildable while nothing can rebuild it — the

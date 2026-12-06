@@ -584,6 +584,8 @@ fn durable_failure_transition(
         resolution: WorkerFailureResolution::Failed {
             reason: "the checked program's terminal policy".into(),
         },
+        verdict_override: None,
+        terminal_charge_override: None,
     };
     assert_eq!(
         db.buffer_worker_failure(&input)

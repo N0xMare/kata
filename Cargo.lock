@@ -4296,6 +4296,7 @@ dependencies = [
  "kata-core",
  "kata-effects-contract",
  "kata-eval-child",
+ "kata-gateway-contract",
  "kata-program",
  "kata-test-seeded",
  "kata-test-utils",

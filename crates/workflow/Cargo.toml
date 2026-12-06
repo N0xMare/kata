@@ -45,6 +45,7 @@ kata-program.workspace = true
 kata-eval-child.workspace = true
 kata-core = { path = "../core" }
 kata-effects-contract.workspace = true
+kata-gateway-contract.workspace = true
 kata-vcs = { path = "../vcs", optional = true }
 kata-transport = { path = "../transport" }
 tokio.workspace = true

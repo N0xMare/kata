@@ -72,6 +72,8 @@ pub(in crate::operational) fn fixture_with_db(
         resolution: WorkerFailureResolution::Failed {
             reason: "policy failure".into(),
         },
+        verdict_override: None,
+        terminal_charge_override: None,
     };
     (db, input, plan)
 }

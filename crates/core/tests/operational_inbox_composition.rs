@@ -141,6 +141,8 @@ fn plan(db: &OperationalDb, attempt_id: Ulid) -> WorkerFailurePlan {
             reason: "the worker reported a failure".to_string(),
         },
         expected_standing_stop: false,
+        verdict_override: None,
+        terminal_charge_override: None,
     }
 }
 

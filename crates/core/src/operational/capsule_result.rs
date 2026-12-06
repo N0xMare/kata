@@ -2686,29 +2686,61 @@ pub fn capsule_result_output(
     capture_exceeded: bool,
     executor_term: Option<&kata_types::primitives::ContentHash>,
 ) -> serde_json::Value {
+    capsule_result_output_with_usage_override(
+        adopted,
+        result,
+        exit_code,
+        stdout,
+        stderr,
+        capture_exceeded,
+        executor_term,
+        None,
+    )
+}
+
+/// Same as [`capsule_result_output`], allowing `kata-control` to stamp the
+/// authoritative wire-measured [`kata_types::metering::StageUsage`] (or
+/// `Unavailable` past `G` / on unknown mark) from a closed Model Gateway slice
+/// instead of the node's unverified harness-reported usage (ADR 0003 §5).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn capsule_result_output_with_usage_override(
+    adopted: &AdoptedResult,
+    result: &ArtifactRef,
+    exit_code: Option<i32>,
+    stdout: &ArtifactRef,
+    stderr: &ArtifactRef,
+    capture_exceeded: bool,
+    executor_term: Option<&kata_types::primitives::ContentHash>,
+    gateway_usage_override: Option<&kata_types::metering::StageUsage>,
+) -> serde_json::Value {
     // THE AGENT TURN's accounting — `Some` exactly when the capsule was a
     // `CapsuleProcess::Agent` turn. The stage envelope's `content` is then the
     // RESPONSE's own verified bytes (not the vendor's protocol stream, which
-    // is never a stage's content) and `token_usage` is the metered
-    // [`kata_types::metering::StageUsage`] the worker reported — or the
-    // `Unavailable` shape naming the adapter and model when the vendor
-    // reported nothing parseable, because an unmeasured turn is never a free
-    // one.
+    // is never a stage's content) and `token_usage` is the authoritative
+    // gateway-metered [`kata_types::metering::StageUsage`] when a gateway slice
+    // backed this turn, else the usage the worker reported — or the
+    // `Unavailable` shape naming the adapter and model when unmeasured, because
+    // an unmeasured turn is never a free one.
     let content = adopted.agent.as_ref().map_or_else(
         || String::from_utf8_lossy(&adopted.stdout).into_owned(),
         |agent| String::from_utf8_lossy(&agent.response).into_owned(),
     );
-    let token_usage = adopted.agent.as_ref().map(|agent| {
-        serde_json::to_value(kata_types::metering::agent_turn_usage(
-            agent.usage.as_ref(),
-            agent.adapter.as_label(),
-            agent
-                .model_reported
-                .as_ref()
-                .map_or("", smol_str::SmolStr::as_str),
-        ))
-        .unwrap_or(serde_json::Value::Null)
-    });
+    let token_usage = if let Some(override_usage) = gateway_usage_override {
+        Some(serde_json::to_value(override_usage).unwrap_or(serde_json::Value::Null))
+    } else {
+        adopted.agent.as_ref().map(|agent| {
+            serde_json::to_value(kata_types::metering::agent_turn_usage(
+                agent.usage.as_ref(),
+                agent.adapter.as_label(),
+                agent
+                    .model_reported
+                    .as_ref()
+                    .map_or("", smol_str::SmolStr::as_str),
+            ))
+            .unwrap_or(serde_json::Value::Null)
+        })
+    };
     let agent_report = adopted.agent.as_ref().map(|agent| {
         serde_json::json!({
             "adapter": agent.adapter.as_label(),

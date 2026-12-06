@@ -195,26 +195,84 @@ pub struct Dispatcher {
     remote_lease_hold: Option<Arc<remote_lease::RemoteLeaseHold>>,
 }
 
-/// Authoritative Model Gateway slice closer invoked when a capsule attempt
-/// reaches terminal settlement (ADR 0002, ADR 0003 §5).
+/// Authoritative pre-settlement result returned by
+/// [`GatewaySliceSettler::close_before_settlement`] (ADR 0002, ADR 0003 §5,
+/// `SliceBudget.tla`).
+#[derive(Clone, Debug)]
+pub enum GatewaySliceCloseOutcome {
+    /// No durable gateway slice exists for this attempt (shell stage or
+    /// local-credential worker).
+    NotGatewayAttempt,
+    /// Gateway answered `SliceClosed` within `G`; marks are durably adopted in
+    /// `operational.db` and enclosing scope escrow has been reconciled.
+    Closed {
+        /// Authoritative effect verdict computed via
+        /// [`kata_gateway_contract::evaluate_slice_effect_verdict`].
+        verdict: kata_gateway_contract::SliceEffectVerdict,
+        /// `true` if any mark in the closed slice ended `Unknown` (charge is
+        /// NEVER zero, upholding `SliceBudget.tla::ChargeNeverZeroForUnknown`).
+        has_unknown_usage: bool,
+        /// Authoritative wire-measured usage (or `StageUsage::unmetered(...)`
+        /// when `has_unknown_usage` is `true`).
+        gateway_usage: kata_types::metering::StageUsage,
+        /// Total adopted marks recorded for this attempt.
+        total_marks: usize,
+    },
+    /// Gateway did not answer `SliceClosed` within `G` (default 60 s). The
+    /// slice is durably `unclosed`, enclosing scopes are frozen, and
+    /// `SliceRevoke` remains owed until the gateway answers.
+    TimedOutUnclosed {
+        /// Slice identifier left `unclosed`.
+        slice_id: String,
+        /// Operator-readable timeout reason.
+        reason: String,
+    },
+    /// Gateway answered `AttemptFenced` (gateway lost its journal / new
+    /// generation). The slice is durably `lost` and enclosing scopes are
+    /// permanently frozen.
+    Lost {
+        /// Slice identifier marked `lost`.
+        slice_id: String,
+        /// Operator-readable refusal reason.
+        reason: String,
+    },
+}
+
+/// Authoritative Model Gateway slice closer invoked **before** a capsule
+/// attempt commits its terminal transition (ADR 0002, ADR 0003 §5,
+/// `SliceBudget.tla::NotPerformedIsSound`).
 ///
-/// Revokes the attempt's spend slice at the gateway (`POST /control/v1/slices/{id}/revoke`)
-/// and returns its closed marks for durable adoption into `operational.db`.
+/// Transitions the durable `gateway_slices` row to `revoking`, sends
+/// `POST /control/v1/slices/{id}/revoke` retrying with backoff up to `G`,
+/// durably adopts returned marks and reconciles scope escrow, or marks the
+/// slice `unclosed` (past `G`) / `lost` (`AttemptFenced`).
 pub trait GatewaySliceSettler: Send + Sync {
-    /// Close `slice-<attempt_id>` at the gateway and return all closed marks
-    /// ready for durable adoption into `operational.db`.
-    fn close_and_collect_marks<'a>(
+    /// Cheap synchronous check for whether `attempt_id` may own a durable
+    /// gateway slice. Returning `false` lets `ResultReactor` handle non-gateway
+    /// attempts inline without spawning a pre-settlement close task.
+    fn may_have_slice(&self, attempt_id: Ulid) -> bool {
+        let _ = attempt_id;
+        true
+    }
+
+    /// Close `attempt_id`'s gateway slice prior to terminal settlement, waiting
+    /// up to `G` for `SliceClosed` and returning the authoritative
+    /// [`GatewaySliceCloseOutcome`].
+    fn close_before_settlement<'a>(
         &'a self,
         attempt_id: Ulid,
+        node_reported_outcome: bool,
         reason: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<Vec<kata_core::operational::NewAdoptedGatewayMark>, String>,
-                > + Send
-                + 'a,
-        >,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = GatewaySliceCloseOutcome> + Send + 'a>>;
+
+    /// Best-effort resend of `SliceRevoke` for every slice still in `revoking`
+    /// or `unclosed` (`SliceBudget.tla::NewSliceAfterOwedRevokes`), adopting
+    /// late `SliceClosed` responses as evidence and returning unspent escrow.
+    fn flush_owed_revokes(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 const STARTUP_RECOVERY_NOT_REQUIRED_OPEN: u8 = 0;
@@ -519,13 +577,50 @@ impl Dispatcher {
         }
     }
 
-    /// Attach an authoritative Model Gateway slice closer invoked at capsule
-    /// attempt settlement to revoke the attempt's spend slice and adopt its
-    /// closed marks into `operational.db` (ADR 0002, ADR 0003 §5).
+    /// Attach an authoritative Model Gateway slice closer invoked **before**
+    /// capsule attempt settlement commits to revoke the attempt's spend slice
+    /// (waiting up to `G`), adopt its closed marks into `operational.db`, and
+    /// supply the authoritative verdict and wire usage (ADR 0002, ADR 0003 §5).
     #[must_use]
     pub fn with_gateway_slice_settler(mut self, settler: Arc<dyn GatewaySliceSettler>) -> Self {
         self.gateway_slice_settler = Some(settler);
         self
+    }
+
+    /// Whether a Model Gateway slice settler is wired and `attempt_id` may hold
+    /// a durable gateway slice requiring pre-settlement close.
+    #[must_use]
+    pub(crate) fn has_gateway_slice_for_attempt(&self, attempt_id: Ulid) -> bool {
+        self.gateway_slice_settler
+            .as_ref()
+            .is_some_and(|settler| settler.may_have_slice(attempt_id))
+    }
+
+    /// Close `attempt_id`'s Model Gateway slice (waiting up to `G`) prior to
+    /// committing its terminal settlement (ADR 0003 §5).
+    pub(crate) async fn close_gateway_slice_before_settlement(
+        &self,
+        attempt_id: Ulid,
+        node_reported_outcome: bool,
+        reason: &str,
+    ) -> GatewaySliceCloseOutcome {
+        let Some(settler) = &self.gateway_slice_settler else {
+            return GatewaySliceCloseOutcome::NotGatewayAttempt;
+        };
+        if !settler.may_have_slice(attempt_id) {
+            return GatewaySliceCloseOutcome::NotGatewayAttempt;
+        }
+        settler
+            .close_before_settlement(attempt_id, node_reported_outcome, reason)
+            .await
+    }
+
+    /// Best-effort resend of all owed `revoking` / `unclosed` gateway slice
+    /// revokes (`SliceBudget.tla::NewSliceAfterOwedRevokes`).
+    pub(crate) async fn flush_owed_gateway_revokes(&self) {
+        if let Some(settler) = &self.gateway_slice_settler {
+            settler.flush_owed_revokes().await;
+        }
     }
 
     /// Raise the ordered-shutdown fence every live runner parks against. Called
@@ -789,7 +884,8 @@ impl Dispatcher {
                     "capsule dispatch refused: attempt {attempt_id}'s stored dispatch frame does \
                      not decode: {error}"
                 ));
-                self.settle_undelivered_capsule_attempt(attempt_id, worker_id.as_str(), &error);
+                self.settle_undelivered_capsule_attempt(attempt_id, worker_id.as_str(), &error)
+                    .await;
                 return Err(error);
             }
         };
@@ -817,7 +913,8 @@ impl Dispatcher {
         }) {
             Ok(checked) => checked,
             Err(error) => {
-                self.settle_undelivered_capsule_attempt(attempt_id, worker_id.as_str(), &error);
+                self.settle_undelivered_capsule_attempt(attempt_id, worker_id.as_str(), &error)
+                    .await;
                 return Err(error);
             }
         };
@@ -912,7 +1009,10 @@ impl Dispatcher {
                  reach it",
                 self.send_timeout.as_millis()
             ));
-            if self.settle_stalled_capsule_send(attempt_id, worker_id.as_str(), &error) {
+            if self
+                .settle_stalled_capsule_send(attempt_id, worker_id.as_str(), &error)
+                .await
+            {
                 self.dispatch_charges
                     .release_if_owned(attempt_id, charge.token);
                 return Err(error);
@@ -933,13 +1033,16 @@ impl Dispatcher {
                 async move {
                     let joined = write_task.await;
                     // The door already answered: the outcome is recorded, not returned.
-                    let _ = dispatcher.finish_capsule_send(attempt_id, &worker_id, token, joined);
+                    let _ = dispatcher
+                        .finish_capsule_send(attempt_id, &worker_id, token, joined)
+                        .await;
                 }
                 .instrument(tracing::Span::current()),
             );
             return Ok(());
         };
         self.finish_capsule_send(attempt_id, &worker_id, charge.token, joined)
+            .await
     }
 
     /// Record the outcome of one capsule frame's send: a frame the transport took is
@@ -947,7 +1050,7 @@ impl Dispatcher {
     /// PERFORMED here, or it would stay `dispatched` with no leg to reach it (there is no
     /// capsule re-delivery, and it never starts); a write task that did not run to an
     /// answer may have sent part of the frame, so it is settled PROVEN AMBIGUOUS.
-    fn finish_capsule_send(
+    async fn finish_capsule_send(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
@@ -964,7 +1067,8 @@ impl Dispatcher {
                     "the dispatch send to worker {worker_id} did not complete: {join}"
                 ));
                 self.dispatch_charges.release_if_owned(attempt_id, token);
-                self.settle_unconfirmed_capsule_send(attempt_id, worker_id, &error);
+                self.settle_unconfirmed_capsule_send(attempt_id, worker_id, &error)
+                    .await;
                 return Err(error);
             }
         };
@@ -975,12 +1079,14 @@ impl Dispatcher {
                     "worker {worker_id} registration was replaced before dispatch"
                 ));
                 self.dispatch_charges.release_if_owned(attempt_id, token);
-                self.settle_undelivered_capsule_attempt(attempt_id, worker_id, &error);
+                self.settle_undelivered_capsule_attempt(attempt_id, worker_id, &error)
+                    .await;
                 Err(error)
             }
             Err(error) => {
                 self.dispatch_charges.release_if_owned(attempt_id, token);
-                self.settle_undelivered_capsule_attempt(attempt_id, worker_id, &error);
+                self.settle_undelivered_capsule_attempt(attempt_id, worker_id, &error)
+                    .await;
                 Err(error)
             }
         }

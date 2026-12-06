@@ -155,7 +155,7 @@ impl ResultReactor {
         loop {
             match self.transport.recv().await {
                 Ok(msg) => {
-                    if let Err(e) = self.handle_message(msg) {
+                    if let Err(e) = self.handle_message_with_spawn(msg, true) {
                         warn!(
                             worker_id = %self.worker_id,
                             error = %e,
@@ -216,10 +216,122 @@ impl ResultReactor {
     /// messages through the reactor without needing a real transport.
     #[cfg(feature = "test-support")]
     pub fn handle_message_for_test(&self, msg: WorkerMessage) -> KataResult<()> {
-        self.handle_message(msg)
+        self.handle_message_with_spawn(msg, false)
     }
 
-    fn handle_message(&self, msg: WorkerMessage) -> kata_types::error::KataResult<()> {
+    /// Async test entry point that awaits pre-settlement Model Gateway slice
+    /// close inline before committing `CompletedCapsule` or `Failed`.
+    #[cfg(feature = "test-support")]
+    pub async fn handle_message_async_for_test(&self, msg: WorkerMessage) -> KataResult<()> {
+        if !self.dispatcher.startup_recovery_dispatch_is_open()
+            && matches!(
+                &msg,
+                WorkerMessage::CompletedCapsule { .. }
+                    | WorkerMessage::Failed { .. }
+                    | WorkerMessage::Checkpoint(_)
+                    | WorkerMessage::CapsuleProgress { .. }
+            )
+        {
+            return Ok(());
+        }
+        if self.refuse_frame_that_cannot_be_attributed(&msg)? {
+            return Ok(());
+        }
+        match msg {
+            WorkerMessage::CompletedCapsule {
+                attempt_id,
+                fence,
+                result,
+                work_delta,
+                exit_code,
+                stdout,
+                stderr,
+                capture_exceeded,
+                provenance,
+                agent,
+                egress_refusals,
+            } => {
+                let gateway_outcome = if self.dispatcher.has_gateway_slice_for_attempt(attempt_id) {
+                    Some(
+                        self.dispatcher
+                            .close_gateway_slice_before_settlement(
+                                attempt_id,
+                                true,
+                                "capsule_completed",
+                            )
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                complete_capsule_with_gateway(
+                    &self.dispatcher,
+                    &self.worker_id,
+                    CompletedCapsulePayload {
+                        attempt_id,
+                        fence,
+                        result,
+                        work_delta,
+                        exit_code,
+                        stdout,
+                        stderr,
+                        capture_exceeded,
+                        provenance,
+                        agent,
+                        egress_refusals,
+                    },
+                    gateway_outcome.as_ref(),
+                )
+            }
+            WorkerMessage::Failed {
+                assignment_id,
+                reason,
+                verdict,
+                usage,
+                provider_failure,
+                fence,
+            } => {
+                let input = self.worker_failure_input(
+                    assignment_id,
+                    reason,
+                    verdict,
+                    usage,
+                    provider_failure,
+                    fence.lease_epoch,
+                )?;
+                self.dispatcher
+                    .execution_lifecycle()
+                    .db()
+                    .buffer_worker_failure(&input)?;
+                let gateway_outcome =
+                    if self.dispatcher.has_gateway_slice_for_attempt(assignment_id) {
+                        Some(
+                            self.dispatcher
+                                .close_gateway_slice_before_settlement(
+                                    assignment_id,
+                                    true,
+                                    "worker_failed",
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                self.dispatcher
+                    .adjudicate_worker_failure_with_gateway_outcome(
+                        &input,
+                        gateway_outcome.as_ref(),
+                    )
+            }
+            other => self.handle_message_with_spawn(other, false),
+        }
+    }
+
+    fn handle_message_with_spawn(
+        &self,
+        msg: WorkerMessage,
+        spawn_gateway_close: bool,
+    ) -> kata_types::error::KataResult<()> {
         if !self.dispatcher.startup_recovery_dispatch_is_open()
             && matches!(
                 &msg,
@@ -301,154 +413,64 @@ impl ResultReactor {
                 agent,
                 egress_refusals,
             } => {
-                debug!(
-                    %attempt_id,
-                    worker_id = %self.worker_id,
-                    provenance = provenance.label(),
-                    "reactor: CompletedCapsule"
-                );
-                let face = self.dispatcher.execution_lifecycle();
-                // ONE READ of the row: its coordinates, its lifecycle state and its capsule
-                // binding observed at one instant.
-                let Some(recovered) = face.db().recovered_attempt(attempt_id)? else {
-                    return Ok(());
+                let payload = CompletedCapsulePayload {
+                    attempt_id,
+                    fence,
+                    result,
+                    work_delta,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    capture_exceeded,
+                    provenance,
+                    agent,
+                    egress_refusals,
                 };
-                let attempt = &recovered.row;
-                // A TERMINAL attempt adopts nothing: a completion that arrives after the
-                // main SETTLED the attempt (worker death, wall time) is superseded. Checked
-                // BEFORE the adoption door so no byte of a superseded result is read — and
-                // a result the node never received is not REFUSED (which would record a
-                // refusal against an attempt already settled). The door's own fence
-                // re-read would answer `Superseded` too, declaring nothing, but only after
-                // the verified reads.
-                if recovered.is_terminal() {
-                    capsule_completion_superseded(attempt_id, &self.worker_id, &result, "terminal");
-                    return Ok(());
-                }
-                let occurrence = recovered.arm().and_then(|arm| match arm {
-                    kata_core::operational::AttemptArm::Capsule(occurrence_id) => Ok(occurrence_id),
-                    kata_core::operational::AttemptArm::Main(_) => {
-                        Err(kata_types::KataError::Validation(format!(
-                            "attempt {attempt_id} reported a CAPSULE result and it is a \
-                             MAIN-RESOLVED attempt, which is never sent to a worker; this \
-                             frame reports on work this node did not issue"
-                        )))
-                    }
-                });
-                // THE COMPLETION IS JUDGED FIRST, at the main, before any byte of the result
-                // is read: its capture (a provider-TRUNCATED capture fails the stage) and
-                // then its exit status against the stage's checked exit policy
-                // (`ShellExitPolicy::judge_provider_completion`, the two predicates a
-                // shell stage's completion is judged on). A process whose completion fails its stage has
-                // no result to adopt, whatever /out holds: under `oci` a stage that exited 3,
-                // or whose capture was truncated, never COMPLETES and never releases its
-                // successor.
-                if let Ok(occurrence_id) = &occurrence
-                    && self.dispatcher.judge_capsule_completion(
-                        &recovered,
-                        *occurrence_id,
-                        exit_code,
-                        &stderr,
-                        capture_exceeded,
-                        agent.as_ref(),
-                    )?
+                if spawn_gateway_close && self.dispatcher.has_gateway_slice_for_attempt(attempt_id)
                 {
-                    return Ok(());
-                }
-                // The delta's SCOPE judgement,
-                // beside the completion judgement and before adoption: every
-                // changed path must be covered by the stage's declared
-                // `produces_files`, and a `.gitattributes` write carrying a
-                // checkout conversion is refused through the census's own
-                // parser. A failure here is PERFORMED BUT FAILED — the
-                // container ran, the delta is never applied, and the attempt
-                // is settled with the named refusal.
-                if let Ok(occurrence_id) = &occurrence
-                    && self.dispatcher.judge_work_delta_scope(
-                        &recovered,
-                        *occurrence_id,
-                        work_delta.as_ref(),
-                        agent.as_ref(),
-                    )?
-                {
-                    return Ok(());
-                }
-                // The fence this result ran under is the DELIVERING
-                // registration's executor term, stamped onto the accepted outcome:
-                // a standalone worker of another build runs its own, and capsule
-                // reuse serves and records only a result stamped with the main's.
-                let executor_term = self.dispatcher.worker_executor_term(&self.worker_id);
-                // ADOPT AND ACCEPT IN ONE WRITER TRANSACTION. The terminal check above is
-                // the cheap early exit (no byte of a superseded result is read); the
-                // AUTHORITY is the fence the door re-reads under the write lock, so a
-                // settlement that commits between the two leaves `Superseded` and no
-                // declared row, never a retained result for an outcome it then refuses.
-                let adopted = occurrence.and_then(|occurrence_id| {
-                    face.db().adopt_and_accept_capsule_completion(
-                        &kata_core::operational::CapsuleResultAdoption {
-                            execution_id: attempt.execution_id,
-                            occurrence_id,
-                            result: result.clone(),
-                            stdout: stdout.clone(),
-                            stderr: stderr.clone(),
-                            work_delta: work_delta.clone(),
-                            capture_exceeded,
-                            agent: agent.clone(),
-                            egress_refusals,
-                        },
-                        |adopted| kata_core::operational::WorkerCompletionInput {
-                            execution_id: attempt.execution_id,
-                            attempt_id,
-                            attempt_ordinal: attempt.attempt_ordinal,
-                            lease_epoch: fence.lease_epoch,
-                            worker_id: self.worker_id.to_string(),
-                            output: kata_core::operational::capsule_result_output(
-                                adopted,
-                                &result,
-                                exit_code,
-                                &stdout,
-                                &stderr,
-                                capture_exceeded,
-                                executor_term.as_ref(),
-                            ),
-                        },
-                    )
-                });
-                match adopted {
-                    Ok((_, kata_core::operational::CompletionVerdict::Superseded)) => {
+                    // Spawn pre-settlement slice close off the reactor loop so
+                    // waiting up to `G` never blocks `recv()` or starves
+                    // Heartbeat frames for concurrent slots on the same node.
+                    let face = self.dispatcher.execution_lifecycle();
+                    let Some(recovered) = face.db().recovered_attempt(attempt_id)? else {
+                        return Ok(());
+                    };
+                    if recovered.is_terminal() {
                         capsule_completion_superseded(
                             attempt_id,
                             &self.worker_id,
-                            &result,
-                            "lost_race_under_lock",
+                            &payload.result,
+                            "terminal",
                         );
+                        return Ok(());
                     }
-                    // The derived-state refresh every accepting terminal owes. For the
-                    // capsule arm it releases what the delivery charged: a capsule
-                    // dispatch registers no in-flight ledger entry and no assignment-
-                    // registry timing, but it DOES register a dispatch charge and a
-                    // placement owner (`deliver_capsule_frame`), and the
-                    // reconcile reads this attempt's terminal row and releases both.
-                    // Dropping this call is observable: the worker's
-                    // `active_assignments` never decrements.
-                    Ok(_) => self.dispatcher.refresh_capsule_result_mirror(attempt_id),
-                    // A REFUSAL OF THE RESULT (a typed validation: over a bound, the
-                    // wrong privacy, an absent member, an unbound attempt) is the
-                    // attempt's outcome and is RECORDED — before, it was returned out of
-                    // this arm, logged by the loop, and the attempt stayed live until a
-                    // sweep. PROVEN AMBIGUOUS: the container ran and its effects are
-                    // unknown. A storage fault is not a verdict on the result and still
-                    // propagates with nothing recorded.
-                    Err(error @ kata_types::KataError::Validation(_)) => {
-                        self.dispatcher.record_refused_capsule_result(
-                            attempt_id,
-                            &error.to_string(),
-                            agent.as_ref(),
-                        )?;
-                        return Err(error);
-                    }
-                    Err(error) => return Err(error),
+                    let dispatcher = Arc::clone(&self.dispatcher);
+                    let worker_id = self.worker_id.clone();
+                    tokio::spawn(async move {
+                        let gateway_outcome = dispatcher
+                            .close_gateway_slice_before_settlement(
+                                attempt_id,
+                                true,
+                                "capsule_completed",
+                            )
+                            .await;
+                        if let Err(err) = complete_capsule_with_gateway(
+                            &dispatcher,
+                            &worker_id,
+                            payload,
+                            Some(&gateway_outcome),
+                        ) {
+                            warn!(
+                                %attempt_id,
+                                %worker_id,
+                                error = %err,
+                                "reactor: async gateway-backed capsule completion failed"
+                            );
+                        }
+                    });
+                    return Ok(());
                 }
+                complete_capsule_with_gateway(&self.dispatcher, &self.worker_id, payload, None)?;
             }
             WorkerMessage::Failed {
                 assignment_id,
@@ -470,6 +492,33 @@ impl ResultReactor {
                     .execution_lifecycle()
                     .db()
                     .buffer_worker_failure(&input)?;
+                if spawn_gateway_close
+                    && self.dispatcher.has_gateway_slice_for_attempt(assignment_id)
+                {
+                    let dispatcher = Arc::clone(&self.dispatcher);
+                    let worker_id = self.worker_id.clone();
+                    tokio::spawn(async move {
+                        let gateway_outcome = dispatcher
+                            .close_gateway_slice_before_settlement(
+                                assignment_id,
+                                true,
+                                "worker_failed",
+                            )
+                            .await;
+                        if let Err(err) = dispatcher.adjudicate_worker_failure_with_gateway_outcome(
+                            &input,
+                            Some(&gateway_outcome),
+                        ) {
+                            warn!(
+                                attempt_id = %assignment_id,
+                                %worker_id,
+                                error = %err,
+                                "reactor: async gateway-backed worker failure adjudication failed"
+                            );
+                        }
+                    });
+                    return Ok(());
+                }
                 self.dispatcher.adjudicate_worker_failure_input(&input)?;
             }
             WorkerMessage::Heartbeat(payload) => {
@@ -697,6 +746,180 @@ where
         let transport: Arc<dyn WorkerTransport> = self;
         receive_only_transport(transport)
     }
+}
+
+struct CompletedCapsulePayload {
+    attempt_id: Ulid,
+    fence: kata_transport::types::AttemptFence,
+    result: kata_types::execution_contract::ArtifactRef,
+    work_delta: Option<kata_types::execution_contract::ArtifactRef>,
+    exit_code: Option<i32>,
+    stdout: kata_types::execution_contract::ArtifactRef,
+    stderr: kata_types::execution_contract::ArtifactRef,
+    capture_exceeded: bool,
+    provenance: kata_types::execution_provenance::ExecutionProvenance,
+    agent: Option<kata_types::agent::AgentTurnReport>,
+    egress_refusals: Vec<kata_types::egress_refusal::EgressRefusalReport>,
+}
+
+fn complete_capsule_with_gateway(
+    dispatcher: &Dispatcher,
+    worker_id: &SmolStr,
+    payload: CompletedCapsulePayload,
+    gateway_outcome: Option<&crate::dispatcher::GatewaySliceCloseOutcome>,
+) -> kata_types::error::KataResult<()> {
+    let CompletedCapsulePayload {
+        attempt_id,
+        fence,
+        result,
+        work_delta,
+        exit_code,
+        stdout,
+        stderr,
+        capture_exceeded,
+        provenance,
+        agent,
+        egress_refusals,
+    } = payload;
+    debug!(
+        %attempt_id,
+        worker_id = %worker_id,
+        provenance = provenance.label(),
+        "reactor: CompletedCapsule"
+    );
+    let face = dispatcher.execution_lifecycle();
+    let Some(recovered) = face.db().recovered_attempt(attempt_id)? else {
+        return Ok(());
+    };
+    let attempt = &recovered.row;
+    if recovered.is_terminal() {
+        capsule_completion_superseded(attempt_id, worker_id, &result, "terminal");
+        return Ok(());
+    }
+    let occurrence = recovered.arm().and_then(|arm| match arm {
+        kata_core::operational::AttemptArm::Capsule(occurrence_id) => Ok(occurrence_id),
+        kata_core::operational::AttemptArm::Main(_) => {
+            Err(kata_types::KataError::Validation(format!(
+                "attempt {attempt_id} reported a CAPSULE result and it is a \
+                 MAIN-RESOLVED attempt, which is never sent to a worker; this \
+                 frame reports on work this node did not issue"
+            )))
+        }
+    });
+    if let Ok(occurrence_id) = &occurrence
+        && dispatcher.judge_capsule_completion(
+            &recovered,
+            *occurrence_id,
+            exit_code,
+            &stderr,
+            capture_exceeded,
+            agent.as_ref(),
+            gateway_outcome,
+        )?
+    {
+        return Ok(());
+    }
+    if let Ok(occurrence_id) = &occurrence {
+        let scope_failed = if let Some(outcome) = gateway_outcome {
+            dispatcher.judge_work_delta_scope_with_gateway(
+                &recovered,
+                *occurrence_id,
+                work_delta.as_ref(),
+                agent.as_ref(),
+                Some(outcome),
+            )?
+        } else {
+            dispatcher.judge_work_delta_scope(
+                &recovered,
+                *occurrence_id,
+                work_delta.as_ref(),
+                agent.as_ref(),
+            )?
+        };
+        if scope_failed {
+            return Ok(());
+        }
+    }
+    // Derive authoritative gateway usage override for accepted completions
+    // (ADR 0003 §5): wire-measured usage when closed cleanly, or guaranteed
+    // `Unavailable` on unknown mark / past-G timeout / lost slice — while
+    // ALWAYS keeping the node's reported completion outcome.
+    let gateway_usage_override =
+        occurrence
+            .as_ref()
+            .ok()
+            .and_then(|occurrence_id| match gateway_outcome {
+                None | Some(crate::dispatcher::GatewaySliceCloseOutcome::NotGatewayAttempt) => None,
+                Some(crate::dispatcher::GatewaySliceCloseOutcome::Closed {
+                    has_unknown_usage,
+                    gateway_usage,
+                    ..
+                }) => {
+                    if *has_unknown_usage
+                        && gateway_usage.cost.quality()
+                            != kata_types::metering::MeteringQuality::Unavailable
+                    {
+                        Some(dispatcher.unmetered_gateway_usage_for_occurrence(*occurrence_id))
+                    } else {
+                        Some(gateway_usage.clone())
+                    }
+                }
+                Some(
+                    crate::dispatcher::GatewaySliceCloseOutcome::TimedOutUnclosed { .. }
+                    | crate::dispatcher::GatewaySliceCloseOutcome::Lost { .. },
+                ) => Some(dispatcher.unmetered_gateway_usage_for_occurrence(*occurrence_id)),
+            });
+
+    let executor_term = dispatcher.worker_executor_term(worker_id);
+    let adopted = occurrence.and_then(|occurrence_id| {
+        face.db().adopt_and_accept_capsule_completion(
+            &kata_core::operational::CapsuleResultAdoption {
+                execution_id: attempt.execution_id,
+                occurrence_id,
+                result: result.clone(),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                work_delta: work_delta.clone(),
+                capture_exceeded,
+                agent: agent.clone(),
+                egress_refusals,
+            },
+            |adopted| kata_core::operational::WorkerCompletionInput {
+                execution_id: attempt.execution_id,
+                attempt_id,
+                attempt_ordinal: attempt.attempt_ordinal,
+                lease_epoch: fence.lease_epoch,
+                worker_id: worker_id.to_string(),
+                output: kata_core::operational::capsule_result_output_with_usage_override(
+                    adopted,
+                    &result,
+                    exit_code,
+                    &stdout,
+                    &stderr,
+                    capture_exceeded,
+                    executor_term.as_ref(),
+                    gateway_usage_override.as_ref(),
+                ),
+            },
+        )
+    });
+    match adopted {
+        Ok((_, kata_core::operational::CompletionVerdict::Superseded)) => {
+            capsule_completion_superseded(attempt_id, worker_id, &result, "lost_race_under_lock");
+        }
+        Ok(_) => dispatcher.refresh_capsule_result_mirror(attempt_id),
+        Err(error @ kata_types::KataError::Validation(_)) => {
+            dispatcher.record_refused_capsule_result(
+                attempt_id,
+                &error.to_string(),
+                agent.as_ref(),
+                gateway_outcome,
+            )?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 /// Leave a TRACE of a capsule completion the main drops as superseded: a counter labelled

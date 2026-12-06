@@ -60,6 +60,14 @@ pub struct WorkerFailurePlan {
     pub program_hash: ContentHash,
     pub resolution: WorkerFailureResolution,
     pub expected_standing_stop: bool,
+    /// Optional authoritative verdict override computed by `kata-control` from
+    /// a closed Model Gateway slice (ADR 0003 §5). When `None`, `input.verdict`
+    /// is recorded verbatim.
+    pub verdict_override: Option<kata_types::effect::DeliveryFailureProvenance>,
+    /// Optional authoritative charge override computed by `kata-control` from a
+    /// closed (or unclosed/lost) Model Gateway slice (ADR 0003 §5). When `None`,
+    /// `input.usage` (or `StageUsage::unbilled()`) is recorded.
+    pub terminal_charge_override: Option<kata_types::metering::TerminalCharge>,
 }
 
 /// Offering cannot accidentally ask policy to re-decide an accepted generation.
@@ -275,20 +283,24 @@ impl OperationalDb {
             };
             // The charge this failed or cancelled attempt made, in the
             // typed `TerminalCharge` shape every terminal transition carries.
-            // The worker's `usage` is preserved verbatim; `None` states "no
-            // billable call ran", which is an authoritative `0`, not an
-            // absence — so the durable record always carries the field.
-            let terminal_charge = kata_types::metering::TerminalCharge {
-                token_usage: Some(
-                    input
-                        .usage
-                        .clone()
-                        .unwrap_or_else(kata_types::metering::StageUsage::unbilled),
-                ),
-                child_invocation_summary: None,
-            };
+            // When `kata-control` closed a Model Gateway slice pre-settlement,
+            // `plan.terminal_charge_override` carries the authoritative wire
+            // usage (or `Unavailable` on unknown/unclosed/lost); otherwise the
+            // worker's `usage` is preserved verbatim (`None` = `unbilled`).
+            let terminal_charge = plan.terminal_charge_override.clone().unwrap_or_else(|| {
+                kata_types::metering::TerminalCharge {
+                    token_usage: Some(
+                        input
+                            .usage
+                            .clone()
+                            .unwrap_or_else(kata_types::metering::StageUsage::unbilled),
+                    ),
+                    child_invocation_summary: None,
+                }
+            });
+            let verdict = plan.verdict_override.unwrap_or(input.verdict);
             let payload=canonicalize_args(&serde_json::json!({"reason":reason,"worker_reason":input.reason,
-                "verdict":input.verdict,"provider_failure":input.provider_failure,
+                "verdict":verdict,"provider_failure":input.provider_failure,
                 "terminal_charge":terminal_charge}));
             promote_event_slot(tx,input.execution_id,&stream,1,digest,&bytes)?;
             let seq=record_transition(tx,&TransitionWrite{execution_id:input.execution_id,

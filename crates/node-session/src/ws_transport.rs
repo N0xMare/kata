@@ -83,6 +83,7 @@ pub trait GatewaySliceRefiller: Send + Sync {
 /// Every method executes **before** [`ControlWelcome`] is signed and sent on
 /// the wire so a node never receives a `Welcome` whose prior-incarnation
 /// settlements or lapse markers are not yet durable.
+#[async_trait]
 pub trait SessionAuthorityHook: Send + Sync {
     /// Return `true` if `(node_id, node_generation, node_incarnation)` has
     /// already been durably marked lapsed/settled (`LeaseOrder.tla::cLapsed`).
@@ -103,9 +104,10 @@ pub trait SessionAuthorityHook: Send + Sync {
         prev_incarnation: u64,
     ) -> Result<Vec<PriorOpenAttempt>, String>;
 
-    /// Atomically commit `Hello`'s settlement verdicts and durably lapse
-    /// `(prev_generation, prev_incarnation)` BEFORE `ControlWelcome` is sent.
-    fn commit_hello_settlement(
+    /// Atomically close any gateway slices, commit `Hello`'s settlement verdicts,
+    /// and durably lapse `(prev_generation, prev_incarnation)` BEFORE
+    /// `ControlWelcome` is sent.
+    async fn commit_hello_settlement(
         &self,
         node_id: &str,
         node_name: &str,
@@ -469,7 +471,7 @@ impl RemoteNodeSessionServer {
         let hello: NodeHello = serde_json::from_str(&hello_text)
             .map_err(|err| SessionError::Transport(format!("decode NodeHello: {err}")))?;
 
-        match self.validate_and_commit_hello(&hello) {
+        match self.validate_and_commit_hello(&hello).await {
             Ok((node, settled_attempts, welcome)) => {
                 let (is_resume, held_attempts) = match &hello.payload.mode {
                     HelloMode::Hello => (false, Vec::new()),
@@ -674,7 +676,7 @@ impl RemoteNodeSessionServer {
         }
     }
 
-    fn validate_and_commit_hello(
+    async fn validate_and_commit_hello(
         &self,
         hello: &NodeHello,
     ) -> Result<(AdmittedNode, Vec<SettledAttempt>, ControlWelcome), (ControlRefusalCode, String)>
@@ -889,6 +891,7 @@ impl RemoteNodeSessionServer {
                     prev_inc,
                     &settled_attempts,
                 )
+                .await
                 .map_err(|err| {
                     (
                         ControlRefusalCode::LeaseLapsed,

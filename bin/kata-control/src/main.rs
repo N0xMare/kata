@@ -130,6 +130,16 @@ struct ServeArgs {
     #[arg(long, env = "KATA_GATEWAY_SLICE_MAX_TOKENS", default_value_t = 500_000)]
     gateway_slice_max_tokens: u64,
 
+    /// Grace window `G` (ms) that pre-settlement `SliceRevoke` waits for `SliceClosed`
+    /// before marking a slice `unclosed` and freezing enclosing scopes (ADR 0003 §5,
+    /// default 60_000 ms).
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_SETTLEMENT_GRACE_MS",
+        default_value_t = kata_gateway_contract::DEFAULT_GATEWAY_SETTLEMENT_GRACE_MS
+    )]
+    gateway_settlement_grace_ms: u64,
+
     /// Optional listen address (`host:port`) for outbound-dialing `kata-node` WebSocket sessions.
     #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
     node_session_listen: Option<String>,
@@ -444,6 +454,7 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
+                gateway_settlement_grace_ms,
                 node_session_listen,
                 node_lease_ttl_ms,
                 node_renew_interval_ms,
@@ -468,6 +479,7 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
+                gateway_settlement_grace_ms,
                 node_session_listen,
                 node_lease_ttl_ms,
                 node_renew_interval_ms,
@@ -766,7 +778,9 @@ fn parse_or_hash_executor_term(term_hex: &str) -> ContentHash {
 struct ControlGatewaySliceMinter {
     gateway_url: String,
     client: Arc<GatewayControlClient>,
+    operational: Arc<OperationalDb>,
     cas: Arc<kata_core::store::CasStore>,
+    settler: Arc<ControlGatewaySliceSettler>,
     max_tokens: u64,
 }
 
@@ -816,6 +830,11 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             .as_ref()
             .map(|m| vec![m.to_string()])
             .unwrap_or_default();
+
+        // ADR 0003 §5 (`SliceBudget.tla::NewSliceAfterOwedRevokes`): flush owed
+        // revokes ahead of granting a new slice on this gateway generation.
+        self.settler.flush_owed_revokes_inner().await;
+
         let attempt_id = assignment.attempt_id.to_string();
         let slice_id = format!("slice-{attempt_id}");
         let now_ms = u64::try_from(
@@ -825,6 +844,40 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         )
         .unwrap_or(0);
         let wall_ms = capsule.budgets().wall_time_ms.max(60_000);
+        let deadline_unix_ms = now_ms.saturating_add(wall_ms);
+
+        let escrow_req = kata_core::operational::EscrowSliceRequest {
+            slice_id: slice_id.clone(),
+            execution_id: assignment.execution_id,
+            attempt_id: assignment.attempt_id,
+            node_id: node.node_id.clone(),
+            node_public_key_hex: node.public_key_hex.clone(),
+            node_incarnation: node.current_incarnation,
+            protocol: protocol.as_str().to_owned(),
+            login_mode: login_mode.as_str().to_owned(),
+            scopes: Vec::new(),
+            desired_chunk_tokens: self.max_tokens,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::try_from(deadline_unix_ms).unwrap_or(i64::MAX),
+        };
+        match self
+            .operational
+            .escrow_gateway_slice(&escrow_req)
+            .map_err(|err| format!("escrow_gateway_slice({slice_id}): {err}"))?
+        {
+            kata_core::operational::EscrowSliceOutcome::Escrowed(_) => {}
+            kata_core::operational::EscrowSliceOutcome::ScopeFrozen { scope_id, reason } => {
+                return Err(format!(
+                    "gateway scope {scope_id} is frozen ({reason}); refusing new slice {slice_id}"
+                ));
+            }
+            kata_core::operational::EscrowSliceOutcome::BoundExhausted { scope_id, .. } => {
+                return Err(format!(
+                    "gateway scope {scope_id} budget exhausted; refusing new slice {slice_id}"
+                ));
+            }
+        }
+
         let req = SliceGrantRequest {
             slice_id: slice_id.clone(),
             attempt_id: attempt_id.clone(),
@@ -836,16 +889,43 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             protocol,
             login_mode,
             allowed_models,
-            deadline_unix_ms: now_ms.saturating_add(wall_ms),
+            deadline_unix_ms,
             scopes: Vec::new(),
             grant_tokens: Some(self.max_tokens),
             grant_cost_micros: None,
             model_rates: std::collections::BTreeMap::new(),
         };
-        self.client
-            .grant_slice(&req)
-            .await
-            .map_err(|err| format!("grant_slice({slice_id}): {err}"))?;
+        match self.client.grant_slice(&req).await {
+            Ok(resp) => {
+                if let Err(err) = self
+                    .operational
+                    .confirm_gateway_slice_open(&slice_id, resp.gateway_generation)
+                {
+                    tracing::warn!(%slice_id, error = %err, "failed to confirm gateway slice open");
+                }
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    kata_gateway_contract::GatewayContractError::Refused { .. }
+                ) {
+                    let released = self
+                        .operational
+                        .abort_pending_gateway_slice(&slice_id)
+                        .unwrap_or(false);
+                    if released {
+                        self.settler.escrow_returned_notify.notify_waiters();
+                    }
+                } else {
+                    // Transport-ambiguous grant: leave the slice revocable so
+                    // settlement / owed-revoke flush resolves it cleanly.
+                    let _ = self
+                        .operational
+                        .begin_gateway_slice_revoke(assignment.attempt_id);
+                }
+                return Err(format!("grant_slice({slice_id}): {err}"));
+            }
+        }
         Ok(Some(GatewaySliceGrant {
             attempt_id,
             gateway_url: self.gateway_url.clone(),
@@ -855,121 +935,530 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
     }
 }
 
-/// Control-plane Model Gateway slice closer invoked whenever a capsule attempt
-/// settles terminal (ADR 0002, ADR 0003 §5). Revokes `slice-<attempt_id>` at
-/// the gateway so no post-settlement spend can occur on a partitioned worker
-/// and returns all closed marks for durable adoption into `operational.db`.
+fn convert_gateway_marks_to_adopted(
+    marks: &[kata_gateway_contract::MarkRecord],
+) -> (Vec<kata_core::operational::NewAdoptedGatewayMark>, u64, u64) {
+    let mut out = Vec::with_capacity(marks.len());
+    let mut total_tokens_used = 0u64;
+    let mut total_cost_micros_used = 0u64;
+    for m in marks {
+        let terminal = match &m.terminal {
+            kata_gateway_contract::MarkTerminal::Completed { usage, delivered } => {
+                total_tokens_used = total_tokens_used.saturating_add(usage.total_tokens());
+                total_cost_micros_used =
+                    total_cost_micros_used.saturating_add(usage.cost_micros.unwrap_or(0));
+                kata_core::operational::AdoptedMarkTerminal::Completed {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                    cache_creation_tokens: usage.cache_creation_tokens,
+                    cost_micros: usage.cost_micros,
+                    delivered: *delivered,
+                }
+            }
+            kata_gateway_contract::MarkTerminal::Rejected { .. } => {
+                kata_core::operational::AdoptedMarkTerminal::Rejected { delivered: false }
+            }
+            kata_gateway_contract::MarkTerminal::NotForwarded { .. } => {
+                kata_core::operational::AdoptedMarkTerminal::NotForwarded
+            }
+            kata_gateway_contract::MarkTerminal::Unknown { reason, delivered } => {
+                kata_core::operational::AdoptedMarkTerminal::Unknown {
+                    reason: reason.clone(),
+                    delivered: *delivered,
+                }
+            }
+            kata_gateway_contract::MarkTerminal::Open => {
+                kata_core::operational::AdoptedMarkTerminal::Unknown {
+                    reason: "open_at_slice_close".to_owned(),
+                    delivered: true,
+                }
+            }
+        };
+        out.push(kata_core::operational::NewAdoptedGatewayMark {
+            gateway_generation: m.gateway_generation,
+            mark_seq: m.mark_seq,
+            slice_id: m.slice_id.clone(),
+            model: m.model.clone(),
+            protocol: m.protocol.as_str().to_owned(),
+            opened_at_ms: m.opened_at_unix_ms,
+            closed_at_ms: m.closed_at_unix_ms,
+            terminal,
+        });
+    }
+    (out, total_tokens_used, total_cost_micros_used)
+}
+
+fn compute_gateway_stage_usage(
+    marks: &[kata_core::operational::NewAdoptedGatewayMark],
+    protocol: &str,
+    login_mode: &str,
+    has_unknown_usage: bool,
+) -> kata_types::metering::StageUsage {
+    use kata_types::agent::BillingBackend;
+    use kata_types::cache::TokenUsage;
+    use kata_types::metering::{MeteredCost, ProviderCost, StageUsage};
+
+    let (billing_backend, adapter_label) = match protocol {
+        "anthropic_messages" => (Some(BillingBackend::Anthropic), "nanocode_anthropic"),
+        "open_ai_responses" | "open_ai_chat_completions" => (None, "nanocode_openai"),
+        other => (None, other),
+    };
+    let primary_model = marks
+        .iter()
+        .find(|m| !m.model.trim().is_empty())
+        .map_or("", |m| m.model.as_str());
+
+    if has_unknown_usage
+        || marks.iter().any(|m| {
+            matches!(
+                m.terminal,
+                kata_core::operational::AdoptedMarkTerminal::Unknown { .. }
+            )
+        })
+    {
+        return StageUsage::unmetered(adapter_label, primary_model);
+    }
+
+    let mut uncached_input = 0u64;
+    let mut output = 0u64;
+    let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
+    let mut completed_count = 0usize;
+    let mut all_have_gateway_cost = true;
+    let mut sum_gateway_cost = 0u64;
+
+    for m in marks {
+        if let kata_core::operational::AdoptedMarkTerminal::Completed {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cost_micros,
+            ..
+        } = &m.terminal
+        {
+            completed_count += 1;
+            let uncached = input_tokens
+                .saturating_sub(*cache_read_tokens)
+                .saturating_sub(*cache_creation_tokens);
+            uncached_input = uncached_input.saturating_add(uncached);
+            output = output.saturating_add(*output_tokens);
+            cache_read = cache_read.saturating_add(*cache_read_tokens);
+            cache_write = cache_write.saturating_add(*cache_creation_tokens);
+            if let Some(c) = cost_micros {
+                sum_gateway_cost = sum_gateway_cost.saturating_add(*c);
+            } else {
+                all_have_gateway_cost = false;
+            }
+        }
+    }
+
+    let total_tokens = uncached_input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    if completed_count == 0
+        || (total_tokens == 0 && (!all_have_gateway_cost || sum_gateway_cost == 0))
+    {
+        return StageUsage::unbilled();
+    }
+
+    let token_usage = TokenUsage {
+        input: uncached_input,
+        output,
+        cache_read,
+        cache_write,
+    };
+    let credential = if login_mode == "chat_gpt_oauth" {
+        CredentialMode::Subscription
+    } else {
+        CredentialMode::ApiKey
+    };
+    if credential == CredentialMode::Subscription {
+        return StageUsage::metered(
+            &token_usage,
+            MeteredCost::Unavailable {
+                backend: adapter_label.into(),
+                model: primary_model.into(),
+            },
+            0,
+        );
+    }
+    if all_have_gateway_cost {
+        return StageUsage::metered(
+            &token_usage,
+            MeteredCost::Authoritative {
+                micro_usd: sum_gateway_cost,
+            },
+            0,
+        );
+    }
+    if let Some(backend) = billing_backend {
+        let cost = kata_types::pricing::meter_call_pure(
+            backend,
+            primary_model,
+            token_usage,
+            ProviderCost::Unstated,
+            credential,
+        );
+        return StageUsage::metered(&token_usage, cost, 0);
+    }
+    StageUsage::metered(
+        &token_usage,
+        MeteredCost::Unavailable {
+            backend: adapter_label.into(),
+            model: primary_model.into(),
+        },
+        0,
+    )
+}
+
+fn adopted_records_to_new_marks(
+    records: Vec<kata_core::operational::AdoptedGatewayMarkRecord>,
+) -> Vec<kata_core::operational::NewAdoptedGatewayMark> {
+    records
+        .into_iter()
+        .map(|r| kata_core::operational::NewAdoptedGatewayMark {
+            gateway_generation: r.gateway_generation,
+            mark_seq: r.mark_seq,
+            slice_id: r.slice_id,
+            model: r.model,
+            protocol: r.protocol,
+            opened_at_ms: r.opened_at_ms,
+            closed_at_ms: r.closed_at_ms,
+            terminal: r.terminal,
+        })
+        .collect()
+}
+
+fn evaluate_adopted_verdict(
+    marks: &[kata_core::operational::NewAdoptedGatewayMark],
+    node_reported_outcome: bool,
+) -> kata_gateway_contract::SliceEffectVerdict {
+    let any_delivered = marks.iter().any(|m| m.terminal.delivered());
+    if !any_delivered {
+        kata_gateway_contract::SliceEffectVerdict::ProvenNotPerformed
+    } else if node_reported_outcome {
+        kata_gateway_contract::SliceEffectVerdict::OutcomeReported
+    } else {
+        kata_gateway_contract::SliceEffectVerdict::ProvenAmbiguous
+    }
+}
+
+/// Control-plane Model Gateway slice closer invoked **before** a capsule
+/// attempt commits terminal settlement (ADR 0002, ADR 0003 §5, `SliceBudget.tla`).
 struct ControlGatewaySliceSettler {
     client: Arc<GatewayControlClient>,
     operational: Arc<OperationalDb>,
-    cas: Arc<kata_core::store::CasStore>,
+    grace: Duration,
+    escrow_returned_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ControlGatewaySliceSettler {
+    async fn flush_owed_revokes_inner(&self) {
+        let owed = match self.operational.owed_gateway_slice_revokes() {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list owed gateway slice revokes");
+                return;
+            }
+        };
+        for slice in owed {
+            let rpc = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.client
+                    .revoke_slice(&slice.slice_id, "owed_revoke_resend"),
+            )
+            .await;
+            match rpc {
+                Ok(Ok(closed)) => {
+                    let (adopted_marks, total_tokens, total_cost) =
+                        convert_gateway_marks_to_adopted(&closed.marks);
+                    let any_unknown = closed.has_unknown_usage
+                        || adopted_marks.iter().any(|m| {
+                            matches!(
+                                m.terminal,
+                                kata_core::operational::AdoptedMarkTerminal::Unknown { .. }
+                            )
+                        });
+                    match self.operational.complete_gateway_slice_close(
+                        slice.attempt_id,
+                        &slice.slice_id,
+                        closed.gateway_generation,
+                        &adopted_marks,
+                        total_tokens,
+                        total_cost,
+                        any_unknown,
+                    ) {
+                        Ok(commit) => {
+                            if commit.escrow_returned {
+                                self.escrow_returned_notify.notify_waiters();
+                            }
+                            tracing::info!(
+                                slice_id = %slice.slice_id,
+                                attempt_id = %slice.attempt_id,
+                                late_unclosed = commit.was_late_unclosed_close,
+                                marks = commit.mark_summary.total_attempt_marks,
+                                "flushed owed gateway slice revoke and adopted late marks"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                slice_id = %slice.slice_id,
+                                error = %err,
+                                "failed to commit late gateway slice close"
+                            );
+                        }
+                    }
+                }
+                Ok(Err(kata_gateway_contract::GatewayContractError::Refused {
+                    code: kata_gateway_contract::GatewayRefusalCode::AttemptFenced,
+                    message,
+                    ..
+                })) => {
+                    let _ = self
+                        .operational
+                        .mark_gateway_slice_lost(&slice.slice_id, &message);
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        slice_id = %slice.slice_id,
+                        error = %err,
+                        "owed gateway slice revoke resend deferred (gateway unavailable)"
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        slice_id = %slice.slice_id,
+                        "owed gateway slice revoke resend timed out; will retry"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettler {
-    fn close_and_collect_marks<'a>(
+    fn may_have_slice(&self, attempt_id: Ulid) -> bool {
+        self.operational
+            .gateway_slice_for_attempt(attempt_id)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn close_before_settlement<'a>(
         &'a self,
         attempt_id: Ulid,
+        node_reported_outcome: bool,
         reason: &'a str,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<
-                    Output = Result<Vec<kata_core::operational::NewAdoptedGatewayMark>, String>,
-                > + Send
+            dyn std::future::Future<Output = kata_workflow::dispatcher::GatewaySliceCloseOutcome>
+                + Send
                 + 'a,
         >,
     > {
-        Box::pin(async move {
-            // Only `Agent` capsules mint gateway slices; skip shell/command capsules
-            // cleanly without making an unnecessary gateway RPC.
-            let is_agent = self
-                .operational
-                .recovered_attempt(attempt_id)
-                .ok()
-                .flatten()
-                .and_then(|rec| {
-                    rec.arm().ok().and_then(|arm| match arm {
-                        kata_core::operational::AttemptArm::Capsule(occ_id) => Some(occ_id.0.0),
-                        kata_core::operational::AttemptArm::Main(_) => None,
-                    })
-                })
-                .and_then(|occ_id| self.operational.occurrence(occ_id).ok().flatten())
-                .and_then(|occ| occ.capsule_id)
-                .and_then(|cid| self.operational.capsule(cid).ok().flatten())
-                .and_then(|row| {
-                    self.cas
-                        .get(&kata_types::primitives::ObjectId::new(
-                            row.capsule_object_id,
-                        ))
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|bytes| serde_json::from_slice::<Capsule>(&bytes).ok())
-                .is_some_and(|cap| matches!(cap.process(), CapsuleProcess::Agent(_)));
-            if !is_agent {
-                return Ok(Vec::new());
-            }
+        use kata_core::operational::GatewaySliceStatus;
+        use kata_workflow::dispatcher::GatewaySliceCloseOutcome;
 
-            let slice_id = format!("slice-{attempt_id}");
-            let closed = match self.client.revoke_slice(&slice_id, reason).await {
-                Ok(resp) => resp,
-                Err(kata_gateway_contract::GatewayContractError::Refused {
-                    code: kata_gateway_contract::GatewayRefusalCode::AttemptFenced,
-                    ..
-                }) => {
-                    return Ok(Vec::new());
+        Box::pin(async move {
+            let slice = match self.operational.begin_gateway_slice_revoke(attempt_id) {
+                Ok(Some(row)) => row,
+                Ok(None) => return GatewaySliceCloseOutcome::NotGatewayAttempt,
+                Err(err) => {
+                    tracing::warn!(
+                        %attempt_id,
+                        error = %err,
+                        "failed to begin gateway slice revoke; treating as unclosed past G"
+                    );
+                    return GatewaySliceCloseOutcome::TimedOutUnclosed {
+                        slice_id: format!("slice-{attempt_id}"),
+                        reason: format!("begin_gateway_slice_revoke failed: {err}"),
+                    };
                 }
-                Err(err) => return Err(format!("revoke_slice({slice_id}): {err}")),
             };
 
-            let marks = closed
-                .marks
-                .into_iter()
-                .map(|m| {
-                    let terminal = match m.terminal {
-                        kata_gateway_contract::MarkTerminal::Completed { usage, delivered } => {
-                            kata_core::operational::AdoptedMarkTerminal::Completed {
-                                input_tokens: usage.input_tokens,
-                                output_tokens: usage.output_tokens,
-                                cache_read_tokens: 0,
-                                cache_creation_tokens: 0,
-                                cost_micros: usage.cost_micros,
-                                delivered,
-                            }
-                        }
-                        kata_gateway_contract::MarkTerminal::Rejected { .. } => {
-                            kata_core::operational::AdoptedMarkTerminal::Rejected {
-                                delivered: false,
-                            }
-                        }
-                        kata_gateway_contract::MarkTerminal::NotForwarded { .. } => {
-                            kata_core::operational::AdoptedMarkTerminal::NotForwarded
-                        }
-                        kata_gateway_contract::MarkTerminal::Unknown { reason, delivered } => {
-                            kata_core::operational::AdoptedMarkTerminal::Unknown {
-                                reason,
-                                delivered,
-                            }
-                        }
-                        kata_gateway_contract::MarkTerminal::Open => {
-                            kata_core::operational::AdoptedMarkTerminal::Unknown {
-                                reason: "open_at_slice_close".to_owned(),
-                                delivered: true,
-                            }
-                        }
+            match slice.status {
+                GatewaySliceStatus::Closed => {
+                    let adopted = self
+                        .operational
+                        .adopted_gateway_marks(attempt_id)
+                        .map(adopted_records_to_new_marks)
+                        .unwrap_or_default();
+                    let verdict = evaluate_adopted_verdict(&adopted, node_reported_outcome);
+                    let usage = compute_gateway_stage_usage(
+                        &adopted,
+                        &slice.protocol,
+                        &slice.login_mode,
+                        slice.has_unknown_usage,
+                    );
+                    return GatewaySliceCloseOutcome::Closed {
+                        verdict,
+                        has_unknown_usage: slice.has_unknown_usage,
+                        gateway_usage: usage,
+                        total_marks: adopted.len(),
                     };
-                    kata_core::operational::NewAdoptedGatewayMark {
-                        gateway_generation: m.gateway_generation,
-                        mark_seq: m.mark_seq,
-                        slice_id: m.slice_id,
-                        model: m.model,
-                        protocol: m.protocol.as_str().to_owned(),
-                        opened_at_ms: m.opened_at_unix_ms,
-                        closed_at_ms: m.closed_at_unix_ms,
-                        terminal,
+                }
+                GatewaySliceStatus::Lost => {
+                    return GatewaySliceCloseOutcome::Lost {
+                        slice_id: slice.slice_id,
+                        reason: "gateway slice previously marked lost (AttemptFenced)".to_owned(),
+                    };
+                }
+                GatewaySliceStatus::Unclosed => {
+                    return GatewaySliceCloseOutcome::TimedOutUnclosed {
+                        slice_id: slice.slice_id,
+                        reason: "gateway slice previously marked unclosed past G".to_owned(),
+                    };
+                }
+                GatewaySliceStatus::PendingGrant
+                | GatewaySliceStatus::Open
+                | GatewaySliceStatus::Revoking => {}
+            }
+
+            let deadline = tokio::time::Instant::now() + self.grace;
+            let mut backoff_ms = 50u64;
+            let mut last_error = String::from("gateway unreachable");
+
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let rpc_timeout = remaining.min(Duration::from_secs(5));
+                match tokio::time::timeout(
+                    rpc_timeout,
+                    self.client.revoke_slice(&slice.slice_id, reason),
+                )
+                .await
+                {
+                    Ok(Ok(closed)) => {
+                        let verdict = kata_gateway_contract::evaluate_slice_effect_verdict(
+                            &closed.marks,
+                            node_reported_outcome,
+                        );
+                        let (adopted_marks, total_tokens, total_cost) =
+                            convert_gateway_marks_to_adopted(&closed.marks);
+                        let effective_unknown = closed.has_unknown_usage
+                            || adopted_marks.iter().any(|m| {
+                                matches!(
+                                    m.terminal,
+                                    kata_core::operational::AdoptedMarkTerminal::Unknown { .. }
+                                )
+                            });
+                        let total_marks = adopted_marks.len();
+                        let gateway_usage = compute_gateway_stage_usage(
+                            &adopted_marks,
+                            &slice.protocol,
+                            &slice.login_mode,
+                            effective_unknown,
+                        );
+                        match self.operational.complete_gateway_slice_close(
+                            attempt_id,
+                            &slice.slice_id,
+                            closed.gateway_generation,
+                            &adopted_marks,
+                            total_tokens,
+                            total_cost,
+                            effective_unknown,
+                        ) {
+                            Ok(commit) => {
+                                if commit.escrow_returned {
+                                    self.escrow_returned_notify.notify_waiters();
+                                }
+                                tracing::info!(
+                                    %attempt_id,
+                                    slice_id = %slice.slice_id,
+                                    ?verdict,
+                                    has_unknown_usage = effective_unknown,
+                                    total_marks,
+                                    "closed Model Gateway slice pre-settlement and adopted marks"
+                                );
+                                return GatewaySliceCloseOutcome::Closed {
+                                    verdict,
+                                    has_unknown_usage: effective_unknown,
+                                    gateway_usage,
+                                    total_marks,
+                                };
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %attempt_id,
+                                    slice_id = %slice.slice_id,
+                                    error = %err,
+                                    "failed to durably commit closed gateway slice"
+                                );
+                                return GatewaySliceCloseOutcome::TimedOutUnclosed {
+                                    slice_id: slice.slice_id,
+                                    reason: format!("durable slice close commit failed: {err}"),
+                                };
+                            }
+                        }
                     }
-                })
-                .collect();
-            Ok(marks)
+                    Ok(Err(kata_gateway_contract::GatewayContractError::Refused {
+                        code: kata_gateway_contract::GatewayRefusalCode::AttemptFenced,
+                        message,
+                        ..
+                    })) => {
+                        let _ = self
+                            .operational
+                            .mark_gateway_slice_lost(&slice.slice_id, &message);
+                        tracing::warn!(
+                            %attempt_id,
+                            slice_id = %slice.slice_id,
+                            %message,
+                            "Model Gateway answered AttemptFenced on SliceRevoke; slice marked lost and enclosing scopes frozen"
+                        );
+                        return GatewaySliceCloseOutcome::Lost {
+                            slice_id: slice.slice_id,
+                            reason: message,
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        last_error = err.to_string();
+                    }
+                    Err(_) => {
+                        "revoke_slice RPC timed out".clone_into(&mut last_error);
+                    }
+                }
+                let now_after = tokio::time::Instant::now();
+                if now_after >= deadline {
+                    break;
+                }
+                let sleep_for = Duration::from_millis(backoff_ms)
+                    .min(deadline.saturating_duration_since(now_after));
+                tokio::time::sleep(sleep_for).await;
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+            }
+
+            let timeout_reason = format!(
+                "gateway did not answer SliceClosed within grace G={}ms ({last_error})",
+                self.grace.as_millis()
+            );
+            let _ = self
+                .operational
+                .mark_gateway_slice_unclosed(&slice.slice_id, &timeout_reason);
+            tracing::warn!(
+                %attempt_id,
+                slice_id = %slice.slice_id,
+                reason = %timeout_reason,
+                "gateway settlement grace G elapsed; slice marked unclosed and enclosing scopes frozen"
+            );
+            GatewaySliceCloseOutcome::TimedOutUnclosed {
+                slice_id: slice.slice_id,
+                reason: timeout_reason,
+            }
+        })
+    }
+
+    fn flush_owed_revokes(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.flush_owed_revokes_inner().await;
         })
     }
 }
@@ -985,6 +1474,7 @@ struct ServeOpts {
     gateway_url: Option<String>,
     gateway_control_token: String,
     gateway_slice_max_tokens: u64,
+    gateway_settlement_grace_ms: u64,
     node_session_listen: Option<String>,
     node_lease_ttl_ms: u64,
     node_renew_interval_ms: u64,
@@ -1095,6 +1585,7 @@ struct ControlSessionAuthorityHook {
     gateway_enabled: bool,
 }
 
+#[async_trait::async_trait]
 impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
     fn is_incarnation_lapsed(
         &self,
@@ -1133,17 +1624,24 @@ impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
                 continue;
             }
             let attempt_id = recovered.row.attempt_id;
+            let has_slice = self
+                .operational
+                .gateway_slice_for_attempt(attempt_id)
+                .ok()
+                .flatten()
+                .is_some();
             open.push(kata_node_session::PriorOpenAttempt {
                 attempt_id: attempt_id.to_string(),
-                uses_gateway_marks: self.gateway_enabled
-                    && is_agent_capsule_attempt(&self.operational, &self.cas, attempt_id),
+                uses_gateway_marks: has_slice
+                    || (self.gateway_enabled
+                        && is_agent_capsule_attempt(&self.operational, &self.cas, attempt_id)),
                 frame_written: !self.dispatcher.is_attempt_known_unsent(attempt_id),
             });
         }
         Ok(open)
     }
 
-    fn commit_hello_settlement(
+    async fn commit_hello_settlement(
         &self,
         node_id: &str,
         node_name: &str,
@@ -1172,6 +1670,7 @@ impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
         }
         self.dispatcher
             .settle_hello_prior_attempts(&worker_id, &verdicts)
+            .await
             .map_err(|err| err.to_string())?;
         if !node_id.is_empty() && prev_generation > 0 && prev_incarnation > 0 {
             let now_ms = i64::try_from(kata_types::time::now_ms()).unwrap_or(i64::MAX);
@@ -1582,14 +2081,20 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         Some(bound) => dispatcher_base.with_node_environment(bound),
         None => dispatcher_base,
     };
-    let dispatcher_base = match gateway_live.as_ref() {
-        Some((_, gw_client)) => {
-            dispatcher_base.with_gateway_slice_settler(Arc::new(ControlGatewaySliceSettler {
+    let escrow_returned_notify = Arc::new(tokio::sync::Notify::new());
+    let control_gateway_settler: Option<Arc<ControlGatewaySliceSettler>> =
+        gateway_live.as_ref().map(|(_, gw_client)| {
+            Arc::new(ControlGatewaySliceSettler {
                 client: Arc::clone(gw_client),
                 operational: Arc::clone(&operational),
-                cas: stage_cache.shared_cas(),
-            }))
-        }
+                grace: Duration::from_millis(opts.gateway_settlement_grace_ms.max(1)),
+                escrow_returned_notify: Arc::clone(&escrow_returned_notify),
+            })
+        });
+    let dispatcher_base = match control_gateway_settler.as_ref() {
+        Some(settler) => dispatcher_base.with_gateway_slice_settler(
+            Arc::clone(settler) as Arc<dyn kata_workflow::dispatcher::GatewaySliceSettler>
+        ),
         None => dispatcher_base,
     };
     let dispatcher_base = if opts.node_session_listen.is_some() {
@@ -1663,12 +2168,16 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         let accept_dispatcher = Arc::clone(&dispatcher);
         let accept_heartbeat = Arc::clone(&heartbeat);
         let source_main_id = cfg.node.id.clone();
-        let slice_minter: Option<Arc<dyn GatewaySliceMinter>> =
-            gateway_live.as_ref().map(|(url, client)| {
+        let slice_minter: Option<Arc<dyn GatewaySliceMinter>> = gateway_live
+            .as_ref()
+            .zip(control_gateway_settler.as_ref())
+            .map(|((url, client), settler)| {
                 Arc::new(ControlGatewaySliceMinter {
                     gateway_url: url.clone(),
                     client: Arc::clone(client),
+                    operational: Arc::clone(&operational),
                     cas: stage_cache.shared_cas(),
+                    settler: Arc::clone(settler),
                     max_tokens: opts.gateway_slice_max_tokens,
                 }) as Arc<dyn GatewaySliceMinter>
             });
@@ -1753,12 +2262,15 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                                     (entry.attempt_id, phase)
                                 })
                                 .collect();
-                            if let Err(err) = accept_dispatcher.reconcile_resumed_remote_node(
-                                &worker_id,
-                                node_incarnation,
-                                &held,
-                                &intake,
-                            ) {
+                            if let Err(err) = accept_dispatcher
+                                .reconcile_resumed_remote_node(
+                                    &worker_id,
+                                    node_incarnation,
+                                    &held,
+                                    &intake,
+                                )
+                                .await
+                            {
                                 tracing::warn!(
                                     %worker_id,
                                     error = %err,
@@ -1894,7 +2406,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     // cleanly as PROVEN AMBIGUOUS (never double-executing an in-flight stage),
     // activate recovered runners, and only then open dispatch and the HTTP API.
     let recovery = workflow_executor
-        .recover_in_flight_runs(startup_recovery_guard)
+        .recover_in_flight_runs_async(startup_recovery_guard)
+        .await
         .context("recover durable in-flight executions before readiness")?;
     let reconcile = workflow_executor.reconcile_claimed_controller_applications_at_boot();
     if reconcile.scanned > 0 {

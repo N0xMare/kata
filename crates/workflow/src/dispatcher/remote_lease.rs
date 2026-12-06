@@ -358,7 +358,7 @@ impl Dispatcher {
     ///   `ProvenAmbiguous`.
     /// * Any attempt NOT in `held_attempts` with absent or `Accepted` intake
     ///   settles `ProvenNotPerformed` immediately.
-    pub fn reconcile_resumed_remote_node(
+    pub async fn reconcile_resumed_remote_node(
         &self,
         worker_id: &str,
         node_incarnation: u64,
@@ -402,7 +402,10 @@ impl Dispatcher {
                 ),
             };
             self.clear_attempt_known_unsent(attempt_id);
-            match self.settle_capsule_attempt(
+            let gateway_outcome = self
+                .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+                .await;
+            match self.settle_capsule_attempt_with_gateway(
                 attempt_id,
                 &cause,
                 Some(worker_id),
@@ -410,6 +413,7 @@ impl Dispatcher {
                 SettlementReport::Unreported,
                 SettlementPremise::Live,
                 SettledAs::FailedUnlessStopped,
+                Some(&gateway_outcome),
             ) {
                 Ok(Some(_)) => settled.push(attempt_id),
                 Ok(None) => {}
@@ -422,8 +426,8 @@ impl Dispatcher {
     }
 
     /// Commit prior-incarnation attempt settlements computed during `Hello`
-    /// BEFORE `ControlWelcome` is sent to the node (ADR 0003 §4).
-    pub fn settle_hello_prior_attempts(
+    /// BEFORE `ControlWelcome` is sent to the node (ADR 0003 §4, §5).
+    pub async fn settle_hello_prior_attempts(
         &self,
         worker_id: &str,
         verdicts: &[(Ulid, RemoteHelloVerdict)],
@@ -447,7 +451,10 @@ impl Dispatcher {
                     ),
                 ),
             };
-            match self.settle_capsule_attempt(
+            let gateway_outcome = self
+                .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+                .await;
+            match self.settle_capsule_attempt_with_gateway(
                 attempt_id,
                 &cause,
                 Some(worker_id),
@@ -455,6 +462,7 @@ impl Dispatcher {
                 SettlementReport::Unreported,
                 SettlementPremise::Live,
                 SettledAs::FailedUnlessStopped,
+                Some(&gateway_outcome),
             ) {
                 Ok(Some(_)) => settled.push(attempt_id),
                 Ok(None) => {}
@@ -594,7 +602,10 @@ impl Dispatcher {
                     "remote node {worker_id} incarnation ({node_generation}, {node_incarnation}) \
                      lease window W elapsed without Resume or Hello"
                 );
-                match self.settle_capsule_attempt(
+                let gateway_outcome = self
+                    .close_gateway_slice_before_settlement(attempt_id, false, &cause)
+                    .await;
+                match self.settle_capsule_attempt_with_gateway(
                     attempt_id,
                     &cause,
                     Some(worker_id.as_str()),
@@ -602,6 +613,7 @@ impl Dispatcher {
                     SettlementReport::Unreported,
                     SettlementPremise::Live,
                     SettledAs::FailedUnlessStopped,
+                    Some(&gateway_outcome),
                 ) {
                     Ok(Some(_)) => {
                         info!(
