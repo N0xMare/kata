@@ -27,6 +27,9 @@ pub enum Operation {
     /// Enumerate recent executions (id, status, workflow name, started) so an
     /// agent that lost its `execution_id` can recover it.
     List,
+    /// Block until one of several executions settles or changes stage, or a
+    /// bounded timeout elapses (`kata run wait`): a multi-run `select`.
+    Wait,
     /// Approve a parked human gate.
     Approve,
     /// Reject a parked human gate.
@@ -76,6 +79,7 @@ impl Operation {
         Operation::Run,
         Operation::Observe,
         Operation::List,
+        Operation::Wait,
         Operation::Pause,
         Operation::Resume,
         Operation::StageOutput,
@@ -98,6 +102,7 @@ impl Operation {
             Operation::Run => "run",
             Operation::Observe => "observe",
             Operation::List => "list",
+            Operation::Wait => "wait",
             Operation::Pause => "pause",
             Operation::Resume => "resume",
             Operation::StageOutput => "stage_output",
@@ -126,6 +131,9 @@ impl Operation {
                 "Inspect an execution's status, active/failed stage, pause/approval state, and cost (set compact=true to omit stage_outputs)."
             }
             Operation::List => "List recent executions (id, workflow, status, submitted_at_ms).",
+            Operation::Wait => {
+                "Block until any listed execution settles or changes stage (wake_on), or timeout_secs elapses."
+            }
             Operation::Pause => {
                 "Durably pause a running execution at its next stage boundary (in-flight stage finishes cleanly)."
             }
@@ -176,6 +184,7 @@ mod tests {
                 | Operation::Run
                 | Operation::Observe
                 | Operation::List
+                | Operation::Wait
                 | Operation::Pause
                 | Operation::Resume
                 | Operation::StageOutput
@@ -189,12 +198,12 @@ mod tests {
             };
             assert!(covered);
         }
-        assert_eq!(Operation::ALL.len(), 15);
+        assert_eq!(Operation::ALL.len(), 16);
 
         let mut names: Vec<&str> = Operation::ALL.iter().map(|op| op.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15, "operation wire names must be unique");
+        assert_eq!(names.len(), 16, "operation wire names must be unique");
     }
 
     #[test]

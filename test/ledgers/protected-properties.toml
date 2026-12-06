@@ -15160,12 +15160,12 @@ reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in 
 acknowledged = true
 [[construct]]
 id = "op-contract"
-statement = "The class-A operations are one closed set of exactly 11 with unique, stable snake_case wire names; each has one request and one response type whose JSON Schemas one descriptor table publishes in Operation::ALL order; and every operation's response travels in the uniform versioned envelope {op, schema_version, ok, data | error}"
+statement = "The class-A operations are one closed set of exactly 16 with unique, stable snake_case wire names; each has one request and one response type whose JSON Schemas one descriptor table publishes in Operation::ALL order; and every operation's response travels in the uniform versioned envelope {op, schema_version, ok, data | error}"
 host_dependent = false
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "a closed set of 11 operations, one request and one response schema each, answered in the versioned envelope"
+quote = "a closed set of 16 operations, one request and one response schema each, answered in the versioned envelope"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15173,7 +15173,7 @@ binary = "lib"
 test = "operation::tests::all_variants_are_covered_and_unique"
 kind = "host-free"
 layer = "L1"
-pins = "ALL has 11 entries and 11 distinct as_str names"
+pins = "ALL has 16 entries and 16 distinct as_str names"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15205,7 +15205,7 @@ binary = "lib"
 test = "descriptor::tests::every_response_type_names_the_operation_that_publishes_its_schema"
 kind = "host-free"
 layer = "L1"
-pins = "for each of the 11 response types R, some descriptor has op == R::OP and response_schema == schema_for!(R)"
+pins = "for each of the 16 response types R, some descriptor has op == R::OP and response_schema == schema_for!(R)"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15628,7 +15628,7 @@ layer = "L1"
 pins = "real `kata --format json check <pack>` emits a canonical `OpEnvelope<CheckResponse>` JSON document on stdout"
 [[construct]]
 id = "sdk-operation-methods"
-statement = "The SDK fronts 8 of the 11 operations, each under EXACTLY ONE public method spelled with the contract's word, and gives no unfronted operation's word to any method; invoke_op posts any operation to /ops and returns the envelope uninterpreted; forge_reconcile decodes the contract's own envelope — a success to its exports, a refusal to OperationRefused carrying the envelope's OpError, anything else to an invalid-body error"
+statement = "The SDK fronts class-A operations under EXACTLY ONE public method spelled with the contract's word, and gives no unfronted operation's word to any method; invoke_op posts any operation to /ops and returns the envelope uninterpreted; forge_reconcile and wait decode the contract's own envelope — a success to its payload, a refusal to OperationRefused carrying the envelope's OpError, anything else to an invalid-body error"
 host_dependent = false
 
 [[construct.citation]]
@@ -15669,7 +15669,7 @@ binary = "transport_bounds_tests"
 test = "invoke_op_outlasts_the_silence_of_an_operation_whose_server_waits_before_answering"
 kind = "host-free"
 layer = "L1"
-pins = "against a raw socket that answers any request with one fixed envelope after a silence past DEFAULT_READ_TIMEOUT, `invoke_op(\"run\")` returns that envelope (`ok == true`) and `invoke_op(\"forge_reconcile\")` returns Ok, while `invoke_op(\"observe\")` fails `TransportStalled { phase: \"response\" }` (the request path is not read)"
+pins = "against a raw socket that answers any request with one fixed envelope after a silence past DEFAULT_READ_TIMEOUT, `invoke_op(\"run\")`, `invoke_op(\"forge_reconcile\")`, and `invoke_op(\"wait\")` return Ok, while `invoke_op(\"observe\")` fails `TransportStalled { phase: \"response\" }` (the request path is not read)"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -15788,7 +15788,7 @@ acknowledged = true
 
 [[construct]]
 id = "op-dispatch-node-operations"
-statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail, and — compact or not — one stage row per stage in stage-id order (status, loop iteration, elapsed, an exit_code read only off the accepted output, token_usage from the accepted output or a failed stage's terminal charge) with a state_cursor that moves when that state moves, the candidate commit and parked ref, the changed files of a settled candidate (no VCS diff while the run is in flight; a refused diff reports none and observe still answers), and a live attempt's bounded progress ring unless its stage's progress_visibility is off or the run is terminal; list returns most recent first honouring limit; an absent execution or workflow is not_found"
+statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail, and — compact or not — one stage row per stage in stage-id order (status, loop iteration, elapsed, an exit_code read only off the accepted output, token_usage from the accepted output or a failed stage's terminal charge) with a state_cursor that moves when that state moves, the candidate commit and parked ref, the changed files of a settled candidate (no VCS diff while the run is in flight; a refused diff reports none and observe still answers), and a live attempt's bounded progress ring unless its stage's progress_visibility is off or the run is terminal; list returns most recent first honouring limit; wait (a multi-run select over 1..=MAX_WAIT_EXECUTION_IDS ids, bounded by timeout_secs in 1..=MAX_WAIT_TIMEOUT_SECS, refused `usage` outside it, never clamped) wakes on a watched run settling, or under stage_change on its state_cursor moving or a stale known_states cursor at entry, names the woken ids in request order, answers an elapsed bound as a success with timed_out and no woken id, and snapshots every watched run compact; an absent execution or workflow is not_found"
 host_dependent = false
 
 [[construct.citation]]
@@ -15930,6 +15930,30 @@ test = "an_isolated_run_reports_its_parked_candidate_and_changed_files"
 kind = "host-free"
 layer = "L1"
 pins = "a worktree-isolated run observed in flight names its candidate and spends no recorded_commit_diff (a counting provider reads 0); once failed and parked, observe reports parked/<exec>, the commit git names there and exactly the paths `git diff --name-only` lists; a provider then refusing the diff leaves observe answering with no changed files"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_terminal_wait_wakes_on_the_first_run_to_settle"
+kind = "host-free"
+layer = "L1"
+pins = "a terminal wait over a run parked on a blocking request (read raw: one awaiting_input attempt) and a fast run wakes inside its 60 s bound naming only the fast run, whose own record reads completed; both compact snapshots answer in request order, the parked one running"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_stage_change_wait_wakes_on_a_stale_cursor_and_on_a_transition"
+kind = "host-free"
+layer = "L1"
+pins = "a stage_change wait handed a stale known_states cursor wakes at entry; handed the current cursor of a parked run it times out after its 1 s bound with no woken id and the cursor unchanged; parked again, it wakes on an operator's answer well inside its 120 s bound with a moved cursor"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "malformed_waits_are_refused"
+kind = "host-free"
+layer = "L1"
+pins = "wait refuses `usage` for no ids, 33 ids, a blank id, timeout_secs 0 and 601; an unknown or malformed id is `not_found`"
 
 [[construct.unpinned]]
 missing = "clause"

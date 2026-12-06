@@ -9,6 +9,8 @@
 //! posts an `assignment_id` to `/executions/{id}/approve`), so these structs bind
 //! the `/ops` and MCP faces, not every face.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +155,42 @@ pub struct ObserveRequest {
     /// (use `stage_output` to inspect a specific stage on demand).
     #[serde(default)]
     pub compact: bool,
+}
+
+/// Most executions one [`WaitRequest`] may watch.
+pub const MAX_WAIT_EXECUTION_IDS: usize = 32;
+
+/// [`WaitRequest::timeout_secs`] when omitted.
+pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 60;
+
+/// Ceiling on [`WaitRequest::timeout_secs`]; a larger value is refused, never clamped.
+pub const MAX_WAIT_TIMEOUT_SECS: u64 = 600;
+
+/// What wakes a [`WaitRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitCondition {
+    /// A run settles or its state_cursor moves.
+    #[default]
+    StageChange,
+    /// A run settles.
+    Terminal,
+}
+
+/// `Operation::Wait` — block until a watched execution wakes the wait, or the timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitRequest {
+    /// Execution ids to watch (1..=32).
+    pub execution_ids: Vec<String>,
+    /// Bound in seconds (1..=600, default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Wake condition.
+    #[serde(default)]
+    pub wake_on: WaitCondition,
+    /// Last-seen state_cursor or status per id; a mismatch wakes stage_change at once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known_states: BTreeMap<String, String>,
 }
 
 /// Default byte ceiling on [`StageOutputRequest::tail_bytes`].

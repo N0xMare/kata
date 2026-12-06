@@ -246,7 +246,7 @@ checker refuses a row without an entry and an entry without a row.
 | Discharge stop | operation `discharge_stop`; `kata run discharge-stop` | an attributed, durable, non-overwritable operator assertion that clears the parking latch and nothing else | `discharge-stop` |
 | Backup and restore | `kata backup [--recoverable]`; `kata restore` | manifest versions 2 and 7 only, every member verified before any activation, never a partial target | `backup-restore` |
 | Recovery capture | `kata backup --recoverable` | every authoritative store exported under one exclusive hold; nothing published on failure | `recovery-capture` |
-| Operation contract | no authored form: `kata_op_contract::Operation` | a closed set of 11 operations, one request and one response schema each, answered in the versioned envelope | `op-contract` |
+| Operation contract | no authored form: `kata_op_contract::Operation` | a closed set of 16 operations, one request and one response schema each, answered in the versioned envelope | `op-contract` |
 | Operation errors and exit codes | no authored form: every failed operation and every `kata` exit | six typed codes with a total, stable exit mapping; network and capacity retryable | `op-error-exit-contract` |
 | REST operations route | `POST /api/v1/ops/{operation}` | every operation through the one shared dispatch, answered 200 with its envelope | `rest-ops-anchor` |
 | API route scope | `[api.auth] type = "signed_token"`; `kata api-token mint --scope ...` | a scope required per matched route template, unclassified routes failing closed to Admin | `api-route-scope` |

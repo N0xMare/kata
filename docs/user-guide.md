@@ -215,6 +215,7 @@ Common operator commands against `--api-url` (or `KATA_API_URL`):
 |---|---|
 | `kata check <pack.star>` | Statically compile and validate a workflow pack without running it |
 | `kata run <pack.star> --watch` | Submit a SourceBundle and stream live stage transitions until terminal |
+| `kata run wait <id>... [--timeout-secs <n>] [--wake-on terminal\|stage-change]` | Block on up to 32 executions at once (the `wait` operation, `POST /api/v1/ops/wait`) until any settles — or, with `stage-change`, moves a stage — or the bound elapses; prints `timed_out`, `woken_ids` and a compact snapshot of each. Exits non-zero on an elapsed bound or a woken failed/cancelled run |
 | `kata ps` | List executions, status, worker assignment, and metered cost |
 | `kata show <id>` | Inspect full execution state, stage outputs, token usage, and capsule network posture |
 | `kata approve <id>` / `kata reject <id>` | Resolve a pending human gate or escalated review loop |

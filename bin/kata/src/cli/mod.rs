@@ -33,7 +33,7 @@ use kata_types::execution::{ExecutionRecord, ExecutionStatus};
 pub use output::OutputFormat;
 pub use types::{
     ApiTokenCmd, BundleCmd, CliApiScope, ContextCmd, EvidenceCmd, FactoryCmd, MemoryCmd, RunCmd,
-    SkillCmd, SkillHost, SteerCmd, WorkflowsCmd,
+    SkillCmd, SkillHost, SteerCmd, WaitWakeOn, WorkflowsCmd,
 };
 
 use self::context::{ClientConfig, ContextEntry, config_path, resolve_current_endpoint};

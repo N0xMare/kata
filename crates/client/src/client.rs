@@ -12,8 +12,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kata_op_contract::requests::ForgeReconcileRequest;
-use kata_op_contract::responses::{ForgeReconcileResponse, ReconciledForgeExport};
+use kata_op_contract::requests::{ForgeReconcileRequest, WaitRequest};
+use kata_op_contract::responses::{ForgeReconcileResponse, ReconciledForgeExport, WaitResponse};
 use kata_op_contract::{OpEnvelope, Operation};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -1180,10 +1180,12 @@ impl KataClient {
     /// `kata mcp --connect` proxy relays it. A typed method over this route
     /// ([`Self::forge_reconcile`]) decodes the contract's own envelope instead.
     ///
-    /// **No read bound for `run` and `forge_reconcile`.** Their server writes
+    /// **No read bound for `run`, `wait` and `forge_reconcile`.** Their server writes
     /// nothing until a wait the server itself bounds has ended: a `run` compiles,
     /// submits, and then honours `wait` for up to
-    /// [`MAX_RUN_WAIT_SECS`](kata_op_contract::requests::MAX_RUN_WAIT_SECS), and a
+    /// [`MAX_RUN_WAIT_SECS`](kata_op_contract::requests::MAX_RUN_WAIT_SECS), a `wait`
+    /// parks for up to its `timeout_secs` (at most
+    /// [`MAX_WAIT_TIMEOUT_SECS`](kata_op_contract::requests::MAX_WAIT_TIMEOUT_SECS)), and a
     /// `forge_reconcile` drives every pending export under the server's
     /// per-command deadlines ([`Self::forge_reconcile`]).
     /// [`Self::DEFAULT_READ_TIMEOUT`] would give up on that silence after the
@@ -1199,6 +1201,7 @@ impl KataClient {
         arguments: &serde_json::Value,
     ) -> Result<serde_json::Value, KataClientError> {
         let http = if operation == Operation::Run.as_str()
+            || operation == Operation::Wait.as_str()
             || operation == Operation::ForgeReconcile.as_str()
         {
             &self.inner.unbounded_http
@@ -1259,6 +1262,42 @@ impl KataClient {
             }
             _ => Err(KataClientError::invalid_body(
                 "a forge_reconcile envelope carries neither exactly its data nor exactly its error",
+            )),
+        }
+    }
+
+    /// `POST /api/v1/ops/wait` — `kata run wait`: block until a watched execution
+    /// wakes the wait or its `timeout_secs` elapses, decoded as the operation
+    /// contract's own [`WaitResponse`]. An elapsed bound is a success with
+    /// `timed_out: true`, not an error.
+    ///
+    /// **No read bound**, like [`Self::invoke_op`] for `wait`: the server is silent
+    /// for up to the request's own `timeout_secs`, which the server bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`KataClientError::OperationRefused`] carrying the contract's
+    /// [`OpError`](kata_op_contract::OpError) when the server refuses it: a
+    /// malformed request (`usage`) or an id naming no execution (`not_found`).
+    /// Else the transport's and decoding's own errors.
+    pub async fn wait(&self, request: &WaitRequest) -> Result<WaitResponse, KataClientError> {
+        let operation = Operation::Wait;
+        let resp = self
+            .inner
+            .unbounded_http
+            .post(self.url(&format!("/ops/{operation}")))
+            .json(request)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        let envelope: OpEnvelope<WaitResponse> = decode_json(resp).await?;
+        match (envelope.ok, envelope.data, envelope.error) {
+            (true, Some(data), None) => Ok(data),
+            (false, None, Some(error)) => {
+                Err(KataClientError::OperationRefused { operation, error })
+            }
+            _ => Err(KataClientError::invalid_body(
+                "a wait envelope carries neither exactly its data nor exactly its error",
             )),
         }
     }

@@ -166,6 +166,7 @@ fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
         "run",
         "observe",
         "list",
+        "wait",
         "pause",
         "resume",
         "cancel",

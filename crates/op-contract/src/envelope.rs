@@ -44,7 +44,7 @@ pub struct OpEnvelope<T> {
 
 /// The typed response of exactly one [`Operation`]: the type an envelope tagged
 /// [`Self::OP`] carries as `data`, whose schema is `OP`'s published
-/// `response_schema`. Sealed: implemented for the eleven contract responses
+/// `response_schema`. Sealed: implemented for the sixteen contract responses
 /// (`descriptor::operation_table`) and implementable nowhere else, so an
 /// envelope built from [`Self::OP`] cannot tag a payload with an operation it
 /// is not the response of. [`OpEnvelope::ok`] itself takes any `op` and any

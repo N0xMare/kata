@@ -340,8 +340,9 @@ async fn invoke_op_outlasts_the_silence_of_an_operation_whose_server_waits_befor
     let client = KataClient::new(&base_url).expect("client");
 
     let arguments = serde_json::json!({});
-    let (run, reconcile, observe) = tokio::join!(
+    let (run, wait, reconcile, observe) = tokio::join!(
         client.invoke_op("run", &arguments),
+        client.invoke_op("wait", &arguments),
         client.invoke_op("forge_reconcile", &arguments),
         client.invoke_op("observe", &arguments),
     );
@@ -350,6 +351,10 @@ async fn invoke_op_outlasts_the_silence_of_an_operation_whose_server_waits_befor
          silence is the bounded wait the request asked for",
     );
     assert_eq!(run["ok"], true, "the relayed envelope: {run}");
+    wait.expect(
+        "a `wait` whose server is silent past DEFAULT_READ_TIMEOUT must still be answered: the \
+         silence is the bounded park the request asked for",
+    );
     reconcile.expect(
         "a `forge_reconcile` whose server is silent past DEFAULT_READ_TIMEOUT must still be \
          answered: the server's per-command deadlines bound it",

@@ -1291,3 +1291,70 @@ async fn forge_reconcile_decodes_the_contracts_success_envelope() {
         serde_json::to_value(&exports).unwrap()
     );
 }
+
+/// **`KataClient::wait` decodes both success envelopes and typed refusals.**
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn wait_decodes_success_and_typed_refusals() {
+    use kata_client::{WaitCondition, WaitRequest};
+    use kata_op_contract::{OpErrorCode, Operation};
+
+    let (client, _boot) = boot_real_server().await;
+    let execution = client
+        .run_starlark(
+            "only = stage(id = \"only\", agent = \"default\", prompt = \"hi\")\n\
+             workflow(\"wait-sdk\", root = [only])\n",
+            Some("wait-sdk.star"),
+        )
+        .await
+        .expect("submit");
+    let exec_id = execution.id().to_string();
+
+    let answer = client
+        .wait(&WaitRequest {
+            execution_ids: vec![exec_id.clone()],
+            timeout_secs: Some(30),
+            wake_on: WaitCondition::Terminal,
+            known_states: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect("wait decodes success envelope");
+    assert!(!answer.timed_out);
+    assert_eq!(answer.woken_ids, [exec_id.as_str()]);
+    assert_eq!(answer.executions.len(), 1);
+    assert!(answer.executions[0].terminal);
+
+    let err = client
+        .wait(&WaitRequest {
+            execution_ids: vec![exec_id.clone()],
+            timeout_secs: Some(0),
+            wake_on: WaitCondition::Terminal,
+            known_states: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect_err("timeout_secs = 0 refused");
+    match err {
+        KataClientError::OperationRefused { operation, error } => {
+            assert_eq!(operation, Operation::Wait);
+            assert_eq!(error.code, OpErrorCode::Usage);
+        }
+        other => panic!("expected OperationRefused(Usage), got {other:?}"),
+    }
+
+    let err = client
+        .wait(&WaitRequest {
+            execution_ids: vec!["not-a-ulid".to_owned()],
+            timeout_secs: Some(1),
+            wake_on: WaitCondition::Terminal,
+            known_states: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect_err("unknown id refused");
+    match err {
+        KataClientError::OperationRefused { operation, error } => {
+            assert_eq!(operation, Operation::Wait);
+            assert_eq!(error.code, OpErrorCode::NotFound);
+        }
+        other => panic!("expected OperationRefused(NotFound), got {other:?}"),
+    }
+}

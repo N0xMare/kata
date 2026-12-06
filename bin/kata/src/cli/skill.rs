@@ -264,7 +264,7 @@ Use these kata MCP tools:
    inline `{ "workflow_starlark": "<source>" }` body. Set `wait: true` (bounded)
    to avoid extra poll rounds on fast runs.
 5. **`observe`** — read an execution's state (`{ "execution_id": "<id>", "compact": true }`).
-   Poll until `data.terminal == true` (`completed` / `failed` / `cancelled`) or
+   Read until `data.terminal == true` (or block on `wait`) (`completed` / `failed` / `cancelled`) or
    inspect `data.paused`, `data.pending_approvals`, `data.failure_reason`, and
    `data.completed_stages`.
 6. **`stage_output`** — fetch tail-bounded output (`tail_bytes`, default 8192)
@@ -275,6 +275,11 @@ Use these kata MCP tools:
    live workers to terminate.
 8. **`list`** — enumerate recent executions (id, status, workflow, started) when
    you need to find a run you did not just submit.
+9. **`wait`** — block on up to 32 runs at once instead of polling `observe`:
+   `{ "execution_ids": ["<id>", ...], "wake_on": "terminal" }` returns when any
+   settles (`"stage_change"`, the default, also wakes on a stage move; pass the
+   last `state_cursor` per id in `known_states`). Bounded by `timeout_secs`
+   (default 60, max 600); `data.timed_out` / `data.woken_ids` say why it woke.
 
 ## Discovering the DSL (token-efficient)
 

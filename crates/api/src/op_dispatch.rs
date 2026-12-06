@@ -5,8 +5,8 @@
 //! [`WorkflowExecutor`] method. The faces that reach it are the REST
 //! `POST /ops/{operation}` route ([`crate::rest::ops`]) and what rides that route:
 //! the attached `kata mcp` binding's proxy (`kata::cli::mcp`),
-//! `kata run discharge-stop`, and `kata run forge-reconcile` through the Rust
-//! SDK's `forge_reconcile`. The CLI's other verbs (`kata run approve`,
+//! `kata run discharge-stop`, `kata run wait` through the Rust SDK's `wait`,
+//! and `kata run forge-reconcile` through the Rust SDK's `forge_reconcile`. The CLI's other verbs (`kata run approve`,
 //! `reject`, `cancel`, `promote`, …) and the SDK's other typed methods use the
 //! REST resource routes, which call the executor themselves, and the workstation-local
 //! forms (`author`, a path-form or `all` `check`) are served by the CLI and the
@@ -28,6 +28,7 @@
 //! | `Run`     | [`WorkflowExecutor::compile_ref_execution_program`] (library ref) or [`crate::executor::compile_inline_starlark_execution_program`] (inline `.star` body) + [`WorkflowExecutor::submit_execution_program`] | submit a compiled program; returns the new execution id + status. A run carries exactly one source (ref XOR inline body); a bad inline body returns structured compile diagnostics as a `usage` error. `wait` is honored HERE, bounded by `wait_timeout_secs` (default [`kata_op_contract::requests::DEFAULT_RUN_WAIT_SECS`], ceiling [`kata_op_contract::requests::MAX_RUN_WAIT_SECS`]); an expired bound is a SUCCESS carrying `wait_timed_out: true`, never an error. |
 //! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, terminal detail, per-stage summaries in stage-id order with runtime children after their base (always, even `compact`), the candidate commit / parked ref / changed files (diffed only once terminal, paused or awaiting approval), the in-flight attempt's bounded in-memory progress, and a `state_cursor` fingerprint. |
 //! | `List`    | [`WorkflowExecutor::list_executions`] | enumerate recent executions (id, status, workflow name, started) so a caller that lost an `execution_id` can recover it. |
+//! | `Wait`    | [`WorkflowExecutor::get_execution`] + the operational plane's liveness wake | a multi-run `select`: block until any of up to [`kata_op_contract::requests::MAX_WAIT_EXECUTION_IDS`] executions settles (`wake_on: terminal`) or moves its `state_cursor` (`stage_change`, also woken at once by a stale `known_states` cursor), bounded by `timeout_secs` (default [`kata_op_contract::requests::DEFAULT_WAIT_TIMEOUT_SECS`], ceiling [`kata_op_contract::requests::MAX_WAIT_TIMEOUT_SECS`], refused above it). An elapsed bound is a SUCCESS with `timed_out: true`. Answers a compact observe of every watched execution, in request order. |
 //! | `Approve` | [`WorkflowExecutor::approve`] | resolves the parked assignment for the execution first. |
 //! | `Reject`  | [`WorkflowExecutor::reject`] | as approve, then records a rejection reason. |
 //! | `Cancel`  | [`WorkflowExecutor::cancel`] | Asks every live attempt's worker to stop, recording the ask durably first; returns whether any was ASKED (`stop_requested`). Terminal runs are idempotent (`false`). The worker's own terminal frame is the acknowledgement, and parking refuses until it lands. |
@@ -40,16 +41,18 @@ use std::sync::Arc;
 
 use kata_op_contract::requests::{
     ApproveRequest, CancelRequest, CheckRequest, ClusterStatusRequest, DEFAULT_RUN_WAIT_SECS,
-    DEFAULT_STAGE_OUTPUT_TAIL_BYTES, DischargeStopRequest, ForgeReconcileRequest, ListRequest,
-    MAX_RUN_WAIT_SECS, MAX_STAGE_OUTPUT_TAIL_BYTES, ObserveRequest, PauseRequest, PromoteRequest,
-    RejectRequest, ResumeRequest, RunRequest, StageOutputRequest,
+    DEFAULT_STAGE_OUTPUT_TAIL_BYTES, DEFAULT_WAIT_TIMEOUT_SECS, DischargeStopRequest,
+    ForgeReconcileRequest, ListRequest, MAX_RUN_WAIT_SECS, MAX_STAGE_OUTPUT_TAIL_BYTES,
+    MAX_WAIT_EXECUTION_IDS, MAX_WAIT_TIMEOUT_SECS, ObserveRequest, PauseRequest, PromoteRequest,
+    RejectRequest, ResumeRequest, RunRequest, StageOutputRequest, WaitCondition, WaitRequest,
 };
 use kata_op_contract::responses::{
     ApproveResponse, CancelResponse, CheckDiagnostic, CheckResponse, ClusterStatusResponse,
     DEFAULT_LIST_LIMIT, DischargeStopResponse, ExecutionSummary, ForgeReconcileResponse,
     ListResponse, LiveStageProgress, ObserveResponse, PauseResponse, PromoteResponse,
     ReconciledForgeExport, ReconciledForgeIntent, RejectResponse, ResumeResponse, RunResponse,
-    StageCapsuleNetwork, StageOutputResponse, StageSummary, StageTokenUsage, WorkerBrief,
+    StageCapsuleNetwork, StageOutputResponse, StageSummary, StageTokenUsage, WaitResponse,
+    WorkerBrief,
 };
 use kata_op_contract::{OpEnvelope, OpError, Operation};
 use kata_program::execution_program::{
@@ -123,6 +126,7 @@ async fn invoke_operation_as(
         Operation::Run => run(engine, arguments).await,
         Operation::Observe => observe(engine, arguments).await,
         Operation::List => list(engine, arguments),
+        Operation::Wait => wait(engine, arguments).await,
         Operation::Pause => pause(engine, arguments),
         Operation::Resume => resume(engine, arguments),
         Operation::StageOutput => stage_output(engine, arguments),
@@ -144,7 +148,7 @@ async fn invoke_operation_as(
 /// The `match` is exhaustive over [`Operation`]: adding a variant fails to
 /// compile until its scope is declared here — the same anti-drift guarantee
 /// [`invoke_operation`] gives for the executor binding. Read, scaffold, submit,
-/// and runtime lifecycle controls (`pause` / `resume` / `cancel`) are `Operate`;
+/// wait, and runtime lifecycle controls (`pause` / `resume` / `cancel`) are `Operate`;
 /// human-gate and destructive landing mutations stay `Approve`.
 #[must_use]
 pub const fn operation_required_scope(op: Operation) -> ApiScope {
@@ -158,6 +162,7 @@ pub const fn operation_required_scope(op: Operation) -> ApiScope {
         | Operation::Run
         | Operation::Observe
         | Operation::List
+        | Operation::Wait
         | Operation::Pause
         | Operation::Resume
         | Operation::Cancel
@@ -476,20 +481,56 @@ fn compile_run_program(
 
 async fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
     let req: ObserveRequest = deserialize(arguments)?;
-    // Match the REST `GET /executions/{id}` semantics: a malformed or unknown id
-    // is a not-found, not a usage error.
+    let approvals = engine.pending_approvals().unwrap_or_default();
+    let reads = read_observe_inputs(engine, &req.execution_id, &approvals)?;
+    to_value(observe_snapshot(engine, reads, req.compact).await)
+}
+
+/// Everything an observe projects, read from the operational plane alone — no
+/// VCS read. [`wait`] re-reads it on every wake; the changed-files diff is
+/// read only by [`observe_snapshot`].
+struct ObserveInputs {
+    record: ExecutionRecord,
+    program: ExecutionProgram,
+    attempts: Vec<kata_core::operational::RecoveredAttempt>,
+    iterations: std::collections::BTreeMap<Ulid, u32>,
+    pending_approvals: Vec<String>,
+    head: Option<kata_core::operational::ExecutionWorkTreeHead>,
+    stages: Vec<StageSummary>,
+    now_ms: u64,
+}
+
+impl ObserveInputs {
+    /// The [`ObserveResponse::state_cursor`] this read projects to.
+    fn state_cursor(&self) -> String {
+        compute_state_cursor(
+            &status_label(&self.record.status),
+            matches!(self.record.status, ExecutionStatus::Paused),
+            &self.pending_approvals,
+            &self.stages,
+        )
+    }
+}
+
+/// Read one execution's [`ObserveInputs`]. Matches the REST
+/// `GET /executions/{id}` semantics: a malformed or unknown id is a not-found,
+/// not a usage error.
+fn read_observe_inputs(
+    engine: &Arc<WorkflowExecutor>,
+    execution_id: &str,
+    all_pending_approvals: &[kata_types::approval::PendingApproval],
+) -> Result<ObserveInputs, OpError> {
     let record = engine
-        .try_get_execution(&req.execution_id)
+        .try_get_execution(execution_id)
         .map_err(executor_error_to_op_error)?
-        .ok_or_else(|| OpError::not_found(format!("execution {} not found", req.execution_id)))?;
-    let req_id = Ulid::from_string(&req.execution_id)
+        .ok_or_else(|| OpError::not_found(format!("execution {execution_id} not found")))?;
+    let req_id = Ulid::from_string(execution_id)
         .map_err(|error| OpError::engine(format!("served execution id does not parse: {error}")))?;
     // The invocation graph folds over the assignment population;
     // capsule attempts carry their stage liveness on the chain's own rows, so
     // `last_stage`/`current_stage` merge them in rather than reading absent.
-    let attempts = engine
-        .execution_lifecycle()
-        .db()
+    let db = engine.execution_lifecycle().db();
+    let attempts = db
         .attempts_for_execution(req_id)
         .map_err(|error| OpError::engine(format!("read attempts for {req_id}: {error}")))?;
     let program = engine
@@ -497,17 +538,11 @@ async fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Val
         .map_err(executor_error_to_op_error)?;
     let iterations = capsule_loop_iterations(engine, req_id, &attempts, &program)
         .map_err(executor_error_to_op_error)?;
-    let pending_approvals = engine
-        .pending_approvals()
-        .map(|gates| {
-            gates
-                .into_iter()
-                .filter(|g| g.execution_id == req.execution_id)
-                .map(|g| g.stage_name)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let db = engine.execution_lifecycle().db();
+    let pending_approvals = all_pending_approvals
+        .iter()
+        .filter(|g| g.execution_id == execution_id)
+        .map(|g| g.stage_name.clone())
+        .collect::<Vec<_>>();
     let terminal_charges = db
         .terminal_stage_charges(req_id)
         .map_err(|error| OpError::engine(format!("read terminal charges for {req_id}: {error}")))?;
@@ -524,6 +559,36 @@ async fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Val
         terminal_charges: &terminal_charges,
         now_ms,
     });
+    Ok(ObserveInputs {
+        record,
+        program,
+        attempts,
+        iterations,
+        pending_approvals,
+        head,
+        stages,
+        now_ms,
+    })
+}
+
+/// Project [`ObserveInputs`] into the observe contract, adding the candidate's
+/// changed files (one VCS read, only for a settled execution) and the in-flight
+/// attempt's progress.
+async fn observe_snapshot(
+    engine: &Arc<WorkflowExecutor>,
+    reads: ObserveInputs,
+    compact: bool,
+) -> ObserveResponse {
+    let ObserveInputs {
+        record,
+        program,
+        attempts,
+        iterations,
+        pending_approvals,
+        head,
+        stages,
+        now_ms,
+    } = reads;
     let (base_commit, candidate_commit) = resolve_candidate_commits(&record, head.as_ref());
     let changed_files = observe_changed_files(
         engine,
@@ -546,14 +611,144 @@ async fn observe(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Val
         changed_files,
         live_progress,
     };
-    to_value(observe_response(
+    observe_response(
         record,
         &attempts,
         &iterations,
         pending_approvals,
-        req.compact,
+        compact,
         enrichment,
-    ))
+    )
+}
+
+/// Wait op: a multi-run `select`. Blocks until a watched execution wakes the
+/// wait under `wake_on`, or the bound elapses, then answers a compact observe
+/// snapshot of every watched execution.
+///
+/// The liveness handle is taken BEFORE the entry read: a commit landing between
+/// the entry read and the first park is then still unobserved by the handle, and
+/// the park returns at once instead of sleeping past it. Each wake re-reads the
+/// operational plane only; the VCS diff is read once, for the answer.
+async fn wait(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+    use kata_core::operational::liveness::Wake;
+
+    let req: WaitRequest = deserialize(arguments)?;
+    let budget = wait_budget(&req)?;
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut liveness = engine.execution_lifecycle().db().liveness();
+    let mut final_reads = wait_reads(engine, &req.execution_ids)?;
+    let entry_cursors: Vec<String> = final_reads
+        .iter()
+        .map(ObserveInputs::state_cursor)
+        .collect();
+    let mut woken: Vec<String> = req
+        .execution_ids
+        .iter()
+        .zip(final_reads.iter().zip(&entry_cursors))
+        .filter(|(id, (reads, cursor))| {
+            reads.record.status.is_terminal()
+                || (req.wake_on == WaitCondition::StageChange
+                    && req.known_states.get(id.as_str()).is_some_and(|prev| {
+                        prev != *cursor && prev != &status_label(&reads.record.status)
+                    }))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut timed_out = false;
+    while woken.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        // A bounded park: a writer outside the plane's publish is still caught
+        // within a second.
+        if liveness
+            .wait((deadline - now).min(std::time::Duration::from_secs(1)))
+            .await
+            == Wake::Closed
+        {
+            return Err(OpError::engine(
+                "the operational plane closed while waiting on executions",
+            ));
+        }
+        let current = wait_reads(engine, &req.execution_ids)?;
+        woken = req
+            .execution_ids
+            .iter()
+            .zip(current.iter().zip(&entry_cursors))
+            .filter(|(_, (reads, entry_cursor))| {
+                reads.record.status.is_terminal()
+                    || (req.wake_on == WaitCondition::StageChange
+                        && reads.state_cursor().as_str() != entry_cursor.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        final_reads = current;
+    }
+    // Project the exact `ObserveInputs` that decided `timed_out`/`woken_ids`,
+    // so the returned snapshots can never contradict the wake verdict and no
+    // redundant SQLite pass runs on exit.
+    let mut executions = Vec::with_capacity(final_reads.len());
+    for reads in final_reads {
+        executions.push(observe_snapshot(engine, reads, true).await);
+    }
+    to_value(WaitResponse {
+        timed_out,
+        woken_ids: woken,
+        executions,
+    })
+}
+
+/// [`ObserveInputs`] of each watched execution in request order, sharing one
+/// `pending_approvals` read across the batch.
+fn wait_reads(
+    engine: &Arc<WorkflowExecutor>,
+    execution_ids: &[String],
+) -> Result<Vec<ObserveInputs>, OpError> {
+    let approvals = engine.pending_approvals().unwrap_or_default();
+    execution_ids
+        .iter()
+        .map(|id| read_observe_inputs(engine, id, &approvals))
+        .collect()
+}
+
+/// Validate a [`WaitRequest`] and resolve its bound. Every refusal is a `usage`
+/// error naming the field: a bound the node cannot honor is refused, never clamped.
+fn wait_budget(req: &WaitRequest) -> Result<std::time::Duration, OpError> {
+    if req.execution_ids.is_empty() {
+        return Err(OpError::usage(
+            "`wait` requires at least one id in `execution_ids`",
+        ));
+    }
+    if req.execution_ids.len() > MAX_WAIT_EXECUTION_IDS {
+        return Err(OpError::usage(format!(
+            "`execution_ids` lists {} executions, above the {MAX_WAIT_EXECUTION_IDS} one wait may watch",
+            req.execution_ids.len()
+        )));
+    }
+    if req.execution_ids.iter().any(|id| id.trim().is_empty()) {
+        return Err(OpError::usage("`execution_ids` carries a blank id"));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(req.execution_ids.len());
+    for id in &req.execution_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(OpError::usage(format!(
+                "`execution_ids` lists duplicate id `{id}`"
+            )));
+        }
+    }
+    match req.timeout_secs {
+        None => Ok(std::time::Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS)),
+        Some(0) => Err(OpError::usage(
+            "`timeout_secs` must be at least 1 second; use `observe` to read without waiting",
+        )),
+        Some(secs) if secs > MAX_WAIT_TIMEOUT_SECS => Err(OpError::usage(format!(
+            "`timeout_secs` is {secs}, above the {MAX_WAIT_TIMEOUT_SECS}s ceiling; wait up to \
+             {MAX_WAIT_TIMEOUT_SECS}s and wait again"
+        ))),
+        Some(secs) => Ok(std::time::Duration::from_secs(secs)),
+    }
 }
 
 /// Milliseconds since the unix epoch (0 before it).

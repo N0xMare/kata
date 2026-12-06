@@ -11,12 +11,13 @@ use crate::operation::Operation;
 use crate::requests::{
     ApproveRequest, AuthorRequest, CancelRequest, CheckRequest, ClusterStatusRequest,
     DischargeStopRequest, ForgeReconcileRequest, ListRequest, ObserveRequest, PauseRequest,
-    PromoteRequest, RejectRequest, ResumeRequest, RunRequest, StageOutputRequest,
+    PromoteRequest, RejectRequest, ResumeRequest, RunRequest, StageOutputRequest, WaitRequest,
 };
 use crate::responses::{
     ApproveResponse, AuthorResponse, CancelResponse, CheckResponse, ClusterStatusResponse,
     DischargeStopResponse, ForgeReconcileResponse, ListResponse, ObserveResponse, PauseResponse,
     PromoteResponse, RejectResponse, ResumeResponse, RunResponse, StageOutputResponse,
+    WaitResponse,
 };
 
 /// The published contract for one operation: its stable name plus the derived
@@ -58,6 +59,7 @@ macro_rules! operation_table {
             (Operation::Run, RunRequest, RunResponse),
             (Operation::Observe, ObserveRequest, ObserveResponse),
             (Operation::List, ListRequest, ListResponse),
+            (Operation::Wait, WaitRequest, WaitResponse),
             (Operation::Pause, PauseRequest, PauseResponse),
             (Operation::Resume, ResumeRequest, ResumeResponse),
             (Operation::StageOutput, StageOutputRequest, StageOutputResponse),
@@ -117,6 +119,7 @@ mod tests {
         assert!(published_by::<RunResponse>());
         assert!(published_by::<ObserveResponse>());
         assert!(published_by::<ListResponse>());
+        assert!(published_by::<WaitResponse>());
         assert!(published_by::<PauseResponse>());
         assert!(published_by::<ResumeResponse>());
         assert!(published_by::<StageOutputResponse>());
@@ -228,6 +231,23 @@ mod tests {
             }
         );
         rt_req!(req::ListRequest, req::ListRequest { limit: Some(10) });
+        rt_req!(
+            req::WaitRequest,
+            req::WaitRequest {
+                execution_ids: vec!["01H".into(), "01J".into()],
+                timeout_secs: Some(30),
+                wake_on: req::WaitCondition::Terminal,
+                known_states: [("01H".to_owned(), "0123456789abcdef".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }
+        );
+        // The defaults: no timeout, stage_change, no known states.
+        let defaulted: req::WaitRequest =
+            serde_json::from_value(serde_json::json!({"execution_ids": ["01H"]})).unwrap();
+        assert_eq!(defaulted.wake_on, req::WaitCondition::StageChange);
+        assert_eq!(defaulted.timeout_secs, None);
+        assert!(defaulted.known_states.is_empty());
         rt_req!(
             req::PauseRequest,
             req::PauseRequest {
@@ -390,6 +410,15 @@ mod tests {
                         status: "running".into(),
                         submitted_at_ms: 0,
                     }],
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::Wait,
+                resp::WaitResponse {
+                    timed_out: false,
+                    woken_ids: vec!["01H".into()],
+                    executions: Vec::new(),
                 },
             ))
             .unwrap(),

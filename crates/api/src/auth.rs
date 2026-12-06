@@ -421,6 +421,7 @@ mod tests {
             "check",
             "author",
             "list",
+            "wait",
             "pause",
             "resume",
             "cancel",

@@ -13,10 +13,12 @@ use kata_client::operator_projection::{
 use kata_client::types::{ExecutionExternalInputAppendRequest, ExecutionHumanRequestAnswerRequest};
 use kata_client::{Execution, ExecutionRecord, KataClient};
 use kata_op_contract::OpError;
+use kata_op_contract::requests::{MAX_WAIT_TIMEOUT_SECS, WaitCondition, WaitRequest};
+use kata_op_contract::responses::WaitResponse;
 use serde::Serialize;
 
 use crate::cli::output::OutputFormat;
-use crate::cli::{RunCmd, SteerCmd, looks_like_path};
+use crate::cli::{RunCmd, SteerCmd, WaitWakeOn, looks_like_path};
 
 use super::fmt::{format_cost_micro_usd, format_duration_ms, format_ms_utc};
 use super::watch::watch_execution;
@@ -156,19 +158,13 @@ pub(crate) fn run_run_cmd(api_url: &str, cmd: RunCmd, format: OutputFormat) -> R
             }
             RunCmd::Current { active } => emit(&client.current_execution(active).await?),
             RunCmd::Wait {
-                execution_id,
+                execution_ids,
                 timeout_secs,
-                poll_ms,
+                wake_on,
             } => {
-                let exec = Execution::from_id(client, execution_id);
-                let record = exec
-                    .wait_for_terminal_with(
-                        Duration::from_secs(timeout_secs),
-                        Duration::from_millis(poll_ms),
-                    )
-                    .await?;
-                emit(&record)?;
-                exit_for_terminal_status(&record)
+                let answer = wait_for_runs(&client, execution_ids, timeout_secs, wake_on).await?;
+                emit(&answer)?;
+                exit_for_wait(&answer)
             }
             RunCmd::Approve {
                 execution_id,
@@ -268,6 +264,100 @@ pub(crate) fn run_run_cmd(api_url: &str, cmd: RunCmd, format: OutputFormat) -> R
             }
         }
     })
+}
+
+/// `kata run wait`: ride the `wait` operation until a listed execution wakes it
+/// or `timeout_secs` elapses. A bound above one server wait
+/// ([`MAX_WAIT_TIMEOUT_SECS`]) is waited out in consecutive waits, each carrying
+/// the previous answer's cursors as `known_states` so a stage move between two
+/// waits still wakes the next one.
+/// Ceiling-rounded seconds remaining until `deadline`, capped at one server
+/// wait ([`MAX_WAIT_TIMEOUT_SECS`]), or `None` once `deadline` has elapsed.
+fn next_wait_chunk_secs(now: std::time::Instant, deadline: std::time::Instant) -> Option<u64> {
+    let left = deadline.checked_duration_since(now)?;
+    if left.is_zero() {
+        return None;
+    }
+    let ceil_secs = left
+        .as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0));
+    Some(ceil_secs.min(MAX_WAIT_TIMEOUT_SECS))
+}
+
+async fn wait_for_runs(
+    client: &KataClient,
+    execution_ids: Vec<String>,
+    timeout_secs: u64,
+    wake_on: WaitWakeOn,
+) -> Result<WaitResponse> {
+    let wake_on = match wake_on {
+        WaitWakeOn::Terminal => WaitCondition::Terminal,
+        WaitWakeOn::StageChange => WaitCondition::StageChange,
+    };
+    let mut now = std::time::Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_secs(timeout_secs))
+        .unwrap_or_else(|| now + Duration::from_secs(MAX_WAIT_TIMEOUT_SECS));
+    let mut request = WaitRequest {
+        execution_ids,
+        timeout_secs: None,
+        wake_on,
+        known_states: std::collections::BTreeMap::new(),
+    };
+    loop {
+        let chunk_secs =
+            next_wait_chunk_secs(now, deadline).expect("loop exits before deadline is reached");
+        request.timeout_secs = Some(chunk_secs);
+        let answer = client.wait(&request).await?;
+        now = std::time::Instant::now();
+        if !answer.timed_out || now >= deadline {
+            return Ok(answer);
+        }
+        request.known_states = known_states(&answer);
+    }
+}
+
+/// The cursor of every snapshot that carries one, keyed by execution id.
+fn known_states(answer: &WaitResponse) -> std::collections::BTreeMap<String, String> {
+    answer
+        .executions
+        .iter()
+        .filter_map(|e| Some((e.execution_id.clone(), e.state_cursor.clone()?)))
+        .collect()
+}
+
+/// Map a `wait` answer onto the process exit contract: an elapsed bound is
+/// [`kata_client::KataClientError::WaitTimeout`], a woken run that failed or was
+/// cancelled the engine-class error [`exit_for_terminal_status`] gives it, and
+/// anything else success.
+fn exit_for_wait(answer: &WaitResponse) -> Result<()> {
+    if answer.timed_out {
+        return Err(kata_client::KataClientError::WaitTimeout.into());
+    }
+    for snapshot in answer
+        .executions
+        .iter()
+        .filter(|e| answer.woken_ids.contains(&e.execution_id))
+    {
+        match snapshot.status.as_str() {
+            "failed" => {
+                return Err(crate::cli::failed_execution_is_an_engine_error(
+                    &snapshot.execution_id,
+                    snapshot
+                        .failure_reason
+                        .as_deref()
+                        .unwrap_or("execution terminated with status failed"),
+                ));
+            }
+            "cancelled" => {
+                return Err(crate::cli::cancelled_execution_is_an_engine_error(
+                    &snapshot.execution_id,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The contract error a `discharge_stop` answer carries, when it is a refusal.
@@ -729,8 +819,125 @@ struct CancelAck {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cli_params;
+    use super::{exit_for_wait, known_states, parse_cli_params};
+    use crate::cli::{Cli, Command, RunCmd, WaitWakeOn};
+    use clap::Parser;
+    use kata_op_contract::responses::{ObserveResponse, WaitResponse};
     use serde_json::json;
+
+    /// `kata run wait` takes several ids, a total bound and a wake condition;
+    /// it needs at least one id, refuses a zero bound, and has no poll interval.
+    #[test]
+    fn run_wait_parses_many_ids_a_bound_and_a_wake_condition() {
+        let cli = Cli::try_parse_from([
+            "kata",
+            "run",
+            "wait",
+            "01A",
+            "01B",
+            "--timeout-secs",
+            "900",
+            "--wake-on",
+            "stage-change",
+        ])
+        .expect("parses");
+        let Command::Run {
+            cmd:
+                Some(RunCmd::Wait {
+                    execution_ids,
+                    timeout_secs,
+                    wake_on,
+                }),
+            ..
+        } = cli.command
+        else {
+            panic!("not run wait");
+        };
+        assert_eq!(execution_ids, ["01A", "01B"]);
+        assert_eq!(timeout_secs, 900);
+        assert_eq!(wake_on, WaitWakeOn::StageChange);
+
+        let Command::Run {
+            cmd:
+                Some(RunCmd::Wait {
+                    timeout_secs,
+                    wake_on,
+                    ..
+                }),
+            ..
+        } = Cli::try_parse_from(["kata", "run", "wait", "01A"])
+            .expect("parses")
+            .command
+        else {
+            panic!("not run wait");
+        };
+        assert_eq!((timeout_secs, wake_on), (60, WaitWakeOn::Terminal));
+
+        for refused in [
+            &["kata", "run", "wait"][..],
+            &["kata", "run", "wait", "01A", "--timeout-secs", "0"],
+            &["kata", "run", "wait", "01A", "--poll-ms", "100"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    fn snapshot(id: &str, status: &str, cursor: Option<&str>) -> ObserveResponse {
+        serde_json::from_value(json!({
+            "execution_id": id,
+            "workflow_name": "w",
+            "status": status,
+            "terminal": status != "running",
+            "state_cursor": cursor,
+        }))
+        .expect("a snapshot decodes")
+    }
+
+    /// The exit contract: an elapsed bound and a woken failed or cancelled run
+    /// are errors, and chunking never truncates a full-second budget down by 1.
+    #[test]
+    fn exit_for_wait_maps_timeouts_and_woken_failures() {
+        let answer = |timed_out: bool, woken: &[&str]| WaitResponse {
+            timed_out,
+            woken_ids: woken.iter().map(|s| (*s).to_owned()).collect(),
+            executions: vec![
+                snapshot("ok", "completed", Some("c1")),
+                snapshot("bad", "failed", None),
+                snapshot("stop", "cancelled", None),
+            ],
+        };
+        assert!(exit_for_wait(&answer(false, &["ok"])).is_ok());
+        let timeout = exit_for_wait(&answer(true, &[])).unwrap_err();
+        assert!(matches!(
+            timeout.downcast_ref::<kata_client::KataClientError>(),
+            Some(kata_client::KataClientError::WaitTimeout)
+        ));
+        for woken in ["bad", "stop"] {
+            let err = exit_for_wait(&answer(false, &[woken])).unwrap_err();
+            assert_eq!(crate::cli::exit_code_for_error(&err), 5, "{woken}: {err}");
+        }
+        assert_eq!(
+            known_states(&answer(true, &[])),
+            [("ok".to_owned(), "c1".to_owned())].into_iter().collect()
+        );
+
+        let base = std::time::Instant::now();
+        assert_eq!(
+            super::next_wait_chunk_secs(base, base + std::time::Duration::from_secs(60)),
+            Some(60),
+            "60s must send one 60s request, not 59s + 1s"
+        );
+        assert_eq!(
+            super::next_wait_chunk_secs(base, base + std::time::Duration::from_millis(59_001)),
+            Some(60),
+            "sub-second remainder rounds up rather than truncating to 59s"
+        );
+        assert_eq!(
+            super::next_wait_chunk_secs(base, base + std::time::Duration::from_secs(601)),
+            Some(super::MAX_WAIT_TIMEOUT_SECS)
+        );
+        assert_eq!(super::next_wait_chunk_secs(base, base), None);
+    }
 
     /// The CLI face — `--param name=value` parses the value as JSON when
     /// it parses, else as a bare string; the assembled `{name: value}` object is

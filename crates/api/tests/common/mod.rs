@@ -1585,6 +1585,8 @@ pub fn bind_assignment_to_execution(
     state.execution_id = execution_id;
 }
 
+pub mod diff_probe;
+
 pub fn evidence_record(
     execution_id: Ulid,
     created_at_ms: u64,

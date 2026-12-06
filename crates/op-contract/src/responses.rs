@@ -408,6 +408,17 @@ pub struct ListResponse {
     pub executions: Vec<ExecutionSummary>,
 }
 
+/// Response for `Operation::Wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitResponse {
+    /// Whether the bound elapsed before any watched execution woke the wait.
+    pub timed_out: bool,
+    /// The watched executions that woke the wait, in request order; empty on timeout.
+    pub woken_ids: Vec<String>,
+    /// A compact observe snapshot of every watched execution, in request order.
+    pub executions: Vec<ObserveResponse>,
+}
+
 /// Response for `Operation::Approve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApproveResponse {

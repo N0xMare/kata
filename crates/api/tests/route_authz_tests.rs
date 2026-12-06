@@ -218,6 +218,7 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
     // Operate-class operations over the SAME route are allowed through.
     for op in [
         "run",
+        "wait",
         "pause",
         "resume",
         "cancel",

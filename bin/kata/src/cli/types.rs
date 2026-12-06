@@ -312,6 +312,15 @@ pub enum FactoryCmd {
     },
 }
 
+/// `kata run wait --wake-on`: the CLI face of [`kata_op_contract::requests::WaitCondition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WaitWakeOn {
+    /// A listed execution settles.
+    Terminal,
+    /// A listed execution settles or moves a stage.
+    StageChange,
+}
+
 /// Operator subcommands under `kata run`.
 #[derive(Debug, Subcommand)]
 pub enum RunCmd {
@@ -336,13 +345,22 @@ pub enum RunCmd {
         #[arg(long)]
         active: bool,
     },
-    /// Wait for one execution to reach a terminal status.
+    /// Block until any listed execution settles (or, with
+    /// `--wake-on stage-change`, moves a stage), riding the `wait` operation.
+    /// Prints the wait's answer: `timed_out`, `woken_ids` and a compact
+    /// snapshot of every listed execution. A woken run that failed or was
+    /// cancelled, or an elapsed bound, exits non-zero.
     Wait {
-        execution_id: String,
-        #[arg(long, default_value_t = 60)]
+        /// Execution ids to watch (1..=32).
+        #[arg(required = true, num_args = 1..=32)]
+        execution_ids: Vec<String>,
+        /// Total bound in seconds (1..=2592000); longer than one server wait
+        /// (600 s) it is waited out in consecutive waits.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=2_592_000))]
         timeout_secs: u64,
-        #[arg(long, default_value_t = 500)]
-        poll_ms: u64,
+        /// What wakes the wait.
+        #[arg(long, value_enum, default_value_t = WaitWakeOn::Terminal)]
+        wake_on: WaitWakeOn,
     },
     /// Approve a parked human gate.
     Approve {

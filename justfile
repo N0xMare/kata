@@ -981,7 +981,7 @@ eval-live:
         start_ns="$(date +%s%N)"
         (cd "$proj" && "$kata_bin" --api-url "$api" run workflow.star --submit >"$tmp/submit-$id.json")
         exec_id="$(jq -r '.id' "$tmp/submit-$id.json")"
-        "$kata_bin" --api-url "$api" run wait "$exec_id" --timeout-secs "$per_task_timeout" --poll-ms 500 >"$tmp/wait-$id.json" || true
+        "$kata_bin" --api-url "$api" run wait "$exec_id" --timeout-secs "$per_task_timeout" >"$tmp/wait-$id.json" || true
         end_ns="$(date +%s%N)"
         wall_ms=$(( (end_ns - start_ns) / 1000000 ))
 
@@ -3628,8 +3628,8 @@ factory-self-improve-preflight-smoke: build-debug
     "$kata_bin" --api-url "$api" run show "$id" >"$tmp/initial-input.json"
     jq -e '(.evidence.external_inputs | length == 1) and .evidence.external_inputs[0].id == "factory-self-improve-preflight-001" and .evidence.external_inputs[0].channel == "operator_steering" and .evidence.external_inputs[0].source == "operator" and .evidence.external_inputs[0].text == "Validation-only self-improve evidence."' "$tmp/initial-input.json" >/dev/null
 
-    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 900 --poll-ms 250 >"$tmp/wait.json"
-    jq -e --arg id "$id" --arg workflow "$preflight_ref" '.id == $id and .status == "completed" and .workflow_name == $workflow' "$tmp/wait.json" >/dev/null
+    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 900 >"$tmp/wait.json"
+    jq -e --arg id "$id" --arg workflow "$preflight_ref" '.executions[0].execution_id == $id and .executions[0].status == "completed" and .executions[0].workflow_name == $workflow' "$tmp/wait.json" >/dev/null
 
     "$kata_bin" --api-url "$api" run show "$id" >"$tmp/show.json"
     summary_ready=0
@@ -4117,8 +4117,8 @@ factory-self-improve-implementation-smoke: build-debug
     "$kata_bin" --api-url "$api" run show "$id" >"$tmp/initial-input.json"
     jq -e --arg text "Kata self-improve implementation proof: mutate only ${target_path} and park the candidate." '(.evidence.external_inputs | length == 1) and .evidence.external_inputs[0].id == "factory-self-improve-implementation-001" and .evidence.external_inputs[0].channel == "operator_steering" and .evidence.external_inputs[0].source == "operator" and .evidence.external_inputs[0].text == $text' "$tmp/initial-input.json" >/dev/null
 
-    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 180 --poll-ms 100 >"$tmp/wait.json"
-    jq -e --arg id "$id" --arg workflow "$proof_ref" '.id == $id and .status == "completed" and .workflow_name == $workflow' "$tmp/wait.json" >/dev/null
+    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 180 >"$tmp/wait.json"
+    jq -e --arg id "$id" --arg workflow "$proof_ref" '.executions[0].execution_id == $id and .executions[0].status == "completed" and .executions[0].workflow_name == $workflow' "$tmp/wait.json" >/dev/null
     git -C "$project" status --short --untracked-files=all >"$tmp/project-status-after-run.txt"
     test ! -s "$tmp/project-status-after-run.txt"
     ! grep -q "criterion: validation-passed" "$project/$target_path"
@@ -4603,8 +4603,8 @@ factory-self-improve-smoke: build-debug
     "$kata_bin" --api-url "$api" run show "$id" >"$tmp/initial-input.json"
     jq -e --arg input_id "$input_id" --arg target "$target_path" '(.evidence.external_inputs | length == 1) and .evidence.external_inputs[0].id == $input_id and .evidence.external_inputs[0].channel == "operator_steering" and .evidence.external_inputs[0].source == "operator" and (.evidence.external_inputs[0].text | contains("Edit only `" + $target + "`"))' "$tmp/initial-input.json" >/dev/null
 
-    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs "$timeout_secs" --poll-ms 1000 >"$tmp/wait.json"
-    jq -e --arg id "$id" --arg workflow "$workflow_ref" '.id == $id and .status == "completed" and .workflow_name == $workflow' "$tmp/wait.json" >/dev/null
+    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs "$timeout_secs" >"$tmp/wait.json"
+    jq -e --arg id "$id" --arg workflow "$workflow_ref" '.executions[0].execution_id == $id and .executions[0].status == "completed" and .executions[0].workflow_name == $workflow' "$tmp/wait.json" >/dev/null
     git -C "$project" status --short --untracked-files=all >"$tmp/project-status-after-run.txt"
     test ! -s "$tmp/project-status-after-run.txt"
 
@@ -5091,8 +5091,8 @@ product-cli-smoke: build-debug
     test -f "$repo/.kata/memory/inbox/README.md"
     "$kata_bin" --api-url "$api" --format json run "$star" >"$tmp/run2.json"
     id="$(jq -r '.id' "$tmp/run2.json")"
-    "$kata_bin" --api-url "$api" --format json run wait "$id" --timeout-secs 45 --poll-ms 100 >"$tmp/wait.json"
-    jq -e '.status == "completed" and .workflow_name == "product-cli-starlark-smoke"' "$tmp/wait.json" >/dev/null
+    "$kata_bin" --api-url "$api" --format json run wait "$id" --timeout-secs 45 >"$tmp/wait.json"
+    jq -e '.executions[0].status == "completed" and .executions[0].workflow_name == "product-cli-starlark-smoke"' "$tmp/wait.json" >/dev/null
     "$kata_bin" --api-url "$api" --format json run current | jq -e --arg id "$id" '.id == $id and .status == "completed"' >/dev/null
     "$kata_bin" --api-url "$api" --format json run output "$id" probe | jq -e '.parsed.ok == true and .parsed.source == "starlark_api"' >/dev/null
     "$kata_bin" --api-url "$api" --format json watch "$id" --include-outputs | jq -e '.kind == "snapshot" and .execution.status == "completed" and .execution.operator_packet.terminal == true' >/dev/null
@@ -5276,8 +5276,8 @@ product-factory-smoke: build-debug
     "$kata_bin" --api-url "$api" run show "$id" >"$tmp/initial-input.json"
     jq -e '(.evidence.external_inputs | length == 1) and .evidence.external_inputs[0].id == "factory-smoke-steering-001" and .evidence.external_inputs[0].channel == "operator_steering" and .evidence.external_inputs[0].source == "operator" and .evidence.external_inputs[0].text == "Factory smoke steering evidence."' "$tmp/initial-input.json" >/dev/null
 
-    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 60 --poll-ms 100 >"$tmp/wait.json"
-    jq -e --arg id "$id" '.id == $id and .status == "completed" and .workflow_name == "std.software_factory.smoke"' "$tmp/wait.json" >/dev/null
+    "$kata_bin" --api-url "$api" run wait "$id" --timeout-secs 60 >"$tmp/wait.json"
+    jq -e --arg id "$id" '.executions[0].execution_id == $id and .executions[0].status == "completed" and .executions[0].workflow_name == "std.software_factory.smoke"' "$tmp/wait.json" >/dev/null
     test ! -e "$project/factory-smoke.txt"
 
     "$kata_bin" --api-url "$api" run-summary --current >"$tmp/summary.json"

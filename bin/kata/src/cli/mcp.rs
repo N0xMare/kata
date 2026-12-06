@@ -38,6 +38,7 @@ const fn operation_required_scope(op: Operation) -> ApiScope {
         | Operation::Run
         | Operation::Observe
         | Operation::List
+        | Operation::Wait
         | Operation::Pause
         | Operation::Resume
         | Operation::Cancel
@@ -175,6 +176,7 @@ fn invoke_local(op: Operation, arguments: Value) -> Result<Value, OpError> {
         Operation::Run
         | Operation::Observe
         | Operation::List
+        | Operation::Wait
         | Operation::Pause
         | Operation::Resume
         | Operation::StageOutput
@@ -580,6 +582,7 @@ mod tests {
         assert!(names.contains(&"check"));
         assert!(names.contains(&"run"));
         assert!(names.contains(&"observe"));
+        assert!(names.contains(&"wait"));
         assert!(names.contains(&"pause"));
         assert!(names.contains(&"resume"));
         assert!(names.contains(&"cancel"));

@@ -1160,6 +1160,49 @@ workflow("graph-loop-smoke", root = [body])
 }
 
 // ===========================================================================
+// ROW N — `wait` (multi-run select) through the shared dispatch.
+// VERIFIED: waiting on a run that already settled wakes at once, names it in
+// `woken_ids` and answers its compact snapshot; an unknown id is `not_found`.
+// The live mid-wait wake is proven in `op_dispatch_wait_diff_tests.rs`.
+// ===========================================================================
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn row_n_wait_wakes_on_a_settled_run_and_refuses_an_unknown_id() {
+    let lib = write_workflow_lib();
+    let engine = boot_engine(lib.path());
+
+    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let observed = observe_until_terminal(&engine.executor, &id).await;
+
+    let waited = op(
+        &engine.executor,
+        Operation::Wait,
+        json!({"execution_ids": [id], "wake_on": "terminal", "timeout_secs": 5}),
+    )
+    .await;
+    assert_eq!(waited["ok"], true, "wait envelope: {waited}");
+    assert_eq!(waited["data"]["timed_out"], false, "{waited}");
+    assert_eq!(waited["data"]["woken_ids"], json!([id]), "{waited}");
+    let snapshot = &waited["data"]["executions"][0];
+    assert_eq!(snapshot["execution_id"], id);
+    assert_eq!(snapshot["terminal"], true);
+    assert_eq!(snapshot["status"], observed["data"]["status"]);
+    assert!(
+        snapshot.get("stage_outputs").is_none(),
+        "wait answers COMPACT snapshots: {snapshot}"
+    );
+
+    let unknown = op(
+        &engine.executor,
+        Operation::Wait,
+        json!({"execution_ids": [ulid::Ulid::new().to_string()], "timeout_secs": 1}),
+    )
+    .await;
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+}
+
+// ===========================================================================
 // Full-surface guard — the runtime companion to the exhaustive dispatch match.
 //
 // Iterate `Operation::ALL`: every op must map (via an exhaustive match, so
@@ -1180,6 +1223,7 @@ fn covering_row(op: Operation) -> &'static str {
         Operation::Run => "row_a / row_b / row_c / row_e (submit + observe to terminal)",
         Operation::Observe => "row_a..row_e (observe_until_terminal / durable recovery)",
         Operation::List => "row_g (list recovers a lost execution_id)",
+        Operation::Wait => "row_n (wait wakes on a settled run + refuses an unknown id)",
         Operation::Pause => "row_k (durable stage-boundary pause + terminal conflict)",
         Operation::Resume => "row_k (resume wakes paused execution to completion)",
         Operation::StageOutput => "row_l (tail-bounded stage_output retrieval)",
@@ -1205,7 +1249,7 @@ async fn every_operation_has_a_driver_row() {
     }
     // Belt-and-braces: the count must match so a variant removed from ALL (but
     // still matched above) is also caught.
-    assert_eq!(Operation::ALL.len(), 15, "expected 15 class-A operations");
+    assert_eq!(Operation::ALL.len(), 16, "expected 16 class-A operations");
 }
 
 // ===========================================================================
