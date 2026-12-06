@@ -250,7 +250,7 @@ checker refuses a row without an entry and an entry without a row.
 | Operation errors and exit codes | no authored form: every failed operation and every `kata` exit | six typed codes with a total, stable exit mapping; network and capacity retryable | `op-error-exit-contract` |
 | REST operations route | `POST /api/v1/ops/{operation}` | every operation through the one shared dispatch, answered 200 with its envelope | `rest-ops-anchor` |
 | API route scope | `[api.auth] type = "signed_token"`; `kata api-token mint --scope ...` | a scope required per matched route template, unclassified routes failing closed to Admin | `api-route-scope` |
-| MCP face | `kata mcp [--connect <url>] [--no-engine]` | a JSON-RPC 2.0 server attached to the installed main, proxying to `/ops` and serving ADR 0004's workstation-local forms at the caller | `mcp-face` |
+| MCP face | `kata mcp [--connect <url>] [--no-engine]` | a JSON-RPC 2.0 server attached to the installed main, proxying to `/ops` and serving ADR 0004's workstation-local forms at the caller; it answers a bounded number of requests at once, so a parked `wait` or `run` never holds back another call's reply | `mcp-face` |
 | CLI JSON face | `kata --format json <command>` | an envelope for `kata check` only, every other command's own document bare | `cli-format-json-face` |
 | SDK operation methods | `kata_client::KataClient` | one public method per fronted operation, spelled with the contract's word | `sdk-operation-methods` |
 | Skill install | `kata skill install --host claude-code`, `agents`, or `codex` `[--connect <url>]` | an additive `.mcp.json` merge and the installed `SKILL.md`; `codex` prints the steps and writes nothing | `skill-install` |

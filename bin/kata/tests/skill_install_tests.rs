@@ -116,6 +116,20 @@ fn install_is_idempotent() {
     );
 }
 
+/// The reply carrying JSON-RPC `id`: `kata mcp` answers concurrently, so replies
+/// arrive in completion order, not request order.
+fn reply_by_id(replies: &[Value], id: u64) -> &Value {
+    let mut matching = replies.iter().filter(|r| r["id"].as_u64() == Some(id));
+    let reply = matching
+        .next()
+        .unwrap_or_else(|| panic!("no reply with id {id}: {replies:?}"));
+    assert!(
+        matching.next().is_none(),
+        "two replies with id {id}: {replies:?}"
+    );
+    reply
+}
+
 #[test]
 fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
@@ -153,8 +167,11 @@ fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
         .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
         .collect();
     assert_eq!(replies.len(), 2, "expected 2 JSON-RPC replies: {stdout}");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "kata");
-    let tools: Vec<&str> = replies[1]["result"]["tools"]
+    assert_eq!(
+        reply_by_id(&replies, 1)["result"]["serverInfo"]["name"],
+        "kata"
+    );
+    let tools: Vec<&str> = reply_by_id(&replies, 2)["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -285,13 +302,13 @@ fn installed_skill_resources_match_live_mcp_resources_list_and_templates() {
         .collect();
     assert_eq!(replies.len(), 3, "expected 3 JSON-RPC replies: {stdout}");
 
-    let static_uris: Vec<&str> = replies[1]["result"]["resources"]
+    let static_uris: Vec<&str> = reply_by_id(&replies, 2)["result"]["resources"]
         .as_array()
         .expect("resources array")
         .iter()
         .filter_map(|r| r["uri"].as_str())
         .collect();
-    let template_prefixes: Vec<&str> = replies[2]["result"]["resourceTemplates"]
+    let template_prefixes: Vec<&str> = reply_by_id(&replies, 3)["result"]["resourceTemplates"]
         .as_array()
         .expect("resourceTemplates array")
         .iter()

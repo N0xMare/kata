@@ -15532,7 +15532,7 @@ acknowledged = true
 
 [[construct]]
 id = "mcp-face"
-statement = "`kata mcp` is a JSON-RPC 2.0 server over stdio that attaches to the installed main (or `--connect`) and boots no engine of its own; it answers only the protocol version it implements; it serves the forms that read the caller's workstation (author, check of a `.star` path or all=true, the file read of a path `run`) at the caller and proxies every other permitted call to the main's /ops; with `--no-engine` a node-dependent call is a retryable `network` error"
+statement = "`kata mcp` is a JSON-RPC 2.0 server over stdio that attaches to the installed main (or `--connect`) and boots no engine of its own; it answers only the protocol version it implements; it serves the forms that read the caller's workstation (author, check of a `.star` path or all=true, the file read of a path `run`) at the caller and proxies every other permitted call to the main's /ops; with `--no-engine` a node-dependent call is a retryable `network` error; it dispatches stdio requests concurrently under a bound on requests in flight (MAX_IN_FLIGHT_REQUESTS), so a parked `wait` or `run` never head-of-line blocks a later call, each reply is one whole line, a stdout write error ends the session without waiting for stdin EOF, and on stdin EOF every request in flight is answered before it exits"
 host_dependent = false
 
 [[construct.citation]]
@@ -15581,6 +15581,38 @@ test = "cli::mcp::tests::thin_mcp_enforces_operate_ceiling_and_serves_dsl_catalo
 kind = "host-free"
 layer = "L1"
 pins = "MCP tool registry exposes the exact OPERATE-only ceiling and refuses approve-scoped mutations by name"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::mcp::tests::parked_request_does_not_block_concurrent_requests_and_drains_on_eof"
+kind = "host-free"
+layer = "L1"
+pins = "with request 1 parked on a gate, the parse error, id 2 and id 3 are read off the far end of a duplex pipe before it, each as one JSON line, the notification writes nothing, and after stdin EOF the session stays up until id 1 is answered, then closes stdout and returns Ok"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::mcp::tests::serve_lines_enforces_max_in_flight_backpressure_and_drains_all"
+kind = "host-free"
+layer = "L1"
+pins = "with max_in_flight = 2 and four gated requests, a third handler never starts until a reply frees a permit, the observed peak is exactly 2, and all four ids are answered before a clean EOF"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::mcp::tests::serve_lines_propagates_stdout_write_error_without_waiting_for_stdin_eof"
+kind = "host-free"
+layer = "L1"
+pins = "with request 1 parked and stdin still open, a BrokenPipe on stdout from request 2's reply ends serve_lines with that io error"
+
+[[construct.cell]]
+package = "kata"
+binary = "lib"
+test = "cli::mcp::tests::parked_http_wait_does_not_block_concurrent_observe_over_mcp"
+kind = "host-free"
+layer = "L1"
+pins = "over a real loopback axum main, a proxied wait parked inside its /ops/wait handler does not block a proxied observe (its /ops/observe body read back through the reply) or tools/list, and is answered after stdin EOF before the session exits"
 [[construct]]
 id = "cli-format-json-face"
 statement = "Under `--format json` the CLI emits an OpEnvelope only for `kata check` — the check operation's own CLI face, whose data is the contract's CheckResponse and equals the MCP check for the same request — and every other command's own document bare; only cli/output.rs (emit_ok) and cli/mcp.rs build an envelope; the --format help names exactly the enveloping command and the bare and exempt ones; no command prints --format in its help that its dispatch arm never receives; the human path is unchanged; and every `kata …` invocation the help prints resolves to a real subcommand"

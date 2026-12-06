@@ -6,7 +6,9 @@
 //! human-gate mutations and `forge_reconcile` are absent from `tools/list` and
 //! refused on `tools/call`).
 
+use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use kata_client::{KataClient, KataClientError};
@@ -19,6 +21,8 @@ use kata_program::preflight::build_workflow_compiled_artifact_from_file_with_fac
 use kata_types::identity::ApiScope;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::task::{JoinError, JoinSet};
 
 /// Compact token-efficient Markdown summary of the Starlark DSL (~1.5k tokens).
 pub const DSL_SUMMARY_RESOURCE_URI: &str = "kata://dsl/summary";
@@ -29,6 +33,8 @@ pub const DSL_SYMBOL_RESOURCE_TEMPLATE: &str = "kata://dsl/symbol/{name}";
 /// Stable MCP resource URI exposing the full machine-readable Starlark DSL catalog.
 pub const DSL_CATALOG_RESOURCE_URI: &str = "kata://dsl/catalog";
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Requests one stdio session handles at once; the stdin reader blocks beyond it.
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 
 /// Required API scope per contract [`Operation`] (mirrors `kata_api::op_dispatch`).
 const fn operation_required_scope(op: Operation) -> ApiScope {
@@ -525,14 +531,14 @@ pub async fn handle_rpc_line(binding: &ThinMcpBinding, line: &str) -> Option<Val
 
 /// Serve line-delimited JSON-RPC 2.0 on stdin/stdout until stdin closes (EOF).
 pub async fn serve_stdio(binding: ThinMcpBinding) -> Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(MAX_IN_FLIGHT_REQUESTS);
     std::thread::spawn(move || {
         use std::io::BufRead as _;
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             match line {
                 Ok(l) => {
-                    if !l.trim().is_empty() && tx.send(l).is_err() {
+                    if !l.trim().is_empty() && tx.blocking_send(l).is_err() {
                         break;
                     }
                 }
@@ -541,23 +547,100 @@ pub async fn serve_stdio(binding: ThinMcpBinding) -> Result<()> {
         }
     });
 
-    let mut stdout = tokio::io::stdout();
-    serve_lines(&binding, &mut rx, &mut stdout).await
+    serve_lines(Arc::new(binding), &mut rx, tokio::io::stdout()).await
 }
 
-async fn serve_lines<W: AsyncWrite + Unpin>(
-    binding: &ThinMcpBinding,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-    out: &mut W,
+async fn serve_lines<W: AsyncWrite + Unpin + Send + 'static>(
+    binding: Arc<ThinMcpBinding>,
+    rx: &mut mpsc::Receiver<String>,
+    out: W,
 ) -> Result<()> {
-    while let Some(line) = rx.recv().await {
-        if let Some(reply) = handle_rpc_line(binding, &line).await {
-            let mut bytes = serde_json::to_vec(&reply)?;
-            bytes.push(b'\n');
-            out.write_all(&bytes).await?;
-            out.flush().await?;
-        }
+    serve_lines_with_limit(binding, rx, out, MAX_IN_FLIGHT_REQUESTS).await
+}
+
+async fn serve_lines_with_limit<W: AsyncWrite + Unpin + Send + 'static>(
+    binding: Arc<ThinMcpBinding>,
+    rx: &mut mpsc::Receiver<String>,
+    out: W,
+    max_in_flight: usize,
+) -> Result<()> {
+    serve_lines_with_handler(rx, out, max_in_flight, move |line| {
+        let binding = Arc::clone(&binding);
+        async move { handle_rpc_line(&binding, &line).await }
+    })
+    .await
+}
+
+/// Dispatch every line to `handler` concurrently, at most `max_in_flight` at once,
+/// so a parked `wait`/`run` never head-of-line blocks the calls behind it.
+///
+/// Completed requests are reaped while waiting for a permit or the next line, so a
+/// stdout write error or a panicking request ends the session at once rather than
+/// at stdin EOF. On EOF every request still in flight is drained before returning.
+async fn serve_lines_with_handler<W, F, Fut>(
+    rx: &mut mpsc::Receiver<String>,
+    out: W,
+    max_in_flight: usize,
+    handler: F,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_in_flight.max(1)));
+    let out = Arc::new(Mutex::new(out));
+    let mut tasks: JoinSet<Result<()>> = JoinSet::new();
+
+    loop {
+        let permit = loop {
+            tokio::select! {
+                biased;
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => check_task_result(joined)?,
+                permit = Arc::clone(&permits).acquire_owned() => break permit?,
+            }
+        };
+        let line = loop {
+            tokio::select! {
+                biased;
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => check_task_result(joined)?,
+                line = rx.recv() => break line,
+            }
+        };
+        let Some(line) = line else {
+            drop(permit);
+            break;
+        };
+
+        let reply = handler(line);
+        let out = Arc::clone(&out);
+        tasks.spawn(async move {
+            let _permit = permit;
+            if let Some(reply) = reply.await {
+                write_rpc_reply(&out, &reply).await?;
+            }
+            Ok(())
+        });
     }
+
+    while let Some(joined) = tasks.join_next().await {
+        check_task_result(joined)?;
+    }
+    Ok(())
+}
+
+fn check_task_result(joined: Result<Result<()>, JoinError>) -> Result<()> {
+    joined.map_err(|err| anyhow::anyhow!("MCP request task failed: {err}"))?
+}
+
+/// Write one reply as a single newline-terminated frame. The frame is encoded before
+/// the lock is taken and written whole under it, so concurrent replies never interleave.
+async fn write_rpc_reply<W: AsyncWrite + Unpin>(out: &Mutex<W>, reply: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(reply)?;
+    bytes.push(b'\n');
+    let mut out = out.lock().await;
+    out.write_all(&bytes).await?;
+    out.flush().await?;
     Ok(())
 }
 
@@ -695,5 +778,346 @@ mod tests {
                 .contains("broken.star"),
             "diagnostic should explain the compile failure: {diags:?}"
         );
+    }
+
+    // ── concurrent dispatch ──────────────────────────────────────────────────
+    //
+    // Every cell reads the replies off the far end of a pipe (an observer that shares no
+    // code with the dispatcher) and synchronises on oneshot gates, never on sleeps.
+
+    use std::collections::{BTreeSet, HashMap};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, Lines};
+    use tokio::sync::oneshot;
+
+    const PROMPT: Duration = Duration::from_secs(10);
+
+    type Gates = Arc<std::sync::Mutex<HashMap<u64, oneshot::Receiver<()>>>>;
+
+    fn request(id: u64, method: &str) -> String {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method }).to_string()
+    }
+
+    fn line_id(line: &str) -> Option<u64> {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_u64))
+    }
+
+    /// A handler that parks every request whose id has a gate until the gate opens,
+    /// then answers it through the real `handle_rpc_line` on the local binding.
+    fn gated_handler(
+        gates: Gates,
+        started: Option<mpsc::UnboundedSender<u64>>,
+    ) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = Option<Value>> + Send>> {
+        move |line: String| {
+            let gate =
+                line_id(&line).and_then(|id| gates.lock().unwrap().remove(&id).map(|g| (id, g)));
+            let started = started.clone();
+            Box::pin(async move {
+                if let Some((id, gate)) = gate {
+                    if let Some(started) = &started {
+                        started.send(id).unwrap();
+                    }
+                    gate.await.expect("gate sender kept alive until released");
+                }
+                handle_rpc_line(&ThinMcpBinding::LocalOnly, &line).await
+            })
+        }
+    }
+
+    async fn next_reply(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
+        let line = tokio::time::timeout(PROMPT, lines.next_line())
+            .await
+            .expect("reply arrives promptly")
+            .expect("read stdout pipe")
+            .expect("a reply line before EOF");
+        let reply: Value = serde_json::from_str(&line).expect("each line is one whole JSON value");
+        assert_eq!(reply["jsonrpc"], "2.0", "framed JSON-RPC reply: {line}");
+        assert!(
+            reply.get("id").is_some(),
+            "a reply always carries an id: {line}"
+        );
+        reply
+    }
+
+    async fn expect_eof(lines: &mut Lines<BufReader<DuplexStream>>) {
+        let tail = tokio::time::timeout(PROMPT, lines.next_line())
+            .await
+            .expect("EOF arrives promptly")
+            .expect("read stdout pipe");
+        assert_eq!(tail, None, "no line after the last reply");
+    }
+
+    /// Let every runnable task on this current-thread runtime run to its next park.
+    async fn settle() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_request_does_not_block_concurrent_requests_and_drains_on_eof() {
+        let (release, gate) = oneshot::channel();
+        let gates: Gates = Arc::new(std::sync::Mutex::new(HashMap::from([(1, gate)])));
+        let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT_REQUESTS);
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let mut lines = BufReader::new(reader).lines();
+        let handler = gated_handler(gates, None);
+        let mut serve = tokio::spawn(async move {
+            serve_lines_with_handler(&mut rx, writer, MAX_IN_FLIGHT_REQUESTS, handler).await
+        });
+
+        tx.send(request(1, "ping")).await.unwrap();
+        tx.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())
+            .await
+            .unwrap();
+        tx.send("{not-json".to_owned()).await.unwrap();
+        tx.send(request(2, "ping")).await.unwrap();
+        tx.send(request(3, "tools/list")).await.unwrap();
+
+        let mut fast = Vec::new();
+        for _ in 0..3 {
+            fast.push(next_reply(&mut lines).await);
+        }
+        let ids: BTreeSet<String> = fast.iter().map(|r| r["id"].to_string()).collect();
+        assert_eq!(
+            ids,
+            BTreeSet::from(["null".to_owned(), "2".to_owned(), "3".to_owned()]),
+            "the parse error, id 2 and id 3 overtake the parked id 1: {fast:?}"
+        );
+        let parse_error = fast.iter().find(|r| r["id"].is_null()).unwrap();
+        assert_eq!(parse_error["error"]["code"], -32700);
+        assert!(fast.iter().any(|r| r["result"]["tools"].is_array()));
+
+        // stdin EOF while id 1 is still parked: the session must stay up to answer it.
+        drop(tx);
+        settle().await;
+        assert!(
+            !serve.is_finished(),
+            "EOF must not abandon the parked request"
+        );
+
+        release.send(()).unwrap();
+        let parked = next_reply(&mut lines).await;
+        assert_eq!(parked["id"], 1);
+        assert_eq!(parked["result"], json!({}));
+        expect_eof(&mut lines).await;
+        tokio::time::timeout(PROMPT, &mut serve)
+            .await
+            .expect("serve_lines returns after draining")
+            .expect("serve task joins")
+            .expect("clean EOF");
+    }
+
+    #[tokio::test]
+    async fn serve_lines_enforces_max_in_flight_backpressure_and_drains_all() {
+        let mut releases = HashMap::new();
+        let mut gate_map = HashMap::new();
+        for id in 1..=4 {
+            let (release, gate) = oneshot::channel::<()>();
+            releases.insert(id, release);
+            gate_map.insert(id, gate);
+        }
+        let gates: Gates = Arc::new(std::sync::Mutex::new(gate_map));
+        let (started_tx, mut started) = mpsc::unbounded_channel::<u64>();
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let mut lines = BufReader::new(reader).lines();
+        let handler = gated_handler(gates, Some(started_tx));
+        let serve =
+            tokio::spawn(
+                async move { serve_lines_with_handler(&mut rx, writer, 2, handler).await },
+            );
+
+        for id in 1..=4 {
+            tx.send(request(id, "ping")).await.unwrap();
+        }
+
+        let mut in_flight = BTreeSet::new();
+        let mut peak_in_flight = 0;
+        for _ in 0..2 {
+            let id = tokio::time::timeout(PROMPT, started.recv())
+                .await
+                .expect("a request starts promptly")
+                .expect("handler alive");
+            in_flight.insert(id);
+        }
+        peak_in_flight = peak_in_flight.max(in_flight.len());
+        settle().await;
+        assert!(
+            started.try_recv().is_err(),
+            "a third request started past max_in_flight = 2"
+        );
+        assert_eq!(peak_in_flight, 2);
+
+        let mut answered = Vec::new();
+        for _ in 0..4 {
+            let oldest = *in_flight.first().expect("a request in flight");
+            releases.remove(&oldest).unwrap().send(()).unwrap();
+            let reply = next_reply(&mut lines).await;
+            let id = reply["id"].as_u64().expect("numeric id");
+            assert_eq!(id, oldest, "the released request is the one answered");
+            in_flight.remove(&id);
+            answered.push(id);
+            if answered.len() <= 2 {
+                let id = tokio::time::timeout(PROMPT, started.recv())
+                    .await
+                    .expect("a freed permit admits the next request")
+                    .expect("handler alive");
+                in_flight.insert(id);
+                peak_in_flight = peak_in_flight.max(in_flight.len());
+            }
+            settle().await;
+            assert!(
+                started.try_recv().is_err(),
+                "no request started past the limit"
+            );
+        }
+        assert_eq!(
+            answered.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3, 4])
+        );
+        assert_eq!(peak_in_flight, 2);
+
+        drop(tx);
+        expect_eof(&mut lines).await;
+        tokio::time::timeout(PROMPT, serve)
+            .await
+            .expect("serve_lines returns")
+            .expect("serve task joins")
+            .expect("clean EOF");
+    }
+
+    #[tokio::test]
+    async fn serve_lines_propagates_stdout_write_error_without_waiting_for_stdin_eof() {
+        let (_release, gate) = oneshot::channel();
+        let gates: Gates = Arc::new(std::sync::Mutex::new(HashMap::from([(1, gate)])));
+        let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT_REQUESTS);
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        drop(reader);
+        let handler = gated_handler(gates, None);
+        let serve = tokio::spawn(async move {
+            serve_lines_with_handler(&mut rx, writer, MAX_IN_FLIGHT_REQUESTS, handler).await
+        });
+
+        tx.send(request(1, "ping")).await.unwrap();
+        tx.send(request(2, "ping")).await.unwrap();
+
+        let err = tokio::time::timeout(PROMPT, serve)
+            .await
+            .expect("the write error ends the session while stdin is still open")
+            .expect("serve task joins")
+            .expect_err("a closed stdout is an error");
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .unwrap_or_else(|| panic!("an io error, got {err:#}"));
+        assert_eq!(io.kind(), std::io::ErrorKind::BrokenPipe);
+        // stdin stayed open throughout: the error did not wait for EOF.
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn parked_http_wait_does_not_block_concurrent_observe_over_mcp() {
+        use axum::routing::post;
+
+        let (wait_arrived_tx, wait_arrived) = oneshot::channel::<()>();
+        let (release_wait, wait_gate) = oneshot::channel::<()>();
+        let wait_state = Arc::new(std::sync::Mutex::new(Some((wait_arrived_tx, wait_gate))));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/ops/wait",
+                post(move || {
+                    let parked = wait_state.lock().unwrap().take();
+                    async move {
+                        let (arrived, gate) = parked.expect("one wait call");
+                        arrived.send(()).unwrap();
+                        gate.await.unwrap();
+                        axum::Json(
+                            serde_json::to_value(OpEnvelope::ok(
+                                Operation::Wait,
+                                json!({ "marker": "waited" }),
+                            ))
+                            .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ops/observe",
+                post(|| async {
+                    axum::Json(
+                        serde_json::to_value(OpEnvelope::ok(
+                            Operation::Observe,
+                            json!({ "marker": "observed" }),
+                        ))
+                        .unwrap(),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = KataClient::new(format!("http://{addr}")).expect("client");
+        let binding = Arc::new(ThinMcpBinding::Remote(Box::new(client)));
+        let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT_REQUESTS);
+        let (writer, reader) = tokio::io::duplex(256 * 1024);
+        let mut lines = BufReader::new(reader).lines();
+        let mut serve = tokio::spawn(async move { serve_lines(binding, &mut rx, writer).await });
+
+        let call = |id: u64, tool: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": tool, "arguments": { "execution_id": "exec-1" } }
+            })
+            .to_string()
+        };
+        tx.send(call(1, "wait")).await.unwrap();
+        tokio::time::timeout(PROMPT, async {
+            tokio::select! {
+                arrived = wait_arrived => arrived.expect("wait handler alive"),
+                reply = next_reply(&mut lines) => {
+                    panic!("the wait was answered before it parked at the server: {reply}")
+                }
+            }
+        })
+        .await
+        .expect("the wait reaches the server");
+
+        tx.send(call(2, "observe")).await.unwrap();
+        tx.send(request(3, "tools/list")).await.unwrap();
+        let mut fast = HashMap::new();
+        for _ in 0..2 {
+            let reply = next_reply(&mut lines).await;
+            fast.insert(reply["id"].as_u64().unwrap(), reply);
+        }
+        let observe_text = fast[&2]["result"]["content"][0]["text"].as_str().unwrap();
+        let observe: Value = serde_json::from_str(observe_text).unwrap();
+        assert_eq!(observe["ok"], true, "{observe}");
+        assert_eq!(observe["data"]["marker"], "observed");
+        assert!(fast[&3]["result"]["tools"].is_array());
+
+        drop(tx);
+        settle().await;
+        assert!(!serve.is_finished(), "EOF must not abandon the parked wait");
+        release_wait.send(()).unwrap();
+        let waited = next_reply(&mut lines).await;
+        assert_eq!(waited["id"], 1);
+        let wait_text = waited["result"]["content"][0]["text"].as_str().unwrap();
+        let wait: Value = serde_json::from_str(wait_text).unwrap();
+        assert_eq!(wait["data"]["marker"], "waited", "{wait}");
+        expect_eof(&mut lines).await;
+        tokio::time::timeout(PROMPT, &mut serve)
+            .await
+            .expect("serve_lines returns after draining")
+            .expect("serve task joins")
+            .expect("clean EOF");
+        server.abort();
     }
 }
