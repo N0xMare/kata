@@ -150,7 +150,7 @@ impl Operation {
                 "Bounded unified diff of a run's candidate vs its base, optionally for one path."
             }
             Operation::ClusterStatus => {
-                "Compact snapshot of live workers, active/paused run counts, pending approvals, and available workflows."
+                "Compact snapshot of live workers/slots, active/paused run counts, pending approvals, and available workflows."
             }
             Operation::Approve => "Approve a parked human gate (Approve scope).",
             Operation::Reject => "Reject a parked human gate (Approve scope).",

@@ -1038,3 +1038,185 @@ fn installer_enable_block_restarts_instead_of_enable_now() {
         );
     }
 }
+
+#[test]
+fn installer_syncs_and_preserves_local_worker_slots_in_node_registry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Stage mock bins, replacing `kata-control` with the REAL compiled binary so
+    // `keygen`, `node token-create`, `node admit`, and `node set-slots` run for real.
+    let src_bin = write_mock_bins(tmp.path());
+    let real_control = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
+    std::fs::copy(&real_control, src_bin.join("kata-control")).expect("copy real kata-control");
+
+    let inst_bin = tmp.path().join("inst/bin");
+    let cfg_dir = tmp.path().join("inst/cfg");
+    let state_dir = tmp.path().join("inst/state");
+    let run_dir = tmp.path().join("inst/run");
+    let unit_dir = tmp.path().join("inst/units");
+    let base_args = |extra: &[&str]| -> Vec<String> {
+        let mut v = vec![
+            "--mode".to_owned(),
+            "user".to_owned(),
+            "--role".to_owned(),
+            "all".to_owned(),
+            "--bin-dir".to_owned(),
+            src_bin.to_string_lossy().into_owned(),
+            "--install-bin-dir".to_owned(),
+            inst_bin.to_string_lossy().into_owned(),
+            "--config-dir".to_owned(),
+            cfg_dir.to_string_lossy().into_owned(),
+            "--state-dir".to_owned(),
+            state_dir.to_string_lossy().into_owned(),
+            "--runtime-dir".to_owned(),
+            run_dir.to_string_lossy().into_owned(),
+            "--unit-dir".to_owned(),
+            unit_dir.to_string_lossy().into_owned(),
+        ];
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        v
+    };
+
+    // 1. Invalid --slots refused before writing anything.
+    for bad in ["0", "-2", "abc"] {
+        let args = base_args(&["--slots", bad]);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_installer(&home, &arg_refs);
+        assert!(!out.status.success(), "--slots {bad} must be refused");
+    }
+    assert!(!cfg_dir.exists(), "refused --slots must not write config");
+
+    // 2. Initial install with default slots (2).
+    let args = base_args(&[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_success(&run_installer(&home, &arg_refs));
+    assert_eq!(
+        env_value(&cfg_dir.join("worker.env"), "KATA_NODE_SLOTS").as_deref(),
+        Some("2")
+    );
+
+    // 3. Enroll a local worker key with initial slots=2 and place its pubkey in state/worker.
+    let node_sk = kata_crypto::SigningKey::from_seed([0x55; 32]);
+    let node_pub_hex = hex::encode(node_sk.verifying_key().to_bytes());
+    let worker_pub_path = state_dir.join("worker/node.ed25519.pub");
+    std::fs::write(&worker_pub_path, format!("{node_pub_hex}\n")).unwrap();
+    let token_path = tmp.path().join("join.json");
+    let cfg_path = cfg_dir.join("kata.toml");
+    let tc = Command::new(&real_control)
+        .args([
+            "node",
+            "token-create",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "local-oci",
+            "--slots",
+            "2",
+            "--out",
+            token_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("token-create");
+    assert_success(&tc);
+    let admit = Command::new(&real_control)
+        .args([
+            "node",
+            "admit",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--pubkey",
+            &node_pub_hex,
+        ])
+        .output()
+        .expect("admit");
+    assert_success(&admit);
+
+    let read_db_slots = || -> i64 {
+        let ro = rusqlite::Connection::open_with_flags(
+            state_dir.join("control/node_registry.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open node_registry.db read-only");
+        ro.query_row(
+            "SELECT slots FROM admitted_nodes WHERE node_name = 'local-oci'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read admitted_nodes.slots")
+    };
+    assert_eq!(read_db_slots(), 2);
+
+    // 4. --dry-run with --slots 5 leaves both worker.env and node_registry.db untouched.
+    let dry_args = base_args(&["--slots", "5", "--dry-run"]);
+    let dry_refs: Vec<&str> = dry_args.iter().map(String::as_str).collect();
+    assert_success(&run_installer(&home, &dry_refs));
+    assert_eq!(
+        env_value(&cfg_dir.join("worker.env"), "KATA_NODE_SLOTS").as_deref(),
+        Some("2")
+    );
+    assert_eq!(read_db_slots(), 2);
+
+    // 5. Re-run with --slots 4 updates worker.env AND syncs node_registry.db to 4.
+    let up_args = base_args(&["--slots", "4"]);
+    let up_refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
+    assert_success(&run_installer(&home, &up_refs));
+    assert_eq!(
+        env_value(&cfg_dir.join("worker.env"), "KATA_NODE_SLOTS").as_deref(),
+        Some("4")
+    );
+    assert_eq!(read_db_slots(), 4);
+
+    // 6. Upgrade re-run WITHOUT --slots preserves slots=4 (never resets to 2).
+    let keep_args = base_args(&[]);
+    let keep_refs: Vec<&str> = keep_args.iter().map(String::as_str).collect();
+    assert_success(&run_installer(&home, &keep_refs));
+    assert_eq!(
+        env_value(&cfg_dir.join("worker.env"), "KATA_NODE_SLOTS").as_deref(),
+        Some("4")
+    );
+    assert_eq!(read_db_slots(), 4);
+
+    // 7. Unenrolled local worker pubkey warns cleanly without failing install.
+    let unknown_sk = kata_crypto::SigningKey::from_seed([0x66; 32]);
+    std::fs::write(
+        &worker_pub_path,
+        format!("{}\n", hex::encode(unknown_sk.verifying_key().to_bytes())),
+    )
+    .unwrap();
+    let warn_out = run_installer(&home, &up_refs);
+    assert_success(&warn_out);
+    assert!(
+        String::from_utf8_lossy(&warn_out.stderr).contains("not yet admitted"),
+        "expected unenrolled warning on stderr, got: {}",
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+
+    // 8. Revoked local worker pubkey fails loudly instead of silently succeeding.
+    std::fs::write(&worker_pub_path, format!("{node_pub_hex}\n")).unwrap();
+    let rev = Command::new(&real_control)
+        .args([
+            "node",
+            "revoke",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "local-oci",
+        ])
+        .output()
+        .expect("revoke");
+    assert_success(&rev);
+    let fail_out = run_installer(&home, &up_refs);
+    assert!(
+        !fail_out.status.success(),
+        "re-installing over a revoked local worker must fail loudly"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("node_revoked"),
+        "expected node_revoked on stderr, got: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+}

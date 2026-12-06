@@ -32,12 +32,20 @@ pub const NODE_REGISTRY_SCHEMA_VERSION: i64 = 1;
 /// Default join-token lifetime (15 minutes, ADR 0003 §3).
 pub const JOIN_TOKEN_TTL_SECS: u64 = 15 * 60;
 
+/// SQLite busy timeout (milliseconds) so CLI admin commands (`node set-slots`,
+/// `node admit`, `node revoke`) wait out concurrent WAL writes from a live
+/// `kata-control serve` instead of immediately failing with `SQLITE_BUSY`.
+const NODE_REGISTRY_BUSY_TIMEOUT_MS: i64 = 5_000;
+
 /// Typed errors across node enrollment, admission, revocation, and sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SessionError {
     /// Join token does not exist, already consumed, expired, or secret mismatch.
     #[error("join token rejected: {0}")]
     InvalidJoinToken(String),
+    /// Requested slot grant is out of range (must be >= 1).
+    #[error("invalid slot count {0}: slots must be >= 1")]
+    InvalidSlots(u32),
     /// Node public key is not registered in the control plane.
     #[error("unknown node key: {0}")]
     UnknownNode(String),
@@ -200,6 +208,8 @@ impl NodeRegistry {
         let conn = Connection::open(path).map_err(|err| {
             SessionError::Storage(format!("open node registry {}: {err}", path.display()))
         })?;
+        conn.pragma_update(None, "busy_timeout", NODE_REGISTRY_BUSY_TIMEOUT_MS)
+            .map_err(|err| SessionError::Storage(format!("set busy_timeout: {err}")))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| SessionError::Storage(format!("enable WAL: {err}")))?;
         Self::init_connection(conn, existed)
@@ -213,6 +223,8 @@ impl NodeRegistry {
     }
 
     fn init_connection(conn: Connection, existed: bool) -> Result<Self, SessionError> {
+        conn.pragma_update(None, "busy_timeout", NODE_REGISTRY_BUSY_TIMEOUT_MS)
+            .map_err(|err| SessionError::Storage(format!("set busy_timeout: {err}")))?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(|err| SessionError::Storage(format!("set synchronous=FULL: {err}")))?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -518,6 +530,79 @@ impl NodeRegistry {
             revoked_at_unix: node.revoked_at_unix.unwrap_or(now_unix),
             outcome: RevocationOutcome::Mirrored,
         })
+    }
+
+    /// Update the granted concurrent execution slot ceiling for an admitted node
+    /// identified by `node_name`.
+    ///
+    /// Refuses `slots == 0`, unknown node names, and revoked nodes. Idempotent
+    /// when `slots` already matches the committed value.
+    pub fn set_node_slots(
+        &self,
+        node_name: &str,
+        slots: u32,
+    ) -> Result<AdmittedNode, SessionError> {
+        if slots == 0 {
+            return Err(SessionError::InvalidSlots(slots));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| SessionError::Storage(format!("begin set_node_slots tx: {err}")))?;
+        let existing = Self::query_node_by_name_tx(&tx, node_name)?
+            .ok_or_else(|| SessionError::UnknownNode(format!("no node named {node_name:?}")))?;
+        let updated = Self::set_node_slots_tx(&tx, existing, slots)?;
+        tx.commit()
+            .map_err(|err| SessionError::Storage(format!("commit set_node_slots tx: {err}")))?;
+        Ok(updated)
+    }
+
+    /// Update the granted concurrent execution slot ceiling for an admitted node
+    /// identified by its Ed25519 verifying key.
+    ///
+    /// Refuses `slots == 0`, unknown keys, and revoked nodes. Idempotent when
+    /// `slots` already matches the committed value.
+    pub fn set_node_slots_by_key(
+        &self,
+        public_key: &VerifyingKey,
+        slots: u32,
+    ) -> Result<AdmittedNode, SessionError> {
+        if slots == 0 {
+            return Err(SessionError::InvalidSlots(slots));
+        }
+        let key_hex = hex::encode(public_key.to_bytes());
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| SessionError::Storage(format!("begin set_node_slots tx: {err}")))?;
+        let existing =
+            Self::query_node_by_key(&tx, &key_hex)?.ok_or(SessionError::UnknownNode(key_hex))?;
+        let updated = Self::set_node_slots_tx(&tx, existing, slots)?;
+        tx.commit()
+            .map_err(|err| SessionError::Storage(format!("commit set_node_slots tx: {err}")))?;
+        Ok(updated)
+    }
+
+    fn set_node_slots_tx(
+        tx: &rusqlite::Transaction<'_>,
+        mut existing: AdmittedNode,
+        slots: u32,
+    ) -> Result<AdmittedNode, SessionError> {
+        if existing.state == NodeState::Revoked {
+            return Err(SessionError::NodeRevoked {
+                node_id: existing.node_id,
+                node_name: existing.node_name,
+            });
+        }
+        if existing.slots != slots {
+            tx.execute(
+                "UPDATE admitted_nodes SET slots = ?1 WHERE node_id = ?2",
+                params![i64::from(slots), existing.node_id],
+            )
+            .map_err(|err| SessionError::Storage(format!("update node slots: {err}")))?;
+            existing.slots = slots;
+        }
+        Ok(existing)
     }
 
     /// Look up a node by its Ed25519 verifying key and refuse if unknown or revoked.
@@ -831,5 +916,108 @@ mod tests {
             .mark_revocation_mirrored(&admitted.node_id, now + 21)
             .unwrap();
         assert_eq!(mirrored.outcome, RevocationOutcome::Mirrored);
+    }
+
+    #[test]
+    fn set_node_slots_persists_validates_and_refuses_revoked_and_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node_registry.db");
+        let registry = NodeRegistry::open(&db_path).unwrap();
+
+        // Confirm busy_timeout pragma is configured on file-backed open.
+        {
+            let conn = registry.conn.lock();
+            let timeout_ms: i64 = conn
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(timeout_ms, NODE_REGISTRY_BUSY_TIMEOUT_MS);
+        }
+
+        let control_sk = SigningKey::from_seed([10u8; 32]);
+        let node_sk = SigningKey::from_seed([20u8; 32]);
+        let unknown_sk = SigningKey::from_seed([30u8; 32]);
+        let now = 1_750_000_000u64;
+
+        let token = registry
+            .create_join_token(
+                "worker-slots",
+                2,
+                &control_sk.verifying_key(),
+                None,
+                None,
+                now,
+                900,
+            )
+            .unwrap();
+        let admitted = registry
+            .admit_node(
+                &token.token_id,
+                &token.secret_hex,
+                &node_sk.verifying_key(),
+                now + 1,
+            )
+            .unwrap();
+        assert_eq!(admitted.slots, 2);
+
+        // Zero slots refused on both name and key paths.
+        assert_eq!(
+            registry.set_node_slots("worker-slots", 0),
+            Err(SessionError::InvalidSlots(0))
+        );
+        assert_eq!(
+            registry.set_node_slots_by_key(&node_sk.verifying_key(), 0),
+            Err(SessionError::InvalidSlots(0))
+        );
+
+        // Unknown name / key refused.
+        assert!(matches!(
+            registry.set_node_slots("no-such-node", 4),
+            Err(SessionError::UnknownNode(_))
+        ));
+        assert!(matches!(
+            registry.set_node_slots_by_key(&unknown_sk.verifying_key(), 4),
+            Err(SessionError::UnknownNode(_))
+        ));
+
+        // Update by name persists and is visible through an independent read-only handle.
+        let updated = registry.set_node_slots("worker-slots", 4).unwrap();
+        assert_eq!(updated.slots, 4);
+        assert_eq!(updated.node_id, admitted.node_id);
+
+        // Idempotent repeat returns same value.
+        let same = registry.set_node_slots("worker-slots", 4).unwrap();
+        assert_eq!(same.slots, 4);
+
+        // Update by key persists.
+        let updated_by_key = registry
+            .set_node_slots_by_key(&node_sk.verifying_key(), 3)
+            .unwrap();
+        assert_eq!(updated_by_key.slots, 3);
+
+        // Independent read-only SQLite observer verifies durable row.
+        let ro = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let persisted: i64 = ro
+            .query_row(
+                "SELECT slots FROM admitted_nodes WHERE node_id = ?1",
+                params![admitted.node_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, 3);
+
+        // Revoked node refuses slot updates on both doors.
+        registry.revoke_node("worker-slots", now + 2).unwrap();
+        assert!(matches!(
+            registry.set_node_slots("worker-slots", 5),
+            Err(SessionError::NodeRevoked { .. })
+        ));
+        assert!(matches!(
+            registry.set_node_slots_by_key(&node_sk.verifying_key(), 5),
+            Err(SessionError::NodeRevoked { .. })
+        ));
     }
 }

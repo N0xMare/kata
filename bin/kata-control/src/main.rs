@@ -311,6 +311,21 @@ enum NodeCommand {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Update the granted concurrent execution slot ceiling for an admitted node.
+    SetSlots {
+        /// Control-plane configuration file (`kata.toml`).
+        #[arg(long)]
+        config: PathBuf,
+        /// Admitted node name (mutually exclusive with `--pubkey`).
+        #[arg(long, required_unless_present = "pubkey", conflicts_with = "pubkey")]
+        name: Option<String>,
+        /// Admitted node's 64-char hex Ed25519 verifying key or path to a `.pub` file.
+        #[arg(long, required_unless_present = "name", conflicts_with = "name")]
+        pubkey: Option<String>,
+        /// New granted concurrent execution slot ceiling (>= 1).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        slots: u32,
+    },
     /// Durably revoke an admitted node by name (`node_revoked` takes effect immediately).
     Revoke {
         /// Control-plane configuration file (`kata.toml`).
@@ -541,6 +556,31 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&nodes).context("serialize node list")?
+            );
+            Ok(())
+        }
+        NodeCommand::SetSlots {
+            config,
+            name,
+            pubkey,
+            slots,
+        } => {
+            let (_data_dir, registry) = open_node_registry_for_config(&config)?;
+            let updated = if let Some(node_name) = name {
+                registry
+                    .set_node_slots(&node_name, slots)
+                    .map_err(|err| anyhow::anyhow!("set slots for node {node_name:?}: {err}"))?
+            } else if let Some(raw_pubkey) = pubkey {
+                let node_key = decode_verifying_key_arg(&raw_pubkey)?;
+                registry
+                    .set_node_slots_by_key(&node_key, slots)
+                    .map_err(|err| anyhow::anyhow!("set slots for node key: {err}"))?
+            } else {
+                anyhow::bail!("node set-slots requires --name or --pubkey");
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&updated).context("serialize AdmittedNode")?
             );
             Ok(())
         }
@@ -1287,13 +1327,15 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                                 "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
                             ),
                         };
+                        let mut slots_rx = connected.transport.subscribe_effective_slots();
+                        let initial_slots = *slots_rx.borrow_and_update();
                         let transport: Arc<dyn WorkerTransport> = connected.transport;
-                        let _recovery_peer = accept_supervisor.register_worker_with_effect_domain(
+                        let recovery_peer = accept_supervisor.register_worker_with_effect_domain(
                             worker_id.clone(),
                             Arc::clone(&transport),
                             vec!["agent:shell".to_owned(), isolation_cap.to_owned()],
                             containment,
-                            connected.slots,
+                            initial_slots,
                             executor_term,
                             domain,
                         );
@@ -1302,7 +1344,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             %worker_id,
                             %node_id,
                             %node_name,
-                            slots = connected.slots,
+                            slots = initial_slots,
                             "remote kata-node authenticated and registered in worker pool"
                         );
                         let reactor = ResultReactor::new(
@@ -1313,8 +1355,25 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                         );
                         let reactor_supervisor = Arc::clone(&accept_supervisor);
                         tokio::spawn(async move {
+                            let slots_supervisor = Arc::clone(&reactor_supervisor);
+                            let slots_peer = recovery_peer.clone();
+                            let slots_worker_id = worker_id.clone();
+                            let slots_task = tokio::spawn(async move {
+                                while slots_rx.changed().await.is_ok() {
+                                    let updated = *slots_rx.borrow_and_update();
+                                    if !slots_supervisor.update_worker_slots(&slots_peer, updated) {
+                                        break;
+                                    }
+                                    tracing::info!(
+                                        worker_id = %slots_worker_id,
+                                        slots = updated,
+                                        "updated live remote kata-node effective slots"
+                                    );
+                                }
+                            });
                             reactor.run().await;
-                            reactor_supervisor.unregister_worker(worker_id.as_str());
+                            slots_task.abort();
+                            reactor_supervisor.unregister_recovery_peer(&recovery_peer);
                             eprintln!("KATA_NODE_DISCONNECTED={node_id}");
                             tracing::info!(%worker_id, %node_id, "remote kata-node unregistered");
                         });

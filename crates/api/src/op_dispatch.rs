@@ -6,6 +6,7 @@
 //! `POST /ops/{operation}` route ([`crate::rest::ops`]) and what rides that route:
 //! the attached `kata mcp` binding's proxy (`kata::cli::mcp`),
 //! `kata run discharge-stop`, `kata run wait` through the Rust SDK's `wait`,
+//! `kata run candidate-diff` through the Rust SDK's `candidate_diff`,
 //! and `kata run forge-reconcile` through the Rust SDK's `forge_reconcile`. The CLI's other verbs (`kata run approve`,
 //! `reject`, `cancel`, `promote`, …) and the SDK's other typed methods use the
 //! REST resource routes, which call the executor themselves, and the workstation-local
@@ -29,7 +30,11 @@
 //! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, terminal detail, per-stage summaries in stage-id order with runtime children after their base (always, even `compact`), the candidate commit / parked ref / changed files (diffed only once terminal, paused or awaiting approval), the in-flight attempt's bounded in-memory progress, and a `state_cursor` fingerprint. |
 //! | `List`    | [`WorkflowExecutor::list_executions`] | enumerate recent executions (id, status, workflow name, started) so a caller that lost an `execution_id` can recover it. |
 //! | `Wait`    | [`WorkflowExecutor::get_execution`] + the operational plane's liveness wake | a multi-run `select`: block until any of up to [`kata_op_contract::requests::MAX_WAIT_EXECUTION_IDS`] executions settles (`wake_on: terminal`) or moves its `state_cursor` (`stage_change`, also woken at once by a stale `known_states` cursor), bounded by `timeout_secs` (default [`kata_op_contract::requests::DEFAULT_WAIT_TIMEOUT_SECS`], ceiling [`kata_op_contract::requests::MAX_WAIT_TIMEOUT_SECS`], refused above it). An elapsed bound is a SUCCESS with `timed_out: true`. Answers a compact observe of every watched execution, in request order. |
+//! | `Pause`   | [`WorkflowExecutor::pause`] | durably latch a pause at the next stage boundary (idempotent if already paused; refused on terminal runs). |
+//! | `Resume`  | [`WorkflowExecutor::resume`] | clear a durable pause latch and resume scheduling immediately. |
+//! | `StageOutput` | [`WorkflowExecutor::get_execution`] | tail-bounded output (`tail_bytes`, default [`kata_op_contract::requests::DEFAULT_STAGE_OUTPUT_TAIL_BYTES`], max [`kata_op_contract::requests::MAX_STAGE_OUTPUT_TAIL_BYTES`]) for one stage (or the failed / last-active stage). |
 //! | `CandidateDiff` | [`WorkflowExecutor::get_execution`] + the workspace provider's `recorded_commit_diff` / `recorded_commit_text_diff` | the bounded unified diff of an isolated execution's candidate against its base, narrowed by an optional repo-relative `path`; `max_bytes` (default [`kata_op_contract::requests::DEFAULT_CANDIDATE_DIFF_MAX_BYTES`], ceiling [`kata_op_contract::requests::MAX_CANDIDATE_DIFF_MAX_BYTES`]) is refused outside its range, never clamped. A candidate equal to its base answers empty without a VCS call; a run with no candidate is `conflict`, a node with no provider `capacity`. |
+//! | `ClusterStatus` | [`WorkflowExecutor::list_executions`] + [`WorkflowPoolSupervisor::worker_inventory`] | compact cluster health snapshot: live workers/slots (`slots_total`, `slots_available`), active/paused run counts, pending approvals, and available workflow names. |
 //! | `Approve` | [`WorkflowExecutor::approve`] | resolves the parked assignment for the execution first. |
 //! | `Reject`  | [`WorkflowExecutor::reject`] | as approve, then records a rejection reason. |
 //! | `Cancel`  | [`WorkflowExecutor::cancel`] | Asks every live attempt's worker to stop, recording the ask durably first; returns whether any was ASKED (`stop_requested`). Terminal runs are idempotent (`false`). The worker's own terminal frame is the acknowledgement, and parking refuses until it lands. |

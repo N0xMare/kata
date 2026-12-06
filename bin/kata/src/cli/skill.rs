@@ -1,17 +1,21 @@
 //! `kata skill install` — wire kata into a host coding agent.
 //!
 //! One command registers kata as an MCP server for a host agent AND installs a
-//! kata skill that teaches that agent the author → check → run → observe loop
-//! through the kata MCP tools (`author` / `check` / `run` / `observe` / `list`).
+//! kata skill that teaches that agent the full OPERATE-only MCP loop
+//! (`cluster_status`, `author`, `check`, `run`, `observe`, `stage_output`,
+//! `wait`, `candidate_diff`, `pause`, `resume`, `cancel`, `list`).
 //!
-//! For `--host claude-code` (fully automated) it writes two project-local files,
-//! both idempotently — re-running updates in place and never clobbers unrelated
+//! For `--host claude-code` (project-local `.mcp.json` +
+//! `.claude/skills/kata/SKILL.md`) and `--host agents`
+//! (`.agents/skills/kata/SKILL.md`), installation is fully automated and
+//! idempotent — re-running updates in place and never clobbers unrelated
 //! content:
 //!
 //! * `<dir>/.mcp.json` — an ADDITIVE merge of an `mcpServers.kata` entry that
-//!   launches `kata mcp` as a client of the installed main. Any other servers already registered in the file are
+//!   launches `kata mcp` as a client of the control plane. Any other servers already registered in the file are
 //!   preserved; only the `kata` entry is (re)written.
-//! * `<dir>/.claude/skills/kata/SKILL.md` — the kata authoring-loop skill.
+//! * `<dir>/.claude/skills/kata/SKILL.md` (or `.agents/skills/kata/SKILL.md`) —
+//!   the kata authoring-loop skill.
 //!
 //! For `--host codex` there is no project-local MCP registration or skill file
 //! format (Codex reads a GLOBAL `~/.codex/config.toml`), so `install` prints the
@@ -241,17 +245,21 @@ Prefer running a shipped, repo-agnostic pack before authoring custom Starlark:
 | --- | --- | --- |
 | `ci-gate` | Offline shell check/test gate (no model) | `cmd` |
 | `sweep` | Parallel 3-lane build/test/lint fan-out + join (no model) | `build_cmd`, `test_cmd`, `lint_cmd` |
-| `implement` | Agent implement ⇄ offline verify loop + human-gated commit | `goal`, `verify_cmd` |
-| `review-fix` | Author ⇄ reviewer structured review-fix loop | `goal`, `review_focus` |
-| `debug-fix` | Reproduce failing regression test → fix ⇄ verify loop | `symptom`, `repro_cmd`, `verify_cmd` |
+| `implement` | Agent implement ⇄ offline verify loop + human-gated commit | `task`, `verify_cmd` |
+| `review-fix` | Author ⇄ reviewer structured review-fix loop | `scope`, `focus` |
+| `debug-fix` | Reproduce failing regression test → fix ⇄ verify loop | `bug`, `test_cmd` |
 
-## The loop: cluster_status → author → check → run → observe → control
+## The loop: cluster_status → author → check → run → wait/observe → control
 
-Use these kata MCP tools:
+Use these kata MCP tools (`kata mcp` dispatches up to 64 JSON-RPC requests
+concurrently over stdio, so a parked `wait` or `run(wait: true)` never blocks
+concurrent `observe`, `cluster_status`, `stage_output`, `candidate_diff`,
+`pause`, or `cancel`; replies return by request `id` as each completes):
 
-1. **`cluster_status`** — compact snapshot of live workers, active/paused runs,
-   pending human gates, and available workflow names. Call once before submitting
-   to verify workers are online.
+1. **`cluster_status`** — compact snapshot of live workers (`slots_total`,
+   `slots_available`, per-worker `slots` and `active_assignments`),
+   active/paused runs, pending human gates, and available workflow names. Call
+   once before submitting to verify workers are online.
 2. **`author`** — scaffold a project-local kata config and workflow library
    (equivalent to `kata init`). Run once per project.
 3. **`check`** — compile and verify a workflow into the checked execution IR
@@ -259,16 +267,21 @@ Use these kata MCP tools:
    `{ "all": true }` to check every effective workflow. Returns structured
    `diagnostics` (severity, code, stage, line, message, hint) so you can fix
    errors in one turn.
-4. **`run`** — submit a workflow for execution on the installed kata main. Pass a
+4. **`run`** — submit a workflow for execution on `kata-control`. Pass a
    library `{ "workflow": "<name>", "params": { ... } }`, a `.star` path, or an
-   inline `{ "workflow_starlark": "<source>" }` body. Set `wait: true` (bounded)
+   inline `{ "workflow_starlark": "<source>" }` body. Set `wait: true` (bounded
+   by `wait_timeout_secs`, default 30, max 50; on timeout returns `ok: true`
+   with `terminal: false` and `wait_timed_out: true` preserving `execution_id`)
    to avoid extra poll rounds on fast runs.
 5. **`observe`** — read an execution's state (`{ "execution_id": "<id>", "compact": true }`).
-   Read until `data.terminal == true` (or block on `wait`) (`completed` / `failed` / `cancelled`) or
-   inspect `data.paused`, `data.pending_approvals`, `data.failure_reason`, and
-   `data.completed_stages`.
-6. **`stage_output`** — fetch tail-bounded output (`tail_bytes`, default 8192)
-   for one stage (omit `stage` to inspect the failed or last-active stage).
+   Always includes `data.stages` (even under `compact: true`),
+   `data.state_cursor` (pass into `wait.known_states`), `data.live_progress`,
+   `data.changed_files` / `data.parked_ref`, `data.paused`,
+   `data.pending_approvals`, `data.failure_reason`, and `data.completed_stages`.
+   Read until `data.terminal == true` (or block on `wait`).
+6. **`stage_output`** — fetch tail-bounded output (`tail_bytes`, default 8192,
+   max 65536) for one stage (omit `stage` to inspect the failed or last-active
+   stage).
 7. **`pause`** / **`resume`** / **`cancel`** — full operational lifecycle control:
    `pause` halts cleanly at the next stage boundary (durable across restarts),
    `resume` unparks it immediately, and `cancel` latches terminal stop and asks
@@ -285,6 +298,13 @@ Use these kata MCP tools:
     unified `diff` of the candidate against its base, optionally narrowed to one
     file or directory and bounded by `max_bytes` (default 32768, max 262144); a
     cut diff sets `truncated`.
+
+## CLI equivalents (shell / human operators)
+
+- `kata run wait <id>... [--wake-on terminal|stage-change] [--timeout-secs N]`
+- `kata run candidate-diff <id> [--path <path>] [--max-bytes N]`
+- `kata pause <id>` / `kata resume <id>` / `kata cancel <id>` (or `kata run pause|resume|cancel`)
+- `kata logs <id> [stage] --tail-bytes N`, `kata workers`, `kata status`
 
 ## Discovering the DSL (token-efficient)
 
@@ -306,10 +326,12 @@ approve-scoped token.
 
 ## Tips
 
-- Always `check` before `run`; attachment failures never create a scratch main.
-- `observe` returns a typed envelope; branch on `data.status`, not prose.
-- On a tool error, the JSON-RPC error `data` carries a typed `OpError`
-  (`code` / `retryable` / `exit_code`) — retry only when `retryable == true`.
+- Always `check` before `run`; connection failures never create a scratch main.
+- `observe` returns a typed `OpEnvelope`; branch on `data.status`, not prose.
+- On a tool error, `tools/call` returns `isError: true` with `content[0].text`
+  holding an `OpEnvelope` (`{ "ok": false, "error": { "code", "message", "retryable" } }`)
+  — retry only when `error.retryable == true`. Protocol errors (malformed JSON,
+  unknown method/tool) return a JSON-RPC `error` object instead.
 "#;
 
 #[cfg(test)]
@@ -386,11 +408,9 @@ mod tests {
     /// The two halves are NOT the same kind of claim, and the derived-surface
     /// rule makes the difference load-bearing. "Name no
     /// unadvertised one" is the INVARIANT — the skill is sugar and may not
-    /// advertise what its principal does not have; it is enforced across the
-    /// faces by `the_installed_skill_names_nothing_its_principals_do_not_have`
-    /// in `bin/kata/tests/surface_inventory.rs`, which refuses it on a
-    /// REAL install driven against a REAL `tools/list`. "Teach every advertised
-    /// tool" is a STANDARD this one document holds itself to: the derivation
+    /// advertise what its principal does not have; it is also enforced against
+    /// a live install and `tools/list` in `bin/kata/tests/skill_install_tests.rs`.
+    /// "Teach every advertised tool" is a STANDARD this one document holds itself to: the derivation
     /// check deliberately permits a sugar surface to expose less than its
     /// principal, so nothing cross-face refuses an untaught tool. It is kept
     /// here because an advertised tool the skill silently forgot is a real
@@ -471,26 +491,64 @@ mod tests {
             kata_program::embedded_stdlib::materialize_embedded_stdlib_into(tmp.path())
                 .expect("materialize embedded stdlib");
 
-        let mut packs = Vec::new();
+        let mut rows: Vec<(&str, Vec<&str>)> = Vec::new();
         for line in SKILL_MD.lines() {
             let trimmed = line.trim();
             if let Some(after) = trimmed.strip_prefix("| `")
                 && let Some(end) = after.find('`')
             {
-                packs.push(&after[..end]);
+                let pack = &after[..end];
+                let cols: Vec<&str> = trimmed.split('|').collect();
+                assert!(
+                    cols.len() >= 4,
+                    "SKILL_MD canonical pack row `{pack}` must have Pack/Purpose/Key params columns"
+                );
+                let mut key_params = Vec::new();
+                let mut rest = cols[3];
+                while let Some(s) = rest.find('`') {
+                    let tail = &rest[s + 1..];
+                    let e = tail
+                        .find('`')
+                        .expect("backticked param name in SKILL_MD must close");
+                    key_params.push(&tail[..e]);
+                    rest = &tail[e + 1..];
+                }
+                rows.push((pack, key_params));
             }
         }
         assert!(
-            packs.len() >= 5,
-            "SKILL_MD canonical packs table must list the 5 canonical packs: {packs:?}"
+            rows.len() >= 5,
+            "SKILL_MD canonical packs table must list the 5 canonical packs: {rows:?}"
         );
-        for pack in packs {
+        for (pack, key_params) in rows {
             let pack_path = std_root.join(format!("{pack}.star"));
             assert!(
                 pack_path.is_file(),
                 "SKILL_MD advertises canonical pack `{pack}` missing from embedded stdlib ({})",
                 pack_path.display()
             );
+            let artifact =
+                kata_program::preflight::build_workflow_compiled_artifact_from_file_with_facts(
+                    &pack_path,
+                    std::slice::from_ref(&std_root),
+                    None,
+                )
+                .unwrap_or_else(|err| panic!("compile embedded pack `{pack}`: {err}"));
+            let declared = &artifact.execution_program.params;
+            for param in &key_params {
+                assert!(
+                    declared.iter().any(|p| p.name == *param),
+                    "SKILL_MD lists param `{param}` for canonical pack `{pack}`, but `{pack}.star` declares {:?}",
+                    declared.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+                );
+            }
+            for param in declared.iter().filter(|p| p.required) {
+                assert!(
+                    key_params.contains(&param.name.as_str()),
+                    "canonical pack `{pack}.star` has required param `{}` missing from SKILL_MD table ({key_params:?})",
+                    param.name
+                );
+            }
         }
     }
 

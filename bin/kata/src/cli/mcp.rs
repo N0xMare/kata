@@ -1,9 +1,13 @@
-//! Thin, zero-runtime-dependency stdio JSON-RPC 2.0 MCP server for `kata-cli mcp`.
+//! Thin, zero-runtime-dependency stdio JSON-RPC 2.0 MCP server for `kata mcp`.
 //!
 //! Speaks line-delimited JSON-RPC 2.0 on stdin/stdout (stdout is protocol-only;
-//! diagnostics go to stderr). Enforces the exact same OPERATE-only capability
-//! ceiling as ADR 0004 (`Author`, `Check`, `Run`, `Observe`, `List` only —
-//! human-gate mutations and `forge_reconcile` are absent from `tools/list` and
+//! diagnostics go to stderr) and handles up to `MAX_IN_FLIGHT_REQUESTS` (64)
+//! requests concurrently so blocking `wait` calls never starve concurrent
+//! `observe`/`cluster_status`/`pause`/`cancel` calls. Enforces the ADR 0004
+//! OPERATE-only capability ceiling (`Author`, `Check`, `Run`, `Observe`,
+//! `List`, `Wait`, `Pause`, `Resume`, `Cancel`, `StageOutput`, `CandidateDiff`,
+//! `ClusterStatus` — APPROVE-scoped human-gate mutations, `promote`,
+//! `discharge_stop`, and `forge_reconcile` are absent from `tools/list` and
 //! refused on `tools/call`).
 
 use std::future::Future;

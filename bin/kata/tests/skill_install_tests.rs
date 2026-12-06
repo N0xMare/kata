@@ -338,4 +338,24 @@ fn installed_skill_resources_match_live_mcp_resources_list_and_templates() {
             "installed SKILL.md names `{uri}` which is served by neither MCP resources/list ({static_uris:?}) nor resources/templates/list ({template_prefixes:?})"
         );
     }
+
+    // Verify installed SKILL.md accurately teaches concurrent stdio, CLI equivalents,
+    // and the actual `isError: true` + `OpEnvelope` tool error shape (never `exit_code` / JSON-RPC error.data).
+    for needle in [
+        "concurrently over stdio",
+        "kata run wait",
+        "kata run candidate-diff",
+        "slots_total",
+        "isError: true",
+        "OpEnvelope",
+    ] {
+        assert!(
+            skill.contains(needle),
+            "installed SKILL.md missing operator guidance `{needle}`"
+        );
+    }
+    assert!(
+        !skill.contains("exit_code"),
+        "installed SKILL.md must not claim non-existent `exit_code` on MCP OpError"
+    );
 }

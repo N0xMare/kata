@@ -369,9 +369,9 @@ pub struct CandidateDiffResponse {
 pub struct WorkerBrief {
     /// Worker identifier.
     pub worker_id: String,
-    /// Transport / provider label (e.g. `local_socket`, `in_process`).
+    /// Transport / provider label (e.g. `remote_ws`, `local_socket`, `in_process`).
     pub transport: String,
-    /// Sorted worker capability labels (e.g. `firecracker`, `oci`, `shell`).
+    /// Sorted worker capability labels (e.g. `agent:shell`, `isolation:oci`, `isolation:microvm`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     /// Whether the worker's heartbeat is live.

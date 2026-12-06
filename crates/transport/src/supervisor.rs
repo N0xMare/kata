@@ -491,6 +491,22 @@ impl WorkerPoolSupervisor {
         })
     }
 
+    /// Update the registered concurrent-assignment slot ceiling for the exact
+    /// registration named by `peer` (clamping `0` to `1`). Returns `true` iff
+    /// `peer` still names the active registration for that worker id.
+    pub fn update_worker_slots(&self, peer: &WorkerRecoveryPeer, slots: u32) -> bool {
+        let Some(mut entry) = self.workers.get_mut(peer.worker_id()) else {
+            return false;
+        };
+        if entry.registration_id != peer.registration_id
+            || entry.effect_domain.as_ref() != Some(&peer.domain)
+        {
+            return false;
+        }
+        entry.slots = slots.max(1);
+        true
+    }
+
     /// Withdraw the receive owner's exact registration when it stops. Matching
     /// and removal share the registry lock so an old task cannot remove a
     /// replacement that reused its worker name or durable effect domain.
@@ -863,5 +879,53 @@ mod recovery_peer_tests {
         assert!(!supervisor.unregister_recovery_peer(&peer));
         assert!(supervisor.recovery_peers().is_empty());
         assert_eq!(supervisor.worker_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn update_worker_slots_requires_matching_peer_and_clamps_zero_to_one() {
+        let supervisor = WorkerPoolSupervisor::new();
+        let (main_a, _worker_a) = crate::InProcessTransport::pair(4);
+        let peer_a = supervisor.register_worker_with_effect_domain(
+            "worker".into(),
+            Arc::new(main_a),
+            vec!["agent:shell".into()],
+            ClaimedContainment::unstated_no_handshake(),
+            2,
+            kata_types::primitives::ContentHash::new([0x11; 32]),
+            kata_types::identity::WorkerEffectDomain {
+                source_main: "main".into(),
+                membrane: kata_types::identity::WorkerMembraneId(Ulid::new()),
+                enrollment: Ulid::new(),
+            },
+        );
+        assert_eq!(supervisor.worker_inventory()[0].slots, 2);
+
+        // Matching peer updates slots live; 0 normalizes to 1.
+        assert!(supervisor.update_worker_slots(&peer_a, 5));
+        assert_eq!(supervisor.worker_inventory()[0].slots, 5);
+        assert!(supervisor.update_worker_slots(&peer_a, 0));
+        assert_eq!(supervisor.worker_inventory()[0].slots, 1);
+
+        // Mismatched domain is ignored.
+        let mut wrong_domain = peer_a.clone();
+        wrong_domain.domain.enrollment = Ulid::new();
+        assert!(!supervisor.update_worker_slots(&wrong_domain, 9));
+        assert_eq!(supervisor.worker_inventory()[0].slots, 1);
+
+        // Re-registration fences out the stale peer.
+        let (main_b, _worker_b) = crate::InProcessTransport::pair(4);
+        let peer_b = supervisor.register_worker_with_effect_domain(
+            "worker".into(),
+            Arc::new(main_b),
+            vec!["agent:shell".into()],
+            ClaimedContainment::unstated_no_handshake(),
+            3,
+            kata_types::primitives::ContentHash::new([0x11; 32]),
+            peer_a.domain.clone(),
+        );
+        assert!(!supervisor.update_worker_slots(&peer_a, 7));
+        assert_eq!(supervisor.worker_inventory()[0].slots, 3);
+        assert!(supervisor.update_worker_slots(&peer_b, 4));
+        assert_eq!(supervisor.worker_inventory()[0].slots, 4);
     }
 }

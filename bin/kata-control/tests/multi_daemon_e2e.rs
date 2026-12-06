@@ -629,6 +629,99 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
     // Enrolled with `--slots 4` and advertising 4: registered with 4 slots.
     assert_eq!(during[0].slots, 4);
 
+    // 5b. `kata-control node set-slots` updates granted slots via --name and --pubkey
+    //     (both hex and .pub file), persists durably in node_registry.db, and
+    //     propagates live to `GET /api/v1/workers` on the next lease renewal.
+    let bad_zero = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "set-slots",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "node-alpha",
+            "--slots",
+            "0",
+        ])
+        .output()
+        .expect("run kata-control node set-slots --slots 0");
+    assert!(
+        !bad_zero.status.success(),
+        "node set-slots --slots 0 must fail"
+    );
+
+    // Lower live grant from 4 -> 3 by --name.
+    let set_by_name = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "set-slots",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--name",
+            "node-alpha",
+            "--slots",
+            "3",
+        ])
+        .output()
+        .expect("run kata-control node set-slots --name");
+    assert!(
+        set_by_name.status.success(),
+        "node set-slots --name failed: {}",
+        String::from_utf8_lossy(&set_by_name.stderr)
+    );
+    let updated_json: serde_json::Value = serde_json::from_slice(&set_by_name.stdout).unwrap();
+    assert_eq!(updated_json["node_id"], node_id);
+    assert_eq!(updated_json["slots"], 3);
+
+    // Wait up to 8s (one 5s lease-renewal cycle) for `GET /api/v1/workers` to reflect slots=3 live.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let workers = kata_client.list_workers().await.expect("list_workers");
+        if workers.len() == 1 && workers[0].slots == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live worker slots did not propagate to 3 within lease renewal window: {workers:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Update by --pubkey (.pub file) back to 4 and assert durable SQLite row via read-only handle.
+    let pub_file = node_state.join("node-alpha.pub");
+    std::fs::write(&pub_file, format!("{node_pub_hex}\n")).unwrap();
+    let set_by_file = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "set-slots",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pubkey",
+            pub_file.to_str().unwrap(),
+            "--slots",
+            "4",
+        ])
+        .output()
+        .expect("run kata-control node set-slots --pubkey file");
+    assert!(
+        set_by_file.status.success(),
+        "node set-slots --pubkey file failed: {}",
+        String::from_utf8_lossy(&set_by_file.stderr)
+    );
+    let ro = rusqlite::Connection::open_with_flags(
+        control_data.join("node_registry.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open node_registry.db read-only");
+    let persisted_slots: i64 = ro
+        .query_row(
+            "SELECT slots FROM admitted_nodes WHERE node_id = ?1",
+            rusqlite::params![&node_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_slots, 4);
+
     // 6. Revoke the node via `kata-control node revoke`, close session, verify unregister + refusal.
     let revoke_out = StdCommand::new(&control_bin)
         .args([
@@ -649,6 +742,30 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
     let rev: serde_json::Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
     assert_eq!(rev["node_id"], node_id);
     assert_eq!(rev["outcome"], "committed_pending_mirror");
+
+    // Setting slots on a revoked node is refused loudly.
+    let revoked_set = StdCommand::new(&control_bin)
+        .args([
+            "node",
+            "set-slots",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pubkey",
+            &node_pub_hex,
+            "--slots",
+            "2",
+        ])
+        .output()
+        .expect("run set-slots on revoked node");
+    assert!(
+        !revoked_set.status.success(),
+        "set-slots on revoked node must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&revoked_set.stderr).contains("node_revoked"),
+        "expected node_revoked, got: {}",
+        String::from_utf8_lossy(&revoked_set.stderr)
+    );
 
     client.shutdown().await.expect("shutdown remote client");
     let disconnected = wait_for_stderr_prefix(

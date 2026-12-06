@@ -219,14 +219,18 @@ Common operator commands against `--api-url` (or `KATA_API_URL`):
 | `kata run candidate-diff <id> [--path <path>] [--max-bytes <n>]` | Print what an isolated execution's candidate changed against its base (the `candidate_diff` operation, `POST /api/v1/ops/candidate_diff`): the changed files, then the unified diff, narrowed to one repo-relative file or directory and bounded by `--max-bytes` (default 32768, max 262144; a cut diff ends on a whole line and says so) |
 | `kata ps` | List executions, status, worker assignment, and metered cost |
 | `kata show <id>` | Inspect full execution state, stage outputs, token usage, and capsule network posture |
+| `kata logs <id> [stage] [--tail-bytes <n>]` | Fetch tail-bounded output for a stage (or all stages) |
+| `kata pause <id>` / `kata resume <id>` | Durably pause an execution at the next stage boundary or resume a paused execution |
 | `kata approve <id>` / `kata reject <id>` | Resolve a pending human gate or escalated review loop |
 | `kata cancel <id>` | Cancel an in-flight execution and fence active worker attempts |
 | `kata promote <id>` | Land a completed, validated execution onto trunk via `kata-effects` |
-| `kata mcp` | Run the MCP server (API-derived tools + workstation-local `check`/`author`/catalog forms per [ADR 0004](spec/0004-mcp-workstation-local-forms.md)) |
+| `kata status` / `kata workers` | Inspect control-plane status and live worker slots/capabilities |
+| `kata skill install --host claude-code\|agents\|codex [--connect <url>]` | Install kata's MCP registration and authoring/operations skill into a coding agent |
+| `kata mcp [--connect <url>] [--no-engine]` | Run the concurrent stdio MCP server (API-derived OPERATE tools + workstation-local `check`/`author`/catalog forms per [ADR 0004](spec/0004-mcp-workstation-local-forms.md)) |
 
 Worker administration:
 - `kata-worker certify --isolation oci|microvm` — verify kernel/runtime preconditions and print `executor_term`.
-- `kata-control node list|admit|revoke` — manage enrolled execution nodes.
+- `kata-control node token-create|admit|list|set-slots|revoke` — manage enrolled execution nodes and live slot ceilings.
 
 ---
 

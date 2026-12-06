@@ -58,11 +58,10 @@ pub struct CheckRequest {
 /// exists to produce — strictly worse than not honoring `wait` at all. 30s
 /// leaves 2x headroom for boot and dispatch.
 ///
-/// The transport floor is the LOAD-BEARING reason and the only one the number is
-/// derived from. Head-of-line blocking reinforces it but does not set it:
-/// `kata mcp`'s JSON-RPC loop awaits each request before reading the next line,
-/// so a blocking `run` holds the agent's every other call — an `observe` or a
-/// `list` — until the wait returns.
+/// The 60s reverse-proxy / HTTP transport floor is the load-bearing reason the
+/// number is derived from (`kata mcp` dispatches up to `MAX_IN_FLIGHT_REQUESTS`
+/// requests concurrently over stdio, so a blocking `run` no longer head-of-line
+/// blocks concurrent `observe` or `list` calls).
 pub const DEFAULT_RUN_WAIT_SECS: u64 = 30;
 
 /// Ceiling on [`RunRequest::wait_timeout_secs`], in seconds. A larger value is

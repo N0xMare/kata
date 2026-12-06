@@ -37,6 +37,7 @@ EFFECTS_SOCKET_EXPLICIT="0"
 STDLIB_DIR=""
 ISOLATION="oci"
 NODE_SLOTS="2"
+NODE_SLOTS_EXPLICIT="0"
 ENABLE_SERVICES="0"
 DRY_RUN="0"
 SELF_TEST="0"
@@ -477,7 +478,7 @@ run_self_test() {
   st_refuse_line "${t_root}/cfnotoken/cfg/control.env" '^KATA_GATEWAY_CONTROL_TOKEN='
   [[ "$cf_out" == *"no gateway control token"* ]] || st_fail "missing Topology B token warning: $cf_out"
 
-  # 4. Invalid --repo is refused before anything is written.
+  # 4. Invalid --repo and --slots are refused before anything is written.
   local bad
   for bad in "noequals" "=/srv/repo" "name="; do
     if topo_install "badrepo" --role effects --repo "$bad" >/dev/null 2>&1; then
@@ -485,6 +486,12 @@ run_self_test() {
     fi
   done
   [[ ! -e "${t_root}/badrepo" ]] || st_fail "refused --repo still wrote files"
+  for bad in "0" "-1" "abc"; do
+    if topo_install "badslots" --role worker --slots "$bad" >/dev/null 2>&1; then
+      st_fail "--slots '${bad}' was accepted"
+    fi
+  done
+  [[ ! -e "${t_root}/badslots" ]] || st_fail "refused --slots still wrote files"
 
   # 5. System mode, worker-only, microvm isolation, custom paths.
   local s_bin="${tmp_root}/sys/bin"
@@ -568,7 +575,7 @@ while [[ $# -gt 0 ]]; do
     --gateway-control-token-file)
       GATEWAY_CONTROL_TOKEN_FILE="${2:?missing value for --gateway-control-token-file}"; shift 2 ;;
     --effects-socket) EFFECTS_SOCKET="${2:?missing value for --effects-socket}"; EFFECTS_SOCKET_EXPLICIT="1"; shift 2 ;;
-    --slots) NODE_SLOTS="${2:?missing value for --slots}"; shift 2 ;;
+    --slots) NODE_SLOTS="${2:?missing value for --slots}"; NODE_SLOTS_EXPLICIT="1"; shift 2 ;;
     --enable) ENABLE_SERVICES="1"; shift ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --self-test) SELF_TEST="1"; shift ;;
@@ -591,6 +598,10 @@ case "$ISOLATION" in
   oci|microvm) ;;
   *) die "invalid --isolation '$ISOLATION': expected 'oci' or 'microvm'" ;;
 esac
+
+if ! [[ "$NODE_SLOTS" =~ ^[1-9][0-9]*$ ]]; then
+  die "invalid --slots '${NODE_SLOTS}': expected a positive integer (>= 1)"
+fi
 
 if [[ ${#ROLES[@]} -eq 0 ]]; then
   ROLES=("all")
@@ -878,6 +889,12 @@ if has_role worker; then
   if [[ "$DRY_RUN" != "1" && -f "${CONTROL_STATE_DIR}/control.ed25519.pub" && ! -f "$WORKER_CONTROL_PUBKEY" ]]; then
     install -m 0644 "${CONTROL_STATE_DIR}/control.ed25519.pub" "$WORKER_CONTROL_PUBKEY"
   fi
+  if [[ "$NODE_SLOTS_EXPLICIT" != "1" ]]; then
+    existing_slots="$(read_existing_env "${CONFIG_DIR}/worker.env" KATA_NODE_SLOTS)"
+    if [[ "$existing_slots" =~ ^[1-9][0-9]*$ ]]; then
+      NODE_SLOTS="$existing_slots"
+    fi
+  fi
   WORKER_ENV="$(cat <<EOF
 PATH=${SERVICE_PATH}
 KATA_STATE_DIR=${WORKER_STATE_DIR}
@@ -938,6 +955,38 @@ EOF
       warn "kata-provider-youki / kata-oci-hook not in ${BIN_DIR}; provision the provider with" \
         "kata-worker sandbox install-external-provider --name youki <provider-dir>"
     fi
+  fi
+
+  # Sync the co-located control plane's granted slot ceiling in node_registry.db
+  # when this worker is already enrolled, so `--slots N` takes effect without
+  # staying silently capped at the node's initial admission grant.
+  if has_role control && [[ -f "${CONTROL_STATE_DIR}/node_registry.db" && -f "${WORKER_STATE_DIR}/node.ed25519.pub" ]]; then
+    worker_pubkey="$(tr -d ' \r\n' < "${WORKER_STATE_DIR}/node.ed25519.pub")"
+    if [[ -n "$worker_pubkey" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "DRY-RUN sync node_registry.db slots=${NODE_SLOTS} for local worker pubkey ${worker_pubkey:0:12}..."
+      else
+        set_slots_cmd=("${INSTALL_BIN_DIR}/kata-control" node set-slots \
+          --config "${CONFIG_DIR}/kata.toml" \
+          --pubkey "$worker_pubkey" \
+          --slots "${NODE_SLOTS}")
+        if [[ "$MODE" == "system" && "$(id -u)" == "0" ]]; then
+          db_owner="$(stat -c '%U' "${CONTROL_STATE_DIR}/node_registry.db" 2>/dev/null || true)"
+          if [[ -n "$db_owner" && "$db_owner" != "root" && "$db_owner" != "UNKNOWN" ]] && command -v runuser >/dev/null 2>&1; then
+            set_slots_cmd=(runuser -u "$db_owner" -- "${set_slots_cmd[@]}")
+          fi
+        fi
+        if set_slots_out="$("${set_slots_cmd[@]}" 2>&1)"; then
+          log "Synced local worker slot grant in ${CONTROL_STATE_DIR}/node_registry.db to slots=${NODE_SLOTS}"
+        elif [[ "$set_slots_out" == *"unknown node key"* ]]; then
+          warn "local worker key is not yet admitted in ${CONTROL_STATE_DIR}/node_registry.db; enroll with: kata-control node token-create --config ${CONFIG_DIR}/kata.toml --name <name> --slots ${NODE_SLOTS}"
+        else
+          die "failed to sync local worker slots in ${CONTROL_STATE_DIR}/node_registry.db:"$'\n'"${set_slots_out}"
+        fi
+      fi
+    fi
+  elif [[ "$NODE_SLOTS_EXPLICIT" == "1" ]] && ! has_role control; then
+    log "Note: update the control plane's slot ceiling for this node with: kata-control node set-slots --config <kata.toml> --name <node-name> --slots ${NODE_SLOTS}"
   fi
 fi
 

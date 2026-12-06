@@ -46,7 +46,7 @@ kata workers
 > session (`Delegate=yes` on `user@<uid>.service`, standard on modern systemd
 > Linux desktops) and a provisioned pinned `youki` external provider. When
 > `kata-provider-youki` and `kata-oci-hook` are in `--bin-dir`, the installer
-> provisions it (with the host `ip` and the static `toolhost/kata-toolhost`) into
+> provisions them (with the static `toolhost/kata-toolhost`) into
 > `<worker-state>/providers` and writes its address to `<worker-state>/provider.env`
 > (`0600`); otherwise run `kata-worker sandbox install-external-provider --name youki <provider-dir>`.
 
@@ -70,9 +70,12 @@ kata workers
   `PATH` (install dir, `~/.local/bin` and `~/.nix-profile/bin` in user mode,
   `/nix/var/nix/profiles/default/bin`, the system bin dirs) so `nix`, `jj`, `git`
   and `gh` resolve under systemd.
-- **Re-runs.** Tokens are never rotated, and keys you add to the `0600` env files
+- **Re-runs & slots.** Tokens are never rotated, and keys you add to the `0600` env files
   (`ANTHROPIC_API_KEY`, `KATA_R2_*`, `KATA_STDLIB_DIR`, `KATA_EFFECTS_COMMIT_*`, ...)
-  are preserved; a secret found in `worker.env` is dropped.
+  are preserved; a secret found in `worker.env` is dropped. Existing `KATA_NODE_SLOTS`
+  is preserved when `--slots` is omitted; on co-located `control` + `worker` hosts,
+  re-running with `--slots N` also syncs the local worker's granted ceiling in
+  `node_registry.db` via `kata-control node set-slots --pubkey`.
 - **`--repo NAME=PATH`** is validated (non-empty name and path) before anything is
   written. `--stdlib-dir PATH` sets `KATA_STDLIB_DIR` for `kata-control` (refused
   under `/home` in system mode, which `ProtectHome=yes` hides).

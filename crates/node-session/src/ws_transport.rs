@@ -142,6 +142,7 @@ pub struct RemoteNodeTransport {
     inbound_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerMessage>>,
     alive: Arc<AtomicBool>,
     lease_tracker: Arc<Mutex<ControlLeaseTracker>>,
+    effective_slots_rx: watch::Receiver<u32>,
     slice_minter: Mutex<Option<Arc<dyn GatewaySliceMinter>>>,
     io_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -187,6 +188,20 @@ impl RemoteNodeTransport {
     #[must_use]
     pub fn lease_tracker(&self) -> ControlLeaseTracker {
         *self.lease_tracker.lock()
+    }
+
+    /// Current effective concurrent slot ceiling (`min(advertised, granted)`),
+    /// updated live on each lease renewal when an operator adjusts the node's
+    /// granted slots in `NodeRegistry`.
+    #[must_use]
+    pub fn effective_slots(&self) -> u32 {
+        *self.effective_slots_rx.borrow()
+    }
+
+    /// Subscribe to live effective-slot updates for this connected session.
+    #[must_use]
+    pub fn subscribe_effective_slots(&self) -> watch::Receiver<u32> {
+        self.effective_slots_rx.clone()
     }
 
     /// Immediately terminate this live session upon node revocation.
@@ -367,12 +382,13 @@ impl RemoteNodeSessionServer {
 
         match self.validate_and_commit_hello(&hello) {
             Ok((node, settled_attempts, welcome)) => {
-                let slots = effective_session_slots(hello.payload.slots, node.slots);
-                if hello.payload.slots == 0 || hello.payload.slots > node.slots {
+                let advertised_slots = hello.payload.slots;
+                let slots = effective_session_slots(advertised_slots, node.slots);
+                if advertised_slots == 0 || advertised_slots > node.slots {
                     tracing::warn!(
                         node_id = %node.node_id,
                         node_name = %node.node_name,
-                        advertised_slots = hello.payload.slots,
+                        advertised_slots,
                         granted_slots = node.slots,
                         effective_slots = slots,
                         "node advertised slots outside its enrolled grant; clamping"
@@ -392,6 +408,7 @@ impl RemoteNodeSessionServer {
                     self.config.settlement_slack_ms,
                 )));
                 let alive = Arc::new(AtomicBool::new(true));
+                let (effective_slots_tx, effective_slots_rx) = watch::channel(slots);
                 let (outbound_tx, mut outbound_rx) =
                     mpsc::channel::<ControlToNodeFrame>(CHANNEL_CAPACITY);
                 let (inbound_tx, inbound_rx) = mpsc::channel::<WorkerMessage>(CHANNEL_CAPACITY);
@@ -434,13 +451,26 @@ impl RemoteNodeSessionServer {
                                         };
                                         match frame {
                                             NodeToControlFrame::LeaseRenew { seq, .. } => {
-                                                // Refuse lease renewal immediately if the node was revoked live.
-                                                if registry.verify_admitted_key(&node_key).is_err() {
+                                                // Refuse lease renewal immediately if the node was revoked live,
+                                                // and propagate any updated slot ceiling from NodeRegistry.
+                                                let Ok(admitted) = registry.verify_admitted_key(&node_key) else {
                                                     let _ = outbound_tx_for_renew.try_send(ControlToNodeFrame::Revoked {
                                                         reason: "node_revoked during lease renewal".to_owned(),
                                                     });
                                                     break;
-                                                }
+                                                };
+                                                let updated_slots = effective_session_slots(
+                                                    advertised_slots,
+                                                    admitted.slots,
+                                                );
+                                                effective_slots_tx.send_if_modified(|current| {
+                                                    if *current == updated_slots {
+                                                        false
+                                                    } else {
+                                                        *current = updated_slots;
+                                                        true
+                                                    }
+                                                });
                                                 let now_ns = boottime_ns();
                                                 task_lease.lock().record_grant(now_ns);
                                                 let _ = outbound_tx_for_renew.try_send(ControlToNodeFrame::LeaseGranted {
@@ -474,6 +504,7 @@ impl RemoteNodeSessionServer {
                     inbound_rx: tokio::sync::Mutex::new(inbound_rx),
                     alive,
                     lease_tracker,
+                    effective_slots_rx,
                     slice_minter: Mutex::new(None),
                     io_task: Mutex::new(Some(io_task)),
                 });

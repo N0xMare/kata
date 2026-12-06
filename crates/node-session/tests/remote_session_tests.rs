@@ -467,3 +467,77 @@ async fn connected_session_slots_are_advertised_slots_clamped_to_enrolled_grant(
         connected.transport.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn live_slot_ceiling_update_propagates_on_lease_renewal_and_stays_clamped_to_advertised() {
+    let registry = Arc::new(NodeRegistry::open_in_memory().unwrap());
+    let control_sk = SigningKey::from_seed([81u8; 32]);
+    let node_sk = SigningKey::from_seed([82u8; 32]);
+
+    let token = registry
+        .create_join_token(
+            "live-slots-node",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            JOIN_TOKEN_TTL_SECS,
+        )
+        .unwrap();
+    registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_005,
+        )
+        .unwrap();
+
+    let mut srv_cfg = test_control_config(control_sk.clone(), 1, 1);
+    srv_cfg.renew_interval_ms = 40;
+    srv_cfg.lease_ttl_ms = 500;
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind("127.0.0.1:0", Arc::clone(&registry), srv_cfg)
+            .await
+            .unwrap(),
+    );
+    let srv = Arc::clone(&server);
+    let accept_task = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut cfg = base_client_config(server.ws_url(), node_sk, control_sk.verifying_key());
+    cfg.slots = 4;
+    let client = RemoteNodeClient::connect(cfg).await.unwrap();
+    let connected = accept_task.await.unwrap();
+
+    // Initially clamped to granted = 2 (< advertised 4).
+    assert_eq!(connected.slots, 2);
+    assert_eq!(connected.transport.effective_slots(), 2);
+    let mut slots_rx = connected.transport.subscribe_effective_slots();
+    assert_eq!(*slots_rx.borrow_and_update(), 2);
+
+    // Raise grant to 4 -> next renewal propagates 4 live.
+    registry.set_node_slots("live-slots-node", 4).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), slots_rx.changed())
+        .await
+        .expect("slot update timed out")
+        .expect("slots watch channel closed");
+    assert_eq!(*slots_rx.borrow_and_update(), 4);
+    assert_eq!(connected.transport.effective_slots(), 4);
+
+    // Raising grant to 6 must stay clamped to advertised 4 (never over-dispatches worker).
+    registry.set_node_slots("live-slots-node", 6).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(connected.transport.effective_slots(), 4);
+
+    // Lowering grant to 1 propagates immediately on next renewal.
+    registry.set_node_slots("live-slots-node", 1).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), slots_rx.changed())
+        .await
+        .expect("slot lower timed out")
+        .expect("slots watch channel closed");
+    assert_eq!(*slots_rx.borrow_and_update(), 1);
+    assert_eq!(connected.transport.effective_slots(), 1);
+
+    client.shutdown().await.unwrap();
+    connected.transport.shutdown().await.unwrap();
+}
