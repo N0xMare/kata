@@ -796,6 +796,9 @@ mod tests {
             progress_visibility: visibility,
             trace: TraceContext::default(),
             isolation: None,
+            worker_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
         }
     }
 

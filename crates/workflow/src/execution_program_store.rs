@@ -777,6 +777,7 @@ workflow(
         (49, 11),
         (50, 11),
         (51, 11),
+        (52, 11),
     ];
 
     /// The pair the table starts at: stamp 35 was first written by binaries already
@@ -801,6 +802,7 @@ workflow(
         (49, 3),
         (50, 3),
         (51, 3),
+        (52, 3),
     ];
 
     /// [`INVOCATION_SCHEMA_BY_OPERATIONAL_STAMP`]'s origin, stated apart from it.
@@ -824,6 +826,7 @@ workflow(
         (49, 14),
         (50, 14),
         (51, 14),
+        (52, 14),
     ];
 
     /// [`CONTRACT_SCHEMA_BY_OPERATIONAL_STAMP`]'s origin, stated apart from it.

@@ -1055,6 +1055,8 @@ pub struct AttemptRow {
     /// The worker this attempt is currently placed on, or `None` when it holds
     /// none (parked, released, or dispatched-but-not-yet-delivered).
     pub worker_id: Option<String>,
+    /// The node incarnation this attempt is currently placed on (`0` when unplaced or legacy).
+    pub worker_incarnation: u64,
     /// The child execution this attempt is parked on, or `None`.
     pub child_execution_id: Option<Ulid>,
     /// The instant the current generation was dispatched, or `None`.
@@ -1159,6 +1161,8 @@ pub struct AttemptScalars {
     pub source_seq: i64,
     /// See [`AttemptRow::worker_id`].
     pub worker_id: Option<String>,
+    /// See [`AttemptRow::worker_incarnation`].
+    pub worker_incarnation: u64,
     /// See [`AttemptRow::dispatched_at_ms`].
     pub dispatched_at_ms: Option<i64>,
     /// See [`AttemptRow::started_at_ms`].
@@ -1399,6 +1403,7 @@ impl AttemptRow {
             run_ordinal: scalars.run_ordinal,
             source_seq: scalars.source_seq,
             worker_id: scalars.worker_id,
+            worker_incarnation: scalars.worker_incarnation,
             dispatched_at_ms: scalars.dispatched_at_ms,
             started_at_ms: scalars.started_at_ms,
             finished_at_ms: scalars.finished_at_ms,

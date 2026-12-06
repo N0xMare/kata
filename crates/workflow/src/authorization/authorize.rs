@@ -242,6 +242,15 @@ pub(crate) fn authorize_attempt_reporting_claim(
     cas: &CasStore,
     input: AuthorizeInput<'_>,
 ) -> Result<Authorization, AuthorizationFailed> {
+    authorize_attempt_reporting_claim_with_incarnation(db, cas, input, |_| 0)
+}
+
+pub(crate) fn authorize_attempt_reporting_claim_with_incarnation(
+    db: &OperationalDb,
+    cas: &CasStore,
+    input: AuthorizeInput<'_>,
+    incarnation_of: impl Fn(&str) -> u64,
+) -> Result<Authorization, AuthorizationFailed> {
     let AuthorizeInput {
         execution,
         program_hash,
@@ -334,7 +343,8 @@ pub(crate) fn authorize_attempt_reporting_claim(
     match (gate, placement) {
         (Some(reason), _) => park_the_gate(db, claim, &reason).map_err(claimed),
         (None, Some(worker_id)) => {
-            claim_and_dispatch(db, claim, worker_id.as_str()).map_err(claimed)
+            let worker_incarnation = incarnation_of(worker_id.as_str());
+            claim_and_dispatch(db, claim, worker_id.as_str(), worker_incarnation).map_err(claimed)
         }
         (None, None) => Err(claimed(KataError::Internal(
             "an ungated authorization reached its claim with no placement chosen".to_owned(),
@@ -542,6 +552,7 @@ fn claim_and_dispatch(
     db: &OperationalDb,
     input: ClaimInput<'_>,
     worker_id: &str,
+    worker_incarnation: u64,
 ) -> KataResult<Authorization> {
     let ClaimInput {
         execution,
@@ -595,9 +606,10 @@ fn claim_and_dispatch(
 
     // STEP 5 — the dispatch: transition and command in one transaction.
     let command_id = Ulid::new();
-    db.dispatch_claimed_attempt(
+    db.dispatch_claimed_attempt_with_incarnation(
         attempt_id,
         worker_id,
+        worker_incarnation,
         command_id,
         &capsule_dispatch_command(&frame, worker_id)?,
     )?;
@@ -1001,6 +1013,9 @@ fn at_rest_frame(
         progress_visibility,
         trace: TraceContext::default(),
         isolation,
+        worker_incarnation: 0,
+        control_generation: 0,
+        control_incarnation: 0,
     }
 }
 

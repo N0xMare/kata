@@ -2074,6 +2074,31 @@ fn a_schema_49_data_directory_is_refused_at_open() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
 }
 
+#[test]
+fn a_schema_51_data_directory_is_refused_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+    {
+        let db = OperationalDb::open(&path).unwrap();
+        submit(&db, Ulid::new(), 1);
+        db.debug_stamp_user_version(51).unwrap();
+    }
+    let bytes_before = std::fs::read(&path).unwrap();
+    let error = OperationalDb::open(&path).expect_err("a schema-51 directory is refused");
+    assert!(
+        matches!(error, KataError::SchemaMigrationRequired(_)),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!(
+            "schema version 51 is not the clean runtime version {OPERATIONAL_SCHEMA_VERSION}"
+        )) && message.contains("use a new empty data directory"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+}
+
 /// **The operator guide states the operational schema this build opens, and quotes
 /// the refusal a data directory at any other schema meets as this build prints it.**
 /// An operator reads the version and the recourse there, so a bump that leaves
@@ -2457,9 +2482,14 @@ fn operational_schema_declares_the_hot_path_indexes() {
     // `idx_adopted_gateway_marks_attempt` serves `adopted_gateway_marks(attempt_id)` and the
     // `attempts -> adopted_gateway_marks` NO ACTION child scan; `idx_adopted_gateway_marks_execution`
     // serves the `programs -> adopted_gateway_marks` ON DELETE CASCADE child scan.
+    // `idx_gateway_slices_attempt` (UNIQUE) serves `gateway_slice_for_attempt` and the
+    // `attempts -> gateway_slices` NO ACTION child scan; `idx_gateway_slices_execution`
+    // serves `programs -> gateway_slices` ON DELETE CASCADE; `idx_gateway_slices_owed_status`
+    // serves `owed_gateway_slice_revokes`; `idx_gateway_slice_scopes_scope` serves
+    // `gateway_budget_scopes -> gateway_slice_scopes` ON DELETE CASCADE and sibling lookups.
     assert_eq!(
         OPERATIONAL_INDEXES.len(),
-        38,
+        42,
         "the declared index set changed; re-derive it from the repo query surfaces"
     );
 

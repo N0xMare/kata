@@ -54,6 +54,7 @@ pub struct ResultReactor {
         Arc<crate::recovery_exchange::RecoveryExchange>,
     )>,
     worker_id: SmolStr,
+    connection_incarnation: u64,
     transport: Arc<dyn WorkerResultTransport>,
     dispatcher: Arc<Dispatcher>,
     heartbeat: Arc<HeartbeatMonitor>,
@@ -81,11 +82,21 @@ impl ResultReactor {
         Self {
             recovery: None,
             worker_id,
+            connection_incarnation: 0,
             transport: transport.into_result_reactor_transport(),
             dispatcher,
             heartbeat,
             progress_cursor: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Bind the authenticated node incarnation carried on this transport
+    /// connection so the ingress fence enforces `FrameRefusal::StaleIncarnation`
+    /// against both the frame claim and the connection identity (ADR 0003 §4).
+    #[must_use]
+    pub fn with_connection_incarnation(mut self, incarnation: u64) -> Self {
+        self.connection_incarnation = incarnation;
+        self
     }
 
     /// Derive both the receive transport and worker label from one authenticated
@@ -521,12 +532,19 @@ impl ResultReactor {
             protocol_version: fence.protocol_version,
             lease_epoch: fence.lease_epoch,
             worker_id: fence.worker_id.as_str(),
+            node_incarnation: fence.node_incarnation,
         };
         let durable = DurablePlacement {
             lease_epoch: placement.lease_epoch,
             worker_id: placement.worker_id.as_deref(),
+            node_incarnation: placement.worker_incarnation,
         };
-        match fence_inbound_attempt_frame(claimed, &self.worker_id, durable) {
+        match fence_inbound_attempt_frame(
+            claimed,
+            &self.worker_id,
+            self.connection_incarnation,
+            durable,
+        ) {
             Ok(()) => Ok(false),
             Err(refusal) => {
                 // The bounded security-audit stream of refused frames. It

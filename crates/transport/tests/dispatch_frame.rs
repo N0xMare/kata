@@ -67,6 +67,9 @@ fn capsule_frame() -> CapsuleAssignment {
             traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
             trace_state: "kata=1".to_string(),
         },
+        worker_incarnation: 0,
+        control_generation: 0,
+        control_incarnation: 0,
     }
 }
 

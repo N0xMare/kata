@@ -88,6 +88,8 @@ pub struct ClaimedFence<'a> {
     pub lease_epoch: i64,
     /// The worker the sender claims to be.
     pub worker_id: &'a str,
+    /// The node incarnation the sender claims to be reporting under (`0` for non-incarnated tests).
+    pub node_incarnation: u64,
 }
 
 /// What the main DURABLY holds about the same attempt.
@@ -96,17 +98,14 @@ pub struct DurablePlacement<'a> {
     /// `attempts.lease_epoch` — the generation currently live.
     pub lease_epoch: i64,
     /// `attempts.worker_id` — the worker this attempt is currently placed on, or
-    /// `None` when it holds none (parked, released, or dispatched-but-undelivered).
+    /// `None` when it holds none (parked, released, or undispatched).
     pub worker_id: Option<&'a str>,
+    /// `attempts.worker_incarnation` — the node incarnation this attempt is currently placed on.
+    pub node_incarnation: u64,
 }
 
 /// The lowest protocol version whose fencing claims the main will act on.
-///
-/// Spelled here rather than imported from `kata-transport` because this crate is
-/// BELOW that one. The two are pinned equal by
-/// `the_core_and_transport_protocol_versions_are_one_number`, so a bump on either
-/// side that forgets the other fails rather than silently splitting the contract.
-pub const MIN_FENCED_PROTOCOL_VERSION: u16 = 1;
+pub const MIN_FENCED_PROTOCOL_VERSION: u16 = 2;
 
 /// The highest protocol version this build IMPLEMENTS.
 ///
@@ -130,7 +129,7 @@ pub const MIN_FENCED_PROTOCOL_VERSION: u16 = 1;
 /// ceiling because the version a build ANNOUNCES is the newest it implements,
 /// the floor because a build that stops honouring the version it announces
 /// fences its own fleet out.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: u16 = 2;
 
 /// The fencing window may not be empty, and that is a COMPILE error rather than
 /// a test.
@@ -189,25 +188,30 @@ pub enum FrameRefusal {
         supported: u16,
     },
     /// The frame reports on an attempt that is durably placed on a DIFFERENT
-    /// worker.
-    ///
-    /// Nobody necessarily lied: this is what a routing fault or a recovery race
-    /// looks like from the main.
+    /// worker or holds NO placement (`None` — ADR 0003 F8 removes the legacy
+    /// NULL-placement exemption).
     WrongWorker {
         /// The worker the frame claims to be.
         claimed: String,
-        /// The worker `attempts.worker_id` records.
-        placed_on: String,
+        /// The worker `attempts.worker_id` records, or `None` if unplaced.
+        placed_on: Option<String>,
     },
     /// The frame's claimed sender is not the worker whose CONNECTION delivered it.
-    ///
-    /// Distinct from [`Self::WrongWorker`]: this one is a lie, catchable only
-    /// because the transport independently identifies its peer.
     ImpersonatedSender {
         /// The worker the frame claims to be.
         claimed: String,
         /// The worker whose transport actually delivered it.
         connection: String,
+    },
+    /// The frame's claimed `node_incarnation` or the connection's live
+    /// `node_incarnation` disagrees with `attempts.worker_incarnation` (ADR 0003 §4).
+    StaleIncarnation {
+        /// Node incarnation claimed on the frame.
+        claimed: u64,
+        /// Node incarnation authenticated on the receiving transport connection.
+        connection: u64,
+        /// Node incarnation durably recorded on `attempts.worker_incarnation`.
+        durable: u64,
     },
     /// The frame reports under a generation the attempt has already advanced past.
     ///
@@ -243,6 +247,7 @@ impl FrameRefusal {
             Self::ProtocolTooNew { .. } => "protocol_too_new",
             Self::WrongWorker { .. } => "wrong_worker",
             Self::ImpersonatedSender { .. } => "impersonated_sender",
+            Self::StaleIncarnation { .. } => "stale_incarnation",
             Self::StaleGeneration { .. } => "stale_generation",
             Self::UnissuedGeneration { .. } => "unissued_generation",
         }
@@ -272,11 +277,18 @@ impl fmt::Display for FrameRefusal {
                  the two are separate refusals so an operator is never told to move the wrong \
                  side"
             ),
-            Self::WrongWorker { claimed, placed_on } => write!(
-                f,
-                "the frame reports as worker {claimed} on an attempt durably placed on \
-                 {placed_on}; a worker may only report on attempts placed on it"
-            ),
+            Self::WrongWorker { claimed, placed_on } => match placed_on.as_deref() {
+                Some(worker) => write!(
+                    f,
+                    "the frame reports as worker {claimed} on an attempt durably placed on \
+                     {worker}; a worker may only report on attempts placed on it"
+                ),
+                None => write!(
+                    f,
+                    "the frame reports as worker {claimed} on an attempt with no worker \
+                     placement (unplaced); a worker may only report on attempts placed on it"
+                ),
+            },
             Self::ImpersonatedSender {
                 claimed,
                 connection,
@@ -285,6 +297,16 @@ impl fmt::Display for FrameRefusal {
                 "the frame claims to come from worker {claimed} but arrived on worker \
                  {connection}'s transport; the connection identifies the sender and the frame \
                  does not get to disagree with it"
+            ),
+            Self::StaleIncarnation {
+                claimed,
+                connection,
+                durable,
+            } => write!(
+                f,
+                "the frame reports under node incarnation {claimed} on connection incarnation \
+                 {connection}, disagreeing with durable placement incarnation {durable}; a \
+                 superseded or wrong node incarnation may not transition this attempt"
             ),
             Self::StaleGeneration { claimed, durable } => write!(
                 f,
@@ -347,6 +369,7 @@ impl fmt::Display for FrameRefusal {
 pub fn fence_inbound_attempt_frame(
     claimed: ClaimedFence<'_>,
     connection_worker_id: &str,
+    connection_incarnation: u64,
     durable: DurablePlacement<'_>,
 ) -> Result<(), FrameRefusal> {
     if claimed.protocol_version < MIN_FENCED_PROTOCOL_VERSION {
@@ -366,30 +389,27 @@ pub fn fence_inbound_attempt_frame(
             connection: connection_worker_id.to_string(),
         });
     }
-    // AN ATTEMPT WITH NO PLACEMENT SKIPS THE WORKER CHECK, DELIBERATELY.
-    //
-    // `attempts.worker_id` is NULL before the first dispatch and while parked, and
-    // also for a narrow race: a terminal frame folding between the dispatch commit
-    // and the placement writer's status read leaves the attempt claimed at
-    // `pending` with no placement. That frame is a GENUINE terminal from the worker
-    // actually running the stage.
-    //
-    // Refusing it here would convert the forgery into a redelivery wedge, because
-    // a worker sends its terminal ONCE, so a refusal drops the outcome rather than
-    // deferring it. Closing that residual needs the reactor to record
-    // the placement BEFORE folding, which is a live-worker-path change, not
-    // this fence's.
-    //
-    // The epoch check below still runs, and that is the point: an unplaced attempt
-    // is exempt from the WORKER comparison only. A stale frame for one is still
-    // stale, and refusing it wedges nothing, because the generation that superseded
-    // it will produce its own terminal.
-    if let Some(placed_on) = durable.worker_id
-        && claimed.worker_id != placed_on
-    {
+    // ADR 0003 §4 & F8 (`FenceExemption.tla`): placement is ALWAYS written
+    // atomically in `dispatch_claimed_attempt_in_tx` before any wire frame is
+    // sent, so NULL placement carries NO exemption. Every worker frame targeting
+    // an unplaced attempt (parked, released, or undispatched) is refused as
+    // `WrongWorker`.
+    if durable.worker_id != Some(claimed.worker_id) {
         return Err(FrameRefusal::WrongWorker {
             claimed: claimed.worker_id.to_string(),
-            placed_on: placed_on.to_string(),
+            placed_on: durable.worker_id.map(str::to_string),
+        });
+    }
+    // ADR 0003 §4: incarnation check immediately after placement and before epoch.
+    // Checks BOTH the frame's claimed incarnation and the authenticated connection's
+    // incarnation against `attempts.worker_incarnation`.
+    if claimed.node_incarnation != durable.node_incarnation
+        || connection_incarnation != durable.node_incarnation
+    {
+        return Err(FrameRefusal::StaleIncarnation {
+            claimed: claimed.node_incarnation,
+            connection: connection_incarnation,
+            durable: durable.node_incarnation,
         });
     }
     match claimed.lease_epoch.cmp(&durable.lease_epoch) {
@@ -410,23 +430,18 @@ mod tests {
     use super::*;
 
     const WORKER: &str = "w-1";
+    const INC: u64 = 4;
 
     fn claim(epoch: i64, worker: &str) -> ClaimedFence<'_> {
         claim_at_version(MIN_FENCED_PROTOCOL_VERSION, epoch, worker)
     }
 
-    /// A claim differing from [`claim`] in the VERSION alone.
-    ///
-    /// Every version case below drives this against `placed(3, WORKER)`, which
-    /// is byte-for-byte the coordinates
-    /// `the_matching_frame_from_the_placed_worker_at_the_live_generation_passes`
-    /// accepts. So a refusal from one of them is the version arm firing and
-    /// cannot be some other check catching a coordinate that was also wrong.
     fn claim_at_version(version: u16, epoch: i64, worker: &str) -> ClaimedFence<'_> {
         ClaimedFence {
             protocol_version: version,
             lease_epoch: epoch,
             worker_id: worker,
+            node_incarnation: INC,
         }
     }
 
@@ -434,43 +449,35 @@ mod tests {
         DurablePlacement {
             lease_epoch: epoch,
             worker_id: Some(worker),
+            node_incarnation: INC,
         }
     }
 
-    /// THE NON-VACUITY CONTROL for every refusal below.
-    ///
-    /// Every adversarial case in this module differs from THIS call by exactly one
-    /// coordinate. Without it a fence hardcoded to `Err` would satisfy all of them.
     #[test]
     fn the_matching_frame_from_the_placed_worker_at_the_live_generation_passes() {
         assert_eq!(
-            fence_inbound_attempt_frame(claim(3, WORKER), WORKER, placed(3, WORKER)),
+            fence_inbound_attempt_frame(claim(3, WORKER), WORKER, INC, placed(3, WORKER)),
             Ok(())
         );
     }
 
     #[test]
     fn a_frame_from_a_worker_the_attempt_is_not_placed_on_is_refused() {
-        // The sender is honest — it IS w-2, on w-2's connection — but the attempt
-        // belongs to w-1. Nobody lied and the frame still may not transition.
-        let refusal =
-            fence_inbound_attempt_frame(claim(3, "w-2"), "w-2", placed(3, WORKER)).unwrap_err();
+        let refusal = fence_inbound_attempt_frame(claim(3, "w-2"), "w-2", INC, placed(3, WORKER))
+            .unwrap_err();
         assert_eq!(
             refusal,
             FrameRefusal::WrongWorker {
                 claimed: "w-2".to_string(),
-                placed_on: WORKER.to_string(),
+                placed_on: Some(WORKER.to_string()),
             }
         );
     }
 
     #[test]
     fn a_frame_claiming_a_worker_other_than_its_connection_is_refused_as_impersonation() {
-        // w-2's connection, claiming to be w-1 — the worker the attempt IS placed
-        // on. Placement alone would have accepted it; only the connection identity
-        // catches this, which is why both checks exist.
-        let refusal =
-            fence_inbound_attempt_frame(claim(3, WORKER), "w-2", placed(3, WORKER)).unwrap_err();
+        let refusal = fence_inbound_attempt_frame(claim(3, WORKER), "w-2", INC, placed(3, WORKER))
+            .unwrap_err();
         assert_eq!(
             refusal,
             FrameRefusal::ImpersonatedSender {
@@ -481,9 +488,40 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_from_a_superseded_generation_is_refused() {
+    fn a_frame_from_a_stale_or_forged_node_incarnation_is_refused_before_epoch() {
+        // Honest old connection (both claimed & connection incarnation are old) — even with a
+        // stale epoch, StaleIncarnation fires BEFORE StaleGeneration.
+        let mut old_claim = claim(2, WORKER);
+        old_claim.node_incarnation = INC - 1;
         let refusal =
-            fence_inbound_attempt_frame(claim(2, WORKER), WORKER, placed(3, WORKER)).unwrap_err();
+            fence_inbound_attempt_frame(old_claim, WORKER, INC - 1, placed(3, WORKER)).unwrap_err();
+        assert_eq!(
+            refusal,
+            FrameRefusal::StaleIncarnation {
+                claimed: INC - 1,
+                connection: INC - 1,
+                durable: INC,
+            }
+        );
+
+        // New connection forging the old incarnation on the wire is also refused.
+        let refusal2 =
+            fence_inbound_attempt_frame(claim(3, WORKER), WORKER, INC + 1, placed(3, WORKER))
+                .unwrap_err();
+        assert_eq!(
+            refusal2,
+            FrameRefusal::StaleIncarnation {
+                claimed: INC,
+                connection: INC + 1,
+                durable: INC,
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_from_a_superseded_generation_is_refused() {
+        let refusal = fence_inbound_attempt_frame(claim(2, WORKER), WORKER, INC, placed(3, WORKER))
+            .unwrap_err();
         assert_eq!(
             refusal,
             FrameRefusal::StaleGeneration {
@@ -495,8 +533,8 @@ mod tests {
 
     #[test]
     fn a_frame_from_a_generation_the_main_never_issued_is_refused_distinctly() {
-        let refusal =
-            fence_inbound_attempt_frame(claim(9, WORKER), WORKER, placed(3, WORKER)).unwrap_err();
+        let refusal = fence_inbound_attempt_frame(claim(9, WORKER), WORKER, INC, placed(3, WORKER))
+            .unwrap_err();
         assert_eq!(
             refusal,
             FrameRefusal::UnissuedGeneration {
@@ -507,174 +545,126 @@ mod tests {
         );
     }
 
-    /// The downgrade path, refused.
-    ///
-    /// Generation `0` is the LEGITIMATE first generation of every attempt, so an
-    /// unfenced sender's zeroed epoch matches a real durable `0` by value. If the
-    /// contract check did not run first, this frame would be accepted — which is
-    /// why the epoch is not overloaded to carry "did the sender speak".
     #[test]
     fn an_unfenced_sender_is_refused_even_when_its_zeroed_epoch_matches_the_durable_one() {
         let unfenced = ClaimedFence {
             protocol_version: 0,
             lease_epoch: 0,
             worker_id: WORKER,
+            node_incarnation: INC,
         };
-        let refusal = fence_inbound_attempt_frame(unfenced, WORKER, placed(0, WORKER)).unwrap_err();
+        let refusal =
+            fence_inbound_attempt_frame(unfenced, WORKER, INC, placed(0, WORKER)).unwrap_err();
         assert_eq!(refusal, FrameRefusal::UnfencedSender { claimed_version: 0 });
 
-        // NON-VACUITY: the very same coordinates, from a sender that speaks the
-        // contract, PASS. So the refusal above is the version check firing and not
-        // generation 0 being rejected outright.
         assert_eq!(
-            fence_inbound_attempt_frame(claim(0, WORKER), WORKER, placed(0, WORKER)),
+            fence_inbound_attempt_frame(claim(0, WORKER), WORKER, INC, placed(0, WORKER)),
             Ok(()),
             "generation 0 is a real generation; only the unfenced CLAIM is refused"
         );
     }
 
-    /// THE FLOOR BOUNDARY, both sides of it.
-    ///
-    /// Asserted in terms of the constant rather than the literal `1`, so the
-    /// case keeps testing the boundary after a bump instead of testing whatever
-    /// `1` has come to mean.
     #[test]
     fn the_floor_admits_exactly_the_minimum_and_refuses_the_version_one_below_it() {
         assert_eq!(
             fence_inbound_attempt_frame(
                 claim_at_version(MIN_FENCED_PROTOCOL_VERSION, 3, WORKER),
                 WORKER,
+                INC,
                 placed(3, WORKER)
             ),
-            Ok(()),
-            "EXACTLY the minimum is INSIDE the window; writing the floor comparison as \
-             `<=` would refuse the lowest version this build honours and fence the fleet out"
+            Ok(())
         );
 
-        let below = MIN_FENCED_PROTOCOL_VERSION.checked_sub(1).expect(
-            "with a floor of 0 no claim can be below it and the UnfencedSender arm is \
-             unreachable; that must be a loud failure here, never a silently skipped case",
-        );
+        let below = MIN_FENCED_PROTOCOL_VERSION
+            .checked_sub(1)
+            .expect("floor > 0");
         assert_eq!(
             fence_inbound_attempt_frame(
                 claim_at_version(below, 3, WORKER),
                 WORKER,
+                INC,
                 placed(3, WORKER)
             )
             .unwrap_err(),
             FrameRefusal::UnfencedSender {
                 claimed_version: below
-            },
-            "one below the floor is refused, and BY NAME — a test asserting only that \
-             SOME refusal fired would pass against a fence that refuses everything"
+            }
         );
     }
 
-    /// THE CEILING BOUNDARY, both sides of it.
-    ///
-    /// The second assertion is the one a floor-only check fails: it would admit
-    /// every value above the single version this build implements and then
-    /// compare its epoch and worker id as though their meaning were known.
     #[test]
     fn the_ceiling_admits_exactly_the_supported_version_and_refuses_the_one_above_it() {
         assert_eq!(
             fence_inbound_attempt_frame(
                 claim_at_version(MAX_SUPPORTED_PROTOCOL_VERSION, 3, WORKER),
                 WORKER,
+                INC,
                 placed(3, WORKER)
             ),
-            Ok(()),
-            "EXACTLY the ceiling is INSIDE the window; writing the ceiling comparison as \
-             `>=` would refuse the only version this build actually speaks, which is the \
-             off-by-one that costs a fleet rather than an adversary"
+            Ok(())
         );
 
-        let above = MAX_SUPPORTED_PROTOCOL_VERSION.checked_add(1).expect(
-            "with a ceiling of u16::MAX no claim can be too new and the ProtocolTooNew arm \
-             is unreachable; that must be a loud failure here, never a silently skipped case",
-        );
+        let above = MAX_SUPPORTED_PROTOCOL_VERSION
+            .checked_add(1)
+            .expect("ceiling < u16::MAX");
         assert_eq!(
             fence_inbound_attempt_frame(
                 claim_at_version(above, 3, WORKER),
                 WORKER,
+                INC,
                 placed(3, WORKER)
             )
             .unwrap_err(),
             FrameRefusal::ProtocolTooNew {
                 claimed: above,
                 supported: MAX_SUPPORTED_PROTOCOL_VERSION,
-            },
-            "one above the ceiling is refused, and BY NAME as too new"
+            }
         );
     }
 
-    /// Distance above the ceiling changes nothing — including the three values
-    /// a floor-only fence would ACCEPT.
-    ///
-    /// The literals are named rather than derived because the point is that
-    /// a floor-only fence passes these SPECIFIC wire values. `u16::MAX` is here for its own
-    /// reason: it is the value a hostile peer reaches for, and a ceiling written
-    /// with wrapping arithmetic would fold it back inside the window.
     #[test]
     fn no_claim_above_the_ceiling_is_admitted_however_far_above_it_lands() {
-        let hostile: Vec<u16> = [2u16, 99, u16::MAX]
+        let hostile: Vec<u16> = [3u16, 99, u16::MAX]
             .into_iter()
             .filter(|version| *version > MAX_SUPPORTED_PROTOCOL_VERSION)
             .collect();
-        assert!(
-            !hostile.is_empty(),
-            "every surveyed value now sits INSIDE the window, so this case asserts \
-             nothing; add a value above MAX_SUPPORTED_PROTOCOL_VERSION rather than \
-             leaving a test that passes by observing an empty loop"
-        );
+        assert!(!hostile.is_empty());
         for version in hostile {
             assert_eq!(
                 fence_inbound_attempt_frame(
                     claim_at_version(version, 3, WORKER),
                     WORKER,
+                    INC,
                     placed(3, WORKER)
                 )
                 .unwrap_err(),
                 FrameRefusal::ProtocolTooNew {
                     claimed: version,
                     supported: MAX_SUPPORTED_PROTOCOL_VERSION,
-                },
-                "protocol version {version} reached the placement and generation checks \
-                 on the shipped fence; it must now be refused as too new"
+                }
             );
         }
     }
 
-    /// THE TWO VERSION REFUSALS MUST NOT MERGE, because they name OPPOSITE
-    /// recourse.
-    ///
-    /// Two refusals with opposite recourse merged into one is the defect, held at
-    /// the boundary where it would do the most damage. One "bad protocol version" refusal would be
-    /// cheaper and would tell an operator whose sender is too OLD to upgrade
-    /// their main, and an operator whose sender is too NEW to upgrade their
-    /// sender — each of them the wrong side, each of them a second outage.
-    ///
-    /// It also guards the floor against regression: version `0` must still answer
-    /// `UnfencedSender`. A ceiling written
-    /// with wrapping or signed arithmetic is the plausible way to break it.
     #[test]
     fn the_two_version_refusals_stay_distinguishable_and_name_opposite_sides_to_move() {
-        let too_old =
-            fence_inbound_attempt_frame(claim_at_version(0, 0, WORKER), WORKER, placed(0, WORKER))
-                .unwrap_err();
+        let too_old = fence_inbound_attempt_frame(
+            claim_at_version(0, 0, WORKER),
+            WORKER,
+            INC,
+            placed(0, WORKER),
+        )
+        .unwrap_err();
         let too_new = fence_inbound_attempt_frame(
             claim_at_version(u16::MAX, 3, WORKER),
             WORKER,
+            INC,
             placed(3, WORKER),
         )
         .unwrap_err();
 
-        assert_eq!(
-            too_old,
-            FrameRefusal::UnfencedSender { claimed_version: 0 },
-            "version 0 is the unfenced sender and stays it; the ceiling must not \
-             capture the bottom of the range"
-        );
+        assert_eq!(too_old, FrameRefusal::UnfencedSender { claimed_version: 0 });
         assert_eq!(
             too_new,
             FrameRefusal::ProtocolTooNew {
@@ -682,76 +672,36 @@ mod tests {
                 supported: MAX_SUPPORTED_PROTOCOL_VERSION,
             },
         );
-        assert_ne!(
-            too_old.as_str(),
-            too_new.as_str(),
-            "the audit labels are what an operator COUNTS; one label for both would \
-             make the two populations indistinguishable in a dashboard"
-        );
+        assert_ne!(too_old.as_str(), too_new.as_str());
 
-        // A refusal must name an action its reader can invoke.
-        // Asserted on the directive itself, and on its ABSENCE in the sibling,
-        // because "each message says something" is satisfiable by two messages
-        // that say the same thing.
         let old_text = too_old.to_string();
         let new_text = too_new.to_string();
+        assert!(old_text.contains("Upgrade the SENDER") && !old_text.contains("Upgrade the MAIN"));
+        assert!(new_text.contains("Upgrade the MAIN") && !new_text.contains("Upgrade the SENDER"));
         assert!(
-            old_text.contains("Upgrade the SENDER") && !old_text.contains("Upgrade the MAIN"),
-            "a sender below the fencing floor carries no fencing facts, so the invocable \
-             action is to upgrade the SENDER: {old_text}"
-        );
-        assert!(
-            new_text.contains("Upgrade the MAIN") && !new_text.contains("Upgrade the SENDER"),
-            "a too-new sender is ahead of this build, so the invocable action is to \
-             upgrade the MAIN: {new_text}"
-        );
-
-        // Both NUMBERS in both messages. An operator holding only the version
-        // that arrived cannot tell which side to move, so a message carrying one
-        // number names an action nobody can act on.
-        assert!(
-            old_text.contains(&MIN_FENCED_PROTOCOL_VERSION.to_string()) && old_text.contains('0'),
-            "the unfenced refusal must state both the claimed version and the floor: {old_text}"
+            old_text.contains(&MIN_FENCED_PROTOCOL_VERSION.to_string()) && old_text.contains('0')
         );
         assert!(
             new_text.contains(&u16::MAX.to_string())
-                && new_text.contains(&MAX_SUPPORTED_PROTOCOL_VERSION.to_string()),
-            "the too-new refusal must state both the claimed version and the ceiling: {new_text}"
+                && new_text.contains(&MAX_SUPPORTED_PROTOCOL_VERSION.to_string())
         );
     }
 
-    /// An attempt with NO placement is exempt from the worker check — and only
-    /// from that one.
-    ///
-    /// The exemption is not a gap this fence forgot. A terminal frame can
-    /// legitimately arrive while the attempt is momentarily unplaced, and a worker
-    /// sends its terminal ONCE, so refusing would DROP the outcome — adding the
-    /// check alone would convert the forgery into a redelivery wedge.
-    ///
-    /// The second half is what keeps the exemption narrow: the epoch comparison
-    /// still applies, so an unplaced attempt is not a hole a stale frame can walk
-    /// through. Both directions are asserted, because asserting only the pass
-    /// would be indistinguishable from disabling the fence for unplaced attempts.
     #[test]
-    fn an_unplaced_attempt_skips_only_the_worker_check() {
+    fn an_unplaced_attempt_refuses_every_frame_as_wrong_worker() {
         let unplaced = DurablePlacement {
             lease_epoch: 3,
             worker_id: None,
+            node_incarnation: INC,
         };
+        let err = fence_inbound_attempt_frame(claim(3, WORKER), WORKER, INC, unplaced)
+            .expect_err("ADR 0003 F8: an unplaced attempt must refuse every worker frame");
         assert_eq!(
-            fence_inbound_attempt_frame(claim(3, WORKER), WORKER, unplaced),
-            Ok(()),
-            "a live-generation terminal for a momentarily unplaced attempt must NOT \
-             be dropped; refusing it wedges an outcome the worker will not resend"
-        );
-        assert_eq!(
-            fence_inbound_attempt_frame(claim(2, WORKER), WORKER, unplaced).unwrap_err(),
-            FrameRefusal::StaleGeneration {
-                claimed: 2,
-                durable: 3,
-            },
-            "but a SUPERSEDED generation's frame is still refused, so the exemption \
-             is the worker check alone and not the whole fence"
+            err,
+            FrameRefusal::WrongWorker {
+                claimed: WORKER.to_string(),
+                placed_on: None,
+            }
         );
     }
 
@@ -827,12 +777,18 @@ mod tests {
             .as_str(),
             FrameRefusal::WrongWorker {
                 claimed: String::new(),
-                placed_on: String::new(),
+                placed_on: Some(String::new()),
             }
             .as_str(),
             FrameRefusal::ImpersonatedSender {
                 claimed: String::new(),
                 connection: String::new(),
+            }
+            .as_str(),
+            FrameRefusal::StaleIncarnation {
+                claimed: 0,
+                connection: 0,
+                durable: 0,
             }
             .as_str(),
             FrameRefusal::StaleGeneration {
@@ -862,6 +818,13 @@ mod tests {
             ControlRefusal::MisaddressedWorker {
                 commanded: String::new(),
                 holding: String::new(),
+            }
+            .as_str(),
+            ControlRefusal::StaleControlPlane {
+                commanded_generation: 0,
+                commanded_incarnation: 0,
+                current_generation: 0,
+                current_incarnation: 0,
             }
             .as_str(),
             ControlRefusal::StaleCommandGeneration {
@@ -923,12 +886,18 @@ mod tests {
             .as_str(),
             FrameRefusal::WrongWorker {
                 claimed: String::new(),
-                placed_on: String::new(),
+                placed_on: Some(String::new()),
             }
             .as_str(),
             FrameRefusal::ImpersonatedSender {
                 claimed: String::new(),
                 connection: String::new(),
+            }
+            .as_str(),
+            FrameRefusal::StaleIncarnation {
+                claimed: 0,
+                connection: 0,
+                durable: 0,
             }
             .as_str(),
             FrameRefusal::StaleGeneration {

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use dashmap::iter::Iter;
@@ -85,10 +85,19 @@ pub fn inject_otel_context_for_test(
     inject_otel_context(capsule, otel_ctx);
 }
 
-fn stamp_outgoing_frame(frame: &mut crate::types::DispatchFrame, worker_id: &str) {
+fn stamp_outgoing_frame(
+    frame: &mut crate::types::DispatchFrame,
+    worker_id: &str,
+    worker_incarnation: u64,
+    control_generation: u64,
+    control_incarnation: u64,
+) {
     let otel_ctx = tracing::Span::current().context();
     let crate::types::DispatchFrame::Capsule(capsule) = frame;
     capsule.placed_on = SmolStr::new(worker_id);
+    capsule.worker_incarnation = worker_incarnation;
+    capsule.control_generation = control_generation;
+    capsule.control_incarnation = control_incarnation;
     inject_otel_context(capsule, &otel_ctx);
 }
 
@@ -162,6 +171,8 @@ pub struct WorkerInfo {
     /// entry under the same worker id; cleanup must not decrement that new
     /// instance for work handed to its predecessor.
     pub active_assignments: Arc<AtomicU32>,
+    /// Monotonic node incarnation for remote-node sessions (`0` for non-incarnated tests).
+    pub node_incarnation: u64,
 }
 
 /// Captured authenticated enrollment and concrete transport registration.
@@ -254,6 +265,8 @@ pub struct WorkerPoolSupervisor {
     workers: DashMap<SmolStr, WorkerInfo>,
     dispatch_authority_id: Ulid,
     dispatch_authority_claimed: AtomicBool,
+    control_generation: AtomicU64,
+    control_incarnation: AtomicU64,
 }
 
 impl WorkerPoolSupervisor {
@@ -264,7 +277,35 @@ impl WorkerPoolSupervisor {
             workers: DashMap::new(),
             dispatch_authority_id: Ulid::new(),
             dispatch_authority_claimed: AtomicBool::new(false),
+            control_generation: AtomicU64::new(0),
+            control_incarnation: AtomicU64::new(0),
         }
+    }
+
+    /// Record the live control-plane `(control_generation, control_incarnation)`
+    /// stamped onto every outgoing dispatch frame and stop command (ADR 0003 §4).
+    pub fn set_control_plane_identity(&self, control_generation: u64, control_incarnation: u64) {
+        self.control_generation
+            .store(control_generation, Ordering::Release);
+        self.control_incarnation
+            .store(control_incarnation, Ordering::Release);
+    }
+
+    /// Current control-plane `(control_generation, control_incarnation)`.
+    #[must_use]
+    pub fn control_plane_identity(&self) -> (u64, u64) {
+        (
+            self.control_generation.load(Ordering::Acquire),
+            self.control_incarnation.load(Ordering::Acquire),
+        )
+    }
+
+    /// Node incarnation currently registered for `worker_id` (`0` if absent or non-incarnated).
+    #[must_use]
+    pub fn worker_incarnation(&self, worker_id: &str) -> u64 {
+        self.workers
+            .get(worker_id)
+            .map_or(0, |entry| entry.node_incarnation)
     }
 
     /// Claim the one main-side dispatch authority for this supervisor.
@@ -473,6 +514,7 @@ impl WorkerPoolSupervisor {
                 slots: slots.max(1),
                 executor_term,
                 active_assignments: Arc::new(AtomicU32::new(0)),
+                node_incarnation: 0,
             },
         );
         if prior.is_none() {
@@ -489,6 +531,21 @@ impl WorkerPoolSupervisor {
                 && entry.effect_domain.as_ref() == Some(&peer.domain)
                 && entry.transport.is_alive()
         })
+    }
+
+    /// Update the registered node incarnation for the exact registration named by
+    /// `peer` (ADR 0003 §4).
+    pub fn update_worker_incarnation(&self, peer: &WorkerRecoveryPeer, incarnation: u64) -> bool {
+        let Some(mut entry) = self.workers.get_mut(peer.worker_id()) else {
+            return false;
+        };
+        if entry.registration_id != peer.registration_id
+            || entry.effect_domain.as_ref() != Some(&peer.domain)
+        {
+            return false;
+        }
+        entry.node_incarnation = incarnation;
+        true
     }
 
     /// Update the registered concurrent-assignment slot ceiling for the exact
@@ -696,7 +753,7 @@ impl WorkerPoolSupervisor {
     ) -> KataResult<()> {
         self.validate_dispatch_authority(authority)?;
         let mut frame = frame.into_inner();
-        let (transport, kind) = {
+        let (transport, kind, worker_incarnation) = {
             let entry = self
                 .workers
                 .get(worker_id)
@@ -707,18 +764,21 @@ impl WorkerPoolSupervisor {
                     "worker {worker_id} is not alive"
                 )));
             }
-            (Arc::clone(&info.transport), info.transport.kind())
+            (
+                Arc::clone(&info.transport),
+                info.transport.kind(),
+                info.node_incarnation,
+            )
         };
         tracing::Span::current().record("transport", kind);
-        // Stamp the PLACEMENT on the frame at the one seam that knows it.
-        //
-        // The worker echoes this back on every event it reports
-        // (`AttemptFence::worker_id`), which is what lets the main compare a
-        // frame's claimed sender against `attempts.worker_id`. Stamping here
-        // rather than at the dispatcher means no caller can compose a frame whose
-        // `placed_on` disagrees with the transport it was actually handed to —
-        // the two facts are written by one statement.
-        stamp_outgoing_frame(&mut frame, worker_id);
+        let (control_generation, control_incarnation) = self.control_plane_identity();
+        stamp_outgoing_frame(
+            &mut frame,
+            worker_id,
+            worker_incarnation,
+            control_generation,
+            control_incarnation,
+        );
         let checked_frame = CheckedDispatchFrame::new(frame)?;
         let started = std::time::Instant::now();
         let result = transport.dispatch(checked_frame).await;
@@ -747,7 +807,7 @@ impl WorkerPoolSupervisor {
     ) -> KataResult<InstanceFencedDispatch> {
         self.validate_dispatch_authority(authority)?;
         let mut frame = frame.into_inner();
-        let (transport, kind) = {
+        let (transport, kind, worker_incarnation) = {
             let entry = self
                 .workers
                 .get(worker_id)
@@ -764,10 +824,21 @@ impl WorkerPoolSupervisor {
                     "worker {worker_id} is not alive"
                 )));
             }
-            (Arc::clone(&info.transport), info.transport.kind())
+            (
+                Arc::clone(&info.transport),
+                info.transport.kind(),
+                info.node_incarnation,
+            )
         };
         tracing::Span::current().record("transport", kind);
-        stamp_outgoing_frame(&mut frame, worker_id);
+        let (control_generation, control_incarnation) = self.control_plane_identity();
+        stamp_outgoing_frame(
+            &mut frame,
+            worker_id,
+            worker_incarnation,
+            control_generation,
+            control_incarnation,
+        );
         let checked_frame = CheckedDispatchFrame::new(frame)?;
         let started = std::time::Instant::now();
         let result = transport.dispatch(checked_frame).await;

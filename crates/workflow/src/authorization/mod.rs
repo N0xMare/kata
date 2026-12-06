@@ -87,6 +87,7 @@ pub use authorize::{
     WORK_TREE_NOT_ROLE_BOUND, authorize_attempt, refuse_requirements_not_in_the_environment,
 };
 pub(crate) use authorize::{
-    approval_gate_reason, authorize_attempt_reporting_claim, capsule_dispatch_command,
+    approval_gate_reason, authorize_attempt_reporting_claim_with_incarnation,
+    capsule_dispatch_command,
 };
 pub use prepare::prepare_action;

@@ -1,0 +1,1290 @@
+//! Durable Model Gateway slice lifecycle and bounded-scope escrow ledger in
+//! `operational.db` (ADR 0003 §5, `SliceBudget.tla`).
+//!
+//! Every gateway-backed agent attempt mints one durable `gateway_slices` row
+//! joined to all enclosing bounded scopes (`exec:<id>`, `stage:<id>:<stage>`,
+//! `loop:<id>:<path>`) in `gateway_budget_scopes` / `gateway_slice_scopes`.
+//!
+//! Invariants enforced inside single SQLite writer transactions:
+//! * **Bounded-scope escrow (`SliceBudget.tla::BudgetNeverExceeded`):**
+//!   `tokens_spent + tokens_escrowed <= token_limit` and
+//!   `cost_spent_micros + cost_escrowed_micros <= cost_limit_micros` for every
+//!   bounded scope, across arbitrary concurrent sibling slices.
+//! * **Freeze on unknown / unclosed / lost (`SliceBudget.tla::NoRefillWhenFrozen`):**
+//!   any adopted `Unknown` mark, `unclosed` slice (past `G`), or `lost` slice
+//!   (`AttemptFenced` on revoke) durably stamps `frozen_reason` on all enclosing
+//!   scopes, refusing all subsequent slices and refills even across control-plane
+//!   restarts.
+//! * **Owed revokes (`SliceBudget.tla::NewSliceAfterOwedRevokes`):**
+//!   `owed_gateway_slice_revokes()` lists every `revoking` or `unclosed` slice
+//!   so `kata-control` resends `SliceRevoke` ahead of new slice grants and on
+//!   periodic sweeps.
+
+use kata_types::error::{KataError, KataResult};
+use rusqlite::{OptionalExtension, params};
+use ulid::Ulid;
+
+use super::OperationalDb;
+use super::gateway_mark::{
+    GatewayMarkAdoptionSummary, NewAdoptedGatewayMark, adopt_gateway_marks_in_tx,
+};
+
+/// Durable status of a Model Gateway slice row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewaySliceStatus {
+    /// Escrow debited locally, waiting for `POST /control/v1/slices` confirmation.
+    PendingGrant,
+    /// Confirmed open on the Model Gateway (`gateway_generation` recorded).
+    Open,
+    /// `kata-control` has initiated `SliceRevoke` pre-settlement.
+    Revoking,
+    /// Gateway answered `SliceClosed`; marks adopted and escrow reconciled.
+    Closed,
+    /// Gateway did not answer `SliceClosed` within `G`; scopes frozen, revoke still owed.
+    Unclosed,
+    /// Gateway answered `AttemptFenced` (data loss); scopes permanently frozen.
+    Lost,
+}
+
+impl GatewaySliceStatus {
+    /// Canonical SQLite CHECK spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingGrant => "pending_grant",
+            Self::Open => "open",
+            Self::Revoking => "revoking",
+            Self::Closed => "closed",
+            Self::Unclosed => "unclosed",
+            Self::Lost => "lost",
+        }
+    }
+
+    /// Parse SQLite column spelling.
+    pub fn parse(raw: &str) -> KataResult<Self> {
+        match raw {
+            "pending_grant" => Ok(Self::PendingGrant),
+            "open" => Ok(Self::Open),
+            "revoking" => Ok(Self::Revoking),
+            "closed" => Ok(Self::Closed),
+            "unclosed" => Ok(Self::Unclosed),
+            "lost" => Ok(Self::Lost),
+            other => Err(KataError::Storage(format!(
+                "unknown gateway_slices.status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// One durable row from `gateway_budget_scopes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayBudgetScopeRow {
+    pub execution_id: Ulid,
+    pub scope_id: String,
+    pub token_limit: Option<u64>,
+    pub tokens_escrowed: u64,
+    pub tokens_spent: u64,
+    pub cost_limit_micros: Option<u64>,
+    pub cost_escrowed_micros: u64,
+    pub cost_spent_micros: u64,
+    pub frozen_reason: Option<String>,
+    pub frozen_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+/// One durable row from `gateway_slices`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewaySliceRow {
+    pub slice_id: String,
+    pub execution_id: Ulid,
+    pub attempt_id: Ulid,
+    pub node_id: String,
+    pub node_public_key_hex: String,
+    pub node_incarnation: u64,
+    pub gateway_generation: u64,
+    pub protocol: String,
+    pub login_mode: String,
+    pub status: GatewaySliceStatus,
+    pub grant_tokens: Option<u64>,
+    pub grant_cost_micros: Option<u64>,
+    pub spent_tokens: u64,
+    pub spent_cost_micros: u64,
+    pub has_unknown_usage: bool,
+    pub refill_count: u64,
+    pub deadline_unix_ms: i64,
+    pub created_at_ms: i64,
+    pub closed_at_ms: Option<i64>,
+}
+
+/// Declaration of one enclosing bounded scope attached to a gateway slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayScopeSpec {
+    /// Stable scope key (`exec:<ulid>`, `stage:<ulid>:<stage>`, `loop:<ulid>:<path>`).
+    pub scope_id: String,
+    /// Optional total token ceiling across all slices in this scope.
+    pub token_limit: Option<u64>,
+    /// Optional total cost ceiling in micro-USD across all slices in this scope.
+    pub cost_limit_micros: Option<u64>,
+}
+
+/// Input to [`OperationalDb::escrow_gateway_slice`].
+#[derive(Clone, Debug)]
+pub struct EscrowSliceRequest {
+    pub slice_id: String,
+    pub execution_id: Ulid,
+    pub attempt_id: Ulid,
+    pub node_id: String,
+    pub node_public_key_hex: String,
+    pub node_incarnation: u64,
+    pub protocol: String,
+    pub login_mode: String,
+    pub scopes: Vec<GatewayScopeSpec>,
+    /// Desired initial token chunk when any enclosing scope is token-bounded.
+    pub desired_chunk_tokens: u64,
+    /// Desired initial cost chunk (micro-USD) when any enclosing scope is cost-bounded.
+    pub desired_chunk_cost_micros: u64,
+    pub deadline_unix_ms: i64,
+}
+
+/// Decision returned by [`OperationalDb::escrow_gateway_slice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EscrowSliceOutcome {
+    /// Slice row inserted in `pending_grant` with initial escrowed chunk.
+    Escrowed(Box<GatewaySliceRow>),
+    /// An enclosing scope is durably frozen by an `Unknown` mark, `unclosed`, or `lost` slice.
+    ScopeFrozen { scope_id: String, reason: String },
+    /// An enclosing bounded scope has zero undebited remainder left.
+    BoundExhausted {
+        scope_id: String,
+        siblings_hold_escrow: bool,
+    },
+}
+
+/// Decision returned by [`OperationalDb::escrow_gateway_slice_refill`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefillEscrowOutcome {
+    /// Escrow debited; caller must forward `POST /control/v1/slices/{id}/refill` to the gateway.
+    Granted {
+        added_tokens: u64,
+        added_cost_micros: u64,
+    },
+    /// Undebited remainder is 0, but at least one sibling slice still holds escrowed budget.
+    WaitForSibling { scope_id: String },
+    /// Bounded scope is truly exhausted (remainder 0 and no sibling holds unspent escrow).
+    Exhausted { scope_id: String, reason: String },
+    /// Enclosing scope is frozen (`Unknown` mark, `unclosed`, or `lost` slice).
+    Frozen { scope_id: String, reason: String },
+    /// Slice does not exist, is no longer `open`, or belongs to another node/incarnation.
+    Fenced { reason: String },
+}
+
+/// Summary returned by [`OperationalDb::complete_gateway_slice_close`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewaySliceCloseCommit {
+    /// Adoption counts for the slice's marks.
+    pub mark_summary: GatewayMarkAdoptionSummary,
+    /// `true` if the slice had ALREADY transitioned to `unclosed` past `G`
+    /// (meaning this late `SliceClosed` is evidence-only and must not alter
+    /// the already-committed attempt verdict/charge).
+    pub was_late_unclosed_close: bool,
+    /// `true` if unspent escrowed tokens or cost were returned to at least one scope
+    /// (caller should wake any sibling waiting on `WaitForSibling`).
+    pub escrow_returned: bool,
+}
+
+fn now_unix_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn decode_slice_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KataResult<GatewaySliceRow>> {
+    let slice_id: String = row.get(0)?;
+    let exec_bytes: Vec<u8> = row.get(1)?;
+    let att_bytes: Vec<u8> = row.get(2)?;
+    let node_id: String = row.get(3)?;
+    let node_public_key_hex: String = row.get(4)?;
+    let node_incarnation: i64 = row.get(5)?;
+    let gateway_generation: i64 = row.get(6)?;
+    let protocol: String = row.get(7)?;
+    let login_mode: String = row.get(8)?;
+    let status_raw: String = row.get(9)?;
+    let grant_tokens: Option<i64> = row.get(10)?;
+    let grant_cost_micros: Option<i64> = row.get(11)?;
+    let spent_tokens: i64 = row.get(12)?;
+    let spent_cost_micros: i64 = row.get(13)?;
+    let has_unknown_usage: i64 = row.get(14)?;
+    let refill_count: i64 = row.get(15)?;
+    let deadline_unix_ms: i64 = row.get(16)?;
+    let created_at_ms: i64 = row.get(17)?;
+    let closed_at_ms: Option<i64> = row.get(18)?;
+
+    let execution_id = match <[u8; 16]>::try_from(exec_bytes.as_slice()) {
+        Ok(b) => Ulid::from_bytes(b),
+        Err(_) => {
+            return Ok(Err(KataError::Storage(
+                "gateway_slices.execution_id is not 16 bytes".to_owned(),
+            )));
+        }
+    };
+    let attempt_id = match <[u8; 16]>::try_from(att_bytes.as_slice()) {
+        Ok(b) => Ulid::from_bytes(b),
+        Err(_) => {
+            return Ok(Err(KataError::Storage(
+                "gateway_slices.attempt_id is not 16 bytes".to_owned(),
+            )));
+        }
+    };
+    let status = match GatewaySliceStatus::parse(&status_raw) {
+        Ok(s) => s,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    Ok(Ok(GatewaySliceRow {
+        slice_id,
+        execution_id,
+        attempt_id,
+        node_id,
+        node_public_key_hex,
+        node_incarnation: u64::try_from(node_incarnation).unwrap_or(0),
+        gateway_generation: u64::try_from(gateway_generation).unwrap_or(0),
+        protocol,
+        login_mode,
+        status,
+        grant_tokens: grant_tokens.map(|v| u64::try_from(v).unwrap_or(0)),
+        grant_cost_micros: grant_cost_micros.map(|v| u64::try_from(v).unwrap_or(0)),
+        spent_tokens: u64::try_from(spent_tokens).unwrap_or(0),
+        spent_cost_micros: u64::try_from(spent_cost_micros).unwrap_or(0),
+        has_unknown_usage: has_unknown_usage != 0,
+        refill_count: u64::try_from(refill_count).unwrap_or(0),
+        deadline_unix_ms,
+        created_at_ms,
+        closed_at_ms,
+    }))
+}
+
+const SLICE_SELECT_COLS: &str = "slice_id, execution_id, attempt_id, node_id, node_public_key_hex, \
+    node_incarnation, gateway_generation, protocol, login_mode, status, grant_tokens, \
+    grant_cost_micros, spent_tokens, spent_cost_micros, has_unknown_usage, refill_count, \
+    deadline_unix_ms, created_at_ms, closed_at_ms";
+
+type PendingSliceRow = (Vec<u8>, Option<i64>, Option<i64>, String);
+type RefillScopeRow = (
+    String,
+    Option<i64>,
+    i64,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    Option<String>,
+);
+
+impl OperationalDb {
+    /// Look up the durable gateway slice associated with `attempt_id`, if any.
+    pub fn gateway_slice_for_attempt(
+        &self,
+        attempt_id: Ulid,
+    ) -> KataResult<Option<GatewaySliceRow>> {
+        self.with_read(|conn| {
+            let row = conn
+                .query_row(
+                    &format!(
+                        "SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE attempt_id = ?1"
+                    ),
+                    [attempt_id.to_bytes().as_slice()],
+                    decode_slice_row,
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "query gateway_slice_for_attempt {attempt_id}: {err}"
+                    ))
+                })?;
+            row.transpose()
+        })
+    }
+
+    /// Look up a durable gateway slice by `slice_id`.
+    pub fn gateway_slice_by_id(&self, slice_id: &str) -> KataResult<Option<GatewaySliceRow>> {
+        self.with_read(|conn| {
+            let row = conn
+                .query_row(
+                    &format!("SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE slice_id = ?1"),
+                    [slice_id],
+                    decode_slice_row,
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("query gateway_slice_by_id {slice_id}: {err}"))
+                })?;
+            row.transpose()
+        })
+    }
+
+    /// List all durable budget scopes recorded for `execution_id`.
+    pub fn gateway_budget_scopes_for_execution(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Vec<GatewayBudgetScopeRow>> {
+        self.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT execution_id, scope_id, token_limit, tokens_escrowed, tokens_spent,
+                            cost_limit_micros, cost_escrowed_micros, cost_spent_micros,
+                            frozen_reason, frozen_at_ms, created_at_ms
+                       FROM gateway_budget_scopes
+                      WHERE execution_id = ?1
+                      ORDER BY scope_id ASC",
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!("prepare gateway_budget_scopes query: {err}"))
+                })?;
+            let rows = stmt
+                .query_map([execution_id.to_bytes().as_slice()], |row| {
+                    let exec_bytes: Vec<u8> = row.get(0)?;
+                    let exec = Ulid::from_bytes(exec_bytes.try_into().map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            0,
+                            "execution_id".into(),
+                            rusqlite::types::Type::Blob,
+                        )
+                    })?);
+                    Ok(GatewayBudgetScopeRow {
+                        execution_id: exec,
+                        scope_id: row.get(1)?,
+                        token_limit: row
+                            .get::<_, Option<i64>>(2)?
+                            .map(|v| u64::try_from(v).unwrap_or(0)),
+                        tokens_escrowed: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                        tokens_spent: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        cost_limit_micros: row
+                            .get::<_, Option<i64>>(5)?
+                            .map(|v| u64::try_from(v).unwrap_or(0)),
+                        cost_escrowed_micros: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                        cost_spent_micros: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                        frozen_reason: row.get(8)?,
+                        frozen_at_ms: row.get(9)?,
+                        created_at_ms: row.get(10)?,
+                    })
+                })
+                .map_err(|err| KataError::Storage(format!("query gateway_budget_scopes: {err}")))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|err| {
+                    KataError::Storage(format!("decode gateway_budget_scopes row: {err}"))
+                })?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// List all slices whose `SliceRevoke` has not yet been acknowledged by the
+    /// Model Gateway (`status IN ('revoking', 'unclosed')`), ordered oldest first
+    /// (`SliceBudget.tla::NewSliceAfterOwedRevokes`).
+    pub fn owed_gateway_slice_revokes(&self) -> KataResult<Vec<GatewaySliceRow>> {
+        self.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SLICE_SELECT_COLS}
+                       FROM gateway_slices
+                      WHERE status IN ('revoking', 'unclosed')
+                      ORDER BY created_at_ms ASC"
+                ))
+                .map_err(|err| {
+                    KataError::Storage(format!("prepare owed_gateway_slice_revokes: {err}"))
+                })?;
+            let rows = stmt.query_map([], decode_slice_row).map_err(|err| {
+                KataError::Storage(format!("query owed_gateway_slice_revokes: {err}"))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let inner = r.map_err(|err| {
+                    KataError::Storage(format!("decode owed gateway slice row: {err}"))
+                })?;
+                out.push(inner?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Atomically register enclosing bounded scopes, verify none are frozen or
+    /// exhausted, debit an initial escrow chunk, and insert a `pending_grant`
+    /// row into `gateway_slices`.
+    pub fn escrow_gateway_slice(&self, req: &EscrowSliceRequest) -> KataResult<EscrowSliceOutcome> {
+        let now = now_unix_ms();
+        let exec_bytes = req.execution_id.to_bytes();
+        let att_bytes = req.attempt_id.to_bytes();
+        let inc_i64 = i64::try_from(req.node_incarnation)
+            .map_err(|_| KataError::Validation("node_incarnation exceeds i64 range".to_owned()))?;
+
+        self.in_writer_txn(|tx| {
+            // Upsert every enclosing scope declaration first.
+            for scope in &req.scopes {
+                let tok_lim = scope
+                    .token_limit
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                let cost_lim = scope
+                    .cost_limit_micros
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                tx.execute(
+                    "INSERT INTO gateway_budget_scopes (
+                         execution_id, scope_id, token_limit, cost_limit_micros, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(execution_id, scope_id) DO NOTHING",
+                    params![exec_bytes.as_slice(), &scope.scope_id, tok_lim, cost_lim, now],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "upsert gateway_budget_scopes {}: {err}",
+                        scope.scope_id
+                    ))
+                })?;
+            }
+
+            let mut any_token_bound = false;
+            let mut min_rem_tokens: u64 = u64::MAX;
+            let mut any_cost_bound = false;
+            let mut min_rem_cost: u64 = u64::MAX;
+
+            for scope in &req.scopes {
+                let (
+                    token_limit,
+                    tokens_escrowed,
+                    tokens_spent,
+                    cost_limit,
+                    cost_escrowed,
+                    cost_spent,
+                    frozen_reason,
+                ): (
+                    Option<i64>,
+                    i64,
+                    i64,
+                    Option<i64>,
+                    i64,
+                    i64,
+                    Option<String>,
+                ) = tx
+                    .query_row(
+                        "SELECT token_limit, tokens_escrowed, tokens_spent,
+                                cost_limit_micros, cost_escrowed_micros, cost_spent_micros,
+                                frozen_reason
+                           FROM gateway_budget_scopes
+                          WHERE execution_id = ?1 AND scope_id = ?2",
+                        params![exec_bytes.as_slice(), &scope.scope_id],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                            ))
+                        },
+                    )
+                    .map_err(|err| {
+                        KataError::Storage(format!(
+                            "read gateway_budget_scopes {}: {err}",
+                            scope.scope_id
+                        ))
+                    })?;
+
+                if let Some(reason) = frozen_reason {
+                    return Ok(EscrowSliceOutcome::ScopeFrozen {
+                        scope_id: scope.scope_id.clone(),
+                        reason,
+                    });
+                }
+
+                if let Some(lim) = token_limit {
+                    any_token_bound = true;
+                    let lim_u = u64::try_from(lim).unwrap_or(0);
+                    let used = u64::try_from(tokens_spent)
+                        .unwrap_or(0)
+                        .saturating_add(u64::try_from(tokens_escrowed).unwrap_or(0));
+                    let rem = lim_u.saturating_sub(used);
+                    if rem == 0 {
+                        return Ok(EscrowSliceOutcome::BoundExhausted {
+                            scope_id: scope.scope_id.clone(),
+                            siblings_hold_escrow: tokens_escrowed > 0,
+                        });
+                    }
+                    min_rem_tokens = min_rem_tokens.min(rem);
+                }
+
+                if let Some(lim) = cost_limit {
+                    any_cost_bound = true;
+                    let lim_u = u64::try_from(lim).unwrap_or(0);
+                    let used = u64::try_from(cost_spent)
+                        .unwrap_or(0)
+                        .saturating_add(u64::try_from(cost_escrowed).unwrap_or(0));
+                    let rem = lim_u.saturating_sub(used);
+                    if rem == 0 {
+                        return Ok(EscrowSliceOutcome::BoundExhausted {
+                            scope_id: scope.scope_id.clone(),
+                            siblings_hold_escrow: cost_escrowed > 0,
+                        });
+                    }
+                    min_rem_cost = min_rem_cost.min(rem);
+                }
+            }
+
+            let grant_tokens = if any_token_bound {
+                Some(min_rem_tokens.min(req.desired_chunk_tokens.max(1)))
+            } else {
+                None
+            };
+            let grant_cost_micros = if any_cost_bound {
+                Some(min_rem_cost.min(req.desired_chunk_cost_micros.max(1)))
+            } else {
+                None
+            };
+
+            let grant_tokens_i64 = grant_tokens.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+            let grant_cost_i64 = grant_cost_micros.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+
+            for scope in &req.scopes {
+                let add_tok = if scope.token_limit.is_some() {
+                    grant_tokens_i64.unwrap_or(0)
+                } else {
+                    0
+                };
+                let add_cost = if scope.cost_limit_micros.is_some() {
+                    grant_cost_i64.unwrap_or(0)
+                } else {
+                    0
+                };
+                tx.execute(
+                    "UPDATE gateway_budget_scopes
+                        SET tokens_escrowed = tokens_escrowed + ?1,
+                            cost_escrowed_micros = cost_escrowed_micros + ?2
+                      WHERE execution_id = ?3 AND scope_id = ?4",
+                    params![add_tok, add_cost, exec_bytes.as_slice(), &scope.scope_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "debit gateway scope escrow {}: {err}",
+                        scope.scope_id
+                    ))
+                })?;
+            }
+
+            tx.execute(
+                "INSERT INTO gateway_slices (
+                     slice_id, execution_id, attempt_id, node_id, node_public_key_hex,
+                     node_incarnation, gateway_generation, protocol, login_mode, status,
+                     grant_tokens, grant_cost_micros, spent_tokens, spent_cost_micros,
+                     has_unknown_usage, refill_count, deadline_unix_ms, created_at_ms, closed_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, 'pending_grant', ?9, ?10, 0, 0, 0, 0, ?11, ?12, NULL)",
+                params![
+                    &req.slice_id,
+                    exec_bytes.as_slice(),
+                    att_bytes.as_slice(),
+                    &req.node_id,
+                    &req.node_public_key_hex,
+                    inc_i64,
+                    &req.protocol,
+                    &req.login_mode,
+                    grant_tokens_i64,
+                    grant_cost_i64,
+                    req.deadline_unix_ms,
+                    now,
+                ],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("insert gateway_slices {}: {err}", req.slice_id))
+            })?;
+
+            for scope in &req.scopes {
+                tx.execute(
+                    "INSERT INTO gateway_slice_scopes (slice_id, execution_id, scope_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![&req.slice_id, exec_bytes.as_slice(), &scope.scope_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "insert gateway_slice_scopes ({}, {}): {err}",
+                        req.slice_id, scope.scope_id
+                    ))
+                })?;
+            }
+
+            Ok(EscrowSliceOutcome::Escrowed(Box::new(GatewaySliceRow {
+                slice_id: req.slice_id.clone(),
+                execution_id: req.execution_id,
+                attempt_id: req.attempt_id,
+                node_id: req.node_id.clone(),
+                node_public_key_hex: req.node_public_key_hex.clone(),
+                node_incarnation: req.node_incarnation,
+                gateway_generation: 0,
+                protocol: req.protocol.clone(),
+                login_mode: req.login_mode.clone(),
+                status: GatewaySliceStatus::PendingGrant,
+                grant_tokens,
+                grant_cost_micros,
+                spent_tokens: 0,
+                spent_cost_micros: 0,
+                has_unknown_usage: false,
+                refill_count: 0,
+                deadline_unix_ms: req.deadline_unix_ms,
+                created_at_ms: now,
+                closed_at_ms: None,
+            })))
+        })
+    }
+
+    /// Record that `POST /control/v1/slices` succeeded on `gateway_generation`,
+    /// moving the slice from `pending_grant` -> `open`.
+    pub fn confirm_gateway_slice_open(
+        &self,
+        slice_id: &str,
+        gateway_generation: u64,
+    ) -> KataResult<()> {
+        let gen_i64 = i64::try_from(gateway_generation).unwrap_or(i64::MAX);
+        self.in_writer_txn(|tx| {
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET status = 'open', gateway_generation = ?1
+                  WHERE slice_id = ?2 AND status = 'pending_grant'",
+                params![gen_i64, slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("confirm_gateway_slice_open {slice_id}: {err}"))
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Release escrowed budget and close a `pending_grant` slice whose
+    /// `POST /control/v1/slices` was definitely refused before being admitted on
+    /// the gateway. Returns `true` if escrow was released.
+    pub fn abort_pending_gateway_slice(&self, slice_id: &str) -> KataResult<bool> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let row: Option<PendingSliceRow> = tx
+                .query_row(
+                    "SELECT execution_id, grant_tokens, grant_cost_micros, status
+                       FROM gateway_slices
+                      WHERE slice_id = ?1",
+                    [slice_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("query pending slice {slice_id}: {err}"))
+                })?;
+            let Some((exec_bytes, grant_tokens, grant_cost, status)) = row else {
+                return Ok(false);
+            };
+            if status != "pending_grant" {
+                return Ok(false);
+            }
+            let release_tok = grant_tokens.unwrap_or(0);
+            let release_cost = grant_cost.unwrap_or(0);
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET tokens_escrowed = MAX(0, tokens_escrowed - CASE WHEN token_limit IS NOT NULL THEN ?1 ELSE 0 END),
+                        cost_escrowed_micros = MAX(0, cost_escrowed_micros - CASE WHEN cost_limit_micros IS NOT NULL THEN ?2 ELSE 0 END)
+                  WHERE execution_id = ?3
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                params![release_tok, release_cost, exec_bytes.as_slice(), slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("release aborted slice escrow {slice_id}: {err}"))
+            })?;
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET status = 'closed', closed_at_ms = ?1
+                  WHERE slice_id = ?2",
+                params![now, slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("close aborted pending slice {slice_id}: {err}"))
+            })?;
+            Ok(release_tok > 0 || release_cost > 0)
+        })
+    }
+
+    /// Atomically escrow a refill chunk for an `open` slice belonging to
+    /// `(node_id, node_incarnation)`.
+    ///
+    /// Enforces `SliceBudget.tla::NoRefillWhenFrozen` (refuses if any enclosing
+    /// scope is frozen, has an `unclosed`/`lost` sibling slice, or has an
+    /// adopted `Unknown` mark) and distinguishes `WaitForSibling` from terminal
+    /// `Exhausted`.
+    pub fn escrow_gateway_slice_refill(
+        &self,
+        slice_id: &str,
+        node_id: &str,
+        node_incarnation: u64,
+        chunk_tokens: u64,
+        chunk_cost_micros: u64,
+    ) -> KataResult<RefillEscrowOutcome> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let slice_opt = tx
+                .query_row(
+                    &format!("SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE slice_id = ?1"),
+                    [slice_id],
+                    decode_slice_row,
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup gateway slice {slice_id} for refill: {err}"))
+                })?;
+            let Some(slice_res) = slice_opt else {
+                return Ok(RefillEscrowOutcome::Fenced {
+                    reason: format!("unknown slice {slice_id}"),
+                });
+            };
+            let slice = slice_res?;
+            if slice.node_id != node_id || slice.node_incarnation != node_incarnation {
+                return Ok(RefillEscrowOutcome::Fenced {
+                    reason: format!(
+                        "slice {slice_id} belongs to ({}, inc={}), not ({node_id}, inc={node_incarnation})",
+                        slice.node_id, slice.node_incarnation
+                    ),
+                });
+            }
+            if slice.status != GatewaySliceStatus::Open {
+                return Ok(RefillEscrowOutcome::Fenced {
+                    reason: format!(
+                        "slice {slice_id} is {}, not open",
+                        slice.status.as_str()
+                    ),
+                });
+            }
+            if slice.deadline_unix_ms <= now {
+                return Ok(RefillEscrowOutcome::Fenced {
+                    reason: format!("slice {slice_id} deadline elapsed"),
+                });
+            }
+
+            let exec_bytes = slice.execution_id.to_bytes();
+            let mut scope_stmt = tx
+                .prepare(
+                    "SELECT s.scope_id, s.token_limit, s.tokens_escrowed, s.tokens_spent,
+                            s.cost_limit_micros, s.cost_escrowed_micros, s.cost_spent_micros,
+                            s.frozen_reason
+                       FROM gateway_budget_scopes s
+                       JOIN gateway_slice_scopes j
+                         ON j.execution_id = s.execution_id AND j.scope_id = s.scope_id
+                      WHERE j.slice_id = ?1
+                      ORDER BY s.scope_id ASC",
+                )
+                .map_err(|err| KataError::Storage(format!("prepare refill scope query: {err}")))?;
+            let scopes: Vec<RefillScopeRow> = scope_stmt
+                .query_map([slice_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })
+                .map_err(|err| KataError::Storage(format!("query refill scopes: {err}")))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| KataError::Storage(format!("decode refill scopes: {err}")))?;
+            drop(scope_stmt);
+
+            if scopes.is_empty() {
+                return Ok(RefillEscrowOutcome::Fenced {
+                    reason: format!("slice {slice_id} has no enclosing bounded scopes to refill"),
+                });
+            }
+
+            let mut any_token_bound = false;
+            let mut min_rem_tokens: u64 = u64::MAX;
+            let mut any_cost_bound = false;
+            let mut min_rem_cost: u64 = u64::MAX;
+
+            for (
+                scope_id,
+                token_limit,
+                tokens_escrowed,
+                tokens_spent,
+                cost_limit,
+                cost_escrowed,
+                cost_spent,
+                frozen_reason,
+            ) in &scopes
+            {
+                if let Some(reason) = frozen_reason {
+                    return Ok(RefillEscrowOutcome::Frozen {
+                        scope_id: scope_id.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+                // Check for any unclosed/lost sibling slice in this scope.
+                let bad_sibling: Option<String> = tx
+                    .query_row(
+                        "SELECT gs.status
+                           FROM gateway_slices gs
+                           JOIN gateway_slice_scopes j ON j.slice_id = gs.slice_id
+                          WHERE j.execution_id = ?1 AND j.scope_id = ?2
+                            AND gs.status IN ('unclosed', 'lost')
+                          LIMIT 1",
+                        params![exec_bytes.as_slice(), scope_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| {
+                        KataError::Storage(format!("check bad siblings for {scope_id}: {err}"))
+                    })?;
+                if let Some(status) = bad_sibling {
+                    return Ok(RefillEscrowOutcome::Frozen {
+                        scope_id: scope_id.clone(),
+                        reason: format!("sibling slice in scope {scope_id} is {status}"),
+                    });
+                }
+
+                // Count whether OTHER active/revoking slices in this scope hold escrow.
+                let sibling_escrowed_tokens: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(SUM(COALESCE(gs.grant_tokens, 0)), 0)
+                           FROM gateway_slices gs
+                           JOIN gateway_slice_scopes j ON j.slice_id = gs.slice_id
+                          WHERE j.execution_id = ?1 AND j.scope_id = ?2
+                            AND gs.slice_id <> ?3
+                            AND gs.status IN ('pending_grant', 'open', 'revoking')",
+                        params![exec_bytes.as_slice(), scope_id, slice_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|err| {
+                        KataError::Storage(format!("check sibling token escrow: {err}"))
+                    })?;
+                let sibling_escrowed_cost: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(SUM(COALESCE(gs.grant_cost_micros, 0)), 0)
+                           FROM gateway_slices gs
+                           JOIN gateway_slice_scopes j ON j.slice_id = gs.slice_id
+                          WHERE j.execution_id = ?1 AND j.scope_id = ?2
+                            AND gs.slice_id <> ?3
+                            AND gs.status IN ('pending_grant', 'open', 'revoking')",
+                        params![exec_bytes.as_slice(), scope_id, slice_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|err| {
+                        KataError::Storage(format!("check sibling cost escrow: {err}"))
+                    })?;
+
+                if let Some(lim) = token_limit {
+                    any_token_bound = true;
+                    let lim_u = u64::try_from(*lim).unwrap_or(0);
+                    let used = u64::try_from(*tokens_spent)
+                        .unwrap_or(0)
+                        .saturating_add(u64::try_from(*tokens_escrowed).unwrap_or(0));
+                    let rem = lim_u.saturating_sub(used);
+                    if rem == 0 {
+                        if sibling_escrowed_tokens > 0 {
+                            return Ok(RefillEscrowOutcome::WaitForSibling {
+                                scope_id: scope_id.clone(),
+                            });
+                        }
+                        return Ok(RefillEscrowOutcome::Exhausted {
+                            scope_id: scope_id.clone(),
+                            reason: format!(
+                                "scope {scope_id} token ceiling ({lim_u}) fully spent/escrowed"
+                            ),
+                        });
+                    }
+                    min_rem_tokens = min_rem_tokens.min(rem);
+                }
+
+                if let Some(lim) = cost_limit {
+                    any_cost_bound = true;
+                    let lim_u = u64::try_from(*lim).unwrap_or(0);
+                    let used = u64::try_from(*cost_spent)
+                        .unwrap_or(0)
+                        .saturating_add(u64::try_from(*cost_escrowed).unwrap_or(0));
+                    let rem = lim_u.saturating_sub(used);
+                    if rem == 0 {
+                        if sibling_escrowed_cost > 0 {
+                            return Ok(RefillEscrowOutcome::WaitForSibling {
+                                scope_id: scope_id.clone(),
+                            });
+                        }
+                        return Ok(RefillEscrowOutcome::Exhausted {
+                            scope_id: scope_id.clone(),
+                            reason: format!(
+                                "scope {scope_id} cost ceiling ({lim_u} micro-USD) fully spent/escrowed"
+                            ),
+                        });
+                    }
+                    min_rem_cost = min_rem_cost.min(rem);
+                }
+            }
+
+            let added_tokens = if any_token_bound {
+                min_rem_tokens.min(chunk_tokens.max(1))
+            } else {
+                0
+            };
+            let added_cost_micros = if any_cost_bound {
+                min_rem_cost.min(chunk_cost_micros.max(1))
+            } else {
+                0
+            };
+            let add_tok_i64 = i64::try_from(added_tokens).unwrap_or(i64::MAX);
+            let add_cost_i64 = i64::try_from(added_cost_micros).unwrap_or(i64::MAX);
+
+            for (scope_id, token_limit, _, _, cost_limit, _, _, _) in &scopes {
+                let dt = if token_limit.is_some() {
+                    add_tok_i64
+                } else {
+                    0
+                };
+                let dc = if cost_limit.is_some() {
+                    add_cost_i64
+                } else {
+                    0
+                };
+                tx.execute(
+                    "UPDATE gateway_budget_scopes
+                        SET tokens_escrowed = tokens_escrowed + ?1,
+                            cost_escrowed_micros = cost_escrowed_micros + ?2
+                      WHERE execution_id = ?3 AND scope_id = ?4",
+                    params![dt, dc, exec_bytes.as_slice(), scope_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!("debit refill escrow for {scope_id}: {err}"))
+                })?;
+            }
+
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET grant_tokens = CASE WHEN grant_tokens IS NOT NULL THEN grant_tokens + ?1 ELSE grant_tokens END,
+                        grant_cost_micros = CASE WHEN grant_cost_micros IS NOT NULL THEN grant_cost_micros + ?2 ELSE grant_cost_micros END,
+                        refill_count = refill_count + 1
+                  WHERE slice_id = ?3",
+                params![add_tok_i64, add_cost_i64, slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("increment gateway_slices grant for {slice_id}: {err}"))
+            })?;
+
+            Ok(RefillEscrowOutcome::Granted {
+                added_tokens,
+                added_cost_micros,
+            })
+        })
+    }
+
+    /// Mark an attempt's slice as `revoking` (if currently `pending_grant` or
+    /// `open`), returning the slice row (or `None` if this attempt has no
+    /// gateway slice). Idempotent if already `revoking`, `unclosed`, `closed`,
+    /// or `lost`.
+    pub fn begin_gateway_slice_revoke(
+        &self,
+        attempt_id: Ulid,
+    ) -> KataResult<Option<GatewaySliceRow>> {
+        self.in_writer_txn(|tx| {
+            let row_opt = tx
+                .query_row(
+                    &format!(
+                        "SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE attempt_id = ?1"
+                    ),
+                    [attempt_id.to_bytes().as_slice()],
+                    decode_slice_row,
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "query gateway_slices for revoke ({attempt_id}): {err}"
+                    ))
+                })?;
+            let Some(row_res) = row_opt else {
+                return Ok(None);
+            };
+            let mut row = row_res?;
+            if matches!(
+                row.status,
+                GatewaySliceStatus::PendingGrant | GatewaySliceStatus::Open
+            ) {
+                tx.execute(
+                    "UPDATE gateway_slices
+                        SET status = 'revoking'
+                      WHERE slice_id = ?1",
+                    [&row.slice_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "transition gateway_slices {} to revoking: {err}",
+                        row.slice_id
+                    ))
+                })?;
+                row.status = GatewaySliceStatus::Revoking;
+            }
+            Ok(Some(row))
+        })
+    }
+
+    /// Atomically adopt all marks from a `SliceClosed` response, transition the
+    /// slice to `closed`, reconcile escrowed vs spent budget across all
+    /// enclosing scopes, and freeze enclosing scopes if `has_unknown_usage` is
+    /// `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_gateway_slice_close(
+        &self,
+        attempt_id: Ulid,
+        slice_id: &str,
+        gateway_generation: u64,
+        marks: &[NewAdoptedGatewayMark],
+        total_tokens_used: u64,
+        total_cost_micros_used: u64,
+        has_unknown_usage: bool,
+    ) -> KataResult<GatewaySliceCloseCommit> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let mark_summary = adopt_gateway_marks_in_tx(tx, attempt_id, marks, now)?;
+            let slice_opt = tx
+                .query_row(
+                    &format!("SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE slice_id = ?1"),
+                    [slice_id],
+                    decode_slice_row,
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup gateway slice {slice_id} on close: {err}"))
+                })?;
+            let slice = match slice_opt {
+                Some(res) => res?,
+                None => {
+                    return Err(KataError::Validation(format!(
+                        "cannot close unknown gateway slice {slice_id}"
+                    )));
+                }
+            };
+            if slice.attempt_id != attempt_id {
+                return Err(KataError::Validation(format!(
+                    "gateway slice {slice_id} belongs to attempt {}, not {attempt_id}",
+                    slice.attempt_id
+                )));
+            }
+            if slice.status == GatewaySliceStatus::Closed {
+                return Ok(GatewaySliceCloseCommit {
+                    mark_summary,
+                    was_late_unclosed_close: false,
+                    escrow_returned: false,
+                });
+            }
+
+            let was_late_unclosed_close = slice.status == GatewaySliceStatus::Unclosed;
+            let effective_unknown = has_unknown_usage || mark_summary.any_unknown;
+            let exec_bytes = slice.execution_id.to_bytes();
+            let release_tok = i64::try_from(slice.grant_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
+            let release_cost =
+                i64::try_from(slice.grant_cost_micros.unwrap_or(0)).unwrap_or(i64::MAX);
+            let spent_tok = i64::try_from(total_tokens_used).unwrap_or(i64::MAX);
+            let spent_cost = i64::try_from(total_cost_micros_used).unwrap_or(i64::MAX);
+            let gen_i64 = i64::try_from(gateway_generation).unwrap_or(i64::MAX);
+
+            // Reconcile enclosing scopes: release escrowed grant, record spent,
+            // and freeze on unknown usage.
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET tokens_escrowed = MAX(0, tokens_escrowed - CASE WHEN token_limit IS NOT NULL THEN ?1 ELSE 0 END),
+                        tokens_spent = tokens_spent + CASE WHEN token_limit IS NOT NULL THEN ?2 ELSE 0 END,
+                        cost_escrowed_micros = MAX(0, cost_escrowed_micros - CASE WHEN cost_limit_micros IS NOT NULL THEN ?3 ELSE 0 END),
+                        cost_spent_micros = cost_spent_micros + CASE WHEN cost_limit_micros IS NOT NULL THEN ?4 ELSE 0 END
+                  WHERE execution_id = ?5
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?6)",
+                params![
+                    release_tok,
+                    spent_tok,
+                    release_cost,
+                    spent_cost,
+                    exec_bytes.as_slice(),
+                    slice_id
+                ],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("reconcile gateway scope escrow for {slice_id}: {err}"))
+            })?;
+
+            if effective_unknown {
+                tx.execute(
+                    "UPDATE gateway_budget_scopes
+                        SET frozen_reason = COALESCE(frozen_reason, ?1),
+                            frozen_at_ms = COALESCE(frozen_at_ms, ?2)
+                      WHERE execution_id = ?3
+                        AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                    params![
+                        format!("unknown_gateway_usage:{slice_id}"),
+                        now,
+                        exec_bytes.as_slice(),
+                        slice_id
+                    ],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "freeze gateway scopes on unknown usage for {slice_id}: {err}"
+                    ))
+                })?;
+            }
+
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET status = 'closed',
+                        gateway_generation = CASE WHEN ?1 > 0 THEN ?1 ELSE gateway_generation END,
+                        spent_tokens = ?2,
+                        spent_cost_micros = ?3,
+                        has_unknown_usage = ?4,
+                        closed_at_ms = ?5
+                  WHERE slice_id = ?6",
+                params![
+                    gen_i64,
+                    spent_tok,
+                    spent_cost,
+                    i64::from(effective_unknown),
+                    now,
+                    slice_id
+                ],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("mark gateway_slices {slice_id} closed: {err}"))
+            })?;
+
+            let returned_tokens = slice
+                .grant_tokens
+                .is_some_and(|g| !effective_unknown && g > total_tokens_used);
+            let returned_cost = slice
+                .grant_cost_micros
+                .is_some_and(|g| !effective_unknown && g > total_cost_micros_used);
+
+            Ok(GatewaySliceCloseCommit {
+                mark_summary,
+                was_late_unclosed_close,
+                escrow_returned: returned_tokens || returned_cost,
+            })
+        })
+    }
+
+    /// Mark a slice as `unclosed` when the Model Gateway fails to answer
+    /// `SliceClosed` within `G`, freezing all enclosing scopes while keeping
+    /// escrow locked until a late `SliceClosed` arrives.
+    pub fn mark_gateway_slice_unclosed(&self, slice_id: &str, reason: &str) -> KataResult<()> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let exec_bytes: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT execution_id FROM gateway_slices WHERE slice_id = ?1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup slice {slice_id} for unclosed: {err}"))
+                })?;
+            let Some(exec_bytes) = exec_bytes else {
+                return Ok(());
+            };
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET status = 'unclosed', has_unknown_usage = 1
+                  WHERE slice_id = ?1 AND status IN ('pending_grant', 'open', 'revoking')",
+                [slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("mark slice {slice_id} unclosed: {err}"))
+            })?;
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET frozen_reason = COALESCE(frozen_reason, ?1),
+                        frozen_at_ms = COALESCE(frozen_at_ms, ?2)
+                  WHERE execution_id = ?3
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                params![reason, now, exec_bytes.as_slice(), slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!(
+                    "freeze scopes for unclosed slice {slice_id}: {err}"
+                ))
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Mark a slice as `lost` when the Model Gateway answers `AttemptFenced`
+    /// (gateway lost its journal / new generation), permanently freezing all
+    /// enclosing scopes (`SliceBudget.tla::NoRefillWhenFrozen`).
+    pub fn mark_gateway_slice_lost(&self, slice_id: &str, reason: &str) -> KataResult<()> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let exec_bytes: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT execution_id FROM gateway_slices WHERE slice_id = ?1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup slice {slice_id} for lost: {err}"))
+                })?;
+            let Some(exec_bytes) = exec_bytes else {
+                return Ok(());
+            };
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET status = 'lost', has_unknown_usage = 1, closed_at_ms = COALESCE(closed_at_ms, ?1)
+                  WHERE slice_id = ?2 AND status <> 'closed'",
+                params![now, slice_id],
+            )
+            .map_err(|err| KataError::Storage(format!("mark slice {slice_id} lost: {err}")))?;
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET frozen_reason = COALESCE(frozen_reason, ?1),
+                        frozen_at_ms = COALESCE(frozen_at_ms, ?2)
+                  WHERE execution_id = ?3
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                params![reason, now, exec_bytes.as_slice(), slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("freeze scopes for lost slice {slice_id}: {err}"))
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Freeze all enclosing scopes of `slice_id` with `reason` (e.g., when
+    /// `refill_slice` returns `BoundUnprovableAfterUnknownUsage`).
+    pub fn freeze_gateway_scopes_for_slice(&self, slice_id: &str, reason: &str) -> KataResult<()> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| {
+            let exec_bytes: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT execution_id FROM gateway_slices WHERE slice_id = ?1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup slice {slice_id} to freeze scopes: {err}"))
+                })?;
+            let Some(exec_bytes) = exec_bytes else {
+                return Ok(());
+            };
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET frozen_reason = COALESCE(frozen_reason, ?1),
+                        frozen_at_ms = COALESCE(frozen_at_ms, ?2)
+                  WHERE execution_id = ?3
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                params![reason, now, exec_bytes.as_slice(), slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("freeze scopes for slice {slice_id}: {err}"))
+            })?;
+            Ok(())
+        })
+    }
+}

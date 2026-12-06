@@ -355,7 +355,7 @@ use crate::store::sqlite_backed::{self, apply_wal_pragmas};
 ///
 /// A stamp ABOVE this is a newer binary's database and is refused before SQLite
 /// is opened at all.
-pub const OPERATIONAL_SCHEMA_VERSION: i64 = 51;
+pub const OPERATIONAL_SCHEMA_VERSION: i64 = 52;
 
 /// Milliseconds a blocked writer/reader waits on a held SQLite lock before it
 /// surfaces `SQLITE_BUSY`. Mirrors the workspace-wide 5s posture so the single
@@ -671,6 +671,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     created_at_ms        INTEGER NOT NULL,
     run_ordinal          INTEGER NOT NULL DEFAULT 0,
     worker_id            TEXT,
+    worker_incarnation   INTEGER NOT NULL DEFAULT 0,
     child_execution_id   BLOB,
     dispatched_at_ms     INTEGER,
     started_at_ms        INTEGER,
@@ -699,7 +700,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     -- adjudicated through its occurrence, is fenced by nothing, and no process
     -- ever holds it.
     CHECK (executor = 'worker' OR (worker_id IS NULL
+           AND worker_incarnation = 0
            AND lease_epoch = 0 AND dispatched_at_ms IS NULL AND started_at_ms IS NULL)),
+    CHECK (worker_incarnation >= 0),
     CHECK (wait_deadline_ms IS NULL OR executor = 'main'),
     CHECK (run_ordinal >= 0),
     FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
@@ -1672,6 +1675,8 @@ CREATE TABLE IF NOT EXISTS adopted_gateway_marks (
     delivered           INTEGER NOT NULL,
     input_tokens        INTEGER,
     output_tokens       INTEGER,
+    cache_read_tokens   INTEGER,
+    cache_creation_tokens INTEGER,
     cost_micros         INTEGER,
     unknown_reason      TEXT,
     adopted_at_ms       INTEGER NOT NULL,
@@ -1684,13 +1689,111 @@ CREATE TABLE IF NOT EXISTS adopted_gateway_marks (
     CHECK (gateway_generation >= 0 AND mark_seq >= 0),
     CHECK (terminal_kind IN ('completed', 'rejected', 'not_forwarded', 'unknown')),
     CHECK (delivered IN (0, 1)),
-    CHECK (terminal_kind = 'completed' OR (input_tokens IS NULL AND output_tokens IS NULL AND cost_micros IS NULL)),
+    CHECK (terminal_kind = 'completed' OR (input_tokens IS NULL AND output_tokens IS NULL AND cache_read_tokens IS NULL AND cache_creation_tokens IS NULL AND cost_micros IS NULL)),
     CHECK (terminal_kind = 'unknown' OR unknown_reason IS NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_adopted_gateway_marks_attempt
     ON adopted_gateway_marks (attempt_id, seq);
 CREATE INDEX IF NOT EXISTS idx_adopted_gateway_marks_execution
     ON adopted_gateway_marks (execution_id, seq);
+
+-- Durable control-plane generation & incarnation identity (ADR 0003 §4, LeaseOrder.tla, Restore.tla).
+CREATE TABLE IF NOT EXISTS control_plane_meta (
+    id                   INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    control_generation   INTEGER NOT NULL CHECK (control_generation >= 1),
+    control_incarnation  INTEGER NOT NULL CHECK (control_incarnation >= 0),
+    restored_at_ms       INTEGER
+);
+
+-- Durable set of node incarnations whose lease lapsed or whose prior attempts
+-- were settled on Hello, refusing any subsequent Resume for that incarnation.
+CREATE TABLE IF NOT EXISTS node_lapsed_incarnations (
+    node_id              TEXT    NOT NULL,
+    node_generation      INTEGER NOT NULL,
+    node_incarnation     INTEGER NOT NULL,
+    lapsed_at_ms         INTEGER NOT NULL,
+    PRIMARY KEY (node_id, node_generation, node_incarnation),
+    CHECK (length(node_id) > 0),
+    CHECK (node_generation >= 1 AND node_incarnation >= 1)
+);
+
+-- Durable bounded-scope escrow ledger for Model Gateway slices (ADR 0003 §5, SliceBudget.tla).
+CREATE TABLE IF NOT EXISTS gateway_budget_scopes (
+    execution_id          BLOB    NOT NULL,
+    scope_id              TEXT    NOT NULL,
+    token_limit           INTEGER,
+    tokens_escrowed       INTEGER NOT NULL DEFAULT 0,
+    tokens_spent          INTEGER NOT NULL DEFAULT 0,
+    cost_limit_micros     INTEGER,
+    cost_escrowed_micros  INTEGER NOT NULL DEFAULT 0,
+    cost_spent_micros     INTEGER NOT NULL DEFAULT 0,
+    frozen_reason         TEXT,
+    frozen_at_ms          INTEGER,
+    created_at_ms         INTEGER NOT NULL,
+    PRIMARY KEY (execution_id, scope_id),
+    FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
+    CHECK (length(execution_id) = 16),
+    CHECK (length(scope_id) > 0),
+    CHECK (token_limit IS NULL OR token_limit >= 0),
+    CHECK (tokens_escrowed >= 0 AND tokens_spent >= 0),
+    CHECK (cost_limit_micros IS NULL OR cost_limit_micros >= 0),
+    CHECK (cost_escrowed_micros >= 0 AND cost_spent_micros >= 0),
+    CHECK ((frozen_reason IS NULL) = (frozen_at_ms IS NULL))
+);
+
+-- Durable per-attempt Model Gateway slice lifecycle (ADR 0003 §5, SliceBudget.tla).
+CREATE TABLE IF NOT EXISTS gateway_slices (
+    slice_id              TEXT    NOT NULL PRIMARY KEY,
+    execution_id          BLOB    NOT NULL,
+    attempt_id            BLOB    NOT NULL,
+    node_id               TEXT    NOT NULL,
+    node_public_key_hex   TEXT    NOT NULL,
+    node_incarnation      INTEGER NOT NULL,
+    gateway_generation    INTEGER NOT NULL DEFAULT 0,
+    protocol              TEXT    NOT NULL,
+    login_mode            TEXT    NOT NULL,
+    status                TEXT    NOT NULL,
+    grant_tokens          INTEGER,
+    grant_cost_micros     INTEGER,
+    spent_tokens          INTEGER NOT NULL DEFAULT 0,
+    spent_cost_micros     INTEGER NOT NULL DEFAULT 0,
+    has_unknown_usage     INTEGER NOT NULL DEFAULT 0,
+    refill_count          INTEGER NOT NULL DEFAULT 0,
+    deadline_unix_ms      INTEGER NOT NULL,
+    created_at_ms         INTEGER NOT NULL,
+    closed_at_ms          INTEGER,
+    FOREIGN KEY(execution_id) REFERENCES programs(execution_id) ON DELETE CASCADE,
+    FOREIGN KEY(attempt_id) REFERENCES attempts(attempt_id),
+    CHECK (length(slice_id) > 0 AND length(node_id) > 0 AND length(node_public_key_hex) > 0),
+    CHECK (length(execution_id) = 16 AND length(attempt_id) = 16),
+    CHECK (node_incarnation >= 0 AND gateway_generation >= 0),
+    CHECK (status IN ('pending_grant', 'open', 'revoking', 'closed', 'unclosed', 'lost')),
+    CHECK (grant_tokens IS NULL OR grant_tokens >= 0),
+    CHECK (grant_cost_micros IS NULL OR grant_cost_micros >= 0),
+    CHECK (spent_tokens >= 0 AND spent_cost_micros >= 0),
+    CHECK (has_unknown_usage IN (0, 1)),
+    CHECK (refill_count >= 0)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_slices_attempt
+    ON gateway_slices (attempt_id);
+CREATE INDEX IF NOT EXISTS idx_gateway_slices_execution
+    ON gateway_slices (execution_id, status);
+CREATE INDEX IF NOT EXISTS idx_gateway_slices_owed_status
+    ON gateway_slices (status) WHERE status IN ('revoking', 'unclosed');
+
+-- Join table linking each Model Gateway slice to its enclosing bounded scopes.
+CREATE TABLE IF NOT EXISTS gateway_slice_scopes (
+    slice_id              TEXT    NOT NULL,
+    execution_id          BLOB    NOT NULL,
+    scope_id              TEXT    NOT NULL,
+    PRIMARY KEY (slice_id, scope_id),
+    FOREIGN KEY(slice_id) REFERENCES gateway_slices(slice_id) ON DELETE CASCADE,
+    FOREIGN KEY(execution_id, scope_id) REFERENCES gateway_budget_scopes(execution_id, scope_id) ON DELETE CASCADE,
+    CHECK (length(execution_id) = 16),
+    CHECK (length(scope_id) > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_slice_scopes_scope
+    ON gateway_slice_scopes (execution_id, scope_id);
 ";
 
 /// The complete, coherent operational DDL — [`CREATE_OPERATIONAL_SCHEMA_TEMPLATE`]
@@ -1757,6 +1860,11 @@ pub const OPERATIONAL_TABLES: &[&str] = &[
     "execution_git_views",
     "forge_intents",
     "adopted_gateway_marks",
+    "control_plane_meta",
+    "node_lapsed_incarnations",
+    "gateway_budget_scopes",
+    "gateway_slices",
+    "gateway_slice_scopes",
 ];
 
 /// Every table's declared COLUMN SET, in declaration order — the SHAPE the
@@ -1885,6 +1993,7 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "created_at_ms",
             "run_ordinal",
             "worker_id",
+            "worker_incarnation",
             "child_execution_id",
             "dispatched_at_ms",
             "started_at_ms",
@@ -2110,10 +2219,74 @@ pub const OPERATIONAL_TABLE_COLUMNS: &[(&str, &[&str])] = &[
             "delivered",
             "input_tokens",
             "output_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
             "cost_micros",
             "unknown_reason",
             "adopted_at_ms",
         ],
+    ),
+    (
+        "control_plane_meta",
+        &[
+            "id",
+            "control_generation",
+            "control_incarnation",
+            "restored_at_ms",
+        ],
+    ),
+    (
+        "node_lapsed_incarnations",
+        &[
+            "node_id",
+            "node_generation",
+            "node_incarnation",
+            "lapsed_at_ms",
+        ],
+    ),
+    (
+        "gateway_budget_scopes",
+        &[
+            "execution_id",
+            "scope_id",
+            "token_limit",
+            "tokens_escrowed",
+            "tokens_spent",
+            "cost_limit_micros",
+            "cost_escrowed_micros",
+            "cost_spent_micros",
+            "frozen_reason",
+            "frozen_at_ms",
+            "created_at_ms",
+        ],
+    ),
+    (
+        "gateway_slices",
+        &[
+            "slice_id",
+            "execution_id",
+            "attempt_id",
+            "node_id",
+            "node_public_key_hex",
+            "node_incarnation",
+            "gateway_generation",
+            "protocol",
+            "login_mode",
+            "status",
+            "grant_tokens",
+            "grant_cost_micros",
+            "spent_tokens",
+            "spent_cost_micros",
+            "has_unknown_usage",
+            "refill_count",
+            "deadline_unix_ms",
+            "created_at_ms",
+            "closed_at_ms",
+        ],
+    ),
+    (
+        "gateway_slice_scopes",
+        &["slice_id", "execution_id", "scope_id"],
     ),
 ];
 
@@ -2160,6 +2333,10 @@ pub const OPERATIONAL_INDEXES: &[&str] = &[
     "idx_forge_intents_execution",
     "idx_adopted_gateway_marks_attempt",
     "idx_adopted_gateway_marks_execution",
+    "idx_gateway_slices_attempt",
+    "idx_gateway_slices_execution",
+    "idx_gateway_slices_owed_status",
+    "idx_gateway_slice_scopes_scope",
 ];
 
 struct OperationalIndexContract {
@@ -2437,6 +2614,34 @@ const OPERATIONAL_INDEX_CONTRACTS: &[OperationalIndexContract] = &[
         unique: false,
         predicate: None,
     },
+    OperationalIndexContract {
+        name: "idx_gateway_slices_attempt",
+        table: "gateway_slices",
+        columns: &["attempt_id"],
+        unique: true,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_gateway_slices_execution",
+        table: "gateway_slices",
+        columns: &["execution_id", "status"],
+        unique: false,
+        predicate: None,
+    },
+    OperationalIndexContract {
+        name: "idx_gateway_slices_owed_status",
+        table: "gateway_slices",
+        columns: &["status"],
+        unique: false,
+        predicate: Some("status IN ('revoking', 'unclosed')"),
+    },
+    OperationalIndexContract {
+        name: "idx_gateway_slice_scopes_scope",
+        table: "gateway_slice_scopes",
+        columns: &["execution_id", "scope_id"],
+        unique: false,
+        predicate: None,
+    },
 ];
 
 const TRANSITION_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
@@ -2550,6 +2755,7 @@ const ATTEMPT_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
     ("created_at_ms", "INTEGER", 1, 0),
     ("run_ordinal", "INTEGER", 1, 0),
     ("worker_id", "TEXT", 0, 0),
+    ("worker_incarnation", "INTEGER", 1, 0),
     ("child_execution_id", "BLOB", 0, 0),
     ("dispatched_at_ms", "INTEGER", 0, 0),
     ("started_at_ms", "INTEGER", 0, 0),
@@ -2617,6 +2823,8 @@ const ADOPTED_GATEWAY_MARK_COLUMN_CONTRACT: &[(&str, &str, i64, i64)] = &[
     ("delivered", "INTEGER", 1, 0),
     ("input_tokens", "INTEGER", 0, 0),
     ("output_tokens", "INTEGER", 0, 0),
+    ("cache_read_tokens", "INTEGER", 0, 0),
+    ("cache_creation_tokens", "INTEGER", 0, 0),
     ("cost_micros", "INTEGER", 0, 0),
     ("unknown_reason", "TEXT", 0, 0),
     ("adopted_at_ms", "INTEGER", 1, 0),

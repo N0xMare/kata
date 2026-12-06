@@ -120,6 +120,7 @@ impl Dispatcher {
             let worker = self.select_capsule_worker_for(subject.frame.isolation)?;
             Ok(ApprovedDispatch {
                 command: crate::authorization::capsule_dispatch_command(&subject.frame, &worker)?,
+                worker_incarnation: self.supervisor.worker_incarnation(&worker),
                 worker_id: worker.to_string(),
                 command_id: Ulid::new(),
             })

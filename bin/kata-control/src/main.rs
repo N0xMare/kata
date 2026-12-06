@@ -812,6 +812,8 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
                             kata_core::operational::AdoptedMarkTerminal::Completed {
                                 input_tokens: usage.input_tokens,
                                 output_tokens: usage.output_tokens,
+                                cache_read_tokens: 0,
+                                cache_creation_tokens: 0,
                                 cost_micros: usage.cost_micros,
                                 delivered,
                             }
@@ -1331,6 +1333,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                                 "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
                             ),
                         };
+                        let node_incarnation = connected.node.current_incarnation;
                         let mut slots_rx = connected.transport.subscribe_effective_slots();
                         let initial_slots = *slots_rx.borrow_and_update();
                         let transport: Arc<dyn WorkerTransport> = connected.transport;
@@ -1343,11 +1346,14 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             executor_term,
                             domain,
                         );
+                        accept_supervisor
+                            .update_worker_incarnation(&recovery_peer, node_incarnation);
                         eprintln!("KATA_NODE_CONNECTED={node_id}:{node_name}");
                         tracing::info!(
                             %worker_id,
                             %node_id,
                             %node_name,
+                            node_incarnation,
                             slots = initial_slots,
                             "remote kata-node authenticated and registered in worker pool"
                         );
@@ -1356,7 +1362,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             transport,
                             Arc::clone(&accept_dispatcher),
                             Arc::clone(&accept_heartbeat),
-                        );
+                        )
+                        .with_connection_incarnation(node_incarnation);
                         let reactor_supervisor = Arc::clone(&accept_supervisor);
                         tokio::spawn(async move {
                             let slots_supervisor = Arc::clone(&reactor_supervisor);

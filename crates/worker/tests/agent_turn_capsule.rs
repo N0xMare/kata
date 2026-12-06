@@ -399,6 +399,9 @@ fn frame_for(capsule: CapsuleRef, occurrence: OccurrenceId) -> CapsuleAssignment
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: TraceContext::default(),
         isolation: None,
+        worker_incarnation: 0,
+        control_generation: 0,
+        control_incarnation: 0,
     }
 }
 

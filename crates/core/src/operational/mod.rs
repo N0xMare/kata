@@ -89,9 +89,11 @@ mod lifecycle_view;
 mod main_attempt;
 mod output;
 pub use output::{resolve_authoritative_output_payload, verify_authoritative_output_references};
+mod control_meta;
 mod evidence;
 mod forge_intent;
 mod gateway_mark;
+mod gateway_slice;
 mod git_view;
 mod occurrences;
 mod records;
@@ -148,6 +150,7 @@ pub use chain::{
     CURRENT_FORMAT_REFUSAL_RECOURSE, ChainDefect, ChainScope, REFUSE_TO_RESUME_PREFIX,
     TransitionFrame, TransitionPage, UnreconstructableExecution,
 };
+pub use control_meta::ControlPlaneMeta;
 #[cfg(any(test, feature = "test-support"))]
 pub use environments::debug_environment_columns;
 pub use environments::{ENVIRONMENT_BOUND_TO_LIVE_ATTEMPT, EnvironmentDeclaration, EnvironmentRow};
@@ -165,6 +168,10 @@ pub use forge_intent::{
 pub use gateway_mark::{
     AdoptedGatewayMarkRecord, AdoptedMarkTerminal, GatewayMarkAdoptionSummary,
     NewAdoptedGatewayMark,
+};
+pub use gateway_slice::{
+    EscrowSliceOutcome, EscrowSliceRequest, GatewayBudgetScopeRow, GatewayScopeSpec,
+    GatewaySliceCloseCommit, GatewaySliceRow, GatewaySliceStatus, RefillEscrowOutcome,
 };
 pub use git_view::{ExecutionGitView, GIT_VIEW_DIVERGENT};
 pub use lifecycle_view::{

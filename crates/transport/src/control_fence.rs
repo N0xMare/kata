@@ -111,6 +111,10 @@ pub struct CommandedAttempt<'a> {
     pub lease_epoch: i64,
     /// The worker the command is addressed to.
     pub worker_id: &'a str,
+    /// Control-plane generation stamped on the command (`0` if unset).
+    pub control_generation: u64,
+    /// Control-plane incarnation stamped on the command (`0` if unset).
+    pub control_incarnation: u64,
 }
 
 impl<'a> CommandedAttempt<'a> {
@@ -123,6 +127,8 @@ impl<'a> CommandedAttempt<'a> {
             protocol_version: fence.protocol_version,
             lease_epoch: fence.lease_epoch,
             worker_id: fence.worker_id.as_str(),
+            control_generation: fence.control_generation,
+            control_incarnation: fence.control_incarnation,
         })
     }
 }
@@ -145,24 +151,41 @@ pub struct HeldAttempt<'a> {
     /// was never stamped — see the exemption in
     /// [`fence_inbound_control_frame`].
     pub worker_id: &'a str,
+    /// Expected control-plane generation (`0` disables control-plane fencing in legacy tests).
+    pub control_generation: u64,
+    /// Minimum accepted control-plane incarnation within `control_generation`.
+    pub min_control_incarnation: u64,
 }
 
 impl<'a> HeldAttempt<'a> {
     /// The attempt a worker holds, derived from the assignment and the fence it
     /// already echoes for it.
-    ///
-    /// Takes the echoed [`AttemptFence`] rather than re-reading the assignment's
-    /// fields, so the coordinates the worker DEFENDS and the coordinates it
-    /// REPORTS are provably one value. Two derivations here is how a worker
-    /// comes to refuse commands for the generation it is telling the main it is
-    /// running.
     #[must_use]
     pub fn holding(assignment_id: Ulid, echoed: &'a AttemptFence) -> Self {
         Self {
             assignment_id,
             lease_epoch: echoed.lease_epoch,
             worker_id: echoed.worker_id.as_str(),
+            control_generation: echoed.control_generation,
+            min_control_incarnation: echoed.control_incarnation,
         }
+    }
+
+    /// Override the active control-plane `(generation, min_incarnation)` observed
+    /// from the latest verified `ControlWelcome` (including after a live `Resume`).
+    #[must_use]
+    pub const fn with_control_plane(
+        mut self,
+        control_generation: u64,
+        min_control_incarnation: u64,
+    ) -> Self {
+        if control_generation != 0 {
+            self.control_generation = control_generation;
+            if min_control_incarnation > self.min_control_incarnation {
+                self.min_control_incarnation = min_control_incarnation;
+            }
+        }
+        self
     }
 }
 
@@ -222,6 +245,18 @@ pub enum ControlRefusal {
         /// The worker that received it.
         holding: String,
     },
+    /// The command arrived from a superseded control-plane incarnation or a
+    /// different control-plane generation (ADR 0003 §4).
+    StaleControlPlane {
+        /// Control generation carried on the command.
+        commanded_generation: u64,
+        /// Control incarnation carried on the command.
+        commanded_incarnation: u64,
+        /// Current control generation trusted by this worker.
+        current_generation: u64,
+        /// Highest control incarnation observed by this worker in `current_generation`.
+        current_incarnation: u64,
+    },
     /// The command was issued against a generation this worker has moved past.
     ///
     /// The mirror of `FrameRefusal::StaleGeneration`, and the recourse is
@@ -265,6 +300,7 @@ impl ControlRefusal {
             Self::ProtocolTooNew { .. } => "commander_protocol_too_new",
             Self::WrongAttempt { .. } => "wrong_attempt",
             Self::MisaddressedWorker { .. } => "misaddressed_worker",
+            Self::StaleControlPlane { .. } => "stale_control_plane",
             Self::StaleCommandGeneration { .. } => "stale_command_generation",
             Self::UnheldCommandGeneration { .. } => "unheld_command_generation",
         }
@@ -301,6 +337,17 @@ impl fmt::Display for ControlRefusal {
                 "the command is addressed to worker {commanded} but arrived at {holding}; \
                  obeying it would stop this worker's stage on behalf of a command meant for \
                  another"
+            ),
+            Self::StaleControlPlane {
+                commanded_generation,
+                commanded_incarnation,
+                current_generation,
+                current_incarnation,
+            } => write!(
+                f,
+                "the command came from control plane (gen={commanded_generation}, \
+                 inc={commanded_incarnation}), which is superseded by (gen={current_generation}, \
+                 inc={current_incarnation}); a stale control plane may not stop a running attempt"
             ),
             Self::StaleCommandGeneration { commanded, holding } => write!(
                 f,
@@ -388,6 +435,17 @@ pub fn fence_inbound_control_frame(
             holding: held.worker_id.to_string(),
         });
     }
+    if held.control_generation != 0
+        && (commanded.control_generation != held.control_generation
+            || commanded.control_incarnation < held.min_control_incarnation)
+    {
+        return Err(ControlRefusal::StaleControlPlane {
+            commanded_generation: commanded.control_generation,
+            commanded_incarnation: commanded.control_incarnation,
+            current_generation: held.control_generation,
+            current_incarnation: held.min_control_incarnation,
+        });
+    }
     match commanded.lease_epoch.cmp(&held.lease_epoch) {
         std::cmp::Ordering::Less => Err(ControlRefusal::StaleCommandGeneration {
             commanded: commanded.lease_epoch,
@@ -443,6 +501,9 @@ mod tests {
             progress_visibility: kata_types::workflow::ProgressVisibility::Off,
             trace: crate::types::TraceContext::default(),
             isolation: None,
+            worker_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
         }
     }
 
@@ -454,6 +515,9 @@ mod tests {
             protocol_version: crate::types::ATTEMPT_PROTOCOL_VERSION,
             lease_epoch: epoch,
             worker_id: SmolStr::new(worker),
+            node_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
         }
     }
 
@@ -462,6 +526,8 @@ mod tests {
             assignment_id: attempt(),
             lease_epoch: epoch,
             worker_id: worker,
+            control_generation: 0,
+            min_control_incarnation: 0,
         }
     }
 
@@ -479,6 +545,8 @@ mod tests {
             protocol_version: version,
             lease_epoch: epoch,
             worker_id: worker,
+            control_generation: 0,
+            control_incarnation: 0,
         }
     }
 
@@ -503,6 +571,8 @@ mod tests {
             protocol_version: 0,
             lease_epoch: 0,
             worker_id: WORKER,
+            control_generation: 0,
+            control_incarnation: 0,
         };
         assert_eq!(
             fence_inbound_control_frame(unfenced, held(0, WORKER)).unwrap_err(),
@@ -727,6 +797,13 @@ mod tests {
                 holding: String::new(),
             }
             .as_str(),
+            ControlRefusal::StaleControlPlane {
+                commanded_generation: 0,
+                commanded_incarnation: 0,
+                current_generation: 0,
+                current_incarnation: 0,
+            }
+            .as_str(),
             ControlRefusal::StaleCommandGeneration {
                 commanded: 0,
                 holding: 0,
@@ -815,5 +892,53 @@ mod tests {
         let held = HeldAttempt::holding(capsule.attempt_id, &echoed);
         assert_eq!(held.lease_epoch, capsule.lease_epoch);
         assert_eq!(held.worker_id, capsule.placed_on.as_str());
+    }
+
+    #[test]
+    fn stale_control_plane_refuses_older_incarnation_or_different_generation() {
+        let h = HeldAttempt {
+            assignment_id: attempt(),
+            lease_epoch: 3,
+            worker_id: WORKER,
+            control_generation: 7,
+            min_control_incarnation: 5,
+        };
+        let older_inc = CommandedAttempt {
+            control_generation: 7,
+            control_incarnation: 4,
+            ..command(3, WORKER)
+        };
+        assert_eq!(
+            fence_inbound_control_frame(older_inc, h).unwrap_err(),
+            ControlRefusal::StaleControlPlane {
+                commanded_generation: 7,
+                commanded_incarnation: 4,
+                current_generation: 7,
+                current_incarnation: 5,
+            }
+        );
+
+        let wrong_gen = CommandedAttempt {
+            control_generation: 6,
+            control_incarnation: 99,
+            ..command(3, WORKER)
+        };
+        assert_eq!(
+            fence_inbound_control_frame(wrong_gen, h).unwrap_err(),
+            ControlRefusal::StaleControlPlane {
+                commanded_generation: 6,
+                commanded_incarnation: 99,
+                current_generation: 7,
+                current_incarnation: 5,
+            }
+        );
+
+        // Same generation, equal or newer incarnation passes (live Resume across control restart).
+        let newer_inc = CommandedAttempt {
+            control_generation: 7,
+            control_incarnation: 6,
+            ..command(3, WORKER)
+        };
+        assert_eq!(fence_inbound_control_frame(newer_inc, h), Ok(()));
     }
 }

@@ -408,7 +408,7 @@ fn require_charge_for_state(
 /// Every `attempts` column [`AttemptRow`] carries, in [`decode_attempt_row`]'s
 /// index order. Named once so a projection and the decoder cannot drift apart.
 const ATTEMPT_COLUMNS_SQL: &str = "attempt_id, execution_id, stage_id, attempt_ordinal, \
-     lease_epoch, run_ordinal, source_seq, worker_id, child_execution_id, \
+     lease_epoch, run_ordinal, source_seq, worker_id, worker_incarnation, child_execution_id, \
      dispatched_at_ms, started_at_ms, finished_at_ms, \
      last_checkpoint, executor, wait_deadline_ms";
 
@@ -420,19 +420,20 @@ const ATTEMPT_COLUMNS_SQL: &str = "attempt_id, execution_id, stage_id, attempt_o
 fn decode_attempt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KataResult<AttemptRow>> {
     let attempt_id: Vec<u8> = row.get(0)?;
     let execution_id: Vec<u8> = row.get(1)?;
-    let child_execution_id: Option<Vec<u8>> = row.get(8)?;
     let stage_id: String = row.get(2)?;
     let attempt_ordinal: i64 = row.get(3)?;
     let lease_epoch: i64 = row.get(4)?;
     let run_ordinal: i64 = row.get(5)?;
     let source_seq: i64 = row.get(6)?;
     let worker_id: Option<String> = row.get(7)?;
-    let dispatched_at_ms: Option<i64> = row.get(9)?;
-    let started_at_ms: Option<i64> = row.get(10)?;
-    let finished_at_ms: Option<i64> = row.get(11)?;
-    let last_checkpoint: Option<i64> = row.get(12)?;
-    let executor: String = row.get(13)?;
-    let wait_deadline_ms: Option<i64> = row.get(14)?;
+    let worker_incarnation = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+    let child_execution_id: Option<Vec<u8>> = row.get(9)?;
+    let dispatched_at_ms: Option<i64> = row.get(10)?;
+    let started_at_ms: Option<i64> = row.get(11)?;
+    let finished_at_ms: Option<i64> = row.get(12)?;
+    let last_checkpoint: Option<i64> = row.get(13)?;
+    let executor: String = row.get(14)?;
+    let wait_deadline_ms: Option<i64> = row.get(15)?;
     let executor = match AttemptExecutor::from_column(&executor) {
         Ok(executor) => executor,
         Err(error) => return Ok(Err(error)),
@@ -448,6 +449,7 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KataResult<At
             run_ordinal,
             source_seq,
             worker_id,
+            worker_incarnation,
             dispatched_at_ms,
             started_at_ms,
             finished_at_ms,
@@ -463,9 +465,9 @@ fn decode_attempt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KataResult<At
 /// [`ATTEMPT_COLUMNS_SQL`] is: a projection and its decoder cannot drift apart.
 const RECOVERED_ATTEMPT_COLUMNS_SQL: &str = "a.attempt_id, a.execution_id, a.stage_id, \
      a.attempt_ordinal, a.lease_epoch, a.run_ordinal, a.source_seq, a.worker_id, \
-     a.child_execution_id, a.dispatched_at_ms, a.started_at_ms, a.finished_at_ms, \
-     a.last_checkpoint, a.executor, a.wait_deadline_ms, a.assignment_json, p.state, \
-     p.source_seq, a.occurrence_id";
+     a.worker_incarnation, a.child_execution_id, a.dispatched_at_ms, a.started_at_ms, \
+     a.finished_at_ms, a.last_checkpoint, a.executor, a.wait_deadline_ms, \
+     a.assignment_json, p.state, p.source_seq, a.occurrence_id";
 
 /// Decode one [`RECOVERED_ATTEMPT_COLUMNS_SQL`] row. Reuses
 /// [`decode_attempt_row`] for the shared prefix so the two projections can never
@@ -474,10 +476,10 @@ fn decode_recovered_attempt(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<KataResult<super::RecoveredAttempt>> {
     let attempt = decode_attempt_row(row)?;
-    let assignment_json: Vec<u8> = row.get(15)?;
-    let state: Option<String> = row.get(16)?;
-    let state_source_seq: Option<i64> = row.get(17)?;
-    let occurrence_id: Vec<u8> = row.get(18)?;
+    let assignment_json: Vec<u8> = row.get(16)?;
+    let state: Option<String> = row.get(17)?;
+    let state_source_seq: Option<i64> = row.get(18)?;
+    let occurrence_id: Vec<u8> = row.get(19)?;
     Ok(attempt.and_then(|row| {
         let occurrence_id = <[u8; 32]>::try_from(occurrence_id.as_slice())
             .map(|bytes| kata_types::execution_contract::OccurrenceId(ContentHash::new(bytes)))
@@ -3174,8 +3176,31 @@ impl OperationalDb {
         command_id: Ulid,
         command: &CommandSpec,
     ) -> KataResult<ClaimOutcome> {
-        self.dispatch_claimed_attempt_inner(attempt_id, worker_id, command_id, command, None, None)?
-            .ok_or_else(|| KataError::Storage("unguarded placement unexpectedly declined".into()))
+        self.dispatch_claimed_attempt_with_incarnation(
+            attempt_id, worker_id, 0, command_id, command,
+        )
+    }
+
+    /// Record placement, node incarnation, and command atomically for an
+    /// already-claimed attempt (ADR 0003 §4).
+    pub fn dispatch_claimed_attempt_with_incarnation(
+        &self,
+        attempt_id: Ulid,
+        worker_id: &str,
+        worker_incarnation: u64,
+        command_id: Ulid,
+        command: &CommandSpec,
+    ) -> KataResult<ClaimOutcome> {
+        self.dispatch_claimed_attempt_inner(
+            attempt_id,
+            worker_id,
+            worker_incarnation,
+            command_id,
+            command,
+            None,
+            None,
+        )?
+        .ok_or_else(|| KataError::Storage("unguarded placement unexpectedly declined".into()))
     }
 
     /// Record placement, command, and the authenticated membrane enrollment
@@ -3194,6 +3219,7 @@ impl OperationalDb {
         self.dispatch_claimed_attempt_inner(
             attempt_id,
             worker_id,
+            0,
             command_id,
             command,
             Some(domain),
@@ -3201,21 +3227,18 @@ impl OperationalDb {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_claimed_attempt_inner(
         &self,
         attempt_id: Ulid,
         worker_id: &str,
+        worker_incarnation: u64,
         command_id: Ulid,
         command: &CommandSpec,
         domain: Option<&kata_types::identity::WorkerEffectDomain>,
         expected: Option<&super::AttemptPlacementExpectation>,
     ) -> KataResult<Option<ClaimOutcome>> {
         let attempt = self.require_attempt(attempt_id, "dispatch_claimed_attempt")?;
-        // REFUSED BY NAME, before any other rule reads the row: a MAIN-RESOLVED attempt
-        // is never dispatched, so it acquires no placement, no command and no lease
-        // epoch. The stored CHECK and the executor latch in
-        // `record_transition` would each refuse the write further down; this is the
-        // refusal that says why, at the door that was asked.
         if attempt.executor == AttemptExecutor::Main {
             return Err(KataError::Validation(format!(
                 "operational.db refuses dispatch_claimed_attempt for attempt {attempt_id}: it is \
@@ -3238,6 +3261,7 @@ impl OperationalDb {
                     execution_id,
                     attempt_id,
                     worker_id,
+                    worker_incarnation,
                     placement: placement.as_deref(),
                     command_id,
                     command,
@@ -3348,6 +3372,7 @@ impl OperationalDb {
                     execution_id,
                     attempt_id,
                     worker_id,
+                    worker_incarnation: 0,
                     placement: placement.as_deref(),
                     command_id,
                     command,
@@ -5018,6 +5043,7 @@ pub(super) struct ClaimedDispatch<'a> {
     pub(super) execution_id: Ulid,
     pub(super) attempt_id: Ulid,
     pub(super) worker_id: &'a str,
+    pub(super) worker_incarnation: u64,
     /// The NORMALIZED placement ([`normalize_placement`]) of `worker_id`.
     pub(super) placement: Option<&'a str>,
     pub(super) command_id: Ulid,
@@ -5148,6 +5174,7 @@ pub(super) fn dispatch_claimed_attempt_in_tx(
         execution_id,
         attempt_id,
         worker_id,
+        worker_incarnation,
         placement,
         command_id,
         command,
@@ -5223,14 +5250,16 @@ pub(super) fn dispatch_claimed_attempt_in_tx(
     // The epoch this dispatch's command is fenced at. Read and bumped inside
     // the same transaction that writes the command, so no caller can observe
     // — or supply — a value the row does not hold.
+    let inc_i64 = i64::try_from(worker_incarnation)
+        .map_err(|_| KataError::Validation("worker_incarnation exceeds i64 range".to_owned()))?;
     let lease_epoch: i64 = tx
         .query_row(
             "UPDATE attempts
-                    SET worker_id = ?1, dispatched_at_ms = ?2, source_seq = ?3,
-                        lease_epoch = lease_epoch + 1
-                  WHERE attempt_id = ?4
+                    SET worker_id = ?1, worker_incarnation = ?2, dispatched_at_ms = ?3,
+                        source_seq = ?4, lease_epoch = lease_epoch + 1
+                  WHERE attempt_id = ?5
               RETURNING lease_epoch",
-            params![placement, now, seq, attempt_id.to_bytes().as_ref()],
+            params![placement, inc_i64, now, seq, attempt_id.to_bytes().as_ref()],
             |row| row.get(0),
         )
         .map_err(|error| KataError::Storage(format!("dispatch claimed attempt: {error}")))?;

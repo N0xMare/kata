@@ -3329,6 +3329,9 @@ async fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loo
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: TraceContext::default(),
         isolation: None,
+        worker_incarnation: 0,
+        control_generation: 0,
+        control_incarnation: 0,
     };
     let script = |tag: &str| {
         format!("echo {tag}; cat /proc/uptime; {BUSYBOX}/bin/busybox sleep 2; cat /proc/uptime")

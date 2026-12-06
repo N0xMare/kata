@@ -134,6 +134,9 @@ async fn outbound_ws_session_mutually_authenticates_renews_leases_and_carries_fr
             protocol_version: kata_transport::ATTEMPT_PROTOCOL_VERSION,
             lease_epoch: 3,
             worker_id: "nix-node-1".into(),
+            node_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
         },
         reason: "operator cancel".to_owned(),
     };

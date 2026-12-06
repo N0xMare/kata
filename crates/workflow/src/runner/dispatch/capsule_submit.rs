@@ -458,33 +458,35 @@ impl WorkflowRunner {
             ),
             self.dispatcher.program_probe(),
         )?;
-        let authorization = match crate::authorization::authorize_attempt_reporting_claim(
-            &db,
-            store.cas(),
-            crate::authorization::AuthorizeInput {
-                execution: ExecutionId(self.execution_id),
-                program_hash: self.execution_program.program_hash,
-                lowered,
-                checked_stage,
-                approval_bypass_reason,
-                occurrence,
-                prepared,
-                capsule,
-                environment,
-                work_head: head.as_ref(),
-                programs: self.dispatcher.program_probe(),
-                isolation,
-                place: &place,
-            },
-        ) {
-            Ok(authorization) => authorization,
-            Err(failed) => {
-                if let Some(claim) = failed.claim {
-                    self.settle_claim_the_authorization_left(claim, &failed.error);
+        let authorization =
+            match crate::authorization::authorize_attempt_reporting_claim_with_incarnation(
+                &db,
+                store.cas(),
+                crate::authorization::AuthorizeInput {
+                    execution: ExecutionId(self.execution_id),
+                    program_hash: self.execution_program.program_hash,
+                    lowered,
+                    checked_stage,
+                    approval_bypass_reason,
+                    occurrence,
+                    prepared,
+                    capsule,
+                    environment,
+                    work_head: head.as_ref(),
+                    programs: self.dispatcher.program_probe(),
+                    isolation,
+                    place: &place,
+                },
+                |w| self.dispatcher.worker_incarnation(w),
+            ) {
+                Ok(authorization) => authorization,
+                Err(failed) => {
+                    if let Some(claim) = failed.claim {
+                        self.settle_claim_the_authorization_left(claim, &failed.error);
+                    }
+                    return Err(failed.error);
                 }
-                return Err(failed.error);
-            }
-        };
+            };
         let authorized = match authorization {
             crate::authorization::Authorization::Dispatched(authorized) => authorized,
             // A GATED stage: parked (or re-presented) awaiting an operator's approval, and

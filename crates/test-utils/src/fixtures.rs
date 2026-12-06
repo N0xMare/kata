@@ -44,6 +44,9 @@ pub fn sample_capsule_assignment() -> CapsuleAssignment {
         progress_visibility: kata_types::workflow::ProgressVisibility::Off,
         trace: kata_transport::types::TraceContext::default(),
         isolation: None,
+        worker_incarnation: 0,
+        control_generation: 0,
+        control_incarnation: 0,
     }
 }
 

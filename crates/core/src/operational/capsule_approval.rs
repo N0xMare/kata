@@ -141,6 +141,8 @@ pub(crate) fn recorded_approval_verdict(
 pub struct ApprovedDispatch {
     /// The worker the capsule is placed on.
     pub worker_id: String,
+    /// The node incarnation the capsule is placed on (`0` for non-incarnated tests).
+    pub worker_incarnation: u64,
     /// The dispatch command's id.
     pub command_id: Ulid,
     /// The durable dispatch command.
@@ -470,6 +472,7 @@ impl OperationalDb {
                             execution_id,
                             attempt_id,
                             worker_id: &dispatch.worker_id,
+                            worker_incarnation: dispatch.worker_incarnation,
                             placement: placement.as_deref(),
                             command_id: dispatch.command_id,
                             command: &dispatch.command,

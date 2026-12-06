@@ -392,6 +392,7 @@ impl Dispatcher {
         Ok(Some(DurableAttemptPlacement {
             lease_epoch: row.lease_epoch,
             worker_id: row.worker_id,
+            worker_incarnation: row.worker_incarnation,
         }))
     }
 
@@ -601,9 +602,16 @@ impl Dispatcher {
             return Ok(None);
         };
         let worker_id = SmolStr::new(worker_id);
+        let (control_generation, control_incarnation) = self.supervisor.control_plane_identity();
         Ok(Some((
             worker_id.clone(),
-            kata_transport::types::AttemptFence::commanding(placement.lease_epoch, worker_id),
+            kata_transport::types::AttemptFence::commanding_with_context(
+                placement.lease_epoch,
+                worker_id,
+                placement.worker_incarnation,
+                control_generation,
+                control_incarnation,
+            ),
         )))
     }
 
@@ -1778,6 +1786,8 @@ pub(crate) struct DurableAttemptPlacement {
     pub(crate) lease_epoch: i64,
     /// The worker the attempt is currently placed on, or `None`.
     pub(crate) worker_id: Option<String>,
+    /// The node incarnation the attempt is currently placed on (`0` for non-incarnated tests).
+    pub(crate) worker_incarnation: u64,
 }
 
 /// WHICH DISPATCH is asking for a placement — the fact the placement fence

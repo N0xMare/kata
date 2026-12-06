@@ -70,6 +70,8 @@ fn gateway_marks_adopt_atomically_converge_idempotently_and_refuse_conflicts() {
             terminal: AdoptedMarkTerminal::Completed {
                 input_tokens: 18_500,
                 output_tokens: 640,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
                 cost_micros: Some(55_000),
                 delivered: true,
             },
@@ -161,4 +163,207 @@ fn gateway_mark_adoption_refuses_unknown_attempt() {
         .adopt_gateway_marks(Ulid::new(), &[])
         .expect_err("unknown attempt must be refused");
     assert!(matches!(err, KataError::Validation(_)), "{err:?}");
+}
+
+#[test]
+fn control_plane_meta_and_lapsed_incarnations_persist_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+
+    let (gen1, restored_gen) = {
+        let db = OperationalDb::open(&path).unwrap();
+        assert_eq!(db.control_plane_meta().unwrap(), None);
+
+        let boot1 = db.advance_control_incarnation_on_boot().unwrap();
+        assert!(boot1.control_generation >= 1);
+        assert_eq!(boot1.control_incarnation, 1);
+        assert_eq!(boot1.restored_at_ms, None);
+
+        let boot2 = db.advance_control_incarnation_on_boot().unwrap();
+        assert_eq!(boot2.control_generation, boot1.control_generation);
+        assert_eq!(boot2.control_incarnation, 2);
+
+        db.mark_node_incarnation_lapsed("node-a", 1, 5, 1_700_000_000_000)
+            .unwrap();
+        assert!(db.is_node_incarnation_lapsed("node-a", 1, 5).unwrap());
+        assert!(!db.is_node_incarnation_lapsed("node-a", 1, 6).unwrap());
+
+        let restored = db
+            .mint_restored_control_generation(1_700_000_009_000)
+            .unwrap();
+        assert_ne!(restored.control_generation, boot1.control_generation);
+        assert_eq!(restored.control_incarnation, 1);
+        assert_eq!(restored.restored_at_ms, Some(1_700_000_009_000));
+        (boot1.control_generation, restored.control_generation)
+    };
+
+    // External observer via a second read-only handle confirms durable commit.
+    let ro =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (stored_gen, stored_inc, stored_restored): (i64, i64, Option<i64>) = ro
+        .query_row(
+            "SELECT control_generation, control_incarnation, restored_at_ms FROM control_plane_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_ne!(u64::try_from(stored_gen).unwrap(), gen1);
+    assert_eq!(u64::try_from(stored_gen).unwrap(), restored_gen);
+    assert_eq!(stored_inc, 1);
+    assert_eq!(stored_restored, Some(1_700_000_009_000));
+
+    let db2 = OperationalDb::open(&path).unwrap();
+    assert!(db2.is_node_incarnation_lapsed("node-a", 1, 5).unwrap());
+    db2.clear_restored_hold_marker().unwrap();
+    assert_eq!(
+        db2.control_plane_meta().unwrap().unwrap().restored_at_ms,
+        None
+    );
+}
+
+#[test]
+fn gateway_slice_escrow_sibling_wait_return_and_durable_freeze_survive_reopen() {
+    use kata_core::{
+        EscrowSliceOutcome, EscrowSliceRequest, GatewayScopeSpec, GatewaySliceStatus,
+        RefillEscrowOutcome,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operational.db");
+    let db = OperationalDb::open(&path).unwrap();
+    let (execution_id, attempt_a) = setup_attempt(&db);
+    let attempt_b = Ulid::new();
+    let occ_b = OccurrenceRef::new(
+        kata_types::workflow::ExecutionId(execution_id),
+        ContentHash::new([0x11; 32]),
+        OperationContractId(ContentHash::new([0x44; 32])),
+        OperationPath(vec![1]),
+    );
+    db.claim_attempt(
+        execution_id,
+        attempt_b,
+        &AttemptClaimSpec {
+            stage_id: "draft-b".into(),
+            assignment_json: br#"{"capsule":{"stage":"draft-b"}}"#.to_vec(),
+            initial_state: "pending".into(),
+            run_ordinal: 0,
+            worker_id: None,
+            occurrence: OccurrenceBinding::new(occ_b, None, None),
+        },
+    )
+    .unwrap();
+
+    let scope = GatewayScopeSpec {
+        scope_id: format!("exec:{execution_id}"),
+        token_limit: Some(200),
+        cost_limit_micros: Some(1_000),
+    };
+    let future_deadline = i64::MAX / 2;
+
+    // Slice A escrows 100 tokens / 500 micro-USD.
+    let EscrowSliceOutcome::Escrowed(slice_a) = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-a".into(),
+            execution_id,
+            attempt_id: attempt_a,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 2,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![scope.clone()],
+            desired_chunk_tokens: 100,
+            desired_chunk_cost_micros: 500,
+            deadline_unix_ms: future_deadline,
+        })
+        .unwrap()
+    else {
+        panic!("expected slice A escrowed");
+    };
+    assert_eq!(slice_a.grant_tokens, Some(100));
+    assert_eq!(slice_a.grant_cost_micros, Some(500));
+    db.confirm_gateway_slice_open("slice-a", 1).unwrap();
+
+    // Slice B escrows the remaining 100 tokens / 500 micro-USD (remainder now 0).
+    let EscrowSliceOutcome::Escrowed(slice_b) = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-b".into(),
+            execution_id,
+            attempt_id: attempt_b,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 2,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![scope.clone()],
+            desired_chunk_tokens: 100,
+            desired_chunk_cost_micros: 500,
+            deadline_unix_ms: future_deadline,
+        })
+        .unwrap()
+    else {
+        panic!("expected slice B escrowed");
+    };
+    assert_eq!(slice_b.grant_tokens, Some(100));
+    db.confirm_gateway_slice_open("slice-b", 1).unwrap();
+
+    // Slice A asks for a refill while B still holds 100 escrowed -> WaitForSibling!
+    let wait = db
+        .escrow_gateway_slice_refill("slice-a", "node-1", 2, 50, 250)
+        .unwrap();
+    assert!(
+        matches!(wait, RefillEscrowOutcome::WaitForSibling { .. }),
+        "{wait:?}"
+    );
+
+    // Slice B closes having spent only 40 tokens / 200 micro-USD -> returns 60 tokens / 300 micro-USD!
+    let revoking_b = db.begin_gateway_slice_revoke(attempt_b).unwrap().unwrap();
+    assert_eq!(revoking_b.status, GatewaySliceStatus::Revoking);
+    assert_eq!(db.owed_gateway_slice_revokes().unwrap().len(), 1);
+    let close_b = db
+        .complete_gateway_slice_close(attempt_b, "slice-b", 1, &[], 40, 200, false)
+        .unwrap();
+    assert!(close_b.escrow_returned);
+    assert!(db.owed_gateway_slice_revokes().unwrap().is_empty());
+
+    // Now Slice A's refill succeeds from the returned 60 tokens / 300 micro-USD!
+    let granted = db
+        .escrow_gateway_slice_refill("slice-a", "node-1", 2, 100, 500)
+        .unwrap();
+    assert_eq!(
+        granted,
+        RefillEscrowOutcome::Granted {
+            added_tokens: 60,
+            added_cost_micros: 300,
+        }
+    );
+
+    // Next refill has 0 remainder and NO siblings holding escrow -> Exhausted!
+    let exhausted = db
+        .escrow_gateway_slice_refill("slice-a", "node-1", 2, 50, 250)
+        .unwrap();
+    assert!(
+        matches!(exhausted, RefillEscrowOutcome::Exhausted { .. }),
+        "{exhausted:?}"
+    );
+
+    // Marking slice A unclosed freezes the scope durably across reopen (`unclosed_in_memory` guard).
+    db.mark_gateway_slice_unclosed("slice-a", "gateway_timeout_past_G")
+        .unwrap();
+    drop(db);
+
+    let db2 = OperationalDb::open(&path).unwrap();
+    let scopes = db2
+        .gateway_budget_scopes_for_execution(execution_id)
+        .unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(
+        scopes[0].frozen_reason.as_deref(),
+        Some("gateway_timeout_past_G")
+    );
+    let owed = db2.owed_gateway_slice_revokes().unwrap();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].slice_id, "slice-a");
+    assert_eq!(owed[0].status, GatewaySliceStatus::Unclosed);
 }

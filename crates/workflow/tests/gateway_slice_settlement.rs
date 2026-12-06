@@ -120,6 +120,8 @@ async fn capsule_settlement_closes_gateway_slice_and_adopts_marks_durably() {
                 terminal: AdoptedMarkTerminal::Completed {
                     input_tokens: 4_200,
                     output_tokens: 310,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
                     cost_micros: Some(14_000),
                     delivered: true,
                 },

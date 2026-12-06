@@ -23,6 +23,15 @@ use ulid::Ulid;
 
 use super::OperationalDb;
 
+/// SQL column tuple `(input, output, cache_read, cache_creation, cost_micros)` for `Completed` marks.
+pub type MarkUsageSqlColumns = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 /// Closed terminal classification of an adopted Model Gateway mark.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdoptedMarkTerminal {
@@ -32,6 +41,10 @@ pub enum AdoptedMarkTerminal {
         input_tokens: u64,
         /// Completion tokens counted by the gateway.
         output_tokens: u64,
+        /// Prompt-cache read tokens subset of input tokens.
+        cache_read_tokens: u64,
+        /// Prompt-cache creation tokens subset of input tokens.
+        cache_creation_tokens: u64,
         /// Optional gateway-computed cost in micro-USD.
         cost_micros: Option<u64>,
         /// Whether any model output was delivered toward the node.
@@ -76,24 +89,28 @@ impl AdoptedMarkTerminal {
         }
     }
 
-    /// `(input_tokens, output_tokens, cost_micros)` for `Completed` marks.
+    /// `(input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_micros)` for `Completed` marks.
     #[must_use]
-    pub const fn usage_fields(&self) -> (Option<i64>, Option<i64>, Option<i64>) {
+    pub const fn usage_fields(&self) -> MarkUsageSqlColumns {
         match self {
             Self::Completed {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
                 cost_micros,
                 ..
             } => (
                 Some((*input_tokens).cast_signed()),
                 Some((*output_tokens).cast_signed()),
+                Some((*cache_read_tokens).cast_signed()),
+                Some((*cache_creation_tokens).cast_signed()),
                 match cost_micros {
                     Some(c) => Some((*c).cast_signed()),
                     None => None,
                 },
             ),
-            _ => (None, None, None),
+            _ => (None, None, None, None, None),
         }
     }
 
@@ -184,8 +201,203 @@ type ExistingGatewayMarkRow = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
+    Option<i64>,
+    Option<i64>,
     Option<String>,
 );
+
+pub(super) fn adopt_gateway_marks_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    attempt_id: Ulid,
+    marks: &[NewAdoptedGatewayMark],
+    now_ms: i64,
+) -> KataResult<GatewayMarkAdoptionSummary> {
+    let execution_bytes: Vec<u8> = tx
+        .query_row(
+            "SELECT execution_id FROM attempts WHERE attempt_id = ?1",
+            [attempt_id.to_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            KataError::Storage(format!(
+                "lookup attempt {attempt_id} for gateway marks: {e}"
+            ))
+        })?
+        .ok_or_else(|| {
+            KataError::Validation(format!(
+                "cannot adopt gateway marks for unknown attempt {attempt_id}"
+            ))
+        })?;
+
+    let mut inserted = 0usize;
+    let mut already_present = 0usize;
+    for mark in marks {
+        if mark.slice_id.trim().is_empty()
+            || mark.model.trim().is_empty()
+            || mark.protocol.trim().is_empty()
+        {
+            return Err(KataError::Validation(
+                "adopted gateway mark requires non-empty slice_id, model, and protocol".to_owned(),
+            ));
+        }
+        let gen_i64 = i64::try_from(mark.gateway_generation).map_err(|_| {
+            KataError::Validation("gateway_generation exceeds i64 range".to_owned())
+        })?;
+        let seq_i64 = i64::try_from(mark.mark_seq)
+            .map_err(|_| KataError::Validation("mark_seq exceeds i64 range".to_owned()))?;
+        let opened_i64 = i64::try_from(mark.opened_at_ms).unwrap_or(i64::MAX);
+        let closed_i64 = mark
+            .closed_at_ms
+            .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+        let kind = mark.terminal.kind_str();
+        let delivered = i64::from(mark.terminal.delivered());
+        let (in_tok, out_tok, cache_read_tok, cache_create_tok, cost_micros) =
+            mark.terminal.usage_fields();
+        let unknown_reason = mark.terminal.unknown_reason();
+
+        let existing: Option<ExistingGatewayMarkRow> = tx
+            .query_row(
+                "SELECT attempt_id, slice_id, terminal_kind, delivered, \
+                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+                        cost_micros, unknown_reason \
+                 FROM adopted_gateway_marks \
+                 WHERE gateway_generation = ?1 AND mark_seq = ?2",
+                params![gen_i64, seq_i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                KataError::Storage(format!(
+                    "query existing gateway mark ({}, {}): {e}",
+                    mark.gateway_generation, mark.mark_seq
+                ))
+            })?;
+
+        if let Some((
+            ex_attempt,
+            ex_slice,
+            ex_kind,
+            ex_delivered,
+            ex_in,
+            ex_out,
+            ex_cache_read,
+            ex_cache_create,
+            ex_cost,
+            ex_reason,
+        )) = existing
+        {
+            if ex_attempt.as_slice() == attempt_id.to_bytes().as_slice()
+                && ex_slice == mark.slice_id
+                && ex_kind == kind
+                && ex_delivered == delivered
+                && ex_in == in_tok
+                && ex_out == out_tok
+                && ex_cache_read == cache_read_tok
+                && ex_cache_create == cache_create_tok
+                && ex_cost == cost_micros
+                && ex_reason.as_deref() == unknown_reason
+            {
+                already_present += 1;
+                continue;
+            }
+            return Err(KataError::Internal(format!(
+                "gateway_mark_conflict: mark ({}, {}) already adopted with different \
+                 attempt or terminal (existing kind={ex_kind}, new kind={kind})",
+                mark.gateway_generation, mark.mark_seq
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO adopted_gateway_marks (
+                execution_id, attempt_id, slice_id, gateway_generation, mark_seq,
+                model, protocol, opened_at_ms, closed_at_ms, terminal_kind, delivered,
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                cost_micros, unknown_reason, adopted_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                execution_bytes.as_slice(),
+                attempt_id.to_bytes().as_slice(),
+                mark.slice_id,
+                gen_i64,
+                seq_i64,
+                mark.model,
+                mark.protocol,
+                opened_i64,
+                closed_i64,
+                kind,
+                delivered,
+                in_tok,
+                out_tok,
+                cache_read_tok,
+                cache_create_tok,
+                cost_micros,
+                unknown_reason,
+                now_ms,
+            ],
+        )
+        .map_err(|e| {
+            KataError::Storage(format!(
+                "insert adopted_gateway_marks ({}, {}): {e}",
+                mark.gateway_generation, mark.mark_seq
+            ))
+        })?;
+        inserted += 1;
+    }
+
+    let (total_attempt_marks, any_delivered, any_unknown, total_in, total_out): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = tx
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(MAX(delivered), 0),
+                    COALESCE(MAX(CASE WHEN terminal_kind = 'unknown' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
+                    COALESCE(SUM(COALESCE(output_tokens, 0)), 0)
+             FROM adopted_gateway_marks
+             WHERE attempt_id = ?1",
+            [attempt_id.to_bytes().as_slice()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|e| {
+            KataError::Storage(format!("summarize gateway marks for {attempt_id}: {e}"))
+        })?;
+
+    Ok(GatewayMarkAdoptionSummary {
+        inserted,
+        already_present,
+        total_attempt_marks: usize::try_from(total_attempt_marks).unwrap_or(0),
+        any_delivered: any_delivered != 0,
+        any_unknown: any_unknown != 0,
+        total_input_tokens: u64::try_from(total_in).unwrap_or(0),
+        total_output_tokens: u64::try_from(total_out).unwrap_or(0),
+    })
+}
 
 impl OperationalDb {
     /// Durably adopt a batch of closed Model Gateway marks for `attempt_id`
@@ -205,182 +417,7 @@ impl OperationalDb {
                 .map_or(0, |d| d.as_millis()),
         )
         .unwrap_or(i64::MAX);
-        self.in_writer_txn(|tx| {
-            let execution_bytes: Vec<u8> = tx
-                .query_row(
-                    "SELECT execution_id FROM attempts WHERE attempt_id = ?1",
-                    [attempt_id.to_bytes().as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| {
-                    KataError::Storage(format!("lookup attempt {attempt_id} for gateway marks: {e}"))
-                })?
-                .ok_or_else(|| {
-                    KataError::Validation(format!(
-                        "cannot adopt gateway marks for unknown attempt {attempt_id}"
-                    ))
-                })?;
-
-            let mut inserted = 0usize;
-            let mut already_present = 0usize;
-            for mark in marks {
-                if mark.slice_id.trim().is_empty()
-                    || mark.model.trim().is_empty()
-                    || mark.protocol.trim().is_empty()
-                {
-                    return Err(KataError::Validation(
-                        "adopted gateway mark requires non-empty slice_id, model, and protocol"
-                            .to_owned(),
-                    ));
-                }
-                let gen_i64 = i64::try_from(mark.gateway_generation).map_err(|_| {
-                    KataError::Validation("gateway_generation exceeds i64 range".to_owned())
-                })?;
-                let seq_i64 = i64::try_from(mark.mark_seq).map_err(|_| {
-                    KataError::Validation("mark_seq exceeds i64 range".to_owned())
-                })?;
-                let opened_i64 = i64::try_from(mark.opened_at_ms).unwrap_or(i64::MAX);
-                let closed_i64 = mark
-                    .closed_at_ms
-                    .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
-                let kind = mark.terminal.kind_str();
-                let delivered = i64::from(mark.terminal.delivered());
-                let (in_tok, out_tok, cost_micros) = mark.terminal.usage_fields();
-                let unknown_reason = mark.terminal.unknown_reason();
-
-                let existing: Option<ExistingGatewayMarkRow> = tx
-                    .query_row(
-                        "SELECT attempt_id, slice_id, terminal_kind, delivered, \
-                                input_tokens, output_tokens, cost_micros, unknown_reason \
-                         FROM adopted_gateway_marks \
-                         WHERE gateway_generation = ?1 AND mark_seq = ?2",
-                        params![gen_i64, seq_i64],
-                        |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                                row.get(7)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| {
-                        KataError::Storage(format!(
-                            "query existing gateway mark ({}, {}): {e}",
-                            mark.gateway_generation, mark.mark_seq
-                        ))
-                    })?;
-
-                if let Some((
-                    ex_attempt,
-                    ex_slice,
-                    ex_kind,
-                    ex_delivered,
-                    ex_in,
-                    ex_out,
-                    ex_cost,
-                    ex_reason,
-                )) = existing
-                {
-                    if ex_attempt.as_slice() == attempt_id.to_bytes().as_slice()
-                        && ex_slice == mark.slice_id
-                        && ex_kind == kind
-                        && ex_delivered == delivered
-                        && ex_in == in_tok
-                        && ex_out == out_tok
-                        && ex_cost == cost_micros
-                        && ex_reason.as_deref() == unknown_reason
-                    {
-                        already_present += 1;
-                        continue;
-                    }
-                    return Err(KataError::Internal(format!(
-                        "gateway_mark_conflict: mark ({}, {}) already adopted with different \
-                         attempt or terminal (existing kind={ex_kind}, new kind={kind})",
-                        mark.gateway_generation, mark.mark_seq
-                    )));
-                }
-
-                tx.execute(
-                    "INSERT INTO adopted_gateway_marks (
-                        execution_id, attempt_id, slice_id, gateway_generation, mark_seq,
-                        model, protocol, opened_at_ms, closed_at_ms, terminal_kind, delivered,
-                        input_tokens, output_tokens, cost_micros, unknown_reason, adopted_at_ms
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                    params![
-                        execution_bytes.as_slice(),
-                        attempt_id.to_bytes().as_slice(),
-                        mark.slice_id,
-                        gen_i64,
-                        seq_i64,
-                        mark.model,
-                        mark.protocol,
-                        opened_i64,
-                        closed_i64,
-                        kind,
-                        delivered,
-                        in_tok,
-                        out_tok,
-                        cost_micros,
-                        unknown_reason,
-                        now_ms,
-                    ],
-                )
-                .map_err(|e| {
-                    KataError::Storage(format!(
-                        "insert adopted_gateway_marks ({}, {}): {e}",
-                        mark.gateway_generation, mark.mark_seq
-                    ))
-                })?;
-                inserted += 1;
-            }
-
-            let (total_attempt_marks, any_delivered, any_unknown, total_in, total_out): (
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-            ) = tx
-                .query_row(
-                    "SELECT COUNT(*),
-                            COALESCE(MAX(delivered), 0),
-                            COALESCE(MAX(CASE WHEN terminal_kind = 'unknown' THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
-                            COALESCE(SUM(COALESCE(output_tokens, 0)), 0)
-                     FROM adopted_gateway_marks
-                     WHERE attempt_id = ?1",
-                    [attempt_id.to_bytes().as_slice()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
-                )
-                .map_err(|e| {
-                    KataError::Storage(format!("summarize gateway marks for {attempt_id}: {e}"))
-                })?;
-
-            Ok(GatewayMarkAdoptionSummary {
-                inserted,
-                already_present,
-                total_attempt_marks: usize::try_from(total_attempt_marks).unwrap_or(0),
-                any_delivered: any_delivered != 0,
-                any_unknown: any_unknown != 0,
-                total_input_tokens: u64::try_from(total_in).unwrap_or(0),
-                total_output_tokens: u64::try_from(total_out).unwrap_or(0),
-            })
-        })
+        self.in_writer_txn(|tx| adopt_gateway_marks_in_tx(tx, attempt_id, marks, now_ms))
     }
 
     /// List every adopted Model Gateway mark recorded for `attempt_id`, ordered by `seq`.
@@ -393,7 +430,8 @@ impl OperationalDb {
                 .prepare(
                     "SELECT seq, execution_id, attempt_id, slice_id, gateway_generation, mark_seq,
                             model, protocol, opened_at_ms, closed_at_ms, terminal_kind, delivered,
-                            input_tokens, output_tokens, cost_micros, unknown_reason, adopted_at_ms
+                            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                            cost_micros, unknown_reason, adopted_at_ms
                      FROM adopted_gateway_marks
                      WHERE attempt_id = ?1
                      ORDER BY seq ASC",
@@ -436,14 +474,18 @@ fn decode_gateway_mark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdoptedG
     let delivered = row.get::<_, i64>(11)? != 0;
     let input_tokens: Option<i64> = row.get(12)?;
     let output_tokens: Option<i64> = row.get(13)?;
-    let cost_micros: Option<i64> = row.get(14)?;
-    let unknown_reason: Option<String> = row.get(15)?;
-    let adopted_at_ms = u64::try_from(row.get::<_, i64>(16)?).unwrap_or(0);
+    let cache_read_tokens: Option<i64> = row.get(14)?;
+    let cache_creation_tokens: Option<i64> = row.get(15)?;
+    let cost_micros: Option<i64> = row.get(16)?;
+    let unknown_reason: Option<String> = row.get(17)?;
+    let adopted_at_ms = u64::try_from(row.get::<_, i64>(18)?).unwrap_or(0);
 
     let terminal = match terminal_kind.as_str() {
         "completed" => AdoptedMarkTerminal::Completed {
             input_tokens: u64::try_from(input_tokens.unwrap_or(0)).unwrap_or(0),
             output_tokens: u64::try_from(output_tokens.unwrap_or(0)).unwrap_or(0),
+            cache_read_tokens: u64::try_from(cache_read_tokens.unwrap_or(0)).unwrap_or(0),
+            cache_creation_tokens: u64::try_from(cache_creation_tokens.unwrap_or(0)).unwrap_or(0),
             cost_micros: cost_micros.map(|v| u64::try_from(v).unwrap_or(0)),
             delivered,
         },

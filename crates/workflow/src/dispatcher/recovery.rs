@@ -300,12 +300,16 @@ impl Dispatcher {
                 ))
             })?;
         let worker = self.select_capsule_worker_for(frame.isolation)?;
-        self.execution_lifecycle().db().dispatch_claimed_attempt(
-            attempt_id,
-            worker.as_str(),
-            Ulid::new(),
-            &crate::authorization::capsule_dispatch_command(&frame, worker.as_str())?,
-        )?;
+        let worker_incarnation = self.supervisor.worker_incarnation(worker.as_str());
+        self.execution_lifecycle()
+            .db()
+            .dispatch_claimed_attempt_with_incarnation(
+                attempt_id,
+                worker.as_str(),
+                worker_incarnation,
+                Ulid::new(),
+                &crate::authorization::capsule_dispatch_command(&frame, worker.as_str())?,
+            )?;
         Ok(())
     }
 

@@ -212,6 +212,7 @@ fn approve(gate: &Gate, worker: &str) -> kata_types::error::KataResult<CapsuleAp
     let choose = || {
         Ok(ApprovedDispatch {
             worker_id: worker.to_owned(),
+            worker_incarnation: 0,
             command_id: Ulid::new(),
             command: command(),
         })
@@ -444,6 +445,7 @@ fn a_decision_naming_another_capsule_is_refused() {
     let choose = || {
         Ok(ApprovedDispatch {
             worker_id: "w-1".to_owned(),
+            worker_incarnation: 0,
             command_id: Ulid::new(),
             command: command(),
         })

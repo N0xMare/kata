@@ -53,13 +53,16 @@ pub use ledger::{
 pub use operational::{
     AdoptedGatewayMarkRecord, AdoptedMarkTerminal, ArtifactDeclaration, ArtifactKind, ArtifactRow,
     AttemptClaimSpec, CapsuleDeclaration, CapsuleRow, CasRootOwner, CasRootSpec, ClaimOutcome,
-    CommandSpec, EnvironmentDeclaration, EnvironmentRow, EventAcceptance, ExecutionLifecycleView,
-    FireOutcome, GatewayMarkAdoptionSummary, InstallOutcome, InvocationKind, InvocationRecord,
+    CommandSpec, ControlPlaneMeta, EnvironmentDeclaration, EnvironmentRow, EscrowSliceOutcome,
+    EscrowSliceRequest, EventAcceptance, ExecutionLifecycleView, FireOutcome,
+    GatewayBudgetScopeRow, GatewayMarkAdoptionSummary, GatewayScopeSpec, GatewaySliceCloseCommit,
+    GatewaySliceRow, GatewaySliceStatus, InstallOutcome, InvocationKind, InvocationRecord,
     InvocationView, LifecycleRow, LifecycleState, MissedFirePolicy, NewAdoptedGatewayMark,
     OPERATIONAL_INDEXES, OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS, OPERATIONAL_TABLES,
-    OperationalDb, ProgramRecord, ProgramView, RebindOutcome, RefusedFireOutcome,
-    ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow, StoredCasRoot,
-    SubmitOutcome, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY, refuse_newer_operational_schema,
+    OperationalDb, ProgramRecord, ProgramView, RebindOutcome, RefillEscrowOutcome,
+    RefusedFireOutcome, ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow,
+    StoredCasRoot, SubmitOutcome, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+    refuse_newer_operational_schema,
 };
 pub use sqlite_immutable::inspect_optional_immutable_sqlite;
 pub use telemetry::{

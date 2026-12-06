@@ -441,6 +441,12 @@ pub use workspace_effect::{
 };
 
 impl Dispatcher {
+    /// Current node incarnation registered for `worker_id` (`0` for non-incarnated tests).
+    #[must_use]
+    pub(crate) fn worker_incarnation(&self, worker_id: &str) -> u64 {
+        self.supervisor.worker_incarnation(worker_id)
+    }
+
     /// Record an authenticated worker membrane before registry admission.
     pub fn enroll_worker_membrane(
         &self,

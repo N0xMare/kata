@@ -429,11 +429,20 @@ impl Dispatcher {
             return;
         };
         let worker = smol_str::SmolStr::new(worker);
+        let worker_incarnation = self
+            .attempt_durable_placement(attempt_id)
+            .ok()
+            .flatten()
+            .map_or(0, |p| p.worker_incarnation);
+        let (control_generation, control_incarnation) = self.supervisor.control_plane_identity();
         let stop = kata_transport::types::WorkerControl::Stop {
             assignment_id: attempt_id,
-            fence: kata_transport::types::AttemptFence::commanding(
+            fence: kata_transport::types::AttemptFence::commanding_with_context(
                 settled.lease_epoch,
                 worker.clone(),
+                worker_incarnation,
+                control_generation,
+                control_incarnation,
             ),
             reason: format!("the main settled this capsule attempt: {cause}"),
         };

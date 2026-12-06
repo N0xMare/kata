@@ -495,6 +495,7 @@ impl Group {
                             verdict: kata_core::operational::ApprovalVerdict::Approve(&|| {
                                 Ok(kata_core::operational::ApprovedDispatch {
                                     worker_id: "w-1".to_owned(),
+                                    worker_incarnation: 0,
                                     command_id: fixed_command(),
                                     command: dispatch_command(),
                                 })
@@ -2734,6 +2735,86 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         scope: "operational/git_view.rs::OperationalDb::record_execution_git_view",
         standing: Standing::NoCell(
             "one `SELECT` of the stored row for the converge-or-refuse, then ONE `INSERT` — the same single-statement kind-1 shape `record_work_tree_head` carries, all-or-nothing at the chokepoint K3/K4 own. Its crash window is NOT inside this writer but between it and the member publication that precedes it: `after_git_view_published_before_recorded`, claimed in `ELSEWHERE` with `cas_root_liveness` K17 as its home, which drives the armed child through `publish_execution_git_view` and proves the residue (members + manifest + owner root durable, no view row) and the readmission re-pack convergence. The divergent half — a second record under one execution refusing `git_view_divergent` — is proved in `execution_git_view.rs::an_identical_restate_converges_and_a_divergent_one_is_refused_by_name`",
+        ),
+    },
+    // -- ADR 0003 §4 control-plane meta & lapsed node incarnations ------------
+    WriterTxn {
+        scope: "operational/control_meta.rs::OperationalDb::advance_control_incarnation_on_boot",
+        standing: Standing::NoCell(
+            "single-row singleton upsert/update on `control_plane_meta(id = 1)` at boot; no companion write a crash can split",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/control_meta.rs::OperationalDb::mint_restored_control_generation",
+        standing: Standing::NoCell(
+            "single-row singleton upsert on `control_plane_meta(id = 1)` during offline `kata-control restore`; all-or-nothing at commit",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/control_meta.rs::OperationalDb::clear_restored_hold_marker",
+        standing: Standing::NoCell(
+            "single-statement UPDATE clearing `control_plane_meta.restored_at_ms` after hold `W` elapses; crash before commit safely re-applies the hold on next boot",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/control_meta.rs::OperationalDb::mark_node_incarnation_lapsed",
+        standing: Standing::NoCell(
+            "single-statement idempotent `INSERT ... ON CONFLICT DO NOTHING` into `node_lapsed_incarnations`; no companion write",
+        ),
+    },
+    // -- ADR 0003 §5 Model Gateway slices & bounded-scope escrow ledger -------
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::escrow_gateway_slice",
+        standing: Standing::NoCell(
+            "atomic escrow transaction: upserts `gateway_budget_scopes`, debits `tokens_escrowed`/`cost_escrowed_micros`, inserts `gateway_slices(status='pending_grant')` and `gateway_slice_scopes`. SQLite commit atomicity ensures either all rows commit together or none do; if the process crashes after commit before `POST /control/v1/slices`, `pending_grant` is swept via `begin_gateway_slice_revoke` / `abort_pending_gateway_slice`",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::confirm_gateway_slice_open",
+        standing: Standing::NoCell(
+            "single-statement UPDATE moving `gateway_slices.status` from `pending_grant` to `open` with `gateway_generation`; crash before commit leaves `pending_grant` which `begin_gateway_slice_revoke` revokes safely",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::abort_pending_gateway_slice",
+        standing: Standing::NoCell(
+            "atomic release of `pending_grant` escrow and status transition to `closed`; crash before commit leaves `pending_grant` which is revoked/reconciled safely",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::escrow_gateway_slice_refill",
+        standing: Standing::NoCell(
+            "atomic refill debit across `gateway_budget_scopes` and `gateway_slices.grant_*`; all-or-nothing under SQLite commit, and any over-escrowed chunk is returned on `complete_gateway_slice_close`",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::begin_gateway_slice_revoke",
+        standing: Standing::NoCell(
+            "single-statement idempotent transition `pending_grant|open -> revoking`; crash before commit retries on next settlement/sweep",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::complete_gateway_slice_close",
+        standing: Standing::NoCell(
+            "atomic close adopting `adopted_gateway_marks` (idempotent by `(gateway_generation, mark_seq)`), reconciling `gateway_budget_scopes` escrowed/spent/frozen, and marking `gateway_slices.status = 'closed'`; crash before commit leaves `revoking`/`unclosed` so `SliceRevoke` resends idempotently",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::mark_gateway_slice_unclosed",
+        standing: Standing::NoCell(
+            "atomic transition to `unclosed` plus freezing enclosing `gateway_budget_scopes`; crash before commit leaves `revoking` which re-enters the same path",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::mark_gateway_slice_lost",
+        standing: Standing::NoCell(
+            "atomic transition to `lost` plus permanently freezing enclosing `gateway_budget_scopes`; crash before commit retries `SliceRevoke` which answers `AttemptFenced` idempotently",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::freeze_gateway_scopes_for_slice",
+        standing: Standing::NoCell(
+            "single-statement idempotent freeze of `gateway_budget_scopes` for a slice; no companion write",
         ),
     },
 ];

@@ -23,7 +23,7 @@ use kata_types::sandbox::SharedFilesystemPresumption;
 /// what [`AttemptFence::protocol_version`]'s `#[serde(default)]` produces for a
 /// frame that carries no fence, and the ingress fence refuses it by
 /// name rather than letting it decode into an unfenced transition.
-pub const ATTEMPT_PROTOCOL_VERSION: u16 = 1;
+pub const ATTEMPT_PROTOCOL_VERSION: u16 = 2;
 
 /// WHO, and under WHICH generation of the attempt.
 ///
@@ -97,41 +97,59 @@ pub struct AttemptFence {
     /// [`CapsuleAssignment::placed_on`].
     #[serde(default)]
     pub worker_id: SmolStr,
+    /// The node incarnation this attempt was placed on (`attempts.worker_incarnation`),
+    /// echoed from [`CapsuleAssignment::worker_incarnation`] (ADR 0003 §4).
+    #[serde(default)]
+    pub node_incarnation: u64,
+    /// Control-plane generation that issued this attempt / command (ADR 0003 §4).
+    #[serde(default)]
+    pub control_generation: u64,
+    /// Control-plane incarnation that issued this attempt / command (ADR 0003 §4).
+    #[serde(default)]
+    pub control_incarnation: u64,
 }
 
 impl AttemptFence {
-    /// ECHO the generation and placement the main stamped on a
+    /// ECHO the generation, placement, and incarnations the main stamped on a
     /// [`CapsuleAssignment`], copied, never minted. A worker that could choose its own
-    /// epoch could not be fenced by one. The one spelling every capsule frame a worker
-    /// sends carries — its start checkpoint, its completion, and every refusal.
+    /// epoch or incarnation could not be fenced by one.
     #[must_use]
     pub fn echoing_capsule(capsule: &CapsuleAssignment) -> Self {
         Self {
             protocol_version: ATTEMPT_PROTOCOL_VERSION,
             lease_epoch: capsule.lease_epoch,
             worker_id: capsule.placed_on.clone(),
+            node_incarnation: capsule.worker_incarnation,
+            control_generation: capsule.control_generation,
+            control_incarnation: capsule.control_incarnation,
         }
     }
 
-    /// Build the fence the MAIN mints to command a worker.
-    ///
-    /// The sibling above says "the worker never mints these coordinates", and
-    /// that stays true in its own direction. The main is a different case: it is
-    /// the ALLOCATOR of `attempts.lease_epoch` (bumped inside the dispatch
-    /// transaction), so it does not echo a fence — it states the generation it
-    /// has decided to act on, read from the durable row at that instant. That is
-    /// deliberately NOT "whatever epoch some frame I am holding happens to say":
-    /// the worker obeys a command only at the epoch its dispatch was fenced at,
-    /// and the row is where that epoch is recorded.
-    ///
-    /// Two constructors rather than one, so the two mint sites keep their two
-    /// separate justifications where a reader will meet them.
+    /// Build the fence the MAIN mints to command a worker (defaulting incarnation
+    /// and control-plane coordinates to `0` for legacy in-process test paths).
     #[must_use]
     pub fn commanding(lease_epoch: i64, worker_id: SmolStr) -> Self {
+        Self::commanding_with_context(lease_epoch, worker_id, 0, 0, 0)
+    }
+
+    /// Build the full v2 fence the MAIN mints to command a remote node, carrying
+    /// the placed `node_incarnation` and the live `(control_generation, control_incarnation)`
+    /// so the worker refuses stale control planes (`ControlRefusal::StaleControlPlane`).
+    #[must_use]
+    pub fn commanding_with_context(
+        lease_epoch: i64,
+        worker_id: SmolStr,
+        node_incarnation: u64,
+        control_generation: u64,
+        control_incarnation: u64,
+    ) -> Self {
         Self {
             protocol_version: ATTEMPT_PROTOCOL_VERSION,
             lease_epoch,
             worker_id,
+            node_incarnation,
+            control_generation,
+            control_incarnation,
         }
     }
 }
@@ -300,6 +318,16 @@ pub struct CapsuleAssignment {
     /// the exact same zero-fallback isolation requirement as initial submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<kata_types::sandbox::IsolationClass>,
+    /// The node incarnation this dispatch was placed on (`attempts.worker_incarnation`),
+    /// stamped at the physical send boundary (`0` for non-incarnated test transports).
+    #[serde(default)]
+    pub worker_incarnation: u64,
+    /// The control-plane generation that issued this dispatch (`0` when unset in unit tests).
+    #[serde(default)]
+    pub control_generation: u64,
+    /// The control-plane incarnation that issued this dispatch (`0` when unset in unit tests).
+    #[serde(default)]
+    pub control_incarnation: u64,
 }
 
 impl CapsuleAssignment {
@@ -341,6 +369,10 @@ impl CapsuleAssignment {
             trace: _,
             // An authored enum (`oci` | `microvm`), never a path.
             isolation: _,
+            // Numeric incarnation/generation fencing coordinates, never paths.
+            worker_incarnation: _,
+            control_generation: _,
+            control_incarnation: _,
         } = self;
         Vec::new()
     }
@@ -1007,6 +1039,9 @@ mod conformance {
             protocol_version: u16::arbitrary(u)?,
             lease_epoch: i64::arbitrary(u)?,
             worker_id: smol(u)?,
+            node_incarnation: u64::arbitrary(u)?,
+            control_generation: u64::arbitrary(u)?,
+            control_incarnation: u64::arbitrary(u)?,
         })
     }
 

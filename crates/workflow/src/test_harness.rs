@@ -381,6 +381,9 @@ pub fn seed_claimed_capsule_attempt_at(
             progress_visibility: kata_types::workflow::ProgressVisibility::Off,
             trace: kata_transport::types::TraceContext::default(),
             isolation: None,
+            worker_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
         },
     ));
     let assignment_json = serde_json::to_vec(&frame).expect("the at-rest frame");
