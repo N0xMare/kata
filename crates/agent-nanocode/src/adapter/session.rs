@@ -687,7 +687,7 @@ impl NanocodeSession {
         let Some(model_str) = prompt.model_hint.as_deref() else {
             return refused(MODEL_UNDECLARED);
         };
-        let (mut client, model) = match build_openai_client(
+        let (mut client, model, supports_http_layer) = match build_openai_client(
             auth,
             gateway.as_ref(),
             prompt.provider.as_ref(),
@@ -711,11 +711,13 @@ impl NanocodeSession {
                 ),
             );
         }
-        let client = match client
-            .http_layer(ResponsesHttpLayer {
+        if supports_http_layer {
+            client = client.http_layer(ResponsesHttpLayer {
                 wire: Arc::clone(&self.wire),
                 gateway,
-            })
+            });
+        }
+        let client = match client
             .layer(ResponsesWireLayer {
                 gate: Arc::clone(&self.gate),
                 wire: Arc::clone(&self.wire),
@@ -1736,12 +1738,13 @@ async fn build_openai_client(
     (
         nanocode_backend_codex::client::OpenAiBuilder,
         nanocode_backend_codex::Model,
+        bool,
     ),
     String,
 > {
     use nanocode_backend_codex::Model;
     use nanocode_backend_codex::client::transport::{ChatGateway, ResponsesGateway};
-    use nanocode_backend_codex::client::{OpenAi, OpenAiAuth};
+    use nanocode_backend_codex::client::{OpenAi, OpenAiAuth, OpenAiAuthMode};
     use nanocode_backend_codex::transport::{ResponsesHistory, ResponsesTransport};
 
     if let Some(gw) = gateway {
@@ -1752,15 +1755,27 @@ async fn build_openai_client(
             .api_base_url(format!("{}/v1", gw.base_url.trim_end_matches('/')))
             .transport(ResponsesTransport::Https)
             .websocket_warmup(false);
-        return Ok((client, model));
+        return Ok((client, model, true));
     }
 
+    let is_chatgpt_auth = auth.mode() == OpenAiAuthMode::ChatGpt;
     let Some(provider) = provider else {
         let model = model_str
             .parse::<Model>()
             .map_err(|error| format!("harness_build_failed: {error}"))?;
         let client = configure(OpenAi::builder(auth), endpoint).websocket_warmup(false);
-        return Ok((client, model));
+        // `OpenAiBuilder::http_layer` forces `ResponsesTransport::Https` and
+        // rejects `ChatGpt` (`store: false` + incremental history) and
+        // WebSocket endpoints; only attach it on native HTTPS Responses paths.
+        #[cfg(feature = "test-support")]
+        let supports_http_layer = !is_chatgpt_auth
+            && endpoint
+                .test
+                .as_ref()
+                .is_some_and(|test| test.websocket_url.is_none());
+        #[cfg(not(feature = "test-support"))]
+        let supports_http_layer = false;
+        return Ok((client, model, supports_http_layer));
     };
 
     let test_url = test_endpoint_url(endpoint);
@@ -1785,7 +1800,7 @@ async fn build_openai_client(
                 if let Some(url) = effective_url {
                     client = client.api_base_url(url.trim_end_matches('/'));
                 }
-                Ok((client, model))
+                Ok((client, model, false))
             } else {
                 let (model, prefix) = split_prefixed_gateway_model(model_str)?;
                 let mut gw = ResponsesGateway::openrouter();
@@ -1802,7 +1817,7 @@ async fn build_openai_client(
                 if let Some(prefix) = prefix {
                     client = client.model_id_prefix(prefix);
                 }
-                Ok((client, model))
+                Ok((client, model, !is_chatgpt_auth))
             }
         }
         AgentProviderConfig::Vercel { base_url } => {
@@ -1815,7 +1830,7 @@ async fn build_openai_client(
             if let Some(prefix) = prefix {
                 client = client.model_id_prefix(prefix);
             }
-            Ok((client, model))
+            Ok((client, model, !is_chatgpt_auth))
         }
         AgentProviderConfig::Cloudflare {
             account_id,
@@ -1836,7 +1851,7 @@ async fn build_openai_client(
                 if let Some(url) = effective_url {
                     client = client.api_base_url(url.trim_end_matches('/'));
                 }
-                Ok((client, model))
+                Ok((client, model, false))
             } else {
                 let (model, prefix) = split_prefixed_gateway_model(model_str)?;
                 let mut gw = ResponsesGateway::cloudflare(account_id);
@@ -1850,7 +1865,7 @@ async fn build_openai_client(
                 if let Some(prefix) = prefix {
                     client = client.model_id_prefix(prefix);
                 }
-                Ok((client, model))
+                Ok((client, model, !is_chatgpt_auth))
             }
         }
         AgentProviderConfig::CloudflareGateway {
@@ -1879,7 +1894,7 @@ async fn build_openai_client(
             let client = OpenAi::builder(effective_auth)
                 .responses_gateway(gw)
                 .model(model);
-            Ok((client, model))
+            Ok((client, model, !is_chatgpt_auth))
         }
         AgentProviderConfig::OpencodeGo { api, base_url } => {
             let model = model_str
@@ -1895,14 +1910,14 @@ async fn build_openai_client(
                 if let Some(url) = effective_url {
                     client = client.api_base_url(url.trim_end_matches('/'));
                 }
-                Ok((client, model))
+                Ok((client, model, false))
             } else {
                 let mut gw = ResponsesGateway::opencode_go();
                 if let Some(url) = effective_url {
                     gw = gw.base_url(url.trim_end_matches('/'));
                 }
                 let client = OpenAi::builder(auth).responses_gateway(gw).model(model);
-                Ok((client, model))
+                Ok((client, model, !is_chatgpt_auth))
             }
         }
         AgentProviderConfig::CustomEndpoint { base_url } => {
@@ -1916,7 +1931,7 @@ async fn build_openai_client(
                 .history(ResponsesHistory::FullReplay)
                 .websocket_warmup(false)
                 .model(model);
-            Ok((client, model))
+            Ok((client, model, true))
         }
         other => Err(format!(
             "provider_config_invalid: provider `{}` is not valid for `nanocode_openai`",

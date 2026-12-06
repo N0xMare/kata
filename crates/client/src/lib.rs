@@ -11,8 +11,12 @@
 //! let health = client.health().await?;
 //! assert!(health.is_healthy() || health.is_unavailable());
 //!
-//! // Submit and wait
-//! let execution = client.run("self-review").await?;
+//! // Submit a Starlark workflow and wait
+//! let source = r#"
+//! ping = stage(id = "ping", prompt = "echo ok", agent = "shell")
+//! workflow("ping", root = ping)
+//! "#;
+//! let execution = client.run_starlark(source, Some("ping.star")).await?;
 //! let record = execution.wait_for_terminal(Duration::from_secs(60)).await?;
 //! println!("status: {:?}", record.status);
 //! # Ok(())
@@ -22,7 +26,7 @@
 //! ## Surface
 //!
 //! * [`KataClient`] — every REST endpoint kata speaks today
-//!   (`/health`, `/system/status`, `/workflows`, `/executions`,
+//!   (`/health`, `/system/status`, `/executions`,
 //!   `/approvals`, `/agents/run`, `/workers`, `/events`).
 //! * [`Execution`] — typed handle to a submitted workflow. Knows how
 //!   to poll for terminal status and subscribe to filtered SSE.
@@ -40,9 +44,9 @@
 //! contract's spelling won because it is the only VERSIONED one of the three
 //! agent-facing vocabularies (SDK, MCP `tools/list`, `Operation::ALL`), so it
 //! is the only one on which changing a name has a compatibility story. So the
-//! SDK follows it: [`KataClient::run`], [`KataClient::observe`],
+//! SDK follows it: [`KataClient::run_starlark`], [`KataClient::observe`],
 //! [`KataClient::list`], with the argument-shape variants following their stems
-//! (`run_with_params`, `run_starlark`, `list_filtered`).
+//! (`run_starlark_with_params`, `run_source_bundle`, `list_filtered`).
 //!
 //! Two bounds a reader should hold:
 //!

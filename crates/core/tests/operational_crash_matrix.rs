@@ -2812,9 +2812,21 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::reconcile_gateway_generation",
+        standing: Standing::NoCell(
+            "idempotent generation-mismatch sweep marking stale-generation `open`/`revoking`/`unclosed` slices `lost` and freezing enclosing `gateway_budget_scopes`; re-running after a crash before commit observes the same `gateway_generation` and converges identically",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/gateway_slice.rs::OperationalDb::rollback_gateway_slice_refill",
+        standing: Standing::NoCell(
+            "atomic reversal of a locally escrowed refill chunk across `gateway_budget_scopes` and `gateway_slices` after a definite pre-commit gateway refusal (`InvalidRequest`/`InvalidSignature`); crash before commit leaves over-escrowed headroom that `complete_gateway_slice_close` returns on slice close",
+        ),
+    },
+    WriterTxn {
         scope: "operational/gateway_slice.rs::OperationalDb::freeze_gateway_scopes_for_slice",
         standing: Standing::NoCell(
-            "single-statement idempotent freeze of `gateway_budget_scopes` for a slice; no companion write",
+            "atomic freeze marking `gateway_slices.has_unknown_usage = 1` and stamping `gateway_budget_scopes.frozen_reason`; idempotent on retry after crash",
         ),
     },
 ];

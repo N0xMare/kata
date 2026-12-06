@@ -2320,7 +2320,7 @@ pins = "a crash after reading the remote head and before committing the push int
 [[property.cell]]
 package = "kata-workflow"
 binary = "gateway_slice_settlement"
-test = "capsule_settlement_closes_gateway_slice_and_adopts_marks_durably"
+test = "unreported_zero_delivered_marks_proves_not_performed_and_adopts_before_commit"
 kind = "host-free"
 layer = "L1"
 pins = "when a capsule attempt settles, Dispatcher closes its gateway slice via GatewaySliceSettler and durably commits the gateway-recorded marks into adopted_gateway_marks (verified via second read-only SQLite handle)"

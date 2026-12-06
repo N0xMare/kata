@@ -1688,10 +1688,10 @@ fn program_hash_is_stable_at_schema_11() {
     let program = build_program(PROGRAM_HASH_GOLDEN_FIXTURE);
     assert_eq!(
         program.program_hash.to_string(),
-        "8eeb48ee54930bbe273e30f18eda4b1dcd5be9c1b686ffc76016f060cb075a51",
-        "program_hash rotated unexpectedly — after the deliberate schema-11 re-baseline, only an \
-         intended IR/schema change may rotate this pin; recheck that no field was added and no \
-         placement brand leaked into the hash material"
+        "7585ada9b80d482cbed24d99a194b2c0599593815b2f8e5b1a7bb83812e989f0",
+        "program_hash rotated unexpectedly — after the deliberate schema-11 / v0.0.2 re-baseline, \
+         only an intended IR/schema/version change may rotate this pin; recheck that no field was \
+         added and no placement brand leaked into the hash material"
     );
 }
 

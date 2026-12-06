@@ -342,8 +342,17 @@ mod tests {
     #[test]
     fn operate_routes_classify_as_operate() {
         assert_eq!(
-            required_scope(&Method::GET, Some("/api/v1/workflows"), "/api/v1/workflows"),
+            required_scope(
+                &Method::GET,
+                Some("/api/v1/executions"),
+                "/api/v1/executions"
+            ),
             ApiScope::Operate
+        );
+        // Removed server-side workflow discovery route fails closed to Admin.
+        assert_eq!(
+            required_scope(&Method::GET, Some("/api/v1/workflows"), "/api/v1/workflows"),
+            ApiScope::Admin
         );
         assert_eq!(
             required_scope(
