@@ -76,12 +76,12 @@ fn router_for(state: AppState) -> Router {
         .into_router()
 }
 
-/// Submit an inline-Starlark workflow. Asserts 202 + returns the id.
+/// Submit an inline-Starlark workflow as a canonical `SourceBundle`. Asserts 202 + returns the id.
 async fn submit_starlark(router: &Router, starlark: &str) -> String {
     let (status, json) = post_json(
         router,
         "/api/v1/executions",
-        json!({ "workflow_starlark": starlark }),
+        json!({ "source_bundle": common::source_bundle_for_starlark(starlark) }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "submit response: {json}");
@@ -103,135 +103,6 @@ async fn wait_for_status(router: &Router, id: &str, target: &str) -> serde_json:
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("execution {id} did not reach status {target:?} within 30s");
-}
-
-// ---------------------------------------------------------------------------
-// GET /workflows — list_workflows
-// ---------------------------------------------------------------------------
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn list_workflows_empty_when_library_has_no_entries() {
-    let router = router_for(boot_state_with_worker());
-    let (status, json) = get_json(&router, "/api/v1/workflows").await;
-    assert_eq!(status, StatusCode::OK);
-    let arr = json.as_array().expect("workflows is a JSON array");
-    assert!(arr.is_empty(), "expected no entries, got: {json}");
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn list_workflows_populated_exposes_entry_fields() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("alpha.star"),
-        "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"alpha\", root = [only])\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("beta.star"),
-        "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"beta\", root = [only])\n",
-    )
-    .unwrap();
-
-    let router = router_for(boot_state_with_library_roots(vec![
-        dir.path().to_path_buf(),
-    ]));
-    let (status, json) = get_json(&router, "/api/v1/workflows").await;
-    assert_eq!(status, StatusCode::OK);
-    let arr = json.as_array().expect("workflows is a JSON array");
-    assert_eq!(arr.len(), 2, "expected two library entries, got: {json}");
-
-    let alpha = arr
-        .iter()
-        .find(|e| e["name"] == "alpha")
-        .unwrap_or_else(|| panic!("alpha entry missing: {json}"));
-    // Entry name is the file stem; format is the discovered file format.
-    assert_eq!(alpha["format"], "starlark");
-    assert_eq!(
-        alpha["root_priority"].as_u64(),
-        Some(0),
-        "single root is highest priority (0): {alpha}"
-    );
-    assert!(
-        alpha["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("alpha.star")),
-        "path must point at the on-disk file: {alpha}"
-    );
-
-    assert!(
-        arr.iter().any(|e| e["name"] == "beta"),
-        "beta entry missing: {json}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// GET /workflows/{name} — get_workflow
-// ---------------------------------------------------------------------------
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn get_workflow_found_returns_stage_summary() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("demo.star"),
-        "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"demo\", root = [only])\n",
-    )
-    .unwrap();
-
-    let router = router_for(boot_state_with_library_roots(vec![
-        dir.path().to_path_buf(),
-    ]));
-    let (status, json) = get_json(&router, "/api/v1/workflows/demo").await;
-    assert_eq!(status, StatusCode::OK, "response: {json}");
-    assert_eq!(json["name"], "demo");
-    assert_eq!(json["stages"], 1);
-    assert_eq!(json["format"], "starlark");
-    let stage_names = json["stage_names"]
-        .as_array()
-        .expect("stage_names is an array");
-    assert!(
-        stage_names.iter().any(|s| s == "only"),
-        "stage_names must include 'only': {json}"
-    );
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn get_workflow_unknown_returns_404() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        dir.path().join("demo.star"),
-        "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"demo\", root = [only])\n",
-    )
-    .unwrap();
-
-    let router = router_for(boot_state_with_library_roots(vec![
-        dir.path().to_path_buf(),
-    ]));
-    let (status, json) = get_json(&router, "/api/v1/workflows/does-not-exist").await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "response: {json}");
-    assert!(
-        json["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("not found")),
-        "expected not-found marker: {json}"
-    );
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn get_workflow_without_executor_returns_503() {
-    let router = router_for(degraded_state());
-    let (status, json) = get_json(&router, "/api/v1/workflows/anything").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "response: {json}");
-    assert!(
-        json["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("library not configured")),
-        "expected degraded-node marker: {json}"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -368,45 +239,6 @@ async fn list_executions_status_filter() {
             .as_array()
             .is_some_and(|v| v.iter().any(|t| t == "completed")),
         "400 body lists valid status tags: {bad}"
-    );
-}
-
-/// `?limit=` paginates the workflow-library listing, and `?status=` is rejected
-/// (library entries have no lifecycle status).
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn list_workflows_paginates_and_rejects_status() {
-    let dir = tempfile::TempDir::new().unwrap();
-    for name in ["alpha", "beta", "gamma"] {
-        std::fs::write(
-            dir.path().join(format!("{name}.star")),
-            format!(
-                "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"{name}\", root = [only])\n"
-            ),
-        )
-        .unwrap();
-    }
-    let router = router_for(boot_state_with_library_roots(vec![
-        dir.path().to_path_buf(),
-    ]));
-
-    let (status, full) = get_json(&router, "/api/v1/workflows").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(full.as_array().unwrap().len(), 3, "sanity: three entries");
-
-    let (status, page) = get_json(&router, "/api/v1/workflows?limit=2").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        page.as_array().unwrap().len(),
-        2,
-        "?limit=2 must bound the workflow page: {page}"
-    );
-
-    let (status, rejected) = get_json(&router, "/api/v1/workflows?status=completed").await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "?status= on the library is refused: {rejected}"
     );
 }
 
@@ -672,3 +504,5 @@ async fn append_external_input_without_executor_returns_503() {
         "expected degraded-node marker: {json}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

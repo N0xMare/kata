@@ -154,7 +154,7 @@ async fn submit_rest(router: &Router, params: &serde_json::Map<String, Value>) -
     let (status, body) = post_json(
         router,
         "/api/v1/executions",
-        json!({ "workflow_ref": PACK_NAME, "params": params }),
+        json!({ "source_bundle": source_bundle_for_starlark_named("params-conformance.star", PACK), "params": params }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "REST submit: {body}");
@@ -169,7 +169,7 @@ async fn submit_op(
     let value = invoke_operation(
         executor,
         Operation::Run,
-        json!({ "workflow": PACK_NAME, "params": params }),
+        json!({ "source_bundle": source_bundle_for_starlark_named("params-conformance.star", PACK), "params": params }),
     )
     .await
     .expect("op submit");
@@ -186,8 +186,11 @@ fn submit_direct(
     params: serde_json::Map<String, Value>,
 ) -> String {
     let program = executor
-        .compile_ref_execution_program(PACK_NAME)
-        .expect("compile ref");
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
+        .expect("compile bundle");
     executor
         .submit_execution_program_with_inputs(
             program,
@@ -227,8 +230,11 @@ fn install_schedule(
 ) -> kata_types::KataResult<InstallOutcome> {
     let program = rig
         .executor
-        .compile_ref_execution_program(PACK_NAME)
-        .expect("compile ref");
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
+        .expect("compile bundle");
     schedule_face(rig).install(&schedule_spec(id, params), &program, 0)
 }
 
@@ -320,11 +326,12 @@ async fn param_refusal_code_is_identical_across_faces() {
         .cloned()
         .unwrap();
 
+    let bundle = source_bundle_for_starlark_named("params-conformance.star", PACK);
     // REST → 400, body carries the code.
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": PACK_NAME, "params": &bad }),
+        json!({ "source_bundle": &bundle, "params": &bad }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "REST bad param: {body}");
@@ -338,7 +345,7 @@ async fn param_refusal_code_is_identical_across_faces() {
     let op_err = invoke_operation(
         &rig.executor,
         Operation::Run,
-        json!({ "workflow": PACK_NAME, "params": &bad }),
+        json!({ "source_bundle": &bundle, "params": &bad }),
     )
     .await
     .expect_err("op bad param is refused");
@@ -350,7 +357,10 @@ async fn param_refusal_code_is_identical_across_faces() {
     // Direct → typed InvalidParams carrying exactly the code.
     let program = rig
         .executor
-        .compile_ref_execution_program(PACK_NAME)
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
         .unwrap();
     let direct_err = rig
         .executor
@@ -382,7 +392,10 @@ async fn missing_required_and_secret_are_refused() {
     // secret and omitting a non-secret required param.)
     let program = rig
         .executor
-        .compile_ref_execution_program(PACK_NAME)
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
         .unwrap();
     let only_secret = json!({ "api_token": "X" }).as_object().cloned().unwrap();
     let err = rig
@@ -403,7 +416,10 @@ async fn missing_required_and_secret_are_refused() {
     // target present but the secret api_token missing → secret_required.
     let program = rig
         .executor
-        .compile_ref_execution_program(PACK_NAME)
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
         .unwrap();
     let only_target = json!({ "target": "main" }).as_object().cloned().unwrap();
     let err = rig
@@ -486,11 +502,12 @@ async fn secret_refusal_never_echoes_the_value_on_any_face() {
         .cloned()
         .unwrap();
 
+    let bundle = source_bundle_for_starlark_named("params-conformance.star", PACK);
     // REST: 400, code present, value absent.
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": PACK_NAME, "params": &bad }),
+        json!({ "source_bundle": &bundle, "params": &bad }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -505,7 +522,7 @@ async fn secret_refusal_never_echoes_the_value_on_any_face() {
     let op_err = invoke_operation(
         &rig.executor,
         Operation::Run,
-        json!({ "workflow": PACK_NAME, "params": &bad }),
+        json!({ "source_bundle": &bundle, "params": &bad }),
     )
     .await
     .expect_err("op refusal");
@@ -518,7 +535,10 @@ async fn secret_refusal_never_echoes_the_value_on_any_face() {
     // Direct: typed InvalidParams, value absent from the rendered error.
     let program = rig
         .executor
-        .compile_ref_execution_program(PACK_NAME)
+        .compile_source_bundle(&source_bundle_for_starlark_named(
+            "params-conformance.star",
+            PACK,
+        ))
         .unwrap();
     let direct_err = rig
         .executor
@@ -799,7 +819,10 @@ async fn submit_child_through_a_parent(rig: &Rig) -> String {
         .collect();
     let parent = rig
         .executor
-        .compile_ref_execution_program("child-provenance-parent")
+        .compile_source_bundle(&source_bundle_from_roots(
+            &[rig.dir.path().to_path_buf()],
+            "child-provenance-parent",
+        ))
         .expect("parent compiles");
     let parent_id = rig
         .executor
@@ -1014,10 +1037,13 @@ fn render_stack(
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn admitted_params_render_into_the_dispatched_prompt() {
-    let (_dir, stack) = render_stack(None);
+    let (dir, stack) = render_stack(None);
     let program = stack
         .executor
-        .compile_ref_execution_program(RENDER_PACK_NAME)
+        .compile_source_bundle(&source_bundle_from_roots(
+            &[dir.path().to_path_buf()],
+            RENDER_PACK_NAME,
+        ))
         .expect("the render pack compiles");
     let id = stack
         .executor
@@ -1056,10 +1082,13 @@ async fn admitted_params_render_into_the_dispatched_prompt() {
 #[tokio::test]
 async fn a_resumed_execution_renders_its_admitted_params() {
     let face = ExecutionLifecycleFace::in_memory().expect("in-memory lifecycle face");
-    let (_dir, stack) = render_stack(Some(face.clone()));
+    let (dir, stack) = render_stack(Some(face.clone()));
     let program = stack
         .executor
-        .compile_ref_execution_program(RENDER_PACK_NAME)
+        .compile_source_bundle(&source_bundle_from_roots(
+            &[dir.path().to_path_buf()],
+            RENDER_PACK_NAME,
+        ))
         .expect("the render pack compiles");
     let rows = kata_types::params::resolve_and_validate_params(&program.params, &render_params())
         .expect("the params resolve");
@@ -1088,3 +1117,5 @@ async fn a_resumed_execution_renders_its_admitted_params() {
         "{record:?}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

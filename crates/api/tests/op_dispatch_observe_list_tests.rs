@@ -902,3 +902,5 @@ async fn an_isolated_run_reports_its_parked_candidate_and_changed_files() {
     assert_eq!(refused.parked_ref, observed.parked_ref);
     assert_eq!(refused.candidate_commit, observed.candidate_commit);
 }
+
+kata_eval_child::eval_child_entry!();

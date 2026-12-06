@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 use kata_api::executor::WorkflowExecutor;
 use kata_program::execution_program::compile_starlark_execution_program;
-use kata_program::library::WorkflowLibrary;
 use kata_test_utils::MockResponse;
 use kata_test_utils::git::{hermetic_git_in, init_git_repo_at, run_git};
 use kata_transport::heartbeat::HeartbeatMonitor;
@@ -365,15 +364,11 @@ fn boot_node_for(dir: &Path, pack: Pack) -> (OciNodeRig, Arc<WorkflowExecutor>) 
         kata_vcs::GhCliForge::with_program(dir.join("bin/gh"), dir.join("repo")),
     );
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        .with_cache_store(Arc::clone(&rig.store))
-        .with_workspace_provider(jj_provider(&dir.join("repo")))
-        .with_forge(Some(forge)),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            .with_cache_store(Arc::clone(&rig.store))
+            .with_workspace_provider(jj_provider(&dir.join("repo")))
+            .with_forge(Some(forge)),
     );
     let delivery = kata_workflow::delivery_service::DeliveryService::new(
         Arc::clone(executor.execution_lifecycle().db()),

@@ -49,7 +49,6 @@ use kata_node_session::{
     AdmittedNode, ControlSessionConfig, GatewaySliceGrant, GatewaySliceMinter, JoinToken,
     NodeRegistry, RemoteNodeSessionServer,
 };
-use kata_program::library::WorkflowLibrary;
 use kata_transport::WorkerTransport;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::supervisor::WorkerPoolSupervisor;
@@ -1408,11 +1407,18 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         })
     };
 
-    let library = Arc::new(WorkflowLibrary::default_roots());
-    let mut executor_builder = WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor, library)
+    let deployment_facts = DeploymentFacts::from_config(
+        &cfg,
+        kata_types::node_profile::installed_node_environment_programs(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut executor_builder = WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor)
         .with_execution_lifecycle(execution_lifecycle)
         .with_cache_store(stage_cache)
         .with_memory_store(Arc::clone(&memory_store))
+        .with_deployment_facts(deployment_facts.clone())
+        .with_eval_child_program(EvalChildProgram::this_executable())
         .with_work_tree_input_bounds(kata_types::tree_artifact::WorkTreeInputBounds {
             max_bytes: cfg.node.work_tree_max_bytes,
             max_entries: cfg.node.work_tree_max_entries,
@@ -1453,12 +1459,6 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     startup_guard
         .release(&dispatcher)
         .context("release startup recovery fence")?;
-
-    let deployment_facts = DeploymentFacts::from_config(
-        &cfg,
-        kata_types::node_profile::installed_node_environment_programs(),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let state = AppState::with_executor(health, workflow_executor)
         .with_memory_store(memory_store)

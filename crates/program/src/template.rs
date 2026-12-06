@@ -330,6 +330,32 @@ pub fn refuse_rendered_over_bound(stage_name: &str, rendered: &str, shell: bool)
 /// the validation error string and appended to the original prompt.
 pub const DEFAULT_VALIDATE_FEEDBACK_TEMPLATE: &str = "\n\n---\n\nYour previous response did not parse correctly:\n\n    {{ error }}\n\nPlease return ONLY valid JSON matching the contract.";
 
+/// Render the feedback-template fragment with explicit minijinja fuel.
+///
+/// Fuel exhaustion returns `Err(KataError::Validation)` so a pathological
+/// `validate_feedback_template` cannot burn CPU silently; ordinary template
+/// typos fall back to deterministic raw-error formatting so a stage does not
+/// lose its retry budget on a syntax typo.
+pub fn render_validate_feedback_fragment_with_fuel(
+    feedback_template: &str,
+    error: &str,
+    fuel: Option<u64>,
+) -> KataResult<String> {
+    let env = {
+        let mut env = minijinja::Environment::new();
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        env.set_fuel(Some(fuel.unwrap_or(TEMPLATE_DEFAULT_FUEL)));
+        env
+    };
+    match env.render_str(feedback_template, minijinja::context! { error => error }) {
+        Ok(rendered) => Ok(rendered),
+        Err(err) if err.kind() == ErrorKind::OutOfFuel => Err(KataError::Validation(format!(
+            "workflow: validate_feedback_template exhausted minijinja fuel: {err}"
+        ))),
+        Err(_) => Ok(format!("\n\n---\n\nValidation error: {error}")),
+    }
+}
+
 /// Render the feedback prompt. Returns the error-augmented
 /// prompt (the original `prompt` with the rendered feedback
 /// appended). Falls back to a deterministic concatenation if
@@ -340,18 +366,8 @@ pub fn render_validate_feedback_prompt(
     feedback_template: &str,
     error: &str,
 ) -> String {
-    let env = {
-        let mut env = minijinja::Environment::new();
-        env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-        env.set_fuel(Some(TEMPLATE_DEFAULT_FUEL));
-        env
-    };
-    let rendered = env
-        .render_str(feedback_template, minijinja::context! { error => error })
-        .unwrap_or_else(|_| {
-            // Fallback: append the raw error so the LLM still sees it.
-            format!("\n\n---\n\nValidation error: {error}")
-        });
+    let rendered = render_validate_feedback_fragment_with_fuel(feedback_template, error, None)
+        .unwrap_or_else(|_| format!("\n\n---\n\nValidation error: {error}"));
     format!("{original_prompt}{rendered}")
 }
 

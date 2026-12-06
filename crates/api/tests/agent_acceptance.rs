@@ -45,7 +45,6 @@ use std::time::Duration;
 use kata_api::executor::WorkflowExecutor;
 use kata_api::op_dispatch::{invoke_operation_enveloped, invoke_operation_enveloped_as};
 use kata_op_contract::Operation;
-use kata_program::library::WorkflowLibrary;
 use kata_program::test_harness::install_rig_agents;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_types::approval::ApprovalPrincipal;
@@ -116,6 +115,7 @@ fn write_workflow_lib() -> TempDir {
 /// backend's call counter.
 struct Engine {
     executor: Arc<WorkflowExecutor>,
+    lib_root: std::path::PathBuf,
     calls: Arc<AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _worker: ScriptedWorkerHandle,
@@ -127,6 +127,16 @@ struct Engine {
 }
 
 impl Engine {
+    fn bundle(&self, name: &str) -> kata_types::bundle::SourceBundle {
+        let entry = format!("{name}.star");
+        let path = self.lib_root.join(&entry);
+        let source = std::fs::read_to_string(&path).expect("read workflow fixture");
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(entry.clone(), source);
+        kata_types::bundle::SourceBundle::new(entry, files, std::collections::BTreeMap::new(), None)
+            .expect("valid single-file source bundle")
+    }
+
     async fn shutdown(self) {
         for task in &self.tasks {
             task.abort();
@@ -195,17 +205,17 @@ fn boot_oci_engine(dir: &Arc<TempDir>, lib_root: &Path) -> Engine {
         })
     };
 
-    let library = Arc::new(WorkflowLibrary::new(vec![lib_root.to_path_buf()]));
-    let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            library,
-        )
-        .with_cache_store(Arc::clone(&rig.store)),
-    );
+    let mut executor_builder =
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_cache_store(Arc::clone(&rig.store))
+            .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable());
+    if let Some(facts) = kata_types::deployment_facts::DeploymentFacts::from_installed_process() {
+        executor_builder = executor_builder.with_deployment_facts(facts);
+    }
+    let executor = Arc::new(executor_builder);
     Engine {
         executor,
+        lib_root: lib_root.to_path_buf(),
         calls,
         tasks: vec![pump, bookkeeper_task, reactor_task],
         _worker: worker,
@@ -266,8 +276,13 @@ async fn op_as(engine: &Arc<WorkflowExecutor>, operation: Operation, args: Value
 }
 
 /// Submit a workflow through the surface `Run` op and return its execution id.
-async fn run_workflow(engine: &Arc<WorkflowExecutor>, workflow: &str) -> String {
-    let env = op(engine, Operation::Run, json!({ "workflow": workflow })).await;
+async fn run_workflow(engine: &Engine, workflow: &str) -> String {
+    let env = op(
+        &engine.executor,
+        Operation::Run,
+        json!({ "source_bundle": engine.bundle(workflow) }),
+    )
+    .await;
     assert_eq!(env["ok"], true, "Run should be accepted: {env}");
     env["data"]["execution_id"]
         .as_str()
@@ -318,7 +333,7 @@ async fn row_a_lifecycle_happy_path_invokes_the_model() {
     let check = op(
         &engine.executor,
         Operation::Check,
-        json!({ "workflow": "agent-accept-smoke" }),
+        json!({ "source_bundle": engine.bundle("agent-accept-smoke") }),
     )
     .await;
     assert_eq!(check["ok"], true, "check envelope: {check}");
@@ -331,7 +346,7 @@ async fn row_a_lifecycle_happy_path_invokes_the_model() {
     );
 
     // Run → Observe to terminal.
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     let terminal = observe_until_terminal(&engine.executor, &id).await;
     assert_eq!(terminal["data"]["status"], "completed", "{terminal}");
     assert_eq!(terminal["data"]["workflow_name"], "agent-accept-smoke");
@@ -374,7 +389,7 @@ async fn row_b_human_gate_park_then_approve() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-gate").await;
+    let id = run_workflow(&engine, "agent-accept-gate").await;
 
     // Poll the engine observable until the gate parks.
     let mut parked = false;
@@ -437,7 +452,7 @@ async fn row_c_human_gate_park_then_reject() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-gate").await;
+    let id = run_workflow(&engine, "agent-accept-gate").await;
 
     let mut parked = false;
     for _ in 0..600 {
@@ -494,7 +509,7 @@ async fn row_d_check_rejects_a_broken_edge() {
     let good = op(
         &engine.executor,
         Operation::Check,
-        json!({ "workflow": "agent-accept-smoke" }),
+        json!({ "source_bundle": engine.bundle("agent-accept-smoke") }),
     )
     .await;
     assert_eq!(good["ok"], true);
@@ -504,7 +519,7 @@ async fn row_d_check_rejects_a_broken_edge() {
     let bad = op(
         &engine.executor,
         Operation::Check,
-        json!({ "workflow": "agent-accept-broken" }),
+        json!({ "source_bundle": engine.bundle("agent-accept-broken") }),
     )
     .await;
     let accepted_as_passing = bad["ok"] == true && bad["data"]["passed"] == true;
@@ -549,7 +564,7 @@ async fn row_e_durable_resume_does_not_reinvoke_the_model() {
     // boot-1: run to terminal against the durable store.
     let id = {
         let boot1 = boot_engine_durable(&dir, lib.path(), "boot1");
-        let id = run_workflow(&boot1.executor, "agent-accept-smoke").await;
+        let id = run_workflow(&boot1, "agent-accept-smoke").await;
         let terminal = observe_until_terminal(&boot1.executor, &id).await;
         assert_eq!(terminal["data"]["status"], "completed");
         // Non-vacuity: the run genuinely invoked the model on boot-1.
@@ -610,7 +625,7 @@ async fn row_f_promote_is_deterministic_and_idempotent() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     let first = op(
@@ -647,7 +662,7 @@ async fn row_g_list_recovers_a_lost_execution_id() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     // Simulate an agent that lost its execution_id: it only has the surface,
@@ -687,7 +702,7 @@ async fn row_i_discharge_stop_is_invocable_and_refuses_honestly() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     // A well-formed stop coordinate this execution does not hold. The op is
@@ -793,7 +808,7 @@ async fn row_j_forge_reconcile_is_invocable_and_refuses_honestly() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     let terminal = op(
@@ -845,7 +860,7 @@ workflow("pause-resume-smoke", root = [s0])
     let engine = boot_engine(lib.path());
 
     // 1. Submit: s0 parks on its human gate, giving a deterministic pause point.
-    let id = run_workflow(&engine.executor, "pause-resume-smoke").await;
+    let id = run_workflow(&engine, "pause-resume-smoke").await;
     let wait_parked = |exec_id: &str| {
         let executor = Arc::clone(&engine.executor);
         let exec_id = exec_id.to_owned();
@@ -961,7 +976,7 @@ workflow("pause-resume-smoke", root = [s0])
 
     // 2. Cancelling a paused execution clears the pause latch and terminates
     // Cancelled without ever dispatching `after_pause`.
-    let id2 = run_workflow(&engine.executor, "pause-resume-smoke").await;
+    let id2 = run_workflow(&engine, "pause-resume-smoke").await;
     wait_parked(&id2).await;
     let p2 = op(
         &engine.executor,
@@ -1003,15 +1018,14 @@ async fn row_l_stage_output_compact_observe_and_cluster_status() {
         "expected at least one alive worker: {status}"
     );
     assert!(
-        status["data"]["workflows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str() == Some("agent-accept-smoke")),
-        "expected agent-accept-smoke in library: {status}"
+        status["data"]
+            .get("workflows")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "control plane holds no server-side workflow library: {status}"
     );
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     // Compact observe omits stage_outputs but lists completed_stages.
@@ -1081,7 +1095,7 @@ workflow("graph-loop-smoke", root = [body])
     let engine = boot_engine(lib.path());
 
     // 1. Acyclic execution graph
-    let dag_id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let dag_id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &dag_id).await;
 
     let health = Arc::new(kata_core::SystemHealth::new());
@@ -1130,7 +1144,7 @@ workflow("graph-loop-smoke", root = [body])
     );
 
     // 2. Cyclic review_loop graph
-    let loop_id = run_workflow(&engine.executor, "graph-loop-smoke").await;
+    let loop_id = run_workflow(&engine, "graph-loop-smoke").await;
     let resp2 = router
         .oneshot(
             Request::builder()
@@ -1171,7 +1185,7 @@ async fn row_n_wait_wakes_on_a_settled_run_and_refuses_an_unknown_id() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     let observed = observe_until_terminal(&engine.executor, &id).await;
 
     let waited = op(
@@ -1214,7 +1228,7 @@ async fn row_o_candidate_diff_refuses_typed_without_a_candidate() {
     let lib = write_workflow_lib();
     let engine = boot_engine(lib.path());
 
-    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    let id = run_workflow(&engine, "agent-accept-smoke").await;
     observe_until_terminal(&engine.executor, &id).await;
 
     for (args, code) in [
@@ -1408,3 +1422,5 @@ fn ref_promote_lands_the_candidate_on_trunk() {
         "REFERENCE row cites vcs/tests/jj_candidate_reaches_git.rs, now missing"
     );
 }
+
+kata_eval_child::eval_child_entry!();

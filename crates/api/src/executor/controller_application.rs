@@ -89,7 +89,6 @@ impl WorkflowExecutor {
                 "already_applied",
                 false,
                 existing,
-                request.workflow_ref.clone(),
                 request.external_input_channel.clone(),
                 request.external_input_id.clone(),
                 Vec::new(),
@@ -113,7 +112,6 @@ impl WorkflowExecutor {
             reason: request.reason.clone(),
         };
         self.validate_controller_application_context(execution_id, &context, &action)?;
-        validate_no_factory_advance_source_for_action(&request, &action)?;
 
         match ControllerApplicationAction::try_from(action.as_str()) {
             Ok(ControllerApplicationAction::Park) => self.apply_park_controller_decision(
@@ -173,7 +171,6 @@ impl WorkflowExecutor {
                     application,
                     None,
                     None,
-                    None,
                     Vec::new(),
                 ));
             }
@@ -188,7 +185,6 @@ impl WorkflowExecutor {
             return self.claimed_controller_application_response(
                 execution_id,
                 &default_controller_application_id("park", &decision_id),
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -226,7 +222,6 @@ impl WorkflowExecutor {
                     application,
                     None,
                     None,
-                    None,
                     Vec::new(),
                 ));
             }
@@ -241,7 +236,6 @@ impl WorkflowExecutor {
             return self.claimed_controller_application_response(
                 execution_id,
                 &default_controller_application_id("park", &decision_id),
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -282,7 +276,6 @@ impl WorkflowExecutor {
             application,
             None,
             None,
-            None,
             Vec::new(),
         ))
     }
@@ -321,7 +314,6 @@ impl WorkflowExecutor {
                     application,
                     None,
                     None,
-                    None,
                     Vec::new(),
                 ));
             }
@@ -335,7 +327,6 @@ impl WorkflowExecutor {
             return self.claimed_controller_application_response(
                 execution_id,
                 &default_controller_application_id("promote", &decision_id),
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -380,7 +371,6 @@ impl WorkflowExecutor {
                     application,
                     None,
                     None,
-                    None,
                     Vec::new(),
                 ));
             }
@@ -394,7 +384,6 @@ impl WorkflowExecutor {
             return self.claimed_controller_application_response(
                 execution_id,
                 &default_controller_application_id("promote", &decision_id),
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -430,7 +419,6 @@ impl WorkflowExecutor {
             "applied",
             true,
             application,
-            None,
             None,
             None,
             Vec::new(),
@@ -509,7 +497,6 @@ impl WorkflowExecutor {
                 existing,
                 None,
                 None,
-                None,
                 Vec::new(),
             ));
         }
@@ -526,7 +513,6 @@ impl WorkflowExecutor {
                 "already_applied",
                 false,
                 claim,
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -705,7 +691,6 @@ impl WorkflowExecutor {
             "finalized",
             true,
             application,
-            None,
             None,
             None,
             Vec::new(),
@@ -918,7 +903,6 @@ impl WorkflowExecutor {
         &self,
         execution_id: Ulid,
         application_id: &str,
-        workflow_ref: Option<String>,
         initial_external_input_channel: Option<String>,
         initial_external_input_id: Option<String>,
         validation_blockers: Vec<String>,
@@ -936,7 +920,6 @@ impl WorkflowExecutor {
                 status,
                 false,
                 existing,
-                workflow_ref,
                 initial_external_input_channel,
                 initial_external_input_id,
                 validation_blockers,
@@ -967,7 +950,6 @@ impl WorkflowExecutor {
                 "already_applied",
                 false,
                 claim,
-                None,
                 None,
                 None,
                 Vec::new(),
@@ -1092,7 +1074,6 @@ impl WorkflowExecutor {
             "resumed",
             true,
             application,
-            None,
             None,
             None,
             Vec::new(),
@@ -1250,7 +1231,6 @@ impl WorkflowExecutor {
                 claim,
                 None,
                 None,
-                None,
                 Vec::new(),
             ));
         }
@@ -1361,7 +1341,6 @@ impl WorkflowExecutor {
             "resumed",
             true,
             application,
-            None,
             None,
             None,
             Vec::new(),

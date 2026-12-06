@@ -172,7 +172,7 @@ async fn loopback_system_status_is_public_while_token_authorizes_protected_api()
         .expect("loopback attachment status is public before token selection");
     assert_eq!(status.node_id, "sdk-auth-test-node");
     let err = unauthenticated
-        .list_workflows()
+        .list()
         .await
         .expect_err("missing bearer token must fail on protected routes");
     assert!(matches!(err, KataClientError::Api { status: 401, .. }));
@@ -184,7 +184,7 @@ async fn loopback_system_status_is_public_while_token_authorizes_protected_api()
         .expect("loopback attachment status does not consume bearer credentials");
     assert_eq!(status.node_id, "sdk-auth-test-node");
     let err = wrong
-        .list_workflows()
+        .list()
         .await
         .expect_err("an unverifiable bearer token must fail on protected routes");
     assert!(matches!(err, KataClientError::Api { status: 401, .. }));
@@ -196,7 +196,7 @@ async fn loopback_system_status_is_public_while_token_authorizes_protected_api()
         .expect("a valid Operate token should authorize this protected read");
     assert_eq!(status.node_id, "sdk-auth-test-node");
     assert!(
-        authorized.list_workflows().await.is_ok(),
+        authorized.list().await.is_ok(),
         "a valid Operate token should authorize protected routes"
     );
 }
@@ -214,115 +214,6 @@ async fn health_returns_healthy_snapshot() {
     // other subsystem reports anything, so the snapshot should
     // satisfy `is_healthy()`.
     assert!(snap.is_healthy(), "expected healthy snapshot, got {snap:?}");
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn list_workflows_returns_library_entries() {
-    let (client, _booted) =
-        boot_real_server_with_library(&[("sdk-inline.star", ONE_STAGE_STAR_INLINE)], "list-test")
-            .await;
-    let entries = client.list_workflows().await.expect("list_workflows");
-    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert!(
-        names.contains(&"sdk-inline"),
-        "expected sdk-inline in workflows, got {names:?}"
-    );
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn get_workflow_returns_summary_or_not_found() {
-    let (client, _booted) = boot_real_server_with_library(
-        &[("sdk-inline.star", ONE_STAGE_STAR_INLINE)],
-        "get-workflow-test",
-    )
-    .await;
-    let summary = client
-        .get_workflow("sdk-inline")
-        .await
-        .expect("get_workflow");
-    assert_eq!(summary.name, "sdk-inline");
-    assert_eq!(summary.stages, 1);
-    assert_eq!(summary.stage_names, vec!["only".to_string()]);
-    assert!(summary.provenance.frontend.source_hash.is_some());
-    assert!(
-        summary
-            .provenance
-            .compiler
-            .compiler
-            .as_str()
-            .starts_with("kata-workflow:")
-    );
-    assert!(
-        summary.invocation_plan.is_some(),
-        "workflow inspect should include invocation-plan preview"
-    );
-    let execution_program = summary
-        .execution_program
-        .as_ref()
-        .expect("workflow inspect should include checked execution program");
-    assert_eq!(
-        execution_program["schema_version"],
-        CURRENT_EXECUTION_PROGRAM_SCHEMA_VERSION
-    );
-    assert_eq!(
-        execution_program["source"]["normalized_definition_hash"],
-        summary.provenance.normalized_definition_hash.to_string()
-    );
-    assert_eq!(
-        execution_program["source"]["source_hash"],
-        summary
-            .provenance
-            .frontend
-            .source_hash
-            .expect("source hash")
-            .to_string()
-    );
-    assert_eq!(
-        execution_program["source"]["compiler"],
-        serde_json::to_value(&summary.provenance.compiler).expect("compiler serializes")
-    );
-    assert!(execution_program["program_hash"].is_string());
-    assert_eq!(execution_program["verifier"]["status"], "pass");
-    let preflight = summary
-        .preflight
-        .as_ref()
-        .expect("workflow inspect should include preflight packet");
-    assert_eq!(preflight["stage_count"], 1);
-    assert_eq!(
-        preflight["execution_program"]["program_hash"],
-        execution_program["program_hash"]
-    );
-    assert!(preflight["warnings"].is_array());
-
-    let raw: serde_json::Value = KataClient::http_builder()
-        .build()
-        .expect("raw http client")
-        .get(format!("{}/api/v1/workflows/sdk-inline", client.base_url()))
-        .send()
-        .await
-        .expect("raw GET /workflows/{name}")
-        .json()
-        .await
-        .expect("raw workflow inspect json");
-    assert!(
-        raw.get("definition").is_none(),
-        "workflow inspect must not expose normalized WorkflowDefinition as a public executable artifact: {raw:#}"
-    );
-    assert!(
-        raw.get("execution_program").is_some(),
-        "workflow inspect must expose checked ExecutionProgram as runtime authority: {raw:#}"
-    );
-
-    let err = client
-        .get_workflow("never-heard-of-it")
-        .await
-        .expect_err("missing workflow must 404");
-    assert!(
-        matches!(err, KataClientError::NotFound),
-        "expected NotFound, got {err:?}"
-    );
 }
 
 #[kata_test_utils::kata_timeout]
@@ -595,10 +486,17 @@ workflow(
         payload: Some(serde_json::json!({"decision": "repair"})),
     }];
 
+    let bundle = kata_program::bundle::pack_source_bundle_from_starlark(
+        "sdk-ref-initial.star",
+        library_star,
+        &[],
+        None,
+    )
+    .expect("pack source bundle");
     let exec = client
-        .run_with_external_inputs("sdk-ref-initial", &initial_inputs)
+        .run_source_bundle_with_params(&bundle, &initial_inputs, &serde_json::Map::new(), None)
         .await
-        .expect("run_with_external_inputs");
+        .expect("run_source_bundle_with_params");
     let rec = exec
         .wait_for_terminal(common::SETTLE_BUDGET)
         .await
@@ -807,13 +705,19 @@ workflow(
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn submit_ref_resolves_library_workflow() {
-    let (client, _booted) = boot_real_server_with_library(
-        &[("sdk-inline.star", ONE_STAGE_STAR_INLINE)],
-        "submit-ref-test",
+async fn submit_source_bundle_executes_and_persists_program_identity() {
+    let (client, _booted) = boot_real_server().await;
+    let bundle = kata_program::bundle::pack_source_bundle_from_starlark(
+        "sdk-inline.star",
+        ONE_STAGE_STAR_INLINE,
+        &[],
+        None,
     )
-    .await;
-    let exec = client.run("sdk-inline").await.expect("run");
+    .expect("pack source bundle");
+    let exec = client
+        .run_source_bundle(&bundle)
+        .await
+        .expect("run_source_bundle");
     let rec = exec
         .wait_for_terminal(common::SETTLE_BUDGET)
         .await
@@ -912,17 +816,6 @@ async fn submit_invalid_starlark_returns_api_error() {
         KataClientError::Api { status, .. } => assert_eq!(status, 400),
         other => panic!("expected Api{{status: 400}}, got {other:?}"),
     }
-}
-
-#[kata_test_utils::kata_timeout]
-#[tokio::test]
-async fn submit_unknown_ref_returns_not_found() {
-    let (client, _booted) = boot_real_server().await;
-    let err = client
-        .run("never-heard-of-it")
-        .await
-        .expect_err("unknown ref must 404");
-    assert!(matches!(err, KataClientError::NotFound), "got {err:?}");
 }
 
 #[kata_test_utils::kata_timeout]
@@ -1466,3 +1359,5 @@ async fn candidate_diff_decodes_success_and_typed_refusals() {
         }
     }
 }
+
+kata_eval_child::eval_child_entry!();

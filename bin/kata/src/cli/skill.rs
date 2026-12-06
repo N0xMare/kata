@@ -258,8 +258,9 @@ concurrent `observe`, `cluster_status`, `stage_output`, `candidate_diff`,
 
 1. **`cluster_status`** — compact snapshot of live workers (`slots_total`,
    `slots_available`, per-worker `slots` and `active_assignments`),
-   active/paused runs, pending human gates, and available workflow names. Call
-   once before submitting to verify workers are online.
+   active/paused runs, and pending human gates. Call once before submitting to
+   verify workers are online (use `kata workflows list` locally to enumerate
+   workflow packs).
 2. **`author`** — scaffold a project-local kata config and workflow library
    (equivalent to `kata init`). Run once per project.
 3. **`check`** — compile and verify a workflow into the checked execution IR

@@ -369,6 +369,11 @@ impl Rig {
             "",
         );
     }
+
+    fn bundle(&self, name: &str) -> kata_types::bundle::SourceBundle {
+        let std_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows/std");
+        common::source_bundle_from_roots(&[self.dir.clone(), std_root], name)
+    }
 }
 
 /// Every ref under the target-pin namespace of the rig's repository, read with
@@ -402,10 +407,11 @@ fn admitted_programs(rig: &Rig) -> i64 {
 /// Submit `workflow` with `target` through REST and through the op contract,
 /// and assert both refuse with `code` before anything is admitted.
 async fn assert_refused_on_every_face(rig: &Rig, workflow: &str, target: &str, code: &str) {
+    let bundle = rig.bundle(workflow);
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": workflow, "target": target }),
+        json!({ "source_bundle": bundle, "target": target }),
     )
     .await;
     assert_eq!(
@@ -421,7 +427,7 @@ async fn assert_refused_on_every_face(rig: &Rig, workflow: &str, target: &str, c
     let op = invoke_operation(
         &rig.executor,
         Operation::Run,
-        json!({ "workflow": workflow, "target": target }),
+        json!({ "source_bundle": bundle, "target": target }),
     )
     .await
     .expect_err("the op face refuses the same target");
@@ -517,7 +523,7 @@ async fn a_pull_request_target_forks_the_pull_requests_head() {
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "isolated", "target": "pr:1" }),
+        json!({ "source_bundle": rig.bundle("isolated"), "target": "pr:1" }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -790,11 +796,12 @@ async fn a_pull_request_resolution_holds_no_admission_permit() {
     let rig = boot_rig_over(Repo::PullRequest);
     std::fs::write(rig.dir.join("gh-hold"), "").unwrap();
     let router = rig.router.clone();
+    let isolated_bundle = rig.bundle("isolated");
     let submission = tokio::spawn(async move {
         post_json(
             &router,
             "/api/v1/executions",
-            json!({ "workflow_ref": "isolated", "target": "pr:1" }),
+            json!({ "source_bundle": isolated_bundle, "target": "pr:1" }),
         )
         .await
     });
@@ -862,7 +869,7 @@ async fn a_refusal_after_resolution_leaves_no_pin_behind() {
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "parameterized" }),
+        json!({ "source_bundle": rig.bundle("parameterized") }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -890,7 +897,7 @@ async fn a_submission_over_an_unresolvable_trunk_is_refused_as_bad_request() {
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "isolated" }),
+        json!({ "source_bundle": rig.bundle("isolated") }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -915,7 +922,7 @@ async fn a_committed_trunk_on_a_store_without_git_is_refused_as_bad_request() {
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "isolated" }),
+        json!({ "source_bundle": rig.bundle("isolated") }),
     )
     .await;
     assert_eq!(
@@ -956,7 +963,7 @@ async fn run_pr_text(rig: &Rig) -> ulid::Ulid {
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "pr_text", "target": "pr:1" }),
+        json!({ "source_bundle": rig.bundle("pr_text"), "target": "pr:1" }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -1102,7 +1109,7 @@ async fn a_resumed_pull_request_execution_renders_the_flags_its_invocation_froze
     let forge = kata_vcs::GhCliForge::with_program(rig.dir.join("bin/gh"), &repo);
     let program = rig
         .executor
-        .compile_ref_execution_program("pr_text")
+        .compile_source_bundle(&rig.bundle("pr_text"))
         .expect("the pack compiles");
     let execution = ulid::Ulid::new();
     let frozen = provider
@@ -1222,7 +1229,7 @@ async fn a_pull_request_text_cannot_close_or_forge_the_review_prompts_frame() {
     let (status, submitted) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "review", "target": "pr:1" }),
+        json!({ "source_bundle": rig.bundle("review"), "target": "pr:1" }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
@@ -1372,7 +1379,7 @@ async fn recovery_refuses_a_truncation_flag_no_cut_could_have_set() {
     let forge = kata_vcs::GhCliForge::with_program(rig.dir.join("bin/gh"), &repo);
     let program = rig
         .executor
-        .compile_ref_execution_program("pr_text")
+        .compile_source_bundle(&rig.bundle("pr_text"))
         .expect("the pack compiles");
     let execution = ulid::Ulid::new();
     let frozen = provider
@@ -1425,3 +1432,5 @@ async fn recovery_refuses_a_truncation_flag_no_cut_could_have_set() {
         "nothing dispatched"
     );
 }
+
+kata_eval_child::eval_child_entry!();

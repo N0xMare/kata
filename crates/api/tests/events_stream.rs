@@ -166,7 +166,9 @@ async fn sse_events_stream_receives_completed_frame() {
     let body = serde_json::json!({
         // Protocol-only fixture: one bound-label stage the scripted capsule
         // worker answers — no live containment provider or home-grant walk.
-        "workflow_starlark": "only = stage(id=\"only\", prompt=\"hi\", agent=\"default\")\nworkflow(\"sse-test\", root=[only])\n"
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id=\"only\", prompt=\"hi\", agent=\"default\")\nworkflow(\"sse-test\", root=[only])\n"
+        )
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -359,8 +361,9 @@ async fn the_sse_since_bound_admits_delivery_sequences_and_refuses_authority_one
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
     let body = serde_json::json!({
-        "workflow_starlark":
+        "source_bundle": common::source_bundle_for_starlark(
             "only = stage(id=\"only\", prompt=\"hi\", agent=\"default\")\nworkflow(\"sse-since-bound\", root=[only])\n"
+        )
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -523,3 +526,5 @@ async fn the_sse_since_bound_admits_delivery_sequences_and_refuses_authority_one
         "one past the delivery head is a sequence no client can have received"
     );
 }
+
+kata_eval_child::eval_child_entry!();

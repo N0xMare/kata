@@ -428,6 +428,10 @@ pub struct WorkflowRunner {
     /// is set by the executor when it creates or reuses a provider-owned
     /// execution workspace.
     pub(super) candidate_binding_backend: Option<String>,
+    /// Confined evaluation child launcher used to render stage prompt templates
+    /// and validation-retry feedback templates out-of-process under seccomp,
+    /// `RLIMIT_AS`, `RLIMIT_CPU`, and a wall-clock kill (ADR 0003 A3).
+    pub(super) eval_child_program: Option<kata_eval_child::EvalChildProgram>,
     /// Submit-time checked orchestration program. Normal static ready-stage
     /// eligibility comes from this retained graph, and every stage dispatch is
     /// guarded against the same program instead of rebuilding a fresh
@@ -698,6 +702,7 @@ impl WorkflowRunner {
             workspace_provider: None,
             forge: None,
             candidate_binding_backend: None,
+            eval_child_program: None,
             execution_program,
             failed_program_operations: RwLock::new(BTreeMap::new()),
             held_for_input: RwLock::new(BTreeSet::new()),
@@ -757,6 +762,24 @@ impl WorkflowRunner {
     #[must_use]
     pub fn with_cache_store(mut self, cache_store: Arc<SqliteWorkflowStore>) -> Self {
         self.cache_store = Some(cache_store);
+        self
+    }
+
+    /// Attach the confined evaluation child program used to render prompt and
+    /// validation-retry templates out-of-process (ADR 0003 A3).
+    #[must_use]
+    pub fn with_eval_child_program(mut self, program: kata_eval_child::EvalChildProgram) -> Self {
+        self.eval_child_program = Some(program);
+        self
+    }
+
+    /// Attach an optional confined evaluation child program.
+    #[must_use]
+    pub fn with_optional_eval_child_program(
+        mut self,
+        program: Option<kata_eval_child::EvalChildProgram>,
+    ) -> Self {
+        self.eval_child_program = program;
         self
     }
 

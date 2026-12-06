@@ -7,7 +7,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use kata_core::ConfigManager;
-use kata_program::library::WorkflowLibrary;
 use kata_types::config::{AgentBackendConfig, ApiAuthConfig, VcsConfig};
 
 fn agent_backend_kind(cfg: &AgentBackendConfig) -> String {
@@ -121,24 +120,6 @@ pub fn render_vcs_preflight(vcs: &VcsConfig, data_dir: &Path, indent: &str) -> V
     out
 }
 
-/// Build the resolved stdlib roots lines for `kata-control config check`.
-pub fn render_stdlib_roots(library: &WorkflowLibrary, indent: &str) -> Vec<String> {
-    let roots = library.roots();
-    let mut out = Vec::with_capacity(roots.len() + 2);
-    out.push(format!(
-        "{indent}workflow stdlib roots = {} configured",
-        roots.len()
-    ));
-    for root in roots {
-        let marker = if root.is_dir() { "exists" } else { "missing" };
-        out.push(format!("{indent}  [{marker}] {}", root.display()));
-    }
-    if let Some(warning) = kata_program::library::no_roots_present_warning(roots) {
-        out.push(format!("{indent}  WARNING: {warning}"));
-    }
-    out
-}
-
 /// Validate a config file and print a typed summary on success.
 pub fn config_check(path: &Path) -> Result<()> {
     let config_mgr = ConfigManager::load(path)
@@ -164,11 +145,6 @@ pub fn config_check(path: &Path) -> Result<()> {
         println!("{line}");
     }
     for line in render_vcs_preflight(&cfg.vcs, &cfg.node.data_dir, "    ") {
-        println!("{line}");
-    }
-
-    let library = WorkflowLibrary::default_roots();
-    for line in render_stdlib_roots(&library, "  ") {
         println!("{line}");
     }
 

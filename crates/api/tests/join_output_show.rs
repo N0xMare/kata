@@ -128,3 +128,5 @@ async fn kata_run_show_reports_the_join_output() {
         "the join's accepted output is reported under its stage: {outputs:?}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

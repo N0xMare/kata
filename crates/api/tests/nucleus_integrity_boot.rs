@@ -613,3 +613,5 @@ async fn recovery_refuses_an_in_flight_execution_with_no_invocation_envelope() {
         );
     }
 }
+
+kata_eval_child::eval_child_entry!();

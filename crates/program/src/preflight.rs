@@ -197,6 +197,42 @@ pub fn build_starlark_workflow_compiled_artifact_with_facts(
     )
 }
 
+/// Compile a self-verifying [`SourceBundle`](kata_types::bundle::SourceBundle)
+/// strictly in memory (zero filesystem I/O) into the public inspect artifact
+/// against an explicit [`DeploymentFacts`](kata_types::deployment_facts::DeploymentFacts)
+/// snapshot (`None` = node-less check).
+///
+/// Refuses any invalid or tampered bundle before evaluation, and refuses
+/// `bundle_program_hash_mismatch` if `bundle.expected_program_hash` disagrees
+/// with the compiled [`ExecutionProgram::program_hash`].
+pub fn build_workflow_compiled_artifact_from_bundle_with_facts(
+    bundle: &kata_types::bundle::SourceBundle,
+    facts: Option<&kata_types::deployment_facts::DeploymentFacts>,
+) -> KataResult<WorkflowCompiledArtifact> {
+    bundle.verify()?;
+    let entry_source = bundle.entry_source()?;
+    let checked = crate::starlark_eval::evaluate_starlark_from_bundle_checked(
+        entry_source,
+        &bundle.entry,
+        &bundle.files,
+    )?;
+    let artifact = build_workflow_compiled_artifact(
+        &checked,
+        &mut SubworkflowBinder::with_bundle(bundle),
+        CompileFacts::Explicit(facts),
+    )?;
+    if let Some(expected) = bundle.expected_program_hash
+        && expected != artifact.execution_program.program_hash
+    {
+        return Err(kata_types::error::KataError::Validation(format!(
+            "bundle_program_hash_mismatch: bundle expected program_hash {expected}, \
+             but recompilation produced {}",
+            artifact.execution_program.program_hash
+        )));
+    }
+    Ok(artifact)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowPreflight {
     pub stage_count: usize,

@@ -259,40 +259,6 @@ fn archive_memory_inbox_file_uses_unique_destination() {
 }
 
 #[test]
-fn controller_apply_workflow_source_snapshots_refs_and_starlark() {
-    let library = controller_apply_workflow_source("std.software_factory.smoke")
-        .expect("library ref resolves");
-    assert_eq!(
-        library.workflow_ref.as_deref(),
-        Some("std.software_factory.smoke")
-    );
-    assert!(library.workflow_starlark.is_none());
-    assert!(library.workflow_filename.is_none());
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let star = dir.path().join("factory.star");
-    std::fs::write(
-        &star,
-        "only = stage(id = \"only\", prompt = \"hi\")\nworkflow(\"factory-star\", root = [only])\n",
-    )
-    .expect("write Starlark workflow");
-    let star_source = controller_apply_workflow_source(star.to_str().expect("utf8 path"))
-        .expect("Starlark path snapshots");
-    assert!(star_source.workflow_ref.is_none());
-    assert!(
-        star_source
-            .workflow_starlark
-            .as_deref()
-            .unwrap()
-            .contains("factory-star")
-    );
-    assert_eq!(
-        star_source.workflow_filename.as_deref(),
-        Some(star.to_str().expect("utf8 path"))
-    );
-}
-
-#[test]
 fn factory_status_marks_refine_decisions_non_applicable() {
     // In the in-execution-loop model a refine decision (continue / repair /
     // split / reduce_scope) is consumed by the loop, not by an operator

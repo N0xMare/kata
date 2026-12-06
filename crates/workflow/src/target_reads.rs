@@ -86,6 +86,76 @@ impl TargetReads {
         }))
     }
 
+    /// Build a pure-data snapshot for the confined evaluation child.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> kata_eval_child::TargetTemplateSnapshot {
+        let target = &self.target;
+        kata_eval_child::TargetTemplateSnapshot {
+            spec: target.spec.to_string(),
+            kind: target.spec.kind().to_owned(),
+            head: target.head.commit().map(str::to_owned),
+            branch: target.branch.clone(),
+            compare: target.compare.as_ref().map(|compare| {
+                serde_json::json!({
+                    "name": compare.name,
+                    "commit": compare.commit,
+                    "merge_base": compare.merge_base,
+                })
+            }),
+            pr: target.pull_request.as_ref().map(|pr| {
+                serde_json::json!({
+                    "number": pr.number,
+                    "url": pr.url,
+                    "title": pr.title,
+                    "title_truncated": pr.title_truncated,
+                    "body": pr.body,
+                    "body_truncated": pr.body_truncated,
+                    "base_ref": pr.base_ref,
+                    "head_ref": pr.head_ref,
+                })
+            }),
+            has_range: self.range().is_some(),
+        }
+    }
+
+    /// Resolve `target.changed_files` and `target.changed_files_truncated` as
+    /// one host-reply payload for a confined evaluation child.
+    pub(crate) fn changes_payload(&self) -> Result<serde_json::Value, String> {
+        match self.changes() {
+            None => Err("target.changed_files: execution target has no compare range".to_owned()),
+            Some(Err(err)) => Err(err.clone()),
+            Some(Ok(changes)) => {
+                let capped: Vec<serde_json::Value> = changes
+                    .iter()
+                    .take(MAX_TARGET_CHANGED_FILES)
+                    .map(|change| {
+                        serde_json::json!({
+                            "path": change.path.as_str(),
+                            "kind": change_kind(change.kind),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "changed_files": capped,
+                    "truncated": changes.len() > MAX_TARGET_CHANGED_FILES,
+                }))
+            }
+        }
+    }
+
+    /// Resolve `target.diff` and `target.diff_truncated` as one host-reply
+    /// payload for a confined evaluation child.
+    pub(crate) fn diff_payload(&self) -> Result<serde_json::Value, String> {
+        match self.diff() {
+            None => Err("target.diff: execution target has no compare range".to_owned()),
+            Some(Err(err)) => Err(err.clone()),
+            Some(Ok(diff)) => Ok(serde_json::json!({
+                "text": diff.text,
+                "truncated": diff.truncated,
+            })),
+        }
+    }
+
     fn changed_files_value(&self) -> Value {
         match self.changes() {
             None => Value::from(()),

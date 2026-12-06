@@ -30,14 +30,16 @@ pub struct AuthorRequest {
 /// `Operation::Check` — compile + check a workflow into the checked IR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckRequest {
-    /// Workflow library name or path to a `.star` workflow. A name resolves
-    /// against the serving face's library: the node's on the REST `/ops` face
-    /// and for an attached `kata mcp`. A path, which only a face running on the
-    /// caller's machine can read, is checked there (the CLI, `kata mcp`); the
-    /// REST face answers it `not_found`. `None` with `all == true` checks every
-    /// effective library workflow.
+    /// Workflow library name or path to a `.star` workflow. Resolved on the
+    /// caller's workstation (CLI, `kata mcp`); `kata mcp` packs a named library
+    /// entry into `source_bundle` before calling `POST /api/v1/ops/check`.
+    /// `None` with `all == true` checks every effective local library workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
+    /// Canonical self-verifying `SourceBundle` JSON payload compiled inside the
+    /// server's confined evaluation child (zero server-side filesystem reads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle: Option<serde_json::Value>,
     /// Check every effective workflow in the layered library. Served on the
     /// caller's machine (the CLI, `kata mcp`); the REST face refuses it `usage`.
     #[serde(default)]
@@ -92,22 +94,28 @@ pub const MAX_RUN_WAIT_SECS: u64 = 50;
 /// submission did happen and the caller still needs the `execution_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunRequest {
-    /// Workflow library name or path to a `.star` workflow. A path is read on
-    /// the caller's machine and submitted as `workflow_starlark` by the faces
-    /// that run there (the CLI, `kata mcp`); the REST face resolves only names.
-    /// Mutually exclusive with `workflow_starlark`.
+    /// Workflow library name or path to a `.star` workflow. Resolved and packed
+    /// into a canonical `SourceBundle` on the caller's workstation (CLI,
+    /// `kata mcp`) before submitting to `POST /api/v1/ops/run`. Mutually
+    /// exclusive with `workflow_starlark` and `source_bundle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
-    /// Inline Starlark workflow source to author + submit in one call. Compiled
-    /// through the checked frontend; `load()` statements resolve against the
-    /// node's configured workflow library roots. Mutually exclusive with
-    /// `workflow`.
+    /// Inline Starlark workflow source to author + submit in one call. Packed
+    /// on the caller's workstation (resolving `load()` and `subworkflow()`
+    /// against local library roots) into a canonical `SourceBundle` before
+    /// submitting to `POST /api/v1/ops/run`. Mutually exclusive with `workflow`
+    /// and `source_bundle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_starlark: Option<String>,
     /// Diagnostic filename for inline-Starlark parse errors and import
     /// provenance. Ignored unless `workflow_starlark` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_filename: Option<String>,
+    /// Canonical self-verifying `SourceBundle` JSON payload compiled inside the
+    /// server's confined evaluation child (zero server-side filesystem reads).
+    /// This is the sole source accepted directly by `POST /api/v1/ops/run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle: Option<serde_json::Value>,
     /// Typed invocation params as a `{name: value}` object, resolved +
     /// default-filled against the workflow's declared `workflow(params=..)`
     /// contract at admission. Omitting it (or `{}`) submits with no supplied

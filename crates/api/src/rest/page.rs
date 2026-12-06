@@ -15,8 +15,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use super::err_json;
-
 /// Upper bound on an explicit `?limit=`. A client asking for more than this is
 /// clamped to it — the server never serves an unbounded page in response to a
 /// pagination request.
@@ -107,20 +105,5 @@ impl PageParams {
         } else {
             Some(allowed)
         })
-    }
-
-    /// Reject a `?status=` on an endpoint whose resource carries no lifecycle
-    /// status (the workflow *library* — entries are files on disk, not runs).
-    /// Returns `Err(400)` when a non-empty status token is present, so the
-    /// shared param is *refused* rather than silently ignored.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn reject_status_if_unsupported(&self, resource: &str) -> Result<(), Response> {
-        if self.status.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            return Err(err_json(
-                StatusCode::BAD_REQUEST,
-                format!("?status= is not supported for {resource}"),
-            ));
-        }
-        Ok(())
     }
 }

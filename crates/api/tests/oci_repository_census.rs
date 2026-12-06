@@ -25,7 +25,6 @@ use kata_effects_contract::{
     ExecutionWorkspaceKey, ExecutionWorkspaceProvider, OCI_UNSUPPORTED_REPOSITORY_FEATURES,
 };
 use kata_program::execution_program::{ExecutionProgram, compile_starlark_execution_program};
-use kata_program::library::WorkflowLibrary;
 use kata_test_utils::git::{init_git_repo_at, run_git};
 use kata_vcs::{JjBackend, VcsBackend};
 use kata_workflow::execution_program_store::ExecutionInvocation;
@@ -84,14 +83,10 @@ fn oci_node_with(
     let rig = OciNodeRig::open(node_dir.path());
     rig.declare_bound_environment();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        .with_cache_store(Arc::clone(&rig.store))
-        .with_workspace_provider(provider),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            .with_cache_store(Arc::clone(&rig.store))
+            .with_workspace_provider(provider),
     );
     let worker = stub_worker.then(|| spawn_stub_worker(&rig, Arc::clone(node_dir)));
     Node {
@@ -1382,7 +1377,6 @@ async fn a_failed_pin_release_keeps_the_cleanup_obligation_pending() {
         WorkflowExecutor::new(
             Arc::clone(&node.rig.dispatcher),
             Arc::clone(&node.rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
         )
         .with_execution_lifecycle(node.rig.dispatcher.execution_lifecycle())
         .with_cache_store(Arc::clone(&node.rig.store))
@@ -1410,14 +1404,10 @@ fn run_pin_crash_child(dir: &Path) {
     kata_types::node_profile::mark_node_installed();
     let rig = OciNodeRig::open(&dir.join("node"));
     rig.declare_bound_environment();
-    let executor = WorkflowExecutor::new(
-        Arc::clone(&rig.dispatcher),
-        Arc::clone(&rig.supervisor),
-        Arc::new(WorkflowLibrary::new(vec![])),
-    )
-    .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-    .with_cache_store(Arc::clone(&rig.store))
-    .with_workspace_provider(jj_provider(&dir.join("repo")));
+    let executor = WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+        .with_cache_store(Arc::clone(&rig.store))
+        .with_workspace_provider(jj_provider(&dir.join("repo")));
     let answer = executor.submit_execution_program(compile(ISOLATED_PACK));
     panic!("the armed fault point was never reached; the submit answered {answer:?}");
 }

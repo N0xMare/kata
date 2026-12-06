@@ -193,6 +193,7 @@ mod tests {
             req::CheckRequest,
             req::CheckRequest {
                 workflow: Some("kata-loop".into()),
+                source_bundle: None,
                 all: false,
                 deny_warnings: true
             }
@@ -203,6 +204,7 @@ mod tests {
                 workflow: Some("kata-loop".into()),
                 workflow_starlark: None,
                 workflow_filename: None,
+                source_bundle: None,
                 params: serde_json::Map::new(),
                 target: Some("pr:42".into()),
                 wait: true,
@@ -220,6 +222,7 @@ mod tests {
                         .into()
                 ),
                 workflow_filename: Some("demo.star".into()),
+                source_bundle: None,
                 params: serde_json::Map::new(),
                 target: None,
                 wait: false,

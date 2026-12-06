@@ -252,7 +252,7 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
 async fn operate_token_is_accepted_on_operate_routes() {
     let cfg = signed_config();
     let operate = bearer(ApiScope::Operate);
-    for uri in ["/api/v1/workflows", "/api/v1/workers"] {
+    for uri in ["/api/v1/executions", "/api/v1/workers"] {
         let got = status(&cfg, Method::GET, uri, Some(&operate)).await;
         assert_eq!(
             got,
@@ -363,7 +363,7 @@ async fn disabled_auth_allows_every_route_without_a_token() {
     let cfg = disabled_config();
     // An operate read, a human-gate mutation and a fail-closed route all pass
     // the (absent) auth layer with no token.
-    let got = status(&cfg, Method::GET, "/api/v1/workflows", None).await;
+    let got = status(&cfg, Method::GET, "/api/v1/workers", None).await;
     assert_eq!(got, StatusCode::OK);
     for (method, uri) in human_gate_routes() {
         let got = status(&cfg, method.clone(), &uri, None).await;
@@ -405,7 +405,12 @@ async fn deleted_routes_answer_the_routers_generic_not_found() {
         }
         let never_get = status(&cfg, Method::GET, "/never-registered", token).await;
         assert_eq!(never_get, StatusCode::NOT_FOUND);
-        for uri in ["/", "/api/v1/agents/demo"] {
+        for uri in [
+            "/",
+            "/api/v1/agents/demo",
+            "/api/v1/workflows",
+            "/api/v1/workflows/demo",
+        ] {
             let got = status(&cfg, Method::GET, uri, token).await;
             assert_eq!(got, never_get, "GET {uri} must answer the generic 404");
         }
@@ -438,19 +443,13 @@ async fn forged_or_corrupt_signature_is_rejected() {
     let cfg = signed_config();
 
     // Signed by the wrong key.
-    let got = status(
-        &cfg,
-        Method::GET,
-        "/api/v1/workflows",
-        Some(&forged_bearer()),
-    )
-    .await;
+    let got = status(&cfg, Method::GET, "/api/v1/workers", Some(&forged_bearer())).await;
     assert_eq!(got, StatusCode::UNAUTHORIZED, "a forged token must 401");
 
     // Structurally a token but with a corrupted signature: take a valid token,
     // flip a byte in its encoded body.
     let mut corrupt = bearer(ApiScope::Operate);
     corrupt.push('x'); // Perturb the base64 body so decode/verify fails.
-    let got = status(&cfg, Method::GET, "/api/v1/workflows", Some(&corrupt)).await;
+    let got = status(&cfg, Method::GET, "/api/v1/workers", Some(&corrupt)).await;
     assert_eq!(got, StatusCode::UNAUTHORIZED, "a corrupt token must 401");
 }

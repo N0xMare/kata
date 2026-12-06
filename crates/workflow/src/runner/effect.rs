@@ -97,15 +97,46 @@ impl<'a> EffectCoerceRetryPolicy<'a> {
         stage_name: &str,
         original_prompt: &str,
         error: &str,
+        eval_child: Option<&kata_eval_child::EvalChildProgram>,
     ) -> kata_types::error::KataResult<String> {
         let template = self
             .feedback_template
             .unwrap_or(kata_program::template::DEFAULT_VALIDATE_FEEDBACK_TEMPLATE);
-        let prompt = kata_program::template::render_validate_feedback_prompt(
-            original_prompt,
-            template,
-            error,
-        );
+        let prompt = if let Some(eval_child) = eval_child {
+            let run_render = || {
+                kata_eval_child::render_validate_feedback_confined(
+                    eval_child,
+                    kata_eval_child::EvalChildLimits::default(),
+                    template,
+                    error,
+                    None,
+                )
+            };
+            let fragment = if tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                tokio::task::block_in_place(run_render)?
+            } else {
+                run_render()?
+            };
+            format!("{original_prompt}{fragment}")
+        } else {
+            #[cfg(not(any(test, feature = "test-support")))]
+            {
+                return Err(kata_types::error::KataError::Internal(
+                    "eval_child_not_wired: runtime validate_feedback rendering requires EvalChildProgram"
+                        .to_owned(),
+                ));
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                kata_program::template::render_validate_feedback_prompt(
+                    original_prompt,
+                    template,
+                    error,
+                )
+            }
+        };
         kata_program::template::refuse_rendered_over_bound(stage_name, &prompt, false)?;
         Ok(prompt)
     }
@@ -149,7 +180,7 @@ mod tests {
     #[test]
     fn build_retry_prompt_uses_default_template_when_unset() {
         let prompt = EffectCoerceRetryPolicy::for_test(1, None)
-            .build_retry_prompt("s", "do the thing", "expected object, got string")
+            .build_retry_prompt("s", "do the thing", "expected object, got string", None)
             .expect("within the bound");
         assert!(
             prompt.starts_with("do the thing"),
@@ -164,7 +195,7 @@ mod tests {
     #[test]
     fn build_retry_prompt_honors_custom_template() {
         let prompt = EffectCoerceRetryPolicy::for_test(1, Some("\n\nFIX THIS: {{ error }}"))
-            .build_retry_prompt("s", "original", "bad field x")
+            .build_retry_prompt("s", "original", "bad field x", None)
             .expect("within the bound");
         assert!(
             prompt.contains("FIX THIS: bad field x"),
@@ -185,6 +216,7 @@ mod tests {
             "s",
             &original,
             "expected object, got string",
+            None,
         ) else {
             panic!("the feedback carries the retry prompt past the bound");
         };

@@ -2981,6 +2981,7 @@ impl WorkflowRunner {
                             &base_stage,
                             &rendered_parent,
                             error,
+                            self.eval_child_program.as_ref(),
                         )?
                     }
                     _ => rendered_parent.clone(),
@@ -3524,6 +3525,7 @@ impl WorkflowRunner {
                     &prepared.member_stage.0,
                     &prepared.rendered,
                     &error,
+                    self.eval_child_program.as_ref(),
                 )?;
             }
             if prepared.checked_stage.policies.approval_required

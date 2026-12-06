@@ -215,3 +215,5 @@ async fn cancel_asks_a_running_capsule_attempt_to_stop_fenced() {
         .unwrap();
     assert_eq!(requests, 1, "the ask is durable");
 }
+
+kata_eval_child::eval_child_entry!();

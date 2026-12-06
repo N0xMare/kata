@@ -1,16 +1,12 @@
-//! Workflow and execution endpoints.
+//! Execution endpoints.
 //!
 //! ## Routes
 //!
-//! - `GET  /workflows`           — list entries in the workflow library
-//!   (paginated: `?limit=`/`?offset=`; `?status=` is rejected 400 — library
-//!   entries have no lifecycle status)
-//! - `GET  /workflows/{name}`    — inspect a named library entry
 //! - `GET  /executions`          — list submitted executions, paginated
 //!   (`?limit=`/`?offset=`) and filterable by lifecycle status
 //!   (`?status=pending,running,completed,failed,cancelled`, comma-separated; unknown
 //!   tags → 400). `?limit=` is clamped server-side; see [`super::page`].
-//! - `POST /executions`          — submit a workflow for execution
+//! - `POST /executions`          — submit a canonical `SourceBundle` for execution
 //! - `GET  /executions/{id}`     — fetch the current state of an execution
 //! - `GET  /executions/{id}/workspace` — fetch execution workspace detail
 //! - `POST /executions/{id}/human-request-answer` — attach an exact-id
@@ -19,20 +15,10 @@
 //!
 //! ## Submission schema
 //!
-//! `POST /executions` accepts exactly one workflow source: a library
-//! reference or inline Starlark. Sending more than one
-//! returns 400:
-//!
-//! ```json
-//! { "workflow_ref": "self-review" }
-//! ```
-//!
-//! ```json
-//! {
-//!   "workflow_starlark": "only = stage(id = \"only\", prompt = \"hi\")\nworkflow(\"demo\", root = [only])\n",
-//!   "workflow_filename": "demo.star"
-//! }
-//! ```
+//! `POST /executions` accepts a canonical self-verifying `source_bundle`
+//! compiled inside a confined one-shot evaluation child (`kata-eval-child`,
+//! zero server-side filesystem reads). Unknown fields (including legacy
+//! `workflow_ref` and `workflow_starlark`) are refused 400.
 //!
 //! The response carries the assigned execution id and the initial
 //! status (`pending`). Clients then poll `GET /executions/{id}` until
@@ -70,11 +56,9 @@ const EXECUTION_STATUS_TAGS: &[&str] = &[
 ];
 use crate::state::AppState;
 
-/// Build the workflow + execution sub-router.
+/// Build the execution sub-router.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/workflows", get(list_workflows))
-        .route("/workflows/{name}", get(get_workflow))
         .route("/executions", get(list_executions).post(create_execution))
         .route("/executions/{id}", get(get_execution))
         .route("/executions/{id}/graph", get(get_execution_graph))
@@ -94,77 +78,6 @@ pub fn router() -> Router<AppState> {
 }
 
 // ---------------------------------------------------------------------------
-// GET /workflows — list library entries
-// ---------------------------------------------------------------------------
-
-async fn list_workflows(
-    State(state): State<AppState>,
-    Query(page): Query<PageParams>,
-) -> impl IntoResponse {
-    // Library entries are files on disk, not runs — they carry no lifecycle
-    // status. Refuse a `?status=` here rather than silently ignoring the shared
-    // param.
-    if let Err(response) = page.reject_status_if_unsupported("the workflow library") {
-        return response;
-    }
-    let Some(executor) = state.workflow_executor.as_ref() else {
-        // Stateless nodes cannot enumerate a library. Preserve the
-        // old "empty array" behaviour so clients that scraped the
-        // stub endpoint still parse cleanly.
-        return Json(json!([])).into_response();
-    };
-    let entries: Vec<serde_json::Value> = executor
-        .library()
-        .list_effective()
-        .into_iter()
-        .map(|e| {
-            json!({
-                "name": e.name,
-                "format": kata_program::library::WorkflowEntry::FORMAT,
-                "path": e.path.display().to_string(),
-                "root_priority": e.root_priority,
-            })
-        })
-        .collect();
-    Json(serde_json::Value::Array(page.paginate(entries))).into_response()
-}
-
-// ---------------------------------------------------------------------------
-// GET /workflows/{name} — inspect a library entry
-// ---------------------------------------------------------------------------
-
-async fn get_workflow(
-    State(state): State<AppState>,
-    Path(name): Path<String>,
-) -> impl IntoResponse {
-    let executor = match require_executor(&state, "workflow library not configured on this node") {
-        Ok(executor) => executor,
-        Err(response) => return response,
-    };
-    match executor.compile_ref_artifact(&name) {
-        Ok(artifact) => Json(json!({
-            "name": artifact.name,
-            "stages": artifact.stage_count,
-            "edges": artifact.edge_count,
-            "format": artifact.source_format_label(),
-            "provenance": artifact.provenance,
-            "stage_names": artifact.stage_names,
-            "invocation_plan": artifact.invocation_plan,
-            "execution_program": artifact.execution_program,
-            "preflight": artifact.preflight,
-        }))
-        .into_response(),
-        // Custom not-found body (no "in library" suffix), so this stays explicit
-        // rather than delegating to the canonical `ExecutorError` mapping.
-        Err(ExecutorError::RefNotFound(_)) => err_json(
-            StatusCode::NOT_FOUND,
-            format!("workflow {name:?} not found"),
-        ),
-        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // POST /executions — submit a workflow
 //
 // Not idempotent: the route takes no idempotency key. A reply lost after the
@@ -172,32 +85,16 @@ async fn get_workflow(
 // to completion), and a client that retries admits a second one.
 // ---------------------------------------------------------------------------
 
-/// Body of `POST /executions`. Exactly one of `workflow_ref`
-/// or `workflow_starlark`
-/// must be set; omitting all
-/// source fields or setting more than one is a 400. Using a
-/// struct-with-options rather than a tagged enum makes the API more
-/// forgiving to clients that send extra fields and gives us one
-/// shared deserializer error path. `external_inputs` may seed checked
-/// prompt/context rows before the runner starts.
+/// Body of `POST /executions`. Accepts ONLY a canonical self-verifying
+/// `source_bundle` compiled inside a confined evaluation child. Legacy
+/// `workflow_ref` and `workflow_starlark` fields are rejected 400 by
+/// `deny_unknown_fields`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateExecutionBody {
-    /// Library reference — looked up through the executor's
-    /// `WorkflowLibrary`.
-    #[serde(default, rename = "workflow_ref")]
-    ref_name: Option<String>,
-    /// Inline Starlark workflow definition. `load()` statements are
-    /// resolved against the API node's configured workflow library roots.
-    #[serde(default, rename = "workflow_starlark")]
-    starlark: Option<String>,
-    /// Optional diagnostic filename for inline Starlark parse errors
-    /// and import provenance.
-    #[serde(default, rename = "workflow_filename")]
-    filename: Option<String>,
     /// Canonical self-verifying workflow source bundle compiled inside a
     /// confined one-shot evaluation child (zero server-side filesystem reads).
-    #[serde(default)]
-    source_bundle: Option<kata_types::bundle::SourceBundle>,
+    source_bundle: kata_types::bundle::SourceBundle,
     /// Checked external-input rows to append before the first stage can render.
     #[serde(default)]
     external_inputs: Vec<ExecutionExternalInputAppendRequest>,
@@ -216,34 +113,23 @@ struct CreateExecutionBody {
 
 async fn create_execution(
     State(state): State<AppState>,
-    Json(body): Json<CreateExecutionBody>,
+    Json(raw_body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let executor = match require_executor(&state, "workflow execution not available on this node") {
         Ok(executor) => executor,
         Err(response) => return response,
     };
 
-    let source_count = usize::from(
-        body.ref_name
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty()),
-    ) + usize::from(
-        body.starlark
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty()),
-    ) + usize::from(body.source_bundle.is_some());
-    if source_count > 1 {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            "exactly one of workflow_ref, workflow_starlark, or source_bundle must be set",
-        );
-    }
-    if source_count == 0 {
-        return err_json(
-            StatusCode::BAD_REQUEST,
-            "body must include workflow_ref, workflow_starlark, or source_bundle",
-        );
-    }
+    let body: CreateExecutionBody = match serde_json::from_value(raw_body) {
+        Ok(body) => body,
+        Err(err) => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("invalid execution submission: {err}"),
+            );
+        }
+    };
+
     let target = match body.target.as_deref().map(TargetSpec::parse).transpose() {
         Ok(target) => target,
         Err(refusal) => {
@@ -254,74 +140,48 @@ async fn create_execution(
         }
     };
 
-    let execution_program = if let Some(name) = body
-        .ref_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match executor.compile_ref_execution_program(name) {
-            Ok(execution_program) => execution_program,
-            Err(ExecutorError::RefNotFound(_)) => {
-                return err_json(
-                    StatusCode::NOT_FOUND,
-                    format!("workflow {name:?} not found in library"),
-                );
-            }
-            Err(e) => {
-                return err_json(StatusCode::BAD_REQUEST, e.to_string());
-            }
+    let bundle = body.source_bundle;
+    if let Err(error) = bundle.verify() {
+        return err_json(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    let Some(eval_child_program) = state
+        .eval_child_program
+        .clone()
+        .or_else(|| executor.eval_child_program().cloned())
+    else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "eval_child_not_wired: confined evaluation child is not configured on this node",
+        );
+    };
+    let facts = state
+        .deployment_facts
+        .clone()
+        .or_else(|| executor.deployment_facts().cloned());
+    let compiled = tokio::task::spawn_blocking(move || {
+        kata_eval_child::compile_source_bundle_confined(
+            &eval_child_program,
+            kata_eval_child::EvalChildLimits::default(),
+            &bundle,
+            facts.as_deref(),
+        )
+    })
+    .await;
+    let execution_program = match compiled {
+        Ok(Ok(program)) => program,
+        Ok(Err(kata_types::KataError::Validation(msg))) => {
+            return err_json(StatusCode::BAD_REQUEST, msg);
         }
-    } else if let Some(starlark_text) = body.starlark.as_deref().filter(|s| !s.trim().is_empty()) {
-        let filename = body.filename.as_deref().unwrap_or("<inline>");
-        match crate::executor::compile_inline_starlark_execution_program(
-            starlark_text,
-            filename,
-            executor.library().roots(),
-        ) {
-            Ok(execution_program) => execution_program,
-            Err(e) => {
-                return err_json(StatusCode::BAD_REQUEST, e.to_string());
-            }
+        Ok(Err(error)) => {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
         }
-    } else if let Some(bundle) = body.source_bundle {
-        if let Err(error) = bundle.verify() {
-            return err_json(StatusCode::BAD_REQUEST, error.to_string());
-        }
-        let Some(eval_child_program) = state.eval_child_program.clone() else {
+        Err(join_err) => {
+            warn!(error = %join_err, "source_bundle confined compile task failed");
             return err_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "eval_child_not_wired: confined evaluation child is not configured on this node",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("source_bundle compile task failed: {join_err}"),
             );
-        };
-        let facts = state.deployment_facts.clone();
-        let compiled = tokio::task::spawn_blocking(move || {
-            kata_eval_child::compile_source_bundle_confined(
-                &eval_child_program,
-                kata_eval_child::EvalChildLimits::default(),
-                &bundle,
-                facts.as_deref(),
-            )
-        })
-        .await;
-        match compiled {
-            Ok(Ok(program)) => program,
-            Ok(Err(kata_types::KataError::Validation(msg))) => {
-                return err_json(StatusCode::BAD_REQUEST, msg);
-            }
-            Ok(Err(error)) => {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-            }
-            Err(join_err) => {
-                warn!(error = %join_err, "source_bundle confined compile task failed");
-                return err_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("source_bundle compile task failed: {join_err}"),
-                );
-            }
         }
-    } else {
-        unreachable!("source_count guarantees exactly one non-empty source")
     };
 
     // On a blocking task: resolving the target reads the repository before the

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kata_api::executor::WorkflowExecutor;
-use kata_program::library::WorkflowLibrary;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::types::DispatchFrame;
 use kata_types::approval::ApprovalPrincipal;
@@ -65,13 +64,9 @@ fn boot() -> Boot {
     }
 
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        .with_cache_store(Arc::clone(&rig.store)),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            .with_cache_store(Arc::clone(&rig.store)),
     );
 
     let delivery = DeliveryService::new(

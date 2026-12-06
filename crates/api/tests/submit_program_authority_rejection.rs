@@ -377,7 +377,10 @@ workflow(
     let (status, body) = post_json(
         &router,
         "/api/v1/executions",
-        json!({ "workflow_ref": "chokepoint-runtime", "params": &supplied }),
+        json!({
+            "source_bundle": source_bundle_for_starlark_named("chokepoint-runtime.star", PACK),
+            "params": &supplied,
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -472,8 +475,7 @@ async fn every_face_refuses_after_admission_closes_without_creating_an_execution
     // Non-vacuity first: with admission OPEN, this exact REST body is accepted.
     const INLINE_PACK: &str = "only = stage(id = \"only\", agent = \"shell\", prompt = \"hi\")\nworkflow(\"closed-admission\", root = only)\n";
     let inline = json!({
-        "workflow_starlark": INLINE_PACK,
-        "workflow_filename": "closed_admission.star",
+        "source_bundle": source_bundle_for_starlark_named("closed_admission.star", INLINE_PACK),
     });
     let (status, body) = post_json(&router, "/api/v1/executions", inline.clone()).await;
     assert_eq!(
@@ -513,8 +515,7 @@ async fn every_face_refuses_after_admission_closes_without_creating_an_execution
         &rig.executor,
         Operation::Run,
         json!({
-            "workflow_starlark": INLINE_PACK,
-            "workflow_filename": "closed_admission.star",
+            "source_bundle": source_bundle_for_starlark_named("closed_admission.star", INLINE_PACK),
         }),
     )
     .await
@@ -561,3 +562,5 @@ async fn every_face_refuses_after_admission_closes_without_creating_an_execution
         "only the control execution is observable after three refusals"
     );
 }
+
+kata_eval_child::eval_child_entry!();

@@ -277,7 +277,7 @@ checker refuses a row without an entry and an entry without a row.
 | Graph well-formedness | `stage(id=, depends_on=)`; `workflow(root=)` | unique, unreserved stage ids, declared edges and root, and no cycle, before hashing | `graph-well-formedness` |
 | Stage output reference | `{{ stages.<producer>.parsed }}`, `.content` | checked at load against the producer's outputs and the consumer's dependency closure | `stage-output-reference` |
 | Evaluator hermeticity | `load(...)` in a pack | whitelisted roots only, no graph or schedule from a loaded module, a budgeted evaluation, every module's bytes in program identity | `evaluator-hermeticity` |
-| Pack resolution | `kata run <name>`; `workflow_ref`; `subworkflow(pack =)` | a name resolved through the ordered workflow roots, the resolved bytes the ones admitted | `pack-resolution` |
+| Pack resolution | `kata run <name>`; `subworkflow(pack =)` (packed into `SourceBundle` on workstation) | a name resolved through the ordered workflow roots, the resolved bytes the ones admitted | `pack-resolution` |
 | Firecracker microVM | `IsolationClass::MicroVm` (`NodeIsolationClass::MicroVm`) on a KVM-certified worker node (ADR 0006) | `kata-provider-firecracker` boots a single-shot Firecracker VMM (`--no-api --config-file`) with the Nix-pinned `vmlinux`, read-only EROFS closure, static musl `kata-vm-init`, zero NIC (`CONFIG_VIRTIO_NET=n`), vsock `/work` sync, optional L7 vsock egress proxy, and untouched `kata-toolhost` over vsock | `firecracker-microvm` |
 <!-- oci-constructs:end -->
 
@@ -799,8 +799,8 @@ An agent stage's `net` governs its capsule's reach exactly as a shell stage's do
 by the one rule `capsule_rules::capsule_network_for`. The embedded harness's model calls
 leave from the process hosting the worker, never from its capsule, and its block has no
 `egress_extra` (the config load refuses one as an unknown field). Every face names what the capsule gets as a `CapsuleNetworkPosture` —
-`offline` or `egress` with its exact authorities: `kata check`'s and `GET
-/workflows/{name}`'s per-stage preflight and the `check` operation (the allowlist rule
+`offline` or `egress` with its exact authorities: `kata check`'s per-stage preflight
+and the `check` operation over a packed `source_bundle` (the allowlist rule
 assembly mints from, over the installed node — one row per agent the stage can run under,
 the primary then every fallback panel member), the execution record `kata run show` and
 `GET /executions/{id}` serve and the `observe` operation (each declared capsule's own

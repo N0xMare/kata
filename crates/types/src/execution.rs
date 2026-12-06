@@ -1420,6 +1420,7 @@ pub struct ExecutionControllerApplicationContext {
 /// exists for the decision. This makes operator retries safe after client or
 /// network interruption.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionControllerApplyRequest {
     pub decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1432,20 +1433,6 @@ pub struct ExecutionControllerApplyRequest {
     pub reason: Option<String>,
     #[serde(default, alias = "ref_name", skip_serializing_if = "Option::is_none")]
     pub park_ref_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_ref: Option<String>,
-    #[serde(
-        default,
-        rename = "workflow_starlark",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub workflow_starlark: Option<String>,
-    #[serde(
-        default,
-        rename = "workflow_filename",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub workflow_filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_input_channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1505,8 +1492,6 @@ pub struct ExecutionControllerApplyResponse {
     pub parked_candidate: Option<ParkedExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<ExecutionWorkspacePromotion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

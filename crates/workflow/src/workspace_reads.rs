@@ -123,6 +123,35 @@ impl WorkspaceReads {
         )
     }
 
+    /// Build a pure-data snapshot for the confined evaluation child.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> kata_eval_child::WorkspaceTemplateSnapshot {
+        kata_eval_child::WorkspaceTemplateSnapshot {
+            head: self.head.clone(),
+            tree_id: self.tree_id.clone(),
+            changed_files: self.changed_files.clone(),
+            diff: self.diff_json(),
+            has_provider: self.provider.is_some(),
+        }
+    }
+
+    /// Execute a `workspace.query(...)` request on behalf of a confined
+    /// template render child, returning serialized JSON.
+    pub(crate) fn query_json(
+        &self,
+        revset: &str,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value, String> {
+        let provider = self.provider.as_ref().ok_or_else(|| {
+            "workspace.query failed: no ExecutionWorkspaceProvider is attached".to_owned()
+        })?;
+        let limit = limit.unwrap_or(DEFAULT_REVSET_LIMIT).max(1);
+        let result = provider
+            .query_revset(&self.worktree, revset, limit)
+            .map_err(|err| format!("workspace.query failed: {err}"))?;
+        serde_json::to_value(&result).map_err(|err| format!("workspace.query encode failed: {err}"))
+    }
+
     /// Evaluate `{{ workspace.query("<revset>") }}` against the workspace's
     /// recorded `.jj` view via the effects provider.
     fn run_query(&self, revset: &str, limit: usize) -> Result<Value, Error> {

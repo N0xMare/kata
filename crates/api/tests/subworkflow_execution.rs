@@ -960,3 +960,5 @@ async fn the_node_wide_spend_counts_an_invoke_childs_cost_once() {
         graph.nodes
     );
 }
+
+kata_eval_child::eval_child_entry!();

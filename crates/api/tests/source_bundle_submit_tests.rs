@@ -78,10 +78,21 @@ async fn source_bundle_submits_through_confined_eval_child_and_admits() {
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
 async fn source_bundle_fails_closed_503_when_eval_child_is_not_wired() {
-    let stack = common::boot_executor();
+    let supervisor = Arc::new(kata_transport::WorkerPoolSupervisor::new());
+    let dispatcher = Arc::new(kata_workflow::dispatcher::Dispatcher::new(
+        Arc::clone(&supervisor),
+        Arc::new(kata_transport::heartbeat::HeartbeatMonitor::new(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(5),
+        )),
+        kata_core::InFlightLedger::in_memory(),
+    ));
+    let executor = Arc::new(kata_api::executor::WorkflowExecutor::new(
+        dispatcher, supervisor,
+    ));
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
-    let state = AppState::with_executor(health, Arc::clone(&stack.executor));
+    let state = AppState::with_executor(health, executor);
     let router = ApiServer::build(&test_config(), state)
         .unwrap()
         .into_router();
@@ -172,4 +183,49 @@ async fn source_bundle_refuses_tampered_bytes_hash_mismatch_and_dual_source() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+}
+
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn runtime_template_rendering_runs_in_confined_eval_child_and_bounds_runaway_loops() {
+    let stack = common::boot_executor();
+    let health = Arc::new(SystemHealth::new());
+    health.report(SubsystemId::Api, SubsystemHealth::Healthy);
+    let state = AppState::with_executor(health, Arc::clone(&stack.executor))
+        .with_eval_child_program(EvalChildProgram::this_executable());
+    let router = ApiServer::build(&test_config(), state)
+        .unwrap()
+        .into_router();
+
+    // Parameterized prompt template passes check-time dry render (HTTP 202),
+    // then hits minijinja fuel at runtime dispatch inside the confined
+    // eval-child without stalling or crashing the control plane.
+    let runaway_star = r#"
+s = stage(
+    id = "runaway",
+    agent = "default",
+    prompt = "{% for a in params.text %}{% for b in params.text %}{% for c in params.text %}{% endfor %}{% endfor %}{% endfor %}",
+)
+workflow(
+    "runaway-template",
+    root = [s],
+    params = { "text": field("string") },
+)
+"#;
+    let bundle = common::source_bundle_for_starlark_named("runaway.star", runaway_star);
+    let (status, body) = common::post_json(
+        &router,
+        "/api/v1/executions",
+        json!({ "source_bundle": bundle, "params": { "text": "a".repeat(200) } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let id = body["id"].as_str().expect("execution id");
+    let rec = common::wait_terminal(&stack.executor, id).await;
+    assert_eq!(rec.status, kata_api::executor::ExecutionStatus::Failed);
+    let err = rec.error.unwrap_or_default().to_lowercase();
+    assert!(
+        err.contains("fuel") || err.contains("eval_child"),
+        "expected fuel/eval-child failure, got: {err}"
+    );
 }

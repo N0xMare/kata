@@ -162,3 +162,5 @@ async fn the_conventionally_named_stage_is_decided_by_the_same_declaration() {
         "a declared `validate` proof stage must satisfy its criterion too: {message}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

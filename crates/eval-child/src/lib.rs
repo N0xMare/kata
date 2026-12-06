@@ -16,8 +16,14 @@ mod wire;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub use supervisor::{compile_source_bundle_confined, render_template_confined};
-pub use wire::{EvalChildLimits, FRAME_CAP};
+pub use supervisor::{
+    check_source_bundle_confined, compile_source_bundle_confined, render_template_confined,
+    render_template_confined_with_host, render_validate_feedback_confined,
+};
+pub use wire::{
+    EvalChildLimits, FRAME_CAP, MAX_TEMPLATE_HOST_CALLS, ParentHostReply, TargetTemplateSnapshot,
+    TemplateHostCall, WorkspaceTemplateSnapshot,
+};
 
 /// Sentinel argv passed when re-executing the parent binary as a confined
 /// evaluation child. Formatted as a libtest `--exact` invocation so both
@@ -225,6 +231,166 @@ mod tests {
         assert!(
             msg.contains("signal 31"),
             "expected SIGSYS (signal 31) termination, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn confined_child_checks_source_bundle_and_matches_direct_preflight() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "demo.star".to_owned(),
+            "s = stage(id = \"s\", prompt = \"hello\")\nworkflow(\"demo\", root = [s])\n"
+                .to_owned(),
+        );
+        let bundle = SourceBundle::new("demo.star".to_owned(), files, BTreeMap::new(), None)
+            .expect("bundle");
+        let direct =
+            kata_program::preflight::build_workflow_compiled_artifact_from_bundle_with_facts(
+                &bundle, None,
+            )
+            .expect("direct check");
+        let confined = check_source_bundle_confined(
+            &EvalChildProgram::this_executable(),
+            EvalChildLimits::default(),
+            &bundle,
+            None,
+        )
+        .expect("confined check");
+        assert_eq!(
+            confined.execution_program.program_hash,
+            direct.execution_program.program_hash
+        );
+        assert_eq!(confined.stage_names, direct.stage_names);
+    }
+
+    #[test]
+    fn confined_child_template_services_workspace_query_and_memoizes_target_reads() {
+        let mut target_changes_calls = 0usize;
+        let mut target_diff_calls = 0usize;
+        let mut workspace_queries = Vec::new();
+        let workspace = WorkspaceTemplateSnapshot {
+            head: "abc123".to_owned(),
+            tree_id: "tree99".to_owned(),
+            changed_files: vec![smol_str::SmolStr::new("src/lib.rs")],
+            diff: serde_json::json!([{ "path": "src/lib.rs", "kind": "modified" }]),
+            has_provider: true,
+        };
+        let target = TargetTemplateSnapshot {
+            spec: "branch:feat".to_owned(),
+            kind: "branch".to_owned(),
+            head: Some("def456".to_owned()),
+            branch: Some("feat".to_owned()),
+            compare: Some(serde_json::json!({
+                "name": "main",
+                "commit": "000111",
+                "merge_base": "000111"
+            })),
+            pr: None,
+            has_range: true,
+        };
+        let rendered = render_template_confined_with_host(
+            &EvalChildProgram::this_executable(),
+            EvalChildLimits::default(),
+            "review",
+            "h={{ workspace.head }} q={{ workspace.query('::@', 5)[0].id }} \
+             f={{ target.changed_files[0].path }} ft={{ target.changed_files_truncated }} \
+             d={{ target.diff }} dt={{ target.diff_truncated }}",
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(workspace),
+            Some(target),
+            None,
+            |call| match call {
+                TemplateHostCall::WorkspaceQuery { revset, limit } => {
+                    workspace_queries.push((revset, limit));
+                    ParentHostReply::Value(serde_json::json!([{ "id": "commit-1" }]))
+                }
+                TemplateHostCall::TargetChanges => {
+                    target_changes_calls += 1;
+                    ParentHostReply::Value(serde_json::json!({
+                        "changed_files": [{ "path": "a.rs", "kind": "added" }],
+                        "truncated": false
+                    }))
+                }
+                TemplateHostCall::TargetDiff => {
+                    target_diff_calls += 1;
+                    ParentHostReply::Value(serde_json::json!({
+                        "text": "+hi",
+                        "truncated": false
+                    }))
+                }
+            },
+        )
+        .expect("confined render with host calls");
+        assert_eq!(
+            rendered,
+            "h=abc123 q=commit-1 f=a.rs ft=false d=+hi dt=false"
+        );
+        assert_eq!(workspace_queries, vec![("::@".to_owned(), Some(5))]);
+        assert_eq!(target_changes_calls, 1, "TargetChanges must be memoized");
+        assert_eq!(target_diff_calls, 1, "TargetDiff must be memoized");
+    }
+
+    #[test]
+    fn confined_child_refuses_template_exceeding_host_call_limit() {
+        let workspace = WorkspaceTemplateSnapshot {
+            head: "abc".to_owned(),
+            tree_id: "tree".to_owned(),
+            changed_files: Vec::new(),
+            diff: serde_json::json!([]),
+            has_provider: true,
+        };
+        let err = render_template_confined_with_host(
+            &EvalChildProgram::this_executable(),
+            EvalChildLimits::default(),
+            "spam",
+            "{% for i in range(20) %}{{ workspace.query('@') }}{% endfor %}",
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(workspace),
+            None,
+            None,
+            |_| ParentHostReply::Value(serde_json::json!([])),
+        )
+        .expect_err("excessive host queries must be refused");
+        assert!(
+            err.to_string()
+                .contains("template_host_call_limit_exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confined_child_renders_validate_feedback_and_bounds_fuel() {
+        let fragment = render_validate_feedback_confined(
+            &EvalChildProgram::this_executable(),
+            EvalChildLimits::default(),
+            "\nFIX: {{ error }}",
+            "missing field",
+            None,
+        )
+        .expect("confined validate feedback");
+        assert_eq!(fragment, "\nFIX: missing field");
+
+        let err = render_validate_feedback_confined(
+            &EvalChildProgram::this_executable(),
+            EvalChildLimits::default(),
+            "{% for i in range(10000) %}{% for j in range(100) %}x{% endfor %}{% endfor %}",
+            "err",
+            Some(1_000),
+        )
+        .expect_err("runaway feedback template must exhaust fuel");
+        assert!(
+            err.to_string().to_lowercase().contains("fuel"),
+            "expected fuel error, got: {err}"
         );
     }
 }

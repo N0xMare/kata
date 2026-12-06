@@ -562,24 +562,25 @@ async fn submit_workflow_with_initial_inputs(
     run_target: Option<&kata_types::target::TargetSpec>,
 ) -> Result<Execution> {
     let run_target = run_target.map(ToString::to_string);
-    match submit_target(target)? {
-        SubmitTarget::LibraryRef(name) => Ok(client
-            .run_with_params(&name, initial_inputs, params, run_target.as_deref())
-            .await?),
-        SubmitTarget::StarlarkPath(path) => {
-            let text = read_workflow_starlark(&path)?;
-            let filename = path.to_string_lossy();
-            Ok(client
-                .run_starlark_with_params(
-                    &text,
-                    Some(&filename),
-                    initial_inputs,
-                    params,
-                    run_target.as_deref(),
-                )
-                .await?)
-        }
+    let lib = kata_program::library::WorkflowLibrary::default_roots();
+    let path = match submit_target(target)? {
+        SubmitTarget::LibraryRef(name) => lib
+            .resolve(&name)
+            .with_context(|| format!("workflow {name:?} not found in local library"))?,
+        SubmitTarget::StarlarkPath(path) => path,
+    };
+    let mut roots = lib.roots().to_vec();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !roots.iter().any(|r| r == parent)
+    {
+        roots.insert(0, parent.to_path_buf());
     }
+    let bundle = kata_program::bundle::pack_source_bundle_from_file(&path, &roots, None)
+        .with_context(|| format!("pack SourceBundle for {}", path.display()))?;
+    Ok(client
+        .run_source_bundle_with_params(&bundle, initial_inputs, params, run_target.as_deref())
+        .await?)
 }
 pub(super) async fn submit_and_observe_workflow(
     client: &KataClient,
@@ -735,14 +736,6 @@ struct SubmitSummary {
 pub(crate) enum SubmitTarget {
     LibraryRef(String),
     StarlarkPath(PathBuf),
-}
-pub(crate) fn read_workflow_starlark(path: &Path) -> Result<String, OpError> {
-    std::fs::read_to_string(path).map_err(|error| {
-        OpError::usage(format!(
-            "reading workflow Starlark from {}: {error}",
-            path.display()
-        ))
-    })
 }
 #[derive(Debug, Serialize)]
 struct ExecutionOutputs {

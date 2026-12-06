@@ -48,7 +48,7 @@ async fn run_compiles_and_submits_an_inline_starlark_body() {
     let value = invoke_operation(
         &executor,
         Operation::Run,
-        json!({ "workflow_starlark": VALID_INLINE, "workflow_filename": "inline-demo.star" }),
+        json!({ "source_bundle": source_bundle_for_starlark_named("inline-demo.star", VALID_INLINE) }),
     )
     .await
     .expect("an inline .star body compiles + submits through the op");
@@ -79,7 +79,7 @@ async fn run_returns_structured_diagnostics_for_a_bad_inline_body() {
     let err = invoke_operation(
         &executor,
         Operation::Run,
-        json!({ "workflow_starlark": "workflow(\"broken\", root = [does_not_exist])\n" }),
+        json!({ "source_bundle": source_bundle_for_starlark("workflow(\"broken\", root = [does_not_exist])\n") }),
     )
     .await
     .expect_err("a malformed inline body is rejected, not booted");
@@ -104,7 +104,10 @@ async fn run_rejects_both_ref_and_inline_body() {
     let err = invoke_operation(
         &executor,
         Operation::Run,
-        json!({ "workflow": "kata-loop", "workflow_starlark": VALID_INLINE }),
+        json!({
+            "source_bundle": source_bundle_for_starlark(VALID_INLINE),
+            "workflow_starlark": VALID_INLINE,
+        }),
     )
     .await
     .expect_err("exactly one workflow source is allowed");
@@ -112,8 +115,24 @@ async fn run_rejects_both_ref_and_inline_body() {
     assert_eq!(err.code, OpErrorCode::Usage, "got {err:?}");
     assert!(
         err.message.contains("exactly one"),
-        "the error explains the ref-XOR-inline rule, got {err:?}"
+        "the error explains the single-source rule, got {err:?}"
     );
+
+    // Raw workflow/workflow_starlark without source_bundle are refused on the
+    // server face (workstation CLI / MCP pack SourceBundle before calling /ops).
+    for raw in [
+        json!({ "workflow": "kata-loop" }),
+        json!({ "workflow_starlark": VALID_INLINE }),
+    ] {
+        let err = invoke_operation(&executor, Operation::Run, raw)
+            .await
+            .expect_err("server /ops/run must refuse unpacked workflow sources");
+        assert_eq!(err.code, OpErrorCode::Usage, "got {err:?}");
+        assert!(
+            err.message.contains("server_requires_source_bundle"),
+            "expected server_requires_source_bundle refusal, got {err:?}"
+        );
+    }
 }
 
 #[kata_test_utils::kata_timeout]
@@ -128,8 +147,8 @@ async fn run_rejects_a_request_with_no_workflow_source() {
 
     assert_eq!(err.code, OpErrorCode::Usage, "got {err:?}");
     assert!(
-        err.message.contains("requires a workflow source"),
-        "the error explains a source is required, got {err:?}"
+        err.message.contains("source_bundle"),
+        "the error explains a source_bundle is required, got {err:?}"
     );
 }
 
@@ -150,8 +169,7 @@ async fn run_with_wait_polls_to_a_terminal_status() {
         &executor,
         Operation::Run,
         json!({
-            "workflow_starlark": VALID_INLINE,
-            "workflow_filename": "inline-demo.star",
+            "source_bundle": source_bundle_for_starlark_named("inline-demo.star", VALID_INLINE),
             "wait": true,
         }),
     )
@@ -186,8 +204,7 @@ async fn run_with_wait_returns_non_terminal_at_the_bound_without_erroring() {
         &executor,
         Operation::Run,
         json!({
-            "workflow_starlark": VALID_INLINE,
-            "workflow_filename": "inline-demo.star",
+            "source_bundle": source_bundle_for_starlark_named("inline-demo.star", VALID_INLINE),
             "wait": true,
             "wait_timeout_secs": 1,
         }),
@@ -240,8 +257,7 @@ async fn run_refuses_a_wait_timeout_it_cannot_honor() {
 
     for (extra, label) in cases {
         let mut arguments = json!({
-            "workflow_starlark": VALID_INLINE,
-            "workflow_filename": "inline-demo.star",
+            "source_bundle": source_bundle_for_starlark_named("inline-demo.star", VALID_INLINE),
         });
         let object = arguments.as_object_mut().expect("an arguments object");
         for (key, value) in extra.as_object().expect("a case object") {
@@ -258,3 +274,5 @@ async fn run_refuses_a_wait_timeout_it_cannot_honor() {
         );
     }
 }
+
+kata_eval_child::eval_child_entry!();

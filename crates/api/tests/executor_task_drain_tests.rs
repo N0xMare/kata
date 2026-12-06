@@ -164,3 +164,5 @@ async fn drain_reports_task_registered_by_real_submit() {
         "the black-hole task must exceed the short drain budget"
     );
 }
+
+kata_eval_child::eval_child_entry!();

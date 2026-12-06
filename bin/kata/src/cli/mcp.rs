@@ -212,7 +212,7 @@ async fn invoke_remote(
     match op {
         Operation::Author => return invoke_local(op, arguments),
         Operation::Check => {
-            let req: CheckRequest = serde_json::from_value(arguments.clone())
+            let mut req: CheckRequest = serde_json::from_value(arguments.clone())
                 .map_err(|e| OpError::usage(format!("invalid check request: {e}")))?;
             let reads_local = req.all
                 || req.workflow.as_deref().is_some_and(|w| {
@@ -226,28 +226,103 @@ async fn invoke_remote(
                 let facts = client.deployment_facts().await.ok();
                 return check_local(&req, facts.as_ref());
             }
+            if req.source_bundle.is_none()
+                && let Some(workflow) = req
+                    .workflow
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let lib = WorkflowLibrary::default_roots();
+                let path = lib.resolve(workflow).map_err(|e| {
+                    OpError::not_found(format!("workflow {workflow:?} not found: {e}"))
+                })?;
+                let bundle = pack_bundle_for_file(&path, &lib)?;
+                req.source_bundle = Some(
+                    serde_json::to_value(&bundle)
+                        .map_err(|e| OpError::engine(format!("encode source_bundle: {e}")))?,
+                );
+                req.workflow = None;
+                let val = serde_json::to_value(&req)
+                    .map_err(|e| OpError::engine(format!("encode check request: {e}")))?;
+                return proxy_op(client, op, val).await;
+            }
         }
         Operation::Run => {
             let mut req: RunRequest = serde_json::from_value(arguments)
                 .map_err(|e| OpError::usage(format!("invalid run request: {e}")))?;
-            if let Some(workflow) = req.workflow.as_deref() {
-                let path = Path::new(workflow);
-                if path.is_file()
-                    || path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("star"))
+            let has_workflow = req
+                .workflow
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_inline = req
+                .workflow_starlark
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if req.source_bundle.is_none() {
+                if has_workflow && has_inline {
+                    return Err(OpError::usage(
+                        "`run` accepts exactly one workflow source: `workflow`, `workflow_starlark`, or `source_bundle`",
+                    ));
+                }
+                let lib = WorkflowLibrary::default_roots();
+                if let Some(workflow) = req
+                    .workflow
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    if !path.is_file() {
-                        return Err(OpError::not_found(format!(
-                            "workflow file not found: {}",
-                            path.display()
-                        )));
-                    }
-                    let star_src = std::fs::read_to_string(path)
-                        .map_err(|e| OpError::engine(format!("read {}: {e}", path.display())))?;
-                    req.workflow_starlark = Some(star_src);
-                    req.workflow_filename = Some(path.display().to_string());
+                    let path = Path::new(workflow);
+                    let resolved = if path.is_file()
+                        || workflow.contains(std::path::MAIN_SEPARATOR)
+                        || path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("star"))
+                    {
+                        if !path.is_file() {
+                            return Err(OpError::not_found(format!(
+                                "workflow file not found: {}",
+                                path.display()
+                            )));
+                        }
+                        path.to_path_buf()
+                    } else {
+                        lib.resolve(workflow).map_err(|e| {
+                            OpError::not_found(format!("workflow {workflow:?} not found: {e}"))
+                        })?
+                    };
+                    let bundle = pack_bundle_for_file(&resolved, &lib)?;
+                    req.source_bundle = Some(
+                        serde_json::to_value(&bundle)
+                            .map_err(|e| OpError::engine(format!("encode source_bundle: {e}")))?,
+                    );
                     req.workflow = None;
+                    req.workflow_filename = None;
+                } else if let Some(star_src) = req
+                    .workflow_starlark
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let entry = req
+                        .workflow_filename
+                        .as_deref()
+                        .and_then(|raw| Path::new(raw).file_name())
+                        .and_then(|name| name.to_str())
+                        .filter(|name| kata_types::bundle::validate_bundle_path(name).is_ok())
+                        .unwrap_or("inline.star");
+                    let bundle = kata_program::bundle::pack_source_bundle_from_starlark(
+                        entry,
+                        star_src,
+                        lib.roots(),
+                        None,
+                    )
+                    .map_err(|e| OpError::usage(e.to_string()))?;
+                    req.source_bundle = Some(
+                        serde_json::to_value(&bundle)
+                            .map_err(|e| OpError::engine(format!("encode source_bundle: {e}")))?,
+                    );
+                    req.workflow_starlark = None;
+                    req.workflow_filename = None;
                 }
             }
             let val = serde_json::to_value(&req)
@@ -274,6 +349,21 @@ async fn proxy_op(client: &KataClient, op: Operation, arguments: Value) -> Resul
             .error
             .unwrap_or_else(|| OpError::engine("remote op returned error without payload")))
     }
+}
+
+fn pack_bundle_for_file(
+    path: &Path,
+    lib: &WorkflowLibrary,
+) -> Result<kata_types::bundle::SourceBundle, OpError> {
+    let mut roots = lib.roots().to_vec();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !roots.iter().any(|r| r == parent)
+    {
+        roots.insert(0, parent.to_path_buf());
+    }
+    kata_program::bundle::pack_source_bundle_from_file(path, &roots, None)
+        .map_err(|e| OpError::usage(e.to_string()))
 }
 
 fn map_client_error(err: KataClientError) -> OpError {

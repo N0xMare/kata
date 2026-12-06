@@ -228,3 +228,5 @@ async fn workers_endpoint_has_no_provisioning_post_route() {
     let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+kata_eval_child::eval_child_entry!();

@@ -16,9 +16,7 @@ use crate::cli::FactoryCmd;
 use crate::cli::output::OutputFormat;
 
 use super::report_render::{ReportOutputMode, emit_report};
-use super::run::{
-    SubmitTarget, read_workflow_starlark, submit_and_observe_workflow, submit_target,
-};
+use super::run::submit_and_observe_workflow;
 use super::{block_on, client, emit, resolve_execution_id};
 
 /// Dispatch `kata factory ...`.
@@ -139,7 +137,6 @@ pub(crate) fn run_factory_cmd(api_url: &str, cmd: FactoryCmd, format: OutputForm
                 active,
                 decision_id,
                 action,
-                workflow,
                 channel,
                 input_id,
                 source,
@@ -148,10 +145,6 @@ pub(crate) fn run_factory_cmd(api_url: &str, cmd: FactoryCmd, format: OutputForm
             } => {
                 let execution_id =
                     resolve_execution_id(&client, api_url, execution_id, current, active).await?;
-                let workflow_source = workflow
-                    .as_deref()
-                    .map(controller_apply_workflow_source)
-                    .transpose()?;
                 let response = client
                     .apply_controller_decision(
                         &execution_id,
@@ -162,15 +155,6 @@ pub(crate) fn run_factory_cmd(api_url: &str, cmd: FactoryCmd, format: OutputForm
                             source: Some(source),
                             reason: None,
                             park_ref_name: name,
-                            workflow_ref: workflow_source
-                                .as_ref()
-                                .and_then(|source| source.workflow_ref.clone()),
-                            workflow_starlark: workflow_source
-                                .as_ref()
-                                .and_then(|source| source.workflow_starlark.clone()),
-                            workflow_filename: workflow_source
-                                .as_ref()
-                                .and_then(|source| source.workflow_filename.clone()),
                             external_input_channel: channel,
                             external_input_id: input_id,
                             resume_claimed_side_effect,
@@ -325,32 +309,6 @@ pub(super) fn factory_initial_context_inputs(
         target_stage,
         payload,
     }])
-}
-#[derive(Debug)]
-#[allow(
-    clippy::struct_field_names,
-    reason = "fields mirror the `workflow_*` shape of ExecutionControllerApplyRequest"
-)]
-pub(super) struct ControllerApplyWorkflowSource {
-    pub(super) workflow_ref: Option<String>,
-    pub(super) workflow_starlark: Option<String>,
-    pub(super) workflow_filename: Option<String>,
-}
-pub(super) fn controller_apply_workflow_source(
-    target: &str,
-) -> Result<ControllerApplyWorkflowSource> {
-    match submit_target(target)? {
-        SubmitTarget::LibraryRef(name) => Ok(ControllerApplyWorkflowSource {
-            workflow_ref: Some(name),
-            workflow_starlark: None,
-            workflow_filename: None,
-        }),
-        SubmitTarget::StarlarkPath(path) => Ok(ControllerApplyWorkflowSource {
-            workflow_ref: None,
-            workflow_starlark: Some(read_workflow_starlark(&path)?),
-            workflow_filename: Some(path.display().to_string()),
-        }),
-    }
 }
 #[derive(Debug, Serialize)]
 struct FactoryControllerApplyResult {

@@ -650,7 +650,12 @@ impl WorkflowRunner {
         );
         let augmented = if is_agent {
             super::effect::EffectCoerceRetryPolicy::from_policies(&checked_stage.policies)
-                .build_retry_prompt(&retry.base, &original_prompt, &retry.error)?
+                .build_retry_prompt(
+                    &retry.base,
+                    &original_prompt,
+                    &retry.error,
+                    self.eval_child_program.as_ref(),
+                )?
         } else {
             original_prompt
         };

@@ -174,11 +174,13 @@ async fn a_host_net_agent_capsule_names_the_nodes_allowlist_on_every_face() {
     .unwrap()
     .into_router();
 
+    let host_bundle = source_bundle_for_starlark_named("host-review.star", HOST_PACK);
+
     // FACE 1 — the `check` operation (the MCP/REST op contract).
     let check = invoke_operation(
         &stack.executor,
         Operation::Check,
-        json!({ "workflow": HOST_PACK_NAME }),
+        json!({ "source_bundle": &host_bundle }),
     )
     .await
     .expect("the pack checks on the installed node");
@@ -193,26 +195,49 @@ async fn a_host_net_agent_capsule_names_the_nodes_allowlist_on_every_face() {
         "check: {check}"
     );
 
-    // FACE 2 — the REST workflow preflight.
-    let (status, workflow) =
-        get_json(&router, &format!("/api/v1/workflows/{HOST_PACK_NAME}")).await;
-    assert_eq!(status, StatusCode::OK, "{workflow}");
-    let review = workflow["preflight"]["stages"]
-        .as_array()
-        .unwrap()
+    // FACE 2 — the REST `/api/v1/ops/check` preflight and confined artifact.
+    let (status, rest_check) = post_json(
+        &router,
+        "/api/v1/ops/check",
+        json!({ "source_bundle": &host_bundle }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_check}");
+    assert_eq!(
+        rest_check["data"]["capsule_networks"],
+        json!([{
+            "stage": "review",
+            "agent": "default",
+            "posture": "egress",
+            "allowlist": expected,
+        }]),
+        "REST ops/check: {rest_check}"
+    );
+    let artifact = stack
+        .executor
+        .check_source_bundle(&host_bundle)
+        .expect("confined bundle check");
+    let review = artifact
+        .preflight
+        .stages
         .iter()
-        .find(|stage| stage["stage"] == "review")
+        .find(|stage| stage.stage == "review")
         .expect("the review stage's preflight");
     assert_eq!(
-        review["capsule_networks"],
+        serde_json::to_value(&review.capsule_networks).unwrap(),
         json!([{
             "agent": "default",
             "network": { "posture": "egress", "allowlist": expected },
         }]),
-        "preflight: {review}"
+        "preflight: {review:?}"
     );
     assert_eq!(
-        review["execution_class"]["axes"]["network"], "unrestricted",
+        review
+            .execution_class
+            .as_ref()
+            .expect("execution_class")
+            .axes["network"],
+        "unrestricted",
         "the frozen class claims no offline network for a model stage"
     );
 
@@ -381,6 +406,14 @@ async fn a_nanocode_offline_agent_capsule_is_offline_on_every_face() {
             env: std::collections::BTreeMap::new(),
         },
     )]));
+    // Refresh the executor's DeploymentFacts snapshot after installing the
+    // nanocode agent block so the confined eval-child sees the updated facts.
+    let executor = Arc::new(
+        (*stack.executor).clone().with_deployment_facts(
+            kata_types::deployment_facts::DeploymentFacts::from_installed_process()
+                .expect("installed node facts"),
+        ),
+    );
     // A network object names no allowlist when it holds none.
     let offline = json!({ "posture": "offline" });
     let health = Arc::new(SystemHealth::new());
@@ -390,16 +423,18 @@ async fn a_nanocode_offline_agent_capsule_is_offline_on_every_face() {
             bind: "127.0.0.1:0".into(),
             auth: ApiAuthConfig::Disabled {},
         },
-        AppState::with_executor(health, Arc::clone(&stack.executor)),
+        AppState::with_executor(health, Arc::clone(&executor)),
     )
     .unwrap()
     .into_router();
 
+    let bundle = source_bundle_for_starlark_named("offline-review.star", PACK);
+
     // FACE 1 — the `check` operation.
     let check = invoke_operation(
-        &stack.executor,
+        &executor,
         Operation::Check,
-        json!({ "workflow": PACK_NAME }),
+        json!({ "source_bundle": &bundle }),
     )
     .await
     .expect("the pack checks on the nanocode node");
@@ -409,22 +444,40 @@ async fn a_nanocode_offline_agent_capsule_is_offline_on_every_face() {
         "check: {check}"
     );
 
-    // FACE 2 — the REST workflow preflight.
-    let (status, workflow) = get_json(&router, &format!("/api/v1/workflows/{PACK_NAME}")).await;
-    assert_eq!(status, StatusCode::OK, "{workflow}");
-    let review = workflow["preflight"]["stages"]
-        .as_array()
-        .unwrap()
+    // FACE 2 — the REST `/api/v1/ops/check` preflight and confined artifact.
+    let (status, rest_check) = post_json(
+        &router,
+        "/api/v1/ops/check",
+        json!({ "source_bundle": &bundle }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_check}");
+    assert_eq!(
+        rest_check["data"]["capsule_networks"],
+        json!([{ "stage": "review", "agent": "default", "posture": "offline", "allowlist": [] }]),
+        "REST ops/check: {rest_check}"
+    );
+    let artifact = executor
+        .check_source_bundle(&bundle)
+        .expect("confined bundle check");
+    let review = artifact
+        .preflight
+        .stages
         .iter()
-        .find(|stage| stage["stage"] == "review")
+        .find(|stage| stage.stage == "review")
         .expect("the review stage's preflight");
     assert_eq!(
-        review["capsule_networks"],
+        serde_json::to_value(&review.capsule_networks).unwrap(),
         json!([{ "agent": "default", "network": offline }]),
-        "preflight: {review}"
+        "preflight: {review:?}"
     );
     assert_eq!(
-        review["execution_class"]["axes"]["network"], "unrestricted",
+        review
+            .execution_class
+            .as_ref()
+            .expect("execution_class")
+            .axes["network"],
+        "unrestricted",
         "the frozen class claims no offline network for a model stage"
     );
 
@@ -498,3 +551,5 @@ async fn a_nanocode_offline_agent_capsule_is_offline_on_every_face() {
         "no face names the node's authority: {shown_text}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

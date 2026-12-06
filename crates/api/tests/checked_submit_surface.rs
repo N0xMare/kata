@@ -63,8 +63,9 @@ fn public_inspect_helpers_compile_to_execution_program_artifacts() {
             "build_workflow_compiled_artifact_from_file_with_facts",
             "build_starlark_workflow_compiled_artifact",
             "build_starlark_workflow_compiled_artifact_with_facts",
+            "build_workflow_compiled_artifact_from_bundle_with_facts",
         ]),
-        "inspect/preflight must expose exactly the file-backed and inline-Starlark checked artifact builders (with and without explicit DeploymentFacts)"
+        "inspect/preflight must expose exactly the file-backed, inline-Starlark, and SourceBundle checked artifact builders"
     );
 
     let workflow_lib =
@@ -169,23 +170,15 @@ fn production_submit_request_schemas_are_starlark_only() {
     // the only added field, reviewed here.
     assert_eq!(
         named_struct_field_names(&rest, "CreateExecutionBody"),
-        owned_names(&[
-            "ref_name",
-            "starlark",
-            "filename",
-            "source_bundle",
-            "external_inputs",
-            "params",
-            "target"
-        ]),
-        "POST /executions request fields drifted; workflow sources must remain workflow_ref, workflow_starlark, or source_bundle (params and target are not sources)"
+        owned_names(&["source_bundle", "external_inputs", "params", "target"]),
+        "POST /executions request fields drifted; source_bundle is the sole workflow source (params and target are not sources)"
     );
     let body = named_struct_body(&rest, "CreateExecutionBody");
     assert!(
-        body.contains("rename = \"workflow_ref\"")
-            && body.contains("rename = \"workflow_starlark\"")
-            && body.contains("rename = \"workflow_filename\""),
-        "REST submit wire fields must stay pinned to workflow_ref, workflow_starlark, and workflow_filename"
+        !body.contains("workflow_ref")
+            && !body.contains("workflow_starlark")
+            && !body.contains("workflow_filename"),
+        "REST submit wire fields must not carry legacy workflow_ref, workflow_starlark, or workflow_filename"
     );
 
     let op_requests = fs::read_to_string(repo_root.join("crates/op-contract/src/requests.rs"))
@@ -196,6 +189,7 @@ fn production_submit_request_schemas_are_starlark_only() {
             "workflow",
             "workflow_starlark",
             "workflow_filename",
+            "source_bundle",
             "params",
             "target",
             "wait",
@@ -209,24 +203,16 @@ fn production_submit_request_schemas_are_starlark_only() {
         .expect("read client request types");
     assert_eq!(
         named_struct_field_names(&client, "CreateExecutionBody"),
-        owned_names(&[
-            "ref_name",
-            "starlark",
-            "filename",
-            "source_bundle",
-            "external_inputs",
-            "params",
-            "target"
-        ]),
+        owned_names(&["source_bundle", "external_inputs", "params", "target"]),
         "client execution request gained an unreviewed workflow source (params and target are \
          not sources)"
     );
     let client_body = named_struct_body(&client, "CreateExecutionBody");
     assert!(
-        client_body.contains("rename = \"workflow_ref\"")
-            && client_body.contains("rename = \"workflow_starlark\"")
-            && client_body.contains("rename = \"workflow_filename\""),
-        "client submit wire fields must stay pinned to workflow_ref, workflow_starlark, and workflow_filename"
+        !client_body.contains("workflow_ref")
+            && !client_body.contains("workflow_starlark")
+            && !client_body.contains("workflow_filename"),
+        "client submit wire fields must send source_bundle only"
     );
 }
 
@@ -269,9 +255,14 @@ fn executor_public_surface_requires_execution_program_submission() {
         "WorkflowExecutor must expose ExecutionProgram submission as the public execution boundary"
     );
     assert!(
-        executor.contains("pub fn compile_ref_execution_program(")
-            && executor.contains("pub fn compile_inline_starlark_execution_program("),
-        "API compile helpers must return ExecutionProgram for every supported Starlark source form"
+        executor.contains("pub fn compile_source_bundle(")
+            && executor.contains("pub fn check_source_bundle("),
+        "WorkflowExecutor must expose confined SourceBundle compile/check helpers"
+    );
+    assert!(
+        !executor.contains("pub fn compile_ref_execution_program(")
+            && !executor.contains("pub fn compile_inline_starlark_execution_program("),
+        "WorkflowExecutor must not expose legacy server-side filesystem/inline compile helpers"
     );
     assert!(
         !executor.contains("pub fn compile_inline_toml_execution_program("),
@@ -969,8 +960,7 @@ fn is_raw_dispatch_allowlisted(path: &Path) -> bool {
 /// Direct compiler calls covered by this lexical census. Calls through other
 /// helpers are not transitively attributed to their callers by this scanner.
 const COMPILE_SURFACES: &[&str] = &[
-    "compile_ref_execution_program",
-    "compile_inline_starlark_execution_program",
+    "compile_source_bundle",
     "compile_execution_program",
     "compile_execution_program_with_library",
     "compile_execution_program_with_library_and_facts",
@@ -1014,13 +1004,8 @@ enum CompileSiteClass {
 const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
     // -- submit faces: the compile creates the run ---------------------------
     (
-        "crates/api/src/executor/compile.rs",
-        "compile_inline_starlark_execution_program",
-        CompileSiteClass::SubmitFace,
-    ),
-    (
         "crates/api/src/executor/mod.rs",
-        "compile_ref_execution_program",
+        "compile_source_bundle",
         CompileSiteClass::SubmitFace,
     ),
     (

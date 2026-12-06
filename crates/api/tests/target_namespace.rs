@@ -34,7 +34,7 @@ struct Rig {
     provider: Arc<dyn ExecutionWorkspaceProvider>,
     repo: PathBuf,
     stack: ExecutorStack,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// `git <args>` in `repo`, asserted successful, stdout verbatim.
@@ -100,16 +100,17 @@ fn boot_rig(name: &str, pack: &str, seed: impl FnOnce(&Path)) -> Rig {
         provider,
         repo,
         stack,
-        _dir: dir,
+        dir,
     }
 }
 
 /// Submit `workflow` over REST with the default (trunk) target and wait for it.
 async fn run(rig: &Rig, workflow: &str) -> (String, kata_api::executor::ExecutionRecord) {
+    let bundle = common::source_bundle_from_roots(&[rig.dir.path().to_path_buf()], workflow);
     let (status, body) = post_json(
         &rig.router,
         "/api/v1/executions",
-        json!({ "workflow_ref": workflow }),
+        json!({ "source_bundle": bundle }),
     )
     .await;
     assert!(status.is_success(), "submit {workflow}: {status} {body}");
@@ -365,7 +366,10 @@ async fn a_resumed_execution_renders_its_frozen_target() {
     rig.stack.mock.push(kata_test_utils::MockResponse::Echo);
     let program = rig
         .executor
-        .compile_ref_execution_program("resume")
+        .compile_source_bundle(&common::source_bundle_from_roots(
+            &[rig.dir.path().to_path_buf()],
+            "resume",
+        ))
         .expect("the pack compiles");
     let execution = Ulid::new();
     let frozen = rig
@@ -478,3 +482,5 @@ workflow("command", root = render, worktree_isolated = True)
         );
     }
 }
+
+kata_eval_child::eval_child_entry!();

@@ -966,14 +966,10 @@ fn park_node(
             .expect("open jj backend"),
     );
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(kata_program::library::WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        .with_cache_store(Arc::clone(&rig.store))
-        .with_workspace_provider(provider),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            .with_cache_store(Arc::clone(&rig.store))
+            .with_workspace_provider(provider),
     );
     let delivery = kata_workflow::delivery_service::DeliveryService::new(
         Arc::clone(executor.execution_lifecycle().db()),
@@ -1480,3 +1476,5 @@ async fn a_terminalizing_failed_repair_keeps_an_explicit_park_as_written() {
         Some(git_commit)
     );
 }
+
+kata_eval_child::eval_child_entry!();

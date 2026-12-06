@@ -1242,8 +1242,23 @@ async fn run_workflow_submit(
             .run_source_bundle_with_params(&bundle, &[], &params, target.as_deref())
             .await?
     } else {
+        let lib = WorkflowLibrary::default_roots();
+        let resolved = lib
+            .resolve(&workflow)
+            .with_context(|| format!("workflow {workflow:?} not found in local library"))?;
+        let roots = roots_with_file_parent(&resolved);
+        let expected_hash = if pin_hash {
+            let artifact =
+                build_workflow_compiled_artifact_from_file_with_facts(&resolved, &roots, None)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(artifact.execution_program.program_hash)
+        } else {
+            None
+        };
+        let bundle = pack_source_bundle_from_file(&resolved, &roots, expected_hash)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         client
-            .run_with_params(&workflow, &[], &params, target.as_deref())
+            .run_source_bundle_with_params(&bundle, &[], &params, target.as_deref())
             .await?
     };
 

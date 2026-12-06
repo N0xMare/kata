@@ -213,13 +213,9 @@ fn boot_with_parked_effect(
         .with_execution_lifecycle(face.clone()),
     );
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            dispatcher,
-            supervisor,
-            Arc::new(kata_program::library::WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(face)
-        .with_workspace_provider(Arc::new(backend)),
+        WorkflowExecutor::new(dispatcher, supervisor)
+            .with_execution_lifecycle(face)
+            .with_workspace_provider(Arc::new(backend)),
     );
     let health = Arc::new(kata_core::SystemHealth::new());
     health.report(

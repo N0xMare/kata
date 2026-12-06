@@ -1988,3 +1988,5 @@ fn an_agent_turns_session_evidence_is_on_the_record_the_operator_reads() {
         "one row per accepted attempt, not per evidence row served"
     );
 }
+
+kata_eval_child::eval_child_entry!();

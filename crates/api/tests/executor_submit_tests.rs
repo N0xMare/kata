@@ -2769,13 +2769,11 @@ workflow("needs-shell", root = only)
 "#,
     )
     .unwrap();
-    let executor = build_executor(
-        supervisor,
-        Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()])),
-    );
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let executor = build_executor(supervisor, Arc::new(WorkflowLibrary::new(roots.clone())));
 
     let control = executor
-        .compile_ref_execution_program("needs-shell")
+        .compile_source_bundle(&common::source_bundle_from_roots(&roots, "needs-shell"))
         .expect("the control compiles");
     let err = executor
         .submit_execution_program(control)
@@ -2787,7 +2785,7 @@ workflow("needs-shell", root = only)
     );
 
     let program = executor
-        .compile_ref_execution_program("main-only")
+        .compile_source_bundle(&common::source_bundle_from_roots(&roots, "main-only"))
         .expect("the main-resolved pack compiles");
     executor
         .submit_execution_program(program)
@@ -2850,14 +2848,12 @@ workflow("needs-shell", root = only)
 "#,
     )
     .unwrap();
-    let executor = build_executor(
-        supervisor,
-        Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()])),
-    );
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let executor = build_executor(supervisor, Arc::new(WorkflowLibrary::new(roots.clone())));
 
     for refused in ["needs-shell", "invokes-a-shell-child"] {
         let program = executor
-            .compile_ref_execution_program(refused)
+            .compile_source_bundle(&common::source_bundle_from_roots(&roots, refused))
             .expect("the control compiles");
         let err = executor
             .submit_execution_program(program)
@@ -2874,7 +2870,7 @@ workflow("needs-shell", root = only)
 
     for admitted in ["snapshot-and-sleep", "invokes-a-main-only-child"] {
         let program = executor
-            .compile_ref_execution_program(admitted)
+            .compile_source_bundle(&common::source_bundle_from_roots(&roots, admitted))
             .expect("the main-resolved pack compiles");
         executor
             .submit_execution_program(program)
@@ -2928,7 +2924,8 @@ workflow("parent", root = [ctx])
 "#,
     )
     .unwrap();
-    let library = Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()]));
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let library = Arc::new(WorkflowLibrary::new(roots.clone()));
 
     let supervisor = Arc::new(WorkerPoolSupervisor::new());
     let executor = build_executor(Arc::clone(&supervisor), library);
@@ -2938,8 +2935,9 @@ workflow("parent", root = [ctx])
         &["agent:shell", "agent:default"],
         kata_types::containment_claim::ClaimedContainment::unstated_no_handshake(),
     );
+    let parent_bundle = common::source_bundle_from_roots(&roots, "parent");
     let program = executor
-        .compile_ref_execution_program("parent")
+        .compile_source_bundle(&parent_bundle)
         .expect("the parent compiles, binding its child and grandchild");
     let Err(err) = executor.submit_execution_program(program) else {
         panic!("the grandchild's model stage needs a certified worker, and none states one");
@@ -2963,7 +2961,7 @@ workflow("parent", root = [ctx])
         kata_workflow::test_harness::rig_worker_containment(),
     );
     let program = executor
-        .compile_ref_execution_program("parent")
+        .compile_source_bundle(&parent_bundle)
         .expect("the parent compiles");
     executor
         .submit_execution_program(program)
@@ -3024,22 +3022,27 @@ workflow("effects-only", root = [snap, publish], worktree_isolated = True)
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn compile_ref_missing_returns_not_found() {
-    let stack = boot_executor();
-    let executor = Arc::clone(&stack.executor);
-    let err = executor
-        .compile_ref_execution_program("does-not-exist")
-        .unwrap_err();
-    assert!(matches!(err, ExecutorError::RefNotFound(_)));
+async fn compile_source_bundle_fails_closed_when_eval_child_unwired() {
+    let supervisor = Arc::new(WorkerPoolSupervisor::new());
+    let dispatcher = Arc::new(kata_workflow::dispatcher::Dispatcher::new(
+        Arc::clone(&supervisor),
+        Arc::new(kata_transport::heartbeat::HeartbeatMonitor::new(
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )),
+        InFlightLedger::in_memory(),
+    ));
+    let executor = kata_api::executor::WorkflowExecutor::new(dispatcher, supervisor);
+    let bundle = common::source_bundle_for_starlark(
+        "only = stage(id = \"only\", prompt = \"hi\")\nworkflow(\"sample\", root = only)\n",
+    );
+    let err = executor.compile_source_bundle(&bundle).unwrap_err();
+    assert!(matches!(err, ExecutorError::EvalChildNotWired));
 }
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn compile_ref_and_submit_roundtrips_through_library() {
-    // Build a library over a tempdir with one Starlark workflow, then
-    // drive a full submit through the executor. Proves the
-    // workflow-ref submission path the HTTP handler uses works
-    // without the HTTP layer.
+async fn compile_source_bundle_and_submit_roundtrips_through_eval_child() {
     use tempfile::TempDir;
     let lib_dir = TempDir::new().unwrap();
     std::fs::write(
@@ -3051,13 +3054,14 @@ workflow("sample", root = only)
     )
     .unwrap();
 
-    let stack = common::boot_executor_with_library(
-        Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()])),
-        None,
-    );
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let stack =
+        common::boot_executor_with_library(Arc::new(WorkflowLibrary::new(roots.clone())), None);
     let executor = Arc::clone(&stack.executor);
 
-    let program = executor.compile_ref_execution_program("sample").unwrap();
+    let program = executor
+        .compile_source_bundle(&common::source_bundle_from_roots(&roots, "sample"))
+        .unwrap();
     let id = executor.submit_execution_program(program).unwrap();
     let rec = wait_terminal(&executor, &id).await;
     assert_eq!(rec.status, ExecutionStatus::Completed);
@@ -3066,7 +3070,7 @@ workflow("sample", root = only)
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn compile_ref_preserves_human_request_extensions() {
+async fn compile_source_bundle_preserves_human_request_extensions() {
     use tempfile::TempDir;
     let lib_dir = TempDir::new().unwrap();
     std::fs::write(
@@ -3098,10 +3102,13 @@ workflow(
         vec!["agent:default".to_string()],
         kata_workflow::test_harness::rig_worker_containment(),
     );
-    let library = Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()]));
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let library = Arc::new(WorkflowLibrary::new(roots.clone()));
     let executor = build_executor(Arc::clone(&supervisor), library);
 
-    let program = executor.compile_ref_execution_program("checked").unwrap();
+    let program = executor
+        .compile_source_bundle(&common::source_bundle_from_roots(&roots, "checked"))
+        .unwrap();
     assert_eq!(program.workflow_name.as_str(), "checked");
     assert_eq!(program.human_request_queue.requests.len(), 1);
     assert_eq!(
@@ -5328,3 +5335,5 @@ async fn terminalizing_cancel_reconciles_abandoned_main_work_while_worker_attemp
         "a non-terminal worker capsule attempt MUST remain detected and never be masked"
     );
 }
+
+kata_eval_child::eval_child_entry!();

@@ -191,9 +191,7 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
         // --- OPERATE: reads + workload-driving mutations ------------------
         (
             &Method::GET,
-            "/api/v1/workflows"
-            | "/api/v1/workflows/{name}"
-            | "/api/v1/executions"
+            "/api/v1/executions"
             | "/api/v1/executions/{id}"
             | "/api/v1/executions/{id}/graph"
             | "/api/v1/executions/{id}/workspace"

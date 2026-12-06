@@ -9,7 +9,6 @@ use kata_api::server::ApiServer;
 use kata_api::state::AppState;
 use kata_client::KataClient;
 use kata_core::{InFlightLedger, SubsystemHealth, SubsystemId, SystemHealth};
-use kata_program::library::WorkflowLibrary;
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_transport::transport::WorkerTransport;
 use kata_transport::{InProcessTransport, WorkerPoolSupervisor};
@@ -24,8 +23,7 @@ fn executor_with_supervisor(supervisor: Arc<WorkerPoolSupervisor>) -> Arc<Workfl
     ));
     let ledger = InFlightLedger::in_memory();
     let dispatcher = Arc::new(Dispatcher::new(Arc::clone(&supervisor), heartbeat, ledger));
-    let library = Arc::new(WorkflowLibrary::new(vec![]));
-    Arc::new(WorkflowExecutor::new(dispatcher, supervisor, library))
+    Arc::new(WorkflowExecutor::new(dispatcher, supervisor))
 }
 
 fn state_with_executor(executor: Arc<WorkflowExecutor>) -> AppState {

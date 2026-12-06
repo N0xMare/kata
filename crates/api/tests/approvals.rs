@@ -1023,3 +1023,5 @@ async fn pending_approvals_sorted_oldest_first() {
         prev = since;
     }
 }
+
+kata_eval_child::eval_child_entry!();

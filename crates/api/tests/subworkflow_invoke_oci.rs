@@ -21,7 +21,6 @@ use kata_api::executor::WorkflowExecutor;
 use kata_program::execution_program::{
     ExecutionProgram, compile_starlark_execution_program, lower_stage_operation, occurrence_for,
 };
-use kata_program::library::WorkflowLibrary;
 use kata_transport::types::DispatchFrame;
 use kata_types::workflow::{ExecutionId, StageId};
 use kata_workflow::execution_program_store::ExecutionInvocation;
@@ -92,14 +91,10 @@ fn node_with(
     let rig = OciNodeRig::open(node_dir.path());
     rig.declare_bound_environment();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        // The node's content store, which the capsule route publishes a capsule into.
-        .with_cache_store(Arc::clone(&rig.store)),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            // The node's content store, which the capsule route publishes a capsule into.
+            .with_cache_store(Arc::clone(&rig.store)),
     );
     executor.install_child_spawning();
     let worker = worker(&rig, Arc::clone(node_dir));

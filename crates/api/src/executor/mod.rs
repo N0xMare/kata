@@ -29,7 +29,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -44,9 +43,8 @@ use kata_effects_contract::{
 };
 use kata_program::execution_program::{
     DURABLE_EXECUTION_CLASS_REFUSAL_RECOURSE, EXECUTION_PROGRAM_SCHEMA_VERSION, ExecutionProgram,
-    compile_execution_program_from_file, rederive_program_hash,
+    rederive_program_hash,
 };
-use kata_program::library::WorkflowLibrary;
 use kata_program::preflight::WorkflowCompiledArtifact;
 use kata_transport::WorkerPoolSupervisor;
 use kata_types::agent_run::{
@@ -133,7 +131,6 @@ pub use kata_program::execution_program::AGENT_RUN_STAGE_NAME;
 
 #[cfg(test)]
 mod cancel_latch_tests;
-mod compile;
 mod controller_application;
 mod evidence_merge;
 #[cfg(test)]
@@ -151,7 +148,6 @@ mod stop_discharge;
 mod validation_gate;
 mod worker_selection;
 
-pub use compile::compile_inline_starlark_execution_program;
 use evidence_merge::execution_evidence_from_records;
 use memory_writeback::WorkflowIterationWriteback;
 pub use memory_writeback::persist_workflow_memory_writebacks;
@@ -241,10 +237,10 @@ pub enum ExecutorError {
     /// with it, and nothing moved.
     #[error("target conflict: {0}")]
     TargetConflict(TargetRefusal),
-    /// Workflow name supplied via `workflow_ref` did not resolve in
-    /// the library. 404.
-    #[error("workflow {0:?} not found in library")]
-    RefNotFound(String),
+    /// Confined evaluation child (`kata-eval-child`) is not wired on this
+    /// executor, so submitted `SourceBundle`s cannot be compiled. 503.
+    #[error("eval_child_not_wired: confined evaluation child is not configured on this node")]
+    EvalChildNotWired,
     /// The runner itself refused to start (e.g. invalid DAG shape).
     /// 500 — this is a kata-internal bug, not a client problem.
     #[error("failed to build WorkflowRunner: {0}")]
@@ -479,7 +475,12 @@ pub struct BootControllerApplicationReconcileSummary {
 pub struct WorkflowExecutor {
     supervisor: Arc<WorkerPoolSupervisor>,
     dispatcher: Arc<Dispatcher>,
-    library: Arc<WorkflowLibrary>,
+    /// Confined one-shot evaluation child used for compiling submitted
+    /// `SourceBundle`s and rendering stage/feedback templates (ADR 0003 A3).
+    eval_child_program: Option<kata_eval_child::EvalChildProgram>,
+    /// Server's deployment-facts snapshot handed to confined `SourceBundle`
+    /// compilation and preflight checks.
+    deployment_facts: Option<Arc<kata_types::deployment_facts::DeploymentFacts>>,
     /// Optional per-stage cache store. When set, every
     /// `WorkflowRunner` built by `submit` is threaded a clone so
     /// cacheable stages can skip dispatch on a hit. `None` keeps
@@ -917,8 +918,7 @@ impl ChildInvoker for ExecutorChildInvoker {
 }
 
 impl WorkflowExecutor {
-    /// Build a new executor over the given dispatcher, supervisor,
-    /// and library.
+    /// Build a new executor over the given dispatcher and supervisor.
     ///
     /// The **dispatcher** is where runs actually execute: the executor accepts
     /// a checked `ExecutionProgram`, then hands that
@@ -928,20 +928,14 @@ impl WorkflowExecutor {
     /// would also orphan such a submission, but doing the check here lets the
     /// executor return the nicer error without having to spin up and tear down
     /// a runner.
-    ///
-    /// `library` is used only for `workflow_ref` lookups on submit;
-    /// inline definitions bypass it entirely.
     #[must_use]
-    pub fn new(
-        dispatcher: Arc<Dispatcher>,
-        supervisor: Arc<WorkerPoolSupervisor>,
-        library: Arc<WorkflowLibrary>,
-    ) -> Self {
+    pub fn new(dispatcher: Arc<Dispatcher>, supervisor: Arc<WorkerPoolSupervisor>) -> Self {
         let execution_lifecycle = dispatcher.execution_lifecycle();
         Self {
             supervisor,
             dispatcher,
-            library,
+            eval_child_program: None,
+            deployment_facts: None,
             cache_store: None,
             memory_store: None,
             execution_lifecycle,
@@ -1377,11 +1371,35 @@ impl WorkflowExecutor {
         self.workspace_provider.as_ref()
     }
 
-    /// Library used by `workflow_ref` resolution. Exposed so other
-    /// handlers (e.g. `GET /workflows`) can enumerate the same set.
+    /// Attach the confined evaluation child program used to compile submitted
+    /// `SourceBundle`s and render runtime prompt/feedback templates.
     #[must_use]
-    pub fn library(&self) -> &WorkflowLibrary {
-        &self.library
+    pub fn with_eval_child_program(mut self, program: kata_eval_child::EvalChildProgram) -> Self {
+        self.eval_child_program = Some(program);
+        self
+    }
+
+    /// Attach the node's deployment facts snapshot used by confined
+    /// `SourceBundle` compilation and preflight checks.
+    #[must_use]
+    pub fn with_deployment_facts(
+        mut self,
+        facts: kata_types::deployment_facts::DeploymentFacts,
+    ) -> Self {
+        self.deployment_facts = Some(Arc::new(facts));
+        self
+    }
+
+    /// Configured confined evaluation child program, if wired.
+    #[must_use]
+    pub fn eval_child_program(&self) -> Option<&kata_eval_child::EvalChildProgram> {
+        self.eval_child_program.as_ref()
+    }
+
+    /// Configured deployment facts snapshot, if wired.
+    #[must_use]
+    pub fn deployment_facts(&self) -> Option<&Arc<kata_types::deployment_facts::DeploymentFacts>> {
+        self.deployment_facts.as_ref()
     }
 
     /// Subscribe to a reliable, ordered, deduplicated `(seq, LedgerEvent)` stream.
@@ -1686,6 +1704,7 @@ impl WorkflowExecutor {
                     runner
                         .with_invocation_params(&admitted_params)
                         .with_invocation_target(admitted_target.as_ref())
+                        .with_optional_eval_child_program(self.eval_child_program.clone())
                 })
                 .map(Box::new)
                 .map_err(|error| {
@@ -2258,36 +2277,54 @@ impl WorkflowExecutor {
         self.dispatcher.ledger().emit_progress(event);
     }
 
-    /// Resolve a library workflow reference and compile it to checked
-    /// `ExecutionProgram` IR. This is the public submit boundary for
-    /// file-backed workflow references.
-    pub fn compile_ref_execution_program(
+    /// Compile a self-verifying [`SourceBundle`](kata_types::bundle::SourceBundle)
+    /// inside a fresh confined evaluation child (`kata-eval-child`) with zero
+    /// server-side filesystem reads.
+    pub fn compile_source_bundle(
         &self,
-        name: &str,
+        bundle: &kata_types::bundle::SourceBundle,
     ) -> Result<ExecutionProgram, ExecutorError> {
-        let path: PathBuf = self
-            .library
-            .resolve(name)
-            .map_err(|_| ExecutorError::RefNotFound(name.to_owned()))?;
-        compile_execution_program_from_file(&path, self.library.roots())
-            .map_err(|e| ExecutorError::InvalidDefinition(e.to_string()))
+        bundle
+            .verify()
+            .map_err(|e| ExecutorError::InvalidDefinition(e.to_string()))?;
+        let Some(eval_child) = self.eval_child_program.as_ref() else {
+            return Err(ExecutorError::EvalChildNotWired);
+        };
+        kata_eval_child::compile_source_bundle_confined(
+            eval_child,
+            kata_eval_child::EvalChildLimits::default(),
+            bundle,
+            self.deployment_facts.as_deref(),
+        )
+        .map_err(|e| match e {
+            KataError::Validation(msg) => ExecutorError::InvalidDefinition(msg),
+            other => ExecutorError::RunnerBuildFailed(other.to_string()),
+        })
     }
 
-    /// Resolve a library workflow reference and build read-only checked IR
-    /// projections for inspect/preflight surfaces.
-    pub fn compile_ref_artifact(
+    /// Check and preflight a self-verifying
+    /// [`SourceBundle`](kata_types::bundle::SourceBundle) inside a fresh
+    /// confined evaluation child (`kata-eval-child`).
+    pub fn check_source_bundle(
         &self,
-        name: &str,
+        bundle: &kata_types::bundle::SourceBundle,
     ) -> Result<WorkflowCompiledArtifact, ExecutorError> {
-        let path: PathBuf = self
-            .library
-            .resolve(name)
-            .map_err(|_| ExecutorError::RefNotFound(name.to_owned()))?;
-        kata_program::preflight::build_workflow_compiled_artifact_from_file(
-            &path,
-            self.library.roots(),
+        bundle
+            .verify()
+            .map_err(|e| ExecutorError::InvalidDefinition(e.to_string()))?;
+        let Some(eval_child) = self.eval_child_program.as_ref() else {
+            return Err(ExecutorError::EvalChildNotWired);
+        };
+        kata_eval_child::check_source_bundle_confined(
+            eval_child,
+            kata_eval_child::EvalChildLimits::default(),
+            bundle,
+            self.deployment_facts.as_deref(),
         )
-        .map_err(|e| ExecutorError::InvalidDefinition(e.to_string()))
+        .map_err(|e| match e {
+            KataError::Validation(msg) => ExecutorError::InvalidDefinition(msg),
+            other => ExecutorError::RunnerBuildFailed(other.to_string()),
+        })
     }
 
     /// Submit an already-compiled checked execution program.
@@ -4012,6 +4049,7 @@ impl WorkflowExecutor {
         if let Some(invoker) = self.child_invoker() {
             runner = runner.with_child_invoker(invoker);
         }
+        runner = runner.with_optional_eval_child_program(self.eval_child_program.clone());
         // Same operator surface as the submit path — a resumed live run
         // honors `KATA_RERUN_REPEATABILITY=1` too. Unset leaves resume
         // byte-identical.
@@ -4771,6 +4809,7 @@ impl WorkflowExecutor {
         if let Some(invoker) = self.child_invoker() {
             runner = runner.with_child_invoker(invoker);
         }
+        runner = runner.with_optional_eval_child_program(self.eval_child_program.clone());
         // The opt-in rerun-and-compare repeatability gate's operator
         // surface — `KATA_RERUN_REPEATABILITY=1` flips it on for a live run. Unset
         // (the default) leaves every dispatch/cache path byte-identical.
@@ -9549,7 +9588,6 @@ fn controller_apply_response_from_application(
     status: &str,
     applied: bool,
     application: ExecutionControllerApplicationEvidence,
-    workflow_ref: Option<String>,
     initial_external_input_channel: Option<String>,
     initial_external_input_id: Option<String>,
     validation_blockers: Vec<String>,
@@ -9564,32 +9602,12 @@ fn controller_apply_response_from_application(
         reason: application.reason.clone(),
         parked_candidate: application.parked_candidate.clone(),
         promotion: application.promotion.clone(),
-        workflow_ref,
         next_execution_id: application.next_execution_id.clone(),
         initial_external_input_channel,
         initial_external_input_id,
         validation_blockers,
         controller_application: Some(application),
     }
-}
-
-fn trimmed_optional(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn validate_no_factory_advance_source_for_action(
-    request: &ExecutionControllerApplyRequest,
-    action: &str,
-) -> Result<(), ExecutorError> {
-    if trimmed_optional(request.workflow_ref.as_deref()).is_some()
-        || trimmed_optional(request.workflow_starlark.as_deref()).is_some()
-        || trimmed_optional(request.workflow_filename.as_deref()).is_some()
-    {
-        return Err(ExecutorError::InvalidDefinition(format!(
-            "controller application action `{action}` does not accept workflow source fields"
-        )));
-    }
-    Ok(())
 }
 
 fn controller_application_claim_key(application_id: &str) -> String {
@@ -9813,11 +9831,7 @@ mod chain_failure_history_tests {
     fn execution_metadata_reads_do_not_outlive_durable_program_authority() {
         let execution_id = Ulid::new();
         let (dispatcher, program, supervisor) = attached_dispatcher(execution_id);
-        let executor = WorkflowExecutor::new(
-            dispatcher,
-            supervisor,
-            Arc::new(WorkflowLibrary::new(vec![])),
-        );
+        let executor = WorkflowExecutor::new(dispatcher, supervisor);
         assert_eq!(
             executor.workflow_name_for_execution(execution_id),
             "chain-failure-history"
@@ -9894,11 +9908,7 @@ mod chain_failure_history_tests {
                 )
                 .with_execution_lifecycle(face),
             );
-            let executor = WorkflowExecutor::new(
-                Arc::clone(&dispatcher),
-                supervisor,
-                Arc::new(WorkflowLibrary::new(vec![])),
-            );
+            let executor = WorkflowExecutor::new(Arc::clone(&dispatcher), supervisor);
             for id in &ids {
                 let record = executor
                     .try_get_execution(&id.to_string())

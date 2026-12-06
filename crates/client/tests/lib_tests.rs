@@ -44,5 +44,3 @@ mod phantom_binary_guard;
 mod secrets_redaction_tests;
 #[path = "lib_tests/system_tests.rs"]
 mod system_tests;
-#[path = "lib_tests/workflow_tests.rs"]
-mod workflow_tests;

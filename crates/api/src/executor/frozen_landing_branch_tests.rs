@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use kata_program::execution_program::compile_starlark_execution_program;
-use kata_program::library::WorkflowLibrary;
 use kata_types::target::{
     CompareBase, ExecutionTarget, PullRequestFacts, TARGET_NOT_LANDABLE, TargetHead, TargetSpec,
 };
@@ -117,12 +116,8 @@ fn the_landing_branch_is_the_one_the_invocation_froze() {
     face.put_current_program_with_target(pull_request, &isolated, pull_request_target())
         .expect("a pull request admits on a program that only reads it");
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(face),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(face),
     );
 
     let stored = raw_frozen_target(&rig, trunk).expect("the trunk row froze a target");

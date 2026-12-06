@@ -105,7 +105,7 @@ pub fn spawn_delivery_for_executor(
 /// carrying the node's CAS authority — the `oci` admission a non-isolated
 /// run owes its `/work` seed to.
 pub fn boot_oci_appstate(
-    library: Arc<WorkflowLibrary>,
+    _library: Arc<WorkflowLibrary>,
     mock: MockAgentBackend,
 ) -> (AppState, OciBoot) {
     kata_types::node_profile::mark_node_installed();
@@ -148,19 +148,25 @@ pub fn boot_oci_appstate(
         })
     };
 
-    let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            library,
-        )
-        .with_cache_store(Arc::clone(&rig.store)),
-    );
+    let mut executor_builder =
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_cache_store(Arc::clone(&rig.store))
+            .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable());
+    let facts = kata_types::deployment_facts::DeploymentFacts::from_installed_process();
+    if let Some(ref f) = facts {
+        executor_builder = executor_builder.with_deployment_facts(f.clone());
+    }
+    let executor = Arc::new(executor_builder);
     spawn_delivery_for_executor(&executor, Some(Arc::clone(&dir)));
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);
+    let mut state = AppState::with_executor(health, executor)
+        .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable());
+    if let Some(f) = facts {
+        state = state.with_deployment_facts(f);
+    }
     (
-        AppState::with_executor(health, executor),
+        state,
         OciBoot {
             worker,
             rig,

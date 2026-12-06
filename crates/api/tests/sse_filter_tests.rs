@@ -174,7 +174,7 @@ async fn events_endpoint_no_param_unchanged() {
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
     let submit_body = serde_json::json!({
-        "workflow_starlark": one_stage_starlark("no-param-test")
+        "source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("no-param-test"))
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -245,7 +245,7 @@ async fn events_endpoint_status_filter_allows_only_listed() {
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
     let submit_body = serde_json::json!({
-        "workflow_starlark": one_stage_starlark("status-filter-test")
+        "source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("status-filter-test"))
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -333,7 +333,7 @@ async fn lagged_sse_consumer_self_heals() {
     for i in 0..WORKFLOWS {
         let r = router.clone();
         let body = serde_json::json!({
-            "workflow_starlark": one_stage_starlark(&format!("lag-test-{i}"))
+            "source_bundle": common::source_bundle_for_starlark(&one_stage_starlark(&format!("lag-test-{i}")))
         });
         let req = Request::builder()
             .method(http::Method::POST)
@@ -436,7 +436,7 @@ async fn slow_consumer_does_not_break_other_consumers() {
 
     // Submit one workflow.
     let submit_body = serde_json::json!({
-        "workflow_starlark": one_stage_starlark("two-consumer-workflow")
+        "source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("two-consumer-workflow"))
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -521,7 +521,7 @@ async fn events_endpoint_combined_filters() {
 
     // Submit a real workflow — its events have a different execution_id.
     let submit_body = serde_json::json!({
-        "workflow_starlark": one_stage_starlark("combined-filter-test")
+        "source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("combined-filter-test"))
     });
     let submit_req = Request::builder()
         .method(http::Method::POST)
@@ -624,8 +624,7 @@ async fn events_endpoint_last_event_id_header_resumes() {
     assert_eq!(sse_resp.status(), StatusCode::OK);
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
-    let submit_body =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("header-resume-first")});
+    let submit_body = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("header-resume-first"))});
     let submit_req = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -673,8 +672,7 @@ async fn events_endpoint_last_event_id_header_resumes() {
     assert_eq!(sse_resp2.status(), StatusCode::OK);
     let mut body_stream2 = sse_resp2.into_body().into_data_stream();
 
-    let submit_body2 =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("header-resume-second")});
+    let submit_body2 = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("header-resume-second"))});
     let submit_req2 = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -739,8 +737,7 @@ async fn events_endpoint_since_param_equivalent_to_header() {
     let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
-    let submit_body =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("since-param-first")});
+    let submit_body = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("since-param-first"))});
     let submit_req = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -786,8 +783,7 @@ async fn events_endpoint_since_param_equivalent_to_header() {
     assert_eq!(sse_resp2.status(), StatusCode::OK);
     let mut body_stream2 = sse_resp2.into_body().into_data_stream();
 
-    let submit_body2 =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("since-param-second")});
+    let submit_body2 = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("since-param-second"))});
     let submit_req2 = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -854,8 +850,7 @@ async fn events_endpoint_header_wins_over_query() {
     let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
     let mut body_stream = sse_resp.into_body().into_data_stream();
 
-    let submit_body =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("header-wins-first")});
+    let submit_body = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("header-wins-first"))});
     let submit_req = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -918,8 +913,7 @@ async fn events_endpoint_header_wins_over_query() {
     let mut body_stream2 = sse_resp2.into_body().into_data_stream();
 
     // Submit second workflow.
-    let submit_body2 =
-        serde_json::json!({"workflow_starlark": one_stage_starlark("header-wins-second")});
+    let submit_body2 = serde_json::json!({"source_bundle": common::source_bundle_for_starlark(&one_stage_starlark("header-wins-second"))});
     let submit_req2 = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -970,3 +964,5 @@ async fn events_endpoint_header_wins_over_query() {
         );
     }
 }
+
+kata_eval_child::eval_child_entry!();

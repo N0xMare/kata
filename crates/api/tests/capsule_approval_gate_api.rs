@@ -20,7 +20,6 @@ use kata_api::state::AppState;
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
 use kata_crypto::{SigningKey, encode_api_token, mint_api_token};
 use kata_program::execution_program::compile_starlark_execution_program;
-use kata_program::library::WorkflowLibrary;
 use kata_transport::types::DispatchFrame;
 use kata_types::config::{ApiAuthConfig, ApiConfig};
 use kata_types::identity::ApiScope;
@@ -86,12 +85,8 @@ async fn parked_gate() -> Gate {
         .query_row("SELECT attempt_id FROM attempts", [], |row| row.get(0))
         .unwrap();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
     );
     Gate {
         _dir: dir,
@@ -588,12 +583,8 @@ async fn an_approval_gate_shows_its_non_secret_params_and_never_a_secret_one() {
         .mark_running_after_admission(execution)
         .unwrap();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
     );
     let health = Arc::new(SystemHealth::new());
     health.report(SubsystemId::Api, SubsystemHealth::Healthy);

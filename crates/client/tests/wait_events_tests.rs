@@ -527,3 +527,5 @@ async fn wait_for_status_event_ends_without_match_on_an_error_item() {
         }
     }
 }
+
+kata_eval_child::eval_child_entry!();

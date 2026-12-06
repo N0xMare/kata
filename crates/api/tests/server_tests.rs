@@ -11,7 +11,6 @@ use kata_api::server::ApiServer;
 use kata_api::state::{AppState, AuthorityStatus};
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
 use kata_crypto::{SigningKey, encode_api_token, mint_api_token};
-use kata_program::library::WorkflowLibrary;
 use kata_test_utils::{MockAgentBackend, MockResponse};
 use kata_transport::heartbeat::HeartbeatMonitor;
 use kata_types::agent_run::AgentRunCapabilities;
@@ -139,15 +138,6 @@ fn test_state_with_registered_agent(agent_label: &str) -> (AppState, Arc<Heartbe
         AppState::with_executor(health, stack.into_executor()),
         heartbeat,
     )
-}
-
-fn test_state_with_library(root: std::path::PathBuf) -> AppState {
-    let stack =
-        common::boot_executor_with_library(Arc::new(WorkflowLibrary::new(vec![root])), None);
-
-    let health = Arc::new(SystemHealth::new());
-    health.report(SubsystemId::Api, SubsystemHealth::Healthy);
-    AppState::with_executor(health, stack.into_executor())
 }
 
 #[test]
@@ -374,7 +364,7 @@ fn auth_signed_token_enforcement(
             BearerCase::ValidOperate => Some(operate_bearer()),
             BearerCase::Garbage => Some("Bearer not-a-real-token".to_string()),
         };
-        let mut builder = Request::builder().uri("/api/v1/workflows");
+        let mut builder = Request::builder().uri("/api/v1/workers");
         if let Some(value) = header_value {
             builder = builder.header(http::header::AUTHORIZATION, value);
         }
@@ -398,7 +388,7 @@ fn auth_verifying_key_file_trims_trailing_newline() {
             let router = server.into_router();
 
             let req = Request::builder()
-                .uri("/api/v1/workflows")
+                .uri("/api/v1/workers")
                 .header(http::header::AUTHORIZATION, operate_bearer())
                 .body(Body::empty())
                 .unwrap();
@@ -481,7 +471,7 @@ fn auth_mode_does_not_grant_arbitrary_browser_origins() {
             let router = server.into_router();
 
             let req = Request::builder()
-                .uri("/api/v1/workflows")
+                .uri("/api/v1/workers")
                 .header(http::header::AUTHORIZATION, operate_bearer())
                 .header(http::header::ORIGIN, "https://untrusted.example")
                 .body(Body::empty())
@@ -511,13 +501,13 @@ fn health_endpoint_bypasses_auth() {
 }
 
 #[test]
-fn workflows_stub_returns_json() {
-    kata_test_seeded::run_seeded("workflows_stub_returns_json", |_ctx| async move {
+fn workers_stub_returns_json() {
+    kata_test_seeded::run_seeded("workers_stub_returns_json", |_ctx| async move {
         let server = ApiServer::build(&test_config(), test_state()).unwrap();
         let router = server.into_router();
 
         let req = Request::builder()
-            .uri("/api/v1/workflows")
+            .uri("/api/v1/workers")
             .header(http::header::AUTHORIZATION, operate_bearer())
             .body(Body::empty())
             .unwrap();
@@ -535,11 +525,8 @@ fn workflows_stub_returns_json() {
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn get_workflow_preserves_checked_extensions_in_preflight() {
-    let lib_dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        lib_dir.path().join("checked.star"),
-        r#"plan = stage(id = "plan", prompt = "plan", agent = "default")
+async fn check_source_bundle_preserves_checked_extensions_in_preflight() {
+    let source = r#"plan = stage(id = "plan", prompt = "plan", agent = "default")
 workflow(
     "checked",
     root = [plan],
@@ -557,53 +544,45 @@ workflow(
     )],
     max_human_requests = 1,
 )
-"#,
-    )
-    .unwrap();
-
-    let state = test_state_with_library(lib_dir.path().to_path_buf());
-    let server = ApiServer::build(&test_config_disabled(), state).unwrap();
-    let router = server.into_router();
-
-    let req = Request::builder()
-        .uri("/api/v1/workflows/checked")
-        .body(Body::empty())
-        .unwrap();
-
-    let resp = router.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+"#;
+    let stack = common::boot_executor();
+    let bundle = common::source_bundle_for_starlark_named("checked.star", source);
+    let artifact = stack
+        .executor
+        .check_source_bundle(&bundle)
+        .expect("confined bundle check");
+    assert_eq!(artifact.execution_program.summary.human_request_count, 1);
     assert_eq!(
-        json["execution_program"]["summary"]["human_request_count"],
-        1
-    );
-    assert_eq!(
-        json["execution_program"]["human_request_queue"]["requests"][0]["id"],
+        artifact.execution_program.human_request_queue.requests[0]
+            .id
+            .as_str(),
         "HR-api"
     );
     assert_eq!(
-        json["execution_program"]["workflow_pattern"]["name"],
+        artifact
+            .execution_program
+            .workflow_pattern
+            .as_ref()
+            .expect("workflow_pattern")
+            .name
+            .as_str(),
         "normal_code_wave"
     );
-    assert_eq!(json["execution_program"]["verifier"]["status"], "warn");
+    assert_eq!(artifact.execution_program.verifier.status.label(), "warn");
     assert_eq!(
-        json["preflight"]["execution_program"]["program_hash"],
-        json["execution_program"]["program_hash"]
+        artifact.preflight.execution_program.program_hash,
+        artifact.execution_program.program_hash.to_string()
     );
     assert_eq!(
-        json["preflight"]["execution_program"]["workflow_class"],
-        json["execution_program"]["workflow_class"]["id"]
+        artifact.preflight.execution_program.workflow_class,
+        artifact.execution_program.workflow_class.id.to_string()
     );
     assert!(
-        json["preflight"]["warnings"]
-            .as_array()
-            .unwrap()
+        artifact
+            .preflight
+            .warnings
             .iter()
-            .any(|warning| warning["code"] == "workflow_pattern_escape_hatch")
+            .any(|warning| warning.code == "workflow_pattern_escape_hatch")
     );
 }
 
@@ -624,7 +603,14 @@ fn create_execution_without_executor_returns_503() {
                 .uri("/api/v1/executions")
                 .header(http::header::AUTHORIZATION, operate_bearer())
                 .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"workflow_ref":"any"}"#))
+                .body(Body::from(
+                    serde_json::json!({
+                        "source_bundle": common::source_bundle_for_starlark(
+                            "s = stage(id = \"s\", prompt = \"hi\")\nworkflow(\"any\", root = [s])\n"
+                        )
+                    })
+                    .to_string(),
+                ))
                 .unwrap();
 
             let resp = router.oneshot(req).await.unwrap();
@@ -1724,7 +1710,7 @@ fn disabled_auth_allows_request_without_token() {
             let router = server.into_router();
 
             let req = Request::builder()
-                .uri("/api/v1/workflows")
+                .uri("/api/v1/workers")
                 .body(Body::empty())
                 .unwrap();
 
@@ -1747,7 +1733,7 @@ fn disabled_auth_loopback_does_not_grant_arbitrary_browser_origins() {
             let router = server.into_router();
 
             let req = Request::builder()
-                .uri("/api/v1/workflows")
+                .uri("/api/v1/workers")
                 .header(http::header::ORIGIN, "https://untrusted.example")
                 .body(Body::empty())
                 .unwrap();
@@ -1846,3 +1832,5 @@ fn assert_no_cross_origin_allow_header<B>(resp: &http::Response<B>) {
 mod oci_record_metering_tests;
 #[path = "server_tests/stub_handlers.rs"]
 mod stub_handlers;
+
+kata_eval_child::eval_child_entry!();

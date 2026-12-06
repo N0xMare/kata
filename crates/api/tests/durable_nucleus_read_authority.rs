@@ -517,3 +517,5 @@ async fn a_terminal_execution_whose_program_does_not_decode_says_so_on_its_recor
         "premise: the program-bound projections really are absent"
     );
 }
+
+kata_eval_child::eval_child_entry!();

@@ -25,8 +25,8 @@
 //!
 //! | Operation | Executor method | Notes |
 //! |-----------|-----------------|-------|
-//! | `Check`   | [`WorkflowExecutor::compile_ref_artifact`] | compile + verify a single named workflow into a [`kata_op_contract::responses::CheckResponse`]; `all == true` is a workstation-local operation and returns a usage error on the engine face. |
-//! | `Run`     | [`WorkflowExecutor::compile_ref_execution_program`] (library ref) or [`crate::executor::compile_inline_starlark_execution_program`] (inline `.star` body) + [`WorkflowExecutor::submit_execution_program`] | submit a compiled program; returns the new execution id + status. A run carries exactly one source (ref XOR inline body); a bad inline body returns structured compile diagnostics as a `usage` error. `wait` is honored HERE, bounded by `wait_timeout_secs` (default [`kata_op_contract::requests::DEFAULT_RUN_WAIT_SECS`], ceiling [`kata_op_contract::requests::MAX_RUN_WAIT_SECS`]); an expired bound is a SUCCESS carrying `wait_timed_out: true`, never an error. |
+//! | `Check`   | [`WorkflowExecutor::check_source_bundle`] | compile + verify a canonical `SourceBundle` inside the confined evaluation child into a [`kata_op_contract::responses::CheckResponse`]; `all == true` and raw `workflow` names/paths are workstation-local operations packed by the CLI/MCP before reaching the engine face. |
+//! | `Run`     | [`WorkflowExecutor::compile_source_bundle`] + [`WorkflowExecutor::submit_execution_program`] | compile a canonical `SourceBundle` inside the confined evaluation child and submit the resulting program; returns the new execution id + status. Raw `workflow` / `workflow_starlark` fields are packed on the workstation (CLI/MCP) and refused on the engine face (`server_requires_source_bundle`). `wait` is honored HERE, bounded by `wait_timeout_secs` (default [`kata_op_contract::requests::DEFAULT_RUN_WAIT_SECS`], ceiling [`kata_op_contract::requests::MAX_RUN_WAIT_SECS`]); an expired bound is a SUCCESS carrying `wait_timed_out: true`, never an error. |
 //! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, terminal detail, per-stage summaries in stage-id order with runtime children after their base (always, even `compact`), the candidate commit / parked ref / changed files (diffed only once terminal, paused or awaiting approval), the in-flight attempt's bounded in-memory progress, and a `state_cursor` fingerprint. |
 //! | `List`    | [`WorkflowExecutor::list_executions`] | enumerate recent executions (id, status, workflow name, started) so a caller that lost an `execution_id` can recover it. |
 //! | `Wait`    | [`WorkflowExecutor::get_execution`] + the operational plane's liveness wake | a multi-run `select`: block until any of up to [`kata_op_contract::requests::MAX_WAIT_EXECUTION_IDS`] executions settles (`wake_on: terminal`) or moves its `state_cursor` (`stage_change`, also woken at once by a stale `known_states` cursor), bounded by `timeout_secs` (default [`kata_op_contract::requests::DEFAULT_WAIT_TIMEOUT_SECS`], ceiling [`kata_op_contract::requests::MAX_WAIT_TIMEOUT_SECS`], refused above it). An elapsed bound is a SUCCESS with `timed_out: true`. Answers a compact observe of every watched execution, in request order. |
@@ -129,7 +129,7 @@ async fn invoke_operation_as(
              by the CLI (`kata init`) and the MCP local binding; an execution \
              node does not scaffold project config",
         )),
-        Operation::Check => check(engine, arguments),
+        Operation::Check => check(engine, arguments).await,
         Operation::Run => run(engine, arguments).await,
         Operation::Observe => observe(engine, arguments).await,
         Operation::List => list(engine, arguments),
@@ -257,26 +257,36 @@ pub fn checked_capsule_networks(
 
 // --- per-operation bindings ------------------------------------------------
 
-fn check(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
+async fn check(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {
     let req: CheckRequest = deserialize(arguments)?;
-    match (req.workflow.as_deref(), req.all) {
-        (Some(_), true) => Err(OpError::usage(
-            "`check` accepts either a workflow argument or all=true, not both",
+    let has_workflow = req
+        .workflow
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    match (req.source_bundle, has_workflow, req.all) {
+        (Some(_), true, _) | (Some(_), _, true) | (None, true, true) => Err(OpError::usage(
+            "`check` accepts exactly one input: `source_bundle` on the server, or `workflow` / `all=true` on a workstation",
         )),
-        (None, false) => Err(OpError::usage(
-            "`check` requires a workflow argument or all=true",
+        (None, false, false) => Err(OpError::usage(
+            "`check` requires a `source_bundle` on the server (or `workflow` / `all=true` on a workstation)",
         )),
-        // Whole-library check enumerates the effective library — a workstation
-        // operation covered by the CLI/MCP local `check --all`; the engine face
-        // checks a single named workflow.
-        (None, true) => Err(OpError::usage(
+        (None, false, true) => Err(OpError::usage(
             "`check` with all=true is a workstation-local operation; use the CLI \
-             or MCP local `check --all`. The engine face checks a single named workflow",
+             or MCP local `check --all`. The engine face checks a single packed `source_bundle`",
         )),
-        (Some(workflow), false) => {
-            let artifact = engine
-                .compile_ref_artifact(workflow)
-                .map_err(executor_error_to_op_error)?;
+        (None, true, false) => Err(OpError::usage(
+            "server_requires_source_bundle: `POST /api/v1/ops/check` reads no server-side \
+             workflow library; pack a canonical `source_bundle` on the workstation (via `kata` CLI or `kata mcp`)",
+        )),
+        (Some(raw_bundle), false, false) => {
+            let bundle: kata_types::bundle::SourceBundle = serde_json::from_value(raw_bundle)
+                .map_err(|e| OpError::usage(format!("invalid source_bundle: {e}")))?;
+            let check_engine = Arc::clone(engine);
+            let artifact =
+                tokio::task::spawn_blocking(move || check_engine.check_source_bundle(&bundle))
+                    .await
+                    .map_err(|error| OpError::engine(format!("the check task failed: {error}")))?
+                    .map_err(executor_error_to_op_error)?;
             let summary =
                 summarize_verifier(&artifact.execution_program.verifier, req.deny_warnings);
             let diagnostics = verifier_diagnostics(&artifact.execution_program.verifier);
@@ -312,7 +322,7 @@ async fn run(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, 
         .map(TargetSpec::parse)
         .transpose()
         .map_err(|refusal| OpError::usage(format!("target refused: {refusal}")))?;
-    let program = compile_run_program(engine, &req)?;
+    let program = compile_run_program(engine, &req).await?;
     // Every face of `run` (`POST /ops/run`, and MCP `tools/call name=run` proxied
     // to it) funnels the typed params through the ONE params-aware submit
     // surface — on a blocking task, because resolving the target reads the
@@ -440,50 +450,46 @@ fn run_wait_budget(req: &RunRequest) -> Result<Option<std::time::Duration>, OpEr
     }
 }
 
-/// Resolve a [`RunRequest`]'s single workflow source into a compiled program
-/// A run carries EXACTLY ONE source: a library reference (`workflow`)
-/// or an inline Starlark body (`workflow_starlark`). Setting both, or neither,
-/// is a usage error. The inline body compiles through the SAME checked frontend
-/// (`compile_inline_starlark_execution_program`) the REST `workflow_starlark`
-/// submission uses, so a malformed body surfaces its compile diagnostics as a
-/// `usage` error (`InvalidDefinition` → `OpError::usage`) rather than booting.
-fn compile_run_program(
+/// Compile a [`RunRequest`]'s canonical `source_bundle` inside the confined
+/// evaluation child (`kata-eval-child`).
+///
+/// The server face never reads a host workflow library and never compiles raw
+/// `workflow` / `workflow_starlark` inputs in-process: workstation surfaces
+/// (`kata` CLI, `kata mcp`) pack those authoring forms into a canonical
+/// `source_bundle` before calling `POST /api/v1/ops/run`.
+async fn compile_run_program(
     engine: &Arc<WorkflowExecutor>,
     req: &RunRequest,
 ) -> Result<ExecutionProgram, OpError> {
-    let workflow_ref = req
+    let has_workflow = req
         .workflow
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let inline_body = req
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_inline = req
         .workflow_starlark
         .as_deref()
-        .filter(|s| !s.trim().is_empty());
-    match (workflow_ref, inline_body) {
-        (Some(_), Some(_)) => Err(OpError::usage(
-            "`run` accepts exactly one workflow source: a `workflow` reference OR an inline \
-             `workflow_starlark` body, not both",
+        .is_some_and(|s| !s.trim().is_empty());
+    match (req.source_bundle.as_ref(), has_workflow, has_inline) {
+        (Some(_), true, _) | (Some(_), _, true) | (None, true, true) => Err(OpError::usage(
+            "`run` accepts exactly one workflow source (`source_bundle` on the server)",
         )),
-        (None, None) => Err(OpError::usage(
-            "`run` requires a workflow source: a `workflow` reference or an inline \
-             `workflow_starlark` body",
+        (None, false, false) => Err(OpError::usage(
+            "`run` requires a `source_bundle` workflow source",
         )),
-        (Some(name), None) => engine
-            .compile_ref_execution_program(name)
-            .map_err(executor_error_to_op_error),
-        (None, Some(body)) => {
-            let filename = req
-                .workflow_filename
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("<inline>");
-            crate::executor::compile_inline_starlark_execution_program(
-                body,
-                filename,
-                engine.library().roots(),
-            )
-            .map_err(executor_error_to_op_error)
+        (None, true, false) | (None, false, true) => Err(OpError::usage(
+            "server_requires_source_bundle: `POST /api/v1/ops/run` accepts only a canonical \
+             `source_bundle` compiled in a confined child; pack `workflow` or `workflow_starlark` \
+             on the workstation via `kata` CLI or `kata mcp`",
+        )),
+        (Some(raw_bundle), false, false) => {
+            let bundle: kata_types::bundle::SourceBundle =
+                serde_json::from_value(raw_bundle.clone())
+                    .map_err(|e| OpError::usage(format!("invalid source_bundle: {e}")))?;
+            let compile_engine = Arc::clone(engine);
+            tokio::task::spawn_blocking(move || compile_engine.compile_source_bundle(&bundle))
+                .await
+                .map_err(|error| OpError::engine(format!("the compile task failed: {error}")))?
+                .map_err(executor_error_to_op_error)
         }
     }
 }
@@ -1754,12 +1760,9 @@ fn cluster_status(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Va
             slots: w.slots,
         })
         .collect();
-    let workflows = engine
-        .library()
-        .list_effective()
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect();
+    // The control plane reads no host workflow library; workstation surfaces
+    // enumerate local packs via `kata workflows list`.
+    let workflows = Vec::new();
     to_value(ClusterStatusResponse {
         active_executions,
         paused_executions,
@@ -2118,9 +2121,9 @@ fn summarize_verifier(report: &VerifierReport, deny_warnings: bool) -> VerifierS
 /// 409/412→conflict, 500→engine, 503→capacity).
 fn executor_error_to_op_error(err: ExecutorError) -> OpError {
     match err {
-        ExecutorError::RefNotFound(_)
-        | ExecutorError::ExecutionNotFound(_)
-        | ExecutorError::HumanRequestNotFound { .. } => OpError::not_found(err.to_string()),
+        ExecutorError::ExecutionNotFound(_) | ExecutorError::HumanRequestNotFound { .. } => {
+            OpError::not_found(err.to_string())
+        }
         ExecutorError::InvalidDefinition(_)
         | ExecutorError::UnsupportedAgent(_)
         | ExecutorError::InvalidParams { .. }
@@ -2143,6 +2146,7 @@ fn executor_error_to_op_error(err: ExecutorError) -> OpError {
         ExecutorError::AdmissionClosed
         | ExecutorError::ActiveExecutionCapacity(_)
         | ExecutorError::NoWorkers
+        | ExecutorError::EvalChildNotWired
         | ExecutorError::WorkerCapacityUnavailable(_) => OpError::capacity(err.to_string()),
         ExecutorError::RunnerBuildFailed(_) | ExecutorError::DurabilityFailed(_) => {
             OpError::engine(err.to_string())
@@ -2270,10 +2274,7 @@ mod tests {
     #[test]
     fn executor_errors_map_to_deterministic_codes() {
         let cases = [
-            (
-                ExecutorError::RefNotFound("x".into()),
-                OpErrorCode::NotFound,
-            ),
+            (ExecutorError::EvalChildNotWired, OpErrorCode::Capacity),
             (
                 ExecutorError::ExecutionNotFound("x".into()),
                 OpErrorCode::NotFound,

@@ -18,7 +18,6 @@ use kata_api::server::ApiServer;
 use kata_api::state::AppState;
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
 use kata_program::execution_program::{ExecutionProgram, compile_starlark_execution_program};
-use kata_program::library::WorkflowLibrary;
 use kata_types::config::{ApiAuthConfig, ApiConfig};
 use kata_types::execution::{ExecutionEvidence, ExecutionHumanRequestAnswerRequest};
 use kata_workflow::runner::WorkflowRunner;
@@ -102,12 +101,8 @@ fn waiting() -> Waiting {
         )
         .unwrap();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
     );
     Waiting {
         _dir: dir,

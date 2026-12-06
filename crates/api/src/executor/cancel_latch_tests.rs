@@ -13,7 +13,6 @@ use kata_core::operational::{MainAttemptSpec, OccurrenceBinding};
 use kata_program::execution_program::{
     compile_starlark_execution_program, lower_stage_operation, occurrence_for,
 };
-use kata_program::library::WorkflowLibrary;
 use kata_types::error::{KataError, KataResult};
 use kata_types::workflow::{ExecutionId, StageId};
 use kata_workflow::execution_program_store::{
@@ -111,12 +110,8 @@ async fn a_parents_terminal_intent_latches_its_direct_child_at_once() {
         )
         .unwrap();
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
     );
 
     let asked = executor

@@ -40,30 +40,113 @@ impl WorkflowRunner {
     ) -> KataResult<String> {
         let rendered = match checked_stage.op.prompt_rendering {
             ExecutionPromptRendering::Template => {
-                let target = self.target.as_ref().map(|target| {
-                    minijinja::Value::from_object(crate::target_reads::TargetReads::new(
-                        Arc::clone(target),
-                        self.workspace_provider.clone(),
-                    ))
-                });
                 // `stages.*` holds the dependency closure only: a completion
                 // no edge orders before this stage is never readable, whatever
                 // the schedule (CHECK refuses the reference by the same closure).
                 let visible_outputs = self
                     .execution_program
                     .outputs_in_dependency_closure(&checked_stage.stage_id, prior_outputs);
-                kata_program::template::render_prompt_with_runtime_context(
-                    stage_name,
-                    &checked_stage.op.prompt_template,
-                    &visible_outputs,
-                    review_ctx,
-                    human_requests_ctx,
-                    external_inputs_ctx,
-                    memory_ctx,
-                    self.params_namespace.as_ref(),
-                    workspace_ctx.map(|reads| minijinja::Value::from_object(reads.clone())),
-                    target,
-                )?
+                let target_reads = self.target.as_ref().map(|target| {
+                    crate::target_reads::TargetReads::new(
+                        Arc::clone(target),
+                        self.workspace_provider.clone(),
+                    )
+                });
+                if let Some(eval_child) = self.eval_child_program.as_ref() {
+                    let workspace_snapshot =
+                        workspace_ctx.map(crate::workspace_reads::WorkspaceReads::snapshot);
+                    let target_snapshot = target_reads
+                        .as_ref()
+                        .map(crate::target_reads::TargetReads::snapshot);
+                    let run_render = || {
+                        kata_eval_child::render_template_confined_with_host(
+                            eval_child,
+                            kata_eval_child::EvalChildLimits::default(),
+                            stage_name,
+                            &checked_stage.op.prompt_template,
+                            &visible_outputs,
+                            review_ctx,
+                            human_requests_ctx,
+                            external_inputs_ctx,
+                            memory_ctx,
+                            self.params_namespace.as_ref(),
+                            workspace_snapshot,
+                            target_snapshot,
+                            Some(kata_program::template::TEMPLATE_DEFAULT_FUEL),
+                            |call| match call {
+                                kata_eval_child::TemplateHostCall::WorkspaceQuery {
+                                    revset,
+                                    limit,
+                                } => match workspace_ctx {
+                                    Some(reads) => match reads.query_json(&revset, limit) {
+                                        Ok(val) => kata_eval_child::ParentHostReply::Value(val),
+                                        Err(err) => kata_eval_child::ParentHostReply::Error(err),
+                                    },
+                                    None => kata_eval_child::ParentHostReply::Error(
+                                        "workspace.query failed: no workspace context attached"
+                                            .to_owned(),
+                                    ),
+                                },
+                                kata_eval_child::TemplateHostCall::TargetChanges => {
+                                    match target_reads.as_ref() {
+                                        Some(reads) => match reads.changes_payload() {
+                                            Ok(val) => kata_eval_child::ParentHostReply::Value(val),
+                                            Err(err) => {
+                                                kata_eval_child::ParentHostReply::Error(err)
+                                            }
+                                        },
+                                        None => kata_eval_child::ParentHostReply::Error(
+                                            "target.changed_files: no target context attached"
+                                                .to_owned(),
+                                        ),
+                                    }
+                                }
+                                kata_eval_child::TemplateHostCall::TargetDiff => match target_reads
+                                    .as_ref()
+                                {
+                                    Some(reads) => match reads.diff_payload() {
+                                        Ok(val) => kata_eval_child::ParentHostReply::Value(val),
+                                        Err(err) => kata_eval_child::ParentHostReply::Error(err),
+                                    },
+                                    None => kata_eval_child::ParentHostReply::Error(
+                                        "target.diff: no target context attached".to_owned(),
+                                    ),
+                                },
+                            },
+                        )
+                    };
+                    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    }) {
+                        tokio::task::block_in_place(run_render)?
+                    } else {
+                        run_render()?
+                    }
+                } else {
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    {
+                        return Err(KataError::Internal(
+                            "eval_child_not_wired: runtime prompt template rendering requires EvalChildProgram"
+                                .to_owned(),
+                        ));
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        let target = target_reads.map(minijinja::Value::from_object);
+                        kata_program::template::render_prompt_with_runtime_context(
+                            stage_name,
+                            &checked_stage.op.prompt_template,
+                            &visible_outputs,
+                            review_ctx,
+                            human_requests_ctx,
+                            external_inputs_ctx,
+                            memory_ctx,
+                            self.params_namespace.as_ref(),
+                            workspace_ctx.map(|reads| minijinja::Value::from_object(reads.clone())),
+                            target,
+                        )?
+                    }
+                }
             }
             ExecutionPromptRendering::Literal => checked_stage.op.prompt_template.clone(),
         };

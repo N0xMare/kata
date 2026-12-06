@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kata_program::execution_program::{ExecutionProgram, rederive_program_hash};
+use kata_program::preflight::WorkflowCompiledArtifact;
 use kata_types::bundle::SourceBundle;
 use kata_types::deployment_facts::DeploymentFacts;
 use kata_types::error::{KataError, KataResult};
@@ -19,11 +20,43 @@ use smol_str::SmolStr;
 
 use crate::EvalChildProgram;
 use crate::wire::{
-    EvalChildHandshake, EvalChildInit, EvalChildLimits, EvalChildRequest, EvalChildResponse,
-    read_frame, write_frame,
+    EvalChildHandshake, EvalChildInit, EvalChildLimits, EvalChildMessage, EvalChildRequest,
+    EvalChildResponse, MAX_TEMPLATE_HOST_CALLS, ParentHostReply, TargetTemplateSnapshot,
+    TemplateHostCall, WorkspaceTemplateSnapshot, read_frame, write_frame,
 };
 
 const STDERR_CAP: usize = 64 << 10;
+
+fn verify_compiled_program_from_child(
+    bundle: &SourceBundle,
+    compiled: &ExecutionProgram,
+) -> KataResult<()> {
+    // Parent-side independent re-verification: never trust an IR returned from
+    // an evaluation child without checking its closed-world classes, its
+    // canonical re-derived hash, and the bundle's expected_program_hash.
+    compiled
+        .validate_carried_stage_execution_classes()
+        .map_err(|invalid| {
+            KataError::Internal(format!("eval_child_invalid_execution_class: {invalid}"))
+        })?;
+    let rederived = rederive_program_hash(compiled);
+    if rederived != compiled.program_hash {
+        return Err(KataError::Internal(format!(
+            "eval_child_program_hash_tampered: child returned program_hash {}, rederived {rederived}",
+            compiled.program_hash
+        )));
+    }
+    if let Some(expected) = bundle.expected_program_hash
+        && expected != compiled.program_hash
+    {
+        return Err(KataError::Validation(format!(
+            "bundle_program_hash_mismatch: bundle expected program_hash {expected}, \
+             but recompilation produced {}",
+            compiled.program_hash
+        )));
+    }
+    Ok(())
+}
 
 /// Compile a [`SourceBundle`] inside a fresh confined evaluation child and
 /// re-verify the returned [`ExecutionProgram`] in the parent before admitting it.
@@ -49,43 +82,55 @@ pub fn compile_source_bundle_confined(
         EvalChildResponse::Compiled(program) => *program,
         EvalChildResponse::ValidationError(msg) => return Err(KataError::Validation(msg)),
         EvalChildResponse::InternalError(msg) => return Err(KataError::Internal(msg)),
-        EvalChildResponse::Rendered(_) => {
+        EvalChildResponse::Checked(_) | EvalChildResponse::Rendered(_) => {
             return Err(KataError::Internal(
                 "eval_child_protocol_error: expected Compiled response for SourceBundle".to_owned(),
             ));
         }
     };
 
-    // Parent-side independent re-verification: never trust an IR returned from
-    // an evaluation child without checking its closed-world classes, its
-    // canonical re-derived hash, and the bundle's expected_program_hash.
-    compiled
-        .validate_carried_stage_execution_classes()
-        .map_err(|invalid| {
-            KataError::Internal(format!("eval_child_invalid_execution_class: {invalid}"))
-        })?;
-    let rederived = rederive_program_hash(&compiled);
-    if rederived != compiled.program_hash {
-        return Err(KataError::Internal(format!(
-            "eval_child_program_hash_tampered: child returned program_hash {}, rederived {rederived}",
-            compiled.program_hash
-        )));
-    }
-    if let Some(expected) = bundle.expected_program_hash
-        && expected != compiled.program_hash
-    {
-        return Err(KataError::Validation(format!(
-            "bundle_program_hash_mismatch: bundle expected program_hash {expected}, \
-             but recompilation produced {}",
-            compiled.program_hash
-        )));
-    }
-
+    verify_compiled_program_from_child(bundle, &compiled)?;
     Ok(compiled)
 }
 
-/// Render a prompt template inside a fresh confined evaluation child under
-/// minijinja fuel, `RLIMIT_AS`, `RLIMIT_CPU`, seccomp, and a wall-clock kill.
+/// Check and preflight a [`SourceBundle`] inside a fresh confined evaluation
+/// child and re-verify the returned [`WorkflowCompiledArtifact`]'s
+/// [`ExecutionProgram`] in the parent before returning it.
+pub fn check_source_bundle_confined(
+    program: &EvalChildProgram,
+    limits: EvalChildLimits,
+    bundle: &SourceBundle,
+    facts: Option<&DeploymentFacts>,
+) -> KataResult<WorkflowCompiledArtifact> {
+    bundle.verify()?;
+
+    let response = run_one_shot(
+        program,
+        limits,
+        &EvalChildRequest::CheckSourceBundle {
+            bundle: bundle.clone(),
+            facts: facts.map(DeploymentFacts::to_document),
+        },
+    )?;
+
+    let artifact = match response {
+        EvalChildResponse::Checked(artifact) => *artifact,
+        EvalChildResponse::ValidationError(msg) => return Err(KataError::Validation(msg)),
+        EvalChildResponse::InternalError(msg) => return Err(KataError::Internal(msg)),
+        EvalChildResponse::Compiled(_) | EvalChildResponse::Rendered(_) => {
+            return Err(KataError::Internal(
+                "eval_child_protocol_error: expected Checked response for CheckSourceBundle"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    verify_compiled_program_from_child(bundle, &artifact.execution_program)?;
+    Ok(artifact)
+}
+
+/// Render a prompt template inside a fresh confined evaluation child without
+/// `workspace`/`target` host callbacks.
 #[allow(clippy::too_many_arguments)]
 pub fn render_template_confined(
     program: &EvalChildProgram,
@@ -100,7 +145,49 @@ pub fn render_template_confined(
     params: Option<&serde_json::Value>,
     fuel: Option<u64>,
 ) -> KataResult<String> {
-    let response = run_one_shot(
+    render_template_confined_with_host(
+        program,
+        limits,
+        stage_name,
+        template,
+        prior_outputs,
+        review_ctx,
+        human_requests_ctx,
+        external_inputs_ctx,
+        memory_ctx,
+        params,
+        None,
+        None,
+        fuel,
+        |_| ParentHostReply::Error("template host callbacks are not configured".to_owned()),
+    )
+}
+
+/// Render a prompt template inside a fresh confined evaluation child under
+/// minijinja fuel, `RLIMIT_AS`, `RLIMIT_CPU`, seccomp, and a wall-clock kill,
+/// servicing read-only `workspace.query` / `target.changed_files` / `target.diff`
+/// callbacks over fd 0 via `host_handler`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_template_confined_with_host<F>(
+    program: &EvalChildProgram,
+    limits: EvalChildLimits,
+    stage_name: &str,
+    template: &str,
+    prior_outputs: &BTreeMap<SmolStr, serde_json::Value>,
+    review_ctx: Option<&serde_json::Value>,
+    human_requests_ctx: Option<&serde_json::Value>,
+    external_inputs_ctx: Option<&serde_json::Value>,
+    memory_ctx: Option<&serde_json::Value>,
+    params: Option<&serde_json::Value>,
+    workspace: Option<WorkspaceTemplateSnapshot>,
+    target: Option<TargetTemplateSnapshot>,
+    fuel: Option<u64>,
+    host_handler: F,
+) -> KataResult<String>
+where
+    F: FnMut(TemplateHostCall) -> ParentHostReply,
+{
+    let response = run_one_shot_with_host(
         program,
         limits,
         &EvalChildRequest::RenderTemplate {
@@ -112,6 +199,39 @@ pub fn render_template_confined(
             external_inputs_ctx: external_inputs_ctx.cloned(),
             memory_ctx: memory_ctx.cloned(),
             params: params.cloned(),
+            workspace,
+            target,
+            fuel,
+        },
+        host_handler,
+    )?;
+
+    match response {
+        EvalChildResponse::Rendered(rendered) => Ok(rendered),
+        EvalChildResponse::ValidationError(msg) => Err(KataError::Validation(msg)),
+        EvalChildResponse::InternalError(msg) => Err(KataError::Internal(msg)),
+        EvalChildResponse::Compiled(_) | EvalChildResponse::Checked(_) => Err(KataError::Internal(
+            "eval_child_protocol_error: expected Rendered response for RenderTemplate".to_owned(),
+        )),
+    }
+}
+
+/// Render a validation-retry feedback fragment inside a fresh confined
+/// evaluation child under minijinja fuel, resource limits, seccomp, and a
+/// wall-clock kill.
+pub fn render_validate_feedback_confined(
+    program: &EvalChildProgram,
+    limits: EvalChildLimits,
+    feedback_template: &str,
+    error: &str,
+    fuel: Option<u64>,
+) -> KataResult<String> {
+    let response = run_one_shot(
+        program,
+        limits,
+        &EvalChildRequest::RenderValidateFeedback {
+            feedback_template: feedback_template.to_owned(),
+            error: error.to_owned(),
             fuel,
         },
     )?;
@@ -120,8 +240,9 @@ pub fn render_template_confined(
         EvalChildResponse::Rendered(rendered) => Ok(rendered),
         EvalChildResponse::ValidationError(msg) => Err(KataError::Validation(msg)),
         EvalChildResponse::InternalError(msg) => Err(KataError::Internal(msg)),
-        EvalChildResponse::Compiled(_) => Err(KataError::Internal(
-            "eval_child_protocol_error: expected Rendered response for RenderTemplate".to_owned(),
+        EvalChildResponse::Compiled(_) | EvalChildResponse::Checked(_) => Err(KataError::Internal(
+            "eval_child_protocol_error: expected Rendered response for RenderValidateFeedback"
+                .to_owned(),
         )),
     }
 }
@@ -131,6 +252,22 @@ pub(crate) fn run_one_shot(
     limits: EvalChildLimits,
     request: &EvalChildRequest,
 ) -> KataResult<EvalChildResponse> {
+    run_one_shot_with_host(program, limits, request, |_| {
+        ParentHostReply::Error(
+            "eval-child host callbacks are not permitted for this request".to_owned(),
+        )
+    })
+}
+
+pub(crate) fn run_one_shot_with_host<F>(
+    program: &EvalChildProgram,
+    limits: EvalChildLimits,
+    request: &EvalChildRequest,
+    mut host_handler: F,
+) -> KataResult<EvalChildResponse>
+where
+    F: FnMut(TemplateHostCall) -> ParentHostReply,
+{
     let (mut parent_sock, child_sock) = UnixStream::pair()
         .map_err(|error| KataError::Internal(format!("eval-child socketpair failed: {error}")))?;
     let (parent_stderr, child_stderr) = UnixStream::pair().map_err(|error| {
@@ -191,7 +328,25 @@ pub(crate) fn run_one_shot(
         }
         write_frame(&mut parent_sock, request)
             .map_err(|error| format!("write request frame: {error}"))?;
-        read_frame(&mut parent_sock).map_err(|error| format!("read response frame: {error}"))
+        let mut host_calls = 0usize;
+        loop {
+            let message: EvalChildMessage = read_frame(&mut parent_sock)
+                .map_err(|error| format!("read child message frame: {error}"))?;
+            match message {
+                EvalChildMessage::Response(response) => return Ok(response),
+                EvalChildMessage::HostCall(call) => {
+                    host_calls += 1;
+                    if host_calls > MAX_TEMPLATE_HOST_CALLS {
+                        return Err(format!(
+                            "template_host_call_limit_exceeded: child exceeded {MAX_TEMPLATE_HOST_CALLS} host queries"
+                        ));
+                    }
+                    let reply = host_handler(call);
+                    write_frame(&mut parent_sock, &reply)
+                        .map_err(|error| format!("write host reply frame: {error}"))?;
+                }
+            }
+        }
     })();
 
     drop(parent_sock);

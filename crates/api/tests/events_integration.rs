@@ -91,7 +91,8 @@ async fn submit_starlark(router: &Router, starlark: &str) -> String {
         .uri("/api/v1/executions")
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            serde_json::json!({ "workflow_starlark": starlark }).to_string(),
+            serde_json::json!({ "source_bundle": common::source_bundle_for_starlark(starlark) })
+                .to_string(),
         ))
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
@@ -269,3 +270,5 @@ async fn events_execution_id_filter_isolates_matching_execution() {
         "did not observe A's completed ledger frame on the filtered stream; buffer=\n{scratch}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

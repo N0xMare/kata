@@ -127,9 +127,11 @@ Stated so that the check claims no more than it refuses:
   `check` by library name against the caller's library, which is `kata check NAME`'s own
   resolution. No guard refuses that, because that binding has no principal to derive
   from. The rule governs the default, attached binding.
-- **A `run` of a `.star` path is not outside the API.** MCP reads the file and submits
-  it as the inline `workflow_starlark` that the API serves, and R10 sees that request
-  reach the API.
+- **A `run` of a `.star` path, library name, or `workflow_starlark` body is not outside the API.**
+  MCP resolves and packs the workflow on the caller's workstation into a canonical
+  self-verifying `source_bundle` and submits `{ source_bundle }` to `POST /api/v1/ops/run`,
+  where `kata-control` compiles it inside `kata-eval-child` with zero server-side filesystem
+  reads; R10 sees that request reach the API.
 
 ## Consequences
 

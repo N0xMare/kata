@@ -57,6 +57,47 @@ use kata_workflow::reactor::ResultReactor;
 use smol_str::SmolStr;
 use ulid::Ulid;
 
+/// Build a single-file canonical [`SourceBundle`](kata_types::bundle::SourceBundle)
+/// from inline Starlark source for API integration tests.
+pub fn source_bundle_for_starlark(starlark: &str) -> kata_types::bundle::SourceBundle {
+    source_bundle_for_starlark_named("inline.star", starlark)
+}
+
+/// Build a single-file canonical [`SourceBundle`](kata_types::bundle::SourceBundle)
+/// with an explicit relative entry filename.
+pub fn source_bundle_for_starlark_named(
+    entry: &str,
+    starlark: &str,
+) -> kata_types::bundle::SourceBundle {
+    let mut files = BTreeMap::new();
+    files.insert(entry.to_owned(), starlark.to_owned());
+    kata_types::bundle::SourceBundle::new(entry.to_owned(), files, BTreeMap::new(), None)
+        .expect("valid single-file source bundle")
+}
+
+/// Pack a named workflow from local test library roots into a canonical
+/// [`SourceBundle`](kata_types::bundle::SourceBundle).
+pub fn source_bundle_from_roots(
+    roots: &[std::path::PathBuf],
+    name: &str,
+) -> kata_types::bundle::SourceBundle {
+    let lib = WorkflowLibrary::new(roots.to_vec());
+    let path = lib.resolve(name).expect("resolve workflow in test roots");
+    kata_program::bundle::pack_source_bundle_from_file(&path, roots, None)
+        .expect("pack test source bundle")
+}
+
+/// Pack inline Starlark resolving `load()` / `subworkflow()` against local test
+/// library roots into a canonical [`SourceBundle`](kata_types::bundle::SourceBundle).
+pub fn source_bundle_for_starlark_with_roots(
+    entry: &str,
+    starlark: &str,
+    roots: &[std::path::PathBuf],
+) -> kata_types::bundle::SourceBundle {
+    kata_program::bundle::pack_source_bundle_from_starlark(entry, starlark, roots, None)
+        .expect("pack test starlark source bundle")
+}
+
 /// `GET <uri>` against `router`, returning the status and decoded JSON body.
 ///
 /// An empty or unparseable body decodes to `serde_json::Value::Null`.
@@ -413,7 +454,7 @@ const TEST_WORKER: &str = "test-worker";
 /// Build the `oci` `ExecutorStack`: spine + scripted capsule worker +
 /// reactor + bookkeeper + delivery service + `WorkflowExecutor`.
 fn boot_executor_stack(
-    library: Arc<WorkflowLibrary>,
+    _library: Arc<WorkflowLibrary>,
     supervisor: Arc<WorkerPoolSupervisor>,
     ledger: Arc<InFlightLedger>,
     execution_lifecycle: Option<ExecutionLifecycleFace>,
@@ -474,10 +515,13 @@ fn boot_executor_stack(
         });
     }
 
-    let mut executor =
-        WorkflowExecutor::new(Arc::clone(&spine.dispatcher), supervisor.clone(), library)
-            .with_execution_lifecycle(spine.face.clone())
-            .with_cache_store(Arc::clone(&spine.store));
+    let mut executor = WorkflowExecutor::new(Arc::clone(&spine.dispatcher), supervisor.clone())
+        .with_execution_lifecycle(spine.face.clone())
+        .with_cache_store(Arc::clone(&spine.store))
+        .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable());
+    if let Some(facts) = kata_types::deployment_facts::DeploymentFacts::from_installed_process() {
+        executor = executor.with_deployment_facts(facts);
+    }
     if let Some(store) = memory_store {
         executor = executor.with_memory_store(store);
     }
@@ -510,7 +554,7 @@ fn boot_executor_stack(
 #[allow(clippy::too_many_arguments)]
 fn build_oci_executor(
     supervisor: Arc<WorkerPoolSupervisor>,
-    library: Arc<WorkflowLibrary>,
+    _library: Arc<WorkflowLibrary>,
     execution_lifecycle: Option<ExecutionLifecycleFace>,
     memory_store: Option<Arc<SqliteNativeMemoryStore>>,
     cache_store: Option<Arc<kata_core::store::SqliteWorkflowStore>>,
@@ -536,9 +580,13 @@ fn build_oci_executor(
             bg.run_bookkeeper().await;
         });
     }
-    let mut executor = WorkflowExecutor::new(spine.dispatcher, supervisor, library)
+    let mut executor = WorkflowExecutor::new(spine.dispatcher, supervisor)
         .with_execution_lifecycle(spine.face)
-        .with_cache_store(Arc::clone(&spine.store));
+        .with_cache_store(Arc::clone(&spine.store))
+        .with_eval_child_program(kata_eval_child::EvalChildProgram::this_executable());
+    if let Some(facts) = kata_types::deployment_facts::DeploymentFacts::from_installed_process() {
+        executor = executor.with_deployment_facts(facts);
+    }
     if let Some(store) = memory_store {
         executor = executor.with_memory_store(store);
     }

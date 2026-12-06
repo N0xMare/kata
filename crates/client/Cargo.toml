@@ -40,6 +40,7 @@ tower.workspace = true
 kata-agent = { path = "../agent" }
 # SDK fixtures install delivery using the executor's test-only dispatcher access.
 kata-api = { path = "../api", features = ["test-support"] }
+kata-eval-child.workspace = true
 kata-core.workspace = true
 # `integration.rs` mints a signed scoped `Operate` token to authenticate against
 # the signed-token API server it boots.

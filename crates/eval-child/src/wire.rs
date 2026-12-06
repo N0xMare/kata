@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use kata_program::execution_program::ExecutionProgram;
+use kata_program::preflight::WorkflowCompiledArtifact;
 use kata_types::bundle::SourceBundle;
 use kata_types::deployment_facts::DeploymentFactsDocument;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,54 @@ use smol_str::SmolStr;
 
 /// Hard frame cap for any single message crossed over the child socket (16 MiB).
 pub const FRAME_CAP: usize = 16 << 20;
+
+/// Maximum number of host callbacks (`workspace.query`, `target.changed_files`,
+/// `target.diff`) a single confined template render may invoke.
+pub const MAX_TEMPLATE_HOST_CALLS: usize = 16;
+
+/// Pure-data snapshot of the `workspace` read-plane namespace sent into one
+/// confined template render. Lazy `workspace.query(...)` calls round-trip back
+/// to the parent over fd 0 via [`TemplateHostCall::WorkspaceQuery`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTemplateSnapshot {
+    pub head: String,
+    pub tree_id: String,
+    pub changed_files: Vec<SmolStr>,
+    pub diff: serde_json::Value,
+    pub has_provider: bool,
+}
+
+/// Pure-data snapshot of the `target` read-plane namespace sent into one
+/// confined template render. Lazy `changed_files` and `diff` reads round-trip
+/// back to the parent over fd 0 (memoized per render inside the child).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetTemplateSnapshot {
+    pub spec: String,
+    pub kind: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub compare: Option<serde_json::Value>,
+    pub pr: Option<serde_json::Value>,
+    pub has_range: bool,
+}
+
+/// One read-only host query initiated by a confined template render over fd 0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TemplateHostCall {
+    WorkspaceQuery {
+        revset: String,
+        limit: Option<usize>,
+    },
+    TargetChanges,
+    TargetDiff,
+}
+
+/// Parent's reply to a single [`TemplateHostCall`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ParentHostReply {
+    Value(serde_json::Value),
+    Error(String),
+}
 
 /// Resource limits enforced on one confined evaluation child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +116,10 @@ pub(crate) enum EvalChildRequest {
         bundle: SourceBundle,
         facts: Option<DeploymentFactsDocument>,
     },
+    CheckSourceBundle {
+        bundle: SourceBundle,
+        facts: Option<DeploymentFactsDocument>,
+    },
     RenderTemplate {
         stage_name: String,
         template: String,
@@ -76,6 +129,13 @@ pub(crate) enum EvalChildRequest {
         external_inputs_ctx: Option<serde_json::Value>,
         memory_ctx: Option<serde_json::Value>,
         params: Option<serde_json::Value>,
+        workspace: Option<WorkspaceTemplateSnapshot>,
+        target: Option<TargetTemplateSnapshot>,
+        fuel: Option<u64>,
+    },
+    RenderValidateFeedback {
+        feedback_template: String,
+        error: String,
         fuel: Option<u64>,
     },
     /// Probe that attempts a forbidden syscall (creating a socket) AFTER
@@ -84,10 +144,18 @@ pub(crate) enum EvalChildRequest {
     ProbeForbiddenSyscall,
 }
 
+/// Message emitted by the child after receiving an [`EvalChildRequest`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum EvalChildMessage {
+    HostCall(TemplateHostCall),
+    Response(EvalChildResponse),
+}
+
 /// Terminal reply emitted by the child before exiting.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum EvalChildResponse {
     Compiled(Box<ExecutionProgram>),
+    Checked(Box<WorkflowCompiledArtifact>),
     Rendered(String),
     ValidationError(String),
     InternalError(String),

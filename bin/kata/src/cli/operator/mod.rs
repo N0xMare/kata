@@ -60,7 +60,7 @@ pub(crate) use watch::run_watch_cmd;
 #[cfg(test)]
 use diff::{build_diff, render_diff_text};
 #[cfg(test)]
-use factory::{controller_apply_workflow_source, factory_initial_context_inputs};
+use factory::factory_initial_context_inputs;
 #[cfg(test)]
 use memory::{
     MemoryInboxImportResult, MemoryInboxImportSummary, archive_memory_inbox_file,

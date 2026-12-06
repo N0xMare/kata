@@ -95,7 +95,7 @@ impl IntoResponse for ExecutorError {
     fn into_response(self) -> Response {
         let (status, body) = match &self {
             ExecutorError::AdmissionClosed => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-            ExecutorError::ActiveExecutionCapacity(_) => {
+            ExecutorError::ActiveExecutionCapacity(_) | ExecutorError::EvalChildNotWired => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
             ExecutorError::NoWorkers => (
@@ -112,10 +112,6 @@ impl IntoResponse for ExecutorError {
             | ExecutorError::UnsupportedAgent(_)
             | ExecutorError::InvalidTarget(_)
             | ExecutorError::TargetUnresolved(_) => (StatusCode::BAD_REQUEST, self.to_string()),
-            ExecutorError::RefNotFound(name) => (
-                StatusCode::NOT_FOUND,
-                format!("workflow {name:?} not found in library"),
-            ),
             ExecutorError::ExecutionNotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             ExecutorError::PolicyDenied(msg) => (StatusCode::PRECONDITION_FAILED, msg.clone()),
             ExecutorError::ExternalInputChannelNotFound { channel, .. } => (

@@ -1798,3 +1798,5 @@ async fn a_trunk_rewound_outside_kata_mid_promote_is_a_conflict_and_moves_nothin
         "onto the trunk commit the candidate forked from"
     );
 }
+
+kata_eval_child::eval_child_entry!();

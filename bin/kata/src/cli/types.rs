@@ -267,8 +267,6 @@ pub enum FactoryCmd {
         #[arg(long)]
         action: Option<String>,
         #[arg(long)]
-        workflow: Option<String>,
-        #[arg(long)]
         channel: Option<String>,
         #[arg(long)]
         input_id: Option<String>,

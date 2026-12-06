@@ -157,3 +157,5 @@ async fn current_no_executions_returns_error() {
         "expected NoCurrentExecution, got {err_active:?}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

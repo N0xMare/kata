@@ -268,3 +268,5 @@ async fn a_dynamic_fanout_member_node_names_its_parent_attempt() {
         "no member is orphaned: {graph:?}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

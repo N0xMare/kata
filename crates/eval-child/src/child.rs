@@ -1,12 +1,18 @@
 //! Child-side entrypoint for one confined evaluation process.
 
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use kata_program::target_namespace::TARGET_KEYS;
+use kata_program::template::WORKSPACE_READ_KEYS;
 use kata_types::error::KataError;
+use minijinja::value::{Enumerator, Object, from_args};
+use minijinja::{Error as JinjaError, ErrorKind as JinjaErrorKind, State, Value as JinjaValue};
 
 use crate::wire::{
-    EvalChildHandshake, EvalChildInit, EvalChildLimits, EvalChildRequest, EvalChildResponse,
-    read_frame, write_frame,
+    EvalChildHandshake, EvalChildInit, EvalChildLimits, EvalChildMessage, EvalChildRequest,
+    EvalChildResponse, MAX_TEMPLATE_HOST_CALLS, ParentHostReply, TargetTemplateSnapshot,
+    TemplateHostCall, WorkspaceTemplateSnapshot, read_frame, write_frame,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -100,14 +106,258 @@ pub(crate) fn run() -> i32 {
         Err(_) => return EXIT_BROKEN,
     };
 
-    let response = execute_request(request);
-    if write_frame(&mut sock, &response).is_err() {
+    let rpc = HostRpcClient::new(sock);
+    let response = execute_request(request, &rpc);
+    if rpc
+        .send_terminal(&EvalChildMessage::Response(response))
+        .is_err()
+    {
         return EXIT_BROKEN;
     }
     EXIT_OK
 }
 
-fn execute_request(request: EvalChildRequest) -> EvalChildResponse {
+struct HostRpcState {
+    sock: ParentSocket,
+    calls_used: usize,
+}
+
+#[derive(Clone)]
+struct HostRpcClient {
+    inner: Arc<Mutex<HostRpcState>>,
+}
+
+impl HostRpcClient {
+    fn new(sock: ParentSocket) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HostRpcState {
+                sock,
+                calls_used: 0,
+            })),
+        }
+    }
+
+    fn call(&self, call: TemplateHostCall) -> Result<serde_json::Value, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "eval-child host RPC lock poisoned".to_owned())?;
+        if guard.calls_used >= MAX_TEMPLATE_HOST_CALLS {
+            return Err(format!(
+                "template_host_call_limit_exceeded: template exceeded {MAX_TEMPLATE_HOST_CALLS} host queries"
+            ));
+        }
+        guard.calls_used += 1;
+        write_frame(&mut guard.sock, &EvalChildMessage::HostCall(call))
+            .map_err(|e| format!("eval-child host call write failed: {e}"))?;
+        let reply: ParentHostReply = read_frame(&mut guard.sock)
+            .map_err(|e| format!("eval-child host reply read failed: {e}"))?;
+        match reply {
+            ParentHostReply::Value(value) => Ok(value),
+            ParentHostReply::Error(message) => Err(message),
+        }
+    }
+
+    fn send_terminal(&self, msg: &EvalChildMessage) -> io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("eval-child host RPC lock poisoned"))?;
+        write_frame(&mut guard.sock, msg)
+    }
+}
+
+#[derive(Clone)]
+struct ChildWorkspaceReads {
+    snapshot: WorkspaceTemplateSnapshot,
+    rpc: HostRpcClient,
+}
+
+impl std::fmt::Debug for ChildWorkspaceReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildWorkspaceReads")
+            .field("head", &self.snapshot.head)
+            .field("tree_id", &self.snapshot.tree_id)
+            .field("has_provider", &self.snapshot.has_provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Object for ChildWorkspaceReads {
+    fn get_value(self: &Arc<Self>, key: &JinjaValue) -> Option<JinjaValue> {
+        match key.as_str()? {
+            "changed_files" => Some(JinjaValue::from_serialize(&self.snapshot.changed_files)),
+            "head" | "head_sha" => Some(JinjaValue::from(self.snapshot.head.clone())),
+            "tree_id" => Some(JinjaValue::from(self.snapshot.tree_id.clone())),
+            "diff" => Some(JinjaValue::from_serialize(&self.snapshot.diff)),
+            _ => None,
+        }
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Str(WORKSPACE_READ_KEYS)
+    }
+
+    fn call_method(
+        self: &Arc<Self>,
+        _state: &State<'_, '_>,
+        method: &str,
+        args: &[JinjaValue],
+    ) -> Result<JinjaValue, JinjaError> {
+        match method {
+            "query" => {
+                let (revset, limit): (String, Option<usize>) = from_args(args)?;
+                if !self.snapshot.has_provider {
+                    return Err(JinjaError::new(
+                        JinjaErrorKind::InvalidOperation,
+                        "workspace.query failed: no ExecutionWorkspaceProvider is attached",
+                    ));
+                }
+                let result = self
+                    .rpc
+                    .call(TemplateHostCall::WorkspaceQuery { revset, limit })
+                    .map_err(|err| JinjaError::new(JinjaErrorKind::InvalidOperation, err))?;
+                Ok(JinjaValue::from_serialize(&result))
+            }
+            other => Err(JinjaError::new(
+                JinjaErrorKind::UnknownMethod,
+                format!("workspace has no method `{other}`"),
+            )),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ChildTargetReads {
+    snapshot: TargetTemplateSnapshot,
+    rpc: HostRpcClient,
+    changes: Arc<OnceLock<Result<serde_json::Value, String>>>,
+    diff: Arc<OnceLock<Result<serde_json::Value, String>>>,
+}
+
+impl std::fmt::Debug for ChildTargetReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildTargetReads")
+            .field("spec", &self.snapshot.spec)
+            .field("kind", &self.snapshot.kind)
+            .field("has_range", &self.snapshot.has_range)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChildTargetReads {
+    fn new(snapshot: TargetTemplateSnapshot, rpc: HostRpcClient) -> Self {
+        Self {
+            snapshot,
+            rpc,
+            changes: Arc::new(OnceLock::new()),
+            diff: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn invalid(message: &str) -> JinjaValue {
+        JinjaValue::from(JinjaError::new(
+            JinjaErrorKind::InvalidOperation,
+            message.to_owned(),
+        ))
+    }
+
+    fn fetch_changes(&self) -> Option<&Result<serde_json::Value, String>> {
+        if !self.snapshot.has_range {
+            return None;
+        }
+        Some(
+            self.changes
+                .get_or_init(|| self.rpc.call(TemplateHostCall::TargetChanges)),
+        )
+    }
+
+    fn fetch_diff(&self) -> Option<&Result<serde_json::Value, String>> {
+        if !self.snapshot.has_range {
+            return None;
+        }
+        Some(
+            self.diff
+                .get_or_init(|| self.rpc.call(TemplateHostCall::TargetDiff)),
+        )
+    }
+}
+
+impl Object for ChildTargetReads {
+    fn get_value(self: &Arc<Self>, key: &JinjaValue) -> Option<JinjaValue> {
+        Some(match key.as_str()? {
+            "spec" => JinjaValue::from(self.snapshot.spec.clone()),
+            "kind" => JinjaValue::from(self.snapshot.kind.clone()),
+            "head" => self
+                .snapshot
+                .head
+                .as_deref()
+                .map_or_else(|| JinjaValue::from(()), JinjaValue::from),
+            "branch" => self
+                .snapshot
+                .branch
+                .as_deref()
+                .map_or_else(|| JinjaValue::from(()), JinjaValue::from),
+            "compare" => self
+                .snapshot
+                .compare
+                .as_ref()
+                .map_or_else(|| JinjaValue::from(()), JinjaValue::from_serialize),
+            "pr" => self
+                .snapshot
+                .pr
+                .as_ref()
+                .map_or_else(|| JinjaValue::from(()), JinjaValue::from_serialize),
+            "changed_files" => match self.fetch_changes() {
+                None => JinjaValue::from(()),
+                Some(Err(err)) => Self::invalid(err),
+                Some(Ok(payload)) => match payload.get("changed_files") {
+                    Some(files) => JinjaValue::from_serialize(files),
+                    None => Self::invalid("target.changed_files: malformed host reply"),
+                },
+            },
+            "changed_files_truncated" => match self.fetch_changes() {
+                None => JinjaValue::from(false),
+                Some(Err(err)) => Self::invalid(err),
+                Some(Ok(payload)) => match payload
+                    .get("truncated")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    Some(truncated) => JinjaValue::from(truncated),
+                    None => Self::invalid("target.changed_files_truncated: malformed host reply"),
+                },
+            },
+            "diff" => match self.fetch_diff() {
+                None => JinjaValue::from(()),
+                Some(Err(err)) => Self::invalid(err),
+                Some(Ok(payload)) => {
+                    match payload.get("text").and_then(serde_json::Value::as_str) {
+                        Some(text) => JinjaValue::from(text.to_owned()),
+                        None => Self::invalid("target.diff: malformed host reply"),
+                    }
+                }
+            },
+            "diff_truncated" => match self.fetch_diff() {
+                None => JinjaValue::from(false),
+                Some(Err(err)) => Self::invalid(err),
+                Some(Ok(payload)) => match payload
+                    .get("truncated")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    Some(truncated) => JinjaValue::from(truncated),
+                    None => Self::invalid("target.diff_truncated: malformed host reply"),
+                },
+            },
+            _ => return None,
+        })
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Str(TARGET_KEYS)
+    }
+}
+
+fn execute_request(request: EvalChildRequest, rpc: &HostRpcClient) -> EvalChildResponse {
     match request {
         EvalChildRequest::CompileSourceBundle { bundle, facts } => {
             let verified_facts = match facts
@@ -129,6 +379,26 @@ fn execute_request(request: EvalChildRequest) -> EvalChildResponse {
                 Err(other) => EvalChildResponse::InternalError(other.to_string()),
             }
         }
+        EvalChildRequest::CheckSourceBundle { bundle, facts } => {
+            let verified_facts = match facts
+                .map(kata_types::deployment_facts::DeploymentFacts::from_document)
+                .transpose()
+            {
+                Ok(facts) => facts,
+                Err(KataError::Validation(msg)) => {
+                    return EvalChildResponse::ValidationError(msg);
+                }
+                Err(other) => return EvalChildResponse::InternalError(other.to_string()),
+            };
+            match kata_program::preflight::build_workflow_compiled_artifact_from_bundle_with_facts(
+                &bundle,
+                verified_facts.as_ref(),
+            ) {
+                Ok(artifact) => EvalChildResponse::Checked(Box::new(artifact)),
+                Err(KataError::Validation(msg)) => EvalChildResponse::ValidationError(msg),
+                Err(other) => EvalChildResponse::InternalError(other.to_string()),
+            }
+        }
         EvalChildRequest::RenderTemplate {
             stage_name,
             template,
@@ -138,8 +408,20 @@ fn execute_request(request: EvalChildRequest) -> EvalChildResponse {
             external_inputs_ctx,
             memory_ctx,
             params,
+            workspace,
+            target,
             fuel,
         } => {
+            let workspace_obj = workspace.map(|snapshot| {
+                JinjaValue::from_object(ChildWorkspaceReads {
+                    snapshot,
+                    rpc: rpc.clone(),
+                })
+            });
+            let target_obj = target.map(|snapshot| {
+                JinjaValue::from_object(ChildTargetReads::new(snapshot, rpc.clone()))
+            });
+            let effective_fuel = fuel.or(Some(kata_program::template::TEMPLATE_DEFAULT_FUEL));
             match kata_program::template::render_prompt_with_runtime_context_and_fuel(
                 &stage_name,
                 &template,
@@ -149,15 +431,28 @@ fn execute_request(request: EvalChildRequest) -> EvalChildResponse {
                 external_inputs_ctx.as_ref(),
                 memory_ctx.as_ref(),
                 params.as_ref(),
-                None,
-                None,
-                fuel,
+                workspace_obj,
+                target_obj,
+                effective_fuel,
             ) {
                 Ok(rendered) => EvalChildResponse::Rendered(rendered),
                 Err(KataError::Validation(msg)) => EvalChildResponse::ValidationError(msg),
                 Err(other) => EvalChildResponse::InternalError(other.to_string()),
             }
         }
+        EvalChildRequest::RenderValidateFeedback {
+            feedback_template,
+            error,
+            fuel,
+        } => match kata_program::template::render_validate_feedback_fragment_with_fuel(
+            &feedback_template,
+            &error,
+            fuel,
+        ) {
+            Ok(rendered) => EvalChildResponse::Rendered(rendered),
+            Err(KataError::Validation(msg)) => EvalChildResponse::ValidationError(msg),
+            Err(other) => EvalChildResponse::InternalError(other.to_string()),
+        },
         #[cfg(test)]
         EvalChildRequest::ProbeForbiddenSyscall => {
             // Attempting to create an IPv4 TCP socket MUST end this process

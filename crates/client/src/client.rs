@@ -40,8 +40,7 @@ use crate::types::{
     ExecutionHumanRequestAnswerRequest, ExecutionHumanRequestAnswerResponse, ExecutionRecord,
     ExecutionWorkspaceSnapshot, HealthSnapshot, LedgerEvent, MemoryObject, MemoryObjectKind,
     MemoryObjectStatus, MemoryProposal, MemoryProposalResponse, MemorySnapshot, ParkedExecution,
-    PendingApproval, SystemStatus, WorkerInventory, WorkflowLibraryEntry, WorkflowSummary,
-    WorkspaceAwarenessSnapshot,
+    PendingApproval, SystemStatus, WorkerInventory, WorkspaceAwarenessSnapshot,
 };
 
 /// Environment variable read by CLI-oriented constructors for the
@@ -104,19 +103,11 @@ pub struct KataClient {
 
 /// Body of `POST /api/v1/executions`.
 ///
-/// The server expects exactly one of `workflow_ref` or
-/// `workflow_starlark` to be set. The SDK exposes `run*` and
-/// `run_starlark*` separately so callers cannot violate that invariant.
+/// The server accepts ONLY a canonical self-verifying `source_bundle` compiled
+/// inside a confined one-shot evaluation child (`kata-eval-child`).
 #[derive(Debug, Serialize)]
 struct CreateExecutionBody<'a> {
-    #[serde(rename = "workflow_ref", skip_serializing_if = "Option::is_none")]
-    ref_name: Option<&'a str>,
-    #[serde(rename = "workflow_starlark", skip_serializing_if = "Option::is_none")]
-    starlark: Option<&'a str>,
-    #[serde(rename = "workflow_filename", skip_serializing_if = "Option::is_none")]
-    filename: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_bundle: Option<&'a kata_types::bundle::SourceBundle>,
+    source_bundle: &'a kata_types::bundle::SourceBundle,
     #[serde(skip_serializing_if = "Option::is_none")]
     external_inputs: Option<&'a [ExecutionExternalInputAppendRequest]>,
     /// Typed invocation params (`{name: value}`), resolved + default-filled
@@ -508,28 +499,6 @@ impl KataClient {
             .map_err(|err| KataClientError::InvalidBody(err.to_string()))
     }
 
-    /// `GET /api/v1/workflows`.
-    pub async fn list_workflows(&self) -> Result<Vec<WorkflowLibraryEntry>, KataClientError> {
-        let resp = self.inner.http.get(self.url("/workflows")).send().await?;
-        let resp = ok_or_status(resp).await?;
-        decode_json(resp).await
-    }
-
-    /// `GET /api/v1/workflows/{name}`.
-    ///
-    /// Returns [`KataClientError::NotFound`] when the server returns
-    /// 404 (the named workflow is not in the library).
-    pub async fn get_workflow(&self, name: &str) -> Result<WorkflowSummary, KataClientError> {
-        let resp = self
-            .inner
-            .http
-            .get(self.url(&format!("/workflows/{name}")))
-            .send()
-            .await?;
-        let resp = ok_or_status(resp).await?;
-        decode_json(resp).await
-    }
-
     /// `GET /api/v1/executions`.
     pub async fn list(&self) -> Result<Vec<ExecutionRecord>, KataClientError> {
         self.list_filtered(None, None).await
@@ -742,67 +711,12 @@ impl KataClient {
     // POST endpoints
     // -----------------------------------------------------------------
 
-    /// `POST /api/v1/executions` with `{ workflow_ref: <name> }`.
-    /// Returns an [`Execution`] handle whose id can be polled via
-    /// [`Execution::record`] / [`Execution::wait_for_terminal`].
+    /// `POST /api/v1/executions` with a single-file [`SourceBundle`](kata_types::bundle::SourceBundle)
+    /// wrapping inline Starlark source (no `load()` or `subworkflow()` imports).
     ///
-    /// Every submit (this and the other `run*` methods) is NOT idempotent: the
+    /// Every submit (this and the other `run_*` methods) is NOT idempotent: the
     /// route takes no idempotency key, and a reply lost after the main
-    /// admitted the execution (the main died mid-reply, the connection cut)
-    /// still leaves that execution admitted and running. Retrying on such a
-    /// transport error admits a second execution; list the executions first.
-    pub async fn run(&self, name: &str) -> Result<Execution, KataClientError> {
-        self.run_with_external_inputs(name, &[]).await
-    }
-
-    /// `POST /api/v1/executions` with `{ workflow_ref, external_inputs }`.
-    /// Initial external inputs are persisted before the runner starts.
-    pub async fn run_with_external_inputs(
-        &self,
-        name: &str,
-        external_inputs: &[ExecutionExternalInputAppendRequest],
-    ) -> Result<Execution, KataClientError> {
-        let body = CreateExecutionBody {
-            ref_name: Some(name),
-            starlark: None,
-            filename: None,
-            source_bundle: None,
-            external_inputs: non_empty_external_inputs(external_inputs),
-            params: None,
-            target: None,
-        };
-        self.submit_inner(&body).await
-    }
-
-    /// `POST /api/v1/executions` with `{ workflow_ref, params, target }`.
-    /// The typed params are resolved + default-filled against the workflow's
-    /// declared param contract at admission, identically to every other face;
-    /// `target` (`trunk` or `pr:<N>`) is resolved and frozen at admission, and
-    /// `None` submits the default trunk target.
-    pub async fn run_with_params(
-        &self,
-        name: &str,
-        external_inputs: &[ExecutionExternalInputAppendRequest],
-        params: &serde_json::Map<String, serde_json::Value>,
-        target: Option<&str>,
-    ) -> Result<Execution, KataClientError> {
-        let body = CreateExecutionBody {
-            ref_name: Some(name),
-            starlark: None,
-            filename: None,
-            source_bundle: None,
-            external_inputs: non_empty_external_inputs(external_inputs),
-            params: non_empty_params(params),
-            target,
-        };
-        self.submit_inner(&body).await
-    }
-
-    /// `POST /api/v1/executions` with `{ workflow_starlark: <text> }`.
-    ///
-    /// `filename` is optional and is used only for diagnostics and
-    /// Starlark provenance. `load()` imports resolve on the API node
-    /// against its configured workflow library roots.
+    /// admitted the execution still leaves that execution admitted and running.
     pub async fn run_starlark(
         &self,
         starlark: &str,
@@ -812,26 +726,21 @@ impl KataClient {
             .await
     }
 
-    /// `POST /api/v1/executions` with `{ workflow_starlark, external_inputs }`.
+    /// `POST /api/v1/executions` with a single-file `source_bundle` and initial
+    /// external inputs.
     pub async fn run_starlark_with_external_inputs(
         &self,
         starlark: &str,
         filename: Option<&str>,
         external_inputs: &[ExecutionExternalInputAppendRequest],
     ) -> Result<Execution, KataClientError> {
-        let body = CreateExecutionBody {
-            ref_name: None,
-            starlark: Some(starlark),
-            filename,
-            source_bundle: None,
-            external_inputs: non_empty_external_inputs(external_inputs),
-            params: None,
-            target: None,
-        };
-        self.submit_inner(&body).await
+        let bundle = single_file_source_bundle(starlark, filename)?;
+        self.run_source_bundle_with_params(&bundle, external_inputs, &serde_json::Map::new(), None)
+            .await
     }
 
-    /// `POST /api/v1/executions` with `{ workflow_starlark, params, target }`.
+    /// `POST /api/v1/executions` with a single-file `source_bundle`, initial
+    /// external inputs, typed params, and an optional target.
     pub async fn run_starlark_with_params(
         &self,
         starlark: &str,
@@ -840,16 +749,9 @@ impl KataClient {
         params: &serde_json::Map<String, serde_json::Value>,
         target: Option<&str>,
     ) -> Result<Execution, KataClientError> {
-        let body = CreateExecutionBody {
-            ref_name: None,
-            starlark: Some(starlark),
-            filename,
-            source_bundle: None,
-            external_inputs: non_empty_external_inputs(external_inputs),
-            params: non_empty_params(params),
-            target,
-        };
-        self.submit_inner(&body).await
+        let bundle = single_file_source_bundle(starlark, filename)?;
+        self.run_source_bundle_with_params(&bundle, external_inputs, params, target)
+            .await
     }
 
     /// `POST /api/v1/executions` with `{ source_bundle }` — a canonical
@@ -872,10 +774,7 @@ impl KataClient {
         target: Option<&str>,
     ) -> Result<Execution, KataClientError> {
         let body = CreateExecutionBody {
-            ref_name: None,
-            starlark: None,
-            filename: None,
-            source_bundle: Some(bundle),
+            source_bundle: bundle,
             external_inputs: non_empty_external_inputs(external_inputs),
             params: non_empty_params(params),
             target,
@@ -1858,4 +1757,20 @@ impl KataClient {
         }
         Ok(packet)
     }
+}
+
+fn single_file_source_bundle(
+    starlark: &str,
+    filename: Option<&str>,
+) -> Result<kata_types::bundle::SourceBundle, KataClientError> {
+    let entry = filename
+        .and_then(|raw| std::path::Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| kata_types::bundle::validate_bundle_path(name).is_ok())
+        .unwrap_or("inline.star")
+        .to_owned();
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(entry.clone(), starlark.to_owned());
+    kata_types::bundle::SourceBundle::new(entry, files, std::collections::BTreeMap::new(), None)
+        .map_err(|err| KataClientError::InvalidBody(err.to_string()))
 }

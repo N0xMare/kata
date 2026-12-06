@@ -220,3 +220,5 @@ async fn run_agent_invalid_request_maps_to_api_400() {
         other => panic!("expected Api status 400, got {other:?}"),
     }
 }
+
+kata_eval_child::eval_child_entry!();

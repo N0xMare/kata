@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use kata_api::executor::{ExecutorError, WorkflowExecutor};
 use kata_program::execution_program::compile_starlark_execution_program;
-use kata_program::library::WorkflowLibrary;
 use kata_program::test_harness::install_rig_agents;
 use kata_test_utils::MockResponse;
 use kata_transport::heartbeat::HeartbeatMonitor;
@@ -79,13 +78,9 @@ async fn cancelled_execution_with_in_flight_capsule_attempt_refuses_to_park() {
     }
 
     let executor = Arc::new(
-        WorkflowExecutor::new(
-            Arc::clone(&rig.dispatcher),
-            Arc::clone(&rig.supervisor),
-            Arc::new(WorkflowLibrary::new(vec![])),
-        )
-        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
-        .with_cache_store(Arc::clone(&rig.store)),
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+            .with_cache_store(Arc::clone(&rig.store)),
     );
 
     let delivery = kata_workflow::delivery_service::DeliveryService::new(

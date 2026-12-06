@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use kata_core::{ConfigManager, OperationalDb};
-use kata_program::execution_program::VerifierStatus;
-use kata_program::library::WorkflowLibrary;
-use kata_program::preflight::build_workflow_compiled_artifact_from_file;
 use kata_workflow::execution_program_store::{
     IncompatibleExecutionProgram, inspect_blocking_incompatible_programs_immutable,
 };
@@ -258,8 +255,6 @@ fn print_execution_program_compatibility_plan(blocking: &[IncompatibleExecutionP
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InstalledArtifactKind {
-    Pack,
-    ScheduleTarget { schedule_id: String },
     SchedulePin { schedule_id: String },
 }
 
@@ -271,80 +266,10 @@ struct InstalledArtifactFinding {
     diagnostic: String,
 }
 
-fn sweep_installed_artifact_compat(
-    library: &WorkflowLibrary,
-    data_dir: &Path,
-) -> Vec<InstalledArtifactFinding> {
+fn sweep_installed_artifact_compat(data_dir: &Path) -> Vec<InstalledArtifactFinding> {
     let mut findings = Vec::new();
-    for entry in library.list_effective() {
-        match build_workflow_compiled_artifact_from_file(&entry.path, library.roots()) {
-            Ok(artifact) => {
-                if artifact.execution_program.verifier.status == VerifierStatus::Error {
-                    findings.push(InstalledArtifactFinding {
-                        kind: InstalledArtifactKind::Pack,
-                        name: entry.name.clone(),
-                        source: Some(entry.path.display().to_string()),
-                        diagnostic: format!(
-                            "compiles but the checked-program verifier reports {} error diagnostic(s)",
-                            artifact
-                                .execution_program
-                                .verifier
-                                .diagnostics
-                                .iter()
-                                .filter(|d| d.severity
-                                    == kata_program::execution_program::VerifierSeverity::Error)
-                                .count()
-                        ),
-                    });
-                }
-            }
-            Err(e) => findings.push(InstalledArtifactFinding {
-                kind: InstalledArtifactKind::Pack,
-                name: entry.name.clone(),
-                source: Some(entry.path.display().to_string()),
-                diagnostic: format!("{e:#}"),
-            }),
-        }
-    }
-
     let operational_path = data_dir.join("operational.db");
     if operational_path.exists() {
-        match kata_workflow::schedule::inspect_schedule_targets_immutable(&operational_path) {
-            Ok(rows) => {
-                for (schedule_id, target) in rows {
-                    match library.resolve(&target) {
-                        Ok(path) => {
-                            if let Err(e) =
-                                build_workflow_compiled_artifact_from_file(&path, library.roots())
-                            {
-                                findings.push(InstalledArtifactFinding {
-                                    kind: InstalledArtifactKind::ScheduleTarget { schedule_id },
-                                    name: target,
-                                    source: Some(path.display().to_string()),
-                                    diagnostic: format!("{e:#}"),
-                                });
-                            }
-                        }
-                        Err(e) => findings.push(InstalledArtifactFinding {
-                            kind: InstalledArtifactKind::ScheduleTarget { schedule_id },
-                            name: target,
-                            source: None,
-                            diagnostic: format!(
-                                "submit target no longer resolves in the workflow library: {e}"
-                            ),
-                        }),
-                    }
-                }
-            }
-            Err(e) => findings.push(InstalledArtifactFinding {
-                kind: InstalledArtifactKind::ScheduleTarget {
-                    schedule_id: "<table>".to_string(),
-                },
-                name: operational_path.display().to_string(),
-                source: None,
-                diagnostic: format!("could not read the durable schedule table: {e}"),
-            }),
-        }
         match kata_workflow::schedule::inspect_incompatible_pinned_programs_immutable(
             &operational_path,
         ) {
@@ -359,8 +284,7 @@ fn sweep_installed_artifact_compat(
                         diagnostic: format!(
                             "its PINNED program cannot be admitted by this binary ({}); nothing \
                              refuses the upgrade, but the occurrence due at next_fire_ms={} is \
-                             LOST, as is every one after it, until the target compiles and boot \
-                             rebinds it",
+                             LOST, as is every one after it, until the schedule is re-pinned",
                             row.reason,
                             row.next_fire_ms.map_or_else(
                                 || "<unreadable cursor>".to_string(),
@@ -385,30 +309,25 @@ fn sweep_installed_artifact_compat(
 }
 
 fn print_installed_artifact_compat_sweep(data_dir: &Path) {
-    let library = WorkflowLibrary::default_roots();
-    let findings = sweep_installed_artifact_compat(&library, data_dir);
+    let findings = sweep_installed_artifact_compat(data_dir);
     println!(
-        "installed workflow packs / schedule targets that no longer compile = {}",
+        "pinned schedule programs that cannot be admitted = {}",
         findings.len()
     );
     if findings.is_empty() {
         return;
     }
     println!(
-        "  report-only: kata does not rewrite a pack. Fix each under the current binary, then \
-         re-run `kata check --all`."
+        "  report-only: kata does not rewrite durable schedule pins. Fix and re-check packs on a \
+         workstation with `kata check --all`."
     );
     for finding in &findings {
         let label = match &finding.kind {
-            InstalledArtifactKind::Pack => "PACK".to_string(),
-            InstalledArtifactKind::ScheduleTarget { schedule_id } => {
-                format!("SCHEDULE[{schedule_id}]->submit")
-            }
             InstalledArtifactKind::SchedulePin { schedule_id } => {
                 format!("SCHEDULE-PIN[{schedule_id}] (FIRES NOTHING)")
             }
         };
-        let source = finding.source.as_deref().unwrap_or("<unresolved>");
+        let source = finding.source.as_deref().unwrap_or("<durable-pin>");
         println!("  {label} {} ({source})", finding.name);
         println!("      {}", finding.diagnostic);
     }
@@ -481,23 +400,9 @@ mod tests {
     }
 
     #[test]
-    fn compat_sweep_flags_stale_pack_and_schedule_target() {
+    fn compat_sweep_ignores_host_packs_and_accepts_compatible_schedule_pins() {
         use kata_program::schedule::{ScheduleSpec, ScheduleTrigger};
         use kata_workflow::schedule::ScheduleFace;
-
-        let lib_root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            lib_root.path().join("good-pack.star"),
-            "s = stage(id = \"s\", prompt = \"do\", agent = \"codex\")\n\
-             workflow(\"good-pack\", root = [s])\n",
-        )
-        .unwrap();
-        std::fs::write(
-            lib_root.path().join("stale-pack.star"),
-            "s = stage(id = \"s\", prompt = \"do\", agent = \"codex\")\n\
-             workflow(\"stale-pack\", root = [undefined_stage])\n",
-        )
-        .unwrap();
 
         let data_dir = tempfile::tempdir().unwrap();
         let pinned = kata_program::execution_program::compile_starlark_execution_program(
@@ -511,32 +416,24 @@ mod tests {
             let face = ScheduleFace::new(std::sync::Arc::new(
                 kata_core::OperationalDb::open(data_dir.path().join("operational.db")).unwrap(),
             ));
-            for (id, pack) in [
-                ("nightly-stale", "stale-pack"),
-                ("nightly-good", "good-pack"),
-            ] {
-                face.install(
-                    &ScheduleSpec {
-                        id: id.into(),
-                        submit_pack: pack.into(),
-                        trigger: ScheduleTrigger::Interval { every_ms: 60_000 },
-                        on_missed: kata_program::schedule::MissedPolicy::default(),
-                        params: serde_json::Map::new(),
-                    },
-                    &pinned,
-                    0,
-                )
-                .unwrap();
-            }
+            face.install(
+                &ScheduleSpec {
+                    id: "nightly-good".into(),
+                    submit_pack: "good-pack".into(),
+                    trigger: ScheduleTrigger::Interval { every_ms: 60_000 },
+                    on_missed: kata_program::schedule::MissedPolicy::default(),
+                    params: serde_json::Map::new(),
+                },
+                &pinned,
+                0,
+            )
+            .unwrap();
         }
 
-        let library = WorkflowLibrary::new(vec![lib_root.path().to_path_buf()]);
-        let findings = sweep_installed_artifact_compat(&library, data_dir.path());
-        let pack = findings
-            .iter()
-            .find(|f| f.kind == InstalledArtifactKind::Pack)
-            .expect("stale pack must be flagged");
-        assert_eq!(pack.name, "stale-pack");
-        assert!(pack.diagnostic.contains("undefined_stage"));
+        let findings = sweep_installed_artifact_compat(data_dir.path());
+        assert!(
+            findings.is_empty(),
+            "compatible schedule pin must pass: {findings:?}"
+        );
     }
 }

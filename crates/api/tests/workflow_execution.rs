@@ -56,7 +56,9 @@ async fn post_execution_inline_starlark_runs_and_is_observable() {
 
     // Build a minimal inline workflow Starlark body.
     let body = serde_json::json!({
-        "workflow_starlark": "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"http-test\", root = [only])\n"
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"http-test\", root = [only])\n"
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -138,14 +140,16 @@ async fn post_execution_accepts_initial_external_inputs() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": r#"only = stage(id = "only", prompt = "controller rows: {{ external_inputs.controller.count }}", agent = "default")
+        "source_bundle": common::source_bundle_for_starlark(
+            r#"only = stage(id = "only", prompt = "controller rows: {{ external_inputs.controller.count }}", agent = "default")
 workflow(
     "http-initial-external-input",
     root = [only],
     external_input_channels = [channel("controller_decision", stage = "only", expose_as = "controller", max_items = 2)],
     max_external_input_channels = 1,
 )
-"#,
+"#
+        ),
         "external_inputs": [{
             "channel": "controller_decision",
             "text": "Previous wave requested bounded repair.",
@@ -201,7 +205,9 @@ async fn post_execution_rejects_unknown_initial_external_input_channel() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"http-initial-external-input-reject\", root = [only])\n",
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"http-initial-external-input-reject\", root = [only])\n"
+        ),
         "external_inputs": [{
             "channel": "missing",
             "text": "Should not attach.",
@@ -237,14 +243,16 @@ async fn post_execution_rejects_over_limit_initial_external_input_text() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": r#"only = stage(id = "only", prompt = "hi", agent = "default")
+        "source_bundle": common::source_bundle_for_starlark(
+            r#"only = stage(id = "only", prompt = "hi", agent = "default")
 workflow(
     "http-initial-external-input-over-limit",
     root = [only],
     external_input_channels = [channel("controller_decision", max_items = 1)],
     max_external_input_channels = 1,
 )
-"#,
+"#
+        ),
         "external_inputs": [{
             "channel": "controller_decision",
             "text": "x".repeat(EXTERNAL_INPUT_TEXT_MAX_CHARS + 1),
@@ -280,7 +288,8 @@ async fn post_human_request_answer_exact_id_updates_execution_evidence() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": r#"only = stage(id = "only", prompt = "hi", agent = "default")
+        "source_bundle": common::source_bundle_for_starlark(
+            r#"only = stage(id = "only", prompt = "hi", agent = "default")
 workflow(
     "http-hrq-answer",
     root = [only],
@@ -288,6 +297,7 @@ workflow(
     max_human_requests = 1,
 )
 "#
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -374,7 +384,8 @@ async fn post_human_request_answer_unknown_request_returns_404_without_mutation(
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": r#"only = stage(id = "only", prompt = "hi", agent = "default")
+        "source_bundle": common::source_bundle_for_starlark(
+            r#"only = stage(id = "only", prompt = "hi", agent = "default")
 workflow(
     "http-hrq-answer-noop",
     root = [only],
@@ -382,6 +393,7 @@ workflow(
     max_human_requests = 1,
 )
 "#
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -455,7 +467,7 @@ async fn post_execution_with_invalid_starlark_returns_400() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": "this is not valid starlark [[[",
+        "source_bundle": common::source_bundle_for_starlark("this is not valid starlark [[["),
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -488,7 +500,7 @@ async fn post_execution_empty_body_returns_400() {
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn post_execution_missing_ref_returns_404() {
+async fn post_execution_legacy_workflow_ref_returns_400() {
     let state = boot_state_with_worker();
     let server = ApiServer::build(&disabled_auth_config(), state).unwrap();
     let router = server.into_router();
@@ -502,15 +514,12 @@ async fn post_execution_missing_ref_returns_404() {
         .unwrap();
 
     let resp = router.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[kata_test_utils::kata_timeout]
 #[tokio::test]
-async fn post_execution_by_ref_resolves_library_and_runs() {
-    // Build a library directory with one named workflow and thread
-    // it through the executor. Then POST with workflow_ref and
-    // assert the execution completes with the resolved name.
+async fn post_execution_by_packed_bundle_runs() {
     let lib_dir = TempDir::new().unwrap();
     std::fs::write(
         lib_dir.path().join("greet.star"),
@@ -518,13 +527,16 @@ async fn post_execution_by_ref_resolves_library_and_runs() {
     )
     .unwrap();
 
-    let library = Arc::new(WorkflowLibrary::new(vec![lib_dir.path().to_path_buf()]));
+    let roots = vec![lib_dir.path().to_path_buf()];
+    let library = Arc::new(WorkflowLibrary::new(roots.clone()));
     let state = state_from(common::boot_executor_with_library(library, None));
 
     let server = ApiServer::build(&disabled_auth_config(), state).unwrap();
     let router = server.into_router();
 
-    let body = serde_json::json!({ "workflow_ref": "greet" });
+    let body = serde_json::json!({
+        "source_bundle": common::source_bundle_from_roots(&roots, "greet")
+    });
     let req = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -589,7 +601,9 @@ async fn get_stage_output_returns_output_while_execution_running() {
     let server = ApiServer::build(&disabled_auth_config(), state).unwrap();
     let router = server.into_router();
 
-    let body = serde_json::json!({ "workflow_starlark": TWO_STAGE_STAR });
+    let body = serde_json::json!({
+        "source_bundle": common::source_bundle_for_starlark(TWO_STAGE_STAR)
+    });
     let req = Request::builder()
         .method(http::Method::POST)
         .uri("/api/v1/executions")
@@ -667,7 +681,9 @@ async fn get_stage_output_unknown_stage_returns_404() {
     // Submit a single-stage workflow and wait for it to complete so
     // the execution is fully known in the ledger.
     let body = serde_json::json!({
-        "workflow_starlark": "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"test\", root = [only])\n"
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"test\", root = [only])\n"
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -726,7 +742,9 @@ async fn get_stage_output_stage_not_yet_complete_returns_425() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": "only = stage(id = \"only\", prompt = \"slow\", agent = \"default\")\nworkflow(\"slow\", root = [only])\n"
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id = \"only\", prompt = \"slow\", agent = \"default\")\nworkflow(\"slow\", root = [only])\n"
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -788,7 +806,9 @@ async fn get_stage_output_works_post_terminal() {
     let router = server.into_router();
 
     let body = serde_json::json!({
-        "workflow_starlark": "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"single\", root = [only])\n"
+        "source_bundle": common::source_bundle_for_starlark(
+            "only = stage(id = \"only\", prompt = \"hi\", agent = \"default\")\nworkflow(\"single\", root = [only])\n"
+        )
     });
     let req = Request::builder()
         .method(http::Method::POST)
@@ -851,3 +871,5 @@ async fn get_stage_output_works_post_terminal() {
         "post-terminal stage output must not be null: {payload}"
     );
 }
+
+kata_eval_child::eval_child_entry!();

@@ -10,20 +10,15 @@
 //! `pub use kata_types::…` blocks below, so `kata_client::types::*`
 //! stays the stable façade without a shim file per wire type.
 //!
-//! Two sub-modules stay locally defined because their JSON shapes
-//! are built ad-hoc by the relevant axum handlers (no canonical Rust
-//! type to share), so the SDK keeps owning those structs:
+//! One sub-module stays locally defined because its JSON shape is built
+//! ad-hoc by its axum handler:
 //!
-//! * [`workflow`]   — `GET /api/v1/workflows` and `GET /api/v1/workflows/{name}`
-//!   payloads.
 //! * [`system`]     — `GET /api/v1/system/status` payload.
 
 pub mod system;
-pub mod workflow;
 
 pub use crate::error::DiagnosticContextValue;
 pub use system::SystemStatus;
-pub use workflow::{WorkflowFormat, WorkflowLibraryEntry, WorkflowSummary};
 
 // Pure re-exports of canonical `kata-types` wire surfaces. Grouped
 // here instead of a shim file per surface; external paths stay

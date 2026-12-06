@@ -1149,3 +1149,5 @@ async fn finalize_controller_application_claim_requires_confirmation_reason_and_
         matches!(err, ExecutorError::InvalidDefinition(message) if message.contains("evidence"))
     );
 }
+
+kata_eval_child::eval_child_entry!();

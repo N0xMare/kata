@@ -311,13 +311,9 @@ workflow("committed-candidate-identity", root = [write, snap], worktree_isolated
             .with_execution_lifecycle(self.face.clone()),
         );
         let executor = Arc::new(
-            WorkflowExecutor::new(
-                dispatcher,
-                supervisor,
-                Arc::new(WorkflowLibrary::new(vec![])),
-            )
-            .with_execution_lifecycle(self.face.clone())
-            .with_workspace_provider(Arc::clone(&self.provider)),
+            WorkflowExecutor::new(dispatcher, supervisor)
+                .with_execution_lifecycle(self.face.clone())
+                .with_workspace_provider(Arc::clone(&self.provider)),
         );
         let (status, value) =
             get_execution_workspace(state_with_executor(executor), &execution_id.to_string()).await;
@@ -530,3 +526,5 @@ async fn a_live_workspace_with_no_recorded_jj_base_reports_no_base() {
         );
     }
 }
+
+kata_eval_child::eval_child_entry!();
