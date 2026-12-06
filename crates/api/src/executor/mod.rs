@@ -2440,8 +2440,11 @@ impl WorkflowExecutor {
         execution_id: Ulid,
         lifecycle: &ExecutionLifecycleRecord,
     ) -> Result<bool, ExecutorError> {
-        if lifecycle.state != ExecutionLifecycleState::Terminalizing
-            || lifecycle.terminal_outcome != Some(ExecutionLifecycleState::Cancelled)
+        if lifecycle.state != ExecutionLifecycleState::Terminalizing {
+            return Ok(false);
+        }
+        if lifecycle.terminal_outcome != Some(ExecutionLifecycleState::Cancelled)
+            && !self.dispatcher.is_remote_lease_hold_active()
         {
             return Ok(false);
         }
@@ -2449,7 +2452,7 @@ impl WorkflowExecutor {
             .has_non_terminal_worker_or_corrupt_attempt(execution_id)
             .map_err(|error| {
                 ExecutorError::DurabilityFailed(format!(
-                    "read the authority chain of cancel-latched execution {execution_id}: {error}"
+                    "read the authority chain of terminalizing execution {execution_id}: {error}"
                 ))
             })
     }

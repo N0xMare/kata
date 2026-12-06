@@ -134,6 +134,30 @@ struct ServeArgs {
     #[arg(long, env = "KATA_NODE_SESSION_LISTEN")]
     node_session_listen: Option<String>,
 
+    /// Remote execution node lease TTL `L` in milliseconds (ADR 0003 §4, default 20_000 ms).
+    #[arg(
+        long,
+        env = "KATA_NODE_LEASE_TTL_MS",
+        default_value_t = kata_node_session::LEASE_TTL_MS
+    )]
+    node_lease_ttl_ms: u64,
+
+    /// Remote execution node lease renewal cadence `T_renew` in milliseconds (default 5_000 ms).
+    #[arg(
+        long,
+        env = "KATA_NODE_RENEW_INTERVAL_MS",
+        default_value_t = kata_node_session::LEASE_RENEW_INTERVAL_MS
+    )]
+    node_renew_interval_ms: u64,
+
+    /// Measured provider kill bound `K` in milliseconds used in settlement window `W` (default 2_000 ms).
+    #[arg(long, env = "KATA_NODE_KILL_BOUND_MS", default_value_t = 2_000)]
+    node_kill_bound_ms: u64,
+
+    /// Safety slack in milliseconds added to settlement window `W = L*(1+ρ) + K + slack` (default 3_000 ms).
+    #[arg(long, env = "KATA_NODE_SETTLEMENT_SLACK_MS", default_value_t = 3_000)]
+    node_settlement_slack_ms: u64,
+
     /// Optional listen address (`host:port`) for the Topology A local CAS Content Plane HTTP API.
     #[arg(long, env = "KATA_CONTENT_PLANE_LISTEN")]
     content_plane_listen: Option<String>,
@@ -421,6 +445,10 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_control_token,
                 gateway_slice_max_tokens,
                 node_session_listen,
+                node_lease_ttl_ms,
+                node_renew_interval_ms,
+                node_kill_bound_ms,
+                node_settlement_slack_ms,
                 content_plane_listen,
                 content_plane_token,
                 r2_endpoint,
@@ -441,6 +469,10 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_control_token,
                 gateway_slice_max_tokens,
                 node_session_listen,
+                node_lease_ttl_ms,
+                node_renew_interval_ms,
+                node_kill_bound_ms,
+                node_settlement_slack_ms,
                 content_plane_listen,
                 content_plane_token,
                 r2_endpoint,
@@ -954,6 +986,10 @@ struct ServeOpts {
     gateway_control_token: String,
     gateway_slice_max_tokens: u64,
     node_session_listen: Option<String>,
+    node_lease_ttl_ms: u64,
+    node_renew_interval_ms: u64,
+    node_kill_bound_ms: u64,
+    node_settlement_slack_ms: u64,
     content_plane_listen: Option<String>,
     content_plane_token: String,
     r2_endpoint: Option<String>,
@@ -1020,6 +1056,156 @@ fn emit_facts(config_path: &Path, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn is_agent_capsule_attempt(
+    operational: &OperationalDb,
+    cas: &kata_core::store::CasStore,
+    attempt_id: Ulid,
+) -> bool {
+    operational
+        .recovered_attempt(attempt_id)
+        .ok()
+        .flatten()
+        .and_then(|rec| {
+            rec.arm().ok().and_then(|arm| match arm {
+                kata_core::operational::AttemptArm::Capsule(occ_id) => Some(occ_id.0.0),
+                kata_core::operational::AttemptArm::Main(_) => None,
+            })
+        })
+        .and_then(|occ_id| operational.occurrence(occ_id).ok().flatten())
+        .and_then(|occ| occ.capsule_id)
+        .and_then(|cid| operational.capsule(cid).ok().flatten())
+        .and_then(|row| {
+            cas.get(&kata_types::primitives::ObjectId::new(
+                row.capsule_object_id,
+            ))
+            .ok()
+            .flatten()
+        })
+        .and_then(|bytes| serde_json::from_slice::<Capsule>(&bytes).ok())
+        .is_some_and(|cap| matches!(cap.process(), CapsuleProcess::Agent(_)))
+}
+
+/// Durable control-plane authority hook enforcing `LeaseOrder.tla::cLapsed`
+/// and committing `Hello` intake verdicts BEFORE `ControlWelcome` is sent
+/// (ADR 0003 §4).
+struct ControlSessionAuthorityHook {
+    operational: Arc<OperationalDb>,
+    cas: Arc<kata_core::store::CasStore>,
+    dispatcher: Arc<Dispatcher>,
+    gateway_enabled: bool,
+}
+
+impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
+    fn is_incarnation_lapsed(
+        &self,
+        node_id: &str,
+        node_generation: u64,
+        node_incarnation: u64,
+    ) -> std::result::Result<bool, String> {
+        self.operational
+            .is_node_incarnation_lapsed(node_id, node_generation, node_incarnation)
+            .map_err(|err| err.to_string())
+    }
+
+    fn open_attempts_for_node(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        _prev_generation: u64,
+        _prev_incarnation: u64,
+    ) -> std::result::Result<Vec<kata_node_session::PriorOpenAttempt>, String> {
+        let worker_id = format!("remote:{node_name}:{node_id}");
+        let live = self
+            .operational
+            .live_attempts()
+            .map_err(|err| err.to_string())?;
+        let mut open = Vec::new();
+        for recovered in live {
+            if recovered.row.dispatched_at_ms.is_none()
+                || recovered.row.worker_id.as_deref() != Some(worker_id.as_str())
+            {
+                continue;
+            }
+            if !matches!(
+                recovered.arm(),
+                Ok(kata_core::operational::AttemptArm::Capsule(_))
+            ) {
+                continue;
+            }
+            let attempt_id = recovered.row.attempt_id;
+            open.push(kata_node_session::PriorOpenAttempt {
+                attempt_id: attempt_id.to_string(),
+                uses_gateway_marks: self.gateway_enabled
+                    && is_agent_capsule_attempt(&self.operational, &self.cas, attempt_id),
+                frame_written: !self.dispatcher.is_attempt_known_unsent(attempt_id),
+            });
+        }
+        Ok(open)
+    }
+
+    fn commit_hello_settlement(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        prev_generation: u64,
+        prev_incarnation: u64,
+        settled: &[kata_node_session::SettledAttempt],
+    ) -> std::result::Result<(), String> {
+        let worker_id = format!("remote:{node_name}:{node_id}");
+        let mut verdicts = Vec::with_capacity(settled.len());
+        for entry in settled {
+            let Ok(attempt_id) = Ulid::from_string(&entry.attempt_id) else {
+                continue;
+            };
+            let v = match entry.verdict {
+                kata_node_session::SettlementVerdict::ProvenNotPerformed => {
+                    kata_workflow::dispatcher::RemoteHelloVerdict::ProvenNotPerformed
+                }
+                kata_node_session::SettlementVerdict::ProvenAmbiguous => {
+                    kata_workflow::dispatcher::RemoteHelloVerdict::ProvenAmbiguous
+                }
+                kata_node_session::SettlementVerdict::DeferToMarks => {
+                    kata_workflow::dispatcher::RemoteHelloVerdict::DeferToMarks
+                }
+            };
+            verdicts.push((attempt_id, v));
+        }
+        self.dispatcher
+            .settle_hello_prior_attempts(&worker_id, &verdicts)
+            .map_err(|err| err.to_string())?;
+        if !node_id.is_empty() && prev_generation > 0 && prev_incarnation > 0 {
+            let now_ms = i64::try_from(kata_types::time::now_ms()).unwrap_or(i64::MAX);
+            self.operational
+                .mark_node_incarnation_lapsed(node_id, prev_generation, prev_incarnation, now_ms)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_lease_timings(
+    lease_ttl_ms: u64,
+    renew_interval_ms: u64,
+    kill_bound_ms: u64,
+    settlement_slack_ms: u64,
+) -> Result<()> {
+    if lease_ttl_ms == 0 {
+        bail!("--node-lease-ttl-ms (KATA_NODE_LEASE_TTL_MS) must be non-zero");
+    }
+    if renew_interval_ms == 0 || renew_interval_ms >= lease_ttl_ms {
+        bail!(
+            "--node-renew-interval-ms ({renew_interval_ms}) must be > 0 and < --node-lease-ttl-ms ({lease_ttl_ms})"
+        );
+    }
+    if kill_bound_ms == 0 {
+        bail!("--node-kill-bound-ms (KATA_NODE_KILL_BOUND_MS) must be non-zero");
+    }
+    if settlement_slack_ms == 0 {
+        bail!("--node-settlement-slack-ms (KATA_NODE_SETTLEMENT_SLACK_MS) must be non-zero");
+    }
+    Ok(())
+}
+
 /// The `kata-effects` per-RPC I/O timeout `--effects-io-timeout-secs` names.
 /// Zero is refused: a socket cannot wait zero seconds, and "no timeout" would
 /// let one wedged effect hang the control plane forever.
@@ -1037,6 +1223,12 @@ fn effects_io_timeout(secs: u64) -> Result<Duration> {
 #[allow(clippy::too_many_lines)]
 async fn serve(opts: ServeOpts) -> Result<()> {
     let effects_io_timeout = effects_io_timeout(opts.effects_io_timeout_secs)?;
+    validate_lease_timings(
+        opts.node_lease_ttl_ms,
+        opts.node_renew_interval_ms,
+        opts.node_kill_bound_ms,
+        opts.node_settlement_slack_ms,
+    )?;
     let manager = ConfigManager::load(&opts.config_path)
         .with_context(|| format!("load config {}", opts.config_path.display()))?;
     if let (Some(raw), Some(digest)) = (manager.initial_content(), manager.initial_content_digest())
@@ -1251,6 +1443,23 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         OperationalDb::open_with_cas(data_dir.join("operational.db"), stage_cache.shared_cas())
             .context("open operational.db")?,
     );
+    // ADR 0003 §4: advance durable `control_incarnation` on every boot inside
+    // the current `control_generation` so live nodes can `Resume` across a
+    // normal restart while pre-restore nodes are refused `LeaseLapsed`.
+    let control_meta = operational
+        .advance_control_incarnation_on_boot()
+        .context("advance durable control_plane_meta incarnation on boot")?;
+    let is_restored_boot = control_meta.restored_at_ms.is_some();
+    supervisor.set_control_plane_identity(
+        control_meta.control_generation,
+        control_meta.control_incarnation,
+    );
+    tracing::info!(
+        control_generation = control_meta.control_generation,
+        control_incarnation = control_meta.control_incarnation,
+        is_restored_boot,
+        "control plane durable incarnation committed"
+    );
     ledger
         .bind_operational(&operational)
         .context("bind ledger to operational.db")?;
@@ -1383,33 +1592,69 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         }
         None => dispatcher_base,
     };
+    let dispatcher_base = if opts.node_session_listen.is_some() {
+        dispatcher_base.with_remote_lease_hold(kata_workflow::dispatcher::RemoteLeaseConfig {
+            lease_ttl_ms: opts.node_lease_ttl_ms,
+            kill_bound_ms: opts.node_kill_bound_ms,
+            settlement_slack_ms: opts.node_settlement_slack_ms,
+            is_restored_boot,
+            boottime_ns: Arc::new(kata_node_session::boottime_ns),
+        })
+    } else {
+        dispatcher_base
+    };
     let (dispatcher_base, startup_recovery_guard) =
         dispatcher_base
             .with_startup_recovery_fence()
             .context("arm startup recovery fence before sharing dispatcher")?;
     let dispatcher = Arc::new(dispatcher_base);
 
+    // Seed admitted remote nodes from `admission.db` BEFORE `recover_in_flight_runs`
+    // so deferred boot hold `W` knows each node's `(node_id, generation, incarnation)`.
+    if opts.node_session_listen.is_some() {
+        let seeds: Vec<kata_workflow::dispatcher::PriorRemoteNodeSeed> = admission_registry
+            .list_nodes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| kata_workflow::dispatcher::PriorRemoteNodeSeed {
+                worker_id: SmolStr::new(format!("remote:{}:{}", n.node_name, n.node_id)),
+                node_id: n.node_id,
+                node_generation: n.generation,
+                node_incarnation: n.current_incarnation,
+            })
+            .collect();
+        dispatcher.seed_prior_remote_nodes(seeds);
+    }
+
     // 4. Optional Remote Node Session WebSocket listener (outbound-dialing `kata-node`s).
-    // Each authenticated node is registered into the live `WorkerPoolSupervisor` and
-    // driven by a `ResultReactor` so heartbeats, checkpoints, and stage results route
-    // directly into `Dispatcher` / `WorkflowExecutor`.
+    // Bound early so the port is known, but waits for `startup_recovery_dispatch`
+    // before accepting connections so recovered runners are already active when
+    // any `Resume` or `Hello` frame lands (ADR 0003 §4).
     let node_session_task = if let Some(listen) = opts.node_session_listen.as_deref() {
         let registry = Arc::clone(&admission_registry);
         let session_cfg = ControlSessionConfig {
             control_signing_key: control_signing_key.clone(),
-            control_incarnation: 1,
-            control_generation: 1,
+            control_incarnation: control_meta.control_incarnation,
+            control_generation: control_meta.control_generation,
             expected_release: kata_release_digest::RELEASE_ID.to_owned(),
             expected_executor_term_hex: None,
-            lease_ttl_ms: 20_000,
-            renew_interval_ms: 5_000,
-            kill_bound_ms: 2_000,
-            settlement_slack_ms: 3_000,
+            lease_ttl_ms: opts.node_lease_ttl_ms,
+            renew_interval_ms: opts.node_renew_interval_ms,
+            kill_bound_ms: opts.node_kill_bound_ms,
+            settlement_slack_ms: opts.node_settlement_slack_ms,
         };
+        let authority_hook: Arc<dyn kata_node_session::SessionAuthorityHook> =
+            Arc::new(ControlSessionAuthorityHook {
+                operational: Arc::clone(&operational),
+                cas: stage_cache.shared_cas(),
+                dispatcher: Arc::clone(&dispatcher),
+                gateway_enabled: gateway_live.is_some(),
+            });
         let node_server = Arc::new(
             RemoteNodeSessionServer::bind(listen, registry, session_cfg)
                 .await
-                .map_err(|err| anyhow::anyhow!("bind node-session listener on {listen}: {err}"))?,
+                .map_err(|err| anyhow::anyhow!("bind node-session listener on {listen}: {err}"))?
+                .with_authority_hook(authority_hook),
         );
         let ws_addr = node_server.local_addr();
         eprintln!("KATA_NODE_SESSION_LISTENING={ws_addr}");
@@ -1428,6 +1673,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 }) as Arc<dyn GatewaySliceMinter>
             });
         Some(tokio::spawn(async move {
+            accept_dispatcher.wait_for_startup_recovery_dispatch().await;
             loop {
                 match node_server.accept_one().await {
                     Ok(connected) => {
@@ -1461,9 +1707,11 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                                 "remote node {node_name} ({node_id}) attested certified {isolation_desc} containment in signed NodeHello"
                             ),
                         };
+                        let node_generation = connected.node.generation;
                         let node_incarnation = connected.node.current_incarnation;
                         let mut slots_rx = connected.transport.subscribe_effective_slots();
                         let initial_slots = *slots_rx.borrow_and_update();
+                        let lease_handle = connected.transport.lease_tracker_handle();
                         let transport: Arc<dyn WorkerTransport> = connected.transport;
                         let recovery_peer = accept_supervisor.register_worker_with_effect_domain(
                             worker_id.clone(),
@@ -1476,12 +1724,57 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                         );
                         accept_supervisor
                             .update_worker_incarnation(&recovery_peer, node_incarnation);
+                        accept_dispatcher.register_remote_node_lease(
+                            worker_id.clone(),
+                            node_id.clone(),
+                            node_generation,
+                            node_incarnation,
+                            Arc::new(move |now_ns| lease_handle.lock().may_settle(now_ns)),
+                            Arc::clone(&transport),
+                        );
+                        if connected.is_resume {
+                            let held: std::collections::HashSet<String> =
+                                connected.held_attempts.into_iter().collect();
+                            let intake: std::collections::HashMap<
+                                String,
+                                kata_workflow::dispatcher::RemoteIntakePhase,
+                            > = connected
+                                .prior_intake
+                                .into_iter()
+                                .map(|entry| {
+                                    let phase = match entry.state {
+                                        kata_node_session::IntakeRecordState::Accepted {
+                                            ..
+                                        } => kata_workflow::dispatcher::RemoteIntakePhase::Accepted,
+                                        kata_node_session::IntakeRecordState::Started {
+                                            ..
+                                        } => kata_workflow::dispatcher::RemoteIntakePhase::Started,
+                                    };
+                                    (entry.attempt_id, phase)
+                                })
+                                .collect();
+                            if let Err(err) = accept_dispatcher.reconcile_resumed_remote_node(
+                                &worker_id,
+                                node_incarnation,
+                                &held,
+                                &intake,
+                            ) {
+                                tracing::warn!(
+                                    %worker_id,
+                                    error = %err,
+                                    "failed to reconcile resumed remote node attempts"
+                                );
+                            }
+                            eprintln!("KATA_NODE_RESUMED={node_id}:{node_name}");
+                        }
                         eprintln!("KATA_NODE_CONNECTED={node_id}:{node_name}");
                         tracing::info!(
                             %worker_id,
                             %node_id,
                             %node_name,
+                            node_generation,
                             node_incarnation,
+                            is_resume = connected.is_resume,
                             slots = initial_slots,
                             "remote kata-node authenticated and registered in worker pool"
                         );
@@ -1491,7 +1784,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             Arc::clone(&accept_dispatcher),
                             Arc::clone(&accept_heartbeat),
                         )
-                        .with_connection_incarnation(node_incarnation);
+                        .with_connection_incarnation(node_incarnation)
+                        .with_lease_managed_disconnect();
                         let reactor_supervisor = Arc::clone(&accept_supervisor);
                         tokio::spawn(async move {
                             let slots_supervisor = Arc::clone(&reactor_supervisor);
@@ -1545,6 +1839,22 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         tokio::spawn(async move {
             disp.run_bookkeeper().await;
         })
+    };
+    let deadline_sweep_task = {
+        let disp = Arc::clone(&dispatcher);
+        let interval = Duration::from_millis(cfg.workers.heartbeat_interval_ms.max(250));
+        tokio::spawn(async move {
+            disp.run_assignment_deadline_sweep(interval).await;
+        })
+    };
+    let lease_sweep_task = if opts.node_session_listen.is_some() {
+        let disp = Arc::clone(&dispatcher);
+        Some(tokio::spawn(async move {
+            disp.run_lease_settlement_sweep(Duration::from_millis(250))
+                .await;
+        }))
+    } else {
+        None
     };
 
     let deployment_facts = DeploymentFacts::from_config(
@@ -1654,6 +1964,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     }
     delivery_task.abort();
     bookkeeper_task.abort();
+    deadline_sweep_task.abort();
+    if let Some(task) = lease_sweep_task {
+        task.abort();
+    }
     drop(authority_lock);
     Ok(())
 }
@@ -1887,5 +2201,15 @@ mod tests {
     #[test]
     fn non_numeric_effects_io_timeout_is_a_parse_error() {
         assert!(serve_args(&["--effects-io-timeout-secs", "soon"]).is_err());
+    }
+
+    #[test]
+    fn lease_timing_validation_refuses_zero_and_invalid_renew_cadence() {
+        assert!(validate_lease_timings(20_000, 5_000, 2_000, 3_000).is_ok());
+        assert!(validate_lease_timings(0, 5_000, 2_000, 3_000).is_err());
+        assert!(validate_lease_timings(5_000, 5_000, 2_000, 3_000).is_err());
+        assert!(validate_lease_timings(5_000, 0, 2_000, 3_000).is_err());
+        assert!(validate_lease_timings(5_000, 1_000, 0, 3_000).is_err());
+        assert!(validate_lease_timings(5_000, 1_000, 2_000, 0).is_err());
     }
 }

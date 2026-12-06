@@ -544,3 +544,191 @@ async fn live_slot_ceiling_update_propagates_on_lease_renewal_and_stays_clamped_
     client.shutdown().await.unwrap();
     connected.transport.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn resume_succeeds_across_control_restart_and_refuses_lapsed_incarnation() {
+    use kata_node_session::SessionAuthorityHook;
+    use parking_lot::Mutex;
+
+    struct RecordingHook {
+        lapsed: Mutex<Vec<(String, u64, u64)>>,
+        open: Mutex<Vec<PriorOpenAttempt>>,
+        committed: Mutex<Vec<SettledAttempt>>,
+    }
+
+    impl SessionAuthorityHook for RecordingHook {
+        fn is_incarnation_lapsed(
+            &self,
+            node_id: &str,
+            node_generation: u64,
+            node_incarnation: u64,
+        ) -> Result<bool, String> {
+            Ok(self
+                .lapsed
+                .lock()
+                .iter()
+                .any(|(n, g, i)| n == node_id && *g == node_generation && *i == node_incarnation))
+        }
+
+        fn open_attempts_for_node(
+            &self,
+            _node_id: &str,
+            _node_name: &str,
+            _prev_generation: u64,
+            _prev_incarnation: u64,
+        ) -> Result<Vec<PriorOpenAttempt>, String> {
+            Ok(std::mem::take(&mut *self.open.lock()))
+        }
+
+        fn commit_hello_settlement(
+            &self,
+            node_id: &str,
+            _node_name: &str,
+            prev_generation: u64,
+            prev_incarnation: u64,
+            settled: &[SettledAttempt],
+        ) -> Result<(), String> {
+            if prev_incarnation > 0 {
+                self.lapsed
+                    .lock()
+                    .push((node_id.to_owned(), prev_generation, prev_incarnation));
+            }
+            self.committed.lock().extend_from_slice(settled);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([61u8; 32]);
+    let node_sk = SigningKey::from_seed([62u8; 32]);
+
+    let token = registry
+        .create_join_token(
+            "resume-node",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            600,
+        )
+        .unwrap();
+    let admitted = registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let hook = Arc::new(RecordingHook {
+        lapsed: Mutex::new(Vec::new()),
+        open: Mutex::new(Vec::new()),
+        committed: Mutex::new(Vec::new()),
+    });
+
+    // 1. Initial Hello against control (gen=1, inc=1).
+    let srv1 = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap()
+        .with_authority_hook(Arc::clone(&hook) as Arc<dyn SessionAuthorityHook>),
+    );
+    let a1 = tokio::spawn({
+        let s = Arc::clone(&srv1);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let c1 = RemoteNodeClient::connect(base_client_config(
+        srv1.ws_url(),
+        node_sk.clone(),
+        control_sk.verifying_key(),
+    ))
+    .await
+    .unwrap();
+    let s1 = a1.await.unwrap();
+    assert!(!s1.is_resume);
+    c1.shutdown().await.unwrap();
+    s1.transport.shutdown().await.unwrap();
+
+    // 2. Control restarts cleanly -> control (gen=1, inc=2). Resume targeting (gen=1, inc=1) MUST SUCCEED!
+    let srv2 = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 2),
+        )
+        .await
+        .unwrap()
+        .with_authority_hook(Arc::clone(&hook) as Arc<dyn SessionAuthorityHook>),
+    );
+    let a2 = tokio::spawn({
+        let s = Arc::clone(&srv2);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let mut resume_cfg =
+        base_client_config(srv2.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    resume_cfg.subtree_clean = false;
+    resume_cfg.mode = HelloMode::Resume {
+        held_attempts: vec!["att-live-1".to_owned()],
+        expected_control_generation: 1,
+        expected_control_incarnation: 1,
+    };
+    let c2 = RemoteNodeClient::connect(resume_cfg).await.unwrap();
+    let s2 = a2.await.unwrap();
+    assert!(s2.is_resume);
+    assert_eq!(s2.held_attempts, vec!["att-live-1"]);
+    assert_eq!(c2.welcome().payload.control_incarnation, 2);
+    c2.shutdown().await.unwrap();
+    s2.transport.shutdown().await.unwrap();
+
+    // 3. Once incarnation (1, 1) is durably marked lapsed, late Resume MUST be refused `lease_lapsed`.
+    hook.lapsed.lock().push((admitted.node_id.clone(), 1, 1));
+    let a3 = tokio::spawn({
+        let s = Arc::clone(&srv2);
+        async move { s.accept_one().await }
+    });
+    let mut late_resume =
+        base_client_config(srv2.ws_url(), node_sk.clone(), control_sk.verifying_key());
+    late_resume.subtree_clean = false;
+    late_resume.mode = HelloMode::Resume {
+        held_attempts: vec!["att-live-1".to_owned()],
+        expected_control_generation: 1,
+        expected_control_incarnation: 2,
+    };
+    let err = RemoteNodeClient::connect(late_resume).await.unwrap_err();
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "lease_lapsed"),
+        "lapsed incarnation Resume must be refused lease_lapsed, got {err:?}"
+    );
+    assert!(a3.await.unwrap().is_err());
+
+    // 4. Fresh Hello with incarnation=2 invokes `commit_hello_settlement` BEFORE Welcome!
+    hook.open.lock().push(PriorOpenAttempt {
+        attempt_id: "att-prior-1".to_owned(),
+        uses_gateway_marks: false,
+        frame_written: true,
+    });
+    let a4 = tokio::spawn({
+        let s = Arc::clone(&srv2);
+        async move { s.accept_one().await.unwrap() }
+    });
+    let mut fresh = base_client_config(srv2.ws_url(), node_sk, control_sk.verifying_key());
+    fresh.incarnation = 2;
+    let c4 = RemoteNodeClient::connect(fresh).await.unwrap();
+    let s4 = a4.await.unwrap();
+    assert!(!s4.is_resume);
+    assert_eq!(hook.committed.lock().len(), 1);
+    assert_eq!(hook.committed.lock()[0].attempt_id, "att-prior-1");
+    assert_eq!(
+        hook.committed.lock()[0].verdict,
+        SettlementVerdict::ProvenNotPerformed
+    );
+    c4.shutdown().await.unwrap();
+    s4.transport.shutdown().await.unwrap();
+}

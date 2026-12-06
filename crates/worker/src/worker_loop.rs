@@ -40,7 +40,7 @@
 //! 1000`, `heartbeat_grace_ms = 5000` leaves one second of slack, and a 2 s
 //! pause of either process then settles a live worker's turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -62,7 +62,8 @@ use kata_transport::types::{
 };
 use kata_types::effect::DeliveryFailureProvenance;
 use kata_types::error::{KataError, KataResult};
-use tokio::sync::oneshot;
+use parking_lot::Mutex;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use ulid::Ulid;
@@ -70,6 +71,19 @@ use ulid::Ulid;
 use crate::capsule_route::CapsuleRoute;
 use crate::health::WorkerHealthSampler;
 use crate::start_deadline::SLOT_NEVER_OCCUPIED;
+
+/// Optional hooks binding [`worker_loop_with_hooks`] to a resumable remote
+/// node session (ADR 0003 §4).
+#[derive(Clone, Default)]
+pub struct WorkerLoopHooks {
+    /// Live `(control_generation, max_seen_control_incarnation)` updated on
+    /// every verified `ControlWelcome` across `Resume`s so the worker-side
+    /// control fence enforces [`kata_transport::control_fence::ControlRefusal::StaleControlPlane`].
+    pub control_identity_rx: Option<watch::Receiver<(u64, u64)>>,
+    /// Live set of attempt ULIDs currently executing in worker slots (read by
+    /// `ResumableNodeTransport` when constructing `HelloMode::Resume::held_attempts`).
+    pub active_attempts: Option<Arc<Mutex<HashSet<Ulid>>>>,
+}
 
 /// Run the worker loop: receive capsule frames, execute up to `slots` of them
 /// CONCURRENTLY via the admitted route, send results back through the transport.
@@ -102,6 +116,30 @@ pub async fn worker_loop(
         Option<Arc<kata_core::IdempotencyStore>>,
     ),
     slots: u32,
+) -> KataResult<()> {
+    worker_loop_with_hooks(
+        transport,
+        capsule_route,
+        heartbeat_period,
+        recovery_binding,
+        slots,
+        WorkerLoopHooks::default(),
+    )
+    .await
+}
+
+/// [`worker_loop`] extended with [`WorkerLoopHooks`] for resumable remote node
+/// sessions (`Resume` held-attempt tracking and `StaleControlPlane` fencing).
+pub async fn worker_loop_with_hooks(
+    transport: Arc<dyn WorkerSideTransport>,
+    capsule_route: Arc<CapsuleRoute>,
+    heartbeat_period: Duration,
+    recovery_binding: (
+        Option<kata_types::identity::WorkerEffectDomain>,
+        Option<Arc<kata_core::IdempotencyStore>>,
+    ),
+    slots: u32,
+    hooks: WorkerLoopHooks,
 ) -> KataResult<()> {
     // The containment posture is reported HERE because this is the one funnel
     // every worker passes through (`daemon.rs` reports earlier as well, before
@@ -165,6 +203,7 @@ pub async fn worker_loop(
         &active_stages,
         recovery_binding,
         max_slots,
+        hooks,
     ))
     .await;
 
@@ -288,23 +327,18 @@ async fn coordinate(
         Option<Arc<kata_core::IdempotencyStore>>,
     ),
     max_slots: usize,
+    hooks: WorkerLoopHooks,
 ) -> KataResult<()> {
-    // Epoch-ms instant a SATURATED worker last had a slot become free to pick up
-    // queued work. `SLOT_NEVER_OCCUPIED` until every slot was first busy and one
-    // finished, so a just-booted/idle worker still trips an already-expired start
-    // deadline; once the worker was saturated, a queued assignment whose deadline
-    // elapsed *while every slot was busy* is exempt from the reap (the delay is
-    // backpressure, not worker death).
-    //
-    // ADVANCED ONLY ON THE SATURATED -> FREE TRANSITION. A frame is received only
-    // while a slot is free, so a frame that waited in the transport waited only
-    // while the worker was full; a slot that frees while another was already idle
-    // proves nothing about the queue, and stamping it would exempt a frame whose
-    // deadline elapsed while capacity sat unused.
     let mut slot_free_since_ms = SLOT_NEVER_OCCUPIED;
     let mut recovery = crate::recovery::RecoverySession::new(recovery_binding);
     let mut pending_stops = PendingStops::default();
     let mut slots = Slots::new();
+    let current_control_plane = |hooks: &WorkerLoopHooks| -> (u64, u64) {
+        hooks
+            .control_identity_rx
+            .as_ref()
+            .map_or((0, 0), |rx| *rx.borrow())
+    };
     loop {
         let held = recovery.held();
         tokio::select! {
@@ -318,6 +352,9 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("worker assignment channel closed")
                             .await;
+                        if let Some(active) = &hooks.active_attempts {
+                            active.lock().clear();
+                        }
                         return Ok(());
                     }
                 };
@@ -327,6 +364,8 @@ async fn coordinate(
                     capsule_route,
                     active_stages,
                     slot_free_since_ms,
+                    current_control_plane(&hooks),
+                    hooks.active_attempts.as_ref(),
                     &mut pending_stops,
                     &mut slots,
                 )
@@ -335,6 +374,9 @@ async fn coordinate(
                     slots
                         .cancel_all_and_drain("worker transport refused a frame")
                         .await;
+                    if let Some(active) = &hooks.active_attempts {
+                        active.lock().clear();
+                    }
                     return Err(error);
                 }
             }
@@ -348,6 +390,9 @@ async fn coordinate(
                 };
                 if let Some(attempt_id) = slots.task_attempts.remove(&task_id) {
                     slots.in_flight.remove(&attempt_id);
+                    if let Some(active) = &hooks.active_attempts {
+                        active.lock().remove(&attempt_id);
+                    }
                 }
                 if was_full {
                     slot_free_since_ms = kata_types::time::now_ms();
@@ -359,6 +404,9 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("worker transport refused a capsule terminal")
                             .await;
+                        if let Some(active) = &hooks.active_attempts {
+                            active.lock().clear();
+                        }
                         return Err(send_err);
                     }
                     Err(join_err) => {
@@ -369,6 +417,9 @@ async fn coordinate(
                         slots
                             .cancel_all_and_drain("a sibling capsule attempt task failed")
                             .await;
+                        if let Some(active) = &hooks.active_attempts {
+                            active.lock().clear();
+                        }
                         return Err(KataError::Protocol(format!(
                             "capsule attempt task failed: {join_err}"
                         )));
@@ -386,29 +437,32 @@ async fn coordinate(
                             slots
                                 .cancel_all_and_drain("worker transport refused a recovery reply")
                                 .await;
+                            if let Some(active) = &hooks.active_attempts {
+                                active.lock().clear();
+                            }
                             return Err(error);
                         }
                     }
                     Ok(stop @ WorkerControl::Stop { .. }) => {
-                        route_stop(stop, &mut slots.in_flight, &mut pending_stops);
+                        route_stop(
+                            stop,
+                            current_control_plane(&hooks),
+                            &mut slots.in_flight,
+                            &mut pending_stops,
+                        );
                     }
                     Ok(WorkerControl::Enrollment(_)) => {
                         slots
                             .cancel_all_and_drain("enrollment frame after admission")
                             .await;
+                        if let Some(active) = &hooks.active_attempts {
+                            active.lock().clear();
+                        }
                         return Err(KataError::Network(
                             "enrollment frame after admission".into(),
                         ));
                     }
                     Err(e) => {
-                        // The link to the main is gone. Every frame an in-flight
-                        // attempt would produce is now undeliverable and the main has,
-                        // or soon will have, settled it without it (it never re-sends
-                        // one) — so running on spends model budget on results nobody
-                        // can receive. EVERY slot is ended with the same cancel path an
-                        // operator stop uses, which classifies as ambiguous: the call
-                        // did not return, so the effect may already have landed. The
-                        // loop returns only once each teardown finished.
                         if !slots.in_flight.is_empty() {
                             error!(
                                 in_flight = slots.in_flight.len(),
@@ -422,6 +476,9 @@ async fn coordinate(
                                 "worker lost its control channel to the main mid-stage: {e}"
                             ))
                             .await;
+                        if let Some(active) = &hooks.active_attempts {
+                            active.lock().clear();
+                        }
                         return Ok(());
                     }
                 }
@@ -437,12 +494,15 @@ async fn coordinate(
 ///
 /// Only the transport's refusal of a frame this function sends — the loop's own
 /// fatal error. Nothing was launched for the frame when it errors.
+#[allow(clippy::too_many_arguments)]
 async fn admit(
     capsule: Box<CapsuleAssignment>,
     transport: &Arc<dyn WorkerSideTransport>,
     capsule_route: &Arc<CapsuleRoute>,
     active_stages: &Arc<AtomicU32>,
     slot_free_since_ms: u64,
+    control_plane: (u64, u64),
+    active_attempts: Option<&Arc<Mutex<HashSet<Ulid>>>>,
     pending_stops: &mut PendingStops,
     slots: &mut Slots,
 ) -> KataResult<()> {
@@ -466,7 +526,7 @@ async fn admit(
     // [`route_stop`] — and that passes the worker-side fence for THIS generation: the
     // attempt is refused here, before its start is reported or a container is
     // planned, so nothing ran.
-    if let Some(reason) = pending_stops.take_for(attempt_id, &fence) {
+    if let Some(reason) = pending_stops.take_for_control(attempt_id, &fence, control_plane) {
         warn!(%attempt_id, %reason, "refusing to launch a capsule stopped while it was queued");
         return send_not_performed(
             transport,
@@ -507,23 +567,20 @@ async fn admit(
             error!(%attempt_id, "failed to send the intake-journal refusal: {send_err}");
         });
     }
-    // THE START CHECKPOINT, the sequence-0 marker: the main folds it through the
-    // occurrence binding as `running` with `started_at_ms`, the anchor its capsule
-    // wall-time sweep measures from — so an attempt queued behind this worker's busy
-    // slots is never settled for time it spent waiting.
-    //
-    // A CHECKPOINT THE TRANSPORT REFUSED STARTS NOTHING. The main would hold the
-    // attempt `dispatched` with no `started_at_ms`, so its wall-time leg could never
-    // measure a container that was running; and a transport that cannot carry the
-    // start cannot carry the result either. The slot is released, no container is
-    // launched, and the loop ends on the transport error — the main then settles the
-    // attempt off the connection's death.
+    // Record in `active_attempts` BEFORE sending the start checkpoint so any
+    // concurrent `Resume` handshake after admission includes `attempt_id`.
+    if let Some(active) = active_attempts {
+        active.lock().insert(attempt_id);
+    }
     if let Err(error) = transport
         .send_result(WorkerMessage::Checkpoint(StageCheckpoint::capsule_started(
             &capsule,
         )))
         .await
     {
+        if let Some(active) = active_attempts {
+            active.lock().remove(&attempt_id);
+        }
         drop(stage_guard);
         error!(%attempt_id, "failed to send the capsule start checkpoint, so no container was launched: {error}");
         return Err(error);
@@ -654,6 +711,7 @@ async fn send_not_performed(
 /// [`PendingStops`], so the attempt is refused at launch instead of the stop being lost.
 fn route_stop(
     stop: WorkerControl,
+    control_plane: (u64, u64),
     in_flight: &mut HashMap<Ulid, ActiveAttempt>,
     pending_stops: &mut PendingStops,
 ) {
@@ -665,7 +723,9 @@ fn route_stop(
         pending_stops.remember(stop);
         return;
     };
-    match fence_inbound_control_frame(commanded, HeldAttempt::holding(stop_for, &active.fence)) {
+    let held = HeldAttempt::holding(stop_for, &active.fence)
+        .with_control_plane(control_plane.0, control_plane.1);
+    match fence_inbound_control_frame(commanded, held) {
         Ok(()) => {
             let WorkerControl::Stop { reason, .. } = stop else {
                 return;
@@ -737,14 +797,22 @@ impl PendingStops {
     }
 
     /// Take the remembered stop for `attempt`, if it passes the worker-side fence for
-    /// the generation this worker was handed (`fence`), and answer its reason. A stop
-    /// the fence refuses (another generation, another worker, an unfenced commander) is
-    /// discarded, exactly as it would have been refused while the attempt ran.
-    pub(crate) fn take_for(&mut self, attempt: ulid::Ulid, fence: &AttemptFence) -> Option<String> {
+    /// the generation this worker was handed (`fence`) and the live `(control_generation,
+    /// control_incarnation)` pair, and answer its reason. A stop the fence refuses
+    /// (another generation, another worker, an unfenced commander, or a stale control
+    /// plane) is discarded, exactly as it would have been refused while the attempt ran.
+    pub(crate) fn take_for_control(
+        &mut self,
+        attempt: ulid::Ulid,
+        fence: &AttemptFence,
+        control_plane: (u64, u64),
+    ) -> Option<String> {
         let stop = self.stops.remove(&attempt)?;
         self.order.retain(|queued| *queued != attempt);
         let commanded = CommandedAttempt::from_frame(&stop)?;
-        fence_inbound_control_frame(commanded, HeldAttempt::holding(attempt, fence)).ok()?;
+        let held = HeldAttempt::holding(attempt, fence)
+            .with_control_plane(control_plane.0, control_plane.1);
+        fence_inbound_control_frame(commanded, held).ok()?;
         let kata_transport::types::WorkerControl::Stop { reason, .. } = stop else {
             return None;
         };

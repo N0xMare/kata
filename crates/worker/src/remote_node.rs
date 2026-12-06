@@ -5,26 +5,37 @@
 //! `kata-control --node-session-listen` (requiring zero inbound firewall ports
 //! on the execution host), performs mutual Ed25519 authentication against the
 //! pinned control-plane verifying key, maintains `CLOCK_BOOTTIME` lease
-//! renewals, persists durable intake state, and runs [`crate::worker_loop`]
-//! over the admitted [`CapsuleRoute`].
-//!
-//! Containment admission (`CapsuleRoute::admit_for`) runs BEFORE dialing
-//! `kata-control`, so a host that cannot certify rootless-OCI containment on
-//! pinned `youki` refuses locally before ever consuming a connection slot.
+//! renewals, persists durable intake state, keeps running capsules alive across
+//! transient disconnects or `kata-control` restarts via `HelloMode::Resume`
+//! within `NodeLeaseWindow`, and falls back to container teardown + cgroup
+//! sweep + incremented-incarnation `Hello` on `LeaseLapsed` or lease expiry.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use kata_crypto::{SigningKey, VerifyingKey};
-use kata_node_session::{HelloMode, NodeIntakeJournal, NodeSessionClientConfig, RemoteNodeClient};
+use kata_node_session::{
+    GatewaySliceGrant, HelloMode, NodeIntakeJournal, NodeSessionClientConfig, RemoteNodeClient,
+    SessionError, boottime_ns,
+};
 use kata_transport::WorkerSideTransport;
+use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
+use kata_types::error::{KataError, KataResult};
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
+use ulid::Ulid;
 
 use crate::capsule_route::CapsuleRoute;
 use crate::owner_home::KataLoginsDir;
-use crate::worker_loop::worker_loop;
+use crate::worker_loop::{WorkerLoopHooks, worker_loop_with_hooks};
+
+const RESUMABLE_CHANNEL_CAPACITY: usize = 256;
 
 /// How this remote node resolves capsule inputs and publishes outputs.
 #[derive(Debug, Clone)]
@@ -49,7 +60,7 @@ pub struct RemoteNodeConnectConfig {
     pub control_public_key: VerifyingKey,
     /// Owner-only Ed25519 signing seed file for this node (`node.ed25519.key`).
     pub node_key_file: PathBuf,
-    /// Owner-only state directory holding `intake_journal.db`, `incarnation.txt`, and cache.
+    /// Owner-only state directory holding `intake_journal.db`, `generation.txt`, and `incarnation.txt`.
     pub state_dir: PathBuf,
     /// Embedded build release identity (`<semver>+<blake3_digest>`) from `kata-release-digest`.
     pub release: String,
@@ -153,7 +164,7 @@ fn next_durable_incarnation(state_dir: &Path) -> Result<(u64, u64)> {
         parsed.max(1)
     } else {
         // Fresh storage generation combining wall time and ULID entropy (positive u63).
-        let bytes = ulid::Ulid::new().to_bytes();
+        let bytes = Ulid::new().to_bytes();
         let raw = u64::from_be_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[14], bytes[15],
         ]);
@@ -195,14 +206,475 @@ fn next_durable_incarnation(state_dir: &Path) -> Result<(u64, u64)> {
     Ok((generation, next))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconnectOutcome {
+    /// Operator signal requested clean node shutdown.
+    Shutdown,
+    /// Control plane explicitly revoked this node (`node_revoked`).
+    Revoked,
+    /// Control refused `Resume` with `lease_lapsed` OR the node's local
+    /// `CLOCK_BOOTTIME` lease deadline expired; caller must drain containers,
+    /// sweep stale cgroups, bump incarnation, and re-dial with fresh `Hello`.
+    LeaseLapsed,
+}
+
+fn is_durable_worker_message(msg: &WorkerMessage) -> bool {
+    !matches!(
+        msg,
+        WorkerMessage::Heartbeat(_) | WorkerMessage::CapsuleProgress { .. }
+    )
+}
+
+fn durable_message_attempt(msg: &WorkerMessage) -> Option<Ulid> {
+    if is_durable_worker_message(msg) {
+        msg.fenced_attempt().map(|(attempt_id, _)| attempt_id)
+    } else {
+        None
+    }
+}
+
+fn inc_pending_delivery(pending: &Mutex<HashMap<Ulid, usize>>, msg: &WorkerMessage) {
+    if let Some(id) = durable_message_attempt(msg) {
+        *pending.lock().entry(id).or_insert(0) += 1;
+    }
+}
+
+fn dec_pending_delivery(pending: &Mutex<HashMap<Ulid, usize>>, msg: &WorkerMessage) {
+    if let Some(id) = durable_message_attempt(msg) {
+        let mut map = pending.lock();
+        if let Some(count) = map.get_mut(&id) {
+            if *count <= 1 {
+                map.remove(&id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Resumable [`WorkerSideTransport`] wrapper around a swappable
+/// [`RemoteNodeClient`] for one `(generation, incarnation)` (ADR 0003 §4).
+///
+/// When the WebSocket drops transiently (network blip or `kata-control` restart)
+/// while the local `CLOCK_BOOTTIME` lease is still valid:
+/// * Keeps `dispatch_rx` / `control_rx` open so `worker_loop` keeps live OCI
+///   containers running uninterrupted.
+/// * Buffers durable outbound `WorkerMessage`s (`CompletedCapsule`, `Failed`,
+///   `Checkpoint`, `Recovery`) and flushes them FIFO after `Resume` succeeds.
+/// * Publishes renewed `LeaseUntil{D}` deadlines onto `lease_deadline_tx` and
+///   updated `(control_generation, control_incarnation)` onto `control_identity_tx`.
+/// * Closes `dispatch_rx` / `control_rx` ONLY on explicit `Revoked`,
+///   `LeaseLapsed`, local lease deadline expiry, or operator shutdown.
+struct ResumableNodeTransport {
+    dispatch_rx: tokio::sync::Mutex<mpsc::Receiver<DispatchFrame>>,
+    control_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerControl>>,
+    outbound_tx: mpsc::Sender<WorkerMessage>,
+    pending_delivery: Arc<Mutex<HashMap<Ulid, usize>>>,
+    alive: Arc<AtomicBool>,
+    local_shutdown_tx: watch::Sender<bool>,
+}
+
+struct ResumableSupervisorArgs {
+    initial_client: RemoteNodeClient,
+    base_client_cfg: NodeSessionClientConfig,
+    intake_journal: Arc<NodeIntakeJournal>,
+    gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+    active_attempts: Arc<Mutex<HashSet<Ulid>>>,
+    lease_deadline_tx: watch::Sender<u64>,
+    control_identity_tx: watch::Sender<(u64, u64)>,
+    process_shutdown_rx: watch::Receiver<bool>,
+}
+
+impl ResumableNodeTransport {
+    fn spawn(
+        args: ResumableSupervisorArgs,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<ReconnectOutcome>) {
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(RESUMABLE_CHANNEL_CAPACITY);
+        let (control_tx, control_rx) = mpsc::channel(RESUMABLE_CHANNEL_CAPACITY);
+        let (outbound_tx, outbound_rx) = mpsc::channel(RESUMABLE_CHANNEL_CAPACITY);
+        let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+        let pending_delivery = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let sup_pending = Arc::clone(&pending_delivery);
+        let sup_alive = Arc::clone(&alive);
+        let handle = tokio::spawn(async move {
+            let outcome = Self::run_supervisor(
+                args,
+                dispatch_tx,
+                control_tx,
+                outbound_rx,
+                sup_pending,
+                local_shutdown_rx,
+            )
+            .await;
+            sup_alive.store(false, Ordering::Release);
+            outcome
+        });
+
+        let transport = Arc::new(Self {
+            dispatch_rx: tokio::sync::Mutex::new(dispatch_rx),
+            control_rx: tokio::sync::Mutex::new(control_rx),
+            outbound_tx,
+            pending_delivery,
+            alive,
+            local_shutdown_tx,
+        });
+        (transport, handle)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_supervisor(
+        args: ResumableSupervisorArgs,
+        dispatch_tx: mpsc::Sender<DispatchFrame>,
+        control_tx: mpsc::Sender<WorkerControl>,
+        mut outbound_rx: mpsc::Receiver<WorkerMessage>,
+        pending_delivery: Arc<Mutex<HashMap<Ulid, usize>>>,
+        mut local_shutdown_rx: watch::Receiver<bool>,
+    ) -> ReconnectOutcome {
+        let ResumableSupervisorArgs {
+            initial_client,
+            base_client_cfg,
+            intake_journal,
+            gateway_slices,
+            active_attempts,
+            lease_deadline_tx,
+            control_identity_tx,
+            mut process_shutdown_rx,
+        } = args;
+
+        let mut active_client = initial_client;
+        let control_generation = active_client.welcome().payload.control_generation;
+        let mut last_control_incarnation = active_client.welcome().payload.control_incarnation;
+        let mut current_deadline_ns = active_client.current_lease_deadline_ns();
+        let _ = lease_deadline_tx.send(current_deadline_ns);
+        let _ = control_identity_tx.send((control_generation, last_control_incarnation));
+        let mut retry_buffer: VecDeque<WorkerMessage> = VecDeque::new();
+
+        loop {
+            let mut lease_rx = active_client.subscribe_lease_deadlines();
+            let closed_notify = active_client.closed_notify();
+
+            // Inner pump for the currently live WebSocket connection.
+            loop {
+                if *process_shutdown_rx.borrow() || *local_shutdown_rx.borrow() {
+                    let _ = active_client.shutdown().await;
+                    return ReconnectOutcome::Shutdown;
+                }
+                tokio::select! {
+                    biased;
+                    _ = process_shutdown_rx.changed() => {
+                        if *process_shutdown_rx.borrow() {
+                            let _ = active_client.shutdown().await;
+                            return ReconnectOutcome::Shutdown;
+                        }
+                    }
+                    _ = local_shutdown_rx.changed() => {
+                        if *local_shutdown_rx.borrow() {
+                            let _ = active_client.shutdown().await;
+                            return ReconnectOutcome::Shutdown;
+                        }
+                    }
+                    () = closed_notify.notified() => {
+                        break;
+                    }
+                    changed = lease_rx.changed() => {
+                        if changed.is_ok() {
+                            let next_d = *lease_rx.borrow_and_update();
+                            if next_d > current_deadline_ns {
+                                current_deadline_ns = next_d;
+                                let _ = lease_deadline_tx.send(current_deadline_ns);
+                            }
+                        }
+                    }
+                    frame = active_client.recv_frame() => {
+                        match frame {
+                            Ok(dispatch) => {
+                                if dispatch_tx.send(dispatch).await.is_err() {
+                                    let _ = active_client.shutdown().await;
+                                    return ReconnectOutcome::Shutdown;
+                                }
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                    ctrl = active_client.recv_control() => {
+                        match ctrl {
+                            Ok(control) => {
+                                if control_tx.send(control).await.is_err() {
+                                    let _ = active_client.shutdown().await;
+                                    return ReconnectOutcome::Shutdown;
+                                }
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                    maybe_out = outbound_rx.recv() => {
+                        let Some(msg) = maybe_out else {
+                            let _ = active_client.shutdown().await;
+                            return ReconnectOutcome::Shutdown;
+                        };
+                        if !active_client.is_alive() {
+                            if is_durable_worker_message(&msg) {
+                                retry_buffer.push_back(msg);
+                            }
+                            break;
+                        }
+                        if active_client.send_result(msg.clone()).await.is_err() {
+                            if is_durable_worker_message(&msg) {
+                                retry_buffer.push_back(msg);
+                            }
+                            break;
+                        }
+                        dec_pending_delivery(&pending_delivery, &msg);
+                    }
+                }
+            }
+
+            let was_revoked = active_client.is_revoked();
+            let _ = active_client.shutdown().await;
+            let unflushed = active_client.take_unflushed_messages();
+            for msg in unflushed.into_iter().rev() {
+                if is_durable_worker_message(&msg) {
+                    inc_pending_delivery(&pending_delivery, &msg);
+                    retry_buffer.push_front(msg);
+                }
+            }
+
+            if was_revoked {
+                warn!("remote node session revoked by kata-control; terminating fail-closed");
+                return ReconnectOutcome::Revoked;
+            }
+
+            warn!(
+                incarnation = base_client_cfg.incarnation,
+                control_generation,
+                last_control_incarnation,
+                buffered_messages = retry_buffer.len(),
+                "WebSocket to kata-control dropped; attempting Resume while lease remains valid"
+            );
+
+            // Reconnect loop with `HelloMode::Resume` while `boottime_ns() < current_deadline_ns`.
+            let mut backoff_ms = 100u64;
+            let resumed = loop {
+                if *process_shutdown_rx.borrow() || *local_shutdown_rx.borrow() {
+                    return ReconnectOutcome::Shutdown;
+                }
+                let now_ns = boottime_ns();
+                if now_ns >= current_deadline_ns {
+                    warn!(
+                        incarnation = base_client_cfg.incarnation,
+                        "local CLOCK_BOOTTIME lease deadline expired before Resume succeeded; \
+                         draining containers for fresh Hello"
+                    );
+                    return ReconnectOutcome::LeaseLapsed;
+                }
+                let remaining = Duration::from_nanos(current_deadline_ns.saturating_sub(now_ns));
+                let wait = Duration::from_millis(backoff_ms).min(remaining);
+                let sleep = tokio::time::sleep(wait);
+                tokio::pin!(sleep);
+                let mut ready_to_dial = false;
+                while !ready_to_dial {
+                    tokio::select! {
+                        biased;
+                        _ = process_shutdown_rx.changed() => {
+                            if *process_shutdown_rx.borrow() {
+                                return ReconnectOutcome::Shutdown;
+                            }
+                        }
+                        _ = local_shutdown_rx.changed() => {
+                            if *local_shutdown_rx.borrow() {
+                                return ReconnectOutcome::Shutdown;
+                            }
+                        }
+                        maybe_out = outbound_rx.recv() => {
+                            let Some(msg) = maybe_out else {
+                                return ReconnectOutcome::Shutdown;
+                            };
+                            if is_durable_worker_message(&msg) {
+                                retry_buffer.push_back(msg);
+                            }
+                        }
+                        () = &mut sleep => {
+                            ready_to_dial = true;
+                        }
+                    }
+                }
+                if boottime_ns() >= current_deadline_ns {
+                    warn!(
+                        incarnation = base_client_cfg.incarnation,
+                        "local CLOCK_BOOTTIME lease deadline expired during Resume backoff"
+                    );
+                    return ReconnectOutcome::LeaseLapsed;
+                }
+
+                // Collect held attempts = running slots ∪ attempts with buffered terminals.
+                let held_attempts: Vec<String> = {
+                    let mut ids: HashSet<Ulid> = active_attempts.lock().clone();
+                    ids.extend(pending_delivery.lock().keys().copied());
+                    let mut v: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                    v.sort();
+                    v
+                };
+                let prior_intake = match intake_journal.snapshot() {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        warn!(error = %err, "failed to snapshot intake journal during Resume; forcing LeaseLapsed");
+                        return ReconnectOutcome::LeaseLapsed;
+                    }
+                };
+                let mut resume_cfg = base_client_cfg.clone();
+                resume_cfg.subtree_clean = held_attempts.is_empty();
+                resume_cfg.prior_intake = prior_intake;
+                resume_cfg.mode = HelloMode::Resume {
+                    held_attempts,
+                    expected_control_incarnation: last_control_incarnation,
+                    expected_control_generation: control_generation,
+                };
+
+                match RemoteNodeClient::connect_with_shared_slices(
+                    resume_cfg,
+                    Arc::clone(&gateway_slices),
+                )
+                .await
+                {
+                    Ok(new_client) => {
+                        let wp = &new_client.welcome().payload;
+                        if wp.control_generation != control_generation
+                            || wp.control_incarnation < last_control_incarnation
+                        {
+                            warn!(
+                                expected_gen = control_generation,
+                                got_gen = wp.control_generation,
+                                expected_min_inc = last_control_incarnation,
+                                got_inc = wp.control_incarnation,
+                                "ControlWelcome carried stale control identity on Resume; forcing LeaseLapsed"
+                            );
+                            let _ = new_client.shutdown().await;
+                            return ReconnectOutcome::LeaseLapsed;
+                        }
+                        break new_client;
+                    }
+                    Err(SessionError::HandshakeRefused { code, reason }) => {
+                        if code == "node_revoked" {
+                            warn!(%reason, "Resume refused: node_revoked");
+                            return ReconnectOutcome::Revoked;
+                        }
+                        if code == "lease_lapsed" {
+                            warn!(%reason, "Resume refused: lease_lapsed; draining containers for fresh Hello");
+                            return ReconnectOutcome::LeaseLapsed;
+                        }
+                        warn!(%code, %reason, "Resume handshake refused; waiting for retry or lease expiry");
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(400);
+                    }
+                    Err(err) => {
+                        info!(error = %err, backoff_ms, "Resume dial attempt failed; retrying within lease window");
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(400);
+                    }
+                }
+            };
+
+            let wp = resumed.welcome().payload.clone();
+            last_control_incarnation = wp.control_incarnation;
+            let _ = control_identity_tx.send((control_generation, last_control_incarnation));
+            let next_deadline = resumed.current_lease_deadline_ns();
+            if next_deadline > current_deadline_ns {
+                current_deadline_ns = next_deadline;
+                let _ = lease_deadline_tx.send(current_deadline_ns);
+            }
+            eprintln!("KATA_WORKER_RESUMED={}:{}", wp.node_id, wp.node_name);
+            info!(
+                node_id = %wp.node_id,
+                incarnation = wp.incarnation,
+                control_generation = wp.control_generation,
+                control_incarnation = wp.control_incarnation,
+                buffered_messages = retry_buffer.len(),
+                "Resumed session with kata-control; flushing buffered messages"
+            );
+
+            // Flush every buffered durable `WorkerMessage` FIFO onto the resumed session.
+            let mut flush_failed = false;
+            while let Some(msg) = retry_buffer.pop_front() {
+                if resumed.send_result(msg.clone()).await.is_err() {
+                    retry_buffer.push_front(msg);
+                    flush_failed = true;
+                    break;
+                }
+                dec_pending_delivery(&pending_delivery, &msg);
+            }
+            active_client = resumed;
+            if flush_failed {
+                let _ = active_client.shutdown().await;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl WorkerSideTransport for ResumableNodeTransport {
+    async fn recv_frame(&self) -> KataResult<DispatchFrame> {
+        let mut rx = self.dispatch_rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| KataError::Network("resumable remote node session closed".into()))
+    }
+
+    async fn recv_control(&self) -> KataResult<WorkerControl> {
+        let mut rx = self.control_rx.lock().await;
+        rx.recv().await.ok_or_else(|| {
+            KataError::Network("resumable remote node control channel closed".into())
+        })
+    }
+
+    async fn send_result(&self, msg: WorkerMessage) -> KataResult<()> {
+        if !self.is_alive() {
+            return Err(KataError::Network(
+                "resumable remote node session is closed".into(),
+            ));
+        }
+        // Drop volatile Heartbeat / CapsuleProgress if outbound queue is full during
+        // a brief reconnect window; durable frames wait and register in `pending_delivery`
+        // BEFORE sending so `Resume.held_attempts` has zero gap.
+        if !is_durable_worker_message(&msg) {
+            let _ = self.outbound_tx.try_send(msg);
+            return Ok(());
+        }
+        inc_pending_delivery(&self.pending_delivery, &msg);
+        if self.outbound_tx.send(msg.clone()).await.is_err() {
+            dec_pending_delivery(&self.pending_delivery, &msg);
+            return Err(KataError::Network(
+                "resumable remote node outbound channel closed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> KataResult<()> {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.local_shutdown_tx.send(true);
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
 /// Blocking entry point for `kata-worker connect`.
 pub fn run_remote_node_daemon(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let rt = tokio::runtime::Runtime::new().context("failed to build tokio runtime")?;
     rt.block_on(remote_node_loop(cfg))
 }
 
-/// Async body of `kata-worker connect`: certify rootless-OCI containment BEFORE
-/// dialing, authenticate mutually with `kata-control`, and drive `worker_loop`.
+/// Async body of `kata-worker connect`: certify rootless-OCI / Firecracker
+/// containment BEFORE dialing, authenticate mutually with `kata-control`,
+/// maintain live capsules across transient drops via `Resume`, and recover from
+/// `LeaseLapsed` via teardown + cgroup sweep + incremented `Hello`.
+#[allow(clippy::too_many_lines)]
 pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     kata_types::node_profile::mark_node_installed();
     crate::sandbox_posture::log_containment_posture_once();
@@ -290,156 +762,255 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let executor_term_hex = hex::encode(executor_term.digest().as_bytes());
 
     let node_signing_key = load_or_create_node_key(&cfg.node_key_file)?;
-    let (generation, incarnation) = next_durable_incarnation(&cfg.state_dir)?;
     let intake_journal = Arc::new(
         NodeIntakeJournal::open(cfg.state_dir.join("intake_journal.db"))
             .map_err(|err| anyhow::anyhow!("open node intake journal: {err}"))?,
     );
-    let prior_intake = intake_journal
-        .snapshot()
-        .map_err(|err| anyhow::anyhow!("read node intake journal snapshot: {err}"))?;
 
-    let mode = HelloMode::Hello;
-    let is_fresh_hello = matches!(mode, HelloMode::Hello);
-    let session_cfg = NodeSessionClientConfig {
-        control_ws_url: cfg.control_url.clone(),
-        node_signing_key: node_signing_key.clone(),
-        pinned_control_key: cfg.control_public_key,
-        generation,
-        incarnation,
-        release: cfg.release.clone(),
-        executor_term_hex,
-        isolation_class: cfg.isolation_class.into(),
-        containment_certified: true,
-        subtree_clean: true,
-        slots: cfg.slots.max(1),
-        prior_intake,
-        mode,
-    };
-
-    let client = RemoteNodeClient::connect(session_cfg)
-        .await
-        .map_err(|err| anyhow::anyhow!("connect to kata-control {}: {err}", cfg.control_url))?;
-    let welcome = client.welcome().payload.clone();
+    // Persistent bindings installed ONCE on `CapsuleRoute` and updated atomically
+    // across `Resume`s and `LeaseLapsed` -> fresh `Hello` incarnations.
+    let gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let gateway_incarnation = Arc::new(AtomicU64::new(0));
     capsule_route.bind_remote_gateway(crate::agent_credential::RemoteGatewayContext {
-        node_signing_key,
-        node_incarnation: welcome.incarnation,
-        slices: client.gateway_slices(),
+        node_signing_key: node_signing_key.clone(),
+        node_incarnation: Arc::clone(&gateway_incarnation),
+        slices: Arc::clone(&gateway_slices),
     });
-    // ADR 0003 §4, once the welcome is VERIFIED (`connect` refused anything else) and
-    // only for a fresh `Hello`: the welcome settled every prior-incarnation attempt
-    // the `Hello` reported, so their journal entries are spent. From here every
-    // admitted attempt is journaled under THIS incarnation, and every stage driver
-    // forwards the node's renewed `CLOCK_BOOTTIME` lease to its provider.
-    if is_fresh_hello {
+    let intake_ctx = crate::node_intake::NodeIntakeContext::new(Arc::clone(&intake_journal), 0, 0);
+    capsule_route.bind_remote_intake(intake_ctx.clone());
+    let (lease_deadline_tx, lease_deadline_rx) = watch::channel(0u64);
+    capsule_route.bind_remote_lease(lease_deadline_rx);
+    let (control_identity_tx, control_identity_rx) = watch::channel((0u64, 0u64));
+    let active_attempts: Arc<Mutex<HashSet<Ulid>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    // Process-wide shutdown watch driven by SIGTERM / SIGINT (Ctrl-C).
+    let (process_shutdown_tx, mut process_shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn({
+        let tx = process_shutdown_tx.clone();
+        async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                if let (Ok(mut sigterm), Ok(mut sigint)) = (
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::interrupt()),
+                ) {
+                    tokio::select! {
+                        _ = sigterm.recv() => { info!("received SIGTERM; remote worker exiting"); }
+                        _ = sigint.recv() => { info!("received SIGINT; remote worker exiting"); }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+                info!("received shutdown signal; remote worker exiting");
+            }
+            let _ = kata_types::systemd_notify::notify_stopping();
+            let _ = tx.send(true);
+        }
+    });
+
+    let mut watchdog_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut first_hello = true;
+    let mut final_result: Result<()> = Ok(());
+
+    loop {
+        if *process_shutdown_rx.borrow() {
+            break;
+        }
+        let (generation, incarnation) = next_durable_incarnation(&cfg.state_dir)?;
+        intake_ctx.update_session(incarnation, generation);
+        gateway_incarnation.store(incarnation, Ordering::Release);
+        gateway_slices.lock().clear();
+        active_attempts.lock().clear();
+
+        let prior_intake = intake_journal
+            .snapshot()
+            .map_err(|err| anyhow::anyhow!("read node intake journal snapshot: {err}"))?;
+        let base_client_cfg = NodeSessionClientConfig {
+            control_ws_url: cfg.control_url.clone(),
+            node_signing_key: node_signing_key.clone(),
+            pinned_control_key: cfg.control_public_key,
+            generation,
+            incarnation,
+            release: cfg.release.clone(),
+            executor_term_hex: executor_term_hex.clone(),
+            isolation_class: cfg.isolation_class.into(),
+            containment_certified: true,
+            subtree_clean: true,
+            slots: cfg.slots.max(1),
+            prior_intake,
+            mode: HelloMode::Hello,
+        };
+
+        let client = loop {
+            match RemoteNodeClient::connect_with_shared_slices(
+                base_client_cfg.clone(),
+                Arc::clone(&gateway_slices),
+            )
+            .await
+            {
+                Ok(c) => break c,
+                Err(err) => {
+                    if first_hello || matches!(err, SessionError::HandshakeRefused { .. }) {
+                        final_result = Err(anyhow::anyhow!(
+                            "connect to kata-control {}: {err}",
+                            cfg.control_url
+                        ));
+                        break_with_err(&mut watchdog_handle, &signal_task);
+                        return final_result;
+                    }
+                    warn!(
+                        error = %err,
+                        "re-Hello dial after LeaseLapsed failed; retrying in 250 ms"
+                    );
+                    tokio::select! {
+                        _ = process_shutdown_rx.changed() => {
+                            if *process_shutdown_rx.borrow() {
+                                break_with_err(&mut watchdog_handle, &signal_task);
+                                return Ok(());
+                            }
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                }
+            }
+        };
+
+        let welcome = client.welcome().payload.clone();
         intake_journal
             .prune_before(welcome.generation, welcome.incarnation)
             .map_err(|err| anyhow::anyhow!("prune settled node intake entries: {err}"))?;
-    }
-    capsule_route.bind_remote_intake(crate::node_intake::NodeIntakeContext::new(
-        Arc::clone(&intake_journal),
-        welcome.incarnation,
-        welcome.generation,
-    ));
-    capsule_route.bind_remote_lease(client.subscribe_lease_deadlines());
-    info!(
-        initial_lease_deadline_ns = client.current_lease_deadline_ns(),
-        "node lease deadlines bound to the capsule route"
-    );
-    eprintln!(
-        "KATA_WORKER_CONNECTED={}:{}",
-        welcome.node_id, welcome.node_name
-    );
-    if let Err(err) = kata_types::systemd_notify::notify_ready() {
-        warn!(error = %err, "failed to deliver systemd READY=1 notification");
-    }
-    let watchdog_handle = kata_types::systemd_notify::watchdog_interval().map(|period| {
+        let _ = control_identity_tx.send((welcome.control_generation, welcome.control_incarnation));
+        let _ = lease_deadline_tx.send(client.current_lease_deadline_ns());
         info!(
-            watchdog_period_ms = period.as_millis(),
-            "arming systemd WATCHDOG=1 heartbeat loop"
+            initial_lease_deadline_ns = client.current_lease_deadline_ns(),
+            node_id = %welcome.node_id,
+            node_name = %welcome.node_name,
+            generation = welcome.generation,
+            incarnation = welcome.incarnation,
+            control_generation = welcome.control_generation,
+            control_incarnation = welcome.control_incarnation,
+            lease_ttl_ms = welcome.lease_ttl_ms,
+            settled_attempts = welcome.settled_attempts.len(),
+            "mutually authenticated with kata-control over outbound WebSocket"
         );
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(period);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                if let Err(err) = kata_types::systemd_notify::notify_watchdog() {
-                    warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+        eprintln!(
+            "KATA_WORKER_CONNECTED={}:{}",
+            welcome.node_id, welcome.node_name
+        );
+        if first_hello {
+            first_hello = false;
+            if let Err(err) = kata_types::systemd_notify::notify_ready() {
+                warn!(error = %err, "failed to deliver systemd READY=1 notification");
+            }
+            watchdog_handle = kata_types::systemd_notify::watchdog_interval().map(|period| {
+                info!(
+                    watchdog_period_ms = period.as_millis(),
+                    "arming systemd WATCHDOG=1 heartbeat loop"
+                );
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(period);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        ticker.tick().await;
+                        if let Err(err) = kata_types::systemd_notify::notify_watchdog() {
+                            warn!(error = %err, "failed to deliver systemd WATCHDOG=1 notification");
+                        }
+                    }
+                })
+            });
+        }
+
+        let (resumable, supervisor_handle) =
+            ResumableNodeTransport::spawn(ResumableSupervisorArgs {
+                initial_client: client,
+                base_client_cfg,
+                intake_journal: Arc::clone(&intake_journal),
+                gateway_slices: Arc::clone(&gateway_slices),
+                active_attempts: Arc::clone(&active_attempts),
+                lease_deadline_tx: lease_deadline_tx.clone(),
+                control_identity_tx: control_identity_tx.clone(),
+                process_shutdown_rx: process_shutdown_rx.clone(),
+            });
+
+        let transport: Arc<dyn WorkerSideTransport> = resumable;
+        let loop_transport = Arc::clone(&transport);
+        let loop_route = Arc::clone(&capsule_route);
+        let heartbeat_period = cfg.heartbeat_period;
+        let slots = cfg.slots.max(1);
+        let hooks = WorkerLoopHooks {
+            control_identity_rx: Some(control_identity_rx.clone()),
+            active_attempts: Some(Arc::clone(&active_attempts)),
+        };
+        let mut loop_handle = tokio::spawn(async move {
+            if let Err(err) = worker_loop_with_hooks(
+                loop_transport,
+                loop_route,
+                heartbeat_period,
+                (None, None),
+                slots,
+                hooks,
+            )
+            .await
+            {
+                error!("remote worker loop exited with error: {err}");
+            }
+        });
+
+        tokio::select! {
+            _ = &mut loop_handle => {
+                info!("remote worker loop exited for current incarnation");
+            }
+            _ = process_shutdown_rx.changed() => {
+                if *process_shutdown_rx.borrow() {
+                    transport.shutdown().await.ok();
+                    crate::worker_loop::drain_worker_loop(loop_handle).await;
                 }
             }
-        })
-    });
-    info!(
-        node_id = %welcome.node_id,
-        node_name = %welcome.node_name,
-        incarnation = welcome.incarnation,
-        lease_ttl_ms = welcome.lease_ttl_ms,
-        settled_attempts = welcome.settled_attempts.len(),
-        "mutually authenticated with kata-control over outbound WebSocket"
-    );
-
-    let transport: Arc<dyn WorkerSideTransport> = Arc::new(client);
-    let loop_transport = Arc::clone(&transport);
-    let heartbeat_period = cfg.heartbeat_period;
-    // The SAME slot count the Hello advertised: the main places up to this many
-    // attempts here at once, and the loop runs them concurrently.
-    let slots = cfg.slots.max(1);
-    let mut loop_handle = tokio::spawn(async move {
-        if let Err(err) = worker_loop(
-            loop_transport,
-            capsule_route,
-            heartbeat_period,
-            (None, None),
-            slots,
-        )
-        .await
-        {
-            error!("remote worker loop exited with error: {err}");
         }
-    });
 
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm =
-            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
-        let mut sigint =
-            signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
-        tokio::select! {
-            _ = &mut loop_handle => {
-                info!("remote worker loop exited");
+        let outcome = supervisor_handle
+            .await
+            .unwrap_or(ReconnectOutcome::Shutdown);
+        match outcome {
+            ReconnectOutcome::Shutdown => break,
+            ReconnectOutcome::Revoked => {
+                final_result = Err(anyhow::anyhow!(
+                    "node_revoked: remote node session revoked by kata-control"
+                ));
+                break;
             }
-            _ = sigterm.recv() => {
-                info!("received SIGTERM; remote worker exiting");
-                let _ = kata_types::systemd_notify::notify_stopping();
-                transport.shutdown().await.ok();
-                crate::worker_loop::drain_worker_loop(loop_handle).await;
-            }
-            _ = sigint.recv() => {
-                info!("received SIGINT; remote worker exiting");
-                let _ = kata_types::systemd_notify::notify_stopping();
-                transport.shutdown().await.ok();
-                crate::worker_loop::drain_worker_loop(loop_handle).await;
+            ReconnectOutcome::LeaseLapsed => {
+                // `worker_loop` has already cancelled and drained every container.
+                // Sweep stale provider cgroups so `subtree_clean = true` is honestly
+                // verified before dialing the next incarnation with fresh `Hello`.
+                let swept_after = crate::provider_supervisor::sweep_stale_provider_cgroups(
+                    crate::sandbox_bounds::cgroup_delegation(),
+                );
+                if !swept_after.is_empty() {
+                    warn!(
+                        count = swept_after.len(),
+                        cgroups = ?swept_after,
+                        "swept stale provider cgroups after LeaseLapsed before fresh Hello"
+                    );
+                }
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        tokio::select! {
-            _ = &mut loop_handle => {
-                info!("remote worker loop exited");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!("received shutdown signal; remote worker exiting");
-                let _ = kata_types::systemd_notify::notify_stopping();
-                transport.shutdown().await.ok();
-                crate::worker_loop::drain_worker_loop(loop_handle).await;
-            }
-        }
-    }
-    if let Some(handle) = watchdog_handle {
+
+    break_with_err(&mut watchdog_handle, &signal_task);
+    final_result
+}
+
+fn break_with_err(
+    watchdog_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    signal_task: &tokio::task::JoinHandle<()>,
+) {
+    if let Some(handle) = watchdog_handle.take() {
         handle.abort();
     }
-
-    Ok(())
+    signal_task.abort();
 }

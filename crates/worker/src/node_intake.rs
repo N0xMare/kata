@@ -13,17 +13,20 @@
 //! blocking pool, and its clock is `CLOCK_BOOTTIME` — the clock the lease is in.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kata_node_session::NodeIntakeJournal;
 use kata_types::error::{KataError, KataResult};
 
 /// The journal and the node incarnation every attempt this session admits is
-/// recorded under.
+/// recorded under. Uses atomic session counters so a single [`CapsuleRoute`]
+/// seamlessly advances `(generation, incarnation)` when `ResumableNodeTransport`
+/// falls back from `LeaseLapsed` to a fresh `Hello`.
 #[derive(Clone, Debug)]
 pub struct NodeIntakeContext {
     journal: Arc<NodeIntakeJournal>,
-    incarnation: u64,
-    generation: u64,
+    incarnation: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
 }
 
 impl NodeIntakeContext {
@@ -31,9 +34,16 @@ impl NodeIntakeContext {
     pub fn new(journal: Arc<NodeIntakeJournal>, incarnation: u64, generation: u64) -> Self {
         Self {
             journal,
-            incarnation,
-            generation,
+            incarnation: Arc::new(AtomicU64::new(incarnation)),
+            generation: Arc::new(AtomicU64::new(generation)),
         }
+    }
+
+    /// Update the live `(incarnation, generation)` stamped on newly admitted
+    /// attempts after a `LeaseLapsed` -> fresh `Hello` cycle.
+    pub fn update_session(&self, incarnation: u64, generation: u64) {
+        self.incarnation.store(incarnation, Ordering::Release);
+        self.generation.store(generation, Ordering::Release);
     }
 
     /// Journal `attempt_id` ACCEPTED under this incarnation. Fail-closed: a negative
@@ -73,8 +83,8 @@ impl NodeIntakeContext {
         Ok(AttemptIntake {
             journal: Arc::clone(&self.journal),
             attempt_id: attempt_id.to_string(),
-            incarnation: self.incarnation,
-            generation: self.generation,
+            incarnation: self.incarnation.load(Ordering::Acquire),
+            generation: self.generation.load(Ordering::Acquire),
             lease_epoch,
         })
     }

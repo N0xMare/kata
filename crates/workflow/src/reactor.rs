@@ -55,6 +55,7 @@ pub struct ResultReactor {
     )>,
     worker_id: SmolStr,
     connection_incarnation: u64,
+    lease_managed_disconnect: bool,
     transport: Arc<dyn WorkerResultTransport>,
     dispatcher: Arc<Dispatcher>,
     heartbeat: Arc<HeartbeatMonitor>,
@@ -83,6 +84,7 @@ impl ResultReactor {
             recovery: None,
             worker_id,
             connection_incarnation: 0,
+            lease_managed_disconnect: false,
             transport: transport.into_result_reactor_transport(),
             dispatcher,
             heartbeat,
@@ -96,6 +98,16 @@ impl ResultReactor {
     #[must_use]
     pub fn with_connection_incarnation(mut self, incarnation: u64) -> Self {
         self.connection_incarnation = incarnation;
+        self
+    }
+
+    /// Defer disconnect settlement to [`Dispatcher`]'s `CLOCK_BOOTTIME` remote
+    /// lease expiry sweep (`W = L*(1+ρ) + K + slack`) instead of settling
+    /// immediately on WebSocket EOF (`LeaseOrder.tla::NoCapsuleAfterSettlement`,
+    /// ADR 0003 §4).
+    #[must_use]
+    pub fn with_lease_managed_disconnect(mut self) -> Self {
+        self.lease_managed_disconnect = true;
         self
     }
 
@@ -154,6 +166,23 @@ impl ResultReactor {
                 Err(e) => {
                     if let Some((peer, exchange)) = &self.recovery {
                         exchange.disconnected(peer);
+                    }
+                    if self.lease_managed_disconnect {
+                        info!(
+                            worker_id = %self.worker_id,
+                            incarnation = self.connection_incarnation,
+                            error = %e,
+                            "reactor: lease-managed remote transport closed; deferring settlement to Resume or lease window W"
+                        );
+                        self.dispatcher.mark_remote_node_disconnected(
+                            &self.worker_id,
+                            self.connection_incarnation,
+                        );
+                        info!(
+                            worker_id = %self.worker_id,
+                            "reactor: exited (lease-managed)"
+                        );
+                        return;
                     }
                     info!(
                         worker_id = %self.worker_id,

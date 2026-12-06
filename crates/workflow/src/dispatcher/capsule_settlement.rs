@@ -1065,6 +1065,15 @@ impl Dispatcher {
                 }
                 continue;
             }
+            // ADR 0003 §4 (`LeaseOrder.tla` / `Restore.tla`): when remote lease
+            // hold is armed, do NOT settle live remote dispatched attempts at
+            // boot — hold them for `Resume` or expiry after `W`.
+            if self.defer_remote_attempt_on_restart(
+                recovered.row.worker_id.as_deref(),
+                recovered.row.worker_incarnation,
+            ) {
+                continue;
+            }
             match self.settle_capsule_attempt(
                 attempt_id,
                 CAPSULE_MAIN_RESTARTED,

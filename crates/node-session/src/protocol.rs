@@ -11,13 +11,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::enrollment::SessionError;
-use crate::intake::{IntakeEntry, SettlementVerdict};
+use crate::intake::{INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, SettlementVerdict};
 
 /// Wire version of the Remote Node Session protocol.
-pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 1;
+pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 2;
 
 /// Domain separation prefix for Ed25519 session handshake signatures.
-pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v1\0";
+pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v2\0";
+
+const fn default_intake_schema_version() -> i64 {
+    INTAKE_JOURNAL_SCHEMA_VERSION
+}
 
 /// Whether a node is opening a fresh incarnation (`Hello`) or resuming an
 /// active lease after a transient transport drop (`Resume`).
@@ -93,6 +97,9 @@ pub struct NodeHelloPayload {
     pub subtree_clean: bool,
     /// Advertised execution slots.
     pub slots: u32,
+    /// Node intake journal schema version (`INTAKE_JOURNAL_SCHEMA_VERSION`, ADR 0003 §9).
+    #[serde(default = "default_intake_schema_version")]
+    pub intake_schema_version: i64,
     /// Durable intake journal entries carried from this node's disk.
     pub prior_intake: Vec<IntakeEntry>,
     /// `Hello` vs `Resume`.
@@ -289,6 +296,40 @@ pub enum NodeToControlFrame {
     },
     /// Existing kata worker-to-main protocol frame (`CompletedCapsule`, `Failed`, `Heartbeat`, etc.).
     WorkerMessage(Box<WorkerMessage>),
+    /// Request an incremental spend refill for an open gateway slice (ADR 0003 §5).
+    SliceRefillRequest {
+        /// Unique correlation id echoed in [`ControlToNodeFrame::SliceRefillResult`].
+        request_id: String,
+        /// Slice identifier (`slice-<attempt_id>`).
+        slice_id: String,
+        /// Attempt identifier (ULID string).
+        attempt_id: String,
+        /// Requested additional tokens, if token-budgeted.
+        requested_tokens: Option<u64>,
+        /// Requested additional cost micro-USD, if cost-budgeted.
+        requested_cost_micros: Option<u64>,
+    },
+}
+
+/// Control-plane decision answering a node's [`NodeToControlFrame::SliceRefillRequest`]
+/// (ADR 0003 §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SliceRefillOutcome {
+    /// Additional spend was escrowed from the attempt's scopes and pushed to the gateway.
+    Granted {
+        /// Additional tokens granted to the slice, if any.
+        granted_tokens: Option<u64>,
+        /// Additional cost micro-USD granted to the slice, if any.
+        granted_cost_micros: Option<u64>,
+    },
+    /// Refill was denied (budget exhausted, slice closed, or unknown attempt).
+    Denied {
+        /// Machine-readable refusal code (e.g. `"budget_exhausted"`, `"slice_closed"`).
+        code: String,
+        /// Human-readable reason.
+        reason: String,
+    },
 }
 
 /// Credential-free Model Gateway slice assignment sent immediately ahead of a
@@ -329,6 +370,15 @@ pub enum ControlToNodeFrame {
     Dispatch(DispatchFrame),
     /// Fenced main-to-worker control frame (e.g. `Stop`).
     Control(WorkerControl),
+    /// Decision answering [`NodeToControlFrame::SliceRefillRequest`] (ADR 0003 §5).
+    SliceRefillResult {
+        /// Echoed correlation id.
+        request_id: String,
+        /// Echoed slice identifier.
+        slice_id: String,
+        /// Refill outcome (`Granted` or `Denied`).
+        outcome: SliceRefillOutcome,
+    },
     /// Server-initiated immediate teardown (e.g. live revocation).
     Revoked {
         /// Human-readable reason.
@@ -446,6 +496,7 @@ mod tests {
             containment_certified: true,
             subtree_clean: true,
             slots: 4,
+            intake_schema_version: INTAKE_JOURNAL_SCHEMA_VERSION,
             prior_intake: Vec::new(),
             mode: HelloMode::Hello,
         };

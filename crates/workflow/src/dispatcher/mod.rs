@@ -189,6 +189,10 @@ pub struct Dispatcher {
     /// Optional Model Gateway slice closer wired by `kata-control` when
     /// `--gateway-url` is configured (ADR 0002, ADR 0003 §5).
     gateway_slice_settler: Option<Arc<dyn GatewaySliceSettler>>,
+    /// Optional ADR 0003 §4 lease-managed remote settlement and restart/restore
+    /// hold `W` registry (`Some` when `kata-control serve --node-session-listen`
+    /// is active; `None` for legacy/in-process unit tests).
+    remote_lease_hold: Option<Arc<remote_lease::RemoteLeaseHold>>,
 }
 
 /// Authoritative Model Gateway slice closer invoked when a capsule attempt
@@ -422,9 +426,15 @@ mod dispatch_charge_tests;
 #[cfg(test)]
 mod execution_registry_tests;
 mod recovery;
+pub mod remote_lease;
 mod submit;
 mod sweeps;
 mod worker_results;
+
+pub use remote_lease::{
+    PriorRemoteNodeSeed, RemoteHelloVerdict, RemoteIntakePhase, RemoteLeaseConfig,
+    settlement_window_ns,
+};
 
 /// `pub` rather than `pub(crate)` because the live-work registry
 /// is read outside this crate's dispatcher: the runner's subworkflow recursion cap
@@ -505,6 +515,7 @@ impl Dispatcher {
             node_fence: Arc::default(),
             worker_deaths: Arc::default(),
             gateway_slice_settler: None,
+            remote_lease_hold: None,
         }
     }
 
@@ -572,7 +583,8 @@ impl Dispatcher {
         guard.authorizes(self)
     }
 
-    pub(crate) async fn wait_for_startup_recovery_dispatch(&self) {
+    /// Wait until startup recovery finishes and releases the dispatch gate.
+    pub async fn wait_for_startup_recovery_dispatch(&self) {
         loop {
             let opened = self.startup_recovery_dispatch_notify.notified();
             if self.startup_recovery_dispatch_is_open() {
@@ -726,6 +738,10 @@ impl Dispatcher {
     /// capsule frame with no occurrence binding, the transport's own send failure, and a
     /// send still parked at the deadline on a worker that holds no started attempt.
     pub async fn deliver_capsule_frame(&self, attempt_id: Ulid) -> KataResult<()> {
+        // ADR 0003 §4 / M0 F5 (`Restore.tla`): never write any dispatch frame
+        // while a post-restore dispatch hold `W` is active.
+        self.await_restore_dispatch_hold().await;
+        self.mark_attempt_known_unsent(attempt_id);
         let row = self
             .execution_lifecycle
             .read()
@@ -851,6 +867,9 @@ impl Dispatcher {
         // and no frame has left. A main that dies here leaves an attempt `dispatched` that
         // no worker holds; the next main's restart settlement records it terminal.
         kata_core::fault_inject::operational_crash_point("after_capsule_dispatched_before_send");
+        // From this point on, the wire frame is entering transport transmission
+        // (`frame_written = true` for intake settlement).
+        self.clear_attempt_known_unsent(attempt_id);
         // The send is INSTANCE-FENCED by the charge: the registration this
         // charge counts on is the only registration that may receive the
         // frame. `RegistrationReplaced` is proven-not-sent exactly as a

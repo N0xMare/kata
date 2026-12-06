@@ -29,7 +29,7 @@ use kata_types::error::{KataError, KataResult};
 use parking_lot::Mutex;
 use rand::RngCore as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -37,11 +37,11 @@ use crate::clock::{
     ControlLeaseTracker, LEASE_RENEW_INTERVAL_MS, LEASE_TTL_MS, NodeLeaseWindow, boottime_ns,
 };
 use crate::enrollment::{AdmittedNode, NodeRegistry, SessionError};
-use crate::intake::{IntakeEntry, settle_open_attempt};
+use crate::intake::{INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, settle_open_attempt};
 use crate::protocol::{
     ControlHandshakeResponse, ControlRefusalCode, ControlToNodeFrame, ControlWelcome,
     ControlWelcomePayload, GatewaySliceGrant, HelloMode, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
-    NodeHelloPayload, NodeIsolationClass, NodeToControlFrame, SettledAttempt,
+    NodeHelloPayload, NodeIsolationClass, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
 };
 
 /// Optional control-plane hook that mints a per-attempt credential-free
@@ -58,6 +58,61 @@ pub trait GatewaySliceMinter: Send + Sync {
         node: &AdmittedNode,
         frame: &DispatchFrame,
     ) -> Result<Option<GatewaySliceGrant>, String>;
+}
+
+/// Optional control-plane hook that handles live `SliceRefillRequest` frames
+/// from an authenticated remote `kata-node` (ADR 0003 §5).
+#[async_trait]
+pub trait GatewaySliceRefiller: Send + Sync {
+    /// Escrow additional headroom for `slice_id` / `attempt_id` from durable
+    /// scopes and push `POST /control/v1/slices/{id}/refill` to the gateway.
+    async fn refill_slice(
+        &self,
+        node: &AdmittedNode,
+        slice_id: &str,
+        attempt_id: &str,
+        requested_tokens: Option<u64>,
+        requested_cost_micros: Option<u64>,
+    ) -> SliceRefillOutcome;
+}
+
+/// Control-plane authority hook bridging [`RemoteNodeSessionServer`] directly
+/// to durable `operational.db` state during `Hello`/`Resume` (ADR 0003 §4,
+/// `LeaseOrder.tla`, `Restore.tla`).
+///
+/// Every method executes **before** [`ControlWelcome`] is signed and sent on
+/// the wire so a node never receives a `Welcome` whose prior-incarnation
+/// settlements or lapse markers are not yet durable.
+pub trait SessionAuthorityHook: Send + Sync {
+    /// Return `true` if `(node_id, node_generation, node_incarnation)` has
+    /// already been durably marked lapsed/settled (`LeaseOrder.tla::cLapsed`).
+    fn is_incarnation_lapsed(
+        &self,
+        node_id: &str,
+        node_generation: u64,
+        node_incarnation: u64,
+    ) -> Result<bool, String>;
+
+    /// Query all still-open dispatched attempts attributed to this node from
+    /// prior incarnations so `Hello` computes authoritative intake verdicts.
+    fn open_attempts_for_node(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        prev_generation: u64,
+        prev_incarnation: u64,
+    ) -> Result<Vec<PriorOpenAttempt>, String>;
+
+    /// Atomically commit `Hello`'s settlement verdicts and durably lapse
+    /// `(prev_generation, prev_incarnation)` BEFORE `ControlWelcome` is sent.
+    fn commit_hello_settlement(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        prev_generation: u64,
+        prev_incarnation: u64,
+        settled: &[SettledAttempt],
+    ) -> Result<(), String>;
 }
 
 const CHANNEL_CAPACITY: usize = 256;
@@ -131,6 +186,13 @@ pub struct ConnectedNodeSession {
     pub slots: u32,
     /// Settled verdicts for any open attempts from the node's prior incarnation.
     pub settled_attempts: Vec<SettledAttempt>,
+    /// `true` when this connection arrived via `HelloMode::Resume` (live
+    /// capsules kept running across a transient drop or control restart).
+    pub is_resume: bool,
+    /// Attempt IDs the node attested it is still actively holding in `Resume`.
+    pub held_attempts: Vec<String>,
+    /// Durable intake journal snapshot reported by the node in `Hello`/`Resume`.
+    pub prior_intake: Vec<IntakeEntry>,
     /// Main-side transport implementing [`WorkerTransport`].
     pub transport: Arc<RemoteNodeTransport>,
 }
@@ -144,6 +206,7 @@ pub struct RemoteNodeTransport {
     lease_tracker: Arc<Mutex<ControlLeaseTracker>>,
     effective_slots_rx: watch::Receiver<u32>,
     slice_minter: Mutex<Option<Arc<dyn GatewaySliceMinter>>>,
+    slice_refiller: Arc<Mutex<Option<Arc<dyn GatewaySliceRefiller>>>>,
     io_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -184,10 +247,23 @@ impl RemoteNodeTransport {
         *self.slice_minter.lock() = Some(minter);
     }
 
+    /// Attach a [`GatewaySliceRefiller`] answering live `SliceRefillRequest`
+    /// frames over this node's WebSocket session (ADR 0003 §5).
+    pub fn set_slice_refiller(&self, refiller: Arc<dyn GatewaySliceRefiller>) {
+        *self.slice_refiller.lock() = Some(refiller);
+    }
+
     /// Snapshot of this session's `CLOCK_BOOTTIME` settlement tracker.
     #[must_use]
     pub fn lease_tracker(&self) -> ControlLeaseTracker {
         *self.lease_tracker.lock()
+    }
+
+    /// Shared live handle on this session's `CLOCK_BOOTTIME` settlement tracker
+    /// (updated on every `LeaseRenew` grant and read by the lease settlement sweep).
+    #[must_use]
+    pub fn lease_tracker_handle(&self) -> Arc<Mutex<ControlLeaseTracker>> {
+        Arc::clone(&self.lease_tracker)
     }
 
     /// Current effective concurrent slot ceiling (`min(advertised, granted)`),
@@ -296,8 +372,12 @@ pub struct RemoteNodeSessionServer {
     local_addr: SocketAddr,
     registry: Arc<NodeRegistry>,
     config: ControlSessionConfig,
-    /// Open attempts from prior incarnations keyed by node_id (supplied by caller/scheduler).
+    /// Open attempts from prior incarnations keyed by node_id (supplied by caller/scheduler
+    /// in unit tests when no `authority_hook` is installed).
     prior_open_attempts: Arc<Mutex<HashMap<String, Vec<PriorOpenAttempt>>>>,
+    /// Optional durable control-plane authority hook (`operational.db` lapse fence +
+    /// atomic pre-Welcome settlement).
+    authority_hook: Option<Arc<dyn SessionAuthorityHook>>,
 }
 
 impl RemoteNodeSessionServer {
@@ -319,7 +399,16 @@ impl RemoteNodeSessionServer {
             registry,
             config,
             prior_open_attempts: Arc::new(Mutex::new(HashMap::new())),
+            authority_hook: None,
         })
+    }
+
+    /// Install the control-plane [`SessionAuthorityHook`] backing durable
+    /// lapsed-incarnation checks and atomic pre-`Welcome` `Hello` settlement.
+    #[must_use]
+    pub fn with_authority_hook(mut self, hook: Arc<dyn SessionAuthorityHook>) -> Self {
+        self.authority_hook = Some(hook);
+        self
     }
 
     /// Concrete bound socket address.
@@ -382,6 +471,10 @@ impl RemoteNodeSessionServer {
 
         match self.validate_and_commit_hello(&hello) {
             Ok((node, settled_attempts, welcome)) => {
+                let (is_resume, held_attempts) = match &hello.payload.mode {
+                    HelloMode::Hello => (false, Vec::new()),
+                    HelloMode::Resume { held_attempts, .. } => (true, held_attempts.clone()),
+                };
                 let advertised_slots = hello.payload.slots;
                 let slots = effective_session_slots(advertised_slots, node.slots);
                 if advertised_slots == 0 || advertised_slots > node.slots {
@@ -412,9 +505,13 @@ impl RemoteNodeSessionServer {
                 let (outbound_tx, mut outbound_rx) =
                     mpsc::channel::<ControlToNodeFrame>(CHANNEL_CAPACITY);
                 let (inbound_tx, inbound_rx) = mpsc::channel::<WorkerMessage>(CHANNEL_CAPACITY);
+                let slice_refiller: Arc<Mutex<Option<Arc<dyn GatewaySliceRefiller>>>> =
+                    Arc::new(Mutex::new(None));
 
                 let task_alive = Arc::clone(&alive);
                 let task_lease = Arc::clone(&lease_tracker);
+                let task_refiller = Arc::clone(&slice_refiller);
+                let task_node = node.clone();
                 let lease_ttl_ms = self.config.lease_ttl_ms;
                 let outbound_tx_for_renew = outbound_tx.clone();
                 let registry = Arc::clone(&self.registry);
@@ -484,6 +581,44 @@ impl RemoteNodeSessionServer {
                                                     break;
                                                 }
                                             }
+                                            NodeToControlFrame::SliceRefillRequest {
+                                                request_id,
+                                                slice_id,
+                                                attempt_id,
+                                                requested_tokens,
+                                                requested_cost_micros,
+                                            } => {
+                                                let refiller = task_refiller.lock().clone();
+                                                let tx = outbound_tx_for_renew.clone();
+                                                let node_for_refill = task_node.clone();
+                                                // Spawn so sibling-close wait never stalls lease renewals or
+                                                // WorkerMessage pumping on this WebSocket connection.
+                                                tokio::spawn(async move {
+                                                    let outcome = match refiller {
+                                                        Some(r) => {
+                                                            r.refill_slice(
+                                                                &node_for_refill,
+                                                                &slice_id,
+                                                                &attempt_id,
+                                                                requested_tokens,
+                                                                requested_cost_micros,
+                                                            )
+                                                            .await
+                                                        }
+                                                        None => SliceRefillOutcome::Denied {
+                                                            code: "refill_unconfigured".to_owned(),
+                                                            reason: "gateway slice refiller is not configured on control plane".to_owned(),
+                                                        },
+                                                    };
+                                                    let _ = tx
+                                                        .send(ControlToNodeFrame::SliceRefillResult {
+                                                            request_id,
+                                                            slice_id,
+                                                            outcome,
+                                                        })
+                                                        .await;
+                                                });
+                                            }
                                         }
                                     }
                                     Message::Ping(payload) => {
@@ -506,6 +641,7 @@ impl RemoteNodeSessionServer {
                     lease_tracker,
                     effective_slots_rx,
                     slice_minter: Mutex::new(None),
+                    slice_refiller,
                     io_task: Mutex::new(Some(io_task)),
                 });
 
@@ -515,6 +651,9 @@ impl RemoteNodeSessionServer {
                     isolation_class: hello.payload.isolation_class,
                     slots,
                     settled_attempts,
+                    is_resume,
+                    held_attempts,
+                    prior_intake: hello.payload.prior_intake,
                     transport,
                 })
             }
@@ -546,6 +685,16 @@ impl RemoteNodeSessionServer {
                 format!(
                     "unsupported protocol version {}, expected {NODE_SESSION_PROTOCOL_VERSION}",
                     hello.payload.protocol_version
+                ),
+            ));
+        }
+
+        if hello.payload.intake_schema_version != INTAKE_JOURNAL_SCHEMA_VERSION {
+            return Err((
+                ControlRefusalCode::UnsupportedProtocol,
+                format!(
+                    "unsupported intake journal schema version {}, expected {INTAKE_JOURNAL_SCHEMA_VERSION}",
+                    hello.payload.intake_schema_version
                 ),
             ));
         }
@@ -620,10 +769,13 @@ impl RemoteNodeSessionServer {
                 expected_control_incarnation,
                 ..
             } => {
-                // ADR 0003 §4: Resume across a restore (older control generation)
-                // or wrong control incarnation MUST be refused with `lease_lapsed`.
+                // ADR 0003 §4 / `Restore.tla`:
+                // - Resume across a restore (different control_generation) MUST be refused `lease_lapsed`.
+                // - Resume across a normal `kata-control` restart (same control_generation,
+                //   `expected_control_incarnation <= self.config.control_incarnation`) SUCCEEDS
+                //   unless this node incarnation was already durably settled/lapsed!
                 if *expected_control_generation != self.config.control_generation
-                    || *expected_control_incarnation != self.config.control_incarnation
+                    || *expected_control_incarnation > self.config.control_incarnation
                 {
                     return Err((
                         ControlRefusalCode::LeaseLapsed,
@@ -634,11 +786,38 @@ impl RemoteNodeSessionServer {
                         ),
                     ));
                 }
+                if let Some(hook) = &self.authority_hook {
+                    match hook.is_incarnation_lapsed(
+                        &existing.node_id,
+                        hello.payload.generation,
+                        hello.payload.incarnation,
+                    ) {
+                        Ok(true) => {
+                            return Err((
+                                ControlRefusalCode::LeaseLapsed,
+                                format!(
+                                    "node {} incarnation ({}, {}) was already lapsed and settled: \
+                                     kill, sweep, Hello",
+                                    existing.node_id,
+                                    hello.payload.generation,
+                                    hello.payload.incarnation
+                                ),
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            return Err((
+                                ControlRefusalCode::LeaseLapsed,
+                                format!("verify node incarnation lapse state: {err}"),
+                            ));
+                        }
+                    }
+                }
                 true
             }
         };
 
-        let (prev_gen, _prev_inc, updated_node) = self
+        let (prev_gen, prev_inc, updated_node) = self
             .registry
             .commit_session_incarnation(
                 &node_key,
@@ -659,14 +838,30 @@ impl RemoteNodeSessionServer {
                 other => (ControlRefusalCode::UnknownNode, other.to_string()),
             })?;
 
-        // Settle prior-incarnation open attempts on `Hello` (not `Resume`).
+        // Settle prior-incarnation open attempts on `Hello` (not `Resume`) and
+        // commit every verdict + lapse marker BEFORE signing/sending `ControlWelcome`
+        // (ADR 0003 §4).
         let mut settled_attempts = Vec::new();
         if !is_resume {
-            let open_attempts = self
-                .prior_open_attempts
-                .lock()
-                .remove(&existing.node_id)
-                .unwrap_or_default();
+            let open_attempts = if let Some(hook) = &self.authority_hook {
+                hook.open_attempts_for_node(
+                    &updated_node.node_id,
+                    &updated_node.node_name,
+                    prev_gen,
+                    prev_inc,
+                )
+                .map_err(|err| {
+                    (
+                        ControlRefusalCode::LeaseLapsed,
+                        format!("query open attempts on Hello: {err}"),
+                    )
+                })?
+            } else {
+                self.prior_open_attempts
+                    .lock()
+                    .remove(&existing.node_id)
+                    .unwrap_or_default()
+            };
             let generation_changed = prev_gen != 0 && hello.payload.generation > prev_gen;
             let intake_map: HashMap<&str, &IntakeEntry> = hello
                 .payload
@@ -685,6 +880,21 @@ impl RemoteNodeSessionServer {
                     attempt_id: open.attempt_id,
                     verdict,
                 });
+            }
+            if let Some(hook) = &self.authority_hook {
+                hook.commit_hello_settlement(
+                    &updated_node.node_id,
+                    &updated_node.node_name,
+                    prev_gen,
+                    prev_inc,
+                    &settled_attempts,
+                )
+                .map_err(|err| {
+                    (
+                        ControlRefusalCode::LeaseLapsed,
+                        format!("commit Hello settlement before Welcome: {err}"),
+                    )
+                })?;
             }
         }
 
@@ -768,8 +978,12 @@ pub struct RemoteNodeClient {
     dispatch_rx: tokio::sync::Mutex<mpsc::Receiver<DispatchFrame>>,
     control_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerControl>>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+    pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>>,
+    unflushed_messages: Arc<Mutex<std::collections::VecDeque<WorkerMessage>>>,
     lease_deadline_rx: watch::Receiver<u64>,
     alive: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
     io_task: Mutex<Option<JoinHandle<()>>>,
     renew_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -788,6 +1002,17 @@ impl RemoteNodeClient {
     /// Dial `kata-control` outbound, complete mutual Ed25519 `Hello`/`Resume`
     /// authentication, and start the `CLOCK_BOOTTIME` lease-renewal loop.
     pub async fn connect(config: NodeSessionClientConfig) -> Result<Self, SessionError> {
+        let gateway_slices = Arc::new(Mutex::new(HashMap::new()));
+        Self::connect_with_shared_slices(config, gateway_slices).await
+    }
+
+    /// Dial `kata-control` outbound while populating a caller-owned
+    /// `gateway_slices` map (shared across `Resume` reconnects by
+    /// `ResumableNodeTransport`).
+    pub async fn connect_with_shared_slices(
+        config: NodeSessionClientConfig,
+        gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+    ) -> Result<Self, SessionError> {
         let addr = parse_ws_authority(&config.control_ws_url)?;
         let tcp = TcpStream::connect(&addr)
             .await
@@ -812,6 +1037,7 @@ impl RemoteNodeClient {
             containment_certified: config.containment_certified,
             subtree_clean: config.subtree_clean,
             slots: config.slots,
+            intake_schema_version: INTAKE_JOURNAL_SCHEMA_VERSION,
             prior_intake: config.prior_intake,
             mode: config.mode,
         };
@@ -875,18 +1101,26 @@ impl RemoteNodeClient {
         let pending_renewals: Arc<Mutex<HashMap<u64, u64>>> = Arc::new(Mutex::new(HashMap::new()));
 
         let alive = Arc::new(AtomicBool::new(true));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(Notify::new());
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<NodeToControlFrame>(CHANNEL_CAPACITY);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<DispatchFrame>(CHANNEL_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel::<WorkerControl>(CHANNEL_CAPACITY);
-        let gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>> =
+        let pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let unflushed_messages: Arc<Mutex<std::collections::VecDeque<WorkerMessage>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
 
         // Background IO loop: pumps outbound frames and routes inbound Dispatch,
-        // GatewaySlice, Control, LeaseGranted, and Revoked frames.
+        // GatewaySlice, Control, LeaseGranted, SliceRefillResult, and Revoked frames.
         let io_alive = Arc::clone(&alive);
+        let io_revoked = Arc::clone(&revoked);
+        let io_closed = Arc::clone(&closed_notify);
         let io_lease = Arc::clone(&lease_window);
         let io_pending = Arc::clone(&pending_renewals);
         let io_slices = Arc::clone(&gateway_slices);
+        let io_refills = Arc::clone(&pending_refills);
+        let io_unflushed = Arc::clone(&unflushed_messages);
         let io_task = tokio::spawn(async move {
             let (mut ws_sink, mut ws_stream) = ws.split();
             loop {
@@ -899,6 +1133,9 @@ impl RemoteNodeClient {
                             break;
                         };
                         if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                            if let NodeToControlFrame::WorkerMessage(msg) = frame {
+                                io_unflushed.lock().push_back(*msg);
+                            }
                             break;
                         }
                     }
@@ -935,7 +1172,17 @@ impl RemoteNodeClient {
                                             break;
                                         }
                                     }
+                                    ControlToNodeFrame::SliceRefillResult {
+                                        request_id,
+                                        outcome,
+                                        ..
+                                    } => {
+                                        if let Some(tx) = io_refills.lock().remove(&request_id) {
+                                            let _ = tx.send(outcome);
+                                        }
+                                    }
                                     ControlToNodeFrame::Revoked { .. } => {
+                                        io_revoked.store(true, Ordering::Release);
                                         break;
                                     }
                                 }
@@ -950,6 +1197,17 @@ impl RemoteNodeClient {
                 }
             }
             io_alive.store(false, Ordering::Release);
+            outbound_rx.close();
+            {
+                let mut buf = io_unflushed.lock();
+                while let Ok(frame) = outbound_rx.try_recv() {
+                    if let NodeToControlFrame::WorkerMessage(msg) = frame {
+                        buf.push_back(*msg);
+                    }
+                }
+            }
+            io_refills.lock().clear();
+            io_closed.notify_waiters();
         });
 
         // Background lease-renewal loop ticking every `renew_interval_ms`.
@@ -989,10 +1247,77 @@ impl RemoteNodeClient {
             dispatch_rx: tokio::sync::Mutex::new(dispatch_rx),
             control_rx: tokio::sync::Mutex::new(control_rx),
             gateway_slices,
+            pending_refills,
+            unflushed_messages,
             lease_deadline_rx,
             alive,
+            revoked,
+            closed_notify,
             io_task: Mutex::new(Some(io_task)),
             renew_task: Mutex::new(Some(renew_task)),
+        })
+    }
+
+    /// Whether `kata-control` explicitly terminated this session with `Revoked`.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    /// Notification triggered as soon as the underlying WebSocket I/O task exits.
+    #[must_use]
+    pub fn closed_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.closed_notify)
+    }
+
+    /// Drain any [`WorkerMessage`]s that were queued or mid-write when the
+    /// WebSocket disconnected so `ResumableNodeTransport` can replay them FIFO
+    /// upon a successful `Resume`.
+    #[must_use]
+    pub fn take_unflushed_messages(&self) -> Vec<WorkerMessage> {
+        self.unflushed_messages.lock().drain(..).collect()
+    }
+
+    /// Request an incremental spend refill for `slice_id` / `attempt_id` over
+    /// this live WebSocket session (ADR 0003 §5).
+    pub async fn request_slice_refill(
+        &self,
+        slice_id: String,
+        attempt_id: String,
+        requested_tokens: Option<u64>,
+        requested_cost_micros: Option<u64>,
+    ) -> Result<SliceRefillOutcome, SessionError> {
+        if !self.is_alive() {
+            return Err(SessionError::Transport(
+                "remote node session is closed".to_owned(),
+            ));
+        }
+        let mut req_nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut req_nonce);
+        let request_id = hex::encode(req_nonce);
+        let (tx, rx) = oneshot::channel();
+        self.pending_refills.lock().insert(request_id.clone(), tx);
+        if self
+            .outbound_tx
+            .send(NodeToControlFrame::SliceRefillRequest {
+                request_id: request_id.clone(),
+                slice_id,
+                attempt_id,
+                requested_tokens,
+                requested_cost_micros,
+            })
+            .await
+            .is_err()
+        {
+            self.pending_refills.lock().remove(&request_id);
+            return Err(SessionError::Transport(
+                "remote node outbound channel closed".to_owned(),
+            ));
+        }
+        rx.await.map_err(|_| {
+            SessionError::Transport(
+                "remote node session closed before SliceRefillResult arrived".to_owned(),
+            )
         })
     }
 

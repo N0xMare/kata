@@ -45,9 +45,10 @@ pub use kata_types::identity_dir;
 pub use protocol::{
     ControlRefusalCode, ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode,
     NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeIsolationClass,
-    NodeToControlFrame, SettledAttempt,
+    NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
 };
 pub use ws_transport::{
-    ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, NodeSessionClientConfig,
-    RemoteNodeClient, RemoteNodeSessionServer, RemoteNodeTransport, effective_session_slots,
+    ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, GatewaySliceRefiller,
+    NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient, RemoteNodeSessionServer,
+    RemoteNodeTransport, SessionAuthorityHook, effective_session_slots,
 };

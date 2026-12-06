@@ -209,6 +209,9 @@ impl WorkflowRunner {
         rendered: &RenderedCommand,
         approval_bypass_reason: Option<String>,
     ) -> KataResult<()> {
+        // ADR 0003 §4 / M0 F5 (`Restore.tla`): hold new capsule authorizations
+        // until the post-restore dispatch window `W` has elapsed.
+        self.dispatcher.await_restore_dispatch_hold().await;
         let stage_name = stage_label;
         let directive = directive.ok_or_else(|| {
             refused(&format!(

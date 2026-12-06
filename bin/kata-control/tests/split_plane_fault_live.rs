@@ -249,6 +249,33 @@ fn spawn_control(
     effects_sock: &Path,
     cp_token: &str,
 ) -> (ChildGuard, String, String, String) {
+    spawn_control_custom(
+        control_bin,
+        cfg_path,
+        effects_sock,
+        cp_token,
+        "127.0.0.1:0",
+        "127.0.0.1:0",
+        3_000,
+        750,
+        500,
+        500,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_control_custom(
+    control_bin: &Path,
+    cfg_path: &Path,
+    effects_sock: &Path,
+    cp_token: &str,
+    cp_listen: &str,
+    ws_listen: &str,
+    lease_ttl_ms: u64,
+    renew_interval_ms: u64,
+    kill_bound_ms: u64,
+    settlement_slack_ms: u64,
+) -> (ChildGuard, String, String, String) {
     let mut child = Command::new(control_bin)
         .args([
             "serve",
@@ -257,11 +284,19 @@ fn spawn_control(
             "--effects-socket",
             effects_sock.to_str().unwrap(),
             "--content-plane-listen",
-            "127.0.0.1:0",
+            cp_listen,
             "--content-plane-token",
             cp_token,
             "--node-session-listen",
-            "127.0.0.1:0",
+            ws_listen,
+            "--node-lease-ttl-ms",
+            &lease_ttl_ms.to_string(),
+            "--node-renew-interval-ms",
+            &renew_interval_ms.to_string(),
+            "--node-kill-bound-ms",
+            &kill_bound_ms.to_string(),
+            "--node-settlement-slack-ms",
+            &settlement_slack_ms.to_string(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -808,8 +843,17 @@ workflow("ctrl-kill-test", description = "Control SIGKILL recovery test", root =
         spawn_control(&control_bin, &cfg_path, &effects_sock, cp_token);
     let api_url2 = format!("http://{api_addr2}");
 
-    // Read directly from operational.db via a second read-only handle: the interrupted
-    // execution must settle cleanly (`failed`) with exactly 1 attempt (never double-dispatched).
+    // ADR 0003 §4 / `LeaseOrder.tla::NoCapsuleAfterSettlement`: immediately on
+    // boot (before hold window W = 4.003 s elapses), the remote attempt must
+    // NOT have been prematurely settled at boot.
+    assert_ne!(
+        read_execution_status_from_sqlite(&control_data, &exec_id).as_deref(),
+        Some("failed"),
+        "control plane must observe boot restart hold W before settling remote attempt"
+    );
+
+    // Once W elapses without a Resume, the interrupted execution settles cleanly (`failed`)
+    // with exactly 1 attempt (never double-dispatched).
     let settle_deadline = Instant::now() + Duration::from_secs(15);
     let mut recovered_status = String::new();
     while Instant::now() < settle_deadline {
@@ -867,6 +911,282 @@ workflow("after-ctrl-restart", description = "Post control restart run", root = 
         run2.status.success(),
         "run after control restart failed: {}",
         String::from_utf8_lossy(&run2.stderr)
+    );
+}
+
+/// ADR 0003 §4 live rootless-OCI `Resume` proof:
+/// 1. Start `kata-control` + `kata-worker connect` with a 15 s lease TTL `L`.
+/// 2. Launch a real rootless-OCI stage sleeping 5 s before outputting JSON.
+/// 3. Once the guest process is live in `/proc`, `SIGKILL` `kata-control` while
+///    leaving `kata-worker` and the OCI container untouched!
+/// 4. Immediately restart `kata-control` on the same `data_dir` and ports.
+/// 5. Prove `kata-worker` reconnects via `HelloMode::Resume` across the bumped
+///    `control_incarnation == 2`, keeps the live OCI container running
+///    uninterrupted, and finishes `completed` with `attempt_count == 1`.
+#[test]
+#[ignore = "live rootless-OCI split-plane fault proof"]
+fn control_sigkill_under_lease_ttl_resumes_live_oci_container_to_completion() {
+    assert!(Path::new(BUSYBOX).is_dir() && Path::new(GETENT).is_dir());
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_bin = sibling_bin("kata-worker");
+    let control_bin = sibling_bin("kata-control");
+    let effects_bin = sibling_bin("kata-effects");
+    let cli_bin = sibling_bin("kata");
+    let (provider_env, _unseal) = provision_youki_provider(root.path(), &worker_bin);
+
+    let repo = root.path().join("repo");
+    init_fixture_repo(&repo);
+    let control_data = root.path().join("control-data");
+    let node_state = root.path().join("node-state");
+    std::fs::create_dir_all(&control_data).unwrap();
+    std::fs::create_dir_all(&node_state).unwrap();
+    let cfg_path = root.path().join("kata.toml");
+    write_control_config(&cfg_path, &control_data);
+
+    let control_identity = kata_types::identity_dir::default_sibling_identity_dir(&control_data);
+    let node_identity = kata_types::identity_dir::default_sibling_identity_dir(&node_state);
+    let ctrl_pub = String::from_utf8(
+        Command::new(&control_bin)
+            .args(["keygen", "--out-dir", control_identity.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let node_pub = String::from_utf8(
+        Command::new(&worker_bin)
+            .args(["keygen", "--out-dir", node_identity.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let token_path = root.path().join("join-token.json");
+    assert!(
+        Command::new(&control_bin)
+            .args([
+                "node",
+                "token-create",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--name",
+                "resume-live-node",
+                "--slots",
+                "2",
+                "--out",
+                token_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(&control_bin)
+            .args([
+                "node",
+                "admit",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--token-file",
+                token_path.to_str().unwrap(),
+                "--pubkey",
+                &node_pub,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let effects_sock = root.path().join("effects.sock");
+    let mut effects_child = Command::new(&effects_bin)
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--socket",
+            effects_sock.to_str().unwrap(),
+            "--control-pubkey",
+            &ctrl_pub,
+            "--commit-name",
+            "Resume Live Bot",
+            "--commit-email",
+            "resume-live@example.invalid",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_stderr_markers(
+        &mut effects_child,
+        "kata-effects",
+        &["KATA_EFFECTS_LISTENING="],
+    );
+    let _effects = ChildGuard::new(effects_child);
+
+    let cp_token = "resume-live-cp-token";
+    let (mut control1, cp_addr, ws_addr, api_addr) = spawn_control_custom(
+        &control_bin,
+        &cfg_path,
+        &effects_sock,
+        cp_token,
+        "127.0.0.1:0",
+        "127.0.0.1:0",
+        15_000,
+        2_000,
+        1_000,
+        1_000,
+    );
+    let api_url = format!("http://{api_addr}");
+    let _worker = spawn_worker(
+        &worker_bin,
+        &ws_addr,
+        &ctrl_pub,
+        &node_state,
+        &cp_addr,
+        cp_token,
+        &provider_env,
+    );
+
+    let marker = format!("kata_resume_live_marker_{}", std::process::id());
+    let pack = root.path().join("resume_live.star");
+    std::fs::write(
+        &pack,
+        format!(
+            r#"
+ro = sandbox_profile(workspace = "ro", net = "offline")
+work = stage(
+    id = "work",
+    agent = "shell",
+    sandbox = ro,
+    run = """
+sh -c 'sleep 5' -- {marker}
+printf '{{"survived":true}}\n'
+""",
+    outputs = {{ "survived": "boolean" }},
+)
+workflow("resume-live-test", description = "Live OCI Resume across control SIGKILL", root = [work])
+"#
+        ),
+    )
+    .unwrap();
+
+    let sub = Command::new(&cli_bin)
+        .args([
+            "--api-url",
+            &api_url,
+            "--format",
+            "json",
+            "run",
+            pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sub.status.success(),
+        "submit resume_live failed: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let sub_json: serde_json::Value = serde_json::from_slice(&sub.stdout).unwrap();
+    let exec_id = sub_json["execution_id"]
+        .as_str()
+        .or_else(|| sub_json["id"].as_str())
+        .unwrap()
+        .to_owned();
+
+    // Wait for the live rootless OCI container to start executing.
+    let start_deadline = Instant::now() + Duration::from_secs(15);
+    while !proc_contains_marker(&marker) {
+        assert!(
+            Instant::now() < start_deadline,
+            "OCI guest process `{marker}` never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // SIGKILL `kata-control` while leaving `kata-worker` and the live OCI container running!
+    control1.sigkill_and_wait();
+
+    // Immediately restart `kata-control` on the EXACT same `data_dir`, `ws_addr`, and `cp_addr`.
+    let mut control2_child = Command::new(&control_bin)
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--effects-socket",
+            effects_sock.to_str().unwrap(),
+            "--content-plane-listen",
+            &cp_addr,
+            "--content-plane-token",
+            cp_token,
+            "--node-session-listen",
+            &ws_addr,
+            "--node-lease-ttl-ms",
+            "15000",
+            "--node-renew-interval-ms",
+            "2000",
+            "--node-kill-bound-ms",
+            "1000",
+            "--node-settlement-slack-ms",
+            "1000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn restarted kata-control");
+    wait_stderr_markers(
+        &mut control2_child,
+        "restarted kata-control",
+        &[
+            "KATA_NODE_SESSION_LISTENING=",
+            "KATA_CONTROL_LISTENING=",
+            "KATA_NODE_RESUMED=",
+        ],
+    );
+    let _control2 = ChildGuard::new(control2_child);
+
+    // Wait for the resumed OCI container to finish and verify via a second read-only
+    // SQLite handle on `operational.db`: status == "completed", attempt_count == 1,
+    // and control_plane_meta.control_incarnation == 2!
+    let done_deadline = Instant::now() + Duration::from_secs(25);
+    let mut final_status = String::new();
+    while Instant::now() < done_deadline {
+        if let Some(st) = read_execution_status_from_sqlite(&control_data, &exec_id) {
+            final_status = st;
+            if final_status == "completed" || final_status == "failed" {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        final_status, "completed",
+        "live OCI container MUST survive control SIGKILL via Resume and complete cleanly (exec {exec_id})"
+    );
+    assert_eq!(
+        read_attempt_count_from_sqlite(&control_data, &exec_id),
+        1,
+        "resumed stage must complete in the SAME single attempt (zero double execution)"
+    );
+    let ro = Connection::open_with_flags(
+        control_data.join("operational.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let inc: i64 = ro
+        .query_row(
+            "SELECT control_incarnation FROM control_plane_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        inc, 2,
+        "normal restart must advance durable control_incarnation to 2"
     );
 }
 

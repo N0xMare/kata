@@ -43,6 +43,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use kata_crypto::SigningKey;
@@ -60,8 +61,9 @@ use parking_lot::Mutex;
 pub struct RemoteGatewayContext {
     /// Node's own Ed25519 signing key.
     pub node_signing_key: SigningKey,
-    /// Committed session incarnation from `ControlWelcome`.
-    pub node_incarnation: u64,
+    /// Committed session incarnation from `ControlWelcome` (updated atomically
+    /// if the node falls back from `LeaseLapsed` to a fresh `Hello`).
+    pub node_incarnation: Arc<AtomicU64>,
     /// Per-attempt slice grants delivered by `kata-control` ahead of `Dispatch`.
     pub slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
 }
@@ -149,7 +151,7 @@ impl AgentCredentialSource {
                 base_url: grant.gateway_url,
                 slice_id: grant.slice_id,
                 attempt_id: grant.attempt_id,
-                node_incarnation: ctx.node_incarnation,
+                node_incarnation: ctx.node_incarnation.load(Ordering::Acquire),
                 login_mode,
                 node_signing_key: ctx.node_signing_key.clone(),
             });
