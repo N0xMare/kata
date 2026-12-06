@@ -225,7 +225,7 @@ fn plan() -> OciBundlePlan {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -465,7 +465,7 @@ fn spec_for_reads_the_processs_own_uid_and_gid() {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
     )
     .expect("the fixture plans");
 
@@ -479,7 +479,7 @@ fn spec_for_reads_the_processs_own_uid_and_gid() {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         uid,
         gid,
     )
@@ -514,7 +514,7 @@ fn spec_for_reads_the_processs_own_uid_and_gid() {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         4242,
         4243,
     )
@@ -571,7 +571,7 @@ fn refusal(
         mounts,
         &containment(),
         network,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -947,20 +947,16 @@ fn the_golden_places_the_container_under_the_kata_owned_parent() {
     );
 }
 
-/// The fixture hook inputs — the worker-resolved halves an `Egress` capsule's
-/// plan renders `hooks.createContainer` from.
+/// The fixture `kata-oci-hook` pin — required by EVERY capsule (`Offline` gets
+/// `LoopbackOnly` / `[loopback-up]`; `Egress` gets `LoopbackAndEgress` /
+/// `[loopback-up, hand-listener]`).
 ///
 /// FIXED strings, for [`GOLDEN_UID`]'s reason: the real values are the provider
-/// entry's own paths and the hook binary's sha256, all host facts. What this test
-/// pins is the RENDER — two `createContainer` entries in a fixed order, argv laid
-/// out `program subcommand --flag value` — not this host's store.
-fn hook_inputs() -> kata_worker::oci_bundle::EgressHookInputs {
-    kata_worker::oci_bundle::EgressHookInputs {
-        program: kata_provider_protocol::PinnedRuntime {
-            store_path: "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook".to_owned(),
-            sha256: "00000000000000000000000000000000000000000000000000000000000000ee".to_owned(),
-        },
-        ip: PathBuf::from("/nix/store/egress0000000000000000000000000-iproute2/bin/ip"),
+/// entry's own path and sha256.
+fn hook_pin() -> kata_provider_protocol::PinnedRuntime {
+    kata_provider_protocol::PinnedRuntime {
+        store_path: "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook".to_owned(),
+        sha256: "00000000000000000000000000000000000000000000000000000000000000ee".to_owned(),
     }
 }
 
@@ -990,24 +986,26 @@ fn egress_capsule() -> Capsule {
 }
 
 /// **An `Egress` capsule's bundle is the Offline bundle plus
-/// EXACTLY three differences — the eight plumbing env entries, the `hooks` object, and
-/// the plan's `egress_hook` pin — and no other byte moves.**
+/// EXACTLY three differences — the eight plumbing env entries, the second
+/// `hand-listener` hook entry, and `OciHookMode::LoopbackAndEgress` — and no
+/// other byte moves.**
 ///
 /// # Would red if
 ///
 /// `BundleMounts::with_egress` grew a mount, a namespace, a capability or a
-/// capability-adjacent field; if the eight env entries or the two hook entries were
-/// rendered in a non-deterministic order; if the hook argv stopped leading with
-/// the pinned program path; or if the no-egress plan stopped being byte-identical
-/// to the committed golden — which is the half that keeps this arm from silently
-/// changing every capsule's container.
-///
-/// A `unix:` proxy socket spelling is absent on purpose and cannot be
-/// produced: see `kata_worker::egress_proxy`'s module doc for the measurement (undici
-/// refuses it, reqwest IGNORES it and goes direct).
+/// capability-adjacent field; if Offline stopped carrying `LoopbackOnly` +
+/// argless `loopback-up`; if the eight env entries or the two hook entries were
+/// rendered in a non-deterministic order; or if the Offline plan stopped being
+/// byte-identical to the committed golden.
 #[test]
 fn egress_plumbing_adds_exactly_eight_env_entries() {
-    let without = plan().config_json;
+    let offline_plan = plan();
+    assert_eq!(
+        offline_plan.hooks.mode,
+        kata_provider_protocol::OciHookMode::LoopbackOnly,
+        "an Offline plan authorizes LoopbackOnly"
+    );
+    let without = offline_plan.config_json.clone();
     let plumbing = EgressPlumbing::loopback("/attempt/egress/proxy.sock".into(), 18080)
         .expect("an absolute socket path and a non-zero port");
     let planned = spec_for_as(
@@ -1016,36 +1014,51 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
         &mounts().with_egress(plumbing),
         &containment(),
         NetPolicy::Offline,
-        Some(&hook_inputs()),
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
     .expect("the egress fixture plans");
     let with = planned.config_json.clone();
 
-    // THE PLAN'S OWN PIN — the second half of the `hooks` claim, verified by the
-    // provider against the config's bytes before the runtime may exec it.
-    let pin = planned
-        .egress_hook
-        .as_ref()
-        .expect("an Egress plan carries the hook's byte pin");
+    // THE PLAN'S OWN HOOK PLAN — the second half of the `hooks` claim, verified
+    // by the provider against the config's bytes before the runtime may exec it.
+    assert_eq!(
+        planned.hooks.mode,
+        kata_provider_protocol::OciHookMode::LoopbackAndEgress,
+        "an Egress plan authorizes LoopbackAndEgress"
+    );
+    let pin = &planned.hooks.program;
     assert_eq!(
         pin.store_path, "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook",
         "the plan pins the hook binary by its provider-entry path"
     );
     assert!(
-        planned
-            .egress_hook
-            .as_ref()
-            .expect("pin")
-            .sha256
-            .ends_with("ee"),
+        pin.sha256.ends_with("ee"),
         "the pin carries the sha256 the provider re-derives: {pin:?}"
     );
 
     let mut bare: serde_json::Value =
         serde_json::from_str(&without).expect("the no-egress plan is JSON");
     let full: serde_json::Value = serde_json::from_str(&with).expect("the egress plan is JSON");
+
+    // Offline carries ONLY `[loopback-up]` (no `hand-listener`, no `--ip`).
+    let offline_hooks = bare["hooks"]["createContainer"]
+        .as_array()
+        .expect("an Offline plan renders hooks.createContainer");
+    assert_eq!(
+        offline_hooks.len(),
+        1,
+        "Offline renders ONLY loopback-up: {offline_hooks:?}"
+    );
+    assert_eq!(
+        offline_hooks[0]["args"],
+        serde_json::json!([
+            "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook",
+            "loopback-up",
+        ]),
+        "Offline loopback-up takes no arguments"
+    );
 
     let bare_env = bare["process"]["env"]
         .as_array()
@@ -1080,9 +1093,7 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
     );
 
     // THE HOOKS — two `createContainer` entries, `loopback-up` then
-    // `hand-listener`, each leading with the pinned program path. Asserted
-    // field-by-field rather than by golden because the pin's sha256 is a fixture
-    // string and the value under review is the SHAPE.
+    // `hand-listener`, each leading with the pinned program path.
     let hooks = full["hooks"]["createContainer"]
         .as_array()
         .expect("an Egress plan renders hooks.createContainer");
@@ -1104,10 +1115,8 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
         vec![
             "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook",
             "loopback-up",
-            "--ip",
-            "/nix/store/egress0000000000000000000000000-iproute2/bin/ip",
         ],
-        "loopback-up runs first and execs the provider's `ip` by absolute path"
+        "loopback-up runs first via pure-Rust NETLINK_ROUTE with no arguments"
     );
     assert_eq!(
         args_of(1),
@@ -1121,6 +1130,10 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
         ],
         "hand-listener binds the guest's proxy port and names the handoff socket"
     );
+    assert_eq!(
+        hooks[0], offline_hooks[0],
+        "loopback-up entry is byte-identical across Offline and Egress"
+    );
     for entry in hooks {
         assert_eq!(
             entry["path"].as_str().expect("hook path is a string"),
@@ -1133,7 +1146,7 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
         );
     }
     // No OTHER hook phase: `createRuntime` etc. are phases kata never emits and
-    // `verify_egress_hooks` refuses — the render must not produce what its own
+    // `verify_container_hooks` refuses — the render must not produce what its own
     // checker declines.
     let phases = full["hooks"]
         .as_object()
@@ -1147,16 +1160,16 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
         "no other hook phase renders"
     );
 
-    // EVERYTHING ELSE, compared as a whole: replace `process.env` and `hooks` and
-    // the two documents must be identical. A mount, a namespace or a capability
-    // added by the egress arm is red here without this test having to enumerate
-    // the fields.
+    // EVERYTHING ELSE, compared as a whole: replace `process.env` and append
+    // `hooks.createContainer[1]` and the two documents must be identical.
     bare["process"]["env"] = serde_json::Value::Array(full_env);
-    bare["hooks"] = full["hooks"].clone();
+    bare["hooks"]["createContainer"]
+        .as_array_mut()
+        .unwrap()
+        .push(hooks[1].clone());
     assert_eq!(
         bare, full,
-        "egress is two environment entries and the hooks object. Anything else in the bundle \
-         would be a containment change wearing an environment change's review"
+        "egress differs from Offline ONLY in process.env and hooks.createContainer[1]"
     );
     assert!(
         !with.contains("unix:"),
@@ -1165,67 +1178,85 @@ fn egress_plumbing_adds_exactly_eight_env_entries() {
     );
 }
 
-/// **The three-way agreement `spec_for` refuses to break.** The declared
-/// posture, the plumbing env and the hook inputs are halves of ONE claim; a plan
-/// carrying only some of them describes a posture nobody declared.
-///
-/// # Would red if
-///
-/// The `(declared_network, mounts.egress(), egress)` match in `spec_for_as`
-/// admitted any partial combination.
+/// **The two-way egress agreement and hook-pin validation `spec_for` refuses to
+/// break.** The declared posture and the plumbing env arrive together or not at
+/// all, and an invalid `kata-oci-hook` pin (relative path, `..`, bad sha256) is
+/// refused for every capsule.
 #[test]
 fn the_egress_halves_arrive_together_or_not_at_all() {
     let env = environment();
     let plumbing =
         EgressPlumbing::loopback("/attempt/egress/proxy.sock".into(), 18080).expect("well formed");
-    let inputs = hook_inputs();
+    let hook = hook_pin();
 
-    // Offline + anything egress: refused — the declaration is the authority.
-    for (mounts, inputs_opt) in [
-        (mounts().with_egress(plumbing.clone()), None),
-        (mounts(), Some(&inputs)),
-        (mounts().with_egress(plumbing.clone()), Some(&inputs)),
-    ] {
-        let message = spec_for_as(
-            &capsule(),
-            &env,
-            &mounts,
-            &containment(),
-            NetPolicy::Offline,
-            inputs_opt,
-            GOLDEN_UID,
-            GOLDEN_GID,
-        )
-        .expect_err("an Offline capsule arriving with egress machinery is refused")
-        .to_string();
-        assert!(
-            message.contains("declares `network: offline` but arrives with egress machinery"),
-            "{message}"
-        );
-    }
+    // Offline + egress plumbing: refused — the declaration is the authority.
+    let message = spec_for_as(
+        &capsule(),
+        &env,
+        &mounts().with_egress(plumbing),
+        &containment(),
+        NetPolicy::Offline,
+        &hook,
+        GOLDEN_UID,
+        GOLDEN_GID,
+    )
+    .expect_err("an Offline capsule arriving with egress plumbing is refused")
+    .to_string();
+    assert!(
+        message.contains("declares `network: offline` but arrives with egress plumbing"),
+        "{message}"
+    );
 
-    // Egress + only some of its mechanism: refused — a plan naming part of the
-    // arm would describe a posture nobody declared.
-    for (mounts, inputs_opt) in [
-        (mounts().with_egress(plumbing.clone()), None),
-        (mounts(), Some(&inputs)),
-        (mounts(), None),
+    // Egress without plumbing: refused.
+    let message = spec_for_as(
+        &egress_capsule(),
+        &env,
+        &mounts(),
+        &containment(),
+        NetPolicy::Offline,
+        &hook,
+        GOLDEN_UID,
+        GOLDEN_GID,
+    )
+    .expect_err("an Egress capsule arriving without plumbing is refused")
+    .to_string();
+    assert!(
+        message.contains("arrives without egress plumbing"),
+        "{message}"
+    );
+
+    // Invalid hook pins (relative path, `..`, non-hex or short sha256) are refused.
+    for bad in [
+        kata_provider_protocol::PinnedRuntime {
+            store_path: "relative/kata-oci-hook".to_owned(),
+            sha256: hook.sha256.clone(),
+        },
+        kata_provider_protocol::PinnedRuntime {
+            store_path: "/var/lib/../kata-oci-hook".to_owned(),
+            sha256: hook.sha256.clone(),
+        },
+        kata_provider_protocol::PinnedRuntime {
+            store_path: hook.store_path.clone(),
+            sha256: "not-hex".to_owned(),
+        },
+        kata_provider_protocol::PinnedRuntime {
+            store_path: hook.store_path.clone(),
+            sha256: "A".repeat(64),
+        },
     ] {
-        let message = spec_for_as(
-            &egress_capsule(),
-            &env,
-            &mounts,
-            &containment(),
-            NetPolicy::Offline,
-            inputs_opt,
-            GOLDEN_UID,
-            GOLDEN_GID,
-        )
-        .expect_err("an Egress capsule arriving short of its mechanism is refused")
-        .to_string();
         assert!(
-            message.contains("arrives short of its mechanism"),
-            "{message}"
+            spec_for_as(
+                &capsule(),
+                &env,
+                &mounts(),
+                &containment(),
+                NetPolicy::Offline,
+                &bad,
+                GOLDEN_UID,
+                GOLDEN_GID,
+            )
+            .is_err(),
+            "bad hook pin must be refused: {bad:?}"
         );
     }
 }
@@ -1289,7 +1320,7 @@ fn the_rendered_process_env_repeats_no_name() {
         &mounts,
         &containment(),
         NetPolicy::Offline,
-        Some(&hook_inputs()),
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -1341,7 +1372,7 @@ fn the_scratch_access_tag_is_works_alone() {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -1381,7 +1412,7 @@ fn the_scratch_access_tag_is_works_alone() {
         &mounts(),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -1455,7 +1486,7 @@ fn plan_toolhost(
         mounts,
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )
@@ -1725,7 +1756,7 @@ fn a_regular_file_closure_entry_renders_a_plain_bind_over_a_file_mountpoint() {
         &mounts().with_closure_files(drv_files()),
         &containment(),
         NetPolicy::Offline,
-        None,
+        &hook_pin(),
         GOLDEN_UID,
         GOLDEN_GID,
     )

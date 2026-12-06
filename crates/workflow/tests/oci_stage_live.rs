@@ -497,31 +497,10 @@ fn assemble_from(
     capsule
 }
 
-/// Provision the freshly built `kata-provider-youki` into a by-hash provider store
-/// this rig owns, exactly as an operator provisions the youki provider.
+/// Provision the freshly built `kata-provider-youki` and `kata-oci-hook` into a
+/// by-hash provider store this rig owns, exactly as an operator provisions the
+/// youki provider.
 fn install_provider(root: &Path) -> OciProviderInstallation {
-    let binary = workspace_bin("kata-provider-youki");
-    let source = root.join("provider-src");
-    std::fs::create_dir_all(&source).expect("the provider source directory");
-    let destination = source.join(format!("kata-provider-{OCI_PROVIDER_NAME}"));
-    std::fs::copy(&binary, &destination).expect("the provider bytes copy");
-    let store_root = root.join("provider-store");
-    let store = kata_worker::ProviderStore::new(&store_root);
-    let provisioned = store
-        .provision(OCI_PROVIDER_NAME, &source)
-        .expect("the provider provisions into a by-hash store");
-    let address = ExternalProviderAddress::parse(&provisioned.address.to_string())
-        .expect("a minted address parses");
-    OciProviderInstallation::new(store_root, address)
-}
-
-/// [`install_provider`], plus the two members an `Egress` capsule's provider
-/// entry must carry — `kata-oci-hook` (the `loopback-up` / `hand-listener`
-/// hooks) and `ip` (the host's iproute2 the loopback hook execs). An entry
-/// provisioned without them refuses `provider_unresolved` before the container
-/// starts — the egress live cell provisions all three, mirroring
-/// `crates/worker/tests/egress_oci_live.rs`'s install.
-fn install_egress_provider(root: &Path) -> OciProviderInstallation {
     let provider = workspace_bin("kata-provider-youki");
     let hook = workspace_bin("kata-oci-hook");
     let source = root.join("provider-src");
@@ -532,7 +511,6 @@ fn install_egress_provider(root: &Path) -> OciProviderInstallation {
     )
     .expect("the provider bytes copy");
     std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
-    std::fs::copy(host_ip(), source.join("ip")).expect("the iproute2 member copies");
     let store_root = root.join("provider-store");
     let store = kata_worker::ProviderStore::new(&store_root);
     let provisioned = store
@@ -541,20 +519,6 @@ fn install_egress_provider(root: &Path) -> OciProviderInstallation {
     let address = ExternalProviderAddress::parse(&provisioned.address.to_string())
         .expect("a minted address parses");
     OciProviderInstallation::new(store_root, address)
-}
-
-/// The host's `ip` — the `loopback-up` hook execs it by absolute path on the
-/// HOST rootfs (a createContainer hook sees the host's mounts inside the
-/// guest's netns), so a real iproute2 binary is the member the provider entry
-/// carries. Same lookup `egress_oci_live.rs` performs.
-fn host_ip() -> PathBuf {
-    for candidate in ["/usr/bin/ip", "/usr/sbin/ip", "/bin/ip", "/sbin/ip"] {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return path.to_path_buf();
-        }
-    }
-    panic!("no iproute2 `ip` on this host — the `loopback-up` hook execs it by absolute path")
 }
 
 /// How many upstream dials the egress seam performed — a DELTA never an
@@ -2938,9 +2902,9 @@ async fn a_host_net_egress_body() {
     frame.lease_epoch = authorized.lease_epoch;
     frame.placed_on = SmolStr::new(CAPSULE_WORKER);
 
-    // The WORKER's side — the egress provider (hook + ip members), the dial
-    // seam, the production resolvers.
-    let installation = install_egress_provider(planes.dir.path());
+    // The WORKER's side — the provider (`kata-provider-youki` + `kata-oci-hook`),
+    // the dial seam, the production resolvers.
+    let installation = install_provider(planes.dir.path());
     let worker_state = planes.dir.path().join("worker-state");
     let driver = OciStageDriver::new(
         OciRoute::new(certification.clone()),

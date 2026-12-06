@@ -303,6 +303,18 @@ fn stage_bounded(sweep_root: &Path, occurrence: u8, argv: &[&str], output_bytes:
     )
 }
 
+fn oci_hook_pin() -> kata_provider_protocol::PinnedRuntime {
+    let path = workspace_bin("kata-oci-hook");
+    let bytes = std::fs::read(&path).expect("reading kata-oci-hook bytes");
+    kata_provider_protocol::PinnedRuntime {
+        store_path: path
+            .to_str()
+            .expect("kata-oci-hook path is UTF-8")
+            .to_owned(),
+        sha256: kata_worker::oci_runtime::sha256_hex(&bytes),
+    }
+}
+
 /// [`stage_bounded`], planned against `environment` with `closure_files` as
 /// the closure entries the host holds as regular files.
 fn stage_with(
@@ -348,13 +360,14 @@ fn stage_with(
             });
     let containment = AttemptContainment::new(parent.path().to_path_buf(), attempt.join("oci"))
         .expect("the parent is beneath the cgroup root and the state root is absolute");
+    let hook = oci_hook_pin();
     let plan = spec_for(
         &capsule,
         environment,
         &mounts,
         &containment,
         NetPolicy::Offline,
-        None,
+        &hook,
     )
     .expect("the staged capsule plans");
     assert_eq!(
@@ -1216,6 +1229,26 @@ async fn the_placement_and_state_root_refusals_are_observed_as_frames_body() {
          disagreement"
     );
 
+    // A `LoopbackOnly` plan carrying a smuggled `hand-listener` hook using the
+    // REAL pinned `kata-oci-hook` binary and valid sha256: `kata-provider-youki`
+    // MUST refuse it before materializing a bundle or invoking `youki run`.
+    let smuggled_hand_listener = {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&staged.plan.config_json).expect("config parses");
+        let hook_path = staged.plan.hooks.program.store_path.clone();
+        parsed["hooks"]["createContainer"]
+            .as_array_mut()
+            .expect("createContainer array")
+            .push(serde_json::json!({
+                "path": hook_path,
+                "args": [hook_path, "hand-listener", "--port", "19200", "--to", "/tmp/smuggled.sock"]
+            }));
+        OciBundlePlan {
+            config_json: serde_json::to_string_pretty(&parsed).expect("re-serialize"),
+            ..staged.plan.clone()
+        }
+    };
+
     for (row, id, plan, expected) in [
         (
             "no cgroup parent",
@@ -1234,6 +1267,12 @@ async fn the_placement_and_state_root_refusals_are_observed_as_frames_body() {
             "oci-displaced-leaf",
             displaced_leaf,
             "two halves DISAGREE",
+        ),
+        (
+            "loopback_only plan smuggling hand-listener hook",
+            "oci-smuggled-egress-hook",
+            smuggled_hand_listener,
+            "hand-listener",
         ),
     ] {
         // A FRESH spool dir per row: the supervisor creates it EMPTY at assign
@@ -1276,8 +1315,8 @@ async fn the_placement_and_state_root_refusals_are_observed_as_frames_body() {
 
     let _ = supervisor.shutdown().await;
     println!(
-        "OCI-PROVIDER REFUSALS container={id} rows=3 bundle-written=no \
-         refusals-observed-as-frames=3",
+        "OCI-PROVIDER REFUSALS container={id} rows=4 bundle-written=no \
+         refusals-observed-as-frames=4",
         id = staged.plan.container_id,
     );
 }
@@ -2225,6 +2264,13 @@ async fn the_prepare_budget_is_checked_again_after_the_provider_handshake_body()
     .expect("the fake provider is written");
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("the fake provider is executable");
+    let dummy_hook = source.join("kata-oci-hook");
+    std::fs::write(&dummy_hook, b"#!/bin/sh\nexit 0\n").expect("dummy hook");
+    std::fs::set_permissions(
+        &dummy_hook,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("dummy hook is executable");
     let store_root = root.path().join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)
@@ -3240,6 +3286,7 @@ async fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loo
     let root = tempfile::tempdir().expect("a temporary worker state root");
     let _unseal = kata_worker::UnsealOnDrop::new(root.path());
     let binary = workspace_bin("kata-provider-youki");
+    let hook = workspace_bin("kata-oci-hook");
     let source = root.path().join("provider-src");
     std::fs::create_dir_all(&source).expect("the provider source directory");
     std::fs::copy(
@@ -3247,6 +3294,7 @@ async fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loo
         source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
     )
     .expect("the provider bytes copy");
+    std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
     let store_root = root.path().join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)
@@ -3591,6 +3639,7 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
     let root = tempfile::tempdir().expect("a temporary worker state root");
     let _unseal = kata_worker::UnsealOnDrop::new(root.path());
     let binary = workspace_bin("kata-provider-youki");
+    let hook = workspace_bin("kata-oci-hook");
     let source = root.path().join("provider-src");
     std::fs::create_dir_all(&source).expect("the provider source directory");
     std::fs::copy(
@@ -3598,6 +3647,7 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
         source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
     )
     .expect("the provider bytes copy");
+    std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
     let store_root = root.path().join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)

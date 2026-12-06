@@ -101,7 +101,7 @@ check:
 oci-live-smoke: _workspace-bins
     #!/usr/bin/env bash
     set -uo pipefail
-    # The provider, `kata-oci-hook` beside it (an `Egress` capsule's createContainer
+    # The provider, `kata-oci-hook` beside it (every capsule's `createContainer`
     # hooks are exec'd out of the provider entry) and `kata` come from the workspace
     # bins build this recipe depends on — the one the suite's build follows, so the
     # preamble compiles nothing a tier already built.
@@ -633,7 +633,7 @@ test-crate crate:
     # `--no-tests=warn` (warning + exit 0), and ONLY on this unfiltered,
     # package-scoped recipe. The refused set is unchanged: this recipe claims "every
     # test this package has, ran", and for a package that has none —
-    # `kata-oci-hook` is a thin bin whose proofs are the live cells that run it — that
+    # e.g. thin binary crates whose proofs live in integration tests — that
     # claim is vacuously true, while nextest's default `fail` reports exit 4, which reads
     # as a test FAILURE. `dev-loop.py` derives `validate-crate` runs for a changed
     # crate's direct dependents, so a test-less dependent would otherwise fail `just
@@ -1882,6 +1882,7 @@ nightly-oci-live:
         exec scripts/installed-main-lock.sh just nightly-oci-live
     fi
     cargo build -p kata-provider-youki --bin kata-provider-youki || exit $?
+    cargo build -p kata-oci-hook --bin kata-oci-hook || exit $?
     just _nightly-oci-live-run
 
 _nightly-oci-live-run:

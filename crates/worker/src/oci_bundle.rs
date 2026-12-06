@@ -64,7 +64,7 @@ use std::path::{Path, PathBuf};
 use crate::egress_proxy::EgressPlumbing;
 use crate::oci_cgroup::AttemptContainment;
 use kata_provider_protocol::{
-    OciBundlePlan, PinnedRuntime, RootfsMountpoint, RootfsMountpointKind,
+    OciBundlePlan, OciHookMode, OciHookPlan, PinnedRuntime, RootfsMountpoint, RootfsMountpointKind,
 };
 use kata_types::{
     KataError, KataResult,
@@ -213,28 +213,6 @@ pub struct BundleMounts {
     /// then a directory; [`Self::with_closure_files`] sets it, and
     /// [`spec_for`] refuses an entry the closure does not declare.
     closure_files: BTreeSet<StorePath>,
-}
-
-/// The worker-resolved halves of an `Egress` capsule's `hooks.createContainer`
-/// render — inputs [`spec_for`] cannot invent because they are facts of the
-/// PROVISIONED provider entry, not of the capsule.
-///
-/// `program` pins the `kata-oci-hook` binary by path AND sha256 — exactly the
-/// `youki` pin's shape, for the same reason and a worse blast radius: a
-/// `createContainer` hook runs as the runtime's child inside the guest's
-/// network namespace on the host's mount namespace (measured), outside
-/// every bound the capsule's `CapEff=0` init is under. The provider re-derives
-/// the digest before the runtime may exec it (`hook_digest_mismatch`).
-/// `ip` is the provider entry's iproute2 binary that `loopback-up` execs by
-/// absolute path; it travels inside the hook's argv rather than as a second
-/// pin because the entry is hash-verified as a whole at resolve — see
-/// `crate::provider_store`.
-#[derive(Clone, Debug)]
-pub struct EgressHookInputs {
-    /// `<provider entry>/kata-oci-hook`, pinned by path and sha256.
-    pub program: PinnedRuntime,
-    /// `<provider entry>/ip`, exec'd by the `loopback-up` hook.
-    pub ip: PathBuf,
 }
 
 /// The subdirectory of an attempt root bound read-write at `/work`.
@@ -526,6 +504,10 @@ fn utf8_source<'a>(path: &'a Path, which: &str) -> KataResult<&'a str> {
 /// * the fence has an OCI form — see
 ///   [`oci_seccomp_rules`](kata_types::sandbox_seccomp::oci_seccomp_rules)'s own
 ///   refused set.
+/// * `hook` is a valid `PinnedRuntime`: `store_path` is absolute and `..`-free,
+///   and `sha256` is 64 lowercase ASCII hex characters.
+/// * the declared `CapsuleNetwork` agrees with `mounts.egress()` (`Offline` with
+///   `None` -> `LoopbackOnly`; `Egress` with `Some(_)` -> `LoopbackAndEgress`).
 /// * the pinned youki parses, and the rendered `Spec` round-trips through
 ///   `serde_json` unchanged.
 ///
@@ -549,7 +531,7 @@ pub fn spec_for(
     mounts: &BundleMounts,
     containment: &AttemptContainment,
     network: NetPolicy,
-    egress: Option<&EgressHookInputs>,
+    hook: &PinnedRuntime,
 ) -> KataResult<OciBundlePlan> {
     spec_for_as(
         capsule,
@@ -557,7 +539,7 @@ pub fn spec_for(
         mounts,
         containment,
         network,
-        egress,
+        hook,
         nix::unistd::getuid().as_raw(),
         nix::unistd::getgid().as_raw(),
     )
@@ -583,7 +565,7 @@ pub fn spec_for_as(
     mounts: &BundleMounts,
     containment: &AttemptContainment,
     network: NetPolicy,
-    egress: Option<&EgressHookInputs>,
+    hook: &PinnedRuntime,
     // `host_user` / `host_group` rather than `host_uid` / `host_gid`: clippy's
     // `similar_names` is right that a one-letter difference between two adjacent
     // `u32` parameters is a call site waiting to swap them.
@@ -616,11 +598,10 @@ pub fn spec_for_as(
         // and the NUL case), so this renderer's old `argv is empty` refusal is
         // unrepresentable and is gone rather than kept as a second door.
         process,
-        // The DECLARED network posture, planned from as of contract v8: an
-        // `Egress` declaration drives the `createContainer` hooks render and
-        // the proxy environment, and a disagreement between it, the mounts'
-        // plumbing and the `egress` inputs is refused rather than resolved in
-        // anybody's favour — the three are halves of one claim.
+        // The DECLARED network posture: `Offline` yields `LoopbackOnly` (1
+        // `loopback-up` hook, no egress env), `Egress` yields `LoopbackAndEgress`
+        // (2 hooks + 8 proxy env entries), and any disagreement with
+        // `mounts.egress()` is refused.
         network: declared_network,
         git_view,
         // The confinement view is the MATERIALIZER's input, not the renderer's:
@@ -714,31 +695,55 @@ pub fn spec_for_as(
         }
     }
 
-    // The DECLARED posture, the plumbing env and the hook inputs are the THREE
+    // Validate the pinned `kata-oci-hook` binary required for EVERY capsule
+    // (`loopback-up` on `Offline`, `loopback-up` + `hand-listener` on `Egress`).
+    let hook_path = Path::new(&hook.store_path);
+    if !hook_path.is_absolute()
+        || hook_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return refuse(format!(
+            "the pinned `kata-oci-hook` path `{}` is not an absolute `..`-free path",
+            hook.store_path
+        ));
+    }
+    if hook.sha256.len() != 64
+        || !hook
+            .sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return refuse(format!(
+            "the pinned `kata-oci-hook` sha256 `{}` is not 64 lowercase hex characters",
+            hook.sha256
+        ));
+    }
+
+    // The DECLARED network posture and the mounts' egress plumbing are the TWO
     // halves of one claim, and they must agree exactly: `Offline` arrives with
-    // no egress machinery, `Egress` arrives with all of it, and anything in
-    // between is refused — a plan carrying only some of the halves would
-    // describe a network posture nobody declared.
-    let hook_inputs = match (declared_network, mounts.egress(), egress) {
-        (CapsuleNetwork::Offline, None, None) => None,
-        (CapsuleNetwork::Egress { .. }, Some(_), Some(inputs)) => Some(inputs),
-        (CapsuleNetwork::Offline, plumbing, inputs) => {
-            return refuse(format!(
-                "the capsule declares `network: offline` but arrives with egress machinery \
-                 (plumbing env: {}, hook inputs: {}). An Offline plan carries no egress \
-                 anything — the declaration is the authority, not the supplies",
-                plumbing.is_some(),
-                inputs.is_some()
-            ));
+    // no egress plumbing (yielding `OciHookMode::LoopbackOnly`), `Egress`
+    // arrives with its plumbing (yielding `OciHookMode::LoopbackAndEgress`), and
+    // any mismatch is refused.
+    let (hook_mode, egress_plumbing) = match (declared_network, mounts.egress()) {
+        (CapsuleNetwork::Offline, None) => (OciHookMode::LoopbackOnly, None),
+        (CapsuleNetwork::Egress { .. }, Some(plumbing)) => {
+            (OciHookMode::LoopbackAndEgress, Some(plumbing))
         }
-        (CapsuleNetwork::Egress { allowlist }, plumbing, inputs) => {
+        (CapsuleNetwork::Offline, Some(_)) => {
+            return refuse(
+                "the capsule declares `network: offline` but arrives with egress plumbing env. \
+                 An Offline plan carries no egress proxy machinery — the declaration is the \
+                 authority, not the supplies"
+                    .to_owned(),
+            );
+        }
+        (CapsuleNetwork::Egress { allowlist }, None) => {
             return refuse(format!(
-                "the capsule declares an egress allowlist of {} entries but arrives short of \
-                 its mechanism (plumbing env: {}, hook inputs: {}). A plan that rendered only \
-                 part of an egress arm would describe a posture nobody declared",
-                allowlist.len(),
-                plumbing.is_some(),
-                inputs.is_some()
+                "the capsule declares an egress allowlist of {} entries but arrives without \
+                 egress plumbing env. A plan that rendered only part of an egress arm would \
+                 describe a posture nobody declared",
+                allowlist.len()
             ));
         }
     };
@@ -960,11 +965,8 @@ pub fn spec_for_as(
         containment,
         argv,
         &declared_env,
-        hook_inputs.map(|inputs| {
-            (inputs, mounts.egress().expect(
-            "the agreement check above admits an Egress capsule only with its plumbing present",
-        ))
-        }),
+        hook,
+        egress_plumbing,
         host_user,
         host_group,
         memory_bytes,
@@ -1046,15 +1048,26 @@ pub fn spec_for_as(
         // non-terminal init's descriptors come from), so there is nothing about the
         // container's own description for it to participate in.
         stdio: kata_provider_protocol::OciStdio::Captured,
-        // THE EGRESS HOOK PIN, the second half of the `hooks` claim the spec
+        // THE CONTAINER HOOK PLAN, the second half of the `hooks` claim the spec
         // just rendered: `config.json` names the hook's PATH and args and this
-        // field pins its BYTES, and `kata-provider-youki::verify_egress_hooks`
-        // refuses every disagreement between the two (a hook with no pin, a pin
-        // with no hooks, a foreign phase, a path that is not this program, and
-        // `hook_digest_mismatch`). `None` on an Offline plan, whose spec
-        // carries no `hooks` object at all — the halves agree by absence.
-        egress_hook: hook_inputs.map(|inputs| inputs.program.clone()),
+        // field pins its BYTES and authorized mode (`LoopbackOnly` for Offline,
+        // `LoopbackAndEgress` for Egress). `kata-provider-youki::verify_container_hooks`
+        // refuses every disagreement between the two — including smuggling
+        // `hand-listener` onto a `LoopbackOnly` plan — and `hook_digest_mismatch`.
+        hooks: OciHookPlan {
+            mode: hook_mode,
+            program: hook.clone(),
+        },
     })
+}
+
+/// The pinned `kata-oci-hook` used by the executor-term reference capsules.
+/// Named, never touched: a reference is rendered, never run.
+fn reference_hook_pin() -> PinnedRuntime {
+    PinnedRuntime {
+        store_path: format!("{REFERENCE_STORE_OBJECT}/bin/kata-oci-hook"),
+        sha256: "0".repeat(64),
+    }
 }
 
 /// The store object the executor-term reference capsules bind. A well-formed path
@@ -1085,6 +1098,7 @@ const REFERENCE_ATTEMPT_ROOT: &str = "/kata-executor-term/attempt";
 /// A build defect only — the renderer refusing its own reference.
 pub(crate) fn reference_command_config() -> KataResult<String> {
     let mounts = BundleMounts::under(Path::new(REFERENCE_ATTEMPT_ROOT), 64 << 20)?;
+    let hook = reference_hook_pin();
     render_reference(
         kata_types::execution_contract::CapsuleProcess::Command {
             argv: vec![smol_str::SmolStr::new(format!(
@@ -1094,7 +1108,7 @@ pub(crate) fn reference_command_config() -> KataResult<String> {
         CapsuleNetwork::Offline,
         None,
         &mounts,
-        None,
+        &hook,
     )
 }
 
@@ -1131,13 +1145,7 @@ pub(crate) fn reference_toolhost_config() -> KataResult<String> {
             "{REFERENCE_ATTEMPT_ROOT}/provider/toolhost"
         )))?
         .with_git_view();
-    let hook_inputs = EgressHookInputs {
-        program: PinnedRuntime {
-            store_path: format!("{REFERENCE_STORE_OBJECT}/bin/kata-oci-hook"),
-            sha256: "0".repeat(64),
-        },
-        ip: PathBuf::from(format!("{REFERENCE_STORE_OBJECT}/bin/ip")),
-    };
+    let hook = reference_hook_pin();
     render_reference(
         CapsuleProcess::Agent(AgentTurnSpec {
             adapter: kata_types::agent::AdapterKind::NanocodeOpenai,
@@ -1172,7 +1180,7 @@ pub(crate) fn reference_toolhost_config() -> KataResult<String> {
             },
         }),
         &mounts,
-        Some(&hook_inputs),
+        &hook,
     )
 }
 
@@ -1183,7 +1191,7 @@ fn render_reference(
     network: CapsuleNetwork,
     git_view: Option<kata_types::execution_contract::CapsuleGitView>,
     mounts: &BundleMounts,
-    egress: Option<&EgressHookInputs>,
+    hook: &PinnedRuntime,
 ) -> KataResult<String> {
     use kata_types::{
         execution_contract::{
@@ -1270,7 +1278,7 @@ fn render_reference(
         mounts,
         &containment,
         NetPolicy::Offline,
-        egress,
+        hook,
         REFERENCE_HOST_ID,
         REFERENCE_HOST_ID,
     )?
@@ -1551,20 +1559,19 @@ fn namespaces() -> KataResult<Vec<LinuxNamespace>> {
         LinuxNamespaceType::Uts,
         LinuxNamespaceType::Ipc,
         LinuxNamespaceType::Cgroup,
-        // OFFLINE is this namespace with nothing in it. `linux.network` is
-        // deliberately absent and so is any interface: the namespace has a loopback
-        // DEVICE and no route off the box, and adding an interface would be the
-        // egress arm an OFFLINE capsule does not have.
+        // OFFLINE is this namespace with nothing in it except its own private
+        // loopback device (`lo`) and no route off the box; adding an interface
+        // or joining a host namespace would violate isolation.
         //
-        // MEASURED, because "has a loopback device" reads as "has working
-        // loopback" and it is not: the PINNED youki leaves `lo` at `qdisc noop`, DOWN
-        // and with no address, so a loopback TCP connect inside the guest FAILS. (The
-        // same bundle under `crun` has `lo` up, so this is a runtime behaviour and
-        // not a property of an empty namespace.) That is the fact
-        // `crate::egress_proxy`'s guest-side mechanism turns on: for an `Egress`
-        // capsule a `createContainer` hook raises `lo` INSIDE this new namespace,
-        // so the namespace is never joined by `path` (the note just below) and a
-        // capsule that declares no egress keeps `lo` down.
+        // MEASURED: pinned youki 0.7.0 leaves `lo` at `qdisc noop`, DOWN and
+        // with no address in a fresh netns, so a loopback TCP connect inside the
+        // guest FAILS unless `lo` is raised. Every capsule (`Offline` and
+        // `Egress` alike) therefore runs `kata-oci-hook loopback-up` in
+        // `hooks.createContainer`, which uses pure-Rust `NETLINK_ROUTE` to bring
+        // `lo` UP with `127.0.0.1/8` (and `::1/128` when IPv6 is enabled) while
+        // keeping `/proc/net/dev` strictly `lo`-only and the host loopback
+        // unreachable. Only `Egress` capsules add `hand-listener` as a second
+        // `createContainer` hook.
         LinuxNamespaceType::Network,
     ]
     .into_iter()
@@ -1612,7 +1619,8 @@ fn build_spec(
     containment: &AttemptContainment,
     argv: &[smol_str::SmolStr],
     declared_env: &[String],
-    egress: Option<(&EgressHookInputs, &EgressPlumbing)>,
+    hook: &PinnedRuntime,
+    egress_plumbing: Option<&EgressPlumbing>,
     host_user: u32,
     host_group: u32,
     memory_bytes: u64,
@@ -1837,21 +1845,17 @@ fn build_spec(
         .build()
         .map_err(|e| build("the process section", e))?;
 
-    // THE HOOKS, rendered only when the capsule declared `Egress`: two
-    // `createContainer` entries — `loopback-up` then `hand-listener`, in that
-    // order, because the listener cannot bind a loopback that is still down.
-    // They run INSIDE the container's network namespace as the runtime's child
-    // (measured): the first raises `lo`, the second binds
-    // `127.0.0.1:<port>` there and passes the LISTENING descriptor to the
-    // worker over `SCM_RIGHTS` on the host-side handoff socket — and waits for
-    // the worker's ack, so a create cannot complete while the accept queue
-    // belongs to a process about to die. An Offline capsule's spec carries no
-    // `hooks` object at all, which is what keeps its bytes identical to the
-    // committed golden.
-    let hooks = egress
-        .map(|(inputs, plumbing)| egress_hooks(inputs, plumbing))
-        .transpose()?;
-    let spec_builder = SpecBuilder::default()
+    // THE HOOKS: EVERY capsule runs `kata-oci-hook loopback-up` in
+    // `hooks.createContainer` (pure-Rust `NETLINK_ROUTE` inside the guest's
+    // fresh netns, bringing `lo` UP with `127.0.0.1/8` and `::1/128` while
+    // keeping `/proc/net/dev` strictly `lo`-only and host loopback unreachable).
+    // `Egress` capsules append a second `createContainer` entry:
+    // `hand-listener`, which binds `127.0.0.1:<port>` inside the guest netns,
+    // passes the listening fd to the worker over `SCM_RIGHTS`, and waits for the
+    // worker's ack. `kata-provider-youki` enforces exact agreement between
+    // `OciBundlePlan::hooks.mode` and these entries.
+    let hooks = container_hooks(hook, egress_plumbing)?;
+    SpecBuilder::default()
         // oci-spec's own version constant, so the spec kata claims compliance with
         // is the one whose types it used. On oci-spec 0.8.4 that renders
         // `"ociVersion": "1.0.2"` — NOT the 1.2.1 runc 1.3.6 generates, and not a
@@ -1874,56 +1878,55 @@ fn build_spec(
         .mounts(bundle_mounts(environment, mounts, sources)?)
         .process(process)
         .hostname(GUEST_HOSTNAME.to_owned())
-        .linux(linux);
-    let spec_builder = match hooks {
-        Some(hooks) => spec_builder.hooks(hooks),
-        None => spec_builder,
-    };
-    spec_builder.build().map_err(|e| build("the spec", e))
+        .linux(linux)
+        .hooks(hooks)
+        .build()
+        .map_err(|e| build("the spec", e))
 }
 
-/// The `createContainer` pair an `Egress` capsule's spec carries — the only
-/// hooks kata renders, on the only phase that runs inside the guest's network
-/// namespace with the host's mount namespace still visible (measured: the
-/// hook resolves host-rootfs paths and holds the runtime's own capabilities).
+/// The `createContainer` hooks a capsule's spec carries — the only hook phase
+/// kata renders, running inside the guest's network namespace with the host's
+/// mount namespace still visible.
 ///
-/// `args[0]` is the program path — the OCI hook argv convention — so every
-/// `createContainer` entry's argv leads with the pinned binary, and the two
-/// subcommands are `kata-oci-hook`'s whole interface. No `env`: the hook's
-/// whole input is its argv, and anything ambient the runtime would have
-/// passed stays ambient rather than becoming a channel.
-fn egress_hooks(inputs: &EgressHookInputs, plumbing: &EgressPlumbing) -> KataResult<Hooks> {
+/// * `Offline` (`plumbing == None`): `[loopback-up]` (`OciHookMode::LoopbackOnly`).
+/// * `Egress` (`plumbing == Some(_)`): `[loopback-up, hand-listener]`
+///   (`OciHookMode::LoopbackAndEgress`).
+///
+/// `args[0]` is the program path (the OCI hook argv convention) and no `env` or
+/// `timeout` fields are emitted.
+fn container_hooks(
+    hook_pin: &PinnedRuntime,
+    plumbing: Option<&EgressPlumbing>,
+) -> KataResult<Hooks> {
     let build = |error: oci_spec::OciSpecError| {
         KataError::Validation(format!(
             "oci bundle refused: building the createContainer hooks failed: {error}"
         ))
     };
-    let hook = |args: Vec<String>| -> KataResult<Hook> {
+    let make_hook = |args: Vec<String>| -> KataResult<Hook> {
         HookBuilder::default()
-            .path(PathBuf::from(&inputs.program.store_path))
+            .path(PathBuf::from(&hook_pin.store_path))
             .args(args)
             .build()
             .map_err(build)
     };
-    let ip = utf8_source(inputs.ip.as_path(), "the egress hook's `ip` member")?;
-    let handoff = utf8_source(plumbing.socket_path(), "the egress hook's handoff socket")?;
+    let mut entries = vec![make_hook(vec![
+        hook_pin.store_path.clone(),
+        "loopback-up".to_owned(),
+    ])?];
+    if let Some(plumbing) = plumbing {
+        let handoff = utf8_source(plumbing.socket_path(), "the egress hook's handoff socket")?;
+        entries.push(make_hook(vec![
+            hook_pin.store_path.clone(),
+            "hand-listener".to_owned(),
+            "--port".to_owned(),
+            plumbing.guest_port().to_string(),
+            "--to".to_owned(),
+            handoff.to_owned(),
+        ])?);
+    }
     HooksBuilder::default()
-        .create_container(vec![
-            hook(vec![
-                inputs.program.store_path.clone(),
-                "loopback-up".to_owned(),
-                "--ip".to_owned(),
-                ip.to_owned(),
-            ])?,
-            hook(vec![
-                inputs.program.store_path.clone(),
-                "hand-listener".to_owned(),
-                "--port".to_owned(),
-                plumbing.guest_port().to_string(),
-                "--to".to_owned(),
-                handoff.to_owned(),
-            ])?,
-        ])
+        .create_container(entries)
         .build()
         .map_err(build)
 }

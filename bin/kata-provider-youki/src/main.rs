@@ -103,10 +103,10 @@ use std::time::Duration;
 
 use kata_provider_protocol::{
     AssignStage, AssignmentAccepted, AssignmentRefused, CERTIFICATE_VERSION, FrameError,
-    OciBundlePlan, OciMeasuredBasis, OciStdio, PROTOCOL_VERSION, PinnedRuntime,
-    ProviderCertificate, ProviderFrame, ProviderHello, RootfsMountpoint, RootfsMountpointKind,
-    StageCompleted, SupervisorFrame, capture::CaptureSpool, measured_certificate, read_frame,
-    write_frame,
+    OciBundlePlan, OciHookMode, OciHookPlan, OciMeasuredBasis, OciStdio, PROTOCOL_VERSION,
+    PinnedRuntime, ProviderCertificate, ProviderFrame, ProviderHello, RootfsMountpoint,
+    RootfsMountpointKind, StageCompleted, SupervisorFrame, capture::CaptureSpool,
+    measured_certificate, read_frame, write_frame,
 };
 use sha2::{Digest as _, Sha256};
 use std::os::unix::fs::FileTypeExt as _;
@@ -985,45 +985,40 @@ fn verify_pinned_runtime(youki: &PinnedRuntime) -> Result<(), String> {
     ))
 }
 
-/// Re-derive the digest of the pinned EGRESS HOOK and refuse a mismatch — plus
-/// the halves-agreement checks that make the pair mean something.
+/// Re-derive the digest of the pinned `kata-oci-hook` program and enforce
+/// exact agreement between [`OciBundlePlan::hooks`] and `config.json`'s
+/// `hooks` section.
 ///
 /// Same mechanism as [`verify_pinned_runtime`], same reason, worse blast
 /// radius: a `createContainer` hook runs as the runtime's child inside the
 /// container's network namespace on the HOST's mount namespace, so an
-/// unverified path there is code execution outside every bound the capsule's
-/// `CapEff=0` init is under. The plan's [`OciBundlePlan::egress_hook`] and the
-/// `hooks` object inside [`OciBundlePlan::config_json`] are the two halves of
-/// one claim — kata renders them from the same `EgressHookInputs` — and this
-/// process refuses each way they can disagree, because a create that proceeds
-/// on one half only is a container kata described incompletely:
+/// unverified path or an unauthorized subcommand (`hand-listener` smuggled
+/// onto an `Offline` / `LoopbackOnly` plan) is code or socket execution
+/// outside every bound the capsule's `CapEff=0` init is under.
 ///
-/// * the plan says `None` and the config carries ANY hook entry — a create the
-///   plan never described;
-/// * the plan says `Some` and the config registers no `createContainer`
-///   entries — the egress plumbing kata pinned has nowhere to run;
-/// * a `createContainer` `path` differs from `store_path` — the bytes being
-///   exec'd are not the bytes being pinned;
-/// * an entry appears on a phase kata does not render (`prestart`,
-///   `createRuntime`, `startContainer`, `poststart`, `poststop`) — kata's
-///   render produces `createContainer` only, so a foreign phase is a hook kata
-///   never described;
-/// * `store_path` exists but does not hash to `sha256` —
-///   **`hook_digest_mismatch`**.
+/// # Refused set (checked BEFORE reading disk bytes)
 ///
-/// `OciBundlePlan::egress_hook`'s doc is the contract; this is the mechanism.
-fn verify_egress_hooks(
-    egress_hook: Option<&PinnedRuntime>,
-    config_json: &str,
-) -> Result<(), String> {
-    const PHASES: [&str; 6] = [
-        "prestart",
-        "createRuntime",
-        "createContainer",
-        "startContainer",
-        "poststart",
-        "poststop",
-    ];
+/// * `config_json` does not parse as JSON, or has no `hooks` JSON object;
+/// * `hooks` contains ANY key other than `"createContainer"` (refuses standard
+///   phases like `prestart` AND any unknown future phase key);
+/// * `hooks.createContainer` is not an array, or any entry is not an object
+///   carrying ONLY `"path"` (string == `hooks.program.store_path`) and `"args"`
+///   (array of strings) — strictly refuses `"env"`, `"timeout"`, or unknown keys;
+/// * [`OciHookMode::LoopbackOnly`]: anything other than exactly 1 entry with
+///   `args == [store_path, "loopback-up"]` (strictly refuses `hand-listener`,
+///   legacy `--ip`, or extra arguments);
+/// * [`OciHookMode::LoopbackAndEgress`]: anything other than exactly 2 entries
+///   where entry 0 has `args == [store_path, "loopback-up"]` and entry 1 has
+///   `args == [store_path, "hand-listener", "--port", <1..=65535>, "--to", <abs ..-free>]`;
+/// * `hooks.program.store_path` is not absolute or contains `..`, cannot be
+///   read, or does not hash to `hooks.program.sha256` (**`hook_digest_mismatch`**).
+fn verify_container_hooks(hooks_plan: &OciHookPlan, config_json: &str) -> Result<(), String> {
+    // EXHAUSTIVE DESTRUCTURE — adding a field to `OciHookPlan` or `PinnedRuntime`
+    // is `E0027` here rather than silently dropped.
+    let OciHookPlan { mode, program } = hooks_plan;
+    let PinnedRuntime { store_path, sha256 } = program;
+    let pinned_path = store_path.as_str();
+
     let spec: serde_json::Value = serde_json::from_str(config_json).map_err(|e| {
         format!(
             "the plan's `config.json` does not parse as JSON ({e}), so the hooks the RUNTIME \
@@ -1032,85 +1027,178 @@ fn verify_egress_hooks(
              a re-serialization."
         )
     })?;
-    // Every (phase, path) the config registers, in phase order.
-    let hooks = spec.get("hooks");
-    let mut declared: Vec<(&str, &str)> = Vec::new();
-    for phase in PHASES {
-        if let Some(entries) = hooks
-            .and_then(|hooks| hooks.get(phase))
-            .and_then(serde_json::Value::as_array)
-        {
-            for entry in entries {
-                declared.push((
-                    phase,
-                    entry
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("<a createContainer entry without a string `path`>"),
+    let hooks_obj = spec
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            format!(
+                "the plan pins the container hook `{pinned_path}` (mode `{mode:?}`) and its \
+                 `config.json` carries NO `hooks` object, so the plumbing kata described has no \
+                 phase to run in. Refusing rather than starting a container whose network posture \
+                 neither half describes",
+            )
+        })?;
+    for phase in hooks_obj.keys() {
+        if phase != "createContainer" {
+            return Err(format!(
+                "the `config.json` registers a hook on `{phase}`, a phase kata's render never \
+                 emits — `createContainer` is the only phase allowed, and any foreign phase is a \
+                 hook kata never described running as the runtime's child"
+            ));
+        }
+    }
+    let entries = hooks_obj
+        .get("createContainer")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            format!(
+                "the plan pins the container hook `{pinned_path}` and its `config.json` carries no \
+                 `hooks.createContainer` array",
+            )
+        })?;
+    fn parse_entry<'a>(
+        idx: usize,
+        entry: &'a serde_json::Value,
+        pinned_path: &str,
+    ) -> Result<Vec<&'a str>, String> {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| format!("`hooks.createContainer[{idx}]` is not a JSON object"))?;
+        for key in obj.keys() {
+            if key != "path" && key != "args" {
+                return Err(format!(
+                    "`hooks.createContainer[{idx}]` carries disallowed key `{key}`; kata only \
+                     emits `path` and `args` (refusing `env`, `timeout`, or unknown fields)"
                 ));
             }
         }
+        let path = obj
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("`hooks.createContainer[{idx}]` is missing a string `path`"))?;
+        if path != pinned_path {
+            return Err(format!(
+                "the plan's two halves DISAGREE about which hook program runs: `hooks.program` \
+                 pins `{pinned_path}` and `hooks.createContainer[{idx}]` names `{path}`. Refusing \
+                 rather than exec'ing bytes the digest check never saw"
+            ));
+        }
+        let raw_args = obj
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                format!("`hooks.createContainer[{idx}]` is missing a string array `args`")
+            })?;
+        let mut args = Vec::with_capacity(raw_args.len());
+        for arg in raw_args {
+            let s = arg.as_str().ok_or_else(|| {
+                format!("`hooks.createContainer[{idx}].args` contains a non-string element")
+            })?;
+            args.push(s);
+        }
+        Ok(args)
     }
-    let Some(pinned) = egress_hook else {
-        if declared.is_empty() {
+
+    let check_loopback_up = |args: &[&str]| -> Result<(), String> {
+        if args == [pinned_path, "loopback-up"] {
             return Ok(());
         }
-        return Err(format!(
-            "the plan names NO egress hook program and its `config.json` registers {} hook \
-             entr{} — the two halves DISAGREE about whether a `createContainer` phase exists at \
-             all, and a hook the plan never pinned would run as the runtime's child with no \
-             digest check standing anywhere",
-            declared.len(),
-            if declared.len() == 1 { "y" } else { "ies" },
-        ));
+        Err(format!(
+            "`hooks.createContainer[0].args` must be `[{pinned_path:?}, \"loopback-up\"]`, got \
+             {args:?} (`loopback-up` takes no arguments)"
+        ))
     };
-    if declared.is_empty() {
+
+    match mode {
+        OciHookMode::LoopbackOnly => {
+            if entries.len() != 1 {
+                return Err(format!(
+                    "the plan authorizes `loopback_only` (exactly 1 `loopback-up` entry, \
+                     forbidding `hand-listener`), but `hooks.createContainer` carries {} entries",
+                    entries.len()
+                ));
+            }
+            let args0 = parse_entry(0, &entries[0], pinned_path)?;
+            check_loopback_up(&args0)?;
+        }
+        OciHookMode::LoopbackAndEgress => {
+            if entries.len() != 2 {
+                return Err(format!(
+                    "the plan authorizes `loopback_and_egress` (exactly 2 entries: `loopback-up` \
+                     then `hand-listener`), but `hooks.createContainer` carries {} entries",
+                    entries.len()
+                ));
+            }
+            let loopback_args = parse_entry(0, &entries[0], pinned_path)?;
+            check_loopback_up(&loopback_args)?;
+            let egress_args = parse_entry(1, &entries[1], pinned_path)?;
+            match egress_args.as_slice() {
+                [program, "hand-listener", "--port", port_str, "--to", to_str]
+                    if *program == pinned_path =>
+                {
+                    let port = port_str.parse::<u16>().map_err(|e| {
+                        format!(
+                            "`hooks.createContainer[1]` `--port` `{port_str}` is not a valid u16: {e}"
+                        )
+                    })?;
+                    if port == 0 {
+                        return Err(
+                            "`hooks.createContainer[1]` `--port` 0 is refused; egress listener \
+                             must name a fixed non-zero guest loopback port"
+                                .to_owned(),
+                        );
+                    }
+                    let to_path = Path::new(to_str);
+                    if !to_path.is_absolute()
+                        || to_path
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(format!(
+                            "`hooks.createContainer[1]` `--to` `{to_str}` is not an absolute \
+                             `..`-free path"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "`hooks.createContainer[1].args` must be \
+                         `[{pinned_path:?}, \"hand-listener\", \"--port\", <1..=65535>, \"--to\", \
+                         <abs ..-free>]`, got {egress_args:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    let hook_path = Path::new(pinned_path);
+    if !hook_path.is_absolute()
+        || hook_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(format!(
-            "the plan pins the egress hook `{path}` and its `config.json` registers NO hooks, \
-             so the plumbing kata described has no phase to run in — a capsule whose declared \
-             egress silently resolves to no proxy. Refusing rather than starting a container \
-             whose network posture neither half describes",
-            path = pinned.store_path,
+            "the plan pins the container hook `{pinned_path}`, which is not an absolute `..`-free \
+             path"
         ));
     }
-    for (phase, path) in &declared {
-        if *phase != "createContainer" {
-            return Err(format!(
-                "the `config.json` registers a hook on `{phase}`, a phase kata's egress render \
-                 never emits — `createContainer` is the only phase the pair is allowed to \
-                 occupy, and a foreign phase is a hook kata never described running as the \
-                 runtime's child"
-            ));
-        }
-        if *path != pinned.store_path {
-            return Err(format!(
-                "the plan's two halves DISAGREE about which hook program runs: `egress_hook` \
-                 pins `{pinned}` and the `createContainer` entry names `{path}`. Refusing \
-                 rather than exec'ing bytes the digest check never saw",
-                pinned = pinned.store_path,
-            ));
-        }
-    }
-    let bytes = std::fs::read(&pinned.store_path).map_err(|e| {
+    let bytes = std::fs::read(hook_path).map_err(|e| {
         format!(
-            "the plan pins the egress hook at `{path}` and its bytes could not be read ({e}). \
-             Nothing is started: a hook this provider cannot hash is one it cannot prove is \
-             the pinned one.",
-            path = pinned.store_path,
+            "the plan pins the container hook at `{pinned_path}` and its bytes could not be read \
+             ({e}). Nothing is started: a hook this provider cannot hash is one it cannot prove is \
+             the pinned one."
         )
     })?;
     let observed = format!("{:x}", Sha256::digest(&bytes));
-    if observed == pinned.sha256 {
+    if observed == *sha256 {
         return Ok(());
     }
     Err(format!(
-        "hook_digest_mismatch: the egress hook at `{path}` hashes to {observed} and the plan \
-         pins {pinned_sha}. Refusing to let the runtime exec it: a store path is immutable, so \
-         a digest that moved means the entry was re-provisioned or the store was damaged under \
-         a running worker — and a createContainer hook runs with capabilities the container's \
-         own init never holds.",
-        path = pinned.store_path,
-        pinned_sha = pinned.sha256,
+        "hook_digest_mismatch: the container hook at `{pinned_path}` hashes to {observed} and the \
+         plan pins {sha256}. Refusing to let the runtime exec it: a store path is immutable, \
+         so a digest that moved means the entry was re-provisioned or the store was damaged under \
+         a running worker — and a createContainer hook runs with capabilities the container's own \
+         init never holds.",
     ))
 }
 
@@ -1165,7 +1253,7 @@ fn start_container(
         cgroup_parent,
         state_root,
         stdio,
-        egress_hook,
+        hooks,
     } = plan;
 
     if let Err(reason) = verify_cgroup_parent(cgroup_parent.as_deref(), config_json, container_id) {
@@ -1176,7 +1264,7 @@ fn start_container(
     if let Err(reason) = verify_pinned_runtime(youki) {
         return Err(Box::new(refuse(assignment_id, &reason)));
     }
-    if let Err(reason) = verify_egress_hooks(egress_hook.as_ref(), config_json) {
+    if let Err(reason) = verify_container_hooks(hooks, config_json) {
         return Err(Box::new(refuse(assignment_id, &reason)));
     }
     let staged =
@@ -2003,14 +2091,28 @@ mod tests {
         (path, sha256)
     }
 
-    /// The `config.json` hooks block exactly as `oci_bundle`'s render emits it:
-    /// two `createContainer` entries on the ONE pinned path.
-    fn config_with_hooks(hook_path: &str) -> String {
+    /// The `config.json` hooks block for `LoopbackOnly`: one `createContainer`
+    /// entry invoking argless `loopback-up`.
+    fn config_with_loopback_hook(hook_path: &str) -> String {
         serde_json::json!({
             "process": {},
             "hooks": {
                 "createContainer": [
-                    {"path": hook_path, "args": [hook_path, "loopback-up", "--ip", "/ip"]},
+                    {"path": hook_path, "args": [hook_path, "loopback-up"]}
+                ]
+            }
+        })
+        .to_string()
+    }
+
+    /// The `config.json` hooks block for `LoopbackAndEgress`: two `createContainer`
+    /// entries on the ONE pinned path (`loopback-up` then `hand-listener`).
+    fn config_with_egress_hooks(hook_path: &str) -> String {
+        serde_json::json!({
+            "process": {},
+            "hooks": {
+                "createContainer": [
+                    {"path": hook_path, "args": [hook_path, "loopback-up"]},
                     {"path": hook_path, "args": [hook_path, "hand-listener", "--port", "19200", "--to", "/s"]}
                 ]
             }
@@ -2018,24 +2120,51 @@ mod tests {
         .to_string()
     }
 
+    fn dummy_hook_plan() -> OciHookPlan {
+        OciHookPlan {
+            mode: OciHookMode::LoopbackOnly,
+            program: PinnedRuntime {
+                store_path: "/nonexistent/kata-oci-hook".to_owned(),
+                sha256: "0".repeat(64),
+            },
+        }
+    }
+
     /// **A hook whose bytes do not match the pin refuses as `hook_digest_mismatch`
     /// — by name, before any `execve`.**
     ///
-    /// The refused set's sharpest arm: the path is right, the phase is right, and
-    /// only the digest can say the bytes are not the pinned ones.
+    /// The refused set's sharpest arm: the path is right, the phase is right, the
+    /// mode and argv are right, and only the digest can say the bytes are not the
+    /// pinned ones.
     #[test]
     fn a_hook_whose_bytes_moved_is_refused_by_name() {
         let (path, _real_sha) = hook_file(b"not the pinned hook");
-        let pinned = PinnedRuntime {
-            store_path: path.to_string_lossy().into_owned(),
-            sha256: "0".repeat(64),
+        let store_path = path.to_string_lossy().into_owned();
+        let loopback_plan = OciHookPlan {
+            mode: OciHookMode::LoopbackOnly,
+            program: PinnedRuntime {
+                store_path: store_path.clone(),
+                sha256: "0".repeat(64),
+            },
         };
-        let refusal = verify_egress_hooks(Some(&pinned), &config_with_hooks(&pinned.store_path))
-            .expect_err("a digest that moved is refused");
+        let refusal =
+            verify_container_hooks(&loopback_plan, &config_with_loopback_hook(&store_path))
+                .expect_err("a digest that moved is refused (loopback-only)");
         assert!(
             refusal.starts_with("hook_digest_mismatch:"),
             "refused BY NAME: {refusal}"
         );
+        let egress_plan = OciHookPlan {
+            mode: OciHookMode::LoopbackAndEgress,
+            program: loopback_plan.program,
+        };
+        let refusal = verify_container_hooks(&egress_plan, &config_with_egress_hooks(&store_path))
+            .expect_err("a digest that moved is refused (loopback-and-egress)");
+        assert!(
+            refusal.starts_with("hook_digest_mismatch:"),
+            "refused BY NAME: {refusal}"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     /// **The measured basis is the one argument this provider takes**: any other
@@ -2060,53 +2189,153 @@ mod tests {
     }
 
     /// **Every way the two halves can disagree is refused before the digest is
-    /// even consulted**: a pin with no hooks, hooks with no pin, a hook on a
-    /// phase kata's render never emits, and a `createContainer` path that is not
-    /// the pinned program.
+    /// even consulted**: missing `hooks`, foreign or unknown hook phase, extra
+    /// entry keys (`env`, `timeout`), `LoopbackOnly` smuggling `hand-listener`
+    /// or `--ip`, `LoopbackAndEgress` with missing `hand-listener` / `--port 0` /
+    /// relative or `..` `--to`, and a `createContainer` path that is not the
+    /// pinned program.
     #[test]
     fn the_two_halves_must_agree_before_the_digest_is_consulted() {
         let (path, sha256) = hook_file(b"an honest hook");
         let hook = path.to_string_lossy().into_owned();
-        let pinned = PinnedRuntime {
-            store_path: hook.clone(),
-            sha256,
+        let loopback_plan = OciHookPlan {
+            mode: OciHookMode::LoopbackOnly,
+            program: PinnedRuntime {
+                store_path: hook.clone(),
+                sha256: sha256.clone(),
+            },
         };
-        let ok = config_with_hooks(&hook);
+        let egress_plan = OciHookPlan {
+            mode: OciHookMode::LoopbackAndEgress,
+            program: PinnedRuntime {
+                store_path: hook.clone(),
+                sha256,
+            },
+        };
+        let ok_loopback = config_with_loopback_hook(&hook);
+        let ok_egress = config_with_egress_hooks(&hook);
         assert!(
-            verify_egress_hooks(Some(&pinned), &ok).is_ok(),
-            "the honest pair passes"
+            verify_container_hooks(&loopback_plan, &ok_loopback).is_ok(),
+            "the honest loopback-only pair passes"
+        );
+        assert!(
+            verify_container_hooks(&egress_plan, &ok_egress).is_ok(),
+            "the honest loopback-and-egress pair passes"
         );
 
-        // A pin, no hooks in the spec.
+        // Missing hooks object in spec.
         let no_hooks = serde_json::json!({"process": {}}).to_string();
-        assert!(
-            verify_egress_hooks(Some(&pinned), &no_hooks).is_err(),
-            "a pinned hook the spec never registers"
-        );
-        // Hooks in the spec, no pin.
-        assert!(
-            verify_egress_hooks(None, &ok).is_err(),
-            "a spec that registers hooks the plan never pinned"
-        );
-        // A foreign phase — kata renders createContainer only.
-        let foreign = serde_json::json!({
+        assert!(verify_container_hooks(&loopback_plan, &no_hooks).is_err());
+        assert!(verify_container_hooks(&egress_plan, &no_hooks).is_err());
+
+        // LoopbackOnly MUST strictly refuse hand-listener smuggling (both as 2nd entry and sole entry).
+        let smuggled_two = verify_container_hooks(&loopback_plan, &ok_egress)
+            .expect_err("LoopbackOnly must refuse a 2-entry egress hooks block");
+        assert!(smuggled_two.contains("hand-listener"), "{smuggled_two}");
+        let smuggled_sole = serde_json::json!({
             "process": {},
-            "hooks": {"prestart": [{"path": hook, "args": [hook]}]}
+            "hooks": {"createContainer": [
+                {"path": hook, "args": [hook, "hand-listener", "--port", "19200", "--to", "/s"]}
+            ]}
         })
         .to_string();
-        let refusal =
-            verify_egress_hooks(Some(&pinned), &foreign).expect_err("a phase kata never renders");
-        assert!(refusal.contains("prestart"), "named: {refusal}");
+        assert!(
+            verify_container_hooks(&loopback_plan, &smuggled_sole).is_err(),
+            "LoopbackOnly must refuse hand-listener as sole entry"
+        );
+
+        // LoopbackAndEgress refuses a 1-entry loopback-only config.
+        assert!(
+            verify_container_hooks(&egress_plan, &ok_loopback).is_err(),
+            "LoopbackAndEgress must refuse missing hand-listener"
+        );
+
+        // Legacy `--ip` flag on loopback-up is refused in both modes.
+        let legacy_ip = serde_json::json!({
+            "process": {},
+            "hooks": {"createContainer": [
+                {"path": hook, "args": [hook, "loopback-up", "--ip", "/usr/bin/ip"]}
+            ]}
+        })
+        .to_string();
+        assert!(verify_container_hooks(&loopback_plan, &legacy_ip).is_err());
+
+        // Foreign phase (standard `prestart` AND arbitrary unknown phase key).
+        for phase in ["prestart", "futurePhase"] {
+            let foreign = serde_json::json!({
+                "process": {},
+                "hooks": {
+                    "createContainer": [{"path": hook, "args": [hook, "loopback-up"]}],
+                    phase: [{"path": hook, "args": [hook, "loopback-up"]}]
+                }
+            })
+            .to_string();
+            let refusal = verify_container_hooks(&loopback_plan, &foreign)
+                .expect_err("a phase kata never renders");
+            assert!(refusal.contains(phase), "named: {refusal}");
+        }
+
+        // Disallowed hook entry keys (`env`, `timeout`).
+        for (extra_key, extra_val) in [
+            ("env", serde_json::json!(["FOO=1"])),
+            ("timeout", serde_json::json!(5)),
+        ] {
+            let with_extra = serde_json::json!({
+                "process": {},
+                "hooks": {"createContainer": [
+                    {"path": hook, "args": [hook, "loopback-up"], extra_key: extra_val}
+                ]}
+            })
+            .to_string();
+            let refusal = verify_container_hooks(&loopback_plan, &with_extra)
+                .expect_err("extra hook keys must be refused");
+            assert!(refusal.contains(extra_key), "named: {refusal}");
+        }
+
         // A createContainer entry for a DIFFERENT program.
         let stranger = serde_json::json!({
             "process": {},
-            "hooks": {"createContainer": [{"path": "/usr/bin/curl", "args": []}]}
+            "hooks": {"createContainer": [{"path": "/usr/bin/curl", "args": ["/usr/bin/curl", "loopback-up"]}]}
         })
         .to_string();
         assert!(
-            verify_egress_hooks(Some(&pinned), &stranger).is_err(),
+            verify_container_hooks(&loopback_plan, &stranger).is_err(),
             "a hook path the plan did not pin"
         );
+
+        // Bad hand-listener args: port 0, relative `--to`, `..` in `--to`.
+        for (port, to) in [("0", "/s"), ("19200", "rel/s"), ("19200", "/tmp/../etc/s")] {
+            let bad = serde_json::json!({
+                "process": {},
+                "hooks": {"createContainer": [
+                    {"path": hook, "args": [hook, "loopback-up"]},
+                    {"path": hook, "args": [hook, "hand-listener", "--port", port, "--to", to]}
+                ]}
+            })
+            .to_string();
+            assert!(
+                verify_container_hooks(&egress_plan, &bad).is_err(),
+                "bad hand-listener args (port={port}, to={to}) must be refused"
+            );
+        }
+
+        // Relative or `..`-carrying `hooks.program.store_path` is refused before reading disk.
+        for bad_hook in ["relative/kata-oci-hook", "/tmp/../etc/kata-oci-hook"] {
+            let bad_plan = OciHookPlan {
+                mode: OciHookMode::LoopbackOnly,
+                program: PinnedRuntime {
+                    store_path: bad_hook.to_owned(),
+                    sha256: loopback_plan.program.sha256.clone(),
+                },
+            };
+            let refusal = verify_container_hooks(&bad_plan, &config_with_loopback_hook(bad_hook))
+                .expect_err("non-absolute or ..-carrying hook path must be refused");
+            assert!(
+                refusal.contains("not an absolute `..`-free path"),
+                "{bad_hook}: {refusal}"
+            );
+        }
+
         std::fs::remove_file(&path).ok();
     }
 
@@ -2142,7 +2371,7 @@ mod tests {
             cgroup_parent: None,
             state_root: root.to_string_lossy().into_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: dummy_hook_plan(),
         };
         let child = Command::new("sh")
             .arg("-c")
@@ -2288,7 +2517,7 @@ mod tests {
             cgroup_parent: None,
             state_root: root.to_string_lossy().into_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: dummy_hook_plan(),
         };
         let materialized = materialize(&root, &plan).expect("the bundle materializes");
         let passwd = std::fs::read_to_string(materialized.bundle.join("rootfs/etc/passwd"))
@@ -2415,7 +2644,7 @@ mod tests {
             cgroup_parent: None,
             state_root: root.to_string_lossy().into_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: dummy_hook_plan(),
         };
         let staged = Materialized {
             bundle: root.join("bundle"),
@@ -2581,7 +2810,7 @@ mod tests {
             cgroup_parent: None,
             state_root: root.to_string_lossy().into_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: dummy_hook_plan(),
         };
         let good_points = || {
             vec![

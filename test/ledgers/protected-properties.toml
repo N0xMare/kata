@@ -4742,7 +4742,7 @@ host_dependent = true
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#capsule-egress"
-quote = "Two `createContainer` hooks are rendered into the bundle ONLY for `Egress`"
+quote = "ONLY `Egress` capsules append the second `createContainer` hook (`hand-listener`)"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -4886,7 +4886,7 @@ binary = "oci_bundle_golden"
 test = "the_offline_command_bundle_matches_its_committed_golden"
 kind = "host-free"
 layer = "L1"
-pins = "an Offline capsule's bundle is byte-identical to the committed golden — the egress arms render nothing for it, hooks included"
+pins = "an Offline capsule's bundle is byte-identical to the committed golden — carrying only `loopback-up` under `hooks.createContainer` (`OciHookMode::LoopbackOnly`) and no egress env or `hand-listener`"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -4894,7 +4894,7 @@ binary = "oci_bundle_golden"
 test = "egress_plumbing_adds_exactly_eight_env_entries"
 kind = "host-free"
 layer = "L1"
-pins = "an Egress bundle differs from its Offline twin only in the eight plumbing env entries (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the loopback `NO_PROXY` bypass, each under both casings, in that order) and the `createContainer` hooks object — every hook execs the pinned binary, `loopback-up` first, and no other phase renders"
+pins = "an Egress bundle (`OciHookMode::LoopbackAndEgress`) differs from its Offline twin (`OciHookMode::LoopbackOnly`) only in the eight plumbing env entries (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the loopback `NO_PROXY` bypass, each under both casings, in that order) and the second `hooks.createContainer` entry (`hand-listener`) — every hook execs the pinned binary, argless `loopback-up` first, and no other phase renders"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -4902,7 +4902,7 @@ binary = "oci_bundle_golden"
 test = "the_egress_halves_arrive_together_or_not_at_all"
 kind = "host-free"
 layer = "L1"
-pins = "the declared network, the plumbing env and the hook inputs are one claim — `spec_for` refuses every partial combination"
+pins = "the declared network and the plumbing env are one claim — `spec_for` refuses every mismatch and also refuses malformed `kata-oci-hook` pins"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -4934,7 +4934,7 @@ binary = "bin/kata-provider-youki"
 test = "tests::the_two_halves_must_agree_before_the_digest_is_consulted"
 kind = "host-free"
 layer = "L1"
-pins = "a rendered hook with no pin, a pin with no rendered hook, a non-createContainer hook and a path mismatch each refuse before the digest is even read"
+pins = "missing `hooks`, `LoopbackOnly` smuggling `hand-listener` or `--ip`, `LoopbackAndEgress` missing `hand-listener` or passing `--port 0`/bad `--to`, any foreign or unknown hook phase, extra hook keys (`env`/`timeout`), and a path mismatch each refuse before the digest is even read"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -12714,7 +12714,7 @@ binary = "oci_bundle_live"
 test = "the_containers_namespaces_ids_and_capabilities_are_observed_from_inside"
 kind = "live"
 layer = "L1"
-pins = "inside a real container all seven namespaces (user, uts, ipc, cgroup, net, pid, mnt) differ from the host's, uid_map and gid_map are `0 <own id> 1`, CapEff, CapPrm, CapAmb and CapBnd are zero, and the only interface is `lo` (its up state is printed, not asserted)"
+pins = "inside a real offline container all seven namespaces (user, uts, ipc, cgroup, net, pid, mnt) differ from the host's, uid_map and gid_map are `0 <own id> 1`, CapEff, CapPrm, CapAmb and CapBnd are zero, `/proc/net/dev` lists only `lo`, `lo` is UP with `127.0.0.1/8` (and `::1/128` when host IPv6 is enabled), and an intra-container `127.0.0.1` TCP round-trip succeeds"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -12776,12 +12776,6 @@ pins = "the classic deny-list program KILLs a foreign-arch (`0xc000_00b7`) call 
 missing = "clause"
 clause = "C1f: `materialize_bundle` writes `config.json` verbatim and creates exactly `rootfs_mountpoints`"
 reason = "only the live launch cells exercise it; no host-free cell compares the written bytes with `plan.config_json` (S3 review G4). Owner packet: acknowledge; a cell in the first lane after the tag. (drafted as `missing = \"host-free\"`; the entry holds that class of cell, so the record names its clause) [L3 B-074]"
-acknowledged = true
-
-[[construct.unpinned]]
-missing = "clause"
-clause = "R3 sub-clause: an Offline capsule keeps `lo` DOWN"
-reason = "the cells print `lo-up={lo_up}` and never assert it (S3 review G3). Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-075]"
 acknowledged = true
 
 [[construct.unpinned]]

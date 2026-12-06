@@ -918,11 +918,6 @@ EOF
       else
         stage="$(mktemp -d "${WORKER_STATE_DIR}/.provider-stage-XXXXXX")"
         cp -L "${BIN_DIR}/kata-provider-youki" "${BIN_DIR}/kata-oci-hook" "$stage/"
-        if ip_bin="$(command -v ip)"; then
-          cp -L "$ip_bin" "$stage/ip"
-        else
-          warn "host 'ip' (iproute2) not found; the youki provider entry has no ip for capsule networking"
-        fi
         if [[ -n "$TOOLHOST_SRC" ]]; then
           mkdir -p "$stage/toolhost"
           cp -L "$TOOLHOST_SRC" "$stage/toolhost/kata-toolhost"

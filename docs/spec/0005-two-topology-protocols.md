@@ -256,10 +256,12 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      partial completion.
      `ProviderSupervisor` also keeps `set_lease_until_boottime_ns` and
      `send_lease_until`. The protocol is
-     now v11: `OciBundlePlan::rootfs_mountpoints` carries typed `RootfsMountpoint`s
-     (`directory` | `regular_file`), so a regular-file Nix closure entry is bound
-     (`bind,ro,nosuid,nodev,rprivate`) over an empty `0644` file mountpoint, and
-     the provider creates every rootfs directory at an explicit `0755`.
+     now v12: `OciBundlePlan::rootfs_mountpoints` carries typed `RootfsMountpoint`s
+     (`directory` | `regular_file`), and `OciBundlePlan::hooks` carries a required
+     `OciHookPlan { mode: LoopbackOnly | LoopbackAndEgress, program: PinnedRuntime }`
+     so every capsule raises guest loopback (`lo`) via pure-Rust `NETLINK_ROUTE`
+     `kata-oci-hook loopback-up` while `kata-provider-youki` strictly refuses
+     `hand-listener` on `LoopbackOnly` plans.
    - **3C (NixOS flake modules):** declarative `nixosModules.{kata-node,kata-control,kata-server}`
      under `nix/modules/` exported from `flake.nix`, wiring dedicated system UIDs,
      `Delegate=yes`, `KillMode=control-group`, `KillSignal=SIGKILL`, `WatchdogSec=10s`,

@@ -354,13 +354,31 @@ impl InteractiveCapsule {
             }
         }
 
-        let resolved = driver
-            .provider()
-            .resolve()
-            .map_err(|error| refuse_placement(OciDriveRefusal::ProviderUnresolved(error)))?;
+        // Every pre-assignment refusal settles `<attempt_root>` rather than
+        // dropping the guard and leaking directories until a future sweep:
+        // nothing has run yet (no container was accepted), so the root is
+        // removed outright.
+        macro_rules! refuse_with_root {
+            ($refusal:expr) => {{
+                let refusal: InteractiveLaunchRefusal = $refusal;
+                owned_root.remove(attempt_tag, refusal.label());
+                return Err(refusal);
+            }};
+        }
+
+        let resolved = match driver.provider().resolve() {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                refuse_with_root!(refuse_placement(OciDriveRefusal::ProviderUnresolved(error)))
+            }
+        };
+        let hook = match crate::oci_driver::resolve_oci_hook(&resolved) {
+            Ok(hook) => hook,
+            Err(refusal) => refuse_with_root!(InteractiveLaunchRefusal::Placement(refusal)),
+        };
 
         let lower_cache = driver.work_lower_cache();
-        let roots = crate::materialize::materialize_with_overlay_cache(
+        let roots = match crate::materialize::materialize_with_overlay_cache(
             request.capsule,
             request.environment,
             request.trees,
@@ -369,20 +387,28 @@ impl InteractiveCapsule {
             &attempt_root,
             request.execution_id,
             Some(&lower_cache),
-        )
-        .map_err(|error| refuse_placement(OciDriveRefusal::MaterializationRefused(error)))?;
-        let mut mounts = crate::oci_driver::adapt_roots(
+        ) {
+            Ok(roots) => roots,
+            Err(error) => refuse_with_root!(refuse_placement(
+                OciDriveRefusal::MaterializationRefused(error)
+            )),
+        };
+        let mut mounts = match crate::oci_driver::adapt_roots(
             &roots,
             &attempt_root,
             request.capsule.budgets().memory_bytes,
-        )
-        .map_err(InteractiveLaunchRefusal::Placement)?;
+        ) {
+            Ok(mounts) => mounts,
+            Err(refusal) => refuse_with_root!(InteractiveLaunchRefusal::Placement(refusal)),
+        };
 
         // THE EGRESS KIT — the same `egress_attempt` the shell arm's
         // `drive_under` builds: an `Egress` agent capsule gets the one proxy
         // plumbing, never a second door. `None` for `Offline`.
-        let egress = crate::oci_driver::egress_attempt(&resolved, request.capsule, &attempt_root)
-            .map_err(InteractiveLaunchRefusal::Placement)?;
+        let egress = match crate::oci_driver::egress_attempt(request.capsule, &attempt_root) {
+            Ok(egress) => egress,
+            Err(refusal) => refuse_with_root!(InteractiveLaunchRefusal::Placement(refusal)),
+        };
         if let Some(attempt) = &egress {
             mounts = mounts.with_egress(attempt.plumbing.clone());
         }
@@ -394,24 +420,18 @@ impl InteractiveCapsule {
         // carries none, and `spec_for` refuses the two halves apart.
         if let kata_types::execution_contract::CapsuleProcess::Agent(_) = request.capsule.process()
         {
-            let dir = resolved
-                .toolhost_dir()
-                .map_err(|error| refuse_placement(OciDriveRefusal::ProviderUnresolved(error)))?;
-            mounts = mounts
-                .with_toolhost(dir)
-                .map_err(|error| refuse_placement(OciDriveRefusal::PlanRefused(error)))?;
-        }
-
-        // From the first FIFO onward a refusal settles the tree rather than
-        // drop the guard: nothing has run yet (no container was accepted), so
-        // the root is removed outright, never retained and never left for a
-        // later sweep.
-        macro_rules! refuse_with_root {
-            ($refusal:expr) => {{
-                let refusal: InteractiveLaunchRefusal = $refusal;
-                owned_root.remove(attempt_tag, refusal.label());
-                return Err(refusal);
-            }};
+            let dir = match resolved.toolhost_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    refuse_with_root!(refuse_placement(OciDriveRefusal::ProviderUnresolved(error)))
+                }
+            };
+            mounts = match mounts.with_toolhost(dir) {
+                Ok(mounts) => mounts,
+                Err(error) => {
+                    refuse_with_root!(refuse_placement(OciDriveRefusal::PlanRefused(error)))
+                }
+            };
         }
 
         let fifos = match LiveStdio::create(&attempt_root.join(ATTEMPT_IO_DIRECTORY)) {
@@ -440,6 +460,7 @@ impl InteractiveCapsule {
             request,
             &attempt_root,
             &mounts,
+            &hook,
             fifos,
             egress,
             roots.work_snapshot.clone(),
@@ -463,6 +484,7 @@ impl InteractiveCapsule {
         request: &OciStageRequest<'_>,
         attempt_root: &Path,
         mounts: &crate::oci_bundle::BundleMounts,
+        hook: &PinnedRuntime,
         fifos: LiveStdio,
         egress: Option<crate::oci_driver::EgressAttempt>,
         work_snapshot: Option<crate::work_delta::MaterializationSnapshot>,
@@ -513,16 +535,7 @@ impl InteractiveCapsule {
             }};
         }
 
-        // The SAME `EgressHookInputs` the shell arm renders — an `Egress`
-        // agent capsule's createContainer hooks are the loopback-up and the
-        // hand-listener `drive_under` plans, on the one proxy door.
-        let planned = OciStageDriver::plan_under(
-            &supervisor,
-            request,
-            attempt_root,
-            mounts,
-            egress.as_ref().map(|attempt| &attempt.inputs),
-        );
+        let planned = OciStageDriver::plan_under(&supervisor, request, attempt_root, mounts, hook);
         let (parent, mut plan) = match planned {
             Ok(planned) => planned,
             Err(refusal) => {

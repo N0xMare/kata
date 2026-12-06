@@ -1340,16 +1340,6 @@ pub fn provision_live_provider(harness_dir: &Path) -> Result<Vec<(String, String
         std::fs::copy(&built, source.join(name))
             .map_err(|e| LiveError::Spawn(format!("copy {name} into provider source: {e}")))?;
     }
-    // `loopback-up` execs the host's iproute2 by absolute path — the same
-    // lookup `oci_stage_live.rs`'s `host_ip` performs. Absent is not fatal at
-    // provision time: only `Egress` capsules open the member.
-    for candidate in ["/usr/bin/ip", "/usr/sbin/ip", "/bin/ip", "/sbin/ip"] {
-        if Path::new(candidate).is_file() {
-            std::fs::copy(candidate, source.join("ip"))
-                .map_err(|e| LiveError::Spawn(format!("copy host ip into provider: {e}")))?;
-            break;
-        }
-    }
     let store = harness_dir.join("provider-store");
     let output = Command::new(&bin)
         .env("KATA_EXTERNAL_PROVIDER_STORE", &store)

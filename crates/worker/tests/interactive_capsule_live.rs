@@ -305,6 +305,7 @@ fn workspace_bin(name: &str) -> PathBuf {
 /// this rig owns, exactly as an operator provisions the youki provider.
 fn install_provider(root: &Path) -> OciProviderInstallation {
     let binary = workspace_bin("kata-provider-youki");
+    let hook = workspace_bin("kata-oci-hook");
     let source = root.join("provider-src");
     std::fs::create_dir_all(&source).expect("the provider source directory");
     std::fs::copy(
@@ -312,6 +313,7 @@ fn install_provider(root: &Path) -> OciProviderInstallation {
         source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
     )
     .expect("the provider bytes copy");
+    std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
     let store_root = root.join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)
@@ -755,7 +757,15 @@ async fn frame_ordering_body() {
             } else {
                 kata_provider_protocol::OciStdio::Captured
             },
-            egress_hook: None,
+            hooks: kata_provider_protocol::OciHookPlan {
+                mode: kata_provider_protocol::OciHookMode::LoopbackOnly,
+                program: kata_provider_protocol::PinnedRuntime {
+                    store_path:
+                        "/nix/store/0000000000000000000000000000000e-hook/bin/kata-oci-hook"
+                            .to_owned(),
+                    sha256: "e".repeat(64),
+                },
+            },
         };
         // A FRESH spool dir per arm: the supervisor must create it itself (v6's
         // contract is "created EMPTY by the supervisor"), and the first arm's run

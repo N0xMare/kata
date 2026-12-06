@@ -273,8 +273,26 @@ pub fn toolhost_bin() -> PathBuf {
         })
 }
 
-/// Provision the provider with `toolhost` copied to `toolhost/kata-toolhost` beside
-/// it, into a by-hash store this rig owns.
+/// The freshly built `kata-oci-hook` next to the test binary.
+fn hook_bin() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join("kata-oci-hook");
+        if candidate.is_file() {
+            return candidate;
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("target") {
+            break;
+        }
+    }
+    panic!(
+        "`kata-oci-hook` is not next to the test binary. Run `cargo build -p kata-oci-hook` in \
+         the same command."
+    );
+}
+
+/// Provision the provider with `kata-oci-hook` and `toolhost` copied to
+/// `toolhost/kata-toolhost` beside it, into a by-hash store this rig owns.
 fn install_provider(root: &Path, toolhost: &Path) -> OciProviderInstallation {
     let source = root.join("provider-src");
     std::fs::create_dir_all(source.join("toolhost")).expect("the provider source directory");
@@ -283,6 +301,7 @@ fn install_provider(root: &Path, toolhost: &Path) -> OciProviderInstallation {
         source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
     )
     .expect("the provider bytes copy");
+    std::fs::copy(hook_bin(), source.join("kata-oci-hook")).expect("the hook bytes copy");
     std::fs::copy(toolhost, source.join("toolhost/kata-toolhost"))
         .expect("the toolhost bytes copy");
     let store_root = root.join("provider-store");

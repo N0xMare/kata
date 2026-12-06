@@ -11,11 +11,12 @@
 //! Two hook entries run in order, inside
 //! the guest's network namespace and on the host's mount namespace:
 //!
-//! 1. `kata-oci-hook loopback-up --ip <provider-entry ip>` brings `lo` up —
-//!    the pinned youki leaves it DOWN (measured below), and a process standing
-//!    in the namespace with `CAP_NET_ADMIN` — the hook, running as the
-//!    runtime's child and not as the `CapEff=0` container init — is the thing
-//!    that can raise it.
+//! 1. `kata-oci-hook loopback-up` brings `lo` up with `127.0.0.1/8` (and
+//!    `::1/128` when IPv6 is enabled) via pure-Rust `NETLINK_ROUTE` — the
+//!    pinned youki leaves it DOWN (measured below), and a process standing in
+//!    the namespace with `CAP_NET_ADMIN` — the hook, running as the runtime's
+//!    child and not as the `CapEff=0` container init — is the thing that can
+//!    raise it. Every capsule (`Offline` and `Egress` alike) runs this hook.
 //! 2. `kata-oci-hook hand-listener --port <P> --to <handoff socket>` binds
 //!    `127.0.0.1:<P>` in the guest's namespace and passes the LISTENING
 //!    descriptor to the worker over `SCM_RIGHTS` on a HOST-side unix socket —
@@ -53,17 +54,17 @@
 //!    WORSE than a refusal: `HTTPS_PROXY=unix:/tmp/x.sock` is silently ignored and
 //!    the request goes DIRECT — measured `status 200 OK` against a real origin. A
 //!    `unix:` proxy setting is therefore a silent egress bypass, not a bound.
-//! 3. **The pinned youki leaves `lo` DOWN.** In a container with its own empty
-//!    network namespace, on a container planned by
-//!    [`crate::oci_bundle::spec_for`]: `1: lo: <LOOPBACK> mtu 65536 qdisc noop state
-//!    DOWN` — no `UP`, no `127.0.0.1` — `lo` the only interface in `/proc/net/dev`
-//!    (`oci_bundle_live::the_containers_namespaces_ids_and_capabilities_are_observed_from_inside`
-//!    prints it), and a loopback TCP connect inside the guest FAILS. The same bundle under
-//!    `crun` has `lo` up and loopback works, so this is a runtime behaviour and not
-//!    a property of an empty namespace. An unprivileged process cannot fix it from
-//!    inside: `ip link set lo up` in a fresh namespace answers `RTNETLINK answers:
-//!    Operation not permitted` without `CAP_NET_ADMIN` in the namespace's owning
-//!    user namespace.
+//! 3. **The pinned youki leaves `lo` DOWN without the hook.** In a container
+//!    with a fresh empty network namespace and no `createContainer` hook,
+//!    youki 0.7.0 leaves `1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN` —
+//!    no `UP`, no `127.0.0.1` — so a loopback TCP connect inside the guest
+//!    FAILS. The same bundle under `crun` has `lo` up and loopback works, so
+//!    this is a runtime behaviour and not a property of an empty namespace. An
+//!    unprivileged process cannot fix it from inside: `ip link set lo up` in a
+//!    fresh namespace answers `RTNETLINK answers: Operation not permitted`
+//!    without `CAP_NET_ADMIN` in the namespace's owning user namespace. That is
+//!    why EVERY capsule (`Offline` and `Egress` alike) runs `kata-oci-hook
+//!    loopback-up` in `hooks.createContainer`.
 //!
 //! So the guest-side endpoint MUST be `http://127.0.0.1:<port>` — the only
 //! spelling both clients honour — and the loopback that serves it must be

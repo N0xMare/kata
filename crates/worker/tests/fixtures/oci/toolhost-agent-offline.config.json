@@ -138,6 +138,17 @@
     "noNewPrivileges": true
   },
   "hostname": "kata",
+  "hooks": {
+    "createContainer": [
+      {
+        "path": "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook",
+        "args": [
+          "/nix/store/egress0000000000000000000000000-hook-kata-oci-hook",
+          "loopback-up"
+        ]
+      }
+    ]
+  },
   "annotations": {},
   "linux": {
     "uidMappings": [

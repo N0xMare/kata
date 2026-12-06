@@ -219,13 +219,6 @@ oci_smoke_provision_provider() {
         }
         cp "$built" "$source/"
     done
-    local candidate
-    for candidate in /usr/bin/ip /usr/sbin/ip /bin/ip /sbin/ip; do
-        if [ -f "$candidate" ]; then
-            cp "$candidate" "$source/ip"
-            break
-        fi
-    done
     local out address
     # `KATA_EXTERNAL_PROVIDER_STORE` is the input as well as the export — the
     # verb creates the store where it names.

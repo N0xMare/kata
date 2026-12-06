@@ -914,6 +914,13 @@ fn plan_capsule(view: Option<CapsuleGitView>) -> Capsule {
     .expect("the plan capsule is well formed")
 }
 
+fn plan_hook_pin() -> kata_provider_protocol::PinnedRuntime {
+    kata_provider_protocol::PinnedRuntime {
+        store_path: "/nix/store/00000000000000000000000000000000-hook/bin/kata-oci-hook".to_owned(),
+        sha256: "0".repeat(64),
+    }
+}
+
 /// The agreement, ACCEPTED half: a capsule declaring the view, planned against
 /// mounts carrying it, renders `/git-history` read-only and `/git` read-write.
 #[test]
@@ -937,7 +944,7 @@ fn a_declared_view_plans_its_two_mounts() {
         &mounts,
         &plan_containment(),
         NetPolicy::Offline,
-        None,
+        &plan_hook_pin(),
         1000,
         1000,
     )
@@ -1004,7 +1011,7 @@ fn the_git_view_agreement_refuses_either_half_alone() {
         &bare,
         &plan_containment(),
         NetPolicy::Offline,
-        None,
+        &plan_hook_pin(),
         1000,
         1000,
     )
@@ -1023,7 +1030,7 @@ fn the_git_view_agreement_refuses_either_half_alone() {
         &carrying,
         &plan_containment(),
         NetPolicy::Offline,
-        None,
+        &plan_hook_pin(),
         1000,
         1000,
     )

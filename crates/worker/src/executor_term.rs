@@ -524,6 +524,7 @@ mod tests {
                 .filter_map(|mount| mount["destination"].as_str())
                 .collect();
             let arms = [
+                ("loopback hook", hooks >= 1, true),
                 ("egress hooks", hooks == 2, agent),
                 (
                     "proxy env",
@@ -597,13 +598,15 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for `tool_host` moving: `crates/provider-protocol/src` folds into
-        // `TOOLHOST_SOURCE_DIGEST`, and `ProviderRefusal::ProtocolTooOld`'s recourse text
-        // in `crates/provider-protocol/src/lib.rs` now names
-        // `kata-worker sandbox install-external-provider`.
+        // Re-pinned for three moved properties in protocol v12 / offline-loopback:
+        // 1. `oci_bundle_template_command`: Offline capsules now carry 1 `createContainer`
+        //    `kata-oci-hook loopback-up` entry (pure-Rust `NETLINK_ROUTE`).
+        // 2. `oci_bundle_template_toolhost`: `loopback-up` dropped the legacy `--ip` flag.
+        // 3. `tool_host`: `crates/provider-protocol/src` folds into `TOOLHOST_SOURCE_DIGEST`
+        //    and moved for protocol v12 (`OciHookPlan` / `OciHookMode`).
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "02d458e7f06c132da107425ee6efb5145038b6ea8f9f7c763c70a1f0f06206dc",
+            "0b1fa11d427684ae4546310a2f4fba90dfa85f23fc351b8f66f59923d9836b1f",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

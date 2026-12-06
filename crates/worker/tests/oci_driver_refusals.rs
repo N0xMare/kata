@@ -194,7 +194,10 @@ fn capsule() -> Capsule {
 /// A real `ProviderStore`, not a stub: *"the driver resolves the provider
 /// content-addressed"* is a claim about that store's verification, and a fake store
 /// would make the refusal above pass for a driver that resolved nothing.
-fn install_fake_provider(root: &Path) -> (OciProviderInstallation, PathBuf) {
+fn install_fake_provider_with_hook(
+    root: &Path,
+    include_oci_hook: bool,
+) -> (OciProviderInstallation, PathBuf) {
     let marker = root.join("the-provider-was-spawned");
     let source = root.join("src");
     std::fs::create_dir_all(&source).expect("source dir");
@@ -212,6 +215,12 @@ fn install_fake_provider(root: &Path) -> (OciProviderInstallation, PathBuf) {
     // in its sibling would be about a file nothing could ever execute.
     std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("the fake provider is executable");
+    if include_oci_hook {
+        let hook = source.join("kata-oci-hook");
+        std::fs::write(&hook, b"#!/bin/sh\nexit 0\n").expect("dummy kata-oci-hook bytes");
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("dummy kata-oci-hook is executable");
+    }
     let store_root = root.join("store");
     let store = kata_worker::ProviderStore::new(&store_root);
     let provisioned = store
@@ -220,6 +229,10 @@ fn install_fake_provider(root: &Path) -> (OciProviderInstallation, PathBuf) {
     let address = ExternalProviderAddress::parse(&provisioned.address.to_string())
         .expect("a minted address parses");
     (OciProviderInstallation::new(store_root, address), marker)
+}
+
+fn install_fake_provider(root: &Path) -> (OciProviderInstallation, PathBuf) {
+    install_fake_provider_with_hook(root, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,4 +1089,62 @@ fn the_lease_and_intake_refusals_are_named_and_classified() {
     };
     assert_eq!(in_flight.label(), "lease_expired_in_flight");
     assert!(!in_flight.rules_out_a_container());
+}
+
+/// **A provider entry without `kata-oci-hook` refuses at Step 1 BEFORE
+/// materialization or spawn**, even for an `Offline` capsule: every capsule
+/// requires `kata-oci-hook` (`loopback-up`) and a missing member is a
+/// `provider_unresolved` refusal that rules out a container.
+#[tokio::test]
+async fn a_provider_entry_without_kata_oci_hook_refuses_before_materialization_or_spawn() {
+    let root = tempfile::tempdir().expect("a tempdir");
+    let unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let (installation, marker) = install_fake_provider_with_hook(root.path(), false);
+
+    let driver = OciStageDriver::new(
+        OciRoute::new(fixture_certification(root.path())),
+        root.path().join("worker-state"),
+        installation,
+    );
+
+    let capsule = capsule();
+    let environment = environment();
+    let refusal = driver
+        .drive(
+            "attempt-missing-hook",
+            &OciStageRequest {
+                capsule: &capsule,
+                environment: &environment,
+                network: NetPolicy::Offline,
+                trees: &TreesForbidden,
+                source: &BytesForbidden,
+                probe: &EverythingAbsent,
+                execution_id: ulid::Ulid::new(),
+                intake: None,
+            },
+        )
+        .await
+        .err()
+        .expect("a provider entry without kata-oci-hook must refuse");
+
+    assert_eq!(
+        refusal.label(),
+        "provider_unresolved",
+        "missing kata-oci-hook refuses as provider_unresolved before materialization: {refusal}"
+    );
+    assert!(refusal.rules_out_a_container());
+    assert!(
+        refusal.to_string().contains("kata-oci-hook"),
+        "refusal names the missing member: {refusal}"
+    );
+    assert!(
+        !marker.exists(),
+        "provider must not be spawned when kata-oci-hook is missing"
+    );
+    assert!(
+        !driver.attempt_root("attempt-missing-hook").exists(),
+        "attempt root must be cleaned up on refusal"
+    );
+    drop(unseal);
+    drop(root);
 }

@@ -742,21 +742,29 @@ checkout of the workspace.
 
 ### Capsule egress
 
-Two `createContainer` hooks are rendered into the bundle ONLY for `Egress`: one raises
-the guest's loopback interface, and the other binds the proxy listener inside the
-container's network namespace and hands the listening fd to the worker over
-`SCM_RIGHTS` before it exits. The worker adopts that fd as its `EgressProxy`'s accept
-socket, so the guest's proxy endpoint is the worker's own listener projected into the
-namespace — there is no in-container acceptor. The handoff socket lives under the
-attempt root, so both ends address it as `/proc/self/fd/<fd>/handoff.sock` through a
-descriptor on its directory, and no data-directory length can push it past the kernel's
-108-byte `sun_path` (a socket's file name, at most 82 bytes, is the one bound kept). The
+Every rootless-OCI capsule (`Offline` and `Egress` alike) renders a single
+`createContainer` `kata-oci-hook loopback-up` entry that brings `lo` UP with
+`127.0.0.1/8` (and `::1/128` when IPv6 is enabled) inside the container's fresh
+network namespace via pure-Rust `NETLINK_ROUTE` — zero external binaries and no
+reach off the box (`/proc/net/dev` remains strictly `lo`-only and the host
+loopback stays unreachable). ONLY `Egress` capsules append the second
+`createContainer` hook (`hand-listener`), which binds the proxy listener inside
+the container's network namespace and hands the listening fd to the worker over
+`SCM_RIGHTS` before it exits; `kata-provider-youki` strictly refuses
+`hand-listener` whenever the plan's `OciHookMode` is `LoopbackOnly`. The worker
+adopts that fd as its `EgressProxy`'s accept socket, so the guest's proxy
+endpoint is the worker's own listener projected into the namespace — there is no
+in-container acceptor. The handoff socket lives under the attempt root, so both
+ends address it as `/proc/self/fd/<fd>/handoff.sock` through a descriptor on its
+directory, and no data-directory length can push it past the kernel's 108-byte
+`sun_path` (a socket's file name, at most 82 bytes, is the one bound kept). The
 proxy matches exact `host:port` entries; it resolves an allowlisted name itself,
-classifies every resolved address (loopback, unspecified, link-local, private, CGNAT,
-multicast, reserved and the v4-mapped forms that would launder them are
-`egress_address_refused`) and connects only to the checked addresses, with no second
-resolution. Its refusals are attempt evidence.
-The hook binary's sha256 is pinned into the plan and verified before launch.
+classifies every resolved address (loopback, unspecified, link-local, private,
+CGNAT, multicast, reserved and the v4-mapped forms that would launder them are
+`egress_address_refused`) and connects only to the checked addresses, with no
+second resolution. Its refusals are attempt evidence. The hook binary's sha256
+and authorized hook mode are pinned into `OciBundlePlan::hooks` and verified
+before launch.
 
 ### Node-declared egress
 

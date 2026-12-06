@@ -588,7 +588,13 @@ fn every_frame_round_trips_through_the_real_codec() {
             cgroup_parent: None,
             state_root: "/var/lib/kata/attempts/roundtrip/oci".to_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: kata_provider_protocol::OciHookPlan {
+                mode: kata_provider_protocol::OciHookMode::LoopbackOnly,
+                program: kata_provider_protocol::PinnedRuntime {
+                    store_path: "/var/lib/kata/providers/roundtrip/kata-oci-hook".to_owned(),
+                    sha256: "1".repeat(64),
+                },
+            },
         };
         let assign = SupervisorFrame::Assign(AssignStage {
             protocol_version: PROTOCOL_VERSION,

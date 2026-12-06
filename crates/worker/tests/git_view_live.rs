@@ -640,13 +640,34 @@ fn live_body() {
     let containment =
         AttemptContainment::new(parent.path().to_path_buf(), attempt_root.join("oci"))
             .expect("the containment record");
+    let hook = {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let path = exe
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.file_name().and_then(|n| n.to_str()) != Some("target"))
+            .map(|dir| dir.join("kata-oci-hook"))
+            .find(|candidate| candidate.is_file())
+            .expect(
+                "`kata-oci-hook` is not next to the test binary. Run `cargo build -p \
+                 kata-oci-hook` in the same command.",
+            );
+        let bytes = std::fs::read(&path).expect("reading kata-oci-hook bytes");
+        kata_provider_protocol::PinnedRuntime {
+            store_path: path
+                .to_str()
+                .expect("kata-oci-hook path is UTF-8")
+                .to_owned(),
+            sha256: kata_worker::oci_runtime::sha256_hex(&bytes),
+        }
+    };
     let plan = spec_for(
         &capsule,
         &environment,
         &mounts,
         &containment,
         NetPolicy::Offline,
-        None,
+        &hook,
     )
     .expect("the git-view capsule plans");
     let bundle = root.path().join("bundle");

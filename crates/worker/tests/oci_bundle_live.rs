@@ -250,6 +250,32 @@ fn delegated(test: &'static str, body: fn()) {
 ///
 /// The bundle's `config.json` is `plan.config_json` written byte-for-byte by
 /// production code; this function never touches the JSON.
+/// Locate the freshly built `kata-oci-hook` next to the test binary and pin it
+/// by path and sha256.
+fn oci_hook_pin() -> kata_provider_protocol::PinnedRuntime {
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    for dir in exe.ancestors().skip(1) {
+        let candidate = dir.join("kata-oci-hook");
+        if candidate.is_file() {
+            let bytes = std::fs::read(&candidate).expect("reading kata-oci-hook bytes");
+            return kata_provider_protocol::PinnedRuntime {
+                store_path: candidate
+                    .to_str()
+                    .expect("kata-oci-hook path is UTF-8")
+                    .to_owned(),
+                sha256: kata_worker::oci_runtime::sha256_hex(&bytes),
+            };
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("target") {
+            break;
+        }
+    }
+    panic!(
+        "`kata-oci-hook` is not next to the test binary. Run `cargo build -p kata-oci-hook` in \
+         the same command."
+    );
+}
+
 fn stage(occurrence: u8, argv: &[&str]) -> Staged {
     assert!(
         Path::new(BUSYBOX).join("bin/busybox").is_file(),
@@ -307,13 +333,14 @@ fn stage(occurrence: u8, argv: &[&str]) -> Staged {
         AttemptContainment::new(parent.path().to_path_buf(), attempt_root.join("oci"))
             .expect("the parent is beneath the cgroup root and the state root is absolute");
 
+    let hook = oci_hook_pin();
     let plan = spec_for(
         &capsule,
         &environment(),
         &mounts,
         &containment,
         NetPolicy::Offline,
-        None,
+        &hook,
     )
     .expect("the staged capsule plans");
     assert_eq!(
@@ -775,7 +802,14 @@ fn the_containers_namespaces_ids_and_capabilities_are_observed_from_inside_body(
             "for n in user uts ipc cgroup net pid mnt; do echo \"$n $(readlink /proc/self/ns/$n)\"; \
              done > /out/ns; cat /proc/self/uid_map > /out/uid_map; \
              cat /proc/self/gid_map > /out/gid_map; grep '^Cap' /proc/self/status > /out/caps; \
-             cat /proc/net/dev > /out/netdev; busybox ip addr > /out/ipaddr 2>&1; true",
+             cat /proc/net/dev > /out/netdev; busybox ip addr > /out/ipaddr 2>&1; \
+             busybox nc -l -p 18999 -e busybox echo LOOPBACK_OK & pid=$!; \
+             i=0; while [ $i -lt 50 ]; do \
+               if busybox nc -w 1 127.0.0.1 18999 > /out/loopback_tcp 2>/dev/null \
+                  && [ -s /out/loopback_tcp ]; then break; fi; \
+               i=$((i + 1)); busybox sleep 0.05; \
+             done; \
+             kill $pid 2>/dev/null; wait $pid 2>/dev/null; true",
         ],
     );
     let (exit, stdout, stderr) = run(&staged);
@@ -864,11 +898,34 @@ fn the_containers_namespaces_ids_and_capabilities_are_observed_from_inside_body(
         .lines()
         .find(|line| line.contains(" lo:"))
         .is_some_and(|line| line.contains(",UP") || line.contains("<UP"));
+    assert!(
+        lo_up,
+        "offline container must have `lo` UP via kata-oci-hook loopback-up: {ipaddr}"
+    );
+    assert!(
+        ipaddr.contains("127.0.0.1/8"),
+        "offline container must bind 127.0.0.1/8 on `lo`: {ipaddr}"
+    );
+    if std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6")
+        .is_ok_and(|value| value.trim() == "0")
+    {
+        assert!(
+            ipaddr.contains("::1/128"),
+            "host IPv6 is enabled, so offline container must bind ::1/128 on `lo`: {ipaddr}"
+        );
+    }
+    let loopback_tcp = read("loopback_tcp");
+    assert_eq!(
+        loopback_tcp.trim(),
+        "LOOPBACK_OK",
+        "intra-container TCP loopback on 127.0.0.1 must succeed inside an offline capsule; \
+         got {loopback_tcp:?} (ipaddr: {ipaddr})"
+    );
 
     println!(
         "OCI-BUNDLE inside-observed container={} namespaces-distinct={} uid_map=0:{}:1 \
          gid_map=0:{}:1 CapEff=0 CapPrm=0 CapAmb=0 CapBnd=0 interfaces=lo lo-up={lo_up} \
-         youki={}",
+         loopback-tcp=LOOPBACK_OK youki={}",
         staged.plan.container_id,
         NAMESPACES.join(","),
         me.uid(),

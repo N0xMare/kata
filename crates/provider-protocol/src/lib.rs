@@ -117,13 +117,13 @@ pub struct CertificateVersion(pub u16);
 ///   point the container's stdin at `/dev/null` and answer `accepted` — after
 ///   which kata would write a session handshake into a FIFO no process is
 ///   reading and wait out the whole wall budget.
-/// * `OciBundlePlan::egress_hook` — an `Egress` capsule's
-///   `hooks.createContainer` entries run as the RUNTIME's child inside the
-///   container's network namespace, outside every bound the capsule's own
-///   process is under; a provider that execs whatever hook path the bytes name,
-///   without proving the bytes are the ones kata pinned, is the substitution
-///   class `PinnedRuntime` exists for. A defaulted field would let an `Egress`
-///   assignment read as hookless.
+/// * [`OciBundlePlan::hooks`] — every capsule's `hooks.createContainer` entries
+///   run as the RUNTIME's child inside the container's network namespace, outside
+///   every bound the capsule's own process is under; a provider that execs whatever
+///   hook path or argv the bytes name, without proving both the binary digest and
+///   the authorized [`OciHookMode`] (`LoopbackOnly` vs `LoopbackAndEgress`), would
+///   allow `hand-listener` smuggling on an `Offline` capsule or an unpinned binary
+///   in `createContainer`.
 ///
 /// The assignment carries no program, argv, environment or working directory of
 /// its own: the stage's are `process.args`, `process.env` and `process.cwd` inside
@@ -132,17 +132,20 @@ pub struct CertificateVersion(pub u16);
 /// `AssignStage::lease_until_boottime_ns` and `SupervisorFrame::LeaseUntil`
 /// (ADR 0003 §4); version 11 typed `OciBundlePlan::rootfs_mountpoints` as
 /// [`RootfsMountpoint`]s carrying their [`RootfsMountpointKind`], so a
-/// regular-file Nix store closure entry gets a FILE mountpoint. An older peer is
-/// refused at the handshake by its number rather than surfacing as an
-/// undecodable frame.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
+/// regular-file Nix store closure entry gets a FILE mountpoint; version 12
+/// replaced `OciBundlePlan::egress_hook` with a required [`OciHookPlan`]
+/// (`hooks`) carrying [`OciHookMode`] so every capsule raises guest loopback via
+/// `kata-oci-hook loopback-up` while `kata-provider-youki` strictly refuses
+/// `hand-listener` on `LoopbackOnly` plans. An older peer is refused at the
+/// handshake by its number rather than surfacing as an undecodable frame.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(12);
 
 /// The highest protocol this build can speak.
 ///
 /// A peer above this is refused as [`ProviderRefusal::ProtocolTooNew`], whose
 /// operator recourse is the OPPOSITE of
 /// [`ProviderRefusal::ProtocolTooOld`]'s — upgrade the MAIN, not the provider.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(11);
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(12);
 
 /// The certificate vocabulary this build understands.
 ///
@@ -389,9 +392,9 @@ pub fn read_frame<R: std::io::Read, T: serde::de::DeserializeOwned>(
 /// that simply omits the key decodes to `None` with no attribute anywhere in
 /// sight. Every `Option` on this wire means *"kata resolved none"* or *"the
 /// provider has none"*, which is a decision — so an absent key would be read as a
-/// decision nobody made. [`OciBundlePlan::egress_hook`] is the sharpest case:
-/// omitted, an `Egress` capsule's plan would read as hookless, and its hooks would
-/// be dropped while both sides answered `completed`.
+/// decision nobody made. [`OciBundlePlan::cgroup_parent`] is a sharp case:
+/// omitted, a plan without a parent cgroup would slip past key-presence checks
+/// instead of being refused at decode.
 ///
 /// Naming a `deserialize_with` makes serde require the key, because it can no
 /// longer assume the field's own `Default`. `a_present_null_and_an_absent_key_are_different_frames`
@@ -739,29 +742,42 @@ pub struct OciBundlePlan {
     /// shell stage needs, and neither answer can be a default — see
     /// [`OciStdio`].
     pub stdio: OciStdio,
-    /// The `kata-oci-hook` binary kata pinned for an `Egress` capsule's
-    /// `hooks.createContainer` entries — `None` on an `Offline` plan, which
-    /// carries no hooks at all.
+    /// The `kata-oci-hook` contract kata pinned for this container's
+    /// `hooks.createContainer` entries.
     ///
-    /// # The two halves must agree, and the provider is where it is checked
-    ///
-    /// A `createContainer` hook runs as the RUNTIME's child — inside the
-    /// container's network namespace but on the host's mount namespace, with
-    /// the runtime's own capabilities — which is code execution OUTSIDE every
-    /// bound the capsule's own `CapEff=0` init is under. So
-    /// `kata-provider-youki` refuses each disagreement the pair can carry:
-    /// hooks rendered where the plan says `None`, a `Some` whose
-    /// `config.json` registers no `createContainer` entries, a `createContainer`
-    /// `path` that is not this binary, an entry on any hook phase kata does not
-    /// render, and — `hook_digest_mismatch` — bytes at `store_path` that do not
-    /// hash to `sha256`.
-    ///
-    /// `required_option` rather than serde's silent `Option` default, for the
-    /// reason every field here carries it: a plan that omitted the key would
-    /// decode as `None`, and an egress capsule would start with its hooks
-    /// silently dropped.
-    #[serde(deserialize_with = "required_option")]
-    pub egress_hook: Option<PinnedRuntime>,
+    /// Required on EVERY plan (`Offline` and `Egress` alike):
+    /// `kata-provider-youki` enforces exact agreement between [`OciHookPlan::mode`],
+    /// [`OciHookPlan::program`], and the `hooks` object inside
+    /// [`Self::config_json`] before starting the runtime, strictly refusing
+    /// `hand-listener` on [`OciHookMode::LoopbackOnly`] plans, any foreign hook
+    /// phase or hook key, and any `hook_digest_mismatch`.
+    pub hooks: OciHookPlan,
+}
+
+/// Which `hooks.createContainer` subcommands `kata-provider-youki` authorizes
+/// for this container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OciHookMode {
+    /// Offline capsule: ONLY `loopback-up`; `hand-listener` is strictly refused.
+    LoopbackOnly,
+    /// Egress capsule: `loopback-up` followed by `hand-listener`.
+    LoopbackAndEgress,
+}
+
+/// The pinned `kata-oci-hook` binary and authorized hook mode for an
+/// [`OciBundlePlan`].
+///
+/// Carried as a non-optional struct with `#[serde(deny_unknown_fields)]` so an
+/// unhooked or unpinned plan is unrepresentable on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OciHookPlan {
+    /// Whether only `loopback-up` or both `loopback-up` and `hand-listener` are
+    /// authorized in `config.json`.
+    pub mode: OciHookMode,
+    /// The exact `kata-oci-hook` binary kata pinned by store path and sha256.
+    pub program: PinnedRuntime,
 }
 
 /// How a container init's `stdin`, `stdout` and `stderr` are connected.
@@ -2081,27 +2097,24 @@ mod tests {
     /// Every `Option` on this wire means *"kata resolved none"* or *"the provider
     /// has none"* — a decision. Serde's own treatment of `Option` would accept an
     /// omitted key as that decision, which is a `#[serde(default)]` this protocol
-    /// forbids, arriving without the attribute that names it. Asserted on
-    /// [`OciBundlePlan::egress_hook`] because that is the field with teeth: read as
-    /// `None`, an `Egress` capsule's hooks are dropped and both sides answer
-    /// `completed`.
+    /// forbids, arriving without the attribute that names it.
     ///
-    /// **Would red if:** `required_option` were dropped from any of the five
+    /// **Would red if:** `required_option` were dropped from any of the four
     /// `Option` fields on this wire — the loop below covers all of them.
     #[test]
     fn a_present_null_and_an_absent_key_are_different_frames() {
-        let plan = oci_plan();
-        assert_eq!(plan.egress_hook, None, "the fixture is hookless");
+        let mut plan = oci_plan();
+        plan.cgroup_parent = None;
         let encoded = serde_json::to_value(&plan).expect("json");
         assert_eq!(
-            encoded["egress_hook"],
+            encoded["cgroup_parent"],
             serde_json::Value::Null,
             "a `None` is written as an explicit null, so the absent case below is not what an \
              honest peer produces"
         );
         assert_eq!(
             serde_json::from_value::<OciBundlePlan>(encoded.clone())
-                .expect("a null egress hook decodes"),
+                .expect("a null cgroup_parent decodes"),
             plan
         );
 
@@ -2110,7 +2123,7 @@ mod tests {
             (
                 "oci_plan.cgroup_parent",
                 encoded.clone(),
-                vec!["cgroup_parent", "egress_hook"],
+                vec!["cgroup_parent"],
             ),
             (
                 "basis.delegated_cgroup_parent",
@@ -2169,8 +2182,8 @@ mod tests {
             }
         }
         assert_eq!(
-            covered, 5,
-            "there are five `Option` fields on this wire and every one of them must be covered here"
+            covered, 4,
+            "there are four `Option` fields on this wire and every one of them must be covered here"
         );
     }
 
@@ -2241,7 +2254,13 @@ mod tests {
             ),
             state_root: "/var/lib/kata/attempts/fixture/oci".to_owned(),
             stdio: OciStdio::Captured,
-            egress_hook: None,
+            hooks: OciHookPlan {
+                mode: OciHookMode::LoopbackOnly,
+                program: PinnedRuntime {
+                    store_path: "/var/lib/kata/providers/0000000000000000/kata-oci-hook".to_owned(),
+                    sha256: "1".repeat(64),
+                },
+            },
         }
     }
 
@@ -2394,7 +2413,7 @@ mod tests {
                 "cgroup_parent",
                 "config_json",
                 "container_id",
-                "egress_hook",
+                "hooks",
                 "rootfs_mountpoints",
                 "state_root",
                 "stdio",
@@ -2706,16 +2725,76 @@ mod tests {
         .expect_err("a kind outside the closed vocabulary is refused");
     }
 
-    /// **Version 11 refuses a version-10 peer at the handshake**: v10's
-    /// mountpoints were bare strings, so a v10 provider would mis-decode every
-    /// assignment.
+    /// **Version 12 requires `hooks: OciHookPlan` (refusing absent, null, unknown
+    /// fields, and unknown modes) and refuses a version-11 peer at the handshake.**
     #[test]
-    fn protocol_eleven_refuses_a_version_ten_peer() {
-        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(11));
-        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(11));
+    fn oci_hook_plan_round_trips_and_refuses_absent_null_or_unknown_fields() {
+        for (mode, label) in [
+            (OciHookMode::LoopbackOnly, "loopback_only"),
+            (OciHookMode::LoopbackAndEgress, "loopback_and_egress"),
+        ] {
+            let mut plan = oci_plan();
+            plan.hooks.mode = mode;
+            let encoded = serde_json::to_value(&plan).expect("json");
+            assert_eq!(encoded["hooks"]["mode"], serde_json::json!(label));
+            let decoded: OciBundlePlan = serde_json::from_value(encoded).expect("decodes");
+            assert_eq!(decoded, plan);
+        }
+
+        // Absent `hooks` refused.
+        let mut absent = serde_json::to_value(oci_plan()).expect("json");
+        absent.as_object_mut().unwrap().remove("hooks");
+        assert!(
+            serde_json::from_value::<OciBundlePlan>(absent)
+                .expect_err("absent hooks must be refused")
+                .to_string()
+                .contains("hooks")
+        );
+
+        // Null `hooks` refused.
+        let mut null_hooks = serde_json::to_value(oci_plan()).expect("json");
+        null_hooks["hooks"] = serde_json::Value::Null;
+        assert!(
+            serde_json::from_value::<OciBundlePlan>(null_hooks).is_err(),
+            "null hooks must be refused"
+        );
+
+        // Unknown field on `hooks` refused.
+        let mut extra = serde_json::to_value(oci_plan()).expect("json");
+        extra["hooks"]["extra"] = serde_json::json!(1);
+        assert!(
+            serde_json::from_value::<OciBundlePlan>(extra)
+                .expect_err("unknown field on hooks refused")
+                .to_string()
+                .contains("extra")
+        );
+
+        // Unknown mode refused.
+        let mut bad_mode = serde_json::to_value(oci_plan()).expect("json");
+        bad_mode["hooks"]["mode"] = serde_json::json!("none");
+        assert!(serde_json::from_value::<OciBundlePlan>(bad_mode).is_err());
+
+        // Legacy v11 `egress_hook` key refused.
+        let mut legacy = serde_json::to_value(oci_plan()).expect("json");
+        legacy["egress_hook"] = serde_json::Value::Null;
+        assert!(
+            serde_json::from_value::<OciBundlePlan>(legacy)
+                .expect_err("v11 egress_hook key must be refused")
+                .to_string()
+                .contains("egress_hook")
+        );
+    }
+
+    /// **Version 12 refuses a version-11 peer at the handshake**: v11 carried
+    /// optional `egress_hook` without `OciHookMode`, so a v11 provider cannot
+    /// enforce `LoopbackOnly` vs `LoopbackAndEgress` hook verification.
+    #[test]
+    fn protocol_twelve_refuses_a_version_eleven_peer() {
+        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(12));
+        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion(12));
         let mut hello = hello_with(measured_certificate(DECLARED, basis()));
-        hello.protocol_version = ProtocolVersion(10);
-        let refusal = admit(&hello, DECLARED, None).expect_err("v10 is too old");
+        hello.protocol_version = ProtocolVersion(11);
+        let refusal = admit(&hello, DECLARED, None).expect_err("v11 is too old");
         assert_eq!(refusal.label(), "provider_protocol_too_old");
     }
 }

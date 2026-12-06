@@ -303,23 +303,9 @@ fn workspace_bin(name: &str) -> PathBuf {
     );
 }
 
-/// The host's `ip` — the `loopback-up` hook execs it by absolute path on the
-/// HOST rootfs (a createContainer hook sees the host's mounts inside the guest's
-/// netns), so a real iproute2 binary from PATH is the member the provider entry
-/// carries here.
-fn host_ip() -> PathBuf {
-    for candidate in ["/usr/bin/ip", "/usr/sbin/ip", "/bin/ip", "/sbin/ip"] {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return path.to_path_buf();
-        }
-    }
-    panic!("no iproute2 `ip` on this host — the `loopback-up` hook execs it by absolute path")
-}
-
-/// Provision the freshly built provider AND its two egress members into a
-/// by-hash store this rig owns: `kata-provider-youki`, `kata-oci-hook` and `ip`,
-/// all regular files the entry's content address covers.
+/// Provision the freshly built provider and `kata-oci-hook` into a by-hash
+/// store this rig owns — no host `ip` binary is copied (`loopback-up` speaks
+/// pure-Rust `NETLINK_ROUTE` directly).
 fn install_provider(root: &Path) -> OciProviderInstallation {
     let provider = workspace_bin("kata-provider-youki");
     let hook = workspace_bin("kata-oci-hook");
@@ -331,7 +317,6 @@ fn install_provider(root: &Path) -> OciProviderInstallation {
     )
     .expect("the provider bytes copy");
     std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
-    std::fs::copy(host_ip(), source.join("ip")).expect("the iproute2 member copies");
     let store_root = root.join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)

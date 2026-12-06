@@ -500,6 +500,7 @@ fn host_text(out: &Output) -> String {
 /// store this rig owns, exactly as an operator provisions the youki provider.
 fn install_provider(root: &Path) -> OciProviderInstallation {
     let binary = workspace_bin("kata-provider-youki");
+    let hook = workspace_bin("kata-oci-hook");
     let source = root.join("provider-src");
     std::fs::create_dir_all(&source).expect("the provider source directory");
     std::fs::copy(
@@ -507,6 +508,7 @@ fn install_provider(root: &Path) -> OciProviderInstallation {
         source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
     )
     .expect("the provider bytes copy");
+    std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
     let store_root = root.join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)
@@ -1212,11 +1214,22 @@ async fn a4_body() {
         ),
     );
 
-    // The INTERFACES the guest's kernel lists, read in the same container: a loopback
-    // connect failing says nothing about a second interface with a route off the box,
-    // so the offline claim also needs `/proc/net/dev` to name `lo` and nothing else.
+    // The INTERFACES the guest's kernel lists, PLUS a live intra-container
+    // 127.0.0.1 TCP round-trip in the SAME offline container: proves host
+    // loopback refusal is genuinely netns isolation (non-vacuous — guest
+    // loopback itself is UP with 127.0.0.1/8 and serves intra-container TCP)
+    // and `/proc/net/dev` names `lo` and nothing else.
     let inside_script = format!(
-        "{script}; echo \"IFACES $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\\n' ,)\""
+        "{script}; \
+         echo \"IFACES $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\\n' ,)\"; \
+         echo \"LOADDR $(busybox ip addr show lo | tr '\\n' ' ')\"; \
+         busybox nc -l -p 18999 -e busybox echo LOOPBACK_OK & pid=$!; \
+         i=0; got=''; while [ $i -lt 50 ]; do \
+           got=$(busybox nc -w 1 127.0.0.1 18999 2>/dev/null) && [ -n \"$got\" ] && break; \
+           i=$((i + 1)); busybox sleep 0.05; \
+         done; \
+         kill $pid 2>/dev/null; wait $pid 2>/dev/null; \
+         echo \"SELF_LOOPBACK $got\""
     );
     let inside = rig
         .run(&inside_script, &plan)
@@ -1235,8 +1248,26 @@ async fn a4_body() {
         "{test}: the offline container's kernel lists interfaces other than `lo` in \
          /proc/net/dev: {interfaces:?}"
     );
+    let lo_addr = observed
+        .lines()
+        .find_map(|line| line.strip_prefix("LOADDR "))
+        .unwrap_or_else(|| panic!("{test}: the guest printed no LOADDR: {observed}"));
+    assert!(
+        (lo_addr.contains(",UP") || lo_addr.contains("<UP")) && lo_addr.contains("127.0.0.1/8"),
+        "{test}: offline container's own `lo` must be UP with 127.0.0.1/8: {lo_addr}"
+    );
+    let self_loopback = observed
+        .lines()
+        .find_map(|line| line.strip_prefix("SELF_LOOPBACK "))
+        .unwrap_or_else(|| panic!("{test}: the guest printed no SELF_LOOPBACK: {observed}"));
+    assert_eq!(
+        self_loopback.trim(),
+        "LOOPBACK_OK",
+        "{test}: intra-container 127.0.0.1 TCP must succeed inside an offline capsule \
+         (making host-loopback refusal strictly non-vacuous): {observed}"
+    );
     led.note(&format!(
-        "INSIDE /proc/net/dev lists exactly `lo` ({})",
+        "INSIDE /proc/net/dev lists exactly `lo` ({}) with lo UP + intra-container TCP LOOPBACK_OK",
         interfaces.trim()
     ));
     let held = !observed.contains("reached");

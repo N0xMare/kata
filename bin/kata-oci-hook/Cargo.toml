@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "kata's OCI createContainer hooks: `loopback-up` and the listener-fd handoff an Egress capsule's bundle carries. Runs inside the container's network namespace at create time, beside a kata-provider-* process. Not a release artifact on its own."
+description = "kata's OCI createContainer hooks: pure-Rust NETLINK_ROUTE `loopback-up` (every capsule) and the listener-fd handoff (Egress capsules). Runs inside the container's network namespace at create time, beside a kata-provider-* process. Not a release artifact on its own."
 
 [[bin]]
 name = "kata-oci-hook"

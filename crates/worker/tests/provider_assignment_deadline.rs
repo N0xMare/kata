@@ -143,7 +143,13 @@ fn plan() -> OciBundlePlan {
         cgroup_parent: None,
         state_root: "/var/lib/kata/attempts/deadline/oci".to_owned(),
         stdio: OciStdio::Captured,
-        egress_hook: None,
+        hooks: kata_provider_protocol::OciHookPlan {
+            mode: kata_provider_protocol::OciHookMode::LoopbackOnly,
+            program: PinnedRuntime {
+                store_path: "/var/lib/kata/providers/deadline/kata-oci-hook".to_owned(),
+                sha256: "1".repeat(64),
+            },
+        },
     }
 }
 

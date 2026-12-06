@@ -90,7 +90,7 @@ use crate::egress_proxy::{
 };
 use crate::execution_route::{ExternalProviderAddress, ExternalProviderDeclaration, OciRoute};
 use crate::materialize::{BlobSource, MaterializedRoots, StorePathProbe, TreeResolver};
-use crate::oci_bundle::{BundleMounts, EgressHookInputs, spec_for};
+use crate::oci_bundle::{BundleMounts, spec_for};
 use crate::oci_cgroup::{AttemptContainment, OciParentCgroup};
 use crate::provider_store::{ProviderStore, ResolvedProvider};
 use crate::provider_supervisor::{
@@ -141,23 +141,52 @@ pub fn capsule_provider_spec(
 /// listener, so no value is more likely to be free than another.
 const EGRESS_GUEST_PORT: u16 = 19200;
 
-/// The provider-entry members an `Egress` capsule's hooks resolve to —
-/// [`ResolvedProvider::member`]'s doc gives the pin semantics (the entry's
-/// content address covers every member).
+/// The provider-entry member every capsule's `hooks.createContainer` resolves
+/// to (`loopback-up` on `Offline`, plus `hand-listener` on `Egress`).
 const OCI_HOOK_BINARY: &str = "kata-oci-hook";
-/// The iproute2 member `kata-oci-hook loopback-up` execs by absolute path.
-const OCI_HOOK_IP: &str = "ip";
 
-/// One `Egress` attempt's drive-time egress kit: the hook inputs the plan
-/// renders, the plumbing the guest env names and the allowlist the proxy
-/// enforces. Built in [`OciStageDriver::drive_under`] — after the provider
-/// resolution (the members come out of it) and before the plan (the inputs go
-/// into it) — so the three halves `spec_for` requires to agree are all present
-/// at once.
+/// Resolve and hash the provisioned `kata-oci-hook` binary from the verified
+/// by-hash provider store entry.
+///
+/// Called at Step 1 (immediately after `provider.resolve()`, BEFORE
+/// materialization) because EVERY rootless-OCI capsule (`Offline` and `Egress`
+/// alike) renders `hooks.createContainer` using this pin.
+pub(crate) fn resolve_oci_hook(
+    resolved: &ResolvedProvider,
+) -> Result<PinnedRuntime, OciDriveRefusal> {
+    let hook_path = resolved.member(OCI_HOOK_BINARY).ok_or_else(|| {
+        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
+            "the `{OCI_PROVIDER_NAME}` provider entry holds no `{OCI_HOOK_BINARY}` member, and \
+             rootless-OCI `createContainer` hooks cannot be rendered without it"
+        )))
+    })?;
+    let hook_bytes = std::fs::read(&hook_path).map_err(|error| {
+        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
+            "the provider entry's `{OCI_HOOK_BINARY}` member `{}` could not be read for its pin: \
+             {error}",
+            hook_path.display()
+        )))
+    })?;
+    let store_path = hook_path
+        .to_str()
+        .ok_or_else(|| {
+            OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
+                "the provider entry's `{OCI_HOOK_BINARY}` path is not UTF-8: {}",
+                hook_path.display()
+            )))
+        })?
+        .to_owned();
+    Ok(PinnedRuntime {
+        store_path,
+        sha256: crate::oci_runtime::sha256_hex(&hook_bytes),
+    })
+}
+
+/// One `Egress` attempt's drive-time egress kit: the plumbing the guest env
+/// names and the allowlist the proxy enforces. Built in
+/// [`OciStageDriver::drive_under`] before the plan so the two halves `spec_for`
+/// requires to agree are both present at once.
 pub(crate) struct EgressAttempt {
-    /// The `hooks.createContainer` render inputs: the pinned `kata-oci-hook`
-    /// and the provider entry's `ip`.
-    pub(crate) inputs: EgressHookInputs,
     /// The guest's plumbing: the `127.0.0.1:<port>` proxy endpoint and the
     /// host-side handoff socket the hook connects to.
     pub(crate) plumbing: EgressPlumbing,
@@ -167,14 +196,7 @@ pub(crate) struct EgressAttempt {
 }
 
 /// Build the egress kit for one capsule, or `None` for `Offline`.
-///
-/// The `Egress` arm's refusals are all pre-launch: a missing provider member is
-/// [`OciDriveRefusal::ProviderUnresolved`] (the entry kata resolved does not
-/// hold what an `Egress` capsule needs); an unreadable `kata-oci-hook` or a
-/// plumbing/allowlist the constructor refused is [`OciDriveRefusal::PlanRefused`]
-/// — both rule a container out before the provider is launched.
 pub(crate) fn egress_attempt(
-    resolved: &ResolvedProvider,
     capsule: &Capsule,
     attempt_root: &Path,
 ) -> Result<Option<EgressAttempt>, OciDriveRefusal> {
@@ -187,28 +209,6 @@ pub(crate) fn egress_attempt(
             .map(|authority| (authority.host().to_owned(), authority.port())),
     )
     .map_err(OciDriveRefusal::PlanRefused)?;
-    // The hook's own pin: the same `PinnedRuntime` shape `youki` carries, for
-    // the reason `EgressHookInputs::program` states — a createContainer hook
-    // runs with capabilities the `CapEff=0` init never holds.
-    let hook_path = resolved.member(OCI_HOOK_BINARY).ok_or_else(|| {
-        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
-            "the `{OCI_PROVIDER_NAME}` provider entry holds no `{OCI_HOOK_BINARY}` member, and an \
-             `Egress` capsule's `createContainer` hooks cannot be rendered without it"
-        )))
-    })?;
-    let hook_bytes = std::fs::read(&hook_path).map_err(|error| {
-        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
-            "the provider entry's `{OCI_HOOK_BINARY}` member `{}` could not be read for its pin: \
-             {error}",
-            hook_path.display()
-        )))
-    })?;
-    let ip = resolved.member(OCI_HOOK_IP).ok_or_else(|| {
-        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
-            "the `{OCI_PROVIDER_NAME}` provider entry holds no `{OCI_HOOK_IP}` member, and the \
-             `loopback-up` hook execs it by absolute path"
-        )))
-    })?;
     let plumbing = EgressPlumbing::loopback(
         attempt_root
             .join(ATTEMPT_EGRESS_DIRECTORY)
@@ -217,21 +217,6 @@ pub(crate) fn egress_attempt(
     )
     .map_err(OciDriveRefusal::PlanRefused)?;
     Ok(Some(EgressAttempt {
-        inputs: EgressHookInputs {
-            program: PinnedRuntime {
-                store_path: hook_path
-                    .to_str()
-                    .ok_or_else(|| {
-                        OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
-                            "the provider entry's `{OCI_HOOK_BINARY}` path is not UTF-8: {}",
-                            hook_path.display()
-                        )))
-                    })?
-                    .to_owned(),
-                sha256: crate::oci_runtime::sha256_hex(&hook_bytes),
-            },
-            ip,
-        },
         plumbing,
         allowlist,
     }))
@@ -1078,12 +1063,14 @@ impl OciStageDriver {
         assign_by: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<(PartialOutput, TeardownOutcome), OciDriveRefusal> {
-        // 1 — the provider's BYTES and the RUNTIME's bytes, before anything is
-        // written. See the order note on `drive`.
+        // 1 — the provider's BYTES (`kata-provider-youki` + `kata-oci-hook`)
+        // and the RUNTIME's bytes, before anything is written. See the order
+        // note on `drive`.
         let resolved = self
             .provider
             .resolve()
             .map_err(OciDriveRefusal::ProviderUnresolved)?;
+        let hook = resolve_oci_hook(&resolved)?;
         // PER STAGE, and this is the only thing about the certification that is
         // re-measured per stage. `crate::oci_runtime::certified_oci_route` takes the
         // certification once per worker process, so its digest would otherwise be a
@@ -1106,12 +1093,10 @@ impl OciStageDriver {
         .map_err(OciDriveRefusal::MaterializationRefused)?;
         let mounts = adapt_roots(&roots, attempt_root, request.capsule.budgets().memory_bytes)?;
 
-        // 2a — the EGRESS KIT, between the resolution (its members come out of
-        // `resolved`) and the plan (its inputs go in). `Some` only for an
-        // `Egress` capsule: the proxy environment rides the mounts so the three
-        // halves `spec_for` compares — the declared network, the mounts'
-        // plumbing and the hook inputs — all exist together or not at all.
-        let egress = egress_attempt(&resolved, request.capsule, attempt_root)?;
+        // 2a — the EGRESS KIT: `Some` only for an `Egress` capsule; the proxy
+        // environment rides the mounts so the declared network and the mounts'
+        // plumbing agree.
+        let egress = egress_attempt(request.capsule, attempt_root)?;
         let mounts = match &egress {
             Some(attempt) => mounts.with_egress(attempt.plumbing.clone()),
             None => mounts,
@@ -1136,6 +1121,7 @@ impl OciStageDriver {
                 request,
                 attempt_root,
                 &mounts,
+                &hook,
                 egress,
                 assign_by,
                 cancel,
@@ -1199,7 +1185,7 @@ impl OciStageDriver {
         request: &OciStageRequest<'_>,
         attempt_root: &Path,
         mounts: &BundleMounts,
-        egress: Option<&EgressHookInputs>,
+        hook: &PinnedRuntime,
     ) -> Result<(OciParentCgroup, kata_provider_protocol::OciBundlePlan), OciDriveRefusal> {
         let sweep_root = supervisor.outer_cgroup().ok_or({
             // A TYPED arm and not an `Os(String)`: nothing was attempted on the
@@ -1223,7 +1209,7 @@ impl OciStageDriver {
             mounts,
             &containment,
             request.network.clone(),
-            egress,
+            hook,
         )
         .map_err(OciDriveRefusal::PlanRefused)?;
         // A REAL comparison and not a `debug_assert!`: `just build` is a release
@@ -1282,6 +1268,7 @@ impl OciStageDriver {
     /// guard's lifetime be a block rather than a sequence of early returns: every `?`
     /// here drops the guard, which `rmdir`s the two directories, and the supervisor's
     /// own `contain` has already emptied the subtree by then.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         mut supervisor: ProviderSupervisor,
@@ -1289,6 +1276,7 @@ impl OciStageDriver {
         request: &OciStageRequest<'_>,
         attempt_root: &Path,
         mounts: &BundleMounts,
+        hook: &PinnedRuntime,
         egress: Option<EgressAttempt>,
         assign_by: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
@@ -1309,14 +1297,8 @@ impl OciStageDriver {
         // THE PREPARE BUDGET, again, as the last step before the assignment: the launch
         // and handshake above may have taken it past the bound. A refusal here goes out
         // through the same orderly shutdown as a plan refusal — nothing was assigned.
-        let planned = Self::plan_under(
-            &supervisor,
-            request,
-            attempt_root,
-            mounts,
-            egress.as_ref().map(|attempt| &attempt.inputs),
-        )
-        .and_then(|planned| refuse_past_the_prepare_budget(assign_by).map(|()| planned));
+        let planned = Self::plan_under(&supervisor, request, attempt_root, mounts, hook)
+            .and_then(|planned| refuse_past_the_prepare_budget(assign_by).map(|()| planned));
         let (parent, plan) = match planned {
             Ok(planned) => planned,
             Err(refusal) => {
