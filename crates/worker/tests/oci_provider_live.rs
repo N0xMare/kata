@@ -3095,7 +3095,9 @@ async fn a_regular_file_bind_mountpoint_body() {
 #[ignore = "HOST-DEPENDENT (pinned youki certified, its installed AppArmor profile, a \
             delegated user scope, the fixture closure's store path realised) AND \
             instrument-dependent (`cargo build -p kata-provider-youki`). Runs in the \
-            containment lane's `oci-live-smoke` step. Run it with `cargo build -p             kata-provider-youki --bin kata-provider-youki && cargo nextest run -p kata-worker -P             live-smoke -E 'binary(oci_provider_live) and test(multi_slot)' --run-ignored all`."]
+            containment lane's `oci-live-smoke` step. Run it with `cargo build -p \
+            kata-provider-youki --bin kata-provider-youki && cargo nextest run -p kata-worker -P \
+            live-smoke -E 'binary(oci_provider_live) and test(multi_slot)' --run-ignored all`."]
 fn two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_live() {
     delegated(
         "two_rootless_oci_capsules_execute_concurrently_in_multi_slot_worker_loop_live",
