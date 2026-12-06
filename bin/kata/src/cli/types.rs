@@ -362,6 +362,18 @@ pub enum RunCmd {
         #[arg(long, value_enum, default_value_t = WaitWakeOn::Terminal)]
         wake_on: WaitWakeOn,
     },
+    /// Print the unified diff of an isolated execution's candidate against its
+    /// base, riding the `candidate_diff` operation: the changed files, then the
+    /// diff, bounded by `--max-bytes` and narrowed by `--path`.
+    CandidateDiff {
+        execution_id: String,
+        /// Repo-relative file or directory to narrow the diff to.
+        #[arg(long)]
+        path: Option<String>,
+        /// Byte bound on the diff (1..=262144).
+        #[arg(long, default_value_t = kata_op_contract::requests::DEFAULT_CANDIDATE_DIFF_MAX_BYTES, value_parser = clap::value_parser!(u32).range(1..=i64::from(kata_op_contract::requests::MAX_CANDIDATE_DIFF_MAX_BYTES)))]
+        max_bytes: u32,
+    },
     /// Approve a parked human gate.
     Approve {
         execution_id: String,

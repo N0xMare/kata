@@ -42,6 +42,9 @@ pub enum Operation {
     Resume,
     /// Fetch bounded output/logs for one stage (defaults to the failed or last-active stage).
     StageOutput,
+    /// Read a bounded unified diff of an execution's candidate against its base,
+    /// optionally narrowed to one path (`kata run candidate-diff`).
+    CandidateDiff,
     /// Read a compact cluster snapshot: workers, active/paused runs, pending approvals, workflows.
     ClusterStatus,
     /// Promote a candidate execution's workspace.
@@ -83,6 +86,7 @@ impl Operation {
         Operation::Pause,
         Operation::Resume,
         Operation::StageOutput,
+        Operation::CandidateDiff,
         Operation::ClusterStatus,
         Operation::Approve,
         Operation::Reject,
@@ -106,6 +110,7 @@ impl Operation {
             Operation::Pause => "pause",
             Operation::Resume => "resume",
             Operation::StageOutput => "stage_output",
+            Operation::CandidateDiff => "candidate_diff",
             Operation::ClusterStatus => "cluster_status",
             Operation::Approve => "approve",
             Operation::Reject => "reject",
@@ -140,6 +145,9 @@ impl Operation {
             Operation::Resume => "Resume a paused execution immediately.",
             Operation::StageOutput => {
                 "Fetch tail-bounded JSON/text output for one stage (defaults to the failed or last-active stage)."
+            }
+            Operation::CandidateDiff => {
+                "Bounded unified diff of a run's candidate vs its base, optionally for one path."
             }
             Operation::ClusterStatus => {
                 "Compact snapshot of live workers, active/paused run counts, pending approvals, and available workflows."
@@ -188,6 +196,7 @@ mod tests {
                 | Operation::Pause
                 | Operation::Resume
                 | Operation::StageOutput
+                | Operation::CandidateDiff
                 | Operation::ClusterStatus
                 | Operation::Approve
                 | Operation::Reject
@@ -198,12 +207,12 @@ mod tests {
             };
             assert!(covered);
         }
-        assert_eq!(Operation::ALL.len(), 16);
+        assert_eq!(Operation::ALL.len(), 17);
 
         let mut names: Vec<&str> = Operation::ALL.iter().map(|op| op.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 16, "operation wire names must be unique");
+        assert_eq!(names.len(), 17, "operation wire names must be unique");
     }
 
     #[test]

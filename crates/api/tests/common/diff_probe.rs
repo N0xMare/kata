@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 //! A workspace provider that delegates to a real [`kata_vcs::JjBackend`],
-//! counting `recorded_commit_diff` calls and, once told to, refusing them.
+//! counting `recorded_commit_diff` and `recorded_commit_text_diff` calls and,
+//! once told to, refusing the former.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +28,9 @@ use ulid::Ulid;
 pub struct DiffProbe {
     inner: Arc<JjBackend>,
     diff_calls: AtomicUsize,
+    text_diff_calls: AtomicUsize,
     fail_diff: AtomicBool,
+    fail_diff_network: AtomicBool,
 }
 
 impl DiffProbe {
@@ -35,7 +38,9 @@ impl DiffProbe {
         Self {
             inner,
             diff_calls: AtomicUsize::new(0),
+            text_diff_calls: AtomicUsize::new(0),
             fail_diff: AtomicBool::new(false),
+            fail_diff_network: AtomicBool::new(false),
         }
     }
 
@@ -43,8 +48,18 @@ impl DiffProbe {
         self.diff_calls.load(Ordering::SeqCst)
     }
 
+    pub fn text_diff_calls(&self) -> usize {
+        self.text_diff_calls.load(Ordering::SeqCst)
+    }
+
     pub fn fail_diff(&self) {
+        self.fail_diff_network.store(false, Ordering::SeqCst);
         self.fail_diff.store(true, Ordering::SeqCst);
+    }
+
+    pub fn fail_diff_network(&self) {
+        self.fail_diff.store(false, Ordering::SeqCst);
+        self.fail_diff_network.store(true, Ordering::SeqCst);
     }
 }
 
@@ -409,6 +424,11 @@ impl ExecutionWorkspaceProvider for DiffProbe {
         head_commit: &str,
     ) -> KataResult<Vec<RecordedPathChange>> {
         self.diff_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_diff_network.load(Ordering::SeqCst) {
+            return Err(KataError::Network(
+                "injected recorded_commit_diff transport error".into(),
+            ));
+        }
         if self.fail_diff.load(Ordering::SeqCst) {
             return Err(KataError::Internal(
                 "injected recorded_commit_diff refusal".into(),
@@ -424,6 +444,7 @@ impl ExecutionWorkspaceProvider for DiffProbe {
         max_bytes: usize,
         path: Option<&str>,
     ) -> KataResult<RecordedTextDiff> {
+        self.text_diff_calls.fetch_add(1, Ordering::SeqCst);
         ExecutionWorkspaceProvider::recorded_commit_text_diff(
             &*self.inner,
             base_commit,

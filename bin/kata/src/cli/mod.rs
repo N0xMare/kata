@@ -112,8 +112,8 @@ pub enum Command {
     },
     /// Submit a workflow (packing local `.star` files into a SourceBundle) or
     /// invoke run-scoped operator controls (`list`, `show`, `output`, `current`,
-    /// `wait`, `approve`, `reject`, `cancel`, `promote`, `park`, `forge-reconcile`,
-    /// `discharge-stop`).
+    /// `wait`, `candidate-diff`, `approve`, `reject`, `cancel`, `promote`, `park`,
+    /// `forge-reconcile`, `discharge-stop`).
     Run {
         #[command(subcommand)]
         cmd: Option<RunCmd>,

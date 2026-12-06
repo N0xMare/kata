@@ -55,8 +55,9 @@
 //!
 //! Three operations have no method here at all: `author` and `check` are
 //! workstation-local, and `discharge_stop` is reachable only through the
-//! untyped [`KataClient::invoke_op`]. [`KataClient::forge_reconcile`] and
-//! [`KataClient::wait`] are the typed methods over `POST /ops/{operation}`:
+//! untyped [`KataClient::invoke_op`]. [`KataClient::forge_reconcile`],
+//! [`KataClient::wait`] and [`KataClient::candidate_diff`] are the typed methods
+//! over `POST /ops/{operation}`:
 //! they decode the operation's envelope, a refusal as
 //! [`KataClientError::OperationRefused`]. The convention
 //! fixes what the operations this SDK fronts are CALLED, not which ones it
@@ -90,8 +91,10 @@ pub use client::{
 pub use error::KataClientError;
 pub use events::{EventFrame, EventFrameStream, EventStream};
 pub use execution::Execution;
-pub use kata_op_contract::requests::{WaitCondition, WaitRequest};
-pub use kata_op_contract::responses::{ReconciledForgeExport, ReconciledForgeIntent, WaitResponse};
+pub use kata_op_contract::requests::{CandidateDiffRequest, WaitCondition, WaitRequest};
+pub use kata_op_contract::responses::{
+    CandidateDiffResponse, ReconciledForgeExport, ReconciledForgeIntent, WaitResponse,
+};
 pub use types::{
     AgentRunAgentCapability, AgentRunCapabilities, AgentRunFeatureFlags, AgentRunId,
     AgentRunLocalCapacity, AgentRunOutput, AgentRunRequest, AgentRunResult, AgentRunStatus,

@@ -11,7 +11,8 @@
 //!
 //! * [`Operation`] — the closed set of class-A operator operations that bind
 //!   existing engine methods today (Author / Check / Run / Observe / List / Wait /
-//!   Pause / Resume / StageOutput / ClusterStatus / Approve / Reject / Cancel /
+//!   Pause / Resume / StageOutput / CandidateDiff / ClusterStatus / Approve /
+//!   Reject / Cancel /
 //!   Promote / DischargeStop / ForgeReconcile). Class-B
 //!   ops (InspectCache, InspectReplay, InspectCas, DebugFailure, Park) are
 //!   deliberately NOT present — they attach once the engine exposes stable

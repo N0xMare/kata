@@ -1203,6 +1203,35 @@ async fn row_n_wait_wakes_on_a_settled_run_and_refuses_an_unknown_id() {
 }
 
 // ===========================================================================
+// ROW O — `candidate_diff` through the shared dispatch.
+// VERIFIED: a non-isolated run has no candidate to diff (`conflict`), an
+// unknown id is `not_found`, and an out-of-range bound is refused `usage`.
+// Real isolated diffs are proven in `op_dispatch_wait_diff_tests.rs`.
+// ===========================================================================
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn row_o_candidate_diff_refuses_typed_without_a_candidate() {
+    let lib = write_workflow_lib();
+    let engine = boot_engine(lib.path());
+
+    let id = run_workflow(&engine.executor, "agent-accept-smoke").await;
+    observe_until_terminal(&engine.executor, &id).await;
+
+    for (args, code) in [
+        (json!({"execution_id": id}), "conflict"),
+        (
+            json!({"execution_id": ulid::Ulid::new().to_string()}),
+            "not_found",
+        ),
+        (json!({"execution_id": id, "max_bytes": 0}), "usage"),
+    ] {
+        let refused = op(&engine.executor, Operation::CandidateDiff, args.clone()).await;
+        assert_eq!(refused["ok"], false, "{args}: {refused}");
+        assert_eq!(refused["error"]["code"], code, "{args}: {refused}");
+    }
+}
+
+// ===========================================================================
 // Full-surface guard — the runtime companion to the exhaustive dispatch match.
 //
 // Iterate `Operation::ALL`: every op must map (via an exhaustive match, so
@@ -1227,6 +1256,7 @@ fn covering_row(op: Operation) -> &'static str {
         Operation::Pause => "row_k (durable stage-boundary pause + terminal conflict)",
         Operation::Resume => "row_k (resume wakes paused execution to completion)",
         Operation::StageOutput => "row_l (tail-bounded stage_output retrieval)",
+        Operation::CandidateDiff => "row_o (candidate_diff refuses typed without a candidate)",
         Operation::ClusterStatus => "row_l (compact worker/run/workflow cluster snapshot)",
         Operation::Approve => "row_b (park → approve → terminal)",
         Operation::Reject => "row_c (park → reject → terminal failed)",
@@ -1249,7 +1279,7 @@ async fn every_operation_has_a_driver_row() {
     }
     // Belt-and-braces: the count must match so a variant removed from ALL (but
     // still matched above) is also caught.
-    assert_eq!(Operation::ALL.len(), 16, "expected 16 class-A operations");
+    assert_eq!(Operation::ALL.len(), 17, "expected 17 class-A operations");
 }
 
 // ===========================================================================

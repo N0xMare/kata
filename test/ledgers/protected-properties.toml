@@ -15160,12 +15160,12 @@ reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in 
 acknowledged = true
 [[construct]]
 id = "op-contract"
-statement = "The class-A operations are one closed set of exactly 16 with unique, stable snake_case wire names; each has one request and one response type whose JSON Schemas one descriptor table publishes in Operation::ALL order; and every operation's response travels in the uniform versioned envelope {op, schema_version, ok, data | error}"
+statement = "The class-A operations are one closed set of exactly 17 with unique, stable snake_case wire names; each has one request and one response type whose JSON Schemas one descriptor table publishes in Operation::ALL order; and every operation's response travels in the uniform versioned envelope {op, schema_version, ok, data | error}"
 host_dependent = false
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "a closed set of 16 operations, one request and one response schema each, answered in the versioned envelope"
+quote = "a closed set of 17 operations, one request and one response schema each, answered in the versioned envelope"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15173,7 +15173,7 @@ binary = "lib"
 test = "operation::tests::all_variants_are_covered_and_unique"
 kind = "host-free"
 layer = "L1"
-pins = "ALL has 16 entries and 16 distinct as_str names"
+pins = "ALL has 17 entries and 17 distinct as_str names"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15205,7 +15205,7 @@ binary = "lib"
 test = "descriptor::tests::every_response_type_names_the_operation_that_publishes_its_schema"
 kind = "host-free"
 layer = "L1"
-pins = "for each of the 16 response types R, some descriptor has op == R::OP and response_schema == schema_for!(R)"
+pins = "for each of the 17 response types R, some descriptor has op == R::OP and response_schema == schema_for!(R)"
 
 [[construct.cell]]
 package = "kata-op-contract"
@@ -15788,7 +15788,7 @@ acknowledged = true
 
 [[construct]]
 id = "op-dispatch-node-operations"
-statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail, and — compact or not — one stage row per stage in stage-id order (status, loop iteration, elapsed, an exit_code read only off the accepted output, token_usage from the accepted output or a failed stage's terminal charge) with a state_cursor that moves when that state moves, the candidate commit and parked ref, the changed files of a settled candidate (no VCS diff while the run is in flight; a refused diff reports none and observe still answers), and a live attempt's bounded progress ring unless its stage's progress_visibility is off or the run is terminal; list returns most recent first honouring limit; wait (a multi-run select over 1..=MAX_WAIT_EXECUTION_IDS ids, bounded by timeout_secs in 1..=MAX_WAIT_TIMEOUT_SECS, refused `usage` outside it, never clamped) wakes on a watched run settling, or under stage_change on its state_cursor moving or a stale known_states cursor at entry, names the woken ids in request order, answers an elapsed bound as a success with timed_out and no woken id, and snapshots every watched run compact; an absent execution or workflow is not_found"
+statement = "On the shared dispatch: author is a `usage` refusal (workstation-local); check compiles one NAMED workflow (all=true is a workstation-local `usage`); run takes exactly one source, compiles an inline body (a bad one is `usage` with diagnostics), submits, and with `wait` polls to terminal within a bound in 1..=MAX_RUN_WAIT_SECS (an expired bound is a success with wait_timed_out); observe projects status, terminal, current/last stage, failure_reason, stage_outputs and terminal_detail, and — compact or not — one stage row per stage in stage-id order (status, loop iteration, elapsed, an exit_code read only off the accepted output, token_usage from the accepted output or a failed stage's terminal charge) with a state_cursor that moves when that state moves, the candidate commit and parked ref, the changed files of a settled candidate (no VCS diff while the run is in flight; a refused diff reports none and observe still answers), and a live attempt's bounded progress ring unless its stage's progress_visibility is off or the run is terminal; list returns most recent first honouring limit; wait (a multi-run select over 1..=MAX_WAIT_EXECUTION_IDS ids, bounded by timeout_secs in 1..=MAX_WAIT_TIMEOUT_SECS, refused `usage` outside it, never clamped) wakes on a watched run settling, or under stage_change on its state_cursor moving or a stale known_states cursor at entry, names the woken ids in request order, answers an elapsed bound as a success with timed_out and no woken id, and snapshots every watched run compact; candidate_diff answers an isolated run's base and candidate commits, parked ref, sorted changed files and the unified diff git writes, narrowed to a repo-relative file or directory by a prefix the provider applies (an earlier file past the bound does not crowd it out), bounded by max_bytes in 1..=MAX_CANDIDATE_DIFF_MAX_BYTES (refused `usage` outside it, never clamped) and cut at a whole line with truncated and no total_bytes, answers a candidate equal to its base empty with no VCS call, refuses a blank, absolute, backslashed, empty-segment, `.` or `..` path `usage`, a run with no candidate `conflict` and a node with no workspace provider `capacity`; an absent execution or workflow is not_found"
 host_dependent = false
 
 [[construct.citation]]
@@ -15954,6 +15954,46 @@ test = "malformed_waits_are_refused"
 kind = "host-free"
 layer = "L1"
 pins = "wait refuses `usage` for no ids, 33 ids, a blank id, timeout_secs 0 and 601; an unknown or malformed id is `not_found`"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_parked_candidate_diff_is_the_diff_git_writes"
+kind = "host-free"
+layer = "L1"
+pins = "a failed isolated run's candidate_diff names parked/<exec>, the base git names at main and the commit git names at the parked ref, exactly the paths `git diff --name-only` lists (sorted) and byte for byte the diff git writes, with truncated false and total_bytes the diff's length"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_path_narrows_the_candidate_diff_past_a_huge_earlier_file"
+kind = "host-free"
+layer = "L1"
+pins = "behind a >64 KiB a_huge.txt and under a 4096-byte bound, path crates/b/ answers exactly crates/b/beta.rs and crates/b/gamma/g.rs (not crates/bb.rs) and git's own `-- crates/b` diff untruncated; path crates/b/beta.rs answers that one file and git's diff of it; an unmatched path answers no files, an empty diff, truncated false and total_bytes 0"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_bounded_candidate_diff_ends_on_a_whole_line"
+kind = "host-free"
+layer = "L1"
+pins = "a 500-byte bound over a longer diff answers a newline-ended prefix of git's diff no longer than the bound, truncated true and total_bytes absent"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_candidate_equal_to_its_base_spends_zero_vcs_calls"
+kind = "host-free"
+layer = "L1"
+pins = "a candidate equal to its base answers both commits equal, no files, an empty diff, truncated false and total_bytes 0, with the counting provider reading 0 recorded_commit_diff and 0 recorded_commit_text_diff calls"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "candidate_diff_refusals_are_typed"
+kind = "host-free"
+layer = "L1"
+pins = "candidate_diff refuses an unknown, malformed or blank id `not_found`; max_bytes 0 and 262145 `usage`; paths '', '  ', '/', '/abs', '../x', 'a/../b', '.', 'a//b', a backslash and a NUL `usage` with no VCS call; a non-isolated run `conflict`; a node with no workspace provider `capacity` for a real diff yet an empty answer for a candidate equal to its base"
 
 [[construct.unpinned]]
 missing = "clause"

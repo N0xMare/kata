@@ -9,15 +9,16 @@
 use crate::envelope::OpResponse;
 use crate::operation::Operation;
 use crate::requests::{
-    ApproveRequest, AuthorRequest, CancelRequest, CheckRequest, ClusterStatusRequest,
-    DischargeStopRequest, ForgeReconcileRequest, ListRequest, ObserveRequest, PauseRequest,
-    PromoteRequest, RejectRequest, ResumeRequest, RunRequest, StageOutputRequest, WaitRequest,
+    ApproveRequest, AuthorRequest, CancelRequest, CandidateDiffRequest, CheckRequest,
+    ClusterStatusRequest, DischargeStopRequest, ForgeReconcileRequest, ListRequest, ObserveRequest,
+    PauseRequest, PromoteRequest, RejectRequest, ResumeRequest, RunRequest, StageOutputRequest,
+    WaitRequest,
 };
 use crate::responses::{
-    ApproveResponse, AuthorResponse, CancelResponse, CheckResponse, ClusterStatusResponse,
-    DischargeStopResponse, ForgeReconcileResponse, ListResponse, ObserveResponse, PauseResponse,
-    PromoteResponse, RejectResponse, ResumeResponse, RunResponse, StageOutputResponse,
-    WaitResponse,
+    ApproveResponse, AuthorResponse, CancelResponse, CandidateDiffResponse, CheckResponse,
+    ClusterStatusResponse, DischargeStopResponse, ForgeReconcileResponse, ListResponse,
+    ObserveResponse, PauseResponse, PromoteResponse, RejectResponse, ResumeResponse, RunResponse,
+    StageOutputResponse, WaitResponse,
 };
 
 /// The published contract for one operation: its stable name plus the derived
@@ -63,6 +64,7 @@ macro_rules! operation_table {
             (Operation::Pause, PauseRequest, PauseResponse),
             (Operation::Resume, ResumeRequest, ResumeResponse),
             (Operation::StageOutput, StageOutputRequest, StageOutputResponse),
+            (Operation::CandidateDiff, CandidateDiffRequest, CandidateDiffResponse),
             (Operation::ClusterStatus, ClusterStatusRequest, ClusterStatusResponse),
             (Operation::Approve, ApproveRequest, ApproveResponse),
             (Operation::Reject, RejectRequest, RejectResponse),
@@ -123,6 +125,7 @@ mod tests {
         assert!(published_by::<PauseResponse>());
         assert!(published_by::<ResumeResponse>());
         assert!(published_by::<StageOutputResponse>());
+        assert!(published_by::<CandidateDiffResponse>());
         assert!(published_by::<ClusterStatusResponse>());
         assert!(published_by::<ApproveResponse>());
         assert!(published_by::<RejectResponse>());
@@ -269,6 +272,36 @@ mod tests {
                 tail_bytes: Some(4096),
             }
         );
+        rt_req!(
+            req::CandidateDiffRequest,
+            req::CandidateDiffRequest {
+                execution_id: "01H".into(),
+                path: Some("crates/b".into()),
+                max_bytes: Some(4096),
+            }
+        );
+        // The defaults: no path, no bound.
+        let defaulted: req::CandidateDiffRequest =
+            serde_json::from_value(serde_json::json!({"execution_id": "01H"})).unwrap();
+        assert_eq!((defaulted.path, defaulted.max_bytes), (None, None));
+        // Truncated/empty response omits optional fields and round-trips cleanly.
+        let truncated_resp = resp::CandidateDiffResponse {
+            execution_id: "01H".into(),
+            base_commit: "aaaa".into(),
+            head_commit: "bbbb".into(),
+            parked_ref: None,
+            changed_files: Vec::new(),
+            diff: String::new(),
+            truncated: true,
+            total_bytes: None,
+        };
+        let encoded_resp = serde_json::to_value(&truncated_resp).unwrap();
+        assert!(encoded_resp.get("parked_ref").is_none());
+        assert!(encoded_resp.get("changed_files").is_none());
+        assert!(encoded_resp.get("total_bytes").is_none());
+        let decoded_resp: resp::CandidateDiffResponse =
+            serde_json::from_value(encoded_resp).unwrap();
+        assert_eq!(decoded_resp, truncated_resp);
         rt_req!(req::ClusterStatusRequest, req::ClusterStatusRequest {});
         rt_req!(
             req::ApproveRequest,
@@ -448,6 +481,20 @@ mod tests {
                     truncated: false,
                     total_bytes: 12,
                     output: "{\"ok\":true}".into(),
+                },
+            ))
+            .unwrap(),
+            serde_json::to_value(OpEnvelope::ok(
+                Operation::CandidateDiff,
+                resp::CandidateDiffResponse {
+                    execution_id: "01H".into(),
+                    base_commit: "aaaa".into(),
+                    head_commit: "bbbb".into(),
+                    parked_ref: Some("parked/01H".into()),
+                    changed_files: vec!["src/lib.rs".into()],
+                    diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".into(),
+                    truncated: false,
+                    total_bytes: Some(34),
                 },
             ))
             .unwrap(),

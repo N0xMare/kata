@@ -230,6 +230,25 @@ pub struct StageOutputRequest {
     pub tail_bytes: Option<u32>,
 }
 
+/// [`CandidateDiffRequest::max_bytes`] when omitted.
+pub const DEFAULT_CANDIDATE_DIFF_MAX_BYTES: u32 = 32_768;
+
+/// Ceiling on [`CandidateDiffRequest::max_bytes`]; a larger value is refused, never clamped.
+pub const MAX_CANDIDATE_DIFF_MAX_BYTES: u32 = 262_144;
+
+/// `Operation::CandidateDiff` — read a bounded diff of an execution's candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CandidateDiffRequest {
+    /// Execution id.
+    pub execution_id: String,
+    /// Repo-relative file or directory to narrow the diff to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Byte bound (1..=262144, default 32768).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
 /// `Operation::ClusterStatus` — read a compact cluster health & inventory snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClusterStatusRequest {}

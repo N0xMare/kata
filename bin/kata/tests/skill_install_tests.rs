@@ -171,6 +171,7 @@ fn mcp_no_engine_serves_operate_only_tools_over_stdio() {
         "resume",
         "cancel",
         "stage_output",
+        "candidate_diff",
         "cluster_status",
     ] {
         assert!(

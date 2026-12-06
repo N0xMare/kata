@@ -340,6 +340,30 @@ pub struct StageOutputResponse {
     pub output: String,
 }
 
+/// Response for `Operation::CandidateDiff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CandidateDiffResponse {
+    /// Execution id.
+    pub execution_id: String,
+    /// The commit the candidate is diffed against.
+    pub base_commit: String,
+    /// The candidate commit.
+    pub head_commit: String,
+    /// The ref the candidate is parked at, once parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_ref: Option<String>,
+    /// Changed paths under the requested path, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    /// Unified diff, cut at a whole line when `truncated`.
+    pub diff: String,
+    /// The diff exceeded `max_bytes`.
+    pub truncated: bool,
+    /// Byte length of the whole diff; absent when `truncated` (it is never read past the bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<usize>,
+}
+
 /// Compact summary of one connected worker for [`ClusterStatusResponse`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerBrief {

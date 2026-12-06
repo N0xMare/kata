@@ -223,6 +223,7 @@ async fn operate_token_cannot_reach_approve_via_ops_route() {
         "resume",
         "cancel",
         "stage_output",
+        "candidate_diff",
         "cluster_status",
     ] {
         let got = status(

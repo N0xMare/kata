@@ -280,6 +280,11 @@ Use these kata MCP tools:
    settles (`"stage_change"`, the default, also wakes on a stage move; pass the
    last `state_cursor` per id in `known_states`). Bounded by `timeout_secs`
    (default 60, max 600); `data.timed_out` / `data.woken_ids` say why it woke.
+10. **`candidate_diff`** — read what an isolated run changed:
+    `{ "execution_id": "<id>", "path": "src/lib.rs" }` returns `changed_files` and a
+    unified `diff` of the candidate against its base, optionally narrowed to one
+    file or directory and bounded by `max_bytes` (default 32768, max 262144); a
+    cut diff sets `truncated`.
 
 ## Discovering the DSL (token-efficient)
 

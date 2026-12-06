@@ -29,6 +29,7 @@
 //! | `Observe` | [`WorkflowExecutor::get_execution`] | read one execution record projection, enriched with current/last stage, failure reason, stage outputs, wave/iteration, terminal detail, per-stage summaries in stage-id order with runtime children after their base (always, even `compact`), the candidate commit / parked ref / changed files (diffed only once terminal, paused or awaiting approval), the in-flight attempt's bounded in-memory progress, and a `state_cursor` fingerprint. |
 //! | `List`    | [`WorkflowExecutor::list_executions`] | enumerate recent executions (id, status, workflow name, started) so a caller that lost an `execution_id` can recover it. |
 //! | `Wait`    | [`WorkflowExecutor::get_execution`] + the operational plane's liveness wake | a multi-run `select`: block until any of up to [`kata_op_contract::requests::MAX_WAIT_EXECUTION_IDS`] executions settles (`wake_on: terminal`) or moves its `state_cursor` (`stage_change`, also woken at once by a stale `known_states` cursor), bounded by `timeout_secs` (default [`kata_op_contract::requests::DEFAULT_WAIT_TIMEOUT_SECS`], ceiling [`kata_op_contract::requests::MAX_WAIT_TIMEOUT_SECS`], refused above it). An elapsed bound is a SUCCESS with `timed_out: true`. Answers a compact observe of every watched execution, in request order. |
+//! | `CandidateDiff` | [`WorkflowExecutor::get_execution`] + the workspace provider's `recorded_commit_diff` / `recorded_commit_text_diff` | the bounded unified diff of an isolated execution's candidate against its base, narrowed by an optional repo-relative `path`; `max_bytes` (default [`kata_op_contract::requests::DEFAULT_CANDIDATE_DIFF_MAX_BYTES`], ceiling [`kata_op_contract::requests::MAX_CANDIDATE_DIFF_MAX_BYTES`]) is refused outside its range, never clamped. A candidate equal to its base answers empty without a VCS call; a run with no candidate is `conflict`, a node with no provider `capacity`. |
 //! | `Approve` | [`WorkflowExecutor::approve`] | resolves the parked assignment for the execution first. |
 //! | `Reject`  | [`WorkflowExecutor::reject`] | as approve, then records a rejection reason. |
 //! | `Cancel`  | [`WorkflowExecutor::cancel`] | Asks every live attempt's worker to stop, recording the ask durably first; returns whether any was ASKED (`stop_requested`). Terminal runs are idempotent (`false`). The worker's own terminal frame is the acknowledgement, and parking refuses until it lands. |
@@ -40,19 +41,20 @@
 use std::sync::Arc;
 
 use kata_op_contract::requests::{
-    ApproveRequest, CancelRequest, CheckRequest, ClusterStatusRequest, DEFAULT_RUN_WAIT_SECS,
-    DEFAULT_STAGE_OUTPUT_TAIL_BYTES, DEFAULT_WAIT_TIMEOUT_SECS, DischargeStopRequest,
-    ForgeReconcileRequest, ListRequest, MAX_RUN_WAIT_SECS, MAX_STAGE_OUTPUT_TAIL_BYTES,
+    ApproveRequest, CancelRequest, CandidateDiffRequest, CheckRequest, ClusterStatusRequest,
+    DEFAULT_CANDIDATE_DIFF_MAX_BYTES, DEFAULT_RUN_WAIT_SECS, DEFAULT_STAGE_OUTPUT_TAIL_BYTES,
+    DEFAULT_WAIT_TIMEOUT_SECS, DischargeStopRequest, ForgeReconcileRequest, ListRequest,
+    MAX_CANDIDATE_DIFF_MAX_BYTES, MAX_RUN_WAIT_SECS, MAX_STAGE_OUTPUT_TAIL_BYTES,
     MAX_WAIT_EXECUTION_IDS, MAX_WAIT_TIMEOUT_SECS, ObserveRequest, PauseRequest, PromoteRequest,
     RejectRequest, ResumeRequest, RunRequest, StageOutputRequest, WaitCondition, WaitRequest,
 };
 use kata_op_contract::responses::{
-    ApproveResponse, CancelResponse, CheckDiagnostic, CheckResponse, ClusterStatusResponse,
-    DEFAULT_LIST_LIMIT, DischargeStopResponse, ExecutionSummary, ForgeReconcileResponse,
-    ListResponse, LiveStageProgress, ObserveResponse, PauseResponse, PromoteResponse,
-    ReconciledForgeExport, ReconciledForgeIntent, RejectResponse, ResumeResponse, RunResponse,
-    StageCapsuleNetwork, StageOutputResponse, StageSummary, StageTokenUsage, WaitResponse,
-    WorkerBrief,
+    ApproveResponse, CancelResponse, CandidateDiffResponse, CheckDiagnostic, CheckResponse,
+    ClusterStatusResponse, DEFAULT_LIST_LIMIT, DischargeStopResponse, ExecutionSummary,
+    ForgeReconcileResponse, ListResponse, LiveStageProgress, ObserveResponse, PauseResponse,
+    PromoteResponse, ReconciledForgeExport, ReconciledForgeIntent, RejectResponse, ResumeResponse,
+    RunResponse, StageCapsuleNetwork, StageOutputResponse, StageSummary, StageTokenUsage,
+    WaitResponse, WorkerBrief,
 };
 use kata_op_contract::{OpEnvelope, OpError, Operation};
 use kata_program::execution_program::{
@@ -130,6 +132,7 @@ async fn invoke_operation_as(
         Operation::Pause => pause(engine, arguments),
         Operation::Resume => resume(engine, arguments),
         Operation::StageOutput => stage_output(engine, arguments),
+        Operation::CandidateDiff => candidate_diff(engine, arguments).await,
         Operation::ClusterStatus => cluster_status(engine, arguments),
         Operation::Approve => approve(engine, arguments, principal).await,
         Operation::Reject => reject(engine, arguments, principal),
@@ -167,6 +170,7 @@ pub const fn operation_required_scope(op: Operation) -> ApiScope {
         | Operation::Resume
         | Operation::Cancel
         | Operation::StageOutput
+        | Operation::CandidateDiff
         | Operation::ClusterStatus => ApiScope::Operate,
         // Human-gate mutations: resolving a parked gate or promoting a
         // candidate workspace. The workload must never authorize these for itself.
@@ -1486,6 +1490,127 @@ fn tail_utf8(input: &str, max_bytes: usize) -> (String, bool, usize) {
         start += 1;
     }
     (input[start..].to_owned(), true, total)
+}
+
+/// CandidateDiff op: the bounded unified diff of an execution's candidate
+/// against its base, optionally narrowed to one repo-relative path. A
+/// candidate equal to its base answers empty without asking the provider.
+async fn candidate_diff(
+    engine: &Arc<WorkflowExecutor>,
+    arguments: Value,
+) -> Result<Value, OpError> {
+    let req: CandidateDiffRequest = deserialize(arguments)?;
+    let max_bytes = req.max_bytes.unwrap_or(DEFAULT_CANDIDATE_DIFF_MAX_BYTES);
+    if !(1..=MAX_CANDIDATE_DIFF_MAX_BYTES).contains(&max_bytes) {
+        return Err(OpError::usage(format!(
+            "max_bytes {max_bytes} is outside 1..={MAX_CANDIDATE_DIFF_MAX_BYTES}"
+        )));
+    }
+    let path = req.path.as_deref().map(normalize_diff_path).transpose()?;
+    let execution_id = req.execution_id.trim();
+    let req_id = parse_execution_id(execution_id)?;
+    let record = engine
+        .try_get_execution(execution_id)
+        .map_err(executor_error_to_op_error)?
+        .ok_or_else(|| OpError::not_found(format!("execution {execution_id} not found")))?;
+    let head = engine
+        .execution_lifecycle()
+        .db()
+        .execution_work_tree_head(req_id)
+        .map_err(|error| OpError::engine(format!("read work tree head for {req_id}: {error}")))?;
+    let (Some(base_commit), Some(head_commit)) = resolve_candidate_commits(&record, head.as_ref())
+    else {
+        return Err(OpError::conflict(format!(
+            "execution {execution_id} has no recorded candidate commit (not an isolated workspace run)"
+        )));
+    };
+    let parked_ref = record
+        .evidence
+        .parked_candidate
+        .as_ref()
+        .map(|parked| parked.parked_ref.clone());
+    let mut response = CandidateDiffResponse {
+        execution_id: record.id.clone(),
+        base_commit,
+        head_commit,
+        parked_ref,
+        changed_files: Vec::new(),
+        diff: String::new(),
+        truncated: false,
+        total_bytes: Some(0),
+    };
+    if response.base_commit == response.head_commit
+        || (head.is_some_and(|head| head.head_seq == 0)
+            && record.evidence.parked_candidate.is_none())
+    {
+        return to_value(response);
+    }
+    let Some(provider) = engine.workspace_provider().cloned() else {
+        return Err(OpError::capacity(
+            "this node has no workspace provider to read a candidate diff from",
+        ));
+    };
+    let (base, candidate) = (response.base_commit.clone(), response.head_commit.clone());
+    let filter = path.clone();
+    let (changes, text_diff) = tokio::task::spawn_blocking(move || {
+        let changes = provider.recorded_commit_diff(&base, &candidate)?;
+        let text_diff = provider.recorded_commit_text_diff(
+            &base,
+            &candidate,
+            max_bytes as usize,
+            filter.as_deref(),
+        )?;
+        Ok::<_, kata_types::error::KataError>((changes, text_diff))
+    })
+    .await
+    .map_err(|error| OpError::engine(format!("candidate diff task failed: {error}")))?
+    .map_err(|error| match error {
+        kata_types::error::KataError::Network(_) | kata_types::error::KataError::Timeout(_) => {
+            OpError::network(format!("read candidate diff for {req_id}: {error}"))
+        }
+        other => OpError::engine(format!("read candidate diff for {req_id}: {other}")),
+    })?;
+    let dir_prefix = path.as_deref().map(|prefix| format!("{prefix}/"));
+    let mut changed_files: Vec<String> = changes
+        .into_iter()
+        .map(|change| change.path.to_string())
+        .filter(|file| match (&path, &dir_prefix) {
+            (Some(exact), Some(prefix)) => file == exact || file.starts_with(prefix),
+            _ => true,
+        })
+        .collect();
+    changed_files.sort();
+    changed_files.truncate(MAX_OBSERVE_CHANGED_FILES);
+    response.changed_files = changed_files;
+    response.total_bytes = (!text_diff.truncated).then_some(text_diff.text.len());
+    response.truncated = text_diff.truncated;
+    response.diff = text_diff.text;
+    to_value(response)
+}
+
+/// A candidate-diff `path`: repo-relative and `/`-separated, at most one
+/// trailing `/` dropped. Refuses a blank or absolute path, a `\` or NUL, an
+/// empty segment, and any `.` or `..` segment — the provider's prefix matcher
+/// would read none of those as the operator meant.
+fn normalize_diff_path(raw: &str) -> Result<String, OpError> {
+    let refuse = |why: &str| Err(OpError::usage(format!("path {raw:?} {why}")));
+    if raw.trim().is_empty() {
+        return refuse("is blank");
+    }
+    if raw.starts_with('/') {
+        return refuse("must be repo-relative, not absolute");
+    }
+    if raw.contains(['\\', '\0']) {
+        return refuse("must be /-separated with no NUL");
+    }
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    if trimmed
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return refuse("has an empty, '.' or '..' segment");
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn stage_output(engine: &Arc<WorkflowExecutor>, arguments: Value) -> Result<Value, OpError> {

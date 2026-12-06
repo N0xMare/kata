@@ -12,8 +12,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kata_op_contract::requests::{ForgeReconcileRequest, WaitRequest};
-use kata_op_contract::responses::{ForgeReconcileResponse, ReconciledForgeExport, WaitResponse};
+use kata_op_contract::requests::{CandidateDiffRequest, ForgeReconcileRequest, WaitRequest};
+use kata_op_contract::responses::{
+    CandidateDiffResponse, ForgeReconcileResponse, ReconciledForgeExport, WaitResponse,
+};
 use kata_op_contract::{OpEnvelope, Operation};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -1167,9 +1169,10 @@ impl KataClient {
     /// The route in front of the shared dispatch (`kata_api::op_dispatch`), through
     /// which every face of an engine operation reaches it: `kata mcp --connect`
     /// proxies to it, `kata run discharge-stop` calls it, and `kata run
-    /// forge-reconcile` calls it through [`Self::forge_reconcile`]. `operation` is the
-    /// operation's snake_case name (e.g.
-    /// `"run"`, `"observe"`, `"approve"`); `arguments` is that operation's
+    /// forge-reconcile`, `kata run wait`, and `kata run candidate-diff` call it
+    /// through [`Self::forge_reconcile`], [`Self::wait`], and
+    /// [`Self::candidate_diff`]. `operation` is the operation's snake_case name
+    /// (e.g. `"run"`, `"observe"`, `"approve"`); `arguments` is that operation's
     /// request JSON. The route always answers `200 OK` with a self-describing
     /// `OpEnvelope` (`{op, schema_version, ok, data?, error?}`), so success vs.
     /// failure is read from the returned value's `ok`/`error` fields rather than
@@ -1177,8 +1180,9 @@ impl KataClient {
     /// surfaced as [`KataClientError`]).
     ///
     /// Returned as a raw [`serde_json::Value`], the envelope uninterpreted: the
-    /// `kata mcp --connect` proxy relays it. A typed method over this route
-    /// ([`Self::forge_reconcile`]) decodes the contract's own envelope instead.
+    /// `kata mcp --connect` proxy relays it. Typed methods over this route
+    /// ([`Self::forge_reconcile`], [`Self::wait`], [`Self::candidate_diff`])
+    /// decode the contract's own envelope instead.
     ///
     /// **No read bound for `run`, `wait` and `forge_reconcile`.** Their server writes
     /// nothing until a wait the server itself bounds has ended: a `run` compiles,
@@ -1200,14 +1204,7 @@ impl KataClient {
         operation: &str,
         arguments: &serde_json::Value,
     ) -> Result<serde_json::Value, KataClientError> {
-        let http = if operation == Operation::Run.as_str()
-            || operation == Operation::Wait.as_str()
-            || operation == Operation::ForgeReconcile.as_str()
-        {
-            &self.inner.unbounded_http
-        } else {
-            &self.inner.http
-        };
+        let http = self.http_for_op_name(operation);
         let resp = http
             .post(self.url(&format!("/ops/{operation}")))
             .json(arguments)
@@ -1215,6 +1212,45 @@ impl KataClient {
             .await?;
         let resp = ok_or_status(resp).await?;
         decode_json(resp).await
+    }
+
+    fn http_for_op_name(&self, operation: &str) -> &reqwest::Client {
+        if operation == Operation::Run.as_str()
+            || operation == Operation::Wait.as_str()
+            || operation == Operation::ForgeReconcile.as_str()
+        {
+            &self.inner.unbounded_http
+        } else {
+            &self.inner.http
+        }
+    }
+
+    async fn invoke_typed_op<Req, Resp>(
+        &self,
+        operation: Operation,
+        request: &Req,
+    ) -> Result<Resp, KataClientError>
+    where
+        Req: Serialize + ?Sized,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let resp = self
+            .http_for_op_name(operation.as_str())
+            .post(self.url(&format!("/ops/{operation}")))
+            .json(request)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        let envelope: OpEnvelope<Resp> = decode_json(resp).await?;
+        match (envelope.ok, envelope.data, envelope.error) {
+            (true, Some(data), None) => Ok(data),
+            (false, None, Some(error)) => {
+                Err(KataClientError::OperationRefused { operation, error })
+            }
+            _ => Err(KataClientError::invalid_body(format!(
+                "a {operation} envelope carries neither exactly its data nor exactly its error",
+            ))),
+        }
     }
 
     /// `POST /api/v1/ops/forge_reconcile` — `kata run forge-reconcile`: drive
@@ -1243,27 +1279,35 @@ impl KataClient {
         &self,
         execution_id: impl AsRef<str>,
     ) -> Result<Vec<ReconciledForgeExport>, KataClientError> {
-        let operation = Operation::ForgeReconcile;
-        let resp = self
-            .inner
-            .unbounded_http
-            .post(self.url(&format!("/ops/{operation}")))
-            .json(&ForgeReconcileRequest {
-                execution_id: execution_id.as_ref().to_owned(),
-            })
-            .send()
+        let data: ForgeReconcileResponse = self
+            .invoke_typed_op(
+                Operation::ForgeReconcile,
+                &ForgeReconcileRequest {
+                    execution_id: execution_id.as_ref().to_owned(),
+                },
+            )
             .await?;
-        let resp = ok_or_status(resp).await?;
-        let envelope: OpEnvelope<ForgeReconcileResponse> = decode_json(resp).await?;
-        match (envelope.ok, envelope.data, envelope.error) {
-            (true, Some(data), None) => Ok(data.exports),
-            (false, None, Some(error)) => {
-                Err(KataClientError::OperationRefused { operation, error })
-            }
-            _ => Err(KataClientError::invalid_body(
-                "a forge_reconcile envelope carries neither exactly its data nor exactly its error",
-            )),
-        }
+        Ok(data.exports)
+    }
+
+    /// `POST /api/v1/ops/candidate_diff` — `kata run candidate-diff`: the
+    /// bounded unified diff of an execution's candidate against its base,
+    /// decoded as the operation contract's own [`CandidateDiffResponse`].
+    ///
+    /// # Errors
+    ///
+    /// [`KataClientError::OperationRefused`] carrying the contract's
+    /// [`OpError`](kata_op_contract::OpError) when the server refuses it: a bad
+    /// `path` or `max_bytes` (`usage`), an id naming no execution
+    /// (`not_found`), a run with no recorded candidate (`conflict`), or a node
+    /// with no workspace provider (`capacity`). Else the transport's and
+    /// decoding's own errors.
+    pub async fn candidate_diff(
+        &self,
+        request: &CandidateDiffRequest,
+    ) -> Result<CandidateDiffResponse, KataClientError> {
+        self.invoke_typed_op(Operation::CandidateDiff, request)
+            .await
     }
 
     /// `POST /api/v1/ops/wait` — `kata run wait`: block until a watched execution
@@ -1281,25 +1325,7 @@ impl KataClient {
     /// malformed request (`usage`) or an id naming no execution (`not_found`).
     /// Else the transport's and decoding's own errors.
     pub async fn wait(&self, request: &WaitRequest) -> Result<WaitResponse, KataClientError> {
-        let operation = Operation::Wait;
-        let resp = self
-            .inner
-            .unbounded_http
-            .post(self.url(&format!("/ops/{operation}")))
-            .json(request)
-            .send()
-            .await?;
-        let resp = ok_or_status(resp).await?;
-        let envelope: OpEnvelope<WaitResponse> = decode_json(resp).await?;
-        match (envelope.ok, envelope.data, envelope.error) {
-            (true, Some(data), None) => Ok(data),
-            (false, None, Some(error)) => {
-                Err(KataClientError::OperationRefused { operation, error })
-            }
-            _ => Err(KataClientError::invalid_body(
-                "a wait envelope carries neither exactly its data nor exactly its error",
-            )),
-        }
+        self.invoke_typed_op(Operation::Wait, request).await
     }
 
     /// `POST /api/v1/executions/{id}/factory/apply`.

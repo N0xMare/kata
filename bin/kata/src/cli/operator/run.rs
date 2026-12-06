@@ -13,11 +13,13 @@ use kata_client::operator_projection::{
 use kata_client::types::{ExecutionExternalInputAppendRequest, ExecutionHumanRequestAnswerRequest};
 use kata_client::{Execution, ExecutionRecord, KataClient};
 use kata_op_contract::OpError;
-use kata_op_contract::requests::{MAX_WAIT_TIMEOUT_SECS, WaitCondition, WaitRequest};
-use kata_op_contract::responses::WaitResponse;
+use kata_op_contract::requests::{
+    CandidateDiffRequest, MAX_WAIT_TIMEOUT_SECS, WaitCondition, WaitRequest,
+};
+use kata_op_contract::responses::{CandidateDiffResponse, WaitResponse};
 use serde::Serialize;
 
-use crate::cli::output::OutputFormat;
+use crate::cli::output::{OutputFormat, write_stdout};
 use crate::cli::{RunCmd, SteerCmd, WaitWakeOn, looks_like_path};
 
 use super::fmt::{format_cost_micro_usd, format_duration_ms, format_ms_utc};
@@ -165,6 +167,25 @@ pub(crate) fn run_run_cmd(api_url: &str, cmd: RunCmd, format: OutputFormat) -> R
                 let answer = wait_for_runs(&client, execution_ids, timeout_secs, wake_on).await?;
                 emit(&answer)?;
                 exit_for_wait(&answer)
+            }
+            RunCmd::CandidateDiff {
+                execution_id,
+                path,
+                max_bytes,
+            } => {
+                let answer = client
+                    .candidate_diff(&CandidateDiffRequest {
+                        execution_id,
+                        path,
+                        max_bytes: Some(max_bytes),
+                    })
+                    .await?;
+                if format == OutputFormat::Json {
+                    emit(&answer)
+                } else {
+                    write_stdout(render_candidate_diff(&answer).as_bytes())
+                        .map_err(|e| anyhow::anyhow!("writing candidate diff to stdout: {e}"))
+                }
             }
             RunCmd::Approve {
                 execution_id,
@@ -315,6 +336,43 @@ async fn wait_for_runs(
         }
         request.known_states = known_states(&answer);
     }
+}
+
+/// The human face of a `candidate_diff` answer: a header naming the commits
+/// (and parked ref), the changed files, then the diff verbatim, with a closing
+/// note when the bound cut it.
+fn render_candidate_diff(answer: &CandidateDiffResponse) -> String {
+    let mut out = format!(
+        "candidate {} -> {}",
+        short_commit(&answer.base_commit),
+        short_commit(&answer.head_commit)
+    );
+    if let Some(parked_ref) = &answer.parked_ref {
+        let _ = write!(out, " (parked at {parked_ref})");
+    }
+    let _ = writeln!(out, ", {} changed file(s)", answer.changed_files.len());
+    for file in &answer.changed_files {
+        let _ = writeln!(out, "  {file}");
+    }
+    if !answer.diff.is_empty() {
+        out.push('\n');
+        out.push_str(&answer.diff);
+        if !answer.diff.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if answer.truncated {
+        let _ = writeln!(
+            out,
+            "... diff truncated at {} bytes; narrow with --path or raise --max-bytes",
+            answer.diff.len()
+        );
+    }
+    out
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
 }
 
 /// The cursor of every snapshot that carries one, keyed by execution id.
@@ -819,11 +877,124 @@ struct CancelAck {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_for_wait, known_states, parse_cli_params};
+    use super::{exit_for_wait, known_states, parse_cli_params, render_candidate_diff};
     use crate::cli::{Cli, Command, RunCmd, WaitWakeOn};
     use clap::Parser;
     use kata_op_contract::responses::{ObserveResponse, WaitResponse};
     use serde_json::json;
+
+    /// `kata run candidate-diff` takes one id, an optional path and a bound
+    /// defaulting to the contract's; it refuses a bound outside 1..=262144.
+    #[test]
+    fn run_candidate_diff_parses_a_path_and_a_bounded_max_bytes() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Run {
+                cmd:
+                    Some(RunCmd::CandidateDiff {
+                        execution_id,
+                        path,
+                        max_bytes,
+                    }),
+                ..
+            }) => Ok((execution_id, path, max_bytes)),
+            Ok(other) => panic!("not run candidate-diff: {other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(
+            parse(&["kata", "run", "candidate-diff", "01A"]).expect("parses"),
+            (
+                "01A".to_owned(),
+                None,
+                kata_op_contract::requests::DEFAULT_CANDIDATE_DIFF_MAX_BYTES
+            )
+        );
+        assert_eq!(
+            parse(&[
+                "kata",
+                "run",
+                "candidate-diff",
+                "01A",
+                "--path",
+                "crates/b",
+                "--max-bytes",
+                "262144",
+            ])
+            .expect("parses"),
+            ("01A".to_owned(), Some("crates/b".to_owned()), 262_144)
+        );
+        for refused in [
+            &["kata", "run", "candidate-diff"][..],
+            &["kata", "run", "candidate-diff", "01A", "--max-bytes", "0"],
+            &[
+                "kata",
+                "run",
+                "candidate-diff",
+                "01A",
+                "--max-bytes",
+                "262145",
+            ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?} must be refused");
+        }
+    }
+
+    /// The human rendering names the commits and parked ref, lists the files,
+    /// prints the diff verbatim, and says when the bound cut it.
+    #[test]
+    fn candidate_diff_renders_files_then_the_diff_and_a_truncation_note() {
+        let mut answer = kata_op_contract::responses::CandidateDiffResponse {
+            execution_id: "01A".to_owned(),
+            base_commit: "a".repeat(40),
+            head_commit: "b".repeat(40),
+            parked_ref: Some("parked/01A".to_owned()),
+            changed_files: vec!["src/lib.rs".to_owned()],
+            diff: "diff --git a/src/lib.rs b/src/lib.rs\n+x\n".to_owned(),
+            truncated: false,
+            total_bytes: Some(40),
+        };
+        assert_eq!(
+            render_candidate_diff(&answer),
+            "candidate aaaaaaaaaaaa -> bbbbbbbbbbbb (parked at parked/01A), 1 changed file(s)\n  \
+             src/lib.rs\n\ndiff --git a/src/lib.rs b/src/lib.rs\n+x\n"
+        );
+        answer.truncated = true;
+        answer.total_bytes = None;
+        assert!(render_candidate_diff(&answer).ends_with(
+            "... diff truncated at 40 bytes; narrow with --path or raise --max-bytes\n"
+        ));
+
+        // Unparked empty candidate: no `(parked at ...)` tag, no trailing blank line.
+        let empty = kata_op_contract::responses::CandidateDiffResponse {
+            execution_id: "01A".to_owned(),
+            base_commit: "a".repeat(40),
+            head_commit: "a".repeat(40),
+            parked_ref: None,
+            changed_files: Vec::new(),
+            diff: String::new(),
+            truncated: false,
+            total_bytes: Some(0),
+        };
+        assert_eq!(
+            render_candidate_diff(&empty),
+            "candidate aaaaaaaaaaaa -> aaaaaaaaaaaa, 0 changed file(s)\n"
+        );
+
+        // Diff without trailing newline still closes cleanly with `\n`.
+        let no_nl = kata_op_contract::responses::CandidateDiffResponse {
+            execution_id: "01A".to_owned(),
+            base_commit: "a".repeat(40),
+            head_commit: "b".repeat(40),
+            parked_ref: None,
+            changed_files: vec!["x.txt".to_owned()],
+            diff: "+no-newline".to_owned(),
+            truncated: false,
+            total_bytes: Some(11),
+        };
+        assert_eq!(
+            render_candidate_diff(&no_nl),
+            "candidate aaaaaaaaaaaa -> bbbbbbbbbbbb, 1 changed file(s)\n  x.txt\n\n+no-newline\n"
+        );
+    }
 
     /// `kata run wait` takes several ids, a total bound and a wake condition;
     /// it needs at least one id, refuses a zero bound, and has no poll interval.

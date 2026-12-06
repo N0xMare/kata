@@ -1358,3 +1358,111 @@ async fn wait_decodes_success_and_typed_refusals() {
         other => panic!("expected OperationRefused(NotFound), got {other:?}"),
     }
 }
+
+/// **`KataClient::candidate_diff` decodes both success envelopes and typed
+/// refusals.** The success envelope is the contract's own, served canned; the
+/// refusals come from a real server: a bound out of range (`usage`), a run with
+/// no recorded candidate (`conflict`) and an id naming no execution
+/// (`not_found`).
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn candidate_diff_decodes_success_and_typed_refusals() {
+    use kata_client::{CandidateDiffRequest, CandidateDiffResponse};
+    use kata_op_contract::{OpEnvelope, OpErrorCode, Operation};
+
+    let canned = CandidateDiffResponse {
+        execution_id: "01JEXECUTION00000000000000".to_owned(),
+        base_commit: "a".repeat(40),
+        head_commit: "b".repeat(40),
+        parked_ref: Some("parked/01JEXECUTION00000000000000".to_owned()),
+        changed_files: vec!["src/lib.rs".to_owned()],
+        diff: "diff --git a/src/lib.rs b/src/lib.rs\n".to_owned(),
+        truncated: false,
+        total_bytes: Some(37),
+    };
+    let body =
+        serde_json::to_value(OpEnvelope::ok(Operation::CandidateDiff, canned.clone())).unwrap();
+    let seen_req = Arc::new(tokio::sync::Mutex::new(None::<serde_json::Value>));
+    let seen_req_route = Arc::clone(&seen_req);
+    let router = axum::Router::new().route(
+        "/api/v1/ops/candidate_diff",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let body = body.clone();
+            let seen_req = Arc::clone(&seen_req_route);
+            async move {
+                *seen_req.lock().await = Some(payload);
+                axum::Json(body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let decoded = KataClient::new(format!("http://{addr}"))
+        .unwrap()
+        .candidate_diff(&CandidateDiffRequest {
+            execution_id: canned.execution_id.clone(),
+            path: Some("src".to_owned()),
+            max_bytes: Some(1024),
+        })
+        .await
+        .expect("a success envelope decodes");
+    assert_eq!(decoded, canned);
+    assert_eq!(
+        *seen_req.lock().await,
+        Some(serde_json::json!({
+            "execution_id": canned.execution_id,
+            "path": "src",
+            "max_bytes": 1024,
+        }))
+    );
+
+    let (client, _boot) = boot_real_server().await;
+    let execution = client
+        .run_starlark(
+            "only = stage(id = \"only\", agent = \"default\", prompt = \"hi\")\n\
+             workflow(\"candidate-diff-sdk\", root = [only])\n",
+            Some("candidate-diff-sdk.star"),
+        )
+        .await
+        .expect("submit");
+    let exec_id = execution.id().to_string();
+    execution
+        .wait_for_terminal(Duration::from_secs(30))
+        .await
+        .expect("the run settles");
+    for (execution_id, path, max_bytes, code) in [
+        (exec_id.clone(), None, Some(0), OpErrorCode::Usage),
+        (
+            exec_id.clone(),
+            Some("../bad".to_owned()),
+            None,
+            OpErrorCode::Usage,
+        ),
+        (exec_id.clone(), None, None, OpErrorCode::Conflict),
+        (
+            "01JNOSUCHEXECUTION00000000".to_owned(),
+            None,
+            None,
+            OpErrorCode::NotFound,
+        ),
+    ] {
+        let err = client
+            .candidate_diff(&CandidateDiffRequest {
+                execution_id: execution_id.clone(),
+                path,
+                max_bytes,
+            })
+            .await
+            .expect_err("refused");
+        match err {
+            KataClientError::OperationRefused { operation, error } => {
+                assert_eq!(operation, Operation::CandidateDiff);
+                assert_eq!(error.code, code, "{execution_id} {max_bytes:?}: {error:?}");
+            }
+            other => panic!("expected OperationRefused({code:?}), got {other:?}"),
+        }
+    }
+}

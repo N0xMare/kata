@@ -426,6 +426,7 @@ mod tests {
             "resume",
             "cancel",
             "stage_output",
+            "candidate_diff",
             "cluster_status",
         ] {
             assert_eq!(

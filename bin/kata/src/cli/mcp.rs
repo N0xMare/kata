@@ -43,6 +43,7 @@ const fn operation_required_scope(op: Operation) -> ApiScope {
         | Operation::Resume
         | Operation::Cancel
         | Operation::StageOutput
+        | Operation::CandidateDiff
         | Operation::ClusterStatus => ApiScope::Operate,
         Operation::Approve
         | Operation::Reject
@@ -180,6 +181,7 @@ fn invoke_local(op: Operation, arguments: Value) -> Result<Value, OpError> {
         | Operation::Pause
         | Operation::Resume
         | Operation::StageOutput
+        | Operation::CandidateDiff
         | Operation::ClusterStatus
         | Operation::Approve
         | Operation::Reject
@@ -587,6 +589,7 @@ mod tests {
         assert!(names.contains(&"resume"));
         assert!(names.contains(&"cancel"));
         assert!(names.contains(&"stage_output"));
+        assert!(names.contains(&"candidate_diff"));
         assert!(names.contains(&"cluster_status"));
         assert!(!names.contains(&"approve"));
         assert!(!names.contains(&"reject"));

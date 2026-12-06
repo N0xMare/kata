@@ -47,7 +47,7 @@ impl OutputFormat {
 /// JSON is not an operation's response uses [`emit_record`].
 ///
 /// It is NOT every `--format json` site, and the top-level `--format` help says
-/// so: the operator read commands (`run list`/`show`/`output`/`current`/`wait`,
+/// so: the operator read commands (`run list`/`show`/`output`/`current`/`wait`/`candidate-diff`,
 /// `status`, `health`, `version`, `workers`, `approvals`, `workspace`, `steer`)
 /// emit bare records or NDJSON in every format; `run list`'s divergence is
 /// deliberate and documented on `operator::run::run_list_emits_full_records`.
