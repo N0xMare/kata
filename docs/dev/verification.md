@@ -680,7 +680,7 @@ names each pending gap. An acknowledged gap passes and is printed as a warning.
 
 ## The checked models
 
-`docs/architecture/models/0003/` checks ADR 0003's node session, gateway slices,
+`docs/spec/models/0003/` checks ADR 0003's node session, gateway slices,
 restore, ingress fence and forge intents as TLA+ before any of it is built (plan M0);
 its README maps each module to the ADR section it checks and lists the model's
 assumptions and findings. `checks.toml` names every TLC run and the verdict it must

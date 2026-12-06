@@ -1,12 +1,16 @@
 # ADR 0003: Process topology — control plane, gateway, effects worker, nodes
 
-- Status: Proposed — after 0.0.1
-- Date: 2026-11-03
+- Status: Accepted (in progress) — refined by ADR 0005 (two-topology protocol seams,
+  SHA-256 content plane, NixOS modules, Cloudflare Gateway) and ADR 0006 (microVM
+  execution nodes). Stages M0, V0, E1, A1–A2, A4, S1, C1 and X1 have landed; A3, S2, S3
+  and R have substantially landed with named residuals; S4 (`kata-harness` inside the
+  capsule) remains open ("Stages").
+- Date: 2026-11-03 (status audited at `5ad37eab3`)
 - Scope: the processes kata runs, what each holds and refuses, the links between them,
   how they are built and installed, and where kata records the intent of an effect it
   cannot take back. "Stages" names each implementation stage a passage cites.
-- Amends, on acceptance: ADR 0001, ADR 0002 and `AGENTS.md` ("What this amends"), each
-  passage in the stage that makes it true.
+- Amends: ADR 0001, ADR 0002 and `AGENTS.md` ("What this amends"), each passage in the
+  stage that makes it true.
 
 ## Context
 
@@ -14,7 +18,7 @@ kata runs workflows unattended: a run outlives the terminal that started it and,
 crash, the process that ran it, so the control plane is an always-on server and execution
 can span machines.
 
-Today the main, `kata serve`, holds the durable authority (operational SQLite, the content
+When this ADR was written, the main, `kata serve`, held the durable authority (operational SQLite, the content
 store, the jj repository and its uid's forge credentials) and hosts no worker: its default
 `supervised_node` transport starts one `kata-worker` beside it, the node, which loads
 kata's own login and runs the agent loop, the provider streams and the Code Mode
@@ -47,6 +51,15 @@ caller-supplied transport on all three protocols (`gateway_managed`, `host_trans
 `ChatGateway::send_host`, `ClaudeClient::with_transport`), and every capsule already has
 its own provider process.
 
+Since that baseline, the legacy `kata` monolith has been retired (`bin/kata` is now the
+thin client/toolchain CLI) and the five split-plane binaries (`kata`, `kata-control`,
+`kata-gateway`, `kata-effects`, `kata-worker` — packaged as the `kata-node` service) ship
+with `cargo tree` dependency-closure guards. ADR 0005 refined §3, §5, §7 and §10 into
+backend-neutral protocol seams (Ed25519-signed WebSocket/HTTP/RPC links, standard
+`sha2::Sha256` CAS + Cloudflare R2, NixOS flake modules, and `cloudflare/gateway/`), and
+ADR 0006 added optional Firecracker microVM nodes alongside rootless OCI. "Stages" records
+what has landed and the exact residuals that remain open.
+
 ## Effects: which ones need an intent record
 
 | Class | Effects | Record | After a crash |
@@ -66,7 +79,7 @@ per effect, records it as unknown (never zero), and never re-issues it. A model 
 intent is a mark in the gateway's own journal, adopted before any verdict depends on it
 (§5); a push's or pull request's is a `forge_intents` row in `operational.db`, keyed
 `(attempt, effect index)` beside its execution and stage, committed just before `git push`
-or `gh` is spawned (by the main today, by the effects worker from X1).
+or `gh` is spawned (by the effects worker, `kata-effects`, since X1).
 
 **E1** (landed) puts the forge export behind intents. **A remote read comes first**
 (`ExecutionWorkspaceProvider::forge_remote_head`): a read that fails records no intent and
@@ -124,7 +137,17 @@ intent open; and the observers assume a crashed main's
 it, and read at once after a command's timeout. The claim
 (`claim_workspace_effect_attempt`) stays the double-spend guard.
 
-## Decision (proposed)
+## Decision
+
+> **Refinements in force (ADR 0005, accepted 2026-12-01):** Where the text below names
+> RFC 7250 raw-public-key mTLS (§3), BLAKE3 content addressing (§7), `kata-node` as a
+> separate binary name (§1, §10), `kata-effects` hosting the evaluation child (§1), or
+> deferred Cloudflare Gateway support (§5), the shipped implementation follows ADR 0005:
+> Ed25519-signed outbound WebSocket (`kata-node-session`), HTTP/R2 (`kata-content-plane`),
+> HTTP (`kata-gateway` / `cloudflare/gateway/`), and Unix/TCP RPC (`kata-effects-rpc`)
+> seams; `sha2::Sha256` CAS (`CAS_SCHEMA_VERSION = 1`); `kata-worker` as the node binary
+> running under the `kata-node` systemd unit/user; and `kata-eval-child` re-executed by
+> `kata-control`. See "Stages" for what is wired vs still open.
 
 ### 1. Services, and the rule they serve
 
@@ -358,7 +381,7 @@ node's `Resume` before it settles. A last grant is at most `T_renew` old:
 
 Boot-to-ready is measured and pinned below 10 s. The attempt × lease × incarnation ×
 intake × slice × mark machine, restore and the forge intents are a checked model (M0,
-`docs/architecture/models/0003`, run by `just model-check-0003` nightly in L2) before
+`docs/spec/models/0003`, run by `just model-check-0003` nightly in L2) before
 `Resume` or slices are built (ADR 0002, decision 5). It refuted this ADR's draft in eight
 places, each corrected where its rule is stated and named by its finding (F1 to F7, F9).
 It also answers the plan's question about the ingress fence's NULL-placement exemption
@@ -564,8 +587,10 @@ nodes. Identity directories carry keys, admission and kata's login across it.
 
 ### 10. Deployment
 
-**Build.** The Nix flake builds every binary and the static capsule members (today
-`packages.kata` and the static-musl `kataToolhost`; `kata-harness` from S4), as per-role
+**Build.** The Nix flake builds every binary and the static capsule members (shipping the five split-plane binaries `kata`, `kata-control`, `kata-gateway`,
+`kata-effects`, `kata-worker`, static-musl `kata-toolhost` and `kata-vm-init`, plus
+`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`;
+`kata-harness` remains open for S4), as per-role
 packages: the CLI; the server (`kata-control`, `kata-gateway`, `kata-effects`); the node
 (`kata-node`, the provider and capsule members). No Terraform: the machines exist, and
 installing kata on them is configuration, not provisioning.
@@ -574,8 +599,9 @@ installing kata on them is configuration, not provisioning.
 binaries: `kata-control install` creates its directories and installs and starts the
 server's units under host users the operator created (kata refuses with the user named,
 never creating one); `kata-node join <token>` enrolls and installs the node's unit; each
-copies its declared environment into its owner-only environment file, as `kata service
-install` (deleted) does today. The owner's fleet uses numtide system-manager (declarative
+copies its declared environment into its owner-only environment file, as the removed `kata service install` did (on non-NixOS Linux hosts today,
+`deploy/install-linux.sh` installs the units and owner-only env files; NixOS hosts use
+the exported flake modules). The owner's fleet uses numtide system-manager (declarative
 units on non-NixOS hosts such as Ubuntu with Nix): the flake exports a module whose unit
 files the binaries render at build time, a flake check refusing any difference; no secret
 enters the store.
@@ -711,14 +737,15 @@ leases expiring at the provider; 4, the harness in the capsule; 6, intent before
 per model request and forge effect; 7, node keys, join tokens, revocation, the intake
 journal at node trust.
 
-**ADR 0002** (Proposed). *Decision 1:* an embedded-harness model request becomes a door
+**ADR 0002** (Accepted, 2026-12-02). *Decision 1:* an embedded-harness model request becomes a door
 kata gates and records. *Decision 2:* holds for push, pull request and comment; a model
 mark is the named exception, minted by the gateway, never re-issued. *Decision 3:* a wire
 effect's record splits into intent and receipt; a model request's intent is written at the
 door, by the gateway, and adopted before any verdict depends on it, slices escrowing its
 bounds. *Decision 4:* model requests have no observer; a push's is the remote ref; a pull
 request's matches kata's marker in any state. *Which doors first:* push and pull request
-(E1, landed: ADR 0002 states its decisions 1 to 4 so in place), marks separately (S3).
+(E1, landed: ADR 0002 states its decisions 1 to 4 so in place), marks separately (S3,
+landed for slice revocation and `adopted_gateway_marks`).
 
 **`AGENTS.md`.**
 
@@ -754,25 +781,25 @@ SDK's rustdoc, and the rustdocs each stage names.
 
 ## Stages
 
-The passages above name the stage that makes each true. Three have landed ahead of the
-0.0.1 tag: CM1 confines Code Mode's interpreter in a re-executed child, CM2 gives that
-child its syscall allowlist through `sandbox_seccomp`, and P3 makes a node-less check name
-each node fact class it did not judge. M0, E1, A1 and the first steps of S1 and X1 have
-landed since, as the table marks; the rest follow:
+The passages above name the stage that makes each true. Ahead of 0.0.1, CM1 confined Code
+Mode's interpreter in a re-executed child, CM2 gave that child its syscall allowlist
+through `sandbox_seccomp`, and P3 made a node-less check name each node fact class it did
+not judge. Current stage status (audited at `5ad37eab3`, including ADR 0005's protocol
+refinements):
 
-| Stage | What lands |
-| --- | --- |
-| M0 | the checked model of §4's and §5's machines, of restore and of E1's intents, before `Resume` or slices are built (landed: `docs/architecture/models/0003`) |
-| V0 | the vendor adapters deleted, after the counted round and before S2's session and S3's gateway (D-d) |
-| S1 | the node always a separate daemon: `in_process` deleted (landed: `kata serve` supervises its node, a `kata-worker`); `kata-control` and `kata-node` their own binaries and units |
-| S2 | the node session on one server: §3's links, enrollment and revocation; §4's lease, intake journal, `Resume` and fencing; §9's release check; §11's placement |
-| S3 | the gateway: §5's marks, slices, relay, metering and credentials |
-| E1 | forge intents and the remote read before each ("Effects"; landed) |
-| C1 | §7's content protocol; the node under its own host user |
-| X1 | the effects worker (§1, §7): the repository and the forge credentials leave kata-control (X1a landed: the provider and forge traits in `kata-effects-contract`) |
-| A1–A4 | §8: the `kata-program` crate (A1, landed); deployment facts and `--against` (A2); bundles and the confined evaluation child (A3); a CLI-only `kata` (A4) |
-| R | §10: remote server nodes, deployment, backup and restore, and the two-machine cells |
-| S4 | §6: the harness in the capsule |
+| Stage | Status | What lands / current state |
+| --- | --- | --- |
+| M0 | **Landed** | TLA+ checked model of §4, §5, restore, F8 and E1 in `docs/spec/models/0003` (`scripts/model-check.py --audit` in L1; `just model-check-0003` in L2). |
+| V0 | **Landed** | Vendor adapters deleted; `AdapterKind` admits only embedded nanocode variants (`NanocodeOpenai`, `NanocodeAnthropic`, `NanocodeAntigravity`) and refuses retired vendor labels. |
+| S1 | **Landed** | `in_process` transport refused by name; dedicated `kata-control` binary (`bin/kata-control`, guarded by `cargo tree`) and separate node daemon (`bin/kata-worker`, packaged as systemd service/user `kata-node`). Legacy `supervised_node`/`local_socket` config spellings remain alongside `kata-worker connect`. |
+| S2 | **Substantially landed** | **Landed:** `kata-node-session` (Ed25519 enrollment/revocation in `node_registry.db`, `kata-control node token-create/admit/list/revoke`, `NodeIntakeJournal`, `CLOCK_BOOTTIME` `NodeLeaseWindow`/`ControlLeaseTracker`, signed outbound WebSocket `NodeHello`/`ControlWelcome` per ADR 0005); provider-side `CLOCK_BOOTTIME` `AssignStage`/`LeaseUntil` enforcement in `kata-provider-youki` and `kata-provider-firecracker`, wired end-to-end in `remote_node_loop` and `worker_loop`; slot-clamped unsaturated-first placement (`DispatchScheduler`). **Open:** live `Resume` reconnect & restart hold `W` (control still settles immediately via `settle_capsule_attempts_after_restart` with fixed control incarnation/generation); wiring `set_prior_open_attempts`/`ControlLeaseTracker::may_settle` into dispatcher settlement; removing F8's NULL-placement exemption and adding `StaleIncarnation`/`StaleControlPlane` in `fence_inbound_attempt_frame`; BLAKE3 source/lock/youki-pin release digest (§9; currently checks `CARGO_PKG_VERSION`); separate identity directory (`IDENTITY_FORMAT`) and restore-time revocation mirror adoption (§2). |
+| S3 | **Substantially landed** | **Landed:** `kata-gateway-contract`, All-Linux `bin/kata-gateway` (`gateway.db`, pre-first-byte `OPEN`/`CLOSED`/`UNKNOWN` marks, `gateway_lost` restart settlement, M0 F2 cross-slice bounds, M0 F3 `x-should-retry: false`, header stripping/credential injection, `--*-api-key-file`), Cloudflare edge `cloudflare/gateway/` (`GatewayDO` + schema lock, resolving §5's Cloudflare decision), credential-free `HarnessAuth::Gateway` in `kata-agent-nanocode`, slice minting/revocation and `adopted_gateway_marks` adoption in `operational.db`, live revocation mirroring (`kata-control node revoke --gateway-url`), and OpenRouter Responses/Chat Completions support. **Open:** pre-settlement blocking slice close up to `G` feeding `evaluate_slice_effect_verdict` directly into attempt verdicts (currently closes asynchronously post-settlement in `refresh_worker_result_mirror`); control-plane bounded-scope escrow & automatic `SliceRefill`; gateway-hosted ChatGPT device-code login, WebSocket Responses, and `nanocode_antigravity` (`kata-worker login` and local wire issuance marks remain for those paths); M0 F3 post-head stream-cut refusal. |
+| E1 | **Landed** | Forge intents (`forge_intents`), remote-head read & lease, `Forge::confirm_repository`, open-PR lookup, marked PR observer, bounded unanswered-read sweep and `kata run forge-reconcile` ("Effects"). |
+| C1 | **Landed (ADR 0005)** | `kata-content-contract` + `kata-content-plane` (SHA-256 `CAS_SCHEMA_VERSION = 1`, Topology A HTTP local CAS + Topology B 100%-Rust Cloudflare R2 SigV4 presigning + bounded `NodeContentCache` with live pins), zero-shared-FS remote node execution (`kata-worker connect --content-plane-url`), and dedicated `kata-node` UID in `nix/modules/kata-node.nix` and `deploy/install-linux.sh --mode system`. |
+| X1 | **Landed** | `kata-effects-contract` (X1a), `kata-effects-rpc` (Ed25519-authenticated Unix/TCP RPC, protocol v2 multi-repo, per-RPC socket timeout), standalone `bin/kata-effects` daemon and `nix/modules/kata-effects.nix` (`User=kata-effects`, optional idle exit); `kata-control` links zero `kata-vcs`/`jj-lib`/`gix`/`gix-pack`. (`kata-eval-child` runs from `kata-control`, not `kata-effects`, and the unit is service-managed rather than `kata-effects.socket`.) |
+| A1–A4 | **A1, A2, A4 landed; A3 substantially landed** | `kata-program` (A1); `DeploymentFacts`, `GET /api/v1/deployment/facts`, `kata check --against` (A2); `SourceBundle` + seccomp-confined `kata-eval-child` wired into `kata-control` and `POST /api/v1/executions` (`source_bundle`) (A3; **open:** deleting `WorkflowLibrary::default_roots()` / `workflow_ref` / `workflow_starlark` server-side paths and routing all runtime template renders through `render_template_confined`); thin client-only `bin/kata` guarded by `cargo tree` (A4). |
+| R | **Partially landed** | **Landed:** NixOS flake modules (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`), non-NixOS Linux installer (`deploy/install-linux.sh`), zero-shared-FS remote node execution, and live split-plane OCI + fault-injection proofs (`multi_daemon_e2e`, `split_plane_oci_live`, `split_plane_fault_live`). **Open:** §10 5-minute snapshot spool + off-host shipping, restore generation bump, mirror adoption and `progress_after_backup_unknown` / `W` holds (`kata-control backup`/`restore` is currently offline snapshot/extraction); self-installing `kata-control install` / `kata-node join <token>` and `system-manager` module; two-machine L2 cells and typed two-machine `NightlyCell` fields in `gate_exclusion.rs`. |
+| S4 | **Open** | Deferred post-v1 (ADR 0005 Layer 6B): in-capsule `kata-harness` and toolhost protocol 3 (`kata-toolhost` remains at protocol 2; `kata-agent-nanocode` + Code Mode run in `kata-worker`). |
 
 ## Future ADR: intermittent nodes
 
@@ -857,4 +884,6 @@ topology.
     agents that build and check it, never by time.** This is the owner's answer to the
     effort question, in place of an estimate.
 14. **This ADR is committed as "Proposed — after 0.0.1".** It records the direction
-    without changing code or delaying the tag.
+    without changing code or delaying the tag. *(Historical 2026-11-03 record;
+    subsequently accepted and refined by ADR 0005 and ADR 0006 as the stages above
+    landed.)*

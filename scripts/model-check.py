@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Model-check a directory of TLA+ specifications against its `checks.toml`.
 
-A models directory (today only `docs/architecture/models/0003/`) carries TLA+
+A models directory (today only `docs/spec/models/0003/`) carries TLA+
 modules and one manifest, `checks.toml`, that names every TLC run the directory
 owes and the verdict each run must reach:
 
