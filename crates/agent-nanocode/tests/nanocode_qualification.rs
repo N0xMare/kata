@@ -4468,6 +4468,94 @@ async fn a_5xx_marked_not_to_retry_is_sent_once() {
     }
 }
 
+/// **A post-head HTTP 200 SSE stream cut whose head carried `x-should-retry: false`
+/// is sent ONCE — closing ADR 0003 §5 M0 F3 for both OpenAI Responses and Anthropic
+/// Messages.** The gateway stamps `x-should-retry: false` on every streaming HTTP 200
+/// response head; when the stream drops mid-body, the wire MUST NOT retry (mock log
+/// holds exactly ONE request), and the turn ends `Ambiguous { issued: ModelTokens }`
+/// with unknown charge. Direct non-gateway cuts without `x-should-retry: false` keep
+/// retrying (`a_completed_turn_with_a_cut_attempt_is_charged_unknown`).
+///
+/// **Would red if:** `MessagesStream::end` or `ResponsesWire::record_failed` ignored
+/// `x-should-retry: false` on HTTP 200 heads (watched before the fix: >1 requests on
+/// both OpenAI and Anthropic!).
+#[tokio::test]
+async fn a_post_head_stream_cut_marked_not_to_retry_is_sent_once() {
+    for kind in [Kind::OpenAi, Kind::Anthropic] {
+        let answer = kind.answer("r1", "done");
+        let Reply::Events(events) = answer.clone() else {
+            unreachable!("an answer is a stream of events")
+        };
+        let cut = Reply::DropMidResponseWith(vec![("x-should-retry", "false".to_owned())], events);
+        // Script a second valid answer behind the cut to prove the wire never requests it!
+        let mock = MockProvider::start(vec![cut, answer]).await;
+        let (mut session, _witness) = open(&kind.adapter(&mock), DoubleConfig::default());
+        let outcome = turn(session.as_mut(), &kind.prompt("go")).await;
+        assert_eq!(
+            mock.requests().len(),
+            1,
+            "{kind:?}: a post-head cut with x-should-retry: false must leave the wire ONCE"
+        );
+        let TurnOutcome::ProviderFailed { class, charge, .. } = &outcome else {
+            panic!("{kind:?}: expected ProviderFailed after post-head cut, got {outcome:?}");
+        };
+        assert_eq!(*class, ProviderFailureClass::Transient, "{kind:?}");
+        assert_eq!(*charge, FailedTurnCharge::Unknown, "{kind:?}");
+    }
+
+    // Also verify `HarnessAuth::Gateway` on OpenAI attaches Ed25519 signed headers
+    // (stripping placeholder `Authorization`) via `ResponsesHttpLayer` and refuses
+    // post-head retry on a cut HTTP 200 SSE stream.
+    let answer = Kind::OpenAi.answer("r1", "done");
+    let Reply::Events(events) = answer.clone() else {
+        unreachable!("an answer is a stream of events")
+    };
+    let cut = Reply::DropMidResponseWith(vec![("x-should-retry", "false".to_owned())], events);
+    let mock = MockProvider::start(vec![cut, answer]).await;
+    let gw_sk = kata_crypto::SigningKey::from_seed([77u8; 32]);
+    let expected_pub = hex::encode(gw_sk.verifying_key().to_bytes());
+    let mut prompt = openai_prompt("go");
+    prompt.credential = Some(HarnessCredential::new(HarnessAuth::Gateway(Box::new(
+        kata_agent_nanocode::GatewayAuthConfig {
+            base_url: mock.url.clone(),
+            slice_id: "sl-oai-f3".to_owned(),
+            attempt_id: "att-oai-f3".to_owned(),
+            node_incarnation: 3,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: gw_sk,
+        },
+    ))));
+    let (mut session, _witness) = open(&NanocodeAdapter::openai(), DoubleConfig::default());
+    let outcome = turn(session.as_mut(), &prompt).await;
+    assert_eq!(mock.requests().len(), 1, "gateway OpenAI cut sent once");
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::ProviderFailed {
+                class: ProviderFailureClass::Transient,
+                charge: FailedTurnCharge::Unknown,
+                ..
+            }
+        ),
+        "unexpected gateway OpenAI outcome: {outcome:?}"
+    );
+    let head = mock.heads()[0].to_ascii_lowercase();
+    assert!(
+        !head.contains("\r\nauthorization:"),
+        "gateway OpenAI request must strip client Authorization header: {head}"
+    );
+    assert!(
+        head.contains(&format!("x-kata-node-pubkey: {expected_pub}")),
+        "gateway OpenAI request must carry Ed25519 pubkey header: {head}"
+    );
+    assert!(
+        head.contains("x-kata-slice-id: sl-oai-f3")
+            && head.contains("x-kata-attempt-id: att-oai-f3")
+            && head.contains("x-kata-node-incarnation: 3"),
+        "gateway OpenAI request must carry slice/attempt/incarnation headers: {head}"
+    );
+}
+
 /// **A completed turn whose stream was cut and re-sent is charged UNKNOWN,
 /// never the completed calls' usage alone.** The turn's one call is cut
 /// mid-body once (its usage never stated), then answered whole: the turn

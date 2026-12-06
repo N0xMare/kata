@@ -48,6 +48,9 @@ pub enum Reply {
     /// before its terminal event, as a provider connection lost mid-response
     /// does.
     DropMidResponse(Vec<Value>),
+    /// [`Reply::DropMidResponse`] with extra HTTP 200 response headers (e.g.
+    /// `x-should-retry: false` stamped by the Model Gateway, ADR 0003 §5 M0 F3).
+    DropMidResponseWith(Vec<(&'static str, String)>, Vec<Value>),
     /// Record the request, wait until the cell opens this [`Gate`], then
     /// answer it as the inner reply: a cell that must observe something
     /// before the model answers holds the answer on that event, never on a
@@ -404,6 +407,21 @@ async fn serve_http_connection(mut socket: TcpStream, shared: Shared) {
                 let _ = socket.flush().await;
                 return;
             }
+            Reply::DropMidResponseWith(extra_headers, events) => {
+                let sent = sse_text(&events[..events.len().saturating_sub(1)]);
+                let mut extra = String::new();
+                for (name, value) in extra_headers {
+                    let _ = write!(extra, "{name}: {value}\r\n");
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{extra}content-length: \
+                     {}\r\n\r\n{sent}",
+                    sse_text(&events).len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+                return;
+            }
         }
     }
 }
@@ -478,7 +496,7 @@ async fn serve_ws(listener: TcpListener, shared: Shared) {
                         tokio::time::sleep(wait).await;
                         return;
                     }
-                    Reply::DropMidResponse(events) => {
+                    Reply::DropMidResponse(events) | Reply::DropMidResponseWith(_, events) => {
                         for event in &events[..events.len().saturating_sub(1)] {
                             let frame =
                                 tokio_tungstenite::tungstenite::Message::text(event.to_string());

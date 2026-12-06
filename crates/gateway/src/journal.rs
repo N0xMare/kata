@@ -7,27 +7,35 @@
 //!   `Unknown { reason: "gateway_lost", delivered: true }` in one atomic
 //!   transaction while preserving open slices.
 //! * **Mark-before-forward:** [`GatewayJournal::admit_and_open_mark`] evaluates
-//!   every slice, revocation, model, login-mode, protocol, deadline, unknown-usage,
-//!   and cross-slice scope bound (M0 F2) and fsyncs the `Open` mark (`SYNCHRONOUS = FULL`)
-//!   BEFORE the caller sends a single upstream byte.
+//!   every revocation, slice, model, login-mode, protocol, deadline, cross-slice
+//!   scope bound (M0 F2), slice grant, and unknown-usage check and fsyncs the
+//!   `Open` mark (`SYNCHRONOUS = FULL`) BEFORE the caller sends a single upstream byte.
 //! * **Cross-slice scope enforcement (M0 F2):** bounded scopes sum known usage
 //!   across EVERY slice sharing `scope_id`; a single slice's unspent grant never
 //!   overrides a scope that a sibling slice already exhausted or poisoned with
 //!   an `Unknown` mark.
+//! * **Immutable mark close:** `close_mark` guards `AND terminal_kind = 'open'`
+//!   so a concurrent stream completion can never overwrite a revoked or
+//!   crash-recovered `Unknown` mark.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use kata_gateway_contract::{
-    GatewayContractError, GatewayRefusalCode, LoginMode, MarkRecord, MarkTerminal, ModelProtocol,
-    NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,
-    OAuthRefreshLockResponse, SliceClosedResponse, SliceGrantRequest, SliceGrantResponse,
-    SliceRefillRequest,
+    AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest, AdmissionMirrorSyncResponse,
+    GatewayContractError, GatewayRefusalCode, LoginMode, MarkRecord, MarkTerminal,
+    ModelPricingRate, ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse,
+    OAuthRefreshLockRequest, OAuthRefreshLockResponse, SliceClosedResponse, SliceGrantRequest,
+    SliceGrantResponse, SliceRefillRequest,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use crate::mirror::AdmissionMirror;
+
 /// Durable SQLite `PRAGMA user_version` for `gateway.db`.
-pub const GATEWAY_JOURNAL_SCHEMA_VERSION: i64 = 1;
+pub const GATEWAY_JOURNAL_SCHEMA_VERSION: i64 = 2;
 
 /// Inputs checked by [`GatewayJournal::admit_and_open_mark`] before forwarding.
 #[derive(Clone, Debug)]
@@ -50,9 +58,26 @@ pub struct OpenMarkRequest<'a> {
     pub now_unix_ms: u64,
 }
 
+/// Durable `Open` mark plus slice metadata needed by the streaming proxy.
+#[derive(Clone, Debug)]
+pub struct AdmittedMark {
+    /// Newly opened durable mark row.
+    pub mark: MarkRecord,
+    /// Resolved credential mode bound to the slice.
+    pub login_mode: LoginMode,
+    /// Optional per-model micro-USD/MTok rate supplied by `kata-control`.
+    pub model_rate: Option<ModelPricingRate>,
+    /// Unix epoch ms after which the proxy must cut the active upstream stream.
+    pub deadline_unix_ms: u64,
+}
+
+/// One `slice_scopes` row `(scope_id, max_tokens, max_cost_micros)`.
+type ScopeBoundRow = (String, Option<i64>, Option<i64>);
+
 /// Thread-safe, fsync-durable SQLite journal for `kata-gateway`.
 pub struct GatewayJournal {
     conn: Mutex<Connection>,
+    mirror: Arc<AdmissionMirror>,
     gateway_generation: u64,
 }
 
@@ -65,12 +90,29 @@ impl std::fmt::Debug for GatewayJournal {
 }
 
 impl GatewayJournal {
-    /// Open or create a file-backed `gateway.db` (WAL + `SYNCHRONOUS = FULL`).
+    /// Open or create a file-backed `gateway.db` (WAL + `SYNCHRONOUS = FULL`)
+    /// paired with a sibling `admission_mirror.db`.
+    ///
+    /// Production deployments with a separate `<identity_dir>` should call
+    /// [`Self::open_with_mirror`] directly.
+    pub fn open(path: impl AsRef<Path>, now_unix_ms: u64) -> Result<Self, GatewayContractError> {
+        let path = path.as_ref();
+        let mirror_path = path.with_file_name("admission_mirror.db");
+        let mirror = Arc::new(AdmissionMirror::open(&mirror_path)?);
+        Self::open_with_mirror(path, mirror, now_unix_ms)
+    }
+
+    /// Open or create a file-backed `gateway.db` paired with an explicit
+    /// [`AdmissionMirror`] (living in `<gateway identity_dir>/admission_mirror.db`).
     ///
     /// On reopen, advances `gateway_generation` and converts any leftover `Open`
     /// marks from a previous crashed process into
     /// `Unknown { reason: "gateway_lost", delivered: true }`.
-    pub fn open(path: impl AsRef<Path>, now_unix_ms: u64) -> Result<Self, GatewayContractError> {
+    pub fn open_with_mirror(
+        path: impl AsRef<Path>,
+        mirror: Arc<AdmissionMirror>,
+        now_unix_ms: u64,
+    ) -> Result<Self, GatewayContractError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -88,19 +130,29 @@ impl GatewayJournal {
         })?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|err| GatewayContractError::Unavailable(format!("enable WAL: {err}")))?;
-        Self::init_connection(conn, existed, now_unix_ms)
+        Self::init_connection(conn, mirror, existed, now_unix_ms)
     }
 
-    /// Open an in-memory `GatewayJournal` for unit tests.
+    /// Open an in-memory `GatewayJournal` with an in-memory [`AdmissionMirror`] for tests.
     pub fn open_in_memory(now_unix_ms: u64) -> Result<Self, GatewayContractError> {
+        let mirror = Arc::new(AdmissionMirror::open_in_memory()?);
+        Self::open_in_memory_with_mirror(mirror, now_unix_ms)
+    }
+
+    /// Open an in-memory `GatewayJournal` backed by an explicit [`AdmissionMirror`].
+    pub fn open_in_memory_with_mirror(
+        mirror: Arc<AdmissionMirror>,
+        now_unix_ms: u64,
+    ) -> Result<Self, GatewayContractError> {
         let conn = Connection::open_in_memory().map_err(|err| {
             GatewayContractError::Unavailable(format!("open in-memory gateway db: {err}"))
         })?;
-        Self::init_connection(conn, false, now_unix_ms)
+        Self::init_connection(conn, mirror, false, now_unix_ms)
     }
 
     fn init_connection(
         mut conn: Connection,
+        mirror: Arc<AdmissionMirror>,
         existed: bool,
         now_unix_ms: u64,
     ) -> Result<Self, GatewayContractError> {
@@ -137,6 +189,7 @@ impl GatewayJournal {
                 protocol TEXT NOT NULL,
                 login_mode TEXT NOT NULL,
                 allowed_models_json TEXT NOT NULL,
+                model_rates_json TEXT NOT NULL DEFAULT '{}',
                 deadline_unix_ms INTEGER NOT NULL,
                 grant_tokens INTEGER,
                 grant_cost_micros INTEGER,
@@ -165,18 +218,14 @@ impl GatewayJournal {
                 terminal_json TEXT NOT NULL,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                 cost_micros INTEGER NOT NULL DEFAULT 0,
                 is_unknown INTEGER NOT NULL DEFAULT 0,
                 delivered INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (gateway_generation, mark_seq)
             );
             CREATE INDEX IF NOT EXISTS idx_marks_slice_id ON marks(slice_id);
-            CREATE TABLE IF NOT EXISTS revoked_nodes (
-                node_public_key_hex TEXT PRIMARY KEY,
-                node_id TEXT NOT NULL,
-                revoked_at_unix_ms INTEGER NOT NULL,
-                mirrored_at_unix_ms INTEGER NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS oauth_refresh_locks (
                 provider TEXT PRIMARY KEY,
                 holder_id TEXT NOT NULL,
@@ -239,6 +288,7 @@ impl GatewayJournal {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            mirror,
             gateway_generation: u64::try_from(new_gen).unwrap_or(1),
         })
     }
@@ -247,6 +297,12 @@ impl GatewayJournal {
     #[must_use]
     pub const fn gateway_generation(&self) -> u64 {
         self.gateway_generation
+    }
+
+    /// Access the separate durable [`AdmissionMirror`].
+    #[must_use]
+    pub fn mirror(&self) -> &Arc<AdmissionMirror> {
+        &self.mirror
     }
 
     /// Durably journal a new spend slice (`POST /control/v1/slices`).
@@ -265,6 +321,9 @@ impl GatewayJournal {
         let models_json = serde_json::to_string(&req.allowed_models).map_err(|err| {
             GatewayContractError::Unavailable(format!("encode allowed_models: {err}"))
         })?;
+        let rates_json = serde_json::to_string(&req.model_rates).map_err(|err| {
+            GatewayContractError::Unavailable(format!("encode model_rates: {err}"))
+        })?;
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(|err| {
@@ -275,9 +334,9 @@ impl GatewayJournal {
             "INSERT INTO slices (
                 slice_id, attempt_id, lease_epoch, node_id, node_public_key_hex,
                 node_incarnation, node_generation, protocol, login_mode,
-                allowed_models_json, deadline_unix_ms, grant_tokens,
+                allowed_models_json, model_rates_json, deadline_unix_ms, grant_tokens,
                 grant_cost_micros, closed, journaled_at_unix_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15)",
             params![
                 req.slice_id,
                 req.attempt_id,
@@ -289,6 +348,7 @@ impl GatewayJournal {
                 req.protocol.as_str(),
                 req.login_mode.as_str(),
                 models_json,
+                rates_json,
                 i64::try_from(req.deadline_unix_ms).unwrap_or(i64::MAX),
                 req.grant_tokens
                     .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
@@ -329,77 +389,124 @@ impl GatewayJournal {
     }
 
     /// Add additional escrowed grant to an open slice (`POST /control/v1/slices/{id}/refill`).
+    ///
+    /// Refuses with `BoundUnprovableAfterUnknownUsage` if the slice or any
+    /// enclosing bounded scope already holds an `Unknown` mark.
     pub fn refill_slice(
         &self,
         slice_id: &str,
         req: &SliceRefillRequest,
     ) -> Result<(), GatewayContractError> {
-        let conn = self.conn.lock();
-        let updated = conn
-            .execute(
-                "UPDATE slices
-                 SET grant_tokens = CASE WHEN grant_tokens IS NULL THEN NULL ELSE grant_tokens + ?1 END,
-                     grant_cost_micros = CASE WHEN grant_cost_micros IS NULL THEN NULL ELSE grant_cost_micros + ?2 END
-                 WHERE slice_id = ?3 AND closed = 0",
-                params![
-                    i64::try_from(req.add_tokens).unwrap_or(i64::MAX),
-                    i64::try_from(req.add_cost_micros).unwrap_or(i64::MAX),
-                    slice_id,
-                ],
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(|err| {
+            GatewayContractError::Unavailable(format!("begin refill_slice: {err}"))
+        })?;
+
+        let closed: Option<i64> = tx
+            .query_row(
+                "SELECT closed FROM slices WHERE slice_id = ?1",
+                params![slice_id],
+                |r| r.get(0),
             )
-            .map_err(|err| GatewayContractError::Unavailable(format!("refill slice: {err}")))?;
-        if updated == 0 {
+            .optional()
+            .map_err(|err| GatewayContractError::Unavailable(format!("select slice: {err}")))?;
+        if closed != Some(0) {
             return Err(refusal(
                 GatewayRefusalCode::AttemptFenced,
                 format!("slice {slice_id:?} is unknown or already closed"),
                 false,
             ));
         }
+
+        let slice_unknown: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(is_unknown), 0) FROM marks WHERE slice_id = ?1",
+                params![slice_id],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("check slice unknown: {err}"))
+            })?;
+        if slice_unknown != 0 {
+            return Err(refusal(
+                GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
+                format!("slice {slice_id:?} holds an Unknown mark; refill refused"),
+                false,
+            ));
+        }
+
+        let scope_unknown: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(m.is_unknown), 0)
+                 FROM marks m
+                 INNER JOIN slice_scopes ss_other ON ss_other.slice_id = m.slice_id
+                 INNER JOIN slice_scopes ss_self ON ss_self.scope_id = ss_other.scope_id
+                 WHERE ss_self.slice_id = ?1",
+                params![slice_id],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("check scope unknown on refill: {err}"))
+            })?;
+        if scope_unknown != 0 {
+            return Err(refusal(
+                GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
+                format!(
+                    "enclosing scope of slice {slice_id:?} holds an Unknown mark; refill refused"
+                ),
+                false,
+            ));
+        }
+
+        tx.execute(
+            "UPDATE slices
+             SET grant_tokens = CASE WHEN grant_tokens IS NULL THEN NULL ELSE grant_tokens + ?1 END,
+                 grant_cost_micros = CASE WHEN grant_cost_micros IS NULL THEN NULL ELSE grant_cost_micros + ?2 END
+             WHERE slice_id = ?3 AND closed = 0",
+            params![
+                i64::try_from(req.add_tokens).unwrap_or(i64::MAX),
+                i64::try_from(req.add_cost_micros).unwrap_or(i64::MAX),
+                slice_id,
+            ],
+        )
+        .map_err(|err| GatewayContractError::Unavailable(format!("refill slice: {err}")))?;
+
+        tx.commit().map_err(|err| {
+            GatewayContractError::Unavailable(format!("commit refill_slice: {err}"))
+        })?;
         Ok(())
     }
 
-    /// Record a node revocation in the gateway mirror (`POST /control/v1/revocations`).
+    /// Record a node revocation in the gateway's separate admission mirror (`POST /control/v1/revocations`).
     pub fn record_node_revocation(
         &self,
         req: &NodeRevocationSyncRequest,
         now_unix_ms: u64,
     ) -> Result<NodeRevocationSyncResponse, GatewayContractError> {
-        let key_hex = req.node_public_key_hex.to_ascii_lowercase();
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO revoked_nodes (node_public_key_hex, node_id, revoked_at_unix_ms, mirrored_at_unix_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(node_public_key_hex) DO UPDATE SET
-                revoked_at_unix_ms = excluded.revoked_at_unix_ms,
-                mirrored_at_unix_ms = excluded.mirrored_at_unix_ms",
-            params![
-                key_hex,
-                req.node_id,
-                i64::try_from(req.revoked_at_unix_ms).unwrap_or(i64::MAX),
-                i64::try_from(now_unix_ms).unwrap_or(i64::MAX),
-            ],
-        )
-        .map_err(|err| GatewayContractError::Unavailable(format!("record revocation: {err}")))?;
-
-        Ok(NodeRevocationSyncResponse {
-            node_id: req.node_id.clone(),
-            node_public_key_hex: key_hex,
-            gateway_generation: self.gateway_generation,
-            mirrored_at_unix_ms: now_unix_ms,
-        })
+        self.mirror
+            .record_node_revocation(req, self.gateway_generation, now_unix_ms)
     }
 
-    /// Whether `node_public_key_hex` is in the gateway's revocation mirror.
+    /// Whether `node_public_key_hex` is in the gateway's admission mirror as revoked.
     pub fn is_node_revoked(&self, node_public_key_hex: &str) -> Result<bool, GatewayContractError> {
-        let conn = self.conn.lock();
-        let found: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM revoked_nodes WHERE node_public_key_hex = ?1)",
-                params![node_public_key_hex.to_ascii_lowercase()],
-                |row| row.get(0),
-            )
-            .map_err(|err| GatewayContractError::Unavailable(format!("check revocation: {err}")))?;
-        Ok(found != 0)
+        self.mirror.is_node_revoked(node_public_key_hex)
+    }
+
+    /// Read the gateway's full admission + revocation mirror (`GET /control/v1/admission-mirror`).
+    pub fn admission_mirror_snapshot(
+        &self,
+    ) -> Result<AdmissionMirrorSnapshot, GatewayContractError> {
+        self.mirror.snapshot()
+    }
+
+    /// Synchronize `kata-control`'s admission state into the mirror (`POST /control/v1/admission-mirror`).
+    pub fn sync_admission_mirror(
+        &self,
+        req: &AdmissionMirrorSyncRequest,
+        now_unix_ms: u64,
+    ) -> Result<AdmissionMirrorSyncResponse, GatewayContractError> {
+        self.mirror
+            .sync_mirror(req, self.gateway_generation, now_unix_ms)
     }
 
     /// Enforce EVERY ADR 0003 §5 pre-forward check and atomically fsync an `Open`
@@ -407,22 +514,11 @@ impl GatewayJournal {
     pub fn admit_and_open_mark(
         &self,
         req: &OpenMarkRequest<'_>,
-    ) -> Result<(MarkRecord, LoginMode), GatewayContractError> {
+    ) -> Result<AdmittedMark, GatewayContractError> {
         let key_hex = req.node_public_key_hex.to_ascii_lowercase();
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(|err| {
-            GatewayContractError::Unavailable(format!("begin admit_and_open_mark: {err}"))
-        })?;
 
-        // Check 1: Node revocation mirror (immediate refusal).
-        let revoked: i64 = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM revoked_nodes WHERE node_public_key_hex = ?1)",
-                params![key_hex],
-                |row| row.get(0),
-            )
-            .map_err(|err| GatewayContractError::Unavailable(format!("check revoked: {err}")))?;
-        if revoked != 0 {
+        // Check 1: Node revocation mirror (separate identity DB; immediate refusal).
+        if self.mirror.is_node_revoked(&key_hex)? {
             return Err(refusal(
                 GatewayRefusalCode::NodeRevoked,
                 format!("node key {key_hex} is revoked in gateway mirror"),
@@ -430,11 +526,17 @@ impl GatewayJournal {
             ));
         }
 
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(|err| {
+            GatewayContractError::Unavailable(format!("begin admit_and_open_mark: {err}"))
+        })?;
+
         // Check 2: Slice exists, belongs to authenticated node at its incarnation & attempt, and is open.
         type SliceRow = (
             String,
             String,
             i64,
+            String,
             String,
             String,
             String,
@@ -446,7 +548,7 @@ impl GatewayJournal {
         let row: Option<SliceRow> = tx
             .query_row(
                 "SELECT attempt_id, node_public_key_hex, node_incarnation, protocol,
-                        login_mode, allowed_models_json, deadline_unix_ms,
+                        login_mode, allowed_models_json, model_rates_json, deadline_unix_ms,
                         grant_tokens, grant_cost_micros, closed
                  FROM slices WHERE slice_id = ?1",
                 params![req.slice_id],
@@ -462,6 +564,7 @@ impl GatewayJournal {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
@@ -475,6 +578,7 @@ impl GatewayJournal {
             slice_protocol_raw,
             slice_login_raw,
             allowed_models_json,
+            model_rates_json,
             deadline_i64,
             grant_tokens,
             grant_cost_micros,
@@ -547,6 +651,12 @@ impl GatewayJournal {
             ));
         }
 
+        let model_rates: BTreeMap<String, ModelPricingRate> =
+            serde_json::from_str(&model_rates_json).map_err(|err| {
+                GatewayContractError::Unavailable(format!("decode model_rates: {err}"))
+            })?;
+        let model_rate = model_rates.get(req.model).copied();
+
         // Check 4: Slice deadline has not passed.
         let deadline_unix_ms = u64::try_from(deadline_i64).unwrap_or(0);
         if req.now_unix_ms >= deadline_unix_ms {
@@ -558,6 +668,46 @@ impl GatewayJournal {
                 ),
                 false,
             ));
+        }
+
+        // Check 6 BEFORE Check 5 (ADR 0003 §5 M0 F2): Enclosing scopes summed across
+        // EVERY sibling slice. Scope exhaustion/unknown is terminal (`should_retry: false`),
+        // whereas slice-grant exhaustion inside a non-exhausted scope is refillable
+        // (`SliceGrantExhausted`, `should_retry: true`).
+        let scopes = Self::query_slice_scopes_tx(&tx, req.slice_id)?;
+        for (scope_id, max_tokens, max_cost_micros) in &scopes {
+            let (scope_tokens, scope_cost, scope_unknown) =
+                Self::sum_scope_usage_tx(&tx, scope_id)?;
+
+            if scope_unknown != 0 {
+                return Err(refusal(
+                    GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
+                    format!("enclosing scope {scope_id:?} contains an Unknown mark"),
+                    false,
+                ));
+            }
+            if let Some(mt) = *max_tokens
+                && scope_tokens >= mt
+            {
+                return Err(refusal(
+                    GatewayRefusalCode::BoundExhausted,
+                    format!(
+                        "enclosing scope {scope_id:?} token bound exhausted across slices ({scope_tokens} >= {mt})"
+                    ),
+                    false,
+                ));
+            }
+            if let Some(mc) = *max_cost_micros
+                && scope_cost >= mc
+            {
+                return Err(refusal(
+                    GatewayRefusalCode::BoundExhausted,
+                    format!(
+                        "enclosing scope {scope_id:?} cost bound exhausted across slices ({scope_cost} >= {mc})"
+                    ),
+                    false,
+                ));
+            }
         }
 
         // Check 5: Slice-level grant & unknown usage.
@@ -583,9 +733,20 @@ impl GatewayJournal {
                 false,
             ));
         }
+        let has_enclosing_scopes = !scopes.is_empty();
         if let Some(gt) = grant_tokens
             && slice_tokens_used >= gt
         {
+            if has_enclosing_scopes {
+                return Err(refusal(
+                    GatewayRefusalCode::SliceGrantExhausted,
+                    format!(
+                        "slice {:?} token grant exhausted ({slice_tokens_used} >= {gt}); request SliceRefill",
+                        req.slice_id
+                    ),
+                    true,
+                ));
+            }
             return Err(refusal(
                 GatewayRefusalCode::BoundExhausted,
                 format!(
@@ -598,6 +759,16 @@ impl GatewayJournal {
         if let Some(gc) = grant_cost_micros
             && slice_cost_used >= gc
         {
+            if has_enclosing_scopes {
+                return Err(refusal(
+                    GatewayRefusalCode::SliceGrantExhausted,
+                    format!(
+                        "slice {:?} cost grant exhausted ({slice_cost_used} >= {gc}); request SliceRefill",
+                        req.slice_id
+                    ),
+                    true,
+                ));
+            }
             return Err(refusal(
                 GatewayRefusalCode::BoundExhausted,
                 format!(
@@ -606,68 +777,6 @@ impl GatewayJournal {
                 ),
                 false,
             ));
-        }
-
-        // Check 6 (ADR 0003 §5 M0 F2): Enclosing scopes summed across EVERY sibling slice.
-        let mut scope_stmt = tx
-            .prepare(
-                "SELECT scope_id, max_tokens, max_cost_micros FROM slice_scopes WHERE slice_id = ?1",
-            )
-            .map_err(|err| GatewayContractError::Unavailable(format!("prepare scopes: {err}")))?;
-        let scopes: Vec<(String, Option<i64>, Option<i64>)> = scope_stmt
-            .query_map(params![req.slice_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|err| GatewayContractError::Unavailable(format!("query scopes: {err}")))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| GatewayContractError::Unavailable(format!("collect scopes: {err}")))?;
-        drop(scope_stmt);
-
-        for (scope_id, max_tokens, max_cost_micros) in scopes {
-            let (scope_tokens, scope_cost, scope_unknown): (i64, i64, i64) = tx
-                .query_row(
-                    "SELECT COALESCE(SUM(m.input_tokens + m.output_tokens), 0),
-                            COALESCE(SUM(m.cost_micros), 0),
-                            COALESCE(MAX(m.is_unknown), 0)
-                     FROM marks m
-                     INNER JOIN slice_scopes ss ON ss.slice_id = m.slice_id
-                     WHERE ss.scope_id = ?1",
-                    params![scope_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .map_err(|err| {
-                    GatewayContractError::Unavailable(format!("sum scope usage: {err}"))
-                })?;
-
-            if scope_unknown != 0 {
-                return Err(refusal(
-                    GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
-                    format!("enclosing scope {scope_id:?} contains an Unknown mark"),
-                    false,
-                ));
-            }
-            if let Some(mt) = max_tokens
-                && scope_tokens >= mt
-            {
-                return Err(refusal(
-                    GatewayRefusalCode::BoundExhausted,
-                    format!(
-                        "enclosing scope {scope_id:?} token bound exhausted across slices ({scope_tokens} >= {mt})"
-                    ),
-                    false,
-                ));
-            }
-            if let Some(mc) = max_cost_micros
-                && scope_cost >= mc
-            {
-                return Err(refusal(
-                    GatewayRefusalCode::BoundExhausted,
-                    format!(
-                        "enclosing scope {scope_id:?} cost bound exhausted across slices ({scope_cost} >= {mc})"
-                    ),
-                    false,
-                ));
-            }
         }
 
         // All checks passed -> commit & fsync the `Open` mark BEFORE forwarding!
@@ -686,8 +795,9 @@ impl GatewayJournal {
             "INSERT INTO marks (
                 gateway_generation, mark_seq, slice_id, attempt_id, model, protocol,
                 opened_at_unix_ms, closed_at_unix_ms, terminal_kind, terminal_json,
-                input_tokens, output_tokens, cost_micros, is_unknown, delivered
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'open', ?8, 0, 0, 0, 0, 1)",
+                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                cost_micros, is_unknown, delivered
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'open', ?8, 0, 0, 0, 0, 0, 0, 1)",
             params![
                 i64::try_from(self.gateway_generation).unwrap_or(i64::MAX),
                 next_seq,
@@ -704,8 +814,8 @@ impl GatewayJournal {
         tx.commit()
             .map_err(|err| GatewayContractError::Unavailable(format!("commit Open mark: {err}")))?;
 
-        Ok((
-            MarkRecord {
+        Ok(AdmittedMark {
+            mark: MarkRecord {
                 gateway_generation: self.gateway_generation,
                 mark_seq: u64::try_from(next_seq).unwrap_or(1),
                 slice_id: req.slice_id.to_owned(),
@@ -716,12 +826,82 @@ impl GatewayJournal {
                 closed_at_unix_ms: None,
                 terminal: open_terminal,
             },
-            slice_login_mode,
-        ))
+            login_mode: slice_login_mode,
+            model_rate,
+            deadline_unix_ms,
+        })
+    }
+
+    /// Return `true` when `slice_id` is open, belongs to at least one non-exhausted
+    /// enclosing bounded scope, has no `Unknown` marks, and has spent >= 75% of
+    /// its token or cost slice grant (advisory proactive refill hint).
+    pub fn is_slice_low_water(&self, slice_id: &str) -> Result<bool, GatewayContractError> {
+        let conn = self.conn.lock();
+        let row: Option<(Option<i64>, Option<i64>, i64)> = conn
+            .query_row(
+                "SELECT grant_tokens, grant_cost_micros, closed FROM slices WHERE slice_id = ?1",
+                params![slice_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| GatewayContractError::Unavailable(format!("select slice lw: {err}")))?;
+        let Some((grant_tokens, grant_cost_micros, closed)) = row else {
+            return Ok(false);
+        };
+        if closed != 0 || (grant_tokens.is_none() && grant_cost_micros.is_none()) {
+            return Ok(false);
+        }
+
+        let scopes = Self::query_slice_scopes_tx(&conn, slice_id)?;
+        if scopes.is_empty() {
+            return Ok(false);
+        }
+        for (scope_id, max_tokens, max_cost_micros) in &scopes {
+            let (scope_tokens, scope_cost, scope_unknown) =
+                Self::sum_scope_usage_tx(&conn, scope_id)?;
+            if scope_unknown != 0 {
+                return Ok(false);
+            }
+            if let Some(mt) = *max_tokens
+                && scope_tokens >= mt
+            {
+                return Ok(false);
+            }
+            if let Some(mc) = *max_cost_micros
+                && scope_cost >= mc
+            {
+                return Ok(false);
+            }
+        }
+
+        let (used_tokens, used_cost, has_unknown): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0),
+                        COALESCE(SUM(cost_micros), 0),
+                        COALESCE(MAX(is_unknown), 0)
+                 FROM marks WHERE slice_id = ?1",
+                params![slice_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|err| GatewayContractError::Unavailable(format!("sum slice lw: {err}")))?;
+        if has_unknown != 0 {
+            return Ok(false);
+        }
+
+        let token_low = grant_tokens
+            .filter(|&g| g > 0)
+            .is_some_and(|g| i128::from(used_tokens) * 4 >= i128::from(g) * 3);
+        let cost_low = grant_cost_micros
+            .filter(|&g| g > 0)
+            .is_some_and(|g| i128::from(used_cost) * 4 >= i128::from(g) * 3);
+        Ok(token_low || cost_low)
     }
 
     /// Commit the final terminal state of an `Open` mark (`Completed`, `Rejected`,
     /// `NotForwarded`, or `Unknown`).
+    ///
+    /// Strictly conditional on `terminal_kind = 'open'` so an already-revoked or
+    /// crash-recovered `Unknown` mark can NEVER be overwritten by a racing stream.
     pub fn close_mark(
         &self,
         gateway_generation: u64,
@@ -729,21 +909,31 @@ impl GatewayJournal {
         terminal: &MarkTerminal,
         now_unix_ms: u64,
     ) -> Result<(), GatewayContractError> {
-        let (kind, input_tokens, output_tokens, cost_micros, is_unknown, delivered) = match terminal
-        {
-            MarkTerminal::Open => ("open", 0u64, 0u64, 0u64, 0i64, 1i64),
+        let (
+            kind,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cost_micros,
+            is_unknown,
+            delivered,
+        ) = match terminal {
+            MarkTerminal::Open => ("open", 0u64, 0u64, 0u64, 0u64, 0u64, 0i64, 1i64),
             MarkTerminal::Completed { usage, delivered } => (
                 "completed",
                 usage.input_tokens,
                 usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
                 usage.cost_micros.unwrap_or(0),
                 0,
                 i64::from(*delivered),
             ),
-            MarkTerminal::Rejected { .. } => ("rejected", 0, 0, 0, 0, 0),
-            MarkTerminal::NotForwarded { .. } => ("not_forwarded", 0, 0, 0, 0, 0),
+            MarkTerminal::Rejected { .. } => ("rejected", 0, 0, 0, 0, 0, 0, 0),
+            MarkTerminal::NotForwarded { .. } => ("not_forwarded", 0, 0, 0, 0, 0, 0, 0),
             MarkTerminal::Unknown { delivered, .. } => {
-                ("unknown", 0, 0, 0, 1, i64::from(*delivered))
+                ("unknown", 0, 0, 0, 0, 0, 1, i64::from(*delivered))
             }
         };
         let terminal_json = serde_json::to_string(terminal)
@@ -757,16 +947,20 @@ impl GatewayJournal {
                  closed_at_unix_ms = ?3,
                  input_tokens = ?4,
                  output_tokens = ?5,
-                 cost_micros = ?6,
-                 is_unknown = ?7,
-                 delivered = ?8
-             WHERE gateway_generation = ?9 AND mark_seq = ?10",
+                 cache_read_tokens = ?6,
+                 cache_creation_tokens = ?7,
+                 cost_micros = ?8,
+                 is_unknown = ?9,
+                 delivered = ?10
+             WHERE gateway_generation = ?11 AND mark_seq = ?12 AND terminal_kind = 'open'",
             params![
                 kind,
                 terminal_json,
                 i64::try_from(now_unix_ms).unwrap_or(i64::MAX),
                 i64::try_from(input_tokens).unwrap_or(i64::MAX),
                 i64::try_from(output_tokens).unwrap_or(i64::MAX),
+                i64::try_from(cache_read_tokens).unwrap_or(i64::MAX),
+                i64::try_from(cache_creation_tokens).unwrap_or(i64::MAX),
                 i64::try_from(cost_micros).unwrap_or(i64::MAX),
                 is_unknown,
                 delivered,
@@ -779,7 +973,8 @@ impl GatewayJournal {
     }
 
     /// Close a slice, settle any still-`Open` marks as `Unknown { reason, delivered: true }`,
-    /// and return `SliceClosedResponse` with all marks and unspent grant returned.
+    /// and return `SliceClosedResponse` with all marks and unspent grant returned
+    /// (`0` when `has_unknown_usage == true`, per `SliceBudget.tla`).
     pub fn revoke_slice(
         &self,
         slice_id: &str,
@@ -860,12 +1055,19 @@ impl GatewayJournal {
             }
         }
 
-        let unspent_tokens_returned = grant_tokens
-            .and_then(|g| u64::try_from(g).ok())
-            .map_or(0, |g| g.saturating_sub(total_tokens_used));
-        let unspent_cost_micros_returned = grant_cost_micros
-            .and_then(|g| u64::try_from(g).ok())
-            .map_or(0, |g| g.saturating_sub(total_cost_micros_used));
+        // `SliceBudget.tla`: unknown usage locks unspent escrow permanently (0 returned).
+        let (unspent_tokens_returned, unspent_cost_micros_returned) = if has_unknown_usage {
+            (0, 0)
+        } else {
+            (
+                grant_tokens
+                    .and_then(|g| u64::try_from(g).ok())
+                    .map_or(0, |g| g.saturating_sub(total_tokens_used)),
+                grant_cost_micros
+                    .and_then(|g| u64::try_from(g).ok())
+                    .map_or(0, |g| g.saturating_sub(total_cost_micros_used)),
+            )
+        };
 
         Ok(SliceClosedResponse {
             gateway_generation: self.gateway_generation,
@@ -964,6 +1166,40 @@ impl GatewayJournal {
             current_holder_id: req.holder_id.clone(),
             expires_at_unix_ms: new_expiry,
         })
+    }
+
+    fn query_slice_scopes_tx(
+        conn: &Connection,
+        slice_id: &str,
+    ) -> Result<Vec<ScopeBoundRow>, GatewayContractError> {
+        let mut scope_stmt = conn
+            .prepare(
+                "SELECT scope_id, max_tokens, max_cost_micros FROM slice_scopes WHERE slice_id = ?1",
+            )
+            .map_err(|err| GatewayContractError::Unavailable(format!("prepare scopes: {err}")))?;
+        let scopes = scope_stmt
+            .query_map(params![slice_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|err| GatewayContractError::Unavailable(format!("query scopes: {err}")))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| GatewayContractError::Unavailable(format!("collect scopes: {err}")))?;
+        Ok(scopes)
+    }
+
+    fn sum_scope_usage_tx(
+        conn: &Connection,
+        scope_id: &str,
+    ) -> Result<(i64, i64, i64), GatewayContractError> {
+        conn.query_row(
+            "SELECT COALESCE(SUM(m.input_tokens + m.output_tokens), 0),
+                    COALESCE(SUM(m.cost_micros), 0),
+                    COALESCE(MAX(m.is_unknown), 0)
+             FROM marks m
+             INNER JOIN slice_scopes ss ON ss.slice_id = m.slice_id
+             WHERE ss.scope_id = ?1",
+            params![scope_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|err| GatewayContractError::Unavailable(format!("sum scope usage: {err}")))
     }
 
     fn query_marks_for_slice_tx(

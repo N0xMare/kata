@@ -202,7 +202,7 @@ use super::toolhost_client::{
     HandshakeRefusal, ProtocolLatch, ToolhostClient, ToolhostReader, ToolhostWriter, TurnGate,
     handshake,
 };
-use super::wire::{AntigravityWireSender, ResponsesWireLayer, Wire};
+use super::wire::{AntigravityWireSender, ResponsesHttpLayer, ResponsesWireLayer, Wire};
 use super::{Endpoint, HarnessAuth};
 
 /// The `text.format.name` a turn's strict output schema is sent under.
@@ -712,6 +712,10 @@ impl NanocodeSession {
             );
         }
         let client = match client
+            .http_layer(ResponsesHttpLayer {
+                wire: Arc::clone(&self.wire),
+                gateway,
+            })
             .layer(ResponsesWireLayer {
                 gate: Arc::clone(&self.gate),
                 wire: Arc::clone(&self.wire),

@@ -31,11 +31,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use kata_crypto::SigningKey;
 use kata_gateway::{
-    GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayContractError, GatewayControlClient, GatewayJournal,
-    GatewayNodeClient, GatewayRefusalCode, GatewayServerConfig, GatewayServerState, LoginMode,
-    MarkTerminal, ModelProtocol, NodeRevocationSyncRequest, OAuthRefreshLockRequest, ScopeBound,
-    SliceEffectVerdict, SliceGrantRequest, UpstreamProvider, evaluate_slice_effect_verdict,
-    export_gateway_schemas, gateway_router, unix_now_ms,
+    ADMISSION_MIRROR_SCHEMA_VERSION, AdmissionMirror, AdmissionMirrorSyncRequest,
+    AdmissionMirrorSyncResponse, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayContractError,
+    GatewayControlClient, GatewayJournal, GatewayNodeClient, GatewayRefusalCode,
+    GatewayServerConfig, GatewayServerState, LoginMode, MarkTerminal, MirroredAdmittedNode,
+    MirroredRevocation, ModelPricingRate, ModelProtocol, NodeRevocationSyncRequest,
+    OAuthRefreshLockRequest, ScopeBound, SliceEffectVerdict, SliceGrantRequest, SliceRefillRequest,
+    UpstreamProvider, evaluate_slice_effect_verdict, export_gateway_schemas, gateway_router,
+    unix_now_ms,
 };
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
@@ -207,6 +210,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
             }],
             grant_tokens: Some(200),
             grant_cost_micros: None,
+            model_rates: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -232,6 +236,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
             }],
             grant_tokens: Some(200),
             grant_cost_micros: None,
+            model_rates: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -423,6 +428,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
             }],
             grant_tokens: Some(10_000),
             grant_cost_micros: None,
+            model_rates: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -484,8 +490,10 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
     );
 
     // Closed slice `slice-u` had only Unknown{delivered = false} -> ProvenNotPerformed!
+    // Per `SliceBudget.tla`, unspent_tokens_returned MUST be 0 when has_unknown_usage == true.
     let closed_u = control.revoke_slice("slice-u", "settle").await.unwrap();
     assert!(closed_u.has_unknown_usage);
+    assert_eq!(closed_u.unspent_tokens_returned, 0);
     assert_eq!(
         evaluate_slice_effect_verdict(&closed_u.marks, false),
         SliceEffectVerdict::ProvenNotPerformed
@@ -497,6 +505,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
             node_id: "node-b".to_owned(),
             node_public_key_hex: beta_pub.clone(),
             revoked_at_unix_ms: unix_now_ms(),
+            admission_seq: 1,
         })
         .await
         .unwrap();
@@ -572,9 +581,10 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
         scopes: Vec::new(),
         grant_tokens: None,
         grant_cost_micros: None,
+        model_rates: BTreeMap::new(),
     };
     journal.grant_slice(&crash_slice, unix_now_ms()).unwrap();
-    let (open_mark, _) = journal
+    let admitted = journal
         .admit_and_open_mark(&kata_gateway::OpenMarkRequest {
             slice_id: "slice-crash",
             attempt_id: "att-crash",
@@ -586,7 +596,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
             now_unix_ms: unix_now_ms(),
         })
         .unwrap();
-    assert_eq!(open_mark.terminal, MarkTerminal::Open);
+    assert_eq!(admitted.mark.terminal, MarkTerminal::Open);
 
     gw_handle.abort();
     upstream_handle.abort();
@@ -642,6 +652,8 @@ fn extract_wire_usage_includes_anthropic_prompt_cache_tokens_without_double_coun
     }"#;
     let parsed_json = kata_gateway::server::extract_wire_usage(anthropic_json);
     assert_eq!(parsed_json.input_tokens, 6 + 18500 + 420);
+    assert_eq!(parsed_json.cache_read_tokens, 18500);
+    assert_eq!(parsed_json.cache_creation_tokens, 420);
     assert_eq!(parsed_json.output_tokens, 135);
 
     // Anthropic SSE stream: `message_start` carries uncached + cache read/creation input tokens.
@@ -653,6 +665,8 @@ fn extract_wire_usage_includes_anthropic_prompt_cache_tokens_without_double_coun
     );
     let parsed_sse = kata_gateway::server::extract_wire_usage(anthropic_sse.as_bytes());
     assert_eq!(parsed_sse.input_tokens, 6 + 12000 + 300);
+    assert_eq!(parsed_sse.cache_read_tokens, 12000);
+    assert_eq!(parsed_sse.cache_creation_tokens, 300);
     assert_eq!(parsed_sse.output_tokens, 88);
 
     // OpenAI Responses JSON: `input_tokens` is already inclusive of `input_tokens_details.cached_tokens`.
@@ -665,5 +679,788 @@ fn extract_wire_usage_includes_anthropic_prompt_cache_tokens_without_double_coun
     }"#;
     let parsed_openai = kata_gateway::server::extract_wire_usage(openai_json);
     assert_eq!(parsed_openai.input_tokens, 500);
+    assert_eq!(parsed_openai.cache_read_tokens, 400);
+    assert_eq!(parsed_openai.cache_creation_tokens, 0);
     assert_eq!(parsed_openai.output_tokens, 50);
+}
+
+#[tokio::test]
+async fn slice_grant_exhausted_refill_cost_pricing_and_admission_mirror_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("data/gateway.db");
+    let mirror_path = dir.path().join("identity/admission_mirror.db");
+
+    // Mock upstream that omits `cost_micros` (matching real Anthropic / OpenAI wire responses).
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count_clone = Arc::clone(&call_count);
+    let upstream_router = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let calls = Arc::clone(&call_count_clone);
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let payload = serde_json::json!({
+                    "id": "msg_cost_01",
+                    "usage": {
+                        "input_tokens": 20,
+                        "cache_read_input_tokens": 40,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 10
+                    }
+                });
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    serde_json::to_vec(&payload).unwrap(),
+                )
+            }
+        }),
+    );
+    let (upstream_url, upstream_handle) = spawn_router(upstream_router).await;
+
+    let mirror = Arc::new(AdmissionMirror::open(&mirror_path).unwrap());
+    let journal = Arc::new(
+        GatewayJournal::open_with_mirror(&db_path, Arc::clone(&mirror), unix_now_ms()).unwrap(),
+    );
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::AnthropicMessages,
+        UpstreamProvider::anthropic_api_key(&upstream_url, UPSTREAM_ANTHROPIC_KEY),
+    );
+    let gw_state = Arc::new(
+        GatewayServerState::new(
+            Arc::clone(&journal),
+            GatewayServerConfig {
+                control_bearer_token: CONTROL_TOKEN.to_owned(),
+                upstreams,
+                max_auth_skew_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    );
+    let (gw_url, gw_handle) = spawn_router(gateway_router(gw_state)).await;
+
+    let control = GatewayControlClient::new(&gw_url, CONTROL_TOKEN).unwrap();
+    let sk = SigningKey::from_seed([33u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let node = GatewayNodeClient::new(&gw_url, sk).unwrap();
+    let deadline = unix_now_ms() + 60_000;
+
+    // 1. Grant slice with small chunk (grant_tokens = 60, grant_cost_micros = 2_000) inside
+    //    larger scope (max_tokens = 140, max_cost_micros = 5_000) and explicit `model_rates`.
+    //    Per call: 20 uncached in * 30_000_000/MTok = 600 micros,
+    //              40 cache_read  * 10_000_000/MTok = 400 micros,
+    //              10 out         * 100_000_000/MTok = 1_000 micros => exact 2_000 micros, 70 tokens!
+    let mut model_rates = BTreeMap::new();
+    model_rates.insert(
+        "claude-sonnet-4".to_owned(),
+        ModelPricingRate {
+            input_micro_usd_per_mtok: 30_000_000,
+            output_micro_usd_per_mtok: 100_000_000,
+            cache_read_micro_usd_per_mtok: 10_000_000,
+            cache_write_micro_usd_per_mtok: 40_000_000,
+        },
+    );
+    control
+        .grant_slice(&SliceGrantRequest {
+            slice_id: "sl-refill".to_owned(),
+            attempt_id: "att-refill".to_owned(),
+            lease_epoch: 1,
+            node_id: "node-r".to_owned(),
+            node_public_key_hex: pub_hex.clone(),
+            node_incarnation: 1,
+            node_generation: 1,
+            protocol: ModelProtocol::AnthropicMessages,
+            login_mode: LoginMode::ApiKey,
+            allowed_models: vec!["claude-sonnet-4".to_owned()],
+            deadline_unix_ms: deadline,
+            scopes: vec![ScopeBound {
+                scope_id: "scope-refill".to_owned(),
+                max_tokens: Some(140),
+                max_cost_micros: Some(4_000),
+            }],
+            grant_tokens: Some(60),
+            grant_cost_micros: Some(2_000),
+            model_rates,
+        })
+        .await
+        .unwrap();
+
+    let req_body = serde_json::to_vec(&serde_json::json!({ "model": "claude-sonnet-4" })).unwrap();
+
+    // Call 1 succeeds (spends 70 tokens & 2_000 micros -> low-water header stamped!).
+    let r1 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-refill",
+            "att-refill",
+            1,
+            None,
+            &[],
+            req_body.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status_code, 200);
+    assert_eq!(r1.should_retry, Some(false));
+    assert!(
+        r1.low_water,
+        "spending >=75% of bounded slice grant stamps low-water hint"
+    );
+
+    // Call 2 hits slice chunk ceiling while enclosing scope still has 70 tokens / 2_000 micros left:
+    // MUST return `SliceGrantExhausted` with `should_retry: true` and ZERO upstream calls!
+    let err2 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-refill",
+            "att-refill",
+            1,
+            None,
+            &[],
+            req_body.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            GatewayContractError::Refused {
+                code: GatewayRefusalCode::SliceGrantExhausted,
+                should_retry: true,
+                ..
+            }
+        ),
+        "expected refillable SliceGrantExhausted, got {err2:?}"
+    );
+    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Refill slice (+80 tokens, +2_000 micros) -> Call 2 now succeeds!
+    control
+        .refill_slice(
+            "sl-refill",
+            &SliceRefillRequest {
+                add_tokens: 80,
+                add_cost_micros: 2_000,
+            },
+        )
+        .await
+        .unwrap();
+    let r2 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-refill",
+            "att-refill",
+            1,
+            None,
+            &[],
+            req_body.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status_code, 200);
+    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Call 3 hits ENCLOSING SCOPE ceiling (140 >= 140 & 4_000 >= 4_000): Check 6 runs BEFORE
+    // Check 5 so this MUST be terminal `BoundExhausted` (`should_retry: false`), NOT `SliceGrantExhausted`!
+    let err3 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-refill",
+            "att-refill",
+            1,
+            None,
+            &[],
+            req_body,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err3,
+            GatewayContractError::Refused {
+                code: GatewayRefusalCode::BoundExhausted,
+                should_retry: false,
+                ..
+            }
+        ),
+        "expected terminal BoundExhausted, got {err3:?}"
+    );
+    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Verify wire-priced cost_micros = 2_000 on each mark via `SliceClosed`.
+    let closed = control.revoke_slice("sl-refill", "done").await.unwrap();
+    assert_eq!(closed.total_tokens_used, 140);
+    assert_eq!(closed.total_cost_micros_used, 4_000);
+    assert_eq!(closed.marks.len(), 2);
+
+    // 2. Admission mirror sync forward, rollback refusal, and persistence across `gateway.db` wipe!
+    let synced = control
+        .sync_admission_mirror(&AdmissionMirrorSyncRequest {
+            admission_seq: 5,
+            admitted_nodes: vec![MirroredAdmittedNode {
+                node_id: "node-a".to_owned(),
+                node_name: "alpha".to_owned(),
+                public_key_hex: pub_hex.clone(),
+                slots: 3,
+                admitted_at_unix_ms: 1_000,
+            }],
+            revoked_nodes: vec![MirroredRevocation {
+                node_id: "node-bad".to_owned(),
+                node_name: "bad".to_owned(),
+                public_key_hex: "aa".repeat(32),
+                revoked_at_unix_ms: 2_000,
+                mirrored_at_unix_ms: 2_000,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        synced,
+        AdmissionMirrorSyncResponse::Accepted {
+            admission_seq: 5,
+            ..
+        }
+    ));
+
+    // Presenting rolled-back sequence (seq = 2 < 5) returns `AdmissionRolledBack` with seq 5 mirror!
+    let rolled_back = control
+        .sync_admission_mirror(&AdmissionMirrorSyncRequest {
+            admission_seq: 2,
+            admitted_nodes: vec![],
+            revoked_nodes: vec![],
+        })
+        .await
+        .unwrap();
+    match rolled_back {
+        AdmissionMirrorSyncResponse::AdmissionRolledBack { mirror } => {
+            assert_eq!(mirror.admission_seq, 5);
+            assert_eq!(mirror.revoked_nodes.len(), 1);
+            assert_eq!(mirror.revoked_nodes[0].public_key_hex, "aa".repeat(32));
+        }
+        AdmissionMirrorSyncResponse::Accepted { .. } => {
+            panic!("expected AdmissionRolledBack, got {rolled_back:?}");
+        }
+    }
+
+    let snap = control.get_admission_mirror().await.unwrap();
+    assert_eq!(snap.admission_seq, 5);
+    assert_eq!(snap.admitted_nodes.len(), 1);
+    assert_eq!(snap.revoked_nodes.len(), 1);
+
+    // External RO SQLite check on `admission_mirror.db` + wipe `gateway.db` -> revocation survives!
+    gw_handle.abort();
+    upstream_handle.abort();
+    drop(journal);
+    drop(mirror);
+
+    let ro_mirror = rusqlite::Connection::open_with_flags(
+        &mirror_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mirror_ver: i64 = ro_mirror
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mirror_ver, ADMISSION_MIRROR_SCHEMA_VERSION);
+    drop(ro_mirror);
+
+    std::fs::remove_file(&db_path).unwrap();
+    let mirror2 = Arc::new(AdmissionMirror::open(&mirror_path).unwrap());
+    let journal2 = GatewayJournal::open_with_mirror(&db_path, mirror2, unix_now_ms()).unwrap();
+    assert!(journal2.is_node_revoked(&"aa".repeat(32)).unwrap());
+}
+
+#[tokio::test]
+async fn streaming_post_head_cuts_incomplete_eof_sse_error_truncated_json_and_live_revoke_f3() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        StreamMidChunkError,
+        AnthropicIncompleteEofPreOutput,
+        OpenAiResponsesIncompleteEof,
+        OpenAiChatIncompleteEof,
+        AnthropicSseError,
+        TruncatedJson200,
+        SlowStreamForRevoke,
+    }
+
+    let mode = Arc::new(Mutex::new(Mode::StreamMidChunkError));
+    let upstream_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stream_started = Arc::new(tokio::sync::Notify::new());
+
+    let mode_h = Arc::clone(&mode);
+    let calls_h = Arc::clone(&upstream_calls);
+    let started_h = Arc::clone(&stream_started);
+
+    let handler = move || {
+        let mode_h = Arc::clone(&mode_h);
+        let calls_h = Arc::clone(&calls_h);
+        let started_h = Arc::clone(&started_h);
+        async move {
+            calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let m = *mode_h.lock();
+            match m {
+                Mode::StreamMidChunkError => {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(Bytes::from(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10}}}\n\n\
+                                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                            )))
+                            .await;
+                        // Give hyper a moment to flush chunk 1 over TCP before resetting the stream.
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "simulated mid-stream reset",
+                            )))
+                            .await;
+                    });
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                    )
+                        .into_response()
+                }
+                Mode::AnthropicIncompleteEofPreOutput => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                )
+                    .into_response(),
+                Mode::OpenAiResponsesIncompleteEof => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                     event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                )
+                    .into_response(),
+                Mode::OpenAiChatIncompleteEof => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                )
+                    .into_response(),
+                Mode::AnthropicSseError => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m3\"}}\n\n\
+                     event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n",
+                )
+                    .into_response(),
+                Mode::TruncatedJson200 => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    "{\"id\":\"msg_trunc\",\"usage\":",
+                )
+                    .into_response(),
+                Mode::SlowStreamForRevoke => {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(Bytes::from(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m4\"}}\n\n\
+                                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n",
+                            )))
+                            .await;
+                        started_h.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        let _ = tx
+                            .send(Ok(Bytes::from(
+                                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                            )))
+                            .await;
+                    });
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    };
+
+    let upstream_router = Router::new()
+        .route("/v1/messages", post(handler.clone()))
+        .route("/v1/responses", post(handler.clone()))
+        .route("/v1/chat/completions", post(handler));
+    let (upstream_url, upstream_handle) = spawn_router(upstream_router).await;
+
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::AnthropicMessages,
+        UpstreamProvider::anthropic_api_key(&upstream_url, UPSTREAM_ANTHROPIC_KEY),
+    );
+    upstreams.insert(
+        ModelProtocol::OpenAiResponses,
+        UpstreamProvider::bearer(&upstream_url, UPSTREAM_OPENAI_KEY),
+    );
+    upstreams.insert(
+        ModelProtocol::OpenAiChatCompletions,
+        UpstreamProvider::bearer(&upstream_url, UPSTREAM_OPENAI_KEY),
+    );
+    let gw_state = Arc::new(
+        GatewayServerState::new(
+            Arc::clone(&journal),
+            GatewayServerConfig {
+                control_bearer_token: CONTROL_TOKEN.to_owned(),
+                upstreams,
+                max_auth_skew_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    );
+    let (gw_url, gw_handle) = spawn_router(gateway_router(gw_state)).await;
+
+    let control = GatewayControlClient::new(&gw_url, CONTROL_TOKEN).unwrap();
+    let sk = SigningKey::from_seed([44u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let node = GatewayNodeClient::new(&gw_url, sk).unwrap();
+    let deadline = unix_now_ms() + 60_000;
+
+    let grant = |slice_id: &str, protocol: ModelProtocol, model: &str| {
+        let control = &control;
+        let pub_hex = pub_hex.clone();
+        let slice_id = slice_id.to_owned();
+        let model = model.to_owned();
+        async move {
+            control
+                .grant_slice(&SliceGrantRequest {
+                    slice_id: slice_id.clone(),
+                    attempt_id: format!("att-{slice_id}"),
+                    lease_epoch: 1,
+                    node_id: "node-f3".to_owned(),
+                    node_public_key_hex: pub_hex,
+                    node_incarnation: 1,
+                    node_generation: 1,
+                    protocol,
+                    login_mode: LoginMode::ApiKey,
+                    allowed_models: vec![model],
+                    deadline_unix_ms: deadline,
+                    scopes: Vec::new(),
+                    grant_tokens: None,
+                    grant_cost_micros: None,
+                    model_rates: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+        }
+    };
+
+    let body_claude =
+        serde_json::to_vec(&serde_json::json!({ "model": "claude-sonnet-4" })).unwrap();
+    let body_gpt = serde_json::to_vec(&serde_json::json!({ "model": "gpt-5" })).unwrap();
+
+    // Case 1: Mid-stream upstream error after 200 SSE head + output delta.
+    grant(
+        "sl-cut",
+        ModelProtocol::AnthropicMessages,
+        "claude-sonnet-4",
+    )
+    .await;
+    *mode.lock() = Mode::StreamMidChunkError;
+    let resp1 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-cut",
+            "att-sl-cut",
+            1,
+            None,
+            &[],
+            body_claude.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status_code, 200);
+    assert_eq!(resp1.should_retry, Some(false));
+    let text1 = String::from_utf8_lossy(&resp1.body);
+    assert!(
+        text1.contains("partial")
+            && text1.contains("kata_gateway_stream_cut")
+            && text1.contains("\"should_retry\":false"),
+        "expected partial output followed by in-band SSE cut sentinel, got {text1:?}"
+    );
+    assert_eq!(upstream_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let marks1 = control.list_marks(Some("sl-cut")).await.unwrap();
+    assert_eq!(marks1.len(), 1);
+    assert!(
+        matches!(
+            &marks1[0].terminal,
+            MarkTerminal::Unknown { reason, delivered: true }
+                if reason.starts_with("upstream_stream_cut_post_head")
+        ),
+        "expected Unknown{{delivered: true}}, got {:?}",
+        marks1[0].terminal
+    );
+
+    // Case 2a: Anthropic clean EOF without `message_stop` (before output -> delivered: false!).
+    grant(
+        "sl-eof-a",
+        ModelProtocol::AnthropicMessages,
+        "claude-sonnet-4",
+    )
+    .await;
+    *mode.lock() = Mode::AnthropicIncompleteEofPreOutput;
+    let resp2a = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-eof-a",
+            "att-sl-eof-a",
+            1,
+            None,
+            &[],
+            body_claude.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2a.should_retry, Some(false));
+    assert!(String::from_utf8_lossy(&resp2a.body).contains("kata_gateway_stream_cut"));
+    let eof_anthropic_marks = control.list_marks(Some("sl-eof-a")).await.unwrap();
+    assert_eq!(
+        eof_anthropic_marks[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_stream_incomplete_eof".to_owned(),
+            delivered: false,
+        }
+    );
+
+    // Case 2b: OpenAI Responses clean EOF without `response.completed` (after output -> delivered: true!).
+    grant("sl-eof-r", ModelProtocol::OpenAiResponses, "gpt-5").await;
+    *mode.lock() = Mode::OpenAiResponsesIncompleteEof;
+    let _ = node
+        .post_model_request(
+            ModelProtocol::OpenAiResponses,
+            "sl-eof-r",
+            "att-sl-eof-r",
+            1,
+            None,
+            &[],
+            body_gpt.clone(),
+        )
+        .await
+        .unwrap();
+    let eof_responses_marks = control.list_marks(Some("sl-eof-r")).await.unwrap();
+    assert_eq!(
+        eof_responses_marks[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_stream_incomplete_eof".to_owned(),
+            delivered: true,
+        }
+    );
+
+    // Case 2c: OpenAI Chat Completions clean EOF without `[DONE]`.
+    grant("sl-eof-c", ModelProtocol::OpenAiChatCompletions, "gpt-5").await;
+    *mode.lock() = Mode::OpenAiChatIncompleteEof;
+    let _ = node
+        .post_model_request(
+            ModelProtocol::OpenAiChatCompletions,
+            "sl-eof-c",
+            "att-sl-eof-c",
+            1,
+            None,
+            &[],
+            body_gpt,
+        )
+        .await
+        .unwrap();
+    let eof_chat_marks = control.list_marks(Some("sl-eof-c")).await.unwrap();
+    assert_eq!(
+        eof_chat_marks[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_stream_incomplete_eof".to_owned(),
+            delivered: true,
+        }
+    );
+
+    // Case 3: Mid-stream SSE `error` event under HTTP 200 -> Unknown (delivered: false), NOT Completed!
+    grant(
+        "sl-sse-err",
+        ModelProtocol::AnthropicMessages,
+        "claude-sonnet-4",
+    )
+    .await;
+    *mode.lock() = Mode::AnthropicSseError;
+    let _ = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-sse-err",
+            "att-sl-sse-err",
+            1,
+            None,
+            &[],
+            body_claude.clone(),
+        )
+        .await
+        .unwrap();
+    let marks3 = control.list_marks(Some("sl-sse-err")).await.unwrap();
+    assert!(
+        matches!(
+            &marks3[0].terminal,
+            MarkTerminal::Unknown { reason, delivered: false } if reason.starts_with("upstream_sse_error")
+        ),
+        "expected Unknown for mid-stream SSE error, got {:?}",
+        marks3[0].terminal
+    );
+
+    // Case 4: Truncated HTTP 200 JSON body -> HTTP 502 + x-should-retry: false + Unknown{delivered: false}.
+    grant(
+        "sl-json-trunc",
+        ModelProtocol::AnthropicMessages,
+        "claude-sonnet-4",
+    )
+    .await;
+    *mode.lock() = Mode::TruncatedJson200;
+    let err4 = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-json-trunc",
+            "att-sl-json-trunc",
+            1,
+            None,
+            &[],
+            body_claude.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err4,
+        GatewayContractError::Refused {
+            should_retry: false,
+            ..
+        }
+    ));
+    let marks4 = control.list_marks(Some("sl-json-trunc")).await.unwrap();
+    assert_eq!(
+        marks4[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_json_truncated".to_owned(),
+            delivered: false,
+        }
+    );
+
+    // Case 5: Active stream cut immediately by `SliceRevoke` + immutable mark close!
+    grant(
+        "sl-live-rev",
+        ModelProtocol::AnthropicMessages,
+        "claude-sonnet-4",
+    )
+    .await;
+    *mode.lock() = Mode::SlowStreamForRevoke;
+    let node_task = tokio::spawn({
+        let gw_url = gw_url.clone();
+        let sk = SigningKey::from_seed([44u8; 32]);
+        let body = body_claude.clone();
+        async move {
+            let client = GatewayNodeClient::new(&gw_url, sk).unwrap();
+            client
+                .post_model_request(
+                    ModelProtocol::AnthropicMessages,
+                    "sl-live-rev",
+                    "att-sl-live-rev",
+                    1,
+                    None,
+                    &[],
+                    body,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream_started.notified())
+        .await
+        .expect("upstream slow stream should start");
+    let closed_rev = control
+        .revoke_slice("sl-live-rev", "slice_revoked_cut")
+        .await
+        .unwrap();
+    assert!(closed_rev.has_unknown_usage);
+    assert_eq!(closed_rev.unspent_tokens_returned, 0);
+    // Downstream node request must finish promptly (NOT wait 30s!) with the cut sentinel!
+    let resp5 = tokio::time::timeout(std::time::Duration::from_secs(5), node_task)
+        .await
+        .expect("SliceRevoke must abort active upstream stream immediately")
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp5.body).contains("kata_gateway_stream_cut"),
+        "revoked live stream must emit cut sentinel"
+    );
+    // Attempt a late `close_mark` with `Completed` -> MUST be ignored (`AND terminal_kind = 'open'`)!
+    journal
+        .close_mark(
+            closed_rev.marks[0].gateway_generation,
+            closed_rev.marks[0].mark_seq,
+            &MarkTerminal::Completed {
+                usage: kata_gateway::MarkUsage::default(),
+                delivered: true,
+            },
+            unix_now_ms(),
+        )
+        .unwrap();
+    let final_marks = control.list_marks(Some("sl-live-rev")).await.unwrap();
+    assert!(
+        matches!(
+            &final_marks[0].terminal,
+            MarkTerminal::Unknown { reason, delivered: true } if reason == "slice_revoked_cut"
+        ),
+        "late close_mark must NEVER overwrite revoked Unknown mark: {:?}",
+        final_marks[0].terminal
+    );
+
+    // Refilling a slice with an Unknown mark must be refused `BoundUnprovableAfterUnknownUsage`.
+    let refill_unknown_err = control
+        .refill_slice(
+            "sl-eof-a",
+            &SliceRefillRequest {
+                add_tokens: 100,
+                add_cost_micros: 0,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refill_unknown_err,
+            GatewayContractError::Refused {
+                code: GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
+                ..
+            }
+        ),
+        "expected BoundUnprovableAfterUnknownUsage on refill of unknown slice, got {refill_unknown_err:?}"
+    );
+
+    gw_handle.abort();
+    upstream_handle.abort();
 }

@@ -226,6 +226,11 @@ pub(crate) struct Wire {
     /// (used by the Antigravity sender, whose interrupted error nanocode maps
     /// to `NanocodeError::TurnStopped`).
     gate_refused: std::sync::atomic::AtomicBool,
+    /// Set by `ResponsesHttpLayer` when the current HTTP 200 head carried
+    /// `x-should-retry: false` (or an in-band SSE cut sentinel carried
+    /// `"should_retry": false`), so `ResponsesWire::record_failed` refuses any
+    /// retry after a post-head stream cut (ADR 0003 §5 M0 F3).
+    inflight_no_retry_on_cut: std::sync::atomic::AtomicBool,
 }
 
 impl Wire {
@@ -322,6 +327,24 @@ impl Wire {
     /// Whether the wire refused an attempt because the turn's gate was closed.
     pub(crate) fn was_gate_refused(&self) -> bool {
         self.gate_refused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Clear the per-attempt post-head cut refusal latch before sending.
+    pub(crate) fn clear_inflight_no_retry_on_cut(&self) {
+        self.inflight_no_retry_on_cut
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Latch post-head cut no-retry for the in-flight Responses attempt (M0 F3).
+    pub(crate) fn set_inflight_no_retry_on_cut(&self) {
+        self.inflight_no_retry_on_cut
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take and clear the per-attempt post-head cut refusal latch.
+    pub(crate) fn take_inflight_no_retry_on_cut(&self) -> bool {
+        self.inflight_no_retry_on_cut
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Whether the wire ended a call due to its attempt budget or `x-should-retry: false`.
@@ -446,6 +469,130 @@ impl nanocode_tower::Policy<ResponsesAttempt, ResponsesServiceResponse, Response
     }
 }
 
+/// HTTP layer for OpenAI Responses / Chat Completions clients:
+/// 1. When `gateway` is configured, strips any placeholder client auth headers
+///    and attaches signed Ed25519 node headers (ADR 0003 §5, ADR 0005 Layer 4).
+/// 2. Inspects HTTP 200 response heads for `x-should-retry: false` (and in-band
+///    SSE error events for `"should_retry": false`) so `ResponsesWire` never
+///    re-sends a post-head stream cut (ADR 0003 §5 M0 F3).
+#[derive(Clone)]
+pub(crate) struct ResponsesHttpLayer {
+    pub(crate) wire: Arc<Wire>,
+    pub(crate) gateway: Option<super::GatewayAuthConfig>,
+}
+
+impl nanocode_backend_codex::client::transport::layer::Layer for ResponsesHttpLayer {
+    fn send<'a>(
+        &'a self,
+        mut request: layer::Request,
+        next: layer::Next<'a>,
+    ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
+        let wire = Arc::clone(&self.wire);
+        let gateway = self.gateway.clone();
+        Box::pin(async move {
+            if let Some(gw) = gateway.as_ref() {
+                if request.body.as_bytes().is_none() {
+                    let collected = request
+                        .body
+                        .collect()
+                        .await
+                        .map_err(|err| err.unsent(true))?;
+                    request.body = collected.into();
+                }
+                request.headers.remove("x-api-key");
+                request.headers.remove(nanocode_http::header::AUTHORIZATION);
+                let canonical_path = if request.url.contains("/chat/completions") {
+                    kata_gateway_contract::ModelProtocol::OpenAiChatCompletions.canonical_path()
+                } else {
+                    kata_gateway_contract::ModelProtocol::OpenAiResponses.canonical_path()
+                };
+                let raw_body = request.body.as_bytes().map_or(&[][..], |b| b.as_ref());
+                let now_ms =
+                    u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+                for (name, value) in gw.sign_request_headers(canonical_path, raw_body, now_ms) {
+                    if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
+                        request
+                            .headers
+                            .insert(nanocode_http::header::HeaderName::from_static(name), hval);
+                    }
+                }
+            }
+            let response = next.send(request).await?;
+            if (200..=299).contains(&response.status.as_u16()) {
+                if layer::retry::should_retry(&response.headers) == Some(false) {
+                    wire.set_inflight_no_retry_on_cut();
+                }
+                if !is_json(&response.headers) {
+                    let (status, headers, body, events) = response.into_parts();
+                    let body = ResponsesCutWatchStream {
+                        body,
+                        pending: Vec::new(),
+                        wire,
+                    };
+                    return Ok(with_events(
+                        layer::Response::new(status, headers, Box::pin(body)),
+                        events,
+                    ));
+                }
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// Pass-through SSE wrapper for Responses HTTP 200 streams that detects an
+/// in-band gateway cut sentinel carrying `"should_retry": false` even if an
+/// intermediate proxy stripped response headers.
+struct ResponsesCutWatchStream {
+    body: layer::Body,
+    pending: Vec<u8>,
+    wire: Arc<Wire>,
+}
+
+impl ResponsesCutWatchStream {
+    fn inspect_chunk(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line);
+            if let Some(data) = text.trim_end().strip_prefix("data:") {
+                let payload = data.trim();
+                if payload.contains("should_retry")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(payload)
+                    && sse_error_forbids_retry(&val)
+                {
+                    self.wire.set_inflight_no_retry_on_cut();
+                }
+            }
+        }
+    }
+}
+
+impl nanocode_sync::Stream for ResponsesCutWatchStream {
+    type Item = Result<Vec<u8>, layer::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match nanocode_sync::Stream::poll_next(this.body.as_mut(), context) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                this.inspect_chunk(&chunk);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            other => other,
+        }
+    }
+}
+
+fn sse_error_forbids_retry(val: &serde_json::Value) -> bool {
+    let top_false = val.get("should_retry").and_then(serde_json::Value::as_bool) == Some(false);
+    let nested_false = val
+        .get("error")
+        .and_then(|e| e.get("should_retry"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    top_false || nested_false
+}
+
 /// The Responses wire: every attempt nanocode's retry layer makes. It marks
 /// the issuance watermark `ModelTokens` on a Generation or Compaction attempt
 /// before the attempt runs (a `Connect` or `Warmup` attempt carries no request
@@ -507,6 +654,7 @@ impl nanocode_tower::Service<ResponsesAttempt> for ResponsesWire {
         if let Err(refusal) = self.wire.admit(&key) {
             return Box::pin(async move { Err(unsent(refusal.message())) });
         }
+        self.wire.clear_inflight_no_retry_on_cut();
         let wire = Arc::clone(&self.wire);
         let sent = nanocode_tower::Service::call(&mut self.inner, attempt);
         Box::pin(async move {
@@ -591,10 +739,11 @@ fn record_failed(wire: &Wire, error: &ResponsesServiceError, key: Key) {
     } else {
         Charge::Unknown
     };
+    let cut_no_retry = wire.take_inflight_no_retry_on_cut();
     wire.failed(
         Failure::Classified(class, error.to_string()),
         charge,
-        (said_do_not_retry || refused).then_some(key),
+        (said_do_not_retry || refused || cut_no_retry).then_some(key),
     );
 }
 
@@ -701,14 +850,18 @@ pub(crate) fn send_messages<'a>(
                 if (200..=299).contains(&response.status.as_u16())
                     && is_json(&response.headers) =>
             {
-                json_answer(&wire, response).await
+                let no_retry_on_cut = layer::retry::should_retry(&response.headers) == Some(false);
+                json_answer(&wire, key, no_retry_on_cut, response).await
             }
             Ok(response) if (200..=299).contains(&response.status.as_u16()) => {
+                let no_retry_on_cut = layer::retry::should_retry(&response.headers) == Some(false);
                 let (status, headers, body, events) = response.into_parts();
                 let body = MessagesStream {
                     body,
                     sse: Sse::default(),
                     wire,
+                    key,
+                    no_retry_on_cut,
                     ended: false,
                 };
                 Ok(with_events(
@@ -826,11 +979,16 @@ async fn error_answer(
 /// unknown charge when its body is cut, and hands it on unchanged.
 async fn json_answer(
     wire: &Wire,
+    key: Key,
+    no_retry_on_cut: bool,
     response: layer::Response,
 ) -> Result<layer::Response, layer::Error> {
     use nanocode_sync::StreamExt as _;
     let (status, headers, mut body, events) = response.into_parts();
-    let pending = PendingJson(Some(wire));
+    let pending = PendingJson {
+        wire: Some(wire),
+        do_not_retry: no_retry_on_cut.then(|| key.clone()),
+    };
     let mut bytes = Vec::new();
     let mut cut = None;
     while let Some(chunk) = body.next().await {
@@ -847,7 +1005,7 @@ async fn json_answer(
         wire.failed(
             Failure::Messages(ClaudeError::Transport(HttpError::from(error.clone()))),
             Charge::Unknown,
-            None,
+            no_retry_on_cut.then_some(key),
         );
     } else {
         let usage = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -876,21 +1034,24 @@ async fn json_answer(
 /// A JSON answer [`json_answer`] is still reading: dropped before it is
 /// disarmed (the read cancelled mid-body), the attempt is recorded failed with
 /// an unknown charge, as a dropped [`MessagesStream`] is.
-struct PendingJson<'a>(Option<&'a Wire>);
+struct PendingJson<'a> {
+    wire: Option<&'a Wire>,
+    do_not_retry: Option<Key>,
+}
 
 impl PendingJson<'_> {
     fn disarm(mut self) {
-        self.0 = None;
+        self.wire = None;
     }
 }
 
 impl Drop for PendingJson<'_> {
     fn drop(&mut self) {
-        if let Some(wire) = self.0.take() {
+        if let Some(wire) = self.wire.take() {
             wire.failed(
                 Failure::Messages(ClaudeError::IncompleteStream),
                 Charge::Unknown,
-                None,
+                self.do_not_retry.take(),
             );
         }
     }
@@ -921,6 +1082,8 @@ struct MessagesStream {
     body: layer::Body,
     sse: Sse,
     wire: Arc<Wire>,
+    key: Key,
+    no_retry_on_cut: bool,
     ended: bool,
 }
 
@@ -938,8 +1101,10 @@ impl MessagesStream {
             (Some(error), None) => ClaudeError::Transport(HttpError::from(error.clone())),
             (None, None) => ClaudeError::IncompleteStream,
         };
+        let do_not_retry =
+            (self.no_retry_on_cut || self.sse.said_do_not_retry).then(|| self.key.clone());
         self.wire
-            .failed(Failure::Messages(failure), Charge::Unknown, None);
+            .failed(Failure::Messages(failure), Charge::Unknown, do_not_retry);
     }
 }
 
@@ -991,6 +1156,8 @@ struct Sse {
     stopped: bool,
     /// An `error` event's type and message.
     error: Option<(String, String)>,
+    /// Whether an in-band SSE `error` event explicitly marked `"should_retry": false`.
+    said_do_not_retry: bool,
 }
 
 impl Sse {
@@ -1051,6 +1218,9 @@ impl Sse {
                         .to_owned()
                 };
                 self.error = Some((field("type"), field("message")));
+                if sse_error_forbids_retry(&event) {
+                    self.said_do_not_retry = true;
+                }
             }
             _ => {}
         }
@@ -1553,6 +1723,8 @@ mod tests {
             body: Box::pin(YieldThenPending(Some(sse_payload))),
             sse: Sse::default(),
             wire: Arc::clone(&wire),
+            key: "test-key".to_owned(),
+            no_retry_on_cut: false,
             ended: false,
         };
 

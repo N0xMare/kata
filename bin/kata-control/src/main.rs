@@ -600,6 +600,7 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
                     node_id: record.node_id.clone(),
                     node_public_key_hex: record.public_key_hex.clone(),
                     revoked_at_unix_ms: record.revoked_at_unix.saturating_mul(1000),
+                    admission_seq: 0,
                 })
                 .await
                 .map_err(|err| {
@@ -723,6 +724,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             scopes: Vec::new(),
             grant_tokens: Some(self.max_tokens),
             grant_cost_micros: None,
+            model_rates: std::collections::BTreeMap::new(),
         };
         self.client
             .grant_slice(&req)

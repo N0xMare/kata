@@ -8,10 +8,11 @@
 
 use kata_crypto::SigningKey;
 use kata_gateway_contract::{
+    AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest, AdmissionMirrorSyncResponse,
     GatewayContractError, GatewayErrorBody, HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE,
     HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY, HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP,
-    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, LoginMode, MarkRecord, ModelProtocol,
-    NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,
+    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, LoginMode, MarkRecord,
+    ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,
     OAuthRefreshLockResponse, SliceClosedResponse, SliceGrantRequest, SliceGrantResponse,
     SliceRefillRequest, SliceRevokeRequest, node_request_signing_bytes,
 };
@@ -25,8 +26,10 @@ use crate::{ensure_rustls_provider, unix_now_ms};
 pub struct NodeProxyResponse {
     /// Upstream HTTP status code.
     pub status_code: u16,
-    /// Value of `x-should-retry` header (`Some(false)` on every `Unknown` outcome, M0 F3).
+    /// Value of `x-should-retry` header (`Some(false)` on every `Unknown` outcome and HTTP 200 head, M0 F3).
     pub should_retry: Option<bool>,
+    /// Whether the gateway stamped `x-kata-slice-low-water: true` (proactive refill hint).
+    pub low_water: bool,
     /// Raw response body bytes.
     pub body: Vec<u8>,
 }
@@ -128,6 +131,11 @@ impl GatewayNodeClient {
                 "false" => Some(false),
                 _ => None,
             });
+        let low_water = resp
+            .headers()
+            .get(HEADER_SLICE_LOW_WATER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let resp_bytes = resp.bytes().await.map_err(|err| {
             GatewayContractError::Unavailable(format!("read gateway body: {err}"))
         })?;
@@ -146,6 +154,7 @@ impl GatewayNodeClient {
         Ok(NodeProxyResponse {
             status_code: status.as_u16(),
             should_retry,
+            low_water,
             body: resp_bytes.to_vec(),
         })
     }
@@ -259,6 +268,39 @@ impl GatewayControlClient {
         req: &NodeRevocationSyncRequest,
     ) -> Result<NodeRevocationSyncResponse, GatewayContractError> {
         self.post_json("/control/v1/revocations", req).await
+    }
+
+    /// Fetch the gateway's full admission + revocation mirror (`GET /control/v1/admission-mirror`).
+    pub async fn get_admission_mirror(
+        &self,
+    ) -> Result<AdmissionMirrorSnapshot, GatewayContractError> {
+        let url = format!("{}/control/v1/admission-mirror", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .header(header::AUTHORIZATION, self.auth_header())
+            .send()
+            .await
+            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(decode_control_error(resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GatewayContractError::Unavailable(format!("decode admission mirror: {err}"))
+        })
+    }
+
+    /// Push `kata-control`'s full admission state to the gateway mirror
+    /// (`POST /control/v1/admission-mirror`).
+    pub async fn sync_admission_mirror(
+        &self,
+        req: &AdmissionMirrorSyncRequest,
+    ) -> Result<AdmissionMirrorSyncResponse, GatewayContractError> {
+        self.post_json("/control/v1/admission-mirror", req).await
     }
 
     /// List marks for async batch adoption (`GET /control/v1/marks`).

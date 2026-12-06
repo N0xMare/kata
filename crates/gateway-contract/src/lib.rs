@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Wire version of the kata Model Gateway protocol.
-pub const GATEWAY_PROTOCOL_VERSION: u32 = 1;
+pub const GATEWAY_PROTOCOL_VERSION: u32 = 2;
 
 /// Domain prefix for Ed25519 node-to-gateway request signatures.
 pub const GATEWAY_NODE_AUTH_DOMAIN: &str = "kata.gateway.node.v1\0";
@@ -38,9 +38,14 @@ pub const HEADER_ATTEMPT_ID: &str = "x-kata-attempt-id";
 pub const HEADER_NODE_INCARNATION: &str = "x-kata-node-incarnation";
 pub const HEADER_LOGIN_MODE: &str = "x-kata-login-mode";
 
-/// Retry-suppression header stamped `false` on every `Unknown` gateway error so
-/// `nanocode` / `kata-agent-nanocode` sends at most one request per mark (ADR 0003 §5 M0 F3).
+/// Retry-suppression header stamped `false` on every `Unknown` gateway error
+/// and on every streaming HTTP 200 head so `nanocode` / `kata-agent-nanocode`
+/// sends at most one request per mark even on post-head stream cuts (ADR 0003 §5 M0 F3).
 pub const HEADER_SHOULD_RETRY: &str = "x-should-retry";
+
+/// Advisory response header stamped `"true"` when a bounded slice's remaining
+/// escrowed chunk falls below 25%, allowing proactive background refill.
+pub const HEADER_SLICE_LOW_WATER: &str = "x-kata-slice-low-water";
 
 /// Strict allowlist of client headers forwarded upstream by the gateway.
 /// Every credential header (`authorization`, `x-api-key`, `cookie`, etc.) is
@@ -156,8 +161,13 @@ pub enum GatewayRefusalCode {
     EndpointOutsideProtocol,
     /// Slice wall deadline has passed.
     DeadlinePassed,
-    /// Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).
+    /// Enclosing bounded scope summed known usage reached its ceiling (M0 F2)
+    /// or an unscoped slice exhausted its grant. Terminal (`should_retry = false`).
     BoundExhausted,
+    /// This slice's escrowed chunk is spent, while at least one enclosing
+    /// bounded scope has NOT hit its ceiling yet. Zero bytes went upstream and
+    /// no mark was opened (`should_retry = true` after `SliceRefill`, ADR 0003 §5).
+    SliceGrantExhausted,
     /// An enclosing bounded scope holds an `Unknown` mark, making bounds unprovable.
     BoundUnprovableAfterUnknownUsage,
     /// Node Ed25519 signature missing, malformed, stale, or invalid.
@@ -178,6 +188,7 @@ impl GatewayRefusalCode {
             Self::EndpointOutsideProtocol => "endpoint_outside_protocol",
             Self::DeadlinePassed => "deadline_passed",
             Self::BoundExhausted => "bound_exhausted",
+            Self::SliceGrantExhausted => "slice_grant_exhausted",
             Self::BoundUnprovableAfterUnknownUsage => "bound_unprovable_after_unknown_usage",
             Self::InvalidSignature => "invalid_signature",
             Self::InvalidRequest => "invalid_request",
@@ -205,6 +216,55 @@ pub struct ScopeBound {
     pub max_tokens: Option<u64>,
     /// Optional total cost ceiling in micro-USD ($1 = 1_000_000 micros) across EVERY slice.
     pub max_cost_micros: Option<u64>,
+}
+
+/// Per-model integer pricing rates in micro-USD per million tokens supplied by
+/// `kata-control` on [`SliceGrantRequest`] so both Rust and Cloudflare gateways
+/// price Anthropic and OpenAI wire usage deterministically without duplicating
+/// the pricing table (ADR 0003 §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelPricingRate {
+    /// Uncached input token rate (micro-USD per 1,000,000 tokens).
+    pub input_micro_usd_per_mtok: u64,
+    /// Output token rate (micro-USD per 1,000,000 tokens).
+    pub output_micro_usd_per_mtok: u64,
+    /// Prompt-cache read token rate (micro-USD per 1,000,000 tokens).
+    pub cache_read_micro_usd_per_mtok: u64,
+    /// Prompt-cache write/creation token rate (micro-USD per 1,000,000 tokens).
+    pub cache_write_micro_usd_per_mtok: u64,
+}
+
+impl ModelPricingRate {
+    /// Compute ceiling micro-USD cost for a 4-bucket token count so small billed
+    /// requests never round down to `0` micro-USD.
+    #[must_use]
+    pub fn price_tokens_ceil_micros(
+        &self,
+        uncached_input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+    ) -> u64 {
+        let weighted = u128::from(uncached_input_tokens)
+            .saturating_mul(u128::from(self.input_micro_usd_per_mtok))
+            .saturating_add(
+                u128::from(output_tokens)
+                    .saturating_mul(u128::from(self.output_micro_usd_per_mtok)),
+            )
+            .saturating_add(
+                u128::from(cache_read_tokens)
+                    .saturating_mul(u128::from(self.cache_read_micro_usd_per_mtok)),
+            )
+            .saturating_add(
+                u128::from(cache_creation_tokens)
+                    .saturating_mul(u128::from(self.cache_write_micro_usd_per_mtok)),
+            );
+        if weighted == 0 {
+            return 0;
+        }
+        let micros = weighted.saturating_add(999_999) / 1_000_000;
+        u64::try_from(micros).unwrap_or(u64::MAX)
+    }
 }
 
 /// Control-plane grant creating a slice before dispatching an embedded-harness attempt
@@ -239,6 +299,9 @@ pub struct SliceGrantRequest {
     pub grant_tokens: Option<u64>,
     /// Optional cost grant in micro-USD escrowed to this specific slice.
     pub grant_cost_micros: Option<u64>,
+    /// Optional per-model micro-USD/MTok pricing table supplied by `kata-control`.
+    #[serde(default)]
+    pub model_rates: BTreeMap<String, ModelPricingRate>,
 }
 
 /// Acknowledgement returned once the gateway has durably journaled a slice.
@@ -264,10 +327,16 @@ pub struct SliceRefillRequest {
 /// Measured wire usage extracted from upstream provider responses (never harness-claimed).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MarkUsage {
-    /// Input / prompt tokens reported by the upstream provider.
+    /// Total input / prompt tokens reported by the upstream provider (inclusive of cache tokens).
     pub input_tokens: u64,
     /// Output / completion tokens reported by the upstream provider.
     pub output_tokens: u64,
+    /// Subset of input tokens served from prompt cache.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Subset of input tokens written into prompt cache.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     /// Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).
     pub cost_micros: Option<u64>,
 }
@@ -392,6 +461,86 @@ pub struct NodeRevocationSyncRequest {
     pub node_public_key_hex: String,
     /// Unix epoch ms when revocation committed on `kata-control`.
     pub revoked_at_unix_ms: u64,
+    /// Monotonic admission sequence from `kata-control`'s `admission.db` (ADR 0003 §2).
+    #[serde(default)]
+    pub admission_seq: u64,
+}
+
+/// One admitted node entry stored in the gateway's admission mirror (ADR 0003 §2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MirroredAdmittedNode {
+    /// Stable node ULID.
+    pub node_id: String,
+    /// Operator-chosen node name.
+    pub node_name: String,
+    /// Node Ed25519 verifying key (64 lowercase hex chars).
+    pub public_key_hex: String,
+    /// Granted execution slot capacity.
+    pub slots: u32,
+    /// Unix epoch ms when admitted.
+    pub admitted_at_unix_ms: u64,
+}
+
+/// One revoked node entry stored in the gateway's admission mirror (ADR 0003 §2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MirroredRevocation {
+    /// Revoked node ULID.
+    pub node_id: String,
+    /// Operator-chosen node name (may be empty for legacy single-revocation pushes).
+    #[serde(default)]
+    pub node_name: String,
+    /// Revoked node Ed25519 verifying key (64 lowercase hex chars).
+    pub public_key_hex: String,
+    /// Unix epoch ms when revocation committed on `kata-control`.
+    pub revoked_at_unix_ms: u64,
+    /// Unix epoch ms when mirrored on the gateway.
+    pub mirrored_at_unix_ms: u64,
+}
+
+/// Full admission + revocation mirror snapshot returned by `GET /control/v1/admission-mirror`
+/// and attached to `AdmissionRolledBack` (ADR 0003 §2 & `Restore.tla`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdmissionMirrorSnapshot {
+    /// Monotonic admission sequence mirrored by the gateway.
+    pub admission_seq: u64,
+    /// All currently admitted nodes as of `admission_seq`.
+    pub admitted_nodes: Vec<MirroredAdmittedNode>,
+    /// All permanently revoked nodes as of `admission_seq`.
+    pub revoked_nodes: Vec<MirroredRevocation>,
+}
+
+/// Control-plane push synchronizing its full admission state to the gateway mirror
+/// (`POST /control/v1/admission-mirror`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdmissionMirrorSyncRequest {
+    /// Control-plane monotonic admission sequence.
+    pub admission_seq: u64,
+    /// All currently admitted nodes.
+    pub admitted_nodes: Vec<MirroredAdmittedNode>,
+    /// All revoked nodes.
+    pub revoked_nodes: Vec<MirroredRevocation>,
+}
+
+/// Outcome of `POST /control/v1/admission-mirror` (ADR 0003 §2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AdmissionMirrorSyncResponse {
+    /// Gateway mirror accepted and persisted `admission_seq` (`req.admission_seq >= mirror.admission_seq`).
+    Accepted {
+        /// New mirrored sequence.
+        admission_seq: u64,
+        /// Answering gateway generation.
+        gateway_generation: u64,
+        /// Unix epoch ms when synced.
+        synced_at_unix_ms: u64,
+    },
+    /// Control plane presented an `admission_seq` strictly behind the gateway mirror
+    /// (rolled-back `admission.db` after restore): control plane MUST adopt `mirror`
+    /// before accepting any `Hello` or admission write!
+    AdmissionRolledBack {
+        /// Newer mirror snapshot held by the gateway.
+        mirror: AdmissionMirrorSnapshot,
+    },
 }
 
 /// Receipt proving the gateway mirror now holds a node revocation (feeds M0 F4).
@@ -508,12 +657,18 @@ pub fn export_gateway_schemas() -> serde_json::Value {
         };
     }
 
+    add_schema!(AdmissionMirrorSnapshot);
+    add_schema!(AdmissionMirrorSyncRequest);
+    add_schema!(AdmissionMirrorSyncResponse);
     add_schema!(GatewayErrorBody);
     add_schema!(GatewayRefusalCode);
     add_schema!(LoginMode);
     add_schema!(MarkRecord);
     add_schema!(MarkTerminal);
     add_schema!(MarkUsage);
+    add_schema!(MirroredAdmittedNode);
+    add_schema!(MirroredRevocation);
+    add_schema!(ModelPricingRate);
     add_schema!(ModelProtocol);
     add_schema!(NodeRevocationSyncRequest);
     add_schema!(NodeRevocationSyncResponse);
@@ -586,6 +741,8 @@ mod tests {
                 usage: MarkUsage {
                     input_tokens: 100,
                     output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
                     cost_micros: Some(500),
                 },
                 delivered: true,
@@ -613,9 +770,11 @@ mod tests {
         let bundle = export_gateway_schemas();
         assert_eq!(bundle["protocol_version"], GATEWAY_PROTOCOL_VERSION);
         let schemas = bundle["schemas"].as_object().unwrap();
-        assert_eq!(schemas.len(), 18);
+        assert_eq!(schemas.len(), 24);
         assert!(schemas.contains_key("SliceGrantRequest"));
         assert!(schemas.contains_key("MarkRecord"));
         assert!(schemas.contains_key("GatewayRefusalCode"));
+        assert!(schemas.contains_key("AdmissionMirrorSnapshot"));
+        assert!(schemas.contains_key("ModelPricingRate"));
     }
 }

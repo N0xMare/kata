@@ -20,7 +20,10 @@ import {
   HEADER_NODE_TIMESTAMP,
   HEADER_SHOULD_RETRY,
   HEADER_SLICE_ID,
+  HEADER_SLICE_LOW_WATER,
   nodeRequestSigningBytes,
+  type AdmissionMirrorSnapshot,
+  type AdmissionMirrorSyncResponse,
   type GatewayErrorBody,
   type SliceClosedResponse,
   type SliceGrantRequest,
@@ -113,17 +116,19 @@ async function signProxyRequest(opts: {
   });
 }
 
-test("generated gateway-schemas.json matches protocol version and exports all 18 schemas", () => {
+test("generated gateway-schemas.json matches protocol version and exports all 24 schemas", () => {
   const raw = readFileSync(new URL("../../generated/gateway-schemas.json", import.meta.url), "utf8");
   const parsed = JSON.parse(raw) as {
     protocol_version: number;
     schemas: Record<string, unknown>;
   };
   assert.equal(parsed.protocol_version, GATEWAY_PROTOCOL_VERSION);
-  assert.equal(Object.keys(parsed.schemas).length, 18);
+  assert.equal(Object.keys(parsed.schemas).length, 24);
   assert.ok("SliceGrantRequest" in parsed.schemas);
   assert.ok("MarkRecord" in parsed.schemas);
   assert.ok("GatewayRefusalCode" in parsed.schemas);
+  assert.ok("AdmissionMirrorSnapshot" in parsed.schemas);
+  assert.ok("ModelPricingRate" in parsed.schemas);
 });
 
 test("Cloudflare Worker + GatewayDO enforces Ed25519 auth, credential injection, M0 F2 cross-slice bounds, M0 F3 no-retry, revocations, and alarm() orphan settlement", async () => {
@@ -464,6 +469,8 @@ test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => 
   assert.deepEqual(extractWireUsage(sseBody), {
     input_tokens: 42,
     output_tokens: 19,
+    cache_read_tokens: 0,
+    cache_creation_tokens: 0,
     cost_micros: null,
   });
 
@@ -482,6 +489,8 @@ test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => 
   assert.deepEqual(extractWireUsage(anthropicCachedJson), {
     input_tokens: 6 + 18500 + 420,
     output_tokens: 135,
+    cache_read_tokens: 18500,
+    cache_creation_tokens: 420,
     cost_micros: null,
   });
 
@@ -495,6 +504,8 @@ test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => 
   assert.deepEqual(extractWireUsage(anthropicCachedSse), {
     input_tokens: 6 + 12000 + 300,
     output_tokens: 88,
+    cache_read_tokens: 12000,
+    cache_creation_tokens: 300,
     cost_micros: null,
   });
 
@@ -509,6 +520,8 @@ test("extractWireUsage parses both plain JSON and Anthropic SSE streams", () => 
   assert.deepEqual(extractWireUsage(openaiCachedJson), {
     input_tokens: 500,
     output_tokens: 50,
+    cache_read_tokens: 400,
+    cache_creation_tokens: 0,
     cost_micros: null,
   });
 });
@@ -545,7 +558,7 @@ test("default Worker fetch routes through GatewayDO.fetch stub RPC cleanly", asy
     env,
   );
   assert.equal(healthResp.status, 200);
-  assert.deepEqual(await healthResp.json(), { ok: true, protocol_version: 1 });
+  assert.deepEqual(await healthResp.json(), { ok: true, protocol_version: GATEWAY_PROTOCOL_VERSION });
 
   const node = await generateEd25519NodeKeypair();
   const grantResp = await workerDefault.fetch(
@@ -594,4 +607,407 @@ test("default Worker fetch routes through GatewayDO.fetch stub RPC cleanly", asy
   const closed = (await revokeResp.json()) as SliceClosedResponse;
   assert.equal(closed.slice_id, "sl-do-rpc");
   assert.equal(closed.unspent_tokens_returned, 1000);
+});
+
+test("Cloudflare parity: SliceGrantExhausted, model_rates cost pricing, admission mirror rollback, and M0 F3 streaming cuts", async () => {
+  const clockMs = 1_700_000_000_000;
+  const { adapter } = makeNodeSqliteAdapter();
+  const engine = new GatewayDOEngine(adapter, null, 90_000, clockMs);
+
+  const env: GatewayWorkerEnv = {
+    KATA_GATEWAY_CONTROL_TOKEN: "cf-parity-token",
+    ANTHROPIC_API_KEY: "cf-anth-key",
+    OPENAI_API_KEY: "cf-oai-key",
+  };
+
+  type StreamMode =
+    | "cost_json"
+    | "mid_stream_error"
+    | "incomplete_eof_pre_output"
+    | "sse_error_event"
+    | "truncated_json"
+    | "clean_sse";
+  let mode: StreamMode = "cost_json";
+  let fetchCount = 0;
+
+  const mockFetch: FetchLike = async () => {
+    fetchCount += 1;
+    if (mode === "cost_json") {
+      return new Response(
+        JSON.stringify({
+          id: "msg_cf_cost",
+          usage: {
+            input_tokens: 20,
+            cache_read_input_tokens: 40,
+            cache_creation_input_tokens: 0,
+            output_tokens: 10,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (mode === "mid_stream_error") {
+      const enc = new TextEncoder();
+      let step = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (step === 0) {
+            step = 1;
+            controller.enqueue(
+              enc.encode(
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":10}}}\n\n' +
+                  'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n',
+              ),
+            );
+          } else {
+            controller.error(new Error("simulated upstream reset"));
+          }
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (mode === "incomplete_eof_pre_output") {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","usage":{"input_tokens":10}}}\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (mode === "sse_error_event") {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              'event: message_start\ndata: {"type":"message_start","message":{"id":"m3"}}\n\n' +
+                'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (mode === "truncated_json") {
+      return new Response('{"id":"trunc","usage":', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // clean_sse
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m4","usage":{"input_tokens":15,"output_tokens":1}}}\n\n' +
+              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n' +
+              'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n' +
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const waitUntilPromises: Array<Promise<unknown>> = [];
+  const execCtx = { waitUntil: (p: Promise<unknown>) => void waitUntilPromises.push(p) };
+  const handler = createGatewayFetchHandler(engine, env, mockFetch, () => clockMs, execCtx);
+  const node = await generateEd25519NodeKeypair();
+
+  // 1. SliceGrantExhausted -> Refill -> Scope BoundExhausted + model_rates cost pricing
+  const grant = async (req: SliceGrantRequest) => {
+    const r = await handler(
+      new Request("https://gw.example.test/control/v1/slices", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cf-parity-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(req),
+      }),
+    );
+    assert.equal(r.status, 200);
+  };
+
+  await grant({
+    slice_id: "sl-cf-refill",
+    attempt_id: "att-cf-refill",
+    lease_epoch: 1,
+    node_id: "node-cf",
+    node_public_key_hex: node.publicKeyHex,
+    node_incarnation: 1,
+    node_generation: 1,
+    protocol: "anthropic_messages",
+    login_mode: "api_key",
+    allowed_models: ["claude-sonnet-4"],
+    deadline_unix_ms: clockMs + 60_000,
+    scopes: [{ scope_id: "scope-cf-refill", max_tokens: 140, max_cost_micros: 4_000 }],
+    grant_tokens: 60,
+    grant_cost_micros: 2_000,
+    model_rates: {
+      "claude-sonnet-4": {
+        input_micro_usd_per_mtok: 30_000_000,
+        output_micro_usd_per_mtok: 100_000_000,
+        cache_read_micro_usd_per_mtok: 10_000_000,
+        cache_write_micro_usd_per_mtok: 40_000_000,
+      },
+    },
+  });
+
+  const sendMsg = async (sliceId: string, attemptId: string) =>
+    handler(
+      await signProxyRequest({
+        url: "https://gw.example.test",
+        path: "/v1/messages",
+        sliceId,
+        attemptId,
+        nodeIncarnation: 1,
+        nowMs: clockMs,
+        nodePublicKeyHex: node.publicKeyHex,
+        nodePrivateKey: node.privateKey,
+        body: { model: "claude-sonnet-4" },
+      }),
+    );
+
+  const r1 = await sendMsg("sl-cf-refill", "att-cf-refill");
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get(HEADER_SHOULD_RETRY), "false");
+  assert.equal(r1.headers.get(HEADER_SLICE_LOW_WATER), "true");
+
+  // Call 2 -> SliceGrantExhausted (should_retry: true, zero upstream calls!)
+  const r2 = await sendMsg("sl-cf-refill", "att-cf-refill");
+  assert.equal(r2.status, 429);
+  const err2 = (await r2.json()) as GatewayErrorBody;
+  assert.equal(err2.code, "slice_grant_exhausted");
+  assert.equal(err2.should_retry, true);
+  assert.equal(fetchCount, 1);
+
+  // Refill -> Call 2 succeeds -> Call 3 hits scope ceiling -> BoundExhausted (should_retry: false)
+  const refillResp = await handler(
+    new Request("https://gw.example.test/control/v1/slices/sl-cf-refill/refill", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer cf-parity-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ add_tokens: 80, add_cost_micros: 2_000 }),
+    }),
+  );
+  assert.equal(refillResp.status, 204);
+  assert.equal((await sendMsg("sl-cf-refill", "att-cf-refill")).status, 200);
+  const r3 = await sendMsg("sl-cf-refill", "att-cf-refill");
+  assert.equal(r3.status, 429);
+  const err3 = (await r3.json()) as GatewayErrorBody;
+  assert.equal(err3.code, "bound_exhausted");
+  assert.equal(err3.should_retry, false);
+
+  const closedRefill = engine.revokeSlice("sl-cf-refill", "done", clockMs);
+  assert.equal(closedRefill.total_tokens_used, 140);
+  assert.equal(closedRefill.total_cost_micros_used, 4_000);
+
+  // 2. Admission mirror sync & rollback protection
+  const syncOk = (await (
+    await handler(
+      new Request("https://gw.example.test/control/v1/admission-mirror", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cf-parity-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          admission_seq: 4,
+          admitted_nodes: [
+            {
+              node_id: "node-cf",
+              node_name: "cf-1",
+              public_key_hex: node.publicKeyHex,
+              slots: 2,
+              admitted_at_unix_ms: 1000,
+            },
+          ],
+          revoked_nodes: [
+            {
+              node_id: "node-bad",
+              node_name: "bad",
+              public_key_hex: "bb".repeat(32),
+              revoked_at_unix_ms: 2000,
+              mirrored_at_unix_ms: 2000,
+            },
+          ],
+        }),
+      }),
+    )
+  ).json()) as AdmissionMirrorSyncResponse;
+  assert.equal(syncOk.status, "accepted");
+
+  const syncRollback = (await (
+    await handler(
+      new Request("https://gw.example.test/control/v1/admission-mirror", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cf-parity-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          admission_seq: 1,
+          admitted_nodes: [],
+          revoked_nodes: [],
+        }),
+      }),
+    )
+  ).json()) as AdmissionMirrorSyncResponse;
+  assert.equal(syncRollback.status, "admission_rolled_back");
+  if (syncRollback.status === "admission_rolled_back") {
+    assert.equal(syncRollback.mirror.admission_seq, 4);
+    assert.equal(syncRollback.mirror.revoked_nodes.length, 1);
+  }
+  const snap = (await (
+    await handler(
+      new Request("https://gw.example.test/control/v1/admission-mirror", {
+        method: "GET",
+        headers: { authorization: "Bearer cf-parity-token" },
+      }),
+    )
+  ).json()) as AdmissionMirrorSnapshot;
+  assert.equal(snap.admission_seq, 4);
+
+  // 3. M0 F3 streaming cuts, incomplete EOF, SSE error, truncated JSON, and immutable closeMark
+  const grantUnbounded = async (sliceId: string) =>
+    grant({
+      slice_id: sliceId,
+      attempt_id: `att-${sliceId}`,
+      lease_epoch: 1,
+      node_id: "node-cf",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "anthropic_messages",
+      login_mode: "api_key",
+      allowed_models: ["claude-sonnet-4"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: null,
+      grant_cost_micros: null,
+    });
+
+  // 3a. Mid-stream error after output delta
+  await grantUnbounded("sl-cf-cut");
+  mode = "mid_stream_error";
+  const cutBefore = fetchCount;
+  const respCut = await sendMsg("sl-cf-cut", "att-sl-cf-cut");
+  assert.equal(respCut.status, 200);
+  assert.equal(respCut.headers.get(HEADER_SHOULD_RETRY), "false");
+  const cutBody = await respCut.text();
+  await Promise.all(waitUntilPromises);
+  assert.ok(cutBody.includes("kata_gateway_stream_cut"));
+  assert.equal(fetchCount, cutBefore + 1);
+  const cutMarks = engine.listMarks("sl-cf-cut");
+  assert.equal(cutMarks.length, 1);
+  assert.equal(cutMarks[0].terminal.kind, "unknown");
+  if (cutMarks[0].terminal.kind === "unknown") {
+    assert.equal(cutMarks[0].terminal.delivered, true);
+    assert.ok(cutMarks[0].terminal.reason.startsWith("upstream_stream_cut_post_head"));
+  }
+
+  // 3b. Clean EOF without message_stop (before output -> delivered: false)
+  await grantUnbounded("sl-cf-eof");
+  mode = "incomplete_eof_pre_output";
+  const respEof = await sendMsg("sl-cf-eof", "att-sl-cf-eof");
+  const eofBody = await respEof.text();
+  await Promise.all(waitUntilPromises);
+  assert.ok(eofBody.includes("kata_gateway_stream_cut"));
+  assert.deepEqual(engine.listMarks("sl-cf-eof")[0].terminal, {
+    kind: "unknown",
+    reason: "upstream_stream_incomplete_eof",
+    delivered: false,
+  });
+
+  // 3c. Mid-stream SSE error event -> Unknown (not Completed!)
+  await grantUnbounded("sl-cf-sse-err");
+  mode = "sse_error_event";
+  await (await sendMsg("sl-cf-sse-err", "att-sl-cf-sse-err")).text();
+  await Promise.all(waitUntilPromises);
+  assert.equal(engine.listMarks("sl-cf-sse-err")[0].terminal.kind, "unknown");
+
+  // 3d. Truncated HTTP 200 JSON -> 502 + x-should-retry: false + Unknown{delivered: false}
+  await grantUnbounded("sl-cf-trunc");
+  mode = "truncated_json";
+  const respTrunc = await sendMsg("sl-cf-trunc", "att-sl-cf-trunc");
+  assert.equal(respTrunc.status, 502);
+  assert.equal(respTrunc.headers.get(HEADER_SHOULD_RETRY), "false");
+  assert.deepEqual(engine.listMarks("sl-cf-trunc")[0].terminal, {
+    kind: "unknown",
+    reason: "upstream_json_truncated",
+    delivered: false,
+  });
+
+  // 3e. Clean SSE -> Completed with exact usage, and immutable closeMark after revoke!
+  await grantUnbounded("sl-cf-clean");
+  mode = "clean_sse";
+  const respClean = await sendMsg("sl-cf-clean", "att-sl-cf-clean");
+  assert.equal(respClean.status, 200);
+  assert.equal(respClean.headers.get(HEADER_SHOULD_RETRY), "false");
+  await respClean.text();
+  await Promise.all(waitUntilPromises);
+  assert.deepEqual(engine.listMarks("sl-cf-clean")[0].terminal, {
+    kind: "completed",
+    usage: {
+      input_tokens: 15,
+      output_tokens: 5,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      cost_micros: null,
+    },
+    delivered: true,
+  });
+
+  // Immutable closeMark: open mark -> revokeSlice -> late closeMark(Completed) ignored!
+  await grantUnbounded("sl-cf-immut");
+  const openRes = await engine.admitAndOpenMark({
+    slice_id: "sl-cf-immut",
+    attempt_id: "att-sl-cf-immut",
+    node_public_key_hex: node.publicKeyHex,
+    node_incarnation: 1,
+    protocol: "anthropic_messages",
+    login_mode: "api_key",
+    model: "claude-sonnet-4",
+    now_unix_ms: clockMs,
+  });
+  const revImmut = engine.revokeSlice("sl-cf-immut", "slice_revoked_cut", clockMs);
+  assert.equal(revImmut.has_unknown_usage, true);
+  assert.equal(revImmut.unspent_tokens_returned, 0);
+  engine.closeMark(
+    openRes.mark.gateway_generation,
+    openRes.mark.mark_seq,
+    {
+      kind: "completed",
+      usage: { input_tokens: 1, output_tokens: 1, cost_micros: null },
+      delivered: true,
+    },
+    clockMs + 1,
+  );
+  assert.deepEqual(engine.listMarks("sl-cf-immut")[0].terminal, {
+    kind: "unknown",
+    reason: "slice_revoked_cut",
+    delivered: true,
+  });
 });

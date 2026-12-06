@@ -2,37 +2,47 @@
 //!
 //! Serves two surfaces:
 //! * **Control plane (`/control/v1/*`):** bearer-authenticated slice grant,
-//!   refill, revoke (`SliceClosed`), node revocation mirror, mark listing, and
-//!   single-refresher OAuth lock.
+//!   refill, revoke (`SliceClosed`), admission mirror (`GET/POST /control/v1/admission-mirror`),
+//!   single revocation mirror, mark listing, and single-refresher OAuth lock.
 //! * **Node model proxy (`/v1/responses`, `/v1/messages`, `/v1/chat/completions`):**
 //!   Ed25519-authenticated per request (zero provider API keys on nodes),
 //!   dropping any client auth header, injecting gateway-held credentials,
-//!   forwarding to direct upstream providers OR Cloudflare AI Gateway,
-//!   recording `OPEN` marks before forwarding and closing them from wire usage,
-//!   and stamping `x-should-retry: false` on every `Unknown` outcome (M0 F3).
+//!   streaming HTTP 200 SSE responses incrementally through [`SseStreamObserver`],
+//!   cutting upstream immediately on slice revocation, deadline expiry, or
+//!   downstream disconnect, closing marks from wire usage or `Unknown`, and
+//!   stamping `x-should-retry: false` + in-band SSE cut sentinel on every post-head
+//!   cut (M0 F3).
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use kata_crypto::{Signature, VerifyingKey};
 use kata_gateway_contract::{
-    ALLOWED_CLIENT_FORWARD_HEADERS, GatewayContractError, GatewayErrorBody, GatewayRefusalCode,
-    HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE, HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY,
-    HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP, HEADER_SHOULD_RETRY, HEADER_SLICE_ID, LoginMode,
-    MAX_AUTH_SKEW_MS, MarkTerminal, MarkUsage, ModelProtocol, NodeRevocationSyncRequest,
-    OAuthRefreshLockRequest, SliceGrantRequest, SliceRefillRequest, SliceRevokeRequest,
-    node_request_signing_bytes,
+    ALLOWED_CLIENT_FORWARD_HEADERS, AdmissionMirrorSyncRequest, GatewayContractError,
+    GatewayErrorBody, GatewayRefusalCode, HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE,
+    HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY, HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP,
+    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, LoginMode, MAX_AUTH_SKEW_MS,
+    MarkTerminal, MarkUsage, ModelProtocol, NodeRevocationSyncRequest, OAuthRefreshLockRequest,
+    SliceGrantRequest, SliceRefillRequest, SliceRevokeRequest, node_request_signing_bytes,
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::journal::{GatewayJournal, OpenMarkRequest};
+use crate::sse::{
+    SseStreamObserver, apply_model_rate, extract_usage_from_json, is_json_error_payload,
+    sse_cut_sentinel,
+};
 use crate::{ensure_rustls_provider, unix_now_ms};
 
 /// Upstream provider endpoint and gateway-held credential (redacted in `Debug`).
@@ -110,6 +120,9 @@ pub struct GatewayServerState {
     journal: Arc<GatewayJournal>,
     config: GatewayServerConfig,
     client: reqwest::Client,
+    /// Active in-flight upstream requests keyed by `slice_id` so `SliceRevoke`
+    /// immediately cuts active streams (`(active_count, revoke_tx)`).
+    active_slices: Mutex<HashMap<String, (usize, watch::Sender<bool>)>>,
 }
 
 impl std::fmt::Debug for GatewayServerState {
@@ -135,6 +148,7 @@ impl GatewayServerState {
             journal,
             config,
             client,
+            active_slices: Mutex::new(HashMap::new()),
         })
     }
 
@@ -142,6 +156,49 @@ impl GatewayServerState {
     #[must_use]
     pub fn journal(&self) -> &Arc<GatewayJournal> {
         &self.journal
+    }
+
+    fn register_active_slice(
+        self: &Arc<Self>,
+        slice_id: &str,
+    ) -> (watch::Receiver<bool>, ActiveSliceGuard) {
+        let mut map = self.active_slices.lock();
+        let entry = map
+            .entry(slice_id.to_owned())
+            .or_insert_with(|| (0, watch::channel(false).0));
+        entry.0 += 1;
+        let rx = entry.1.subscribe();
+        (
+            rx,
+            ActiveSliceGuard {
+                state: Arc::clone(self),
+                slice_id: slice_id.to_owned(),
+            },
+        )
+    }
+
+    fn notify_slice_revoked(&self, slice_id: &str) {
+        let map = self.active_slices.lock();
+        if let Some((_, tx)) = map.get(slice_id) {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+struct ActiveSliceGuard {
+    state: Arc<GatewayServerState>,
+    slice_id: String,
+}
+
+impl Drop for ActiveSliceGuard {
+    fn drop(&mut self) {
+        let mut map = self.state.active_slices.lock();
+        if let Some((count, _)) = map.get_mut(&self.slice_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.slice_id);
+            }
+        }
     }
 }
 
@@ -160,6 +217,10 @@ pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
             post(handle_revoke_slice),
         )
         .route("/control/v1/revocations", post(handle_record_revocation))
+        .route(
+            "/control/v1/admission-mirror",
+            get(handle_get_admission_mirror).post(handle_sync_admission_mirror),
+        )
         .route("/control/v1/marks", get(handle_list_marks))
         .route("/control/v1/oauth/lock", post(handle_oauth_lock))
         // Node model proxy endpoints (exact protocols nanocode speaks)
@@ -219,6 +280,7 @@ fn contract_error_to_response(err: &GatewayContractError) -> Response {
                 | GatewayRefusalCode::EndpointOutsideProtocol
                 | GatewayRefusalCode::DeadlinePassed => StatusCode::FORBIDDEN,
                 GatewayRefusalCode::BoundExhausted
+                | GatewayRefusalCode::SliceGrantExhausted
                 | GatewayRefusalCode::BoundUnprovableAfterUnknownUsage => {
                     StatusCode::TOO_MANY_REQUESTS
                 }
@@ -359,10 +421,14 @@ async fn handle_revoke_slice(
             }
         }
     };
-    match state
+    let result = state
         .journal
-        .revoke_slice(&slice_id, &req.reason, unix_now_ms())
-    {
+        .revoke_slice(&slice_id, &req.reason, unix_now_ms());
+    // Cut any active in-flight upstream stream immediately so no more upstream
+    // tokens flow after revocation (journal `close_mark` already guards
+    // `terminal_kind = 'open'` so racing streams cannot overwrite `Unknown`).
+    state.notify_slice_revoked(&slice_id);
+    match result {
         Ok(closed) => (
             StatusCode::OK,
             [(
@@ -397,6 +463,62 @@ async fn handle_record_revocation(
         }
     };
     match state.journal.record_node_revocation(&req, unix_now_ms()) {
+        Ok(resp) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&resp).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(err) => contract_error_to_response(&err),
+    }
+}
+
+async fn handle_get_admission_mirror(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, msg)) = verify_control_bearer(&headers, &state.config.control_bearer_token)
+    {
+        return json_error_response(status, GatewayRefusalCode::InvalidSignature, msg, false);
+    }
+    match state.journal.admission_mirror_snapshot() {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&snapshot).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(err) => contract_error_to_response(&err),
+    }
+}
+
+async fn handle_sync_admission_mirror(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err((status, msg)) = verify_control_bearer(&headers, &state.config.control_bearer_token)
+    {
+        return json_error_response(status, GatewayRefusalCode::InvalidSignature, msg, false);
+    }
+    let req: AdmissionMirrorSyncRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                GatewayRefusalCode::InvalidRequest,
+                format!("decode AdmissionMirrorSyncRequest: {err}"),
+                false,
+            );
+        }
+    };
+    match state.journal.sync_admission_mirror(&req, unix_now_ms()) {
         Ok(resp) => (
             StatusCode::OK,
             [(
@@ -621,6 +743,7 @@ fn verify_node_ed25519_request(
     Ok((pubkey_hex, slice_id, attempt_id, inc, login_mode))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn proxy_model_request(
     state: Arc<GatewayServerState>,
     protocol: ModelProtocol,
@@ -672,7 +795,7 @@ async fn proxy_model_request(
     };
 
     // 4. Enforce all ADR 0003 §5 slice/scope/revocation checks and fsync `Open` mark.
-    let (mark, _resolved_login_mode) = match state.journal.admit_and_open_mark(&OpenMarkRequest {
+    let admitted = match state.journal.admit_and_open_mark(&OpenMarkRequest {
         slice_id: &slice_id,
         attempt_id: &attempt_id,
         node_public_key_hex: &node_pubkey_hex,
@@ -685,6 +808,13 @@ async fn proxy_model_request(
         Ok(res) => res,
         Err(err) => return contract_error_to_response(&err),
     };
+    let mark = admitted.mark;
+    let model_rate = admitted.model_rate;
+    let deadline_unix_ms = admitted.deadline_unix_ms;
+
+    // Register active slice cancellation handle BEFORE sending upstream so a
+    // concurrent `SliceRevoke` immediately aborts the upstream request.
+    let (mut revoke_rx, active_guard) = state.register_active_slice(&slice_id);
 
     // 5. Build upstream request: drop & log any client credential headers,
     //    forward ONLY `ALLOWED_CLIENT_FORWARD_HEADERS`, and inject gateway credential.
@@ -717,11 +847,332 @@ async fn proxy_model_request(
     let injected_cred = format!("{}{}", upstream.auth_header_prefix, upstream.credential);
     req_builder = req_builder.header(&upstream.auth_header_name, injected_cred);
 
-    // 6. Send upstream and close mark with exact terminal + wire usage.
-    let upstream_resp = match req_builder.body(body).send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            let reason = format!("upstream transport failed: {err}");
+    // 6. Send upstream while respecting slice revocation and deadline.
+    let remaining_ms = deadline_unix_ms.saturating_sub(unix_now_ms());
+    let send_fut = req_builder.body(body).send();
+    let upstream_resp = tokio::select! {
+        biased;
+        Ok(()) = revoke_rx.changed(), if *revoke_rx.borrow() => {
+            let terminal = MarkTerminal::Unknown {
+                reason: "slice_revoked_cut".to_owned(),
+                delivered: false,
+            };
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &terminal,
+                unix_now_ms(),
+            );
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                GatewayRefusalCode::AttemptFenced,
+                "slice revoked while connecting upstream".to_owned(),
+                false,
+            );
+        }
+        () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
+            let terminal = MarkTerminal::Unknown {
+                reason: "deadline_passed".to_owned(),
+                delivered: false,
+            };
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &terminal,
+                unix_now_ms(),
+            );
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                GatewayRefusalCode::DeadlinePassed,
+                "slice deadline passed while awaiting upstream response".to_owned(),
+                false,
+            );
+        }
+        res = send_fut => match res {
+            Ok(resp) => resp,
+            Err(err) => {
+                let reason = format!("upstream transport failed: {err}");
+                let terminal = MarkTerminal::Unknown {
+                    reason: reason.clone(),
+                    delivered: false,
+                };
+                let _ = state.journal.close_mark(
+                    mark.gateway_generation,
+                    mark.mark_seq,
+                    &terminal,
+                    unix_now_ms(),
+                );
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    GatewayRefusalCode::InvalidRequest,
+                    reason,
+                    false,
+                );
+            }
+        }
+    };
+
+    let status_u16 = upstream_resp.status().as_u16();
+    let resp_content_type = upstream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+
+    // 7A. Streaming HTTP 200 SSE proxy (M0 F3 post-head cut refusal + live revoke cut).
+    if (200..300).contains(&status_u16)
+        && resp_content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+    {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+        let pump_state = Arc::clone(&state);
+        let low_water = state.journal.is_slice_low_water(&slice_id).unwrap_or(false);
+        tokio::spawn(async move {
+            let _guard = active_guard;
+            let mut upstream_resp = upstream_resp;
+            let mut observer = SseStreamObserver::new(protocol, model_rate);
+            let deadline_sleep = tokio::time::sleep(Duration::from_millis(
+                deadline_unix_ms.saturating_sub(unix_now_ms()),
+            ));
+            tokio::pin!(deadline_sleep);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    res = revoke_rx.changed() => {
+                        if res.is_ok() && *revoke_rx.borrow() {
+                            let _ = tx.send(Ok(Bytes::from(sse_cut_sentinel("slice revoked")))).await;
+                            let terminal = MarkTerminal::Unknown {
+                                reason: "slice_revoked_cut".to_owned(),
+                                delivered: observer.delivered(),
+                            };
+                            let _ = pump_state.journal.close_mark(
+                                mark.gateway_generation,
+                                mark.mark_seq,
+                                &terminal,
+                                unix_now_ms(),
+                            );
+                            break;
+                        }
+                    }
+                    () = &mut deadline_sleep => {
+                        let _ = tx.send(Ok(Bytes::from(sse_cut_sentinel("slice deadline passed")))).await;
+                        let terminal = MarkTerminal::Unknown {
+                            reason: "deadline_passed".to_owned(),
+                            delivered: observer.delivered(),
+                        };
+                        let _ = pump_state.journal.close_mark(
+                            mark.gateway_generation,
+                            mark.mark_seq,
+                            &terminal,
+                            unix_now_ms(),
+                        );
+                        break;
+                    }
+                    () = tx.closed() => {
+                        let terminal = MarkTerminal::Unknown {
+                            reason: "downstream_disconnected".to_owned(),
+                            delivered: observer.delivered(),
+                        };
+                        let _ = pump_state.journal.close_mark(
+                            mark.gateway_generation,
+                            mark.mark_seq,
+                            &terminal,
+                            unix_now_ms(),
+                        );
+                        break;
+                    }
+                    chunk_res = upstream_resp.chunk() => {
+                        match chunk_res {
+                            Ok(Some(chunk)) => {
+                                observer.feed(&chunk);
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    let terminal = MarkTerminal::Unknown {
+                                        reason: "downstream_disconnected".to_owned(),
+                                        delivered: observer.delivered(),
+                                    };
+                                    let _ = pump_state.journal.close_mark(
+                                        mark.gateway_generation,
+                                        mark.mark_seq,
+                                        &terminal,
+                                        unix_now_ms(),
+                                    );
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                observer.finish();
+                                if observer.is_cleanly_completed() {
+                                    let terminal = MarkTerminal::Completed {
+                                        usage: observer.usage(),
+                                        delivered: true,
+                                    };
+                                    let _ = pump_state.journal.close_mark(
+                                        mark.gateway_generation,
+                                        mark.mark_seq,
+                                        &terminal,
+                                        unix_now_ms(),
+                                    );
+                                } else {
+                                    let reason = if let Some(err_msg) = observer.stream_error() {
+                                        format!("upstream_sse_error: {err_msg}")
+                                    } else {
+                                        let _ = tx
+                                            .send(Ok(Bytes::from(sse_cut_sentinel(
+                                                "upstream stream ended before terminal event",
+                                            ))))
+                                            .await;
+                                        "upstream_stream_incomplete_eof".to_owned()
+                                    };
+                                    let terminal = MarkTerminal::Unknown {
+                                        reason,
+                                        delivered: observer.delivered(),
+                                    };
+                                    let _ = pump_state.journal.close_mark(
+                                        mark.gateway_generation,
+                                        mark.mark_seq,
+                                        &terminal,
+                                        unix_now_ms(),
+                                    );
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let reason = format!("upstream_stream_cut_post_head: {err}");
+                                let _ = tx.send(Ok(Bytes::from(sse_cut_sentinel(&reason)))).await;
+                                let terminal = MarkTerminal::Unknown {
+                                    reason,
+                                    delivered: observer.delivered(),
+                                };
+                                let _ = pump_state.journal.close_mark(
+                                    mark.gateway_generation,
+                                    mark.mark_seq,
+                                    &terminal,
+                                    unix_now_ms(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut resp_headers = HeaderMap::new();
+        if let Ok(ct) = HeaderValue::from_str(&resp_content_type) {
+            resp_headers.insert(header::CONTENT_TYPE, ct);
+        }
+        resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        // M0 F3: every streaming HTTP 200 head carries `x-should-retry: false` so a
+        // post-head stream cut never triggers a harness re-send.
+        resp_headers.insert(
+            HeaderName::from_static(HEADER_SHOULD_RETRY),
+            HeaderValue::from_static("false"),
+        );
+        if low_water {
+            resp_headers.insert(
+                HeaderName::from_static(HEADER_SLICE_LOW_WATER),
+                HeaderValue::from_static("true"),
+            );
+        }
+        return (
+            StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK),
+            resp_headers,
+            Body::from_stream(ReceiverStream::new(rx)),
+        )
+            .into_response();
+    }
+
+    // 7B. Non-SSE responses: buffer completely before sending headers while still
+    //     respecting slice revocation and deadline.
+    let body_remaining_ms = deadline_unix_ms.saturating_sub(unix_now_ms());
+    let resp_bytes = tokio::select! {
+        biased;
+        Ok(()) = revoke_rx.changed(), if *revoke_rx.borrow() => {
+            let terminal = MarkTerminal::Unknown {
+                reason: "slice_revoked_cut".to_owned(),
+                delivered: false,
+            };
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &terminal,
+                unix_now_ms(),
+            );
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                GatewayRefusalCode::AttemptFenced,
+                "slice revoked while reading upstream body".to_owned(),
+                false,
+            );
+        }
+        () = tokio::time::sleep(Duration::from_millis(body_remaining_ms)) => {
+            let terminal = MarkTerminal::Unknown {
+                reason: "deadline_passed".to_owned(),
+                delivered: false,
+            };
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &terminal,
+                unix_now_ms(),
+            );
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                GatewayRefusalCode::DeadlinePassed,
+                "slice deadline passed while reading upstream body".to_owned(),
+                false,
+            );
+        }
+        res = upstream_resp.bytes() => match res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let reason = format!("upstream_body_interrupted: {err}");
+                let terminal = MarkTerminal::Unknown {
+                    reason: reason.clone(),
+                    delivered: false,
+                };
+                let _ = state.journal.close_mark(
+                    mark.gateway_generation,
+                    mark.mark_seq,
+                    &terminal,
+                    unix_now_ms(),
+                );
+                return json_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    GatewayRefusalCode::InvalidRequest,
+                    reason,
+                    false,
+                );
+            }
+        }
+    };
+    drop(active_guard);
+
+    if (200..300).contains(&status_u16) {
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(resp_bytes.as_ref()) else {
+            let reason = "upstream_json_truncated".to_owned();
+            let terminal = MarkTerminal::Unknown {
+                reason: reason.clone(),
+                delivered: false,
+            };
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &terminal,
+                unix_now_ms(),
+            );
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                GatewayRefusalCode::InvalidRequest,
+                reason,
+                false,
+            );
+        };
+        if let Some(err_msg) = is_json_error_payload(protocol, &parsed) {
+            let reason = format!("upstream_json_error: {err_msg}");
             let terminal = MarkTerminal::Unknown {
                 reason: reason.clone(),
                 delivered: false,
@@ -739,41 +1190,7 @@ async fn proxy_model_request(
                 false,
             );
         }
-    };
-
-    let status_u16 = upstream_resp.status().as_u16();
-    let resp_content_type = upstream_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_owned();
-
-    let resp_bytes = match upstream_resp.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let reason = format!("upstream body interrupted: {err}");
-            let terminal = MarkTerminal::Unknown {
-                reason: reason.clone(),
-                delivered: true,
-            };
-            let _ = state.journal.close_mark(
-                mark.gateway_generation,
-                mark.mark_seq,
-                &terminal,
-                unix_now_ms(),
-            );
-            return json_error_response(
-                StatusCode::BAD_GATEWAY,
-                GatewayRefusalCode::InvalidRequest,
-                reason,
-                false,
-            );
-        }
-    };
-
-    if (200..300).contains(&status_u16) {
-        let usage = extract_wire_usage(resp_bytes.as_ref());
+        let usage = apply_model_rate(extract_usage_from_json(&parsed), model_rate);
         let terminal = MarkTerminal::Completed {
             usage,
             delivered: true,
@@ -784,9 +1201,20 @@ async fn proxy_model_request(
             &terminal,
             unix_now_ms(),
         );
+        let low_water = state.journal.is_slice_low_water(&slice_id).unwrap_or(false);
         let mut resp_headers = HeaderMap::new();
         if let Ok(ct) = HeaderValue::from_str(&resp_content_type) {
             resp_headers.insert(header::CONTENT_TYPE, ct);
+        }
+        resp_headers.insert(
+            HeaderName::from_static(HEADER_SHOULD_RETRY),
+            HeaderValue::from_static("false"),
+        );
+        if low_water {
+            resp_headers.insert(
+                HeaderName::from_static(HEADER_SLICE_LOW_WATER),
+                HeaderValue::from_static("true"),
+            );
         }
         return (
             StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK),
@@ -860,14 +1288,13 @@ pub fn extract_wire_usage(body: &[u8]) -> MarkUsage {
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
         return extract_usage_from_json(&val);
     }
-    // Streaming SSE responses (`data: {...}` lines): aggregate input_tokens
-    // (e.g. Anthropic `message_start`) and output_tokens (e.g. `message_delta`,
-    // OpenAI `response.completed`).
     let Ok(text) = std::str::from_utf8(body) else {
         return MarkUsage::default();
     };
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
+    let mut cache_read_tokens = 0u64;
+    let mut cache_creation_tokens = 0u64;
     let mut cost_micros: Option<u64> = None;
     for line in text.lines() {
         let Some(payload) = line.strip_prefix("data:") else {
@@ -881,12 +1308,10 @@ pub fn extract_wire_usage(body: &[u8]) -> MarkUsage {
             continue;
         };
         let u = extract_usage_from_json(&val);
-        if u.input_tokens > 0 {
-            input_tokens = input_tokens.max(u.input_tokens);
-        }
-        if u.output_tokens > 0 {
-            output_tokens = output_tokens.max(u.output_tokens);
-        }
+        input_tokens = input_tokens.max(u.input_tokens);
+        output_tokens = output_tokens.max(u.output_tokens);
+        cache_read_tokens = cache_read_tokens.max(u.cache_read_tokens);
+        cache_creation_tokens = cache_creation_tokens.max(u.cache_creation_tokens);
         if let Some(c) = u.cost_micros {
             cost_micros = Some(cost_micros.map_or(c, |prev| prev.max(c)));
         }
@@ -894,46 +1319,8 @@ pub fn extract_wire_usage(body: &[u8]) -> MarkUsage {
     MarkUsage {
         input_tokens,
         output_tokens,
-        cost_micros,
-    }
-}
-
-fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
-    let usage = val
-        .get("usage")
-        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
-        .or_else(|| val.get("response").and_then(|r| r.get("usage")));
-    let Some(u) = usage else {
-        return MarkUsage::default();
-    };
-    let base_input_tokens = u
-        .get("input_tokens")
-        .or_else(|| u.get("prompt_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    // Anthropic reports `input_tokens` exclusive of prompt-cache tokens; OpenAI
-    // does not emit these top-level keys (its `input_tokens` already includes
-    // `input_tokens_details.cached_tokens`).
-    let cache_read_input_tokens = u
-        .get("cache_read_input_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation_input_tokens = u
-        .get("cache_creation_input_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let input_tokens = base_input_tokens
-        .saturating_add(cache_read_input_tokens)
-        .saturating_add(cache_creation_input_tokens);
-    let output_tokens = u
-        .get("output_tokens")
-        .or_else(|| u.get("completion_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let cost_micros = u.get("cost_micros").and_then(serde_json::Value::as_u64);
-    MarkUsage {
-        input_tokens,
-        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         cost_micros,
     }
 }

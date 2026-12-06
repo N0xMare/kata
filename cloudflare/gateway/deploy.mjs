@@ -111,12 +111,16 @@ const opts = parseArgs(process.argv.slice(2));
 const modules = {
   "types.js": compileModule("cloudflare/generated/types.ts", []),
   "crypto.js": compileModule("cloudflare/gateway/src/crypto.ts", []),
+  "sse.js": compileModule("cloudflare/gateway/src/sse.ts", [
+    ["../../generated/types.ts", "./types.js"],
+  ]),
   "gateway-do.js": compileModule("cloudflare/gateway/src/gateway-do.ts", [
     ["../../generated/types.ts", "./types.js"],
   ]),
   "worker.js": compileModule("cloudflare/gateway/src/worker.ts", [
     ["../../generated/types.ts", "./types.js"],
     ["./crypto.ts", "./crypto.js"],
+    ["./sse.ts", "./sse.js"],
     ["./gateway-do.ts", "./gateway-do.js"],
   ]),
 };
@@ -131,7 +135,9 @@ try {
 } finally {
   rmSync(stageDir, { recursive: true, force: true });
 }
-console.log(`Compiled and syntax-checked 4 ESM modules (${Object.keys(modules).join(", ")})`);
+console.log(
+  `Compiled and syntax-checked ${Object.keys(modules).length} ESM modules (${Object.keys(modules).join(", ")})`,
+);
 
 if (opts.dryRun) {
   console.log(`Dry-run OK for Worker '${opts.name}' (no Cloudflare API calls made).`);

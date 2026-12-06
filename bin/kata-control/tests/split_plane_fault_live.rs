@@ -986,6 +986,7 @@ async fn node_revocation_mirrors_to_live_gateway_and_fences_signed_requests() {
             scopes: Vec::new(),
             grant_tokens: Some(10_000),
             grant_cost_micros: None,
+            model_rates: std::collections::BTreeMap::new(),
         })
         .await
         .expect("grant slice");

@@ -1,6 +1,398 @@
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "schemas": {
+    "AdmissionMirrorSnapshot": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "MirroredAdmittedNode": {
+          "description": "One admitted node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "admitted_at_unix_ms": {
+              "description": "Unix epoch ms when admitted.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Stable node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "description": "Operator-chosen node name.",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "slots": {
+              "description": "Granted execution slot capacity.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "admitted_at_unix_ms",
+            "node_id",
+            "node_name",
+            "public_key_hex",
+            "slots"
+          ],
+          "type": "object"
+        },
+        "MirroredRevocation": {
+          "description": "One revoked node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "mirrored_at_unix_ms": {
+              "description": "Unix epoch ms when mirrored on the gateway.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Revoked node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "default": "",
+              "description": "Operator-chosen node name (may be empty for legacy single-revocation pushes).",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Revoked node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "revoked_at_unix_ms": {
+              "description": "Unix epoch ms when revocation committed on `kata-control`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mirrored_at_unix_ms",
+            "node_id",
+            "public_key_hex",
+            "revoked_at_unix_ms"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Full admission + revocation mirror snapshot returned by `GET /control/v1/admission-mirror` and attached to `AdmissionRolledBack` (ADR 0003 §2 & `Restore.tla`).",
+      "properties": {
+        "admission_seq": {
+          "description": "Monotonic admission sequence mirrored by the gateway.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "admitted_nodes": {
+          "description": "All currently admitted nodes as of `admission_seq`.",
+          "items": {
+            "$ref": "#/definitions/MirroredAdmittedNode"
+          },
+          "type": "array"
+        },
+        "revoked_nodes": {
+          "description": "All permanently revoked nodes as of `admission_seq`.",
+          "items": {
+            "$ref": "#/definitions/MirroredRevocation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "admission_seq",
+        "admitted_nodes",
+        "revoked_nodes"
+      ],
+      "title": "AdmissionMirrorSnapshot",
+      "type": "object"
+    },
+    "AdmissionMirrorSyncRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "MirroredAdmittedNode": {
+          "description": "One admitted node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "admitted_at_unix_ms": {
+              "description": "Unix epoch ms when admitted.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Stable node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "description": "Operator-chosen node name.",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "slots": {
+              "description": "Granted execution slot capacity.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "admitted_at_unix_ms",
+            "node_id",
+            "node_name",
+            "public_key_hex",
+            "slots"
+          ],
+          "type": "object"
+        },
+        "MirroredRevocation": {
+          "description": "One revoked node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "mirrored_at_unix_ms": {
+              "description": "Unix epoch ms when mirrored on the gateway.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Revoked node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "default": "",
+              "description": "Operator-chosen node name (may be empty for legacy single-revocation pushes).",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Revoked node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "revoked_at_unix_ms": {
+              "description": "Unix epoch ms when revocation committed on `kata-control`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mirrored_at_unix_ms",
+            "node_id",
+            "public_key_hex",
+            "revoked_at_unix_ms"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Control-plane push synchronizing its full admission state to the gateway mirror (`POST /control/v1/admission-mirror`).",
+      "properties": {
+        "admission_seq": {
+          "description": "Control-plane monotonic admission sequence.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "admitted_nodes": {
+          "description": "All currently admitted nodes.",
+          "items": {
+            "$ref": "#/definitions/MirroredAdmittedNode"
+          },
+          "type": "array"
+        },
+        "revoked_nodes": {
+          "description": "All revoked nodes.",
+          "items": {
+            "$ref": "#/definitions/MirroredRevocation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "admission_seq",
+        "admitted_nodes",
+        "revoked_nodes"
+      ],
+      "title": "AdmissionMirrorSyncRequest",
+      "type": "object"
+    },
+    "AdmissionMirrorSyncResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "AdmissionMirrorSnapshot": {
+          "description": "Full admission + revocation mirror snapshot returned by `GET /control/v1/admission-mirror` and attached to `AdmissionRolledBack` (ADR 0003 §2 & `Restore.tla`).",
+          "properties": {
+            "admission_seq": {
+              "description": "Monotonic admission sequence mirrored by the gateway.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "admitted_nodes": {
+              "description": "All currently admitted nodes as of `admission_seq`.",
+              "items": {
+                "$ref": "#/definitions/MirroredAdmittedNode"
+              },
+              "type": "array"
+            },
+            "revoked_nodes": {
+              "description": "All permanently revoked nodes as of `admission_seq`.",
+              "items": {
+                "$ref": "#/definitions/MirroredRevocation"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "admission_seq",
+            "admitted_nodes",
+            "revoked_nodes"
+          ],
+          "type": "object"
+        },
+        "MirroredAdmittedNode": {
+          "description": "One admitted node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "admitted_at_unix_ms": {
+              "description": "Unix epoch ms when admitted.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Stable node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "description": "Operator-chosen node name.",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "slots": {
+              "description": "Granted execution slot capacity.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "admitted_at_unix_ms",
+            "node_id",
+            "node_name",
+            "public_key_hex",
+            "slots"
+          ],
+          "type": "object"
+        },
+        "MirroredRevocation": {
+          "description": "One revoked node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+          "properties": {
+            "mirrored_at_unix_ms": {
+              "description": "Unix epoch ms when mirrored on the gateway.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "node_id": {
+              "description": "Revoked node ULID.",
+              "type": "string"
+            },
+            "node_name": {
+              "default": "",
+              "description": "Operator-chosen node name (may be empty for legacy single-revocation pushes).",
+              "type": "string"
+            },
+            "public_key_hex": {
+              "description": "Revoked node Ed25519 verifying key (64 lowercase hex chars).",
+              "type": "string"
+            },
+            "revoked_at_unix_ms": {
+              "description": "Unix epoch ms when revocation committed on `kata-control`.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mirrored_at_unix_ms",
+            "node_id",
+            "public_key_hex",
+            "revoked_at_unix_ms"
+          ],
+          "type": "object"
+        }
+      },
+      "description": "Outcome of `POST /control/v1/admission-mirror` (ADR 0003 §2).",
+      "oneOf": [
+        {
+          "description": "Gateway mirror accepted and persisted `admission_seq` (`req.admission_seq >= mirror.admission_seq`).",
+          "properties": {
+            "admission_seq": {
+              "description": "New mirrored sequence.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "gateway_generation": {
+              "description": "Answering gateway generation.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "status": {
+              "enum": [
+                "accepted"
+              ],
+              "type": "string"
+            },
+            "synced_at_unix_ms": {
+              "description": "Unix epoch ms when synced.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "admission_seq",
+            "gateway_generation",
+            "status",
+            "synced_at_unix_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Control plane presented an `admission_seq` strictly behind the gateway mirror (rolled-back `admission.db` after restore): control plane MUST adopt `mirror` before accepting any `Hello` or admission write!",
+          "properties": {
+            "mirror": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/AdmissionMirrorSnapshot"
+                }
+              ],
+              "description": "Newer mirror snapshot held by the gateway."
+            },
+            "status": {
+              "enum": [
+                "admission_rolled_back"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mirror",
+            "status"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "AdmissionMirrorSyncResponse"
+    },
     "GatewayErrorBody": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "definitions": {
@@ -50,9 +442,16 @@
               "type": "string"
             },
             {
-              "description": "Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).",
+              "description": "Enclosing bounded scope summed known usage reached its ceiling (M0 F2) or an unscoped slice exhausted its grant. Terminal (`should_retry = false`).",
               "enum": [
                 "bound_exhausted"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "This slice's escrowed chunk is spent, while at least one enclosing bounded scope has NOT hit its ceiling yet. Zero bytes went upstream and no mark was opened (`should_retry = true` after `SliceRefill`, ADR 0003 §5).",
+              "enum": [
+                "slice_grant_exhausted"
               ],
               "type": "string"
             },
@@ -154,9 +553,16 @@
           "type": "string"
         },
         {
-          "description": "Slice grant or enclosing scope summed known usage reached its ceiling (M0 F2).",
+          "description": "Enclosing bounded scope summed known usage reached its ceiling (M0 F2) or an unscoped slice exhausted its grant. Terminal (`should_retry = false`).",
           "enum": [
             "bound_exhausted"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "This slice's escrowed chunk is spent, while at least one enclosing bounded scope has NOT hit its ceiling yet. Zero bytes went upstream and no mark was opened (`should_retry = true` after `SliceRefill`, ADR 0003 §5).",
+          "enum": [
+            "slice_grant_exhausted"
           ],
           "type": "string"
         },
@@ -332,6 +738,20 @@
         "MarkUsage": {
           "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
           "properties": {
+            "cache_creation_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens written into prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cache_read_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens served from prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
             "cost_micros": {
               "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
               "format": "uint64",
@@ -342,7 +762,7 @@
               ]
             },
             "input_tokens": {
-              "description": "Input / prompt tokens reported by the upstream provider.",
+              "description": "Total input / prompt tokens reported by the upstream provider (inclusive of cache tokens).",
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
@@ -464,6 +884,20 @@
         "MarkUsage": {
           "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
           "properties": {
+            "cache_creation_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens written into prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cache_read_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens served from prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
             "cost_micros": {
               "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
               "format": "uint64",
@@ -474,7 +908,7 @@
               ]
             },
             "input_tokens": {
-              "description": "Input / prompt tokens reported by the upstream provider.",
+              "description": "Total input / prompt tokens reported by the upstream provider (inclusive of cache tokens).",
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
@@ -618,6 +1052,20 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
       "properties": {
+        "cache_creation_tokens": {
+          "default": 0,
+          "description": "Subset of input tokens written into prompt cache.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cache_read_tokens": {
+          "default": 0,
+          "description": "Subset of input tokens served from prompt cache.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "cost_micros": {
           "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
           "format": "uint64",
@@ -628,7 +1076,7 @@
           ]
         },
         "input_tokens": {
-          "description": "Input / prompt tokens reported by the upstream provider.",
+          "description": "Total input / prompt tokens reported by the upstream provider (inclusive of cache tokens).",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
@@ -645,6 +1093,122 @@
         "output_tokens"
       ],
       "title": "MarkUsage",
+      "type": "object"
+    },
+    "MirroredAdmittedNode": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "One admitted node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+      "properties": {
+        "admitted_at_unix_ms": {
+          "description": "Unix epoch ms when admitted.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Stable node ULID.",
+          "type": "string"
+        },
+        "node_name": {
+          "description": "Operator-chosen node name.",
+          "type": "string"
+        },
+        "public_key_hex": {
+          "description": "Node Ed25519 verifying key (64 lowercase hex chars).",
+          "type": "string"
+        },
+        "slots": {
+          "description": "Granted execution slot capacity.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "admitted_at_unix_ms",
+        "node_id",
+        "node_name",
+        "public_key_hex",
+        "slots"
+      ],
+      "title": "MirroredAdmittedNode",
+      "type": "object"
+    },
+    "MirroredRevocation": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "One revoked node entry stored in the gateway's admission mirror (ADR 0003 §2).",
+      "properties": {
+        "mirrored_at_unix_ms": {
+          "description": "Unix epoch ms when mirrored on the gateway.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Revoked node ULID.",
+          "type": "string"
+        },
+        "node_name": {
+          "default": "",
+          "description": "Operator-chosen node name (may be empty for legacy single-revocation pushes).",
+          "type": "string"
+        },
+        "public_key_hex": {
+          "description": "Revoked node Ed25519 verifying key (64 lowercase hex chars).",
+          "type": "string"
+        },
+        "revoked_at_unix_ms": {
+          "description": "Unix epoch ms when revocation committed on `kata-control`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mirrored_at_unix_ms",
+        "node_id",
+        "public_key_hex",
+        "revoked_at_unix_ms"
+      ],
+      "title": "MirroredRevocation",
+      "type": "object"
+    },
+    "ModelPricingRate": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Per-model integer pricing rates in micro-USD per million tokens supplied by `kata-control` on [`SliceGrantRequest`] so both Rust and Cloudflare gateways price Anthropic and OpenAI wire usage deterministically without duplicating the pricing table (ADR 0003 §5).",
+      "properties": {
+        "cache_read_micro_usd_per_mtok": {
+          "description": "Prompt-cache read token rate (micro-USD per 1,000,000 tokens).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cache_write_micro_usd_per_mtok": {
+          "description": "Prompt-cache write/creation token rate (micro-USD per 1,000,000 tokens).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "input_micro_usd_per_mtok": {
+          "description": "Uncached input token rate (micro-USD per 1,000,000 tokens).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "output_micro_usd_per_mtok": {
+          "description": "Output token rate (micro-USD per 1,000,000 tokens).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache_read_micro_usd_per_mtok",
+        "cache_write_micro_usd_per_mtok",
+        "input_micro_usd_per_mtok",
+        "output_micro_usd_per_mtok"
+      ],
+      "title": "ModelPricingRate",
       "type": "object"
     },
     "ModelProtocol": {
@@ -679,6 +1243,13 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "Control-plane node revocation mirror push (`POST /control/v1/revocations`).",
       "properties": {
+        "admission_seq": {
+          "default": 0,
+          "description": "Monotonic admission sequence from `kata-control`'s `admission.db` (ADR 0003 §2).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "node_id": {
           "description": "Revoked node ULID.",
           "type": "string"
@@ -1021,6 +1592,20 @@
         "MarkUsage": {
           "description": "Measured wire usage extracted from upstream provider responses (never harness-claimed).",
           "properties": {
+            "cache_creation_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens written into prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cache_read_tokens": {
+              "default": 0,
+              "description": "Subset of input tokens served from prompt cache.",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
             "cost_micros": {
               "description": "Optional billed cost in micro-USD (e.g. from model price table or OpenRouter trailer).",
               "format": "uint64",
@@ -1031,7 +1616,7 @@
               ]
             },
             "input_tokens": {
-              "description": "Input / prompt tokens reported by the upstream provider.",
+              "description": "Total input / prompt tokens reported by the upstream provider (inclusive of cache tokens).",
               "format": "uint64",
               "minimum": 0.0,
               "type": "integer"
@@ -1187,6 +1772,42 @@
             }
           ]
         },
+        "ModelPricingRate": {
+          "description": "Per-model integer pricing rates in micro-USD per million tokens supplied by `kata-control` on [`SliceGrantRequest`] so both Rust and Cloudflare gateways price Anthropic and OpenAI wire usage deterministically without duplicating the pricing table (ADR 0003 §5).",
+          "properties": {
+            "cache_read_micro_usd_per_mtok": {
+              "description": "Prompt-cache read token rate (micro-USD per 1,000,000 tokens).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "cache_write_micro_usd_per_mtok": {
+              "description": "Prompt-cache write/creation token rate (micro-USD per 1,000,000 tokens).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "input_micro_usd_per_mtok": {
+              "description": "Uncached input token rate (micro-USD per 1,000,000 tokens).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "output_micro_usd_per_mtok": {
+              "description": "Output token rate (micro-USD per 1,000,000 tokens).",
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cache_read_micro_usd_per_mtok",
+            "cache_write_micro_usd_per_mtok",
+            "input_micro_usd_per_mtok",
+            "output_micro_usd_per_mtok"
+          ],
+          "type": "object"
+        },
         "ModelProtocol": {
           "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
           "oneOf": [
@@ -1295,6 +1916,14 @@
             }
           ],
           "description": "Credential mode permitted on this slice."
+        },
+        "model_rates": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ModelPricingRate"
+          },
+          "default": {},
+          "description": "Optional per-model micro-USD/MTok pricing table supplied by `kata-control`.",
+          "type": "object"
         },
         "node_generation": {
           "description": "Node storage generation.",

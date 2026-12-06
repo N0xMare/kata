@@ -6,7 +6,7 @@
  * Regenerate schemas via `cargo run -p kata-gateway-bin -- --print-schemas > cloudflare/generated/gateway-schemas.json`.
  */
 
-export const GATEWAY_PROTOCOL_VERSION = 1 as const;
+export const GATEWAY_PROTOCOL_VERSION = 2 as const;
 export const GATEWAY_NODE_AUTH_DOMAIN = "kata.gateway.node.v1\0" as const;
 export const MAX_AUTH_SKEW_MS = 30_000 as const;
 
@@ -18,6 +18,7 @@ export const HEADER_ATTEMPT_ID = "x-kata-attempt-id" as const;
 export const HEADER_NODE_INCARNATION = "x-kata-node-incarnation" as const;
 export const HEADER_LOGIN_MODE = "x-kata-login-mode" as const;
 export const HEADER_SHOULD_RETRY = "x-should-retry" as const;
+export const HEADER_SLICE_LOW_WATER = "x-kata-slice-low-water" as const;
 
 export const ALLOWED_CLIENT_FORWARD_HEADERS: readonly string[] = [
   "content-type",
@@ -42,6 +43,7 @@ export type GatewayRefusalCode =
   | "endpoint_outside_protocol"
   | "deadline_passed"
   | "bound_exhausted"
+  | "slice_grant_exhausted"
   | "bound_unprovable_after_unknown_usage"
   | "invalid_signature"
   | "invalid_request";
@@ -56,6 +58,13 @@ export interface ScopeBound {
   scope_id: string;
   max_tokens: number | null;
   max_cost_micros: number | null;
+}
+
+export interface ModelPricingRate {
+  input_micro_usd_per_mtok: number;
+  output_micro_usd_per_mtok: number;
+  cache_read_micro_usd_per_mtok: number;
+  cache_write_micro_usd_per_mtok: number;
 }
 
 export interface SliceGrantRequest {
@@ -73,6 +82,7 @@ export interface SliceGrantRequest {
   scopes: ScopeBound[];
   grant_tokens: number | null;
   grant_cost_micros: number | null;
+  model_rates?: Record<string, ModelPricingRate>;
 }
 
 export interface SliceGrantResponse {
@@ -89,6 +99,8 @@ export interface SliceRefillRequest {
 export interface MarkUsage {
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
   cost_micros: number | null;
 }
 
@@ -130,6 +142,7 @@ export interface NodeRevocationSyncRequest {
   node_id: string;
   node_public_key_hex: string;
   revoked_at_unix_ms: number;
+  admission_seq?: number;
 }
 
 export interface NodeRevocationSyncResponse {
@@ -138,6 +151,46 @@ export interface NodeRevocationSyncResponse {
   gateway_generation: number;
   mirrored_at_unix_ms: number;
 }
+
+export interface MirroredAdmittedNode {
+  node_id: string;
+  node_name: string;
+  public_key_hex: string;
+  slots: number;
+  admitted_at_unix_ms: number;
+}
+
+export interface MirroredRevocation {
+  node_id: string;
+  node_name?: string;
+  public_key_hex: string;
+  revoked_at_unix_ms: number;
+  mirrored_at_unix_ms: number;
+}
+
+export interface AdmissionMirrorSnapshot {
+  admission_seq: number;
+  admitted_nodes: MirroredAdmittedNode[];
+  revoked_nodes: MirroredRevocation[];
+}
+
+export interface AdmissionMirrorSyncRequest {
+  admission_seq: number;
+  admitted_nodes: MirroredAdmittedNode[];
+  revoked_nodes: MirroredRevocation[];
+}
+
+export type AdmissionMirrorSyncResponse =
+  | {
+      status: "accepted";
+      admission_seq: number;
+      gateway_generation: number;
+      synced_at_unix_ms: number;
+    }
+  | {
+      status: "admission_rolled_back";
+      mirror: AdmissionMirrorSnapshot;
+    };
 
 export interface OAuthRefreshLockRequest {
   provider: string;

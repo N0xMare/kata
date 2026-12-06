@@ -1,18 +1,19 @@
 /**
  * Stateless streaming Cloudflare Worker for kata's Model Gateway
- * (`cloudflare/gateway/src/worker.ts`, ADR 0003 §5, ADR 0005 §3 & Layer 4).
+ * (`cloudflare/gateway/src/worker.ts`, ADR 0003 §2 & §5, ADR 0005 §3 & Layer 4).
  *
  * - Routes `/control/v1/*` (bearer-authenticated) to `GatewayDOEngine`.
  * - Authenticates `/v1/{responses,messages,chat/completions}` via Web Crypto
  *   Ed25519 (`crypto.subtle`), calls `GatewayDOEngine.admitAndOpenMark`,
- *   strips all client auth headers, injects gateway-held credentials, forwards
- *   to direct provider URLs OR Cloudflare AI Gateway (`OPENAI_BASE_URL` /
- *   `ANTHROPIC_BASE_URL`), extracts wire usage, closes the mark, and stamps
- *   `x-should-retry: false` on every `Unknown` error (M0 F3).
+ *   strips all client auth headers, injects gateway-held credentials, streams
+ *   HTTP 200 SSE responses incrementally through `SseStreamObserver`, settles
+ *   marks via `ctx?.waitUntil(...)`, emits in-band SSE cut sentinels on post-head
+ *   cuts or truncated EOF, and stamps `x-should-retry: false` (M0 F3).
  */
 
 import {
   ALLOWED_CLIENT_FORWARD_HEADERS,
+  GATEWAY_PROTOCOL_VERSION,
   HEADER_ATTEMPT_ID,
   HEADER_LOGIN_MODE,
   HEADER_NODE_INCARNATION,
@@ -21,9 +22,13 @@ import {
   HEADER_NODE_TIMESTAMP,
   HEADER_SHOULD_RETRY,
   HEADER_SLICE_ID,
+  HEADER_SLICE_LOW_WATER,
   MAX_AUTH_SKEW_MS,
   nodeRequestSigningBytes,
   protocolFromCanonicalPath,
+  type AdmissionMirrorSnapshot,
+  type AdmissionMirrorSyncRequest,
+  type AdmissionMirrorSyncResponse,
   type GatewayErrorBody,
   type GatewayRefusalCode,
   type LoginMode,
@@ -48,8 +53,19 @@ import {
   type OpenMarkInput,
   type OpenMarkResult,
 } from "./gateway-do.ts";
+import {
+  SseStreamObserver,
+  applyModelRate,
+  extractUsageFromJson,
+  isJsonErrorPayload,
+  sseCutSentinel,
+} from "./sse.ts";
 
 export { GatewayDO };
+
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+}
 
 export interface DurableObjectStubLike {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -86,6 +102,12 @@ export interface GatewayEngineClient {
     req: NodeRevocationSyncRequest,
     nowUnixMs?: number,
   ): NodeRevocationSyncResponse | Promise<NodeRevocationSyncResponse>;
+  getAdmissionMirror(): AdmissionMirrorSnapshot | Promise<AdmissionMirrorSnapshot>;
+  syncAdmissionMirror(
+    req: AdmissionMirrorSyncRequest,
+    nowUnixMs?: number,
+  ): AdmissionMirrorSyncResponse | Promise<AdmissionMirrorSyncResponse>;
+  isSliceLowWater(sliceId: string): boolean | Promise<boolean>;
   listMarks(sliceId?: string): MarkRecord[] | Promise<MarkRecord[]>;
   acquireOAuthRefreshLock(
     req: OAuthRefreshLockRequest,
@@ -143,6 +165,16 @@ export function createDurableObjectEngineClient(stub: DurableObjectStubLike): Ga
         req,
         now_unix_ms: nowUnixMs,
       }),
+    getAdmissionMirror: () =>
+      callDoRpc<AdmissionMirrorSnapshot>(stub, "/_do/get-admission-mirror", {}),
+    syncAdmissionMirror: (req, nowUnixMs = Date.now()) =>
+      callDoRpc<AdmissionMirrorSyncResponse>(stub, "/_do/sync-admission-mirror", {
+        req,
+        now_unix_ms: nowUnixMs,
+      }),
+    isSliceLowWater: async (sliceId) =>
+      (await callDoRpc<{ low_water: boolean }>(stub, "/_do/is-slice-low-water", { slice_id: sliceId }))
+        .low_water,
     listMarks: (sliceId) => callDoRpc<MarkRecord[]>(stub, "/_do/list-marks", { slice_id: sliceId }),
     acquireOAuthRefreshLock: (req, nowUnixMs = Date.now()) =>
       callDoRpc<OAuthRefreshLockResponse>(stub, "/_do/oauth-lock", { req, now_unix_ms: nowUnixMs }),
@@ -191,43 +223,12 @@ function refusalStatus(code: GatewayRefusalCode): number {
     case "deadline_passed":
       return 403;
     case "bound_exhausted":
+    case "slice_grant_exhausted":
     case "bound_unprovable_after_unknown_usage":
       return 429;
     case "invalid_request":
       return 400;
   }
-}
-
-function extractUsageFromJson(parsed: unknown): MarkUsage {
-  if (!parsed || typeof parsed !== "object") {
-    return { input_tokens: 0, output_tokens: 0, cost_micros: null };
-  }
-  const rec = parsed as {
-    usage?: Record<string, unknown>;
-    message?: { usage?: Record<string, unknown> };
-    response?: { usage?: Record<string, unknown> };
-  };
-  const u = rec.usage ?? rec.message?.usage ?? rec.response?.usage;
-  if (!u || typeof u !== "object") {
-    return { input_tokens: 0, output_tokens: 0, cost_micros: null };
-  }
-  const baseInput = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
-  // Anthropic reports `input_tokens` exclusive of prompt-cache tokens; OpenAI
-  // does not emit these top-level keys (its `input_tokens` already includes
-  // `input_tokens_details.cached_tokens`).
-  const cacheRead = Number(u.cache_read_input_tokens ?? 0);
-  const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
-  const input =
-    (Number.isFinite(baseInput) ? baseInput : 0) +
-    (Number.isFinite(cacheRead) ? cacheRead : 0) +
-    (Number.isFinite(cacheCreate) ? cacheCreate : 0);
-  const output = Number(u.output_tokens ?? u.completion_tokens ?? 0);
-  const cost = typeof u.cost_micros === "number" ? u.cost_micros : null;
-  return {
-    input_tokens: input,
-    output_tokens: Number.isFinite(output) ? output : 0,
-    cost_micros: cost,
-  };
 }
 
 export function extractWireUsage(bodyText: string): MarkUsage {
@@ -240,6 +241,8 @@ export function extractWireUsage(bodyText: string): MarkUsage {
   }
   let inputTokens = 0;
   let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
   let costMicros: number | null = null;
   for (const line of bodyText.split(/\r?\n/)) {
     if (!line.startsWith("data:")) {
@@ -256,11 +259,11 @@ export function extractWireUsage(bodyText: string): MarkUsage {
       continue;
     }
     const u = extractUsageFromJson(parsed);
-    if (u.input_tokens > inputTokens) {
-      inputTokens = u.input_tokens;
-    }
-    if (u.output_tokens > outputTokens) {
-      outputTokens = u.output_tokens;
+    if (u.input_tokens > inputTokens) inputTokens = u.input_tokens;
+    if (u.output_tokens > outputTokens) outputTokens = u.output_tokens;
+    if ((u.cache_read_tokens ?? 0) > cacheReadTokens) cacheReadTokens = u.cache_read_tokens ?? 0;
+    if ((u.cache_creation_tokens ?? 0) > cacheCreationTokens) {
+      cacheCreationTokens = u.cache_creation_tokens ?? 0;
     }
     if (u.cost_micros !== null) {
       costMicros = costMicros === null ? u.cost_micros : Math.max(costMicros, u.cost_micros);
@@ -269,6 +272,8 @@ export function extractWireUsage(bodyText: string): MarkUsage {
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_creation_tokens: cacheCreationTokens,
     cost_micros: costMicros,
   };
 }
@@ -302,14 +307,16 @@ export function createGatewayFetchHandler(
   env: GatewayWorkerEnv,
   upstreamFetch: FetchLike = (url, init) => fetch(url, init),
   nowFn: () => number = () => Date.now(),
-): (request: Request) => Promise<Response> {
-  return async (request: Request): Promise<Response> => {
+  ctx?: ExecutionContextLike,
+): (request: Request, reqCtx?: ExecutionContextLike) => Promise<Response> {
+  return async (request: Request, reqCtx?: ExecutionContextLike): Promise<Response> => {
+    const execCtx = reqCtx ?? ctx;
     const url = new URL(request.url);
     const path = url.pathname;
 
     try {
       if (request.method === "GET" && path === "/healthz") {
-        return Response.json({ ok: true, protocol_version: 1 }, { status: 200 });
+        return Response.json({ ok: true, protocol_version: GATEWAY_PROTOCOL_VERSION }, { status: 200 });
       }
 
       // ── Control plane routes (/control/v1/*) ─────────────────────────────
@@ -351,6 +358,15 @@ export function createGatewayFetchHandler(
           const body = (await request.json()) as NodeRevocationSyncRequest;
           const resp = await engine.recordNodeRevocation(body, nowFn());
           return Response.json(resp, { status: 200 });
+        }
+
+        if (request.method === "GET" && path === "/control/v1/admission-mirror") {
+          return Response.json(await engine.getAdmissionMirror(), { status: 200 });
+        }
+
+        if (request.method === "POST" && path === "/control/v1/admission-mirror") {
+          const body = (await request.json()) as AdmissionMirrorSyncRequest;
+          return Response.json(await engine.syncAdmissionMirror(body, nowFn()), { status: 200 });
         }
 
         if (request.method === "GET" && path === "/control/v1/marks") {
@@ -449,7 +465,7 @@ export function createGatewayFetchHandler(
         );
       }
 
-      const { mark } = await engine.admitAndOpenMark({
+      const admitted = await engine.admitAndOpenMark({
         slice_id: sliceId,
         attempt_id: attemptId,
         node_public_key_hex: pubkey,
@@ -459,6 +475,7 @@ export function createGatewayFetchHandler(
         model,
         now_unix_ms: nowMs,
       });
+      const { mark } = admitted;
 
       // Strictly forward allowlisted headers ONLY; drop any client credential headers.
       const outHeaders = new Headers();
@@ -491,20 +508,175 @@ export function createGatewayFetchHandler(
         return jsonError(502, "invalid_request", reason, false);
       }
 
-      const respText = await upstreamResp.text();
       const ct = upstreamResp.headers.get("content-type") ?? "application/json";
 
+      // ── Streaming HTTP 200 SSE proxy (M0 F3 post-head cut refusal) ───────
+      if (
+        upstreamResp.status >= 200 &&
+        upstreamResp.status < 300 &&
+        ct.toLowerCase().includes("text/event-stream")
+      ) {
+        const observer = new SseStreamObserver(protocol, admitted.model_rate);
+        const reader = upstreamResp.body?.getReader() ?? null;
+        let settled = false;
+        let resolveSettle!: () => void;
+        const settlePromise = new Promise<void>((resolve) => {
+          resolveSettle = resolve;
+        });
+        execCtx?.waitUntil(settlePromise);
+
+        const commitClose = async (terminal: MarkTerminal): Promise<void> => {
+          if (settled) return;
+          settled = true;
+          try {
+            await engine.closeMark(mark.gateway_generation, mark.mark_seq, terminal, nowFn());
+          } finally {
+            resolveSettle();
+          }
+        };
+
+        const readable = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (!reader) {
+              observer.finish();
+              controller.enqueue(sseCutSentinel("upstream stream ended before terminal event"));
+              await commitClose({
+                kind: "unknown",
+                reason: "upstream_stream_incomplete_eof",
+                delivered: observer.delivered(),
+              });
+              controller.close();
+              return;
+            }
+            try {
+              const { done, value } = await reader.read();
+              if (!done) {
+                if (value && value.byteLength > 0) {
+                  observer.feed(value);
+                  controller.enqueue(value);
+                }
+                return;
+              }
+              observer.finish();
+              if (observer.isCleanlyCompleted()) {
+                await commitClose({
+                  kind: "completed",
+                  usage: observer.usage(),
+                  delivered: true,
+                });
+              } else {
+                const errMsg = observer.streamError();
+                let reason: string;
+                if (errMsg !== null) {
+                  reason = `upstream_sse_error: ${errMsg}`;
+                } else {
+                  controller.enqueue(sseCutSentinel("upstream stream ended before terminal event"));
+                  reason = "upstream_stream_incomplete_eof";
+                }
+                await commitClose({
+                  kind: "unknown",
+                  reason,
+                  delivered: observer.delivered(),
+                });
+              }
+              controller.close();
+            } catch (err) {
+              const reason = `upstream_stream_cut_post_head: ${String(err)}`;
+              controller.enqueue(sseCutSentinel(reason));
+              await commitClose({
+                kind: "unknown",
+                reason,
+                delivered: observer.delivered(),
+              });
+              controller.close();
+            }
+          },
+          async cancel() {
+            try {
+              await reader?.cancel();
+            } catch {
+              // ignore reader cancel error
+            }
+            await commitClose({
+              kind: "unknown",
+              reason: "downstream_disconnected",
+              delivered: observer.delivered(),
+            });
+          },
+        });
+
+        const respHeaders: Record<string, string> = {
+          "content-type": ct,
+          "cache-control": "no-cache",
+          [HEADER_SHOULD_RETRY]: "false",
+        };
+        if (admitted.low_water) {
+          respHeaders[HEADER_SLICE_LOW_WATER] = "true";
+        }
+        return new Response(readable, {
+          status: upstreamResp.status,
+          headers: respHeaders,
+        });
+      }
+
+      // ── Non-SSE responses: buffer inside try/catch so body errors always close mark ──
+      let respText: string;
+      try {
+        respText = await upstreamResp.text();
+      } catch (err) {
+        const reason = `upstream_body_interrupted: ${String(err)}`;
+        await engine.closeMark(
+          mark.gateway_generation,
+          mark.mark_seq,
+          { kind: "unknown", reason, delivered: false },
+          nowFn(),
+        );
+        return jsonError(502, "invalid_request", reason, false);
+      }
+
       if (upstreamResp.status >= 200 && upstreamResp.status < 300) {
-        const usage = extractWireUsage(respText);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(respText);
+        } catch {
+          const reason = "upstream_json_truncated";
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason, delivered: false },
+            nowFn(),
+          );
+          return jsonError(502, "invalid_request", reason, false);
+        }
+        const jsonErr = isJsonErrorPayload(protocol, parsed);
+        if (jsonErr !== null) {
+          const reason = `upstream_json_error: ${jsonErr}`;
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason, delivered: false },
+            nowFn(),
+          );
+          return jsonError(502, "invalid_request", reason, false);
+        }
+        const usage = applyModelRate(extractUsageFromJson(parsed), admitted.model_rate);
         const terminal: MarkTerminal = {
           kind: "completed",
           usage,
           delivered: true,
         };
         await engine.closeMark(mark.gateway_generation, mark.mark_seq, terminal, nowFn());
+        const lowWater = await engine.isSliceLowWater(sliceId);
+        const respHeaders: Record<string, string> = {
+          "content-type": ct,
+          [HEADER_SHOULD_RETRY]: "false",
+        };
+        if (lowWater) {
+          respHeaders[HEADER_SLICE_LOW_WATER] = "true";
+        }
         return new Response(respText, {
           status: upstreamResp.status,
-          headers: { "content-type": ct },
+          headers: respHeaders,
         });
       }
 
@@ -561,13 +733,17 @@ export function createGatewayFetchHandler(
  * calls from the stateless edge Worker.
  */
 export default {
-  async fetch(request: Request, env: GatewayWorkerEnv): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: GatewayWorkerEnv,
+    ctx?: ExecutionContextLike,
+  ): Promise<Response> {
     if (!env.GATEWAY_DO) {
       return jsonError(500, "invalid_request", "GATEWAY_DO Durable Object binding missing", false);
     }
     const stub = env.GATEWAY_DO.get(env.GATEWAY_DO.idFromName("singleton"));
     const client = createDurableObjectEngineClient(stub);
-    const handler = createGatewayFetchHandler(client, env);
-    return handler(request);
+    const handler = createGatewayFetchHandler(client, env, undefined, undefined, ctx);
+    return handler(request, ctx);
   },
 };

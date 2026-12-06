@@ -364,6 +364,7 @@ async fn all_four_shipped_daemons_boot_authenticate_and_serve_end_to_end() {
             scopes: Vec::new(),
             grant_tokens: Some(1_000),
             grant_cost_micros: None,
+            model_rates: std::collections::BTreeMap::new(),
         })
         .await
         .expect("grant slice against live kata-gateway");
