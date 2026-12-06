@@ -16,23 +16,118 @@ between releases to accumulate changes as they land.
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-06
+
+The split-plane architecture milestone (ADR 0003 core complete, ADR 0005, ADR 0006).
+Authority, VCS/forge side effects, model spend, and untrusted capsule execution now
+run as separate, mutually-authenticated processes (`kata-control`, `kata-effects`,
+`kata-gateway` / `cloudflare/gateway/`, `kata-worker`, and thin client-only `kata`),
+with both rootless OCI (`youki`) and hardware-isolated Firecracker KVM (`microvm`)
+execution providers. Durable schemas bumped without migration (`operational.db` v52,
+`gateway.db` v2, `IDENTITY_FORMAT = 1` + `admission.db`, `NODE_SESSION_PROTOCOL_VERSION = 2`,
+`ATTEMPT_PROTOCOL_VERSION = 2`, `GATEWAY_PROTOCOL_VERSION = 2`).
+
+### Added
+
+- **Split-plane process topology (ADR 0003 S1/S2/S3/A1–A4/C1/X1/E1, ADR 0005):**
+  - Dedicated `kata-control` binary linking zero worker, agent, nanocode, Code Mode,
+    or VCS (`kata-vcs`/`jj-lib`/`gix`) crates (guarded by `cargo tree`).
+  - Thin client-only `kata` CLI binary (`bin/kata`, guarded by `cargo tree`) with
+    `kata check --against`, `kata run`, `kata wait`, `kata diff`, `kata observe`,
+    `kata pause`/`resume`, `kata cancel`, `kata promote`, and concurrent stdio
+    `kata mcp` with bounded in-flight JSON-RPC handling.
+  - Standalone `kata-effects` VCS/forge daemon (`bin/kata-effects`) over
+    Ed25519-authenticated Unix/TCP RPC (protocol v2 multi-repo, `--effects-io-timeout-secs`)
+    owning the `jj` repository and idempotent `forge_intents` permits (ADR 0002 E1).
+  - Portable Content Plane (`kata-content-plane`, SHA-256 CAS): Topology A local HTTP
+    CAS and Topology B 100%-Rust Cloudflare R2 SigV4 presigning + bounded
+    `NodeContentCache` with live read-set pins for zero-shared-FS remote nodes.
+  - Separated identity directories (`IDENTITY_FORMAT = 1`, owner-only `0700`) carrying
+    Ed25519 keys, `admission.db` (`NodeRegistry` v2), and gateway `admission_mirror.db`
+    revocation mirroring across upgrades and offline `kata-control backup`/`restore`
+    (with restore-time revocation mirror adoption and `--no-gateway-mirror`).
+- **Live `Resume` reconnect, `CLOCK_BOOTTIME` leases, and fencing (ADR 0003 §4 & §9):**
+  - `kata-node-session` protocol v2 with Ed25519 mutual authentication,
+    `NodeIntakeJournal`, `CLOCK_BOOTTIME` lease windows (`AssignStage`/`LeaseUntil`)
+    enforced inside `kata-provider-youki` and `kata-provider-firecracker`, and live
+    `HelloMode::Resume` across transient WebSocket drops and `kata-control` restarts
+    without killing running OCI containers.
+  - Restart hold `W = L*(1+ρ) + K + slack`, post-restore dispatch hold `W` (M0 F5
+    `NoDispatchDuringRestoreHold`), durable `node_lapsed_incarnations`, `SessionAuthorityHook`
+    pre-Welcome settlement, and `AttemptFence` v2 removing F8's NULL-placement exemption
+    and enforcing `StaleIncarnation` / `StaleControlPlane`.
+  - Deterministic BLAKE3 release digest (`kata-release-digest`) embedded across all
+    binaries, `/api/v1/version`, and node-session handshakes.
+  - Live worker slot ceiling updates via `kata-control node set-slots` propagating over
+    lease renewals, concurrent multi-slot execution in `kata-worker`, and unsaturated-first
+    slot-clamped placement in `DispatchScheduler`.
+- **Model Gateway v2, pre-settlement slice close, bounded-scope escrow & automatic `SliceRefill` (ADR 0003 §5):**
+  - Standalone Linux `bin/kata-gateway` (`gateway.db` v2) and zero-dependency Cloudflare
+    Workers + SQLite Durable Object `cloudflare/gateway/` (`GatewayDO` + schema lock +
+    streaming SSE parity) holding all model credentials off execution nodes.
+  - Authoritative pre-settlement blocking `SliceRevoke` up to grace `G` (default 60 s,
+    `--gateway-settlement-grace-ms`) across all settlement paths, feeding
+    `evaluate_slice_effect_verdict` and wire-measured 4-bucket `StageUsage` directly into
+    attempt verdicts and charges (`NotPerformedIsSound`, `ChargeNeverZeroForUnknown`,
+    `PastGAmbiguousOnlyUnreported`, `PastGKeepsReportedOutcome`), plus owed-revoke flush
+    ahead of new grants and on deadline sweeps.
+  - Control-plane durable bounded-scope escrow (`gateway_budget_scopes`, `gateway_slices`,
+    `gateway_slice_scopes`) derived from execution, stage, and loop `bounds`/`cost_budget`
+    declarations, authoritative `kata-types::pricing` + `model_rates` integer ceiling
+    pricing (fail-closed `metering_unavailable` on unpriceable cost bounds), sibling
+    `WaitForSibling` wakeup on slice close, frozen-scope refusal after `Unknown` / `lost`,
+    and automatic `SliceRefill` over the node-session WebSocket (both Anthropic Messages
+    and OpenAI Responses/Chat Completions) on HTTP 429 `SliceGrantExhausted` + proactive
+    refill on `x-kata-slice-low-water: true`.
+  - Streaming HTTP 200 SSE proxy with protocol-aware `SseStreamObserver` (Rust + Cloudflare
+    TS parity), `x-should-retry: false`, in-band cut refusal sentinels, active `SliceRevoke`
+    stream cancellation, and `kata-agent-nanocode` post-head cut no-retry latching (closing M0 F3).
+- **Firecracker KVM execution provider (ADR 0006):**
+  - Hardware-isolated `--isolation microvm` using pinned Firecracker 1.16.1, PVH Linux
+    6.18.53, split-drive read-only Nix `erofs` toolchains, and `virtio-vsock` guest PID 1
+    (`kata-vm-init`) bridging `kata-toolhost`.
+- **Operator & deployment tooling:**
+  - Multi-run `Operation::Wait` (`kata wait`), path-filtered `Operation::CandidateDiff`
+    (`kata diff`), enriched `ObserveResponse` with stages/live progress/candidate
+    workspace/state cursor, durable execution pause/resume, opt-in CORS + `/graph` API
+    + standalone web dashboard, 5 canonical repo-agnostic stdlib packs (`workflows/std/`),
+    Linux systemd installer (`deploy/install-linux.sh`), and NixOS flake modules
+    (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`).
+
 ### Changed
 
-- The embedded harness follows nanocode to its new home,
-  `github.com/nanocodexyz/nanocode`, and to its `master` of 2026-11-16
-  (`8ec3b215`). Code Mode cells now run in nanocode's own JavaScript engine, djs,
-  in place of QuickJS, still each in a confined interpreter process of their own
-  (now one per cell, as nanocode starts a fresh Code Mode host for every cell).
-  The limits are kata's as before (a 256 MiB heap, a 300 s wall, 8 MiB of output
-  and 8 hosts per worker process), now enforced by kata's interpreter process
-  rather than a patched engine; djs keeps a script's call stack in its heap, so
-  kata no longer sets a separate interpreter-stack limit, and the stack report a
-  model and the session evidence see reads `Code Mode cell exceeded its
-  interpreter stack limit`. A cell reads UTC as its time zone.
+- The embedded harness follows nanocode to `github.com/nanocodexyz/nanocode` (`1c6b2cec`),
+  running Code Mode cells in djs inside confined interpreter children with kata's
+  256 MiB heap, 300 s wall, 8 MiB output, and 8-host limits; supports Claude Max
+  subscription OAuth, OpenRouter Responses/Chat Completions, custom endpoints, and
+  `nanocode_antigravity` (with gateway-hosted ChatGPT device-code login, WebSocket
+  Responses, and `nanocode_antigravity` gateway proxying deferred post-0.0.2).
+- `kata-control` admits only `SourceBundle` submissions and confines both Starlark
+  compilation and runtime prompt / validate-feedback template rendering inside
+  seccomp-confined `kata-eval-child` with unconditional `TEMPLATE_DEFAULT_FUEL` (A3).
+- Rootless OCI offline capsules bring up guest loopback (`127.0.0.1/8`, `::1/128`) via
+  `NETLINK_ROUTE` (`kata-oci-hook`, provider protocol v12) and support authored
+  `image.pids` bounds against `capsule_process_count_ceiling`.
 - `exec_command` and `write_stdin` wait as nanocode's own host does: at least
   250 ms (an empty poll at least 5 s, or longer when the call asks), truncate
   output in the unit the call names, and tell the model the seconds left of the
   turn with each result.
+
+### Fixed
+
+- Gated loop expansions and validation retries on durable `/work` apply settlement.
+- Recorded `parked_candidate` evidence atomically on explicit `park` workspace effects.
+- Reconciled abandoned main attempts during `Terminalizing` closeout and classified
+  ambiguous apply timeouts cleanly.
+- Metered Anthropic Messages HTTP 200 `application/json` responses without poisoning `Wire`.
+- Tracked all split-plane daemons in `just pgrep-stale`/`pgrep-kata`/`kill-kata` while
+  excluding stateless `kata mcp` client processes.
+
+### Removed
+
+- Deleted legacy `workers.transports` configuration, dead `crates/test-utils/src/live.rs`,
+  server-side `WorkflowLibrary::default_roots()` / `workflow_ref` / `workflow_starlark`
+  admission paths, and vendor CLI adapters (`V0`).
 
 ## [0.0.1] - 2026-11-17
 

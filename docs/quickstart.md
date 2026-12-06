@@ -52,17 +52,19 @@ The installer copies the release binaries from `target/release` and the static m
 
 ## 4. Manual 4-Terminal Bring-Up (Development)
 
-Generate Ed25519 keys and admit a worker node:
+Generate Ed25519 keys in dedicated owner-only identity directories (`IDENTITY_FORMAT = 1`) and admit a worker node:
 
 ```sh
-./target/release/kata-control keygen --out-dir ./data/control
-./target/release/kata-worker keygen --out-dir ./data/worker
+./target/release/kata-control keygen --out-dir ./identity/control
+./target/release/kata-worker keygen --out-dir ./identity/worker
 
 ./target/release/kata-control node token-create \
-  --config kata.toml --name node-1 --slots 2 --out ./data/node-1.token.json
+  --config kata.toml --identity-dir ./identity/control \
+  --name node-1 --slots 2 --out ./identity/node-1.token.json
 ./target/release/kata-control node admit \
-  --config kata.toml --token-file ./data/node-1.token.json \
-  --pubkey "$(cat ./data/worker/node.ed25519.pub)"
+  --config kata.toml --identity-dir ./identity/control \
+  --token-file ./identity/node-1.token.json \
+  --pubkey "$(cat ./identity/worker/node.ed25519.pub)"
 ```
 
 Start the isolated services:
@@ -72,11 +74,12 @@ Start the isolated services:
 ./target/release/kata-effects \
   --repo /path/to/your/repo \
   --socket ./data/effects.sock \
-  --control-pubkey "$(cat ./data/control/control.ed25519.pub)"
+  --control-pubkey "$(cat ./identity/control/control.ed25519.pub)"
 
 # Terminal 2: Control plane (add --gateway-url and --r2-* for Topology B)
 ./target/release/kata-control serve \
   --config kata.toml \
+  --identity-dir ./identity/control \
   --effects-socket ./data/effects.sock \
   --content-plane-listen 127.0.0.1:8401 \
   --content-plane-token dev-cp-token \
@@ -87,7 +90,8 @@ systemd-run --user --scope -p Delegate=yes -- \
   ./target/release/kata-worker connect \
   --isolation microvm \
   --control-url ws://127.0.0.1:8402/ws \
-  --control-pubkey "$(cat ./data/control/control.ed25519.pub)" \
+  --control-pubkey "$(cat ./identity/control/control.ed25519.pub)" \
+  --identity-dir ./identity/worker \
   --state-dir ./data/worker \
   --content-plane-url http://127.0.0.1:8401 \
   --content-plane-token dev-cp-token

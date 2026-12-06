@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "kata"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -3515,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "kata-agent"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "kata-types",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "kata-agent-nanocode"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "kata-api"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum 0.8.9",
  "blake3",
@@ -3612,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "kata-client"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum 0.8.9",
  "chrono",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "kata-code-mode-host"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "kata-types",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "kata-content-contract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "kata-types",
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "kata-content-plane"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "kata-control"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3738,7 +3738,7 @@ dependencies = [
 
 [[package]]
 name = "kata-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "kata-crypto"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "kata-effects-bin"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "kata-effects-contract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-types",
  "serde",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "kata-effects-rpc"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3844,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "kata-eval"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "kata-eval-child"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-program",
  "kata-types",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "kata-firecracker-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3884,7 +3884,7 @@ dependencies = [
 
 [[package]]
 name = "kata-gateway"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "axum 0.8.9",
  "hex",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "kata-gateway-bin"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "kata-gateway-contract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schemars",
  "serde",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "kata-node-session"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3960,14 +3960,14 @@ dependencies = [
 
 [[package]]
 name = "kata-oci-hook"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "kata-op-contract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "schemars",
  "serde",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "kata-program"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "allocative",
  "anyhow",
@@ -4004,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "kata-provider-firecracker"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hex",
  "kata-firecracker-protocol",
@@ -4015,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "kata-provider-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4024,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "kata-provider-youki"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-provider-protocol",
  "libc",
@@ -4035,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "kata-release-digest"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "tempfile",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "kata-test-macros"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -4051,7 +4051,7 @@ dependencies = [
 
 [[package]]
 name = "kata-test-seeded"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "commonware-runtime",
  "ulid",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "kata-test-utils"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-client",
  "kata-test-macros",
@@ -4080,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "kata-toolhost"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-toolhost-protocol",
  "libc",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "kata-toolhost-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4106,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "kata-transport"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "kata-types"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "kata-vcs"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -4189,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "kata-vm-init"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "kata-firecracker-protocol",
  "rustix",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "kata-worker"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "kata-worker-bin"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "kata-workflow"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "blake3",
