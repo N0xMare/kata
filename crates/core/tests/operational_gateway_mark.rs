@@ -336,6 +336,8 @@ fn gateway_slice_escrow_sibling_wait_return_and_durable_freeze_survive_reopen() 
         RefillEscrowOutcome::Granted {
             added_tokens: 60,
             added_cost_micros: 300,
+            new_grant_tokens: Some(160),
+            new_grant_cost_micros: Some(800),
         }
     );
 
@@ -366,4 +368,179 @@ fn gateway_slice_escrow_sibling_wait_return_and_durable_freeze_survive_reopen() 
     assert_eq!(owed.len(), 1);
     assert_eq!(owed[0].slice_id, "slice-a");
     assert_eq!(owed[0].status, GatewaySliceStatus::Unclosed);
+}
+
+#[test]
+fn gateway_slice_unknown_close_retains_escrow_generation_jump_freezes_and_rollback_works() {
+    use kata_core::operational::{
+        EscrowSliceOutcome, EscrowSliceRequest, GatewayScopeSpec, GatewaySliceStatus,
+        RefillEscrowOutcome,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = OperationalDb::open(dir.path().join("operational.db")).unwrap();
+
+    let (execution_id, attempt_a) = setup_attempt(&db);
+    let scope = GatewayScopeSpec {
+        scope_id: format!("exec:{execution_id}"),
+        token_limit: Some(1_000),
+        cost_limit_micros: Some(5_000),
+    };
+
+    // Escrow slice-a (400 tokens, 2_000 micros) and confirm open on gen=10.
+    let esc_a = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-unk".into(),
+            execution_id,
+            attempt_id: attempt_a,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![scope.clone()],
+            desired_chunk_tokens: 400,
+            desired_chunk_cost_micros: 2_000,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(esc_a, EscrowSliceOutcome::Escrowed(_)));
+    assert!(db.confirm_gateway_slice_open("slice-unk", 10).unwrap());
+
+    // Refill +100 tokens / +500 micros, then roll back (simulating gateway InvalidRequest).
+    let refill = db
+        .escrow_gateway_slice_refill("slice-unk", "node-1", 1, 100, 500)
+        .unwrap();
+    assert_eq!(
+        refill,
+        RefillEscrowOutcome::Granted {
+            added_tokens: 100,
+            added_cost_micros: 500,
+            new_grant_tokens: Some(500),
+            new_grant_cost_micros: Some(2_500),
+        }
+    );
+    assert!(
+        db.rollback_gateway_slice_refill("slice-unk", 100, 500)
+            .unwrap()
+    );
+    let scopes = db
+        .gateway_budget_scopes_for_execution(execution_id)
+        .unwrap();
+    assert_eq!(scopes[0].tokens_escrowed, 400);
+    assert_eq!(scopes[0].cost_escrowed_micros, 2_000);
+
+    // Close slice-unk with `has_unknown_usage = true` and spent=100 tokens / 400 micros:
+    // unspent escrow (300 tokens / 1_600 micros) MUST remain locked (`SliceBudget.tla` L295)
+    // and scope MUST be frozen.
+    let close = db
+        .complete_gateway_slice_close(attempt_a, "slice-unk", 10, &[], 100, 400, true)
+        .unwrap();
+    assert!(!close.escrow_returned);
+    let scopes = db
+        .gateway_budget_scopes_for_execution(execution_id)
+        .unwrap();
+    assert_eq!(scopes[0].tokens_spent, 100);
+    assert_eq!(scopes[0].tokens_escrowed, 300);
+    assert_eq!(scopes[0].cost_spent_micros, 400);
+    assert_eq!(scopes[0].cost_escrowed_micros, 1_600);
+    assert!(scopes[0].frozen_reason.is_some());
+
+    // Separate execution: open slice-gen on gen=10, then observe gateway generation jump to 11.
+    let (exec_gen, att_gen) = setup_attempt(&db);
+    let attempt_b = Ulid::new();
+    let occ_b = OccurrenceRef::new(
+        kata_types::workflow::ExecutionId(exec_gen),
+        ContentHash::new([0x11; 32]),
+        OperationContractId(ContentHash::new([0x45; 32])),
+        OperationPath(vec![1]),
+    );
+    db.claim_attempt(
+        exec_gen,
+        attempt_b,
+        &AttemptClaimSpec {
+            stage_id: "draft-gen-b".into(),
+            assignment_json: br#"{"capsule":{"stage":"draft-gen-b"}}"#.to_vec(),
+            initial_state: "pending".into(),
+            run_ordinal: 0,
+            worker_id: None,
+            occurrence: OccurrenceBinding::new(occ_b, None, None),
+        },
+    )
+    .unwrap();
+    let scope_gen = GatewayScopeSpec {
+        scope_id: format!("exec:{exec_gen}"),
+        token_limit: Some(1_000),
+        cost_limit_micros: None,
+    };
+    let esc_gen = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-gen-1".into(),
+            execution_id: exec_gen,
+            attempt_id: att_gen,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![scope_gen.clone()],
+            desired_chunk_tokens: 200,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(esc_gen, EscrowSliceOutcome::Escrowed(_)));
+    assert!(db.confirm_gateway_slice_open("slice-gen-1", 10).unwrap());
+
+    // Pending sibling in the SAME scope tries to confirm open on gen=11:
+    // `confirm_gateway_slice_open` atomically marks slice-gen-1 `lost`, freezes `exec_gen`,
+    // and returns `Ok(false)` so the sibling is NOT opened!
+    let esc_sib = db
+        .escrow_gateway_slice(&EscrowSliceRequest {
+            slice_id: "slice-gen-2".into(),
+            execution_id: exec_gen,
+            attempt_id: attempt_b,
+            node_id: "node-1".into(),
+            node_public_key_hex: "aa".repeat(32),
+            node_incarnation: 1,
+            protocol: "anthropic_messages".into(),
+            login_mode: "api_key".into(),
+            scopes: vec![scope_gen],
+            desired_chunk_tokens: 200,
+            desired_chunk_cost_micros: 0,
+            deadline_unix_ms: i64::MAX,
+        })
+        .unwrap();
+    assert!(matches!(esc_sib, EscrowSliceOutcome::Escrowed(_)));
+    assert!(
+        !db.confirm_gateway_slice_open("slice-gen-2", 11).unwrap(),
+        "confirm_open must refuse once generation jump freezes enclosing scope"
+    );
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gen-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Lost
+    );
+    let gen_scopes = db.gateway_budget_scopes_for_execution(exec_gen).unwrap();
+    assert!(
+        gen_scopes[0]
+            .frozen_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("gateway_generation_changed:10->11")),
+        "expected generation jump freeze reason, got {:?}",
+        gen_scopes[0].frozen_reason
+    );
+    // Late `complete_gateway_slice_close` on a `Lost` slice must NOT unfreeze or flip status.
+    let lost_close = db
+        .complete_gateway_slice_close(att_gen, "slice-gen-1", 10, &[], 0, 0, false)
+        .unwrap();
+    assert!(!lost_close.escrow_returned);
+    assert_eq!(
+        db.gateway_slice_by_id("slice-gen-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        GatewaySliceStatus::Lost
+    );
 }

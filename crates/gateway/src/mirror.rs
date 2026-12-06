@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 /// Durable SQLite `PRAGMA user_version` for `admission_mirror.db`.
-pub const ADMISSION_MIRROR_SCHEMA_VERSION: i64 = 1;
+pub const ADMISSION_MIRROR_SCHEMA_VERSION: i64 = 2;
 
 /// Thread-safe, fsync-durable SQLite admission & revocation mirror.
 pub struct AdmissionMirror {
@@ -90,7 +90,8 @@ impl AdmissionMirror {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mirror_meta (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                admission_seq INTEGER NOT NULL DEFAULT 0 CHECK (admission_seq >= 0)
+                admission_seq INTEGER NOT NULL DEFAULT 0 CHECK (admission_seq >= 0),
+                last_gateway_generation INTEGER NOT NULL DEFAULT 0 CHECK (last_gateway_generation >= 0)
             );
             CREATE TABLE IF NOT EXISTS mirrored_admitted_nodes (
                 public_key_hex TEXT PRIMARY KEY,
@@ -122,7 +123,7 @@ impl AdmissionMirror {
             GatewayContractError::Unavailable(format!("begin mirror init tx: {err}"))
         })?;
         tx.execute(
-            "INSERT OR IGNORE INTO mirror_meta (id, admission_seq) VALUES (1, 0)",
+            "INSERT OR IGNORE INTO mirror_meta (id, admission_seq, last_gateway_generation) VALUES (1, 0, 0)",
             [],
         )
         .map_err(|err| GatewayContractError::Unavailable(format!("seed mirror_meta: {err}")))?;
@@ -154,6 +155,74 @@ impl AdmissionMirror {
     pub fn admission_seq(&self) -> Result<u64, GatewayContractError> {
         let conn = self.conn.lock();
         Self::read_admission_seq(&conn)
+    }
+
+    /// Record an existing `gateway.db` generation in `<identity_dir>/admission_mirror.db`
+    /// so wiping `gateway.db` later always advances past it (`SliceBudget.tla::GwLoseData`).
+    pub fn note_gateway_generation(
+        &self,
+        gateway_generation: u64,
+    ) -> Result<(), GatewayContractError> {
+        let gen_i64 = i64::try_from(gateway_generation).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE mirror_meta
+             SET last_gateway_generation = MAX(last_gateway_generation, ?1)
+             WHERE id = 1",
+            params![gen_i64],
+        )
+        .map_err(|err| {
+            GatewayContractError::Unavailable(format!("note gateway_generation in mirror: {err}"))
+        })?;
+        Ok(())
+    }
+
+    /// Allocate a brand-new `gateway_generation` for a newly created or wiped
+    /// `gateway.db`.
+    ///
+    /// * If `<identity_dir>/admission_mirror.db` survived a `gateway.db` wipe
+    ///   (`last_gateway_generation > 0`), advances monotonically to `last + 1`.
+    /// * If both databases are brand new (`last_gateway_generation == 0`),
+    ///   mints a fresh random positive 48-bit integer (lossless in JS `Number`
+    ///   and SQLite `INTEGER`) so even wiping both directories never collides
+    ///   with previously adopted `(gateway_generation, mark_seq)` rows in
+    ///   `kata-control`.
+    pub fn allocate_fresh_gateway_generation(&self) -> Result<u64, GatewayContractError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(|err| {
+            GatewayContractError::Unavailable(format!("begin allocate_gen tx: {err}"))
+        })?;
+        let last: i64 = tx
+            .query_row(
+                "SELECT last_gateway_generation FROM mirror_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("read last_gateway_generation: {err}"))
+            })?;
+        let next: u64 = if last > 0 {
+            u64::try_from(last).unwrap_or(1).saturating_add(1)
+        } else {
+            use sha2::Digest as _;
+            let digest = sha2::Sha256::digest(kata_crypto::generate_shared_secret().as_bytes());
+            let raw = u64::from_be_bytes([
+                0, 0, digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+            ]);
+            (raw & 0x0000_FFFF_FFFF_FFFF).max(1)
+        };
+        let next_i64 = i64::try_from(next).unwrap_or(i64::MAX);
+        tx.execute(
+            "UPDATE mirror_meta SET last_gateway_generation = ?1 WHERE id = 1",
+            params![next_i64],
+        )
+        .map_err(|err| {
+            GatewayContractError::Unavailable(format!("persist last_gateway_generation: {err}"))
+        })?;
+        tx.commit().map_err(|err| {
+            GatewayContractError::Unavailable(format!("commit allocate_gen tx: {err}"))
+        })?;
+        Ok(next)
     }
 
     /// Read a consistent snapshot of the full admission + revocation mirror

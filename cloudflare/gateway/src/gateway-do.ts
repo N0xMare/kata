@@ -75,6 +75,8 @@ export interface OpenMarkResult {
   model_rate: ModelPricingRate | null;
   deadline_unix_ms: number;
   low_water: boolean;
+  is_token_bounded: boolean;
+  is_cost_bounded: boolean;
 }
 
 export class GatewayDOEngine {
@@ -172,32 +174,24 @@ export class GatewayDOEngine {
       expires_at_unix_ms INTEGER NOT NULL
     )`);
 
+    // Preserve `gateway_generation` and live `open` marks across normal DO
+    // eviction/hibernation wakes (ADR 0005 §3: stateless Worker isolates stream
+    // long-lived turns while DO orphan alarms settle genuinely abandoned marks).
+    // Mint a fresh random positive 48-bit generation ONLY when DO storage is
+    // freshly created or wiped (`SliceBudget.tla::GwLoseData`).
     const meta = this.sql.exec("SELECT gateway_generation FROM gateway_meta WHERE id = 1");
-    const nextGen = (meta.length > 0 ? Number(meta[0].gateway_generation) : 0) + 1;
+    if (meta.length > 0 && Number(meta[0].gateway_generation) > 0) {
+      return Number(meta[0].gateway_generation);
+    }
+    const rand = new Uint32Array(2);
+    crypto.getRandomValues(rand);
+    const freshGen = Math.max(1, (rand[0] & 0xffff) * 0x100000000 + rand[1]);
     this.sql.exec(
       `INSERT INTO gateway_meta (id, gateway_generation) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET gateway_generation = excluded.gateway_generation`,
-      nextGen,
+      freshGen,
     );
-
-    // Cold-start recovery: convert any leftover OPEN marks to Unknown{gateway_lost, delivered: true}.
-    const lostJson = JSON.stringify({
-      kind: "unknown",
-      reason: "gateway_lost",
-      delivered: true,
-    } satisfies MarkTerminal);
-    this.sql.exec(
-      `UPDATE marks
-       SET terminal_kind = 'unknown',
-           terminal_json = ?,
-           closed_at_unix_ms = ?,
-           is_unknown = 1,
-           delivered = 1
-       WHERE terminal_kind = 'open'`,
-      lostJson,
-      nowUnixMs,
-    );
-    return nextGen;
+    return freshGen;
   }
 
   grantSlice(req: SliceGrantRequest, nowUnixMs = Date.now()): SliceGrantResponse {
@@ -281,10 +275,22 @@ export class GatewayDOEngine {
 
     this.sql.exec(
       `UPDATE slices
-       SET grant_tokens = CASE WHEN grant_tokens IS NULL THEN NULL ELSE grant_tokens + ? END,
-           grant_cost_micros = CASE WHEN grant_cost_micros IS NULL THEN NULL ELSE grant_cost_micros + ? END
+       SET grant_tokens = CASE
+               WHEN grant_tokens IS NULL THEN NULL
+               WHEN ? IS NOT NULL THEN MAX(grant_tokens, ?)
+               ELSE grant_tokens + ?
+           END,
+           grant_cost_micros = CASE
+               WHEN grant_cost_micros IS NULL THEN NULL
+               WHEN ? IS NOT NULL THEN MAX(grant_cost_micros, ?)
+               ELSE grant_cost_micros + ?
+           END
        WHERE slice_id = ? AND closed = 0`,
+      req.target_grant_tokens ?? null,
+      req.target_grant_tokens ?? null,
       req.add_tokens,
+      req.target_grant_cost_micros ?? null,
+      req.target_grant_cost_micros ?? null,
       req.add_cost_micros,
       sliceId,
     );
@@ -653,8 +659,20 @@ export class GatewayDOEngine {
     );
 
     if (this.alarmScheduler) {
-      await this.alarmScheduler.setAlarm(req.now_unix_ms + this.orphanMarkTimeoutMs);
+      const oldestRow = this.sql.exec(
+        "SELECT MIN(opened_at_unix_ms) AS oldest FROM marks WHERE terminal_kind = 'open'",
+      );
+      const oldestOpened =
+        oldestRow.length > 0 && oldestRow[0].oldest !== null
+          ? Number(oldestRow[0].oldest)
+          : req.now_unix_ms;
+      await this.alarmScheduler.setAlarm(oldestOpened + this.orphanMarkTimeoutMs);
     }
+
+    const isTokenBounded =
+      grantTokens !== null || scopes.some((s) => s.max_tokens !== null);
+    const isCostBounded =
+      grantCost !== null || scopes.some((s) => s.max_cost_micros !== null);
 
     return {
       mark: {
@@ -672,6 +690,8 @@ export class GatewayDOEngine {
       model_rate: modelRate,
       deadline_unix_ms: deadlineUnixMs,
       low_water: this.isSliceLowWater(req.slice_id),
+      is_token_bounded: isTokenBounded,
+      is_cost_bounded: isCostBounded,
     };
   }
 

@@ -490,14 +490,55 @@ export function createGatewayFetchHandler(
       }
       outHeaders.set(upstream.authHeader, upstream.authValue);
 
+      // Enforce slice `deadline_unix_ms` across upstream connect, SSE streaming,
+      // and non-SSE body reads (parity with Rust `crates/gateway/src/server.rs`).
+      const connectRemainingMs = Math.max(0, admitted.deadline_unix_ms - nowFn());
+      if (connectRemainingMs === 0) {
+        await engine.closeMark(
+          mark.gateway_generation,
+          mark.mark_seq,
+          { kind: "unknown", reason: "deadline_passed", delivered: false },
+          nowFn(),
+        );
+        return jsonError(
+          403,
+          "deadline_passed",
+          "slice deadline passed before connecting upstream",
+          false,
+        );
+      }
+
+      const fetchAbort = new AbortController();
+      let connectTimedOut = false;
+      const connectTimer = setTimeout(() => {
+        connectTimedOut = true;
+        fetchAbort.abort();
+      }, connectRemainingMs);
+
       let upstreamResp: Response;
       try {
         upstreamResp = await upstreamFetch(`${upstream.baseUrl}${path}`, {
           method: "POST",
           headers: outHeaders,
           body: bodyBytes,
+          signal: fetchAbort.signal,
         });
       } catch (err) {
+        clearTimeout(connectTimer);
+        if (connectTimedOut || nowFn() >= admitted.deadline_unix_ms) {
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason: "deadline_passed", delivered: false },
+            nowFn(),
+          );
+          return jsonError(
+            403,
+            "deadline_passed",
+            "slice deadline passed while awaiting upstream response",
+            false,
+          );
+        }
         const reason = `upstream transport failed: ${String(err)}`;
         await engine.closeMark(
           mark.gateway_generation,
@@ -507,6 +548,7 @@ export function createGatewayFetchHandler(
         );
         return jsonError(502, "invalid_request", reason, false);
       }
+      clearTimeout(connectTimer);
 
       const ct = upstreamResp.headers.get("content-type") ?? "application/json";
 
@@ -549,37 +591,108 @@ export function createGatewayFetchHandler(
               return;
             }
             try {
-              const { done, value } = await reader.read();
-              if (!done) {
-                if (value && value.byteLength > 0) {
-                  observer.feed(value);
-                  controller.enqueue(value);
+              for (;;) {
+                const remMs = admitted.deadline_unix_ms - nowFn();
+                if (remMs <= 0) {
+                  try {
+                    await reader.cancel();
+                  } catch {
+                    // ignore cancel error
+                  }
+                  controller.enqueue(sseCutSentinel("slice deadline passed"));
+                  await commitClose({
+                    kind: "unknown",
+                    reason: "deadline_passed",
+                    delivered: observer.delivered(),
+                  });
+                  controller.close();
+                  return;
                 }
+                let timerId: ReturnType<typeof setTimeout> | undefined;
+                const raceRes = await (async () => {
+                  try {
+                    return await Promise.race([
+                      reader.read().then((r) => ({ timedOut: false as const, read: r })),
+                      new Promise<{ timedOut: true }>((resolve) => {
+                        timerId = setTimeout(() => resolve({ timedOut: true }), remMs);
+                      }),
+                    ]);
+                  } finally {
+                    if (timerId !== undefined) clearTimeout(timerId);
+                  }
+                })();
+
+                if (raceRes.timedOut) {
+                  try {
+                    await reader.cancel();
+                  } catch {
+                    // ignore cancel error
+                  }
+                  controller.enqueue(sseCutSentinel("slice deadline passed"));
+                  await commitClose({
+                    kind: "unknown",
+                    reason: "deadline_passed",
+                    delivered: observer.delivered(),
+                  });
+                  controller.close();
+                  return;
+                }
+
+                const { done, value } = raceRes.read;
+                if (!done) {
+                  if (value && value.byteLength > 0) {
+                    observer.feed(value);
+                    controller.enqueue(value);
+                    return;
+                  }
+                  // Loop past 0-byte chunks instead of returning without enqueueing.
+                  continue;
+                }
+
+                observer.finish();
+                if (observer.isCleanlyCompleted()) {
+                  const usage = observer.usage();
+                  const totalTokens = usage.input_tokens + usage.output_tokens;
+                  if (totalTokens === 0) {
+                    await commitClose({
+                      kind: "unknown",
+                      reason: "upstream_usage_missing",
+                      delivered: true,
+                    });
+                  } else if (admitted.is_cost_bounded && usage.cost_micros === null) {
+                    await commitClose({
+                      kind: "unknown",
+                      reason: "upstream_cost_missing",
+                      delivered: true,
+                    });
+                  } else {
+                    await commitClose({
+                      kind: "completed",
+                      usage,
+                      delivered: true,
+                    });
+                  }
+                } else {
+                  const errMsg = observer.streamError();
+                  let reason: string;
+                  if (errMsg !== null) {
+                    reason = `upstream_sse_error: ${errMsg}`;
+                    controller.enqueue(sseCutSentinel(reason));
+                  } else {
+                    controller.enqueue(
+                      sseCutSentinel("upstream stream ended before terminal event"),
+                    );
+                    reason = "upstream_stream_incomplete_eof";
+                  }
+                  await commitClose({
+                    kind: "unknown",
+                    reason,
+                    delivered: observer.delivered(),
+                  });
+                }
+                controller.close();
                 return;
               }
-              observer.finish();
-              if (observer.isCleanlyCompleted()) {
-                await commitClose({
-                  kind: "completed",
-                  usage: observer.usage(),
-                  delivered: true,
-                });
-              } else {
-                const errMsg = observer.streamError();
-                let reason: string;
-                if (errMsg !== null) {
-                  reason = `upstream_sse_error: ${errMsg}`;
-                } else {
-                  controller.enqueue(sseCutSentinel("upstream stream ended before terminal event"));
-                  reason = "upstream_stream_incomplete_eof";
-                }
-                await commitClose({
-                  kind: "unknown",
-                  reason,
-                  delivered: observer.delivered(),
-                });
-              }
-              controller.close();
             } catch (err) {
               const reason = `upstream_stream_cut_post_head: ${String(err)}`;
               controller.enqueue(sseCutSentinel(reason));
@@ -619,11 +732,50 @@ export function createGatewayFetchHandler(
         });
       }
 
-      // ── Non-SSE responses: buffer inside try/catch so body errors always close mark ──
+      // ── Non-SSE responses: buffer inside try/catch with deadline bound ──
+      const bodyRemainingMs = admitted.deadline_unix_ms - nowFn();
+      if (bodyRemainingMs <= 0) {
+        await engine.closeMark(
+          mark.gateway_generation,
+          mark.mark_seq,
+          { kind: "unknown", reason: "deadline_passed", delivered: false },
+          nowFn(),
+        );
+        return jsonError(
+          403,
+          "deadline_passed",
+          "slice deadline passed while reading upstream body",
+          false,
+        );
+      }
+
       let respText: string;
+      let bodyTimerId: ReturnType<typeof setTimeout> | undefined;
       try {
-        respText = await upstreamResp.text();
+        const bodyRace = await Promise.race([
+          upstreamResp.text().then((text) => ({ timedOut: false as const, text })),
+          new Promise<{ timedOut: true }>((resolve) => {
+            bodyTimerId = setTimeout(() => resolve({ timedOut: true }), bodyRemainingMs);
+          }),
+        ]);
+        if (bodyTimerId !== undefined) clearTimeout(bodyTimerId);
+        if (bodyRace.timedOut) {
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason: "deadline_passed", delivered: false },
+            nowFn(),
+          );
+          return jsonError(
+            403,
+            "deadline_passed",
+            "slice deadline passed while reading upstream body",
+            false,
+          );
+        }
+        respText = bodyRace.text;
       } catch (err) {
+        if (bodyTimerId !== undefined) clearTimeout(bodyTimerId);
         const reason = `upstream_body_interrupted: ${String(err)}`;
         await engine.closeMark(
           mark.gateway_generation,
@@ -648,6 +800,16 @@ export function createGatewayFetchHandler(
           );
           return jsonError(502, "invalid_request", reason, false);
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const reason = "upstream_json_non_object";
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason, delivered: false },
+            nowFn(),
+          );
+          return jsonError(502, "invalid_request", reason, false);
+        }
         const jsonErr = isJsonErrorPayload(protocol, parsed);
         if (jsonErr !== null) {
           const reason = `upstream_json_error: ${jsonErr}`;
@@ -660,11 +822,13 @@ export function createGatewayFetchHandler(
           return jsonError(502, "invalid_request", reason, false);
         }
         const usage = applyModelRate(extractUsageFromJson(parsed), admitted.model_rate);
-        const terminal: MarkTerminal = {
-          kind: "completed",
-          usage,
-          delivered: true,
-        };
+        const totalTokens = usage.input_tokens + usage.output_tokens;
+        const terminal: MarkTerminal =
+          totalTokens === 0
+            ? { kind: "unknown", reason: "upstream_usage_missing", delivered: true }
+            : admitted.is_cost_bounded && usage.cost_micros === null
+              ? { kind: "unknown", reason: "upstream_cost_missing", delivered: true }
+              : { kind: "completed", usage, delivered: true };
         await engine.closeMark(mark.gateway_generation, mark.mark_seq, terminal, nowFn());
         const lowWater = await engine.isSliceLowWater(sliceId);
         const respHeaders: Record<string, string> = {

@@ -172,6 +172,8 @@ impl GatewaySliceRefiller for TestControlRefiller {
                 RefillEscrowOutcome::Granted {
                     added_tokens,
                     added_cost_micros,
+                    new_grant_tokens,
+                    new_grant_cost_micros,
                 } => {
                     self.gw_client
                         .refill_slice(
@@ -179,6 +181,8 @@ impl GatewaySliceRefiller for TestControlRefiller {
                             &SliceRefillRequest {
                                 add_tokens: added_tokens,
                                 add_cost_micros: added_cost_micros,
+                                target_grant_tokens: new_grant_tokens,
+                                target_grant_cost_micros: new_grant_cost_micros,
                             },
                         )
                         .await

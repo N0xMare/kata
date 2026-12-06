@@ -576,3 +576,141 @@ async fn lost_slice_attempt_fenced_settles_ambiguous_with_unknown_charge_and_lat
         "unavailable"
     );
 }
+
+#[tokio::test]
+async fn worker_failure_cannot_claim_proven_not_performed_when_gateway_delivered_or_unclosed() {
+    // 1. Gateway closed with delivered marks (`OutcomeReported`): untrusted node
+    //    claiming `ProvenNotPerformed` MUST be upgraded to `ProvenAmbiguous`, and
+    //    `has_unknown_usage = true` MUST force `Unavailable` charge.
+    let dir1 = tempfile::tempdir().unwrap();
+    let op1 = dir1.path().join("operational.db");
+    let ledger1 = dir1.path().join("ledger.db");
+    let (db1, ledger1_handle, _exec1, attempt1) = setup_dispatched_attempt(&op1, &ledger1);
+    let calls1 = Arc::new(AtomicUsize::new(0));
+    let settler1 = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db1),
+        calls: Arc::clone(&calls1),
+        outcome: GatewaySliceCloseOutcome::Closed {
+            verdict: SliceEffectVerdict::OutcomeReported,
+            has_unknown_usage: true,
+            gateway_usage: StageUsage::unbilled(),
+            total_marks: 1,
+        },
+        marks_to_adopt: Vec::new(),
+    });
+    let dispatcher1 = Arc::new(
+        Dispatcher::new(
+            Arc::new(WorkerPoolSupervisor::new()),
+            Arc::new(HeartbeatMonitor::new(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            )),
+            ledger1_handle,
+        )
+        .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db1)))
+        .with_gateway_slice_settler(settler1),
+    );
+    let (transport1, _worker_side1) = InProcessTransport::pair(8);
+    let reactor1 = ResultReactor::new(
+        SmolStr::new("worker-remote-1"),
+        Arc::new(transport1),
+        Arc::clone(&dispatcher1),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+    );
+    let lease_epoch1 = db1
+        .recovered_attempt(attempt1)
+        .unwrap()
+        .unwrap()
+        .row
+        .lease_epoch;
+    reactor1
+        .handle_message_async_for_test(WorkerMessage::Failed {
+            assignment_id: attempt1,
+            reason: "node falsely claims nothing ran".into(),
+            verdict: DeliveryFailureProvenance::ProvenNotPerformed,
+            usage: None,
+            provider_failure: None,
+            fence: AttemptFence::commanding(lease_epoch1, SmolStr::new("worker-remote-1")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls1.load(Ordering::SeqCst), 1);
+    let payload1 = read_terminal_transition_payload(&op1, attempt1);
+    assert_eq!(
+        payload1["verdict"], "proven_ambiguous",
+        "delivered gateway marks must override untrusted node ProvenNotPerformed"
+    );
+    assert_eq!(
+        payload1["terminal_charge"]["token_usage"]["cost"]["quality"], "unavailable",
+        "has_unknown_usage must override unbilled gateway_usage to Unavailable"
+    );
+
+    // 2. Gateway timed out past G (`TimedOutUnclosed`): untrusted node claiming
+    //    `ProvenNotPerformed` MUST also be upgraded to `ProvenAmbiguous` + `Unavailable`.
+    let dir2 = tempfile::tempdir().unwrap();
+    let op2 = dir2.path().join("operational.db");
+    let ledger2 = dir2.path().join("ledger.db");
+    let (db2, ledger2_handle, _exec2, attempt2) = setup_dispatched_attempt(&op2, &ledger2);
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let settler2 = Arc::new(ScriptedSliceSettler {
+        db: Arc::clone(&db2),
+        calls: Arc::clone(&calls2),
+        outcome: GatewaySliceCloseOutcome::TimedOutUnclosed {
+            slice_id: format!("slice-{attempt2}"),
+            reason: "grace G elapsed".into(),
+        },
+        marks_to_adopt: Vec::new(),
+    });
+    let dispatcher2 = Arc::new(
+        Dispatcher::new(
+            Arc::new(WorkerPoolSupervisor::new()),
+            Arc::new(HeartbeatMonitor::new(
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            )),
+            ledger2_handle,
+        )
+        .with_execution_lifecycle(ExecutionLifecycleFace::new(Arc::clone(&db2)))
+        .with_gateway_slice_settler(settler2),
+    );
+    let (transport2, _worker_side2) = InProcessTransport::pair(8);
+    let reactor2 = ResultReactor::new(
+        SmolStr::new("worker-remote-1"),
+        Arc::new(transport2),
+        Arc::clone(&dispatcher2),
+        Arc::new(HeartbeatMonitor::new(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )),
+    );
+    let lease_epoch2 = db2
+        .recovered_attempt(attempt2)
+        .unwrap()
+        .unwrap()
+        .row
+        .lease_epoch;
+    reactor2
+        .handle_message_async_for_test(WorkerMessage::Failed {
+            assignment_id: attempt2,
+            reason: "node falsely claims nothing ran while gateway unreachable".into(),
+            verdict: DeliveryFailureProvenance::ProvenNotPerformed,
+            usage: None,
+            provider_failure: None,
+            fence: AttemptFence::commanding(lease_epoch2, SmolStr::new("worker-remote-1")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    let payload2 = read_terminal_transition_payload(&op2, attempt2);
+    assert_eq!(
+        payload2["verdict"], "proven_ambiguous",
+        "unclosed gateway past G must override untrusted node ProvenNotPerformed"
+    );
+    assert_eq!(
+        payload2["terminal_charge"]["token_usage"]["cost"]["quality"],
+        "unavailable"
+    );
+}

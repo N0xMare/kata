@@ -79,13 +79,22 @@ pub fn is_json_error_payload(protocol: ModelProtocol, val: &serde_json::Value) -
 pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
     let usage = val
         .get("usage")
-        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
-        .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            val.get("message")
+                .and_then(|m| m.get("usage"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("usage"))
+                .filter(|v| v.is_object())
+        });
     let Some(u) = usage else {
         return MarkUsage::default();
     };
 
-    let base_input_tokens = u
+    let mut base_input_tokens = u
         .get("input_tokens")
         .or_else(|| u.get("prompt_tokens"))
         .and_then(serde_json::Value::as_u64)
@@ -93,11 +102,11 @@ pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
 
     // Anthropic reports `input_tokens` exclusive of prompt-cache tokens; OpenAI
     // reports `input_tokens`/`prompt_tokens` inclusive of `cached_tokens`.
-    let anthropic_cache_read = u
+    let mut anthropic_cache_read = u
         .get("cache_read_input_tokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let anthropic_cache_creation = u
+    let mut anthropic_cache_creation = u
         .get("cache_creation_input_tokens")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
@@ -108,18 +117,51 @@ pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
 
+    let mut output_tokens = u
+        .get("output_tokens")
+        .or_else(|| u.get("completion_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    // Anthropic server-side tool/compaction turns can report all-zero top-level
+    // counts with billed tokens inside `usage.iterations[]` (parity with `wire.rs`).
+    if base_input_tokens == 0
+        && output_tokens == 0
+        && anthropic_cache_read == 0
+        && anthropic_cache_creation == 0
+        && openai_cached == 0
+        && let Some(iterations) = u.get("iterations").and_then(serde_json::Value::as_array)
+    {
+        for iter in iterations {
+            base_input_tokens = base_input_tokens.saturating_add(
+                iter.get("input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            output_tokens = output_tokens.saturating_add(
+                iter.get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            anthropic_cache_read = anthropic_cache_read.saturating_add(
+                iter.get("cache_read_input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+            anthropic_cache_creation = anthropic_cache_creation.saturating_add(
+                iter.get("cache_creation_input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            );
+        }
+    }
+
     let input_tokens = base_input_tokens
         .saturating_add(anthropic_cache_read)
         .saturating_add(anthropic_cache_creation);
     let cache_read_tokens = anthropic_cache_read.max(openai_cached).min(input_tokens);
     let cache_creation_tokens =
         anthropic_cache_creation.min(input_tokens.saturating_sub(cache_read_tokens));
-
-    let output_tokens = u
-        .get("output_tokens")
-        .or_else(|| u.get("completion_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
 
     let cost_micros = u
         .get("cost_micros")
@@ -303,6 +345,10 @@ impl SseStreamObserver {
             self.delivered = true;
             return;
         };
+        if !val.is_object() {
+            self.delivered = true;
+            return;
+        }
 
         let u = extract_usage_from_json(&val);
         self.input_tokens = self.input_tokens.max(u.input_tokens);

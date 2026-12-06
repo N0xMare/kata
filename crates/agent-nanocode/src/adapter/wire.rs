@@ -231,6 +231,10 @@ pub(crate) struct Wire {
     /// `"should_retry": false`), so `ResponsesWire::record_failed` refuses any
     /// retry after a post-head stream cut (ADR 0003 §5 M0 F3).
     inflight_no_retry_on_cut: std::sync::atomic::AtomicBool,
+    /// Latched once a proactive low-water `SliceRefill` returns a terminal
+    /// refusal (`Exhausted`, `Frozen`, or `Fenced`) so subsequent 200 responses
+    /// in this turn do not spam futile refill requests against a frozen/exhausted scope.
+    proactive_refill_disabled: std::sync::atomic::AtomicBool,
 }
 
 impl Wire {
@@ -345,6 +349,19 @@ impl Wire {
     pub(crate) fn take_inflight_no_retry_on_cut(&self) -> bool {
         self.inflight_no_retry_on_cut
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Whether proactive low-water slice refills are permanently disabled for this turn.
+    pub(crate) fn is_proactive_refill_disabled(&self) -> bool {
+        self.proactive_refill_disabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Permanently disable proactive low-water slice refills for this turn after
+    /// a terminal refill denial (`Exhausted`, `Frozen`, or `Fenced`).
+    pub(crate) fn disable_proactive_refill(&self) {
+        self.proactive_refill_disabled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether the wire ended a call due to its attempt budget or `x-should-retry: false`.
@@ -490,6 +507,7 @@ const MAX_SLICE_REFILL_ATTEMPTS: usize = 8;
 /// retry budget, and non-blocking proactive refill on `x-kata-slice-low-water: true`
 /// (ADR 0003 §5).
 async fn send_with_gateway_refill(
+    wire: &Arc<Wire>,
     gw: &super::GatewayAuthConfig,
     canonical_path: &str,
     mut request: layer::Request,
@@ -508,13 +526,27 @@ async fn send_with_gateway_refill(
     request.headers.remove("x-api-key");
     request.headers.remove(nanocode_http::header::AUTHORIZATION);
 
+    // Decompress gzip-encoded request bodies (e.g. nanocode's Anthropic client
+    // sends `Content-Encoding: gzip`) into plain UTF-8 JSON bytes and strip
+    // `Content-Encoding` / `Content-Length` BEFORE hashing, Ed25519-signing, and
+    // forwarding to the Model Gateway so the gateway can parse `model` and
+    // verify the signature against the exact JSON bytes on the wire.
+    let (was_gzip, raw_body) = match super::session::decoded_body(&request) {
+        Ok((was_gzip, decoded)) => (was_gzip, decoded.into_owned()),
+        Err(reason) => return Err(layer::Error::new(reason).unsent(true)),
+    };
+    if was_gzip {
+        request
+            .headers
+            .remove(nanocode_http::header::CONTENT_ENCODING);
+        request
+            .headers
+            .remove(nanocode_http::header::CONTENT_LENGTH);
+    }
+
     let method = request.method.clone();
     let url = request.url.clone();
     let base_headers = request.headers.clone();
-    let raw_body = request
-        .body
-        .as_bytes()
-        .map_or_else(Vec::new, |b| b.to_vec());
 
     for attempt in 0..=MAX_SLICE_REFILL_ATTEMPTS {
         let mut headers = base_headers.clone();
@@ -539,13 +571,22 @@ async fn send_with_gateway_refill(
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
             if low_water
+                && !wire.is_proactive_refill_disabled()
                 && let Some(refiller) = gw.refill_requester.clone()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let slice_id = gw.slice_id.clone();
                 let attempt_id = gw.attempt_id.clone();
+                let wire_for_proactive = Arc::clone(wire);
                 handle.spawn(async move {
-                    let _ = refiller.request_refill(&slice_id, &attempt_id).await;
+                    match refiller.request_refill(&slice_id, &attempt_id).await {
+                        super::GatewayRefillOutcome::Refilled { .. } => {}
+                        super::GatewayRefillOutcome::Exhausted { .. }
+                        | super::GatewayRefillOutcome::Frozen { .. }
+                        | super::GatewayRefillOutcome::Fenced { .. } => {
+                            wire_for_proactive.disable_proactive_refill();
+                        }
+                    }
                 });
             }
             return Ok(response);
@@ -578,15 +619,29 @@ async fn send_with_gateway_refill(
                             // re-sign fresh timestamp headers and re-send immediately.
                             continue;
                         }
-                        super::GatewayRefillOutcome::Exhausted { reason }
-                        | super::GatewayRefillOutcome::Frozen { reason }
-                        | super::GatewayRefillOutcome::Fenced { reason } => {
+                        outcome @ (super::GatewayRefillOutcome::Exhausted { .. }
+                        | super::GatewayRefillOutcome::Frozen { .. }
+                        | super::GatewayRefillOutcome::Fenced { .. }) => {
+                            wire.disable_proactive_refill();
+                            let (code, reason) = match outcome {
+                                super::GatewayRefillOutcome::Exhausted { reason } => {
+                                    ("bound_exhausted", reason)
+                                }
+                                super::GatewayRefillOutcome::Frozen { reason } => {
+                                    ("scope_frozen", reason)
+                                }
+                                super::GatewayRefillOutcome::Fenced { reason } => {
+                                    ("slice_fenced", reason)
+                                }
+                                super::GatewayRefillOutcome::Refilled { .. } => unreachable!(),
+                            };
+                            resp_headers.remove(nanocode_http::header::CONTENT_LENGTH);
                             resp_headers.insert(
                                 nanocode_http::header::HeaderName::from_static("x-should-retry"),
                                 nanocode_http::header::HeaderValue::from_static("false"),
                             );
                             let denied_body = serde_json::json!({
-                                "code": "bound_exhausted",
+                                "code": code,
                                 "message": format!("gateway slice refill denied: {reason}"),
                                 "should_retry": false,
                             })
@@ -638,7 +693,7 @@ impl nanocode_backend_codex::client::transport::layer::Layer for ResponsesHttpLa
                 } else {
                     kata_gateway_contract::ModelProtocol::OpenAiResponses.canonical_path()
                 };
-                send_with_gateway_refill(gw, canonical_path, request, next).await?
+                send_with_gateway_refill(&wire, gw, canonical_path, request, next).await?
             } else {
                 next.send(request).await?
             };
@@ -674,20 +729,31 @@ struct ResponsesCutWatchStream {
 }
 
 impl ResponsesCutWatchStream {
+    fn inspect_line(&self, line: &[u8]) {
+        let text = String::from_utf8_lossy(line);
+        if let Some(data) = text.trim_end().strip_prefix("data:") {
+            let payload = data.trim();
+            if payload.contains("should_retry")
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(payload)
+                && sse_error_forbids_retry(&val)
+            {
+                self.wire.set_inflight_no_retry_on_cut();
+            }
+        }
+    }
+
     fn inspect_chunk(&mut self, chunk: &[u8]) {
         self.pending.extend_from_slice(chunk);
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
-            let text = String::from_utf8_lossy(&line);
-            if let Some(data) = text.trim_end().strip_prefix("data:") {
-                let payload = data.trim();
-                if payload.contains("should_retry")
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(payload)
-                    && sse_error_forbids_retry(&val)
-                {
-                    self.wire.set_inflight_no_retry_on_cut();
-                }
-            }
+            self.inspect_line(&line);
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            self.inspect_line(&tail);
         }
     }
 }
@@ -701,6 +767,10 @@ impl nanocode_sync::Stream for ResponsesCutWatchStream {
             Poll::Ready(Some(Ok(chunk))) => {
                 this.inspect_chunk(&chunk);
                 Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(None) => {
+                this.finish();
+                Poll::Ready(None)
             }
             other => other,
         }
@@ -943,6 +1013,7 @@ pub(crate) fn send_messages<'a>(
         // wire attempt budget, and proactively refill on `x-kata-slice-low-water`.
         let send_result = if let Some(gw) = gateway.as_ref() {
             send_with_gateway_refill(
+                &wire,
                 gw,
                 kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
                 request,
@@ -2418,5 +2489,211 @@ mod tests {
             .expect("OpenAI Responses layer must automatically refill and return 200");
         assert_eq!(resp.status.as_u16(), 200);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_messages_decompresses_gzip_body_before_gateway_signing_and_strips_encoding() {
+        struct InspectSender {
+            captured_headers: Arc<Mutex<Option<nanocode_http::header::HeaderMap>>>,
+            captured_body: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+        impl layer::Sender for InspectSender {
+            fn send(
+                &self,
+                request: layer::Request,
+            ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
+                let captured_headers = Arc::clone(&self.captured_headers);
+                let captured_body = Arc::clone(&self.captured_body);
+                Box::pin(async move {
+                    *captured_headers.lock().unwrap() = Some(request.headers.clone());
+                    *captured_body.lock().unwrap() = request.body.as_bytes().map(|b| b.to_vec());
+                    let mut h = nanocode_http::header::HeaderMap::new();
+                    h.insert(
+                        nanocode_http::header::CONTENT_TYPE,
+                        nanocode_http::header::HeaderValue::from_static("application/json"),
+                    );
+                    Ok(layer::Response::new(
+                        nanocode_http::StatusCode::OK,
+                        h,
+                        chunks(vec![Ok(message_response(&serde_json::json!({
+                            "input_tokens": 10,
+                            "output_tokens": 5
+                        })))]),
+                    ))
+                })
+            }
+        }
+
+        let signing_key = kata_crypto::SigningKey::from_seed([21u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let gw = super::super::GatewayAuthConfig {
+            base_url: "http://127.0.0.1:9".to_owned(),
+            slice_id: "slice-gz".to_owned(),
+            attempt_id: "att-gz".to_owned(),
+            node_incarnation: 3,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: signing_key,
+            refill_requester: None,
+        };
+        let plain_json =
+            br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#;
+        let gzipped = nanocode_http::gzip(plain_json, 2).unwrap();
+
+        let mut req_headers = nanocode_http::header::HeaderMap::new();
+        req_headers.insert(
+            nanocode_http::header::CONTENT_ENCODING,
+            nanocode_http::header::HeaderValue::from_static("gzip"),
+        );
+        req_headers.insert(
+            nanocode_http::header::CONTENT_LENGTH,
+            nanocode_http::header::HeaderValue::from_str(&gzipped.len().to_string()).unwrap(),
+        );
+        let request = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: req_headers,
+            body: gzipped.into(),
+        };
+
+        let captured_headers = Arc::new(Mutex::new(None));
+        let captured_body = Arc::new(Mutex::new(None));
+        let sender = InspectSender {
+            captured_headers: Arc::clone(&captured_headers),
+            captured_body: Arc::clone(&captured_body),
+        };
+        let wire = Arc::new(Wire::default());
+        let resp = send_messages(&wire, Some(&gw), request, layer::Next::new(&sender))
+            .await
+            .expect("gzipped Anthropic request must decompress cleanly before gateway signing");
+        assert_eq!(resp.status.as_u16(), 200);
+
+        let out_headers = captured_headers.lock().unwrap().take().unwrap();
+        let out_body = captured_body.lock().unwrap().take().unwrap();
+        assert!(
+            !out_headers.contains_key(nanocode_http::header::CONTENT_ENCODING),
+            "content-encoding: gzip must be stripped before gateway dispatch"
+        );
+        assert!(
+            !out_headers.contains_key(nanocode_http::header::CONTENT_LENGTH),
+            "stale compressed content-length must be stripped"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out_body).expect("gateway body must be plain JSON");
+        assert_eq!(parsed["model"], "claude-sonnet-4-6");
+
+        // Verify the Ed25519 signature validates against the plain decompressed JSON body.
+        use sha2::Digest as _;
+        let ts: u64 = out_headers
+            .get(kata_gateway_contract::HEADER_NODE_TIMESTAMP)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(
+            out_headers
+                .get(kata_gateway_contract::HEADER_NODE_SIG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let body_sha = hex::encode(sha2::Sha256::digest(&out_body));
+        let preimage = kata_gateway_contract::node_request_signing_bytes(
+            "POST",
+            kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
+            "slice-gz",
+            "att-gz",
+            3,
+            ts,
+            &body_sha,
+        );
+        verifying_key
+            .verify(&preimage, &kata_crypto::Signature::from_bytes(sig_bytes))
+            .expect("Ed25519 signature must match decompressed JSON body");
+    }
+
+    #[tokio::test]
+    async fn proactive_low_water_refill_latches_disabled_after_denial_and_cut_watch_flushes_eof() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refiller = Arc::new(ScriptedRefiller {
+            calls: Arc::clone(&calls),
+            outcome: super::super::GatewayRefillOutcome::Frozen {
+                reason: "scope frozen".into(),
+            },
+        });
+        let gw = super::super::GatewayAuthConfig {
+            base_url: "http://127.0.0.1:9".to_owned(),
+            slice_id: "slice-lw".to_owned(),
+            attempt_id: "att-lw".to_owned(),
+            node_incarnation: 1,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: kata_crypto::SigningKey::from_seed([22u8; 32]),
+            refill_requester: Some(refiller),
+        };
+        let make_ok = || {
+            let mut h = nanocode_http::header::HeaderMap::new();
+            h.insert(
+                nanocode_http::header::CONTENT_TYPE,
+                nanocode_http::header::HeaderValue::from_static("application/json"),
+            );
+            h.insert(
+                nanocode_http::header::HeaderName::from_static(
+                    kata_gateway_contract::HEADER_SLICE_LOW_WATER,
+                ),
+                nanocode_http::header::HeaderValue::from_static("true"),
+            );
+            layer::Response::new(
+                nanocode_http::StatusCode::OK,
+                h,
+                chunks(vec![Ok(message_response(&serde_json::json!({
+                    "input_tokens": 10,
+                    "output_tokens": 5
+                })))]),
+            )
+        };
+        let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
+            make_ok(),
+            make_ok(),
+        ])));
+        let wire = Arc::new(Wire::default());
+        let mk_req = || layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#
+                .to_vec()
+                .into(),
+        };
+        let _ = send_messages(&wire, Some(&gw), mk_req(), layer::Next::new(&sender))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(wire.is_proactive_refill_disabled());
+        // Second low-water 200 must NOT spam another refill request.
+        let _ = send_messages(&wire, Some(&gw), mk_req(), layer::Next::new(&sender))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // P2-3: ResponsesCutWatchStream flushes trailing sentinel without `\n` on EOF.
+        use nanocode_sync::StreamExt as _;
+        let cut_wire = Arc::new(Wire::default());
+        let mut watch = ResponsesCutWatchStream {
+            body: chunks(vec![Ok(
+                br#"data: {"type":"error","error":{"should_retry":false}}"#.to_vec(),
+            )]),
+            pending: Vec::new(),
+            wire: Arc::clone(&cut_wire),
+        };
+        while watch.next().await.is_some() {}
+        assert!(
+            cut_wire.take_inflight_no_retry_on_cut(),
+            "EOF flush must detect sentinel lacking trailing newline"
+        );
     }
 }

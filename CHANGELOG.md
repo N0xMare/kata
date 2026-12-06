@@ -24,8 +24,9 @@ run as separate, mutually-authenticated processes (`kata-control`, `kata-effects
 `kata-gateway` / `cloudflare/gateway/`, `kata-worker`, and thin client-only `kata`),
 with both rootless OCI (`youki`) and hardware-isolated Firecracker KVM (`microvm`)
 execution providers. Durable schemas bumped without migration (`operational.db` v52,
-`gateway.db` v2, `IDENTITY_FORMAT = 1` + `admission.db`, `NODE_SESSION_PROTOCOL_VERSION = 2`,
-`ATTEMPT_PROTOCOL_VERSION = 2`, `GATEWAY_PROTOCOL_VERSION = 2`).
+`gateway.db` v2, `admission_mirror.db` v2, `IDENTITY_FORMAT = 1` + `admission.db` v2,
+`NODE_SESSION_PROTOCOL_VERSION = 2`, `ATTEMPT_PROTOCOL_VERSION = 2`,
+`GATEWAY_PROTOCOL_VERSION = 2`).
 
 ### Added
 

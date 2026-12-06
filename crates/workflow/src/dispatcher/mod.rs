@@ -186,6 +186,13 @@ pub struct Dispatcher {
     node_fence: Arc<std::sync::OnceLock<Arc<dyn NodeFence>>>,
     /// Held for the whole of one [`Dispatcher::handle_worker_death`]: see there.
     worker_deaths: Arc<tokio::sync::Mutex<()>>,
+    /// Per-attempt single-flight gate serializing pre-settlement Model Gateway
+    /// slice close + terminal commit across `ResultReactor` (reported
+    /// `CompletedCapsule`/`Failed`) and background unreported settlement legs
+    /// so an unreported sweep cannot race ahead of an in-flight reported close
+    /// and drop the node's real outcome as `Superseded` (ADR 0003 §5).
+    attempt_settlement_locks:
+        Arc<parking_lot::Mutex<std::collections::HashMap<Ulid, Arc<tokio::sync::Mutex<()>>>>>,
     /// Optional Model Gateway slice closer wired by `kata-control` when
     /// `--gateway-url` is configured (ADR 0002, ADR 0003 §5).
     gateway_slice_settler: Option<Arc<dyn GatewaySliceSettler>>,
@@ -193,6 +200,26 @@ pub struct Dispatcher {
     /// hold `W` registry (`Some` when `kata-control serve --node-session-listen`
     /// is active; `None` for legacy/in-process unit tests).
     remote_lease_hold: Option<Arc<remote_lease::RemoteLeaseHold>>,
+}
+
+/// RAII per-attempt single-flight settlement guard returned by
+/// [`Dispatcher::lock_attempt_settlement`].
+pub(crate) struct AttemptSettlementGuard {
+    attempt_id: Ulid,
+    locks: Arc<parking_lot::Mutex<std::collections::HashMap<Ulid, Arc<tokio::sync::Mutex<()>>>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for AttemptSettlementGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut map = self.locks.lock();
+        if let Some(lock) = map.get(&self.attempt_id)
+            && Arc::strong_count(lock) == 1
+        {
+            map.remove(&self.attempt_id);
+        }
+    }
 }
 
 /// Authoritative pre-settlement result returned by
@@ -572,9 +599,40 @@ impl Dispatcher {
             dispatch_charges: Arc::default(),
             node_fence: Arc::default(),
             worker_deaths: Arc::default(),
+            attempt_settlement_locks: Arc::default(),
             gateway_slice_settler: None,
             remote_lease_hold: None,
         }
+    }
+
+    /// Acquire the per-attempt single-flight settlement gate before closing a
+    /// Model Gateway slice and committing the attempt's terminal transition.
+    /// Automatically prunes the map entry when the last holder drops.
+    pub(crate) async fn lock_attempt_settlement(&self, attempt_id: Ulid) -> AttemptSettlementGuard {
+        let lock = {
+            let mut map = self.attempt_settlement_locks.lock();
+            Arc::clone(
+                map.entry(attempt_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let guard = lock.lock_owned().await;
+        AttemptSettlementGuard {
+            attempt_id,
+            locks: Arc::clone(&self.attempt_settlement_locks),
+            guard: Some(guard),
+        }
+    }
+
+    /// Cheap read check used right after acquiring [`Self::lock_attempt_settlement`]
+    /// so an unreported settlement leg yields cleanly to an in-flight reported
+    /// completion/failure that won the gate first.
+    pub(crate) fn attempt_is_terminal(&self, attempt_id: Ulid) -> KataResult<bool> {
+        Ok(self
+            .execution_lifecycle()
+            .db()
+            .recovered_attempt(attempt_id)?
+            .is_some_and(|r| r.is_terminal()))
     }
 
     /// Attach an authoritative Model Gateway slice closer invoked **before**

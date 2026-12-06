@@ -317,19 +317,15 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
             }
             let handle = self.current.lock().clone();
             if let Some(h) = handle {
-                let rpc = match tokio::time::timeout_at(
+                let Ok(rpc) = tokio::time::timeout_at(
                     deadline,
                     h.request_slice_refill(slice_id.to_owned(), attempt_id.to_owned(), None, None),
                 )
                 .await
-                {
-                    Ok(res) => res,
-                    Err(_) => {
-                        return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
-                            reason: "timed out awaiting SliceRefillResult from kata-control"
-                                .to_owned(),
-                        };
-                    }
+                else {
+                    return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                        reason: "timed out awaiting SliceRefillResult from kata-control".to_owned(),
+                    };
                 };
                 match rpc {
                     Ok(kata_node_session::SliceRefillOutcome::Granted {
@@ -537,13 +533,13 @@ impl ResumableNodeTransport {
                                                         return ReconnectOutcome::Shutdown;
                                                     }
                                                 }
-                                                res = dispatch_tx.reserve() => match res {
-                                                    Ok(permit) => break permit,
-                                                    Err(_) => {
-                                                        queued_attempts.lock().remove(&attempt_id);
-                                                        let _ = active_client.shutdown().await;
-                                                        return ReconnectOutcome::Shutdown;
+                                                res = dispatch_tx.reserve() => {
+                                                    if let Ok(permit) = res {
+                                                        break permit;
                                                     }
+                                                    queued_attempts.lock().remove(&attempt_id);
+                                                    let _ = active_client.shutdown().await;
+                                                    return ReconnectOutcome::Shutdown;
                                                 }
                                             }
                                         };
@@ -572,12 +568,12 @@ impl ResumableNodeTransport {
                                                         return ReconnectOutcome::Shutdown;
                                                     }
                                                 }
-                                                res = control_tx.reserve() => match res {
-                                                    Ok(permit) => break permit,
-                                                    Err(_) => {
-                                                        let _ = active_client.shutdown().await;
-                                                        return ReconnectOutcome::Shutdown;
+                                                res = control_tx.reserve() => {
+                                                    if let Ok(permit) = res {
+                                                        break permit;
                                                     }
+                                                    let _ = active_client.shutdown().await;
+                                                    return ReconnectOutcome::Shutdown;
                                                 }
                                             }
                                         };

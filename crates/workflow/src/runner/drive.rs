@@ -222,6 +222,8 @@ impl WorkflowRunner {
         // runs. The drive loop's own folds below stay `fold_to_head` (no
         // re-rehydration).
         let mut applied: i64 = 0;
+        self.drain_buffered_worker_inputs_before_boot_fold_async()
+            .await?;
         self.boot_pure_fold(&mut applied, &mut outputs)?;
         // A capsule claim the previous main committed and never dispatched. The boot
         // fold has marked its stage in flight and nothing presents its occurrence
@@ -794,6 +796,57 @@ impl WorkflowRunner {
     /// (`worker_failure_superseded`) by the offer and marked accepted; only an input whose
     /// attempt that leg could neither adjudicate nor settle is still `Ready`, and is
     /// adjudicated here.
+    /// Async counterpart to [`Self::drain_buffered_worker_inputs_before_boot_fold`]
+    /// invoked on every async boot/resume entry point (`run_replay` and
+    /// `resume_via_replay_async`) so any retained worker failure belonging to a
+    /// Model Gateway slice closes its slice pre-settlement before adjudication
+    /// (ADR 0003 §5).
+    pub(super) async fn drain_buffered_worker_inputs_before_boot_fold_async(
+        &self,
+    ) -> KataResult<()> {
+        const BUFFERED_INPUT_BOOT_BUDGET: Duration = Duration::from_secs(30);
+        let deadline = Instant::now() + BUFFERED_INPUT_BOOT_BUDGET;
+        let face = self.dispatcher.execution_lifecycle();
+        let inputs = face
+            .db()
+            .buffered_worker_failures(self.execution_id, deadline)?;
+        for input in inputs {
+            if Instant::now() >= deadline {
+                return Err(KataError::Validation(
+                    "buffered worker failure startup drain deadline elapsed".into(),
+                ));
+            }
+            match face.db().buffer_worker_failure(&input)? {
+                kata_core::operational::WorkerFailureOffer::AlreadyAccepted
+                | kata_core::operational::WorkerFailureOffer::Superseded => continue,
+                kata_core::operational::WorkerFailureOffer::Ready => {}
+            }
+            let _settlement_guard = self
+                .dispatcher
+                .lock_attempt_settlement(input.attempt_id)
+                .await;
+            let gateway_outcome = if self
+                .dispatcher
+                .has_gateway_slice_for_attempt(input.attempt_id)
+            {
+                Some(
+                    self.dispatcher
+                        .close_gateway_slice_before_settlement(
+                            input.attempt_id,
+                            true,
+                            "retained_worker_failure",
+                        )
+                        .await,
+                )
+            } else {
+                None
+            };
+            self.dispatcher
+                .adjudicate_worker_failure_with_gateway_outcome(&input, gateway_outcome.as_ref())?;
+        }
+        Ok(())
+    }
+
     fn drain_buffered_worker_inputs_before_boot_fold(&self) -> KataResult<()> {
         const BUFFERED_INPUT_BOOT_BUDGET: Duration = Duration::from_secs(30);
         let deadline = Instant::now() + BUFFERED_INPUT_BOOT_BUDGET;
@@ -811,6 +864,16 @@ impl WorkflowRunner {
                 kata_core::operational::WorkerFailureOffer::AlreadyAccepted
                 | kata_core::operational::WorkerFailureOffer::Superseded => continue,
                 kata_core::operational::WorkerFailureOffer::Ready => {}
+            }
+            if self
+                .dispatcher
+                .has_gateway_slice_for_attempt(input.attempt_id)
+            {
+                return Err(KataError::Validation(format!(
+                    "gateway-backed buffered worker failure for attempt {} requires async \
+                     pre-settlement slice close (`resume_via_replay_async`)",
+                    input.attempt_id
+                )));
             }
             // A buffered failure needs no rehydrated dispatch authority: the
             // adjudication records the worker's terminal on the chain off the durable

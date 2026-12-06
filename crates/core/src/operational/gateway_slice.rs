@@ -167,6 +167,10 @@ pub enum RefillEscrowOutcome {
     Granted {
         added_tokens: u64,
         added_cost_micros: u64,
+        /// Cumulative target `grant_tokens` for idempotent gateway refill retries.
+        new_grant_tokens: Option<u64>,
+        /// Cumulative target `grant_cost_micros` for idempotent gateway refill retries.
+        new_grant_cost_micros: Option<u64>,
     },
     /// Undebited remainder is 0, but at least one sibling slice still holds escrowed budget.
     WaitForSibling { scope_id: String },
@@ -272,6 +276,7 @@ const SLICE_SELECT_COLS: &str = "slice_id, execution_id, attempt_id, node_id, no
     deadline_unix_ms, created_at_ms, closed_at_ms";
 
 type PendingSliceRow = (Vec<u8>, Option<i64>, Option<i64>, String);
+type MismatchedGenSliceRow = (String, Vec<u8>, i64);
 type RefillScopeRow = (
     String,
     Option<i64>,
@@ -282,6 +287,96 @@ type RefillScopeRow = (
     i64,
     Option<String>,
 );
+
+fn attempt_is_terminal_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    attempt_bytes: &[u8],
+) -> KataResult<bool> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT p.state
+               FROM attempts a
+               JOIN attempt_projection p
+                 ON p.execution_id = a.execution_id
+                AND p.stage_id = a.stage_id
+                AND p.attempt_ordinal = a.attempt_ordinal
+              WHERE a.attempt_id = ?1",
+            [attempt_bytes],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| KataError::Storage(format!("check attempt terminal state: {err}")))?;
+    Ok(state
+        .as_deref()
+        .is_some_and(|s| super::ATTEMPT_TERMINAL_STATES.contains(&s)))
+}
+
+fn reconcile_gateway_generation_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    observed_generation: u64,
+    now: i64,
+) -> KataResult<usize> {
+    if observed_generation == 0 {
+        return Ok(0);
+    }
+    let obs_i64 = i64::try_from(observed_generation).unwrap_or(i64::MAX);
+    let mut stmt = tx
+        .prepare(
+            "SELECT slice_id, execution_id, gateway_generation
+               FROM gateway_slices
+              WHERE status IN ('open', 'revoking', 'unclosed')
+                AND gateway_generation > 0
+                AND gateway_generation <> ?1",
+        )
+        .map_err(|err| {
+            KataError::Storage(format!("prepare reconcile_gateway_generation query: {err}"))
+        })?;
+    let rows: Vec<MismatchedGenSliceRow> = stmt
+        .query_map([obs_i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|err| {
+            KataError::Storage(format!("query mismatched gateway_generation slices: {err}"))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            KataError::Storage(format!(
+                "decode mismatched gateway_generation slices: {err}"
+            ))
+        })?;
+    drop(stmt);
+
+    for (slice_id, exec_bytes, old_gen) in &rows {
+        let reason =
+            format!("gateway_generation_changed:{old_gen}->{observed_generation}:{slice_id}");
+        tx.execute(
+            "UPDATE gateway_slices
+                SET status = 'lost',
+                    has_unknown_usage = 1,
+                    closed_at_ms = COALESCE(closed_at_ms, ?1)
+              WHERE slice_id = ?2
+                AND status IN ('open', 'revoking', 'unclosed')",
+            params![now, slice_id],
+        )
+        .map_err(|err| {
+            KataError::Storage(format!(
+                "mark generation-mismatched slice {slice_id} lost: {err}"
+            ))
+        })?;
+        tx.execute(
+            "UPDATE gateway_budget_scopes
+                SET frozen_reason = COALESCE(frozen_reason, ?1),
+                    frozen_at_ms = COALESCE(frozen_at_ms, ?2)
+              WHERE execution_id = ?3
+                AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+            params![reason, now, exec_bytes.as_slice(), slice_id],
+        )
+        .map_err(|err| {
+            KataError::Storage(format!(
+                "freeze scopes for generation-mismatched slice {slice_id}: {err}"
+            ))
+        })?;
+    }
+    Ok(rows.len())
+}
 
 impl OperationalDb {
     /// Look up the durable gateway slice associated with `attempt_id`, if any.
@@ -411,6 +506,38 @@ impl OperationalDb {
         })
     }
 
+    /// Whether any `open`, `revoking`, or `unclosed` slice is bound to a
+    /// committed `gateway_generation > 0` (used to decide whether a live
+    /// `gateway_generation` probe can trigger `reconcile_gateway_generation`).
+    pub fn has_unsettled_gateway_slices(&self) -> KataResult<bool> {
+        self.with_read(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1
+                       FROM gateway_slices
+                      WHERE status IN ('open', 'revoking', 'unclosed')
+                        AND gateway_generation > 0
+                      LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("query has_unsettled_gateway_slices: {err}"))
+                })?;
+            Ok(exists.is_some())
+        })
+    }
+
+    /// Reconcile every unsettled slice (`open`, `revoking`, `unclosed`) whose
+    /// recorded `gateway_generation > 0` differs from `observed_generation`
+    /// (`SliceBudget.tla::GwLoseData`): marks each stale slice `lost` with
+    /// `has_unknown_usage = 1` and permanently freezes all enclosing scopes.
+    pub fn reconcile_gateway_generation(&self, observed_generation: u64) -> KataResult<usize> {
+        let now = now_unix_ms();
+        self.in_writer_txn(|tx| reconcile_gateway_generation_in_tx(tx, observed_generation, now))
+    }
+
     /// Atomically register enclosing bounded scopes, verify none are frozen or
     /// exhausted, debit an initial escrow chunk, and insert a `pending_grant`
     /// row into `gateway_slices`.
@@ -422,6 +549,12 @@ impl OperationalDb {
             .map_err(|_| KataError::Validation("node_incarnation exceeds i64 range".to_owned()))?;
 
         self.in_writer_txn(|tx| {
+            if attempt_is_terminal_in_tx(tx, att_bytes.as_slice())? {
+                return Err(KataError::Validation(format!(
+                    "cannot escrow gateway slice {}: attempt {} is already terminal",
+                    req.slice_id, req.attempt_id
+                )));
+            }
             // Upsert every enclosing scope declaration first.
             for scope in &req.scopes {
                 let tok_lim = scope
@@ -640,23 +773,71 @@ impl OperationalDb {
 
     /// Record that `POST /control/v1/slices` succeeded on `gateway_generation`,
     /// moving the slice from `pending_grant` -> `open`.
+    ///
+    /// Atomically reconciles any prior unsettled slices from an older
+    /// `gateway_generation` (marking them `lost` and freezing their scopes)
+    /// and returns `Ok(false)` if `slice_id` is no longer `pending_grant`, its
+    /// attempt already committed terminal, or any enclosing scope became frozen.
     pub fn confirm_gateway_slice_open(
         &self,
         slice_id: &str,
         gateway_generation: u64,
-    ) -> KataResult<()> {
+    ) -> KataResult<bool> {
+        let now = now_unix_ms();
         let gen_i64 = i64::try_from(gateway_generation).unwrap_or(i64::MAX);
         self.in_writer_txn(|tx| {
-            tx.execute(
-                "UPDATE gateway_slices
-                    SET status = 'open', gateway_generation = ?1
-                  WHERE slice_id = ?2 AND status = 'pending_grant'",
-                params![gen_i64, slice_id],
-            )
-            .map_err(|err| {
-                KataError::Storage(format!("confirm_gateway_slice_open {slice_id}: {err}"))
-            })?;
-            Ok(())
+            reconcile_gateway_generation_in_tx(tx, gateway_generation, now)?;
+            let att_bytes: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT attempt_id
+                       FROM gateway_slices
+                      WHERE slice_id = ?1 AND status = 'pending_grant'",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "lookup pending slice {slice_id} for confirm_gateway_slice_open: {err}"
+                    ))
+                })?;
+            let Some(att_bytes) = att_bytes else {
+                return Ok(false);
+            };
+            if attempt_is_terminal_in_tx(tx, &att_bytes)? {
+                return Ok(false);
+            }
+            let scope_frozen: Option<i64> = tx
+                .query_row(
+                    "SELECT 1
+                       FROM gateway_budget_scopes s
+                       JOIN gateway_slice_scopes j
+                         ON j.execution_id = s.execution_id AND j.scope_id = s.scope_id
+                      WHERE j.slice_id = ?1 AND s.frozen_reason IS NOT NULL
+                      LIMIT 1",
+                    [slice_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "check scope freeze on confirm_gateway_slice_open {slice_id}: {err}"
+                    ))
+                })?;
+            if scope_frozen.is_some() {
+                return Ok(false);
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE gateway_slices
+                        SET status = 'open', gateway_generation = ?1
+                      WHERE slice_id = ?2 AND status = 'pending_grant'",
+                    params![gen_i64, slice_id],
+                )
+                .map_err(|err| {
+                    KataError::Storage(format!("confirm_gateway_slice_open {slice_id}: {err}"))
+                })?;
+            Ok(updated == 1)
         })
     }
 
@@ -960,6 +1141,13 @@ impl OperationalDb {
                 })?;
             }
 
+            let new_grant_tokens = slice
+                .grant_tokens
+                .map(|g| g.saturating_add(added_tokens));
+            let new_grant_cost_micros = slice
+                .grant_cost_micros
+                .map(|g| g.saturating_add(added_cost_micros));
+
             tx.execute(
                 "UPDATE gateway_slices
                     SET grant_tokens = CASE WHEN grant_tokens IS NOT NULL THEN grant_tokens + ?1 ELSE grant_tokens END,
@@ -975,7 +1163,63 @@ impl OperationalDb {
             Ok(RefillEscrowOutcome::Granted {
                 added_tokens,
                 added_cost_micros,
+                new_grant_tokens,
+                new_grant_cost_micros,
             })
+        })
+    }
+
+    /// Reverse a locally escrowed refill chunk when the Model Gateway
+    /// definitively refused the refill before committing (`InvalidRequest` or
+    /// `InvalidSignature`). Returns `true` if escrow was returned to enclosing scopes.
+    pub fn rollback_gateway_slice_refill(
+        &self,
+        slice_id: &str,
+        added_tokens: u64,
+        added_cost_micros: u64,
+    ) -> KataResult<bool> {
+        let sub_tok = i64::try_from(added_tokens).unwrap_or(i64::MAX);
+        let sub_cost = i64::try_from(added_cost_micros).unwrap_or(i64::MAX);
+        self.in_writer_txn(|tx| {
+            let row: Option<(Vec<u8>, String)> = tx
+                .query_row(
+                    "SELECT execution_id, status FROM gateway_slices WHERE slice_id = ?1",
+                    [slice_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|err| {
+                    KataError::Storage(format!("lookup slice {slice_id} for refill rollback: {err}"))
+                })?;
+            let Some((exec_bytes, status)) = row else {
+                return Ok(false);
+            };
+            if status != "open" {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE gateway_budget_scopes
+                    SET tokens_escrowed = MAX(0, tokens_escrowed - CASE WHEN token_limit IS NOT NULL THEN ?1 ELSE 0 END),
+                        cost_escrowed_micros = MAX(0, cost_escrowed_micros - CASE WHEN cost_limit_micros IS NOT NULL THEN ?2 ELSE 0 END)
+                  WHERE execution_id = ?3
+                    AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?4)",
+                params![sub_tok, sub_cost, exec_bytes.as_slice(), slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("rollback refill scope escrow {slice_id}: {err}"))
+            })?;
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET grant_tokens = CASE WHEN grant_tokens IS NOT NULL THEN MAX(0, grant_tokens - ?1) ELSE grant_tokens END,
+                        grant_cost_micros = CASE WHEN grant_cost_micros IS NOT NULL THEN MAX(0, grant_cost_micros - ?2) ELSE grant_cost_micros END,
+                        refill_count = MAX(0, refill_count - 1)
+                  WHERE slice_id = ?3",
+                params![sub_tok, sub_cost, slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!("rollback gateway_slices grant {slice_id}: {err}"))
+            })?;
+            Ok(added_tokens > 0 || added_cost_micros > 0)
         })
     }
 
@@ -1070,7 +1314,10 @@ impl OperationalDb {
                     slice.attempt_id
                 )));
             }
-            if slice.status == GatewaySliceStatus::Closed {
+            if matches!(
+                slice.status,
+                GatewaySliceStatus::Closed | GatewaySliceStatus::Lost
+            ) {
                 return Ok(GatewaySliceCloseCommit {
                     mark_summary,
                     was_late_unclosed_close: false,
@@ -1079,7 +1326,9 @@ impl OperationalDb {
             }
 
             let was_late_unclosed_close = slice.status == GatewaySliceStatus::Unclosed;
-            let effective_unknown = has_unknown_usage || mark_summary.any_unknown;
+            let effective_unknown = has_unknown_usage
+                || mark_summary.any_unknown
+                || (slice.has_unknown_usage && !was_late_unclosed_close);
             let exec_bytes = slice.execution_id.to_bytes();
             let release_tok = i64::try_from(slice.grant_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
             let release_cost =
@@ -1088,8 +1337,20 @@ impl OperationalDb {
             let spent_cost = i64::try_from(total_cost_micros_used).unwrap_or(i64::MAX);
             let gen_i64 = i64::try_from(gateway_generation).unwrap_or(i64::MAX);
 
-            // Reconcile enclosing scopes: release escrowed grant, record spent,
-            // and freeze on unknown usage.
+            // Reconcile enclosing scopes (`SliceBudget.tla` L295): on clean close,
+            // release the full escrowed grant and record spent (returning unspent
+            // headroom). On unknown usage, NEVER return unspent escrow — release at
+            // most `min(grant, spent)` so `spent + escrowed` never decreases.
+            let release_tok_eff = if effective_unknown {
+                release_tok.min(spent_tok)
+            } else {
+                release_tok
+            };
+            let release_cost_eff = if effective_unknown {
+                release_cost.min(spent_cost)
+            } else {
+                release_cost
+            };
             tx.execute(
                 "UPDATE gateway_budget_scopes
                     SET tokens_escrowed = MAX(0, tokens_escrowed - CASE WHEN token_limit IS NOT NULL THEN ?1 ELSE 0 END),
@@ -1099,9 +1360,9 @@ impl OperationalDb {
                   WHERE execution_id = ?5
                     AND scope_id IN (SELECT scope_id FROM gateway_slice_scopes WHERE slice_id = ?6)",
                 params![
-                    release_tok,
+                    release_tok_eff,
                     spent_tok,
-                    release_cost,
+                    release_cost_eff,
                     spent_cost,
                     exec_bytes.as_slice(),
                     slice_id
@@ -1157,7 +1418,8 @@ impl OperationalDb {
             // Exact `SliceBudget.tla::FrozenView` parity: if a slice that went
             // `unclosed` past `G` later delivers a clean `SliceClosed` with NO
             // unknown marks, clear `frozen_reason` on any enclosing scope that
-            // has no remaining `unclosed`/`lost`/unknown-usage slice.
+            // has no remaining `unclosed`/`lost`/unknown-usage slice AND no
+            // adopted `Unknown` gateway mark.
             if was_late_unclosed_close && !effective_unknown {
                 tx.execute(
                     "UPDATE gateway_budget_scopes
@@ -1172,6 +1434,15 @@ impl OperationalDb {
                              WHERE j.execution_id = gateway_budget_scopes.execution_id
                                AND j.scope_id = gateway_budget_scopes.scope_id
                                AND (gs.status IN ('unclosed', 'lost') OR gs.has_unknown_usage <> 0)
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM adopted_gateway_marks am
+                              JOIN gateway_slices gs2 ON gs2.slice_id = am.slice_id
+                              JOIN gateway_slice_scopes j2 ON j2.slice_id = gs2.slice_id
+                             WHERE j2.execution_id = gateway_budget_scopes.execution_id
+                               AND j2.scope_id = gateway_budget_scopes.scope_id
+                               AND am.terminal_kind = 'unknown'
                         )",
                     params![exec_bytes.as_slice(), slice_id],
                 )
@@ -1301,6 +1572,17 @@ impl OperationalDb {
             let Some(exec_bytes) = exec_bytes else {
                 return Ok(());
             };
+            tx.execute(
+                "UPDATE gateway_slices
+                    SET has_unknown_usage = 1
+                  WHERE slice_id = ?1",
+                [slice_id],
+            )
+            .map_err(|err| {
+                KataError::Storage(format!(
+                    "mark has_unknown_usage on slice {slice_id}: {err}"
+                ))
+            })?;
             tx.execute(
                 "UPDATE gateway_budget_scopes
                     SET frozen_reason = COALESCE(frozen_reason, ?1),

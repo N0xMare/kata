@@ -590,7 +590,7 @@ test("default Worker fetch routes through GatewayDO.fetch stub RPC cleanly", asy
   assert.equal(grantResp.status, 200);
   const granted = (await grantResp.json()) as { slice_id: string; gateway_generation: number };
   assert.equal(granted.slice_id, "sl-do-rpc");
-  assert.equal(granted.gateway_generation, 1);
+  assert.ok(granted.gateway_generation >= 1);
 
   const revokeResp = await workerDefault.fetch(
     new Request("https://kata-gateway.workers.dev/control/v1/slices/sl-do-rpc/revoke", {
@@ -1009,5 +1009,244 @@ test("Cloudflare parity: SliceGrantExhausted, model_rates cost pricing, admissio
     kind: "unknown",
     reason: "slice_revoked_cut",
     delivered: true,
+  });
+});
+
+test("Cloudflare L3 hardening: DO eviction preserves open mark & generation, alarm scheduled on open, deadline/0-byte-chunk/usage invariants", async () => {
+  const clockMs = 1_700_000_000_000;
+  const { adapter } = makeNodeSqliteAdapter();
+  let scheduledAlarm: number | null = null;
+  const alarmTarget = {
+    setAlarm: async (scheduledTime: number) => {
+      scheduledAlarm = scheduledTime;
+    },
+  };
+  const engine1 = new GatewayDOEngine(adapter, alarmTarget, 90_000, clockMs);
+  const gen1 = engine1.gatewayGeneration;
+  assert.ok(gen1 >= 1);
+
+  const node = await generateEd25519NodeKeypair();
+  engine1.grantSlice(
+    {
+      slice_id: "sl-evict",
+      attempt_id: "att-evict",
+      lease_epoch: 1,
+      node_id: "node-evict",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "anthropic_messages",
+      login_mode: "api_key",
+      allowed_models: ["claude-sonnet-4"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    clockMs,
+  );
+  const openRes = await engine1.admitAndOpenMark({
+    slice_id: "sl-evict",
+    attempt_id: "att-evict",
+    node_public_key_hex: node.publicKeyHex,
+    node_incarnation: 1,
+    protocol: "anthropic_messages",
+    login_mode: "api_key",
+    model: "claude-sonnet-4",
+    now_unix_ms: clockMs,
+  });
+  assert.equal(scheduledAlarm, clockMs + 90_000, "admitAndOpenMark must arm DO orphan alarm");
+
+  // Simulate DO eviction / hibernation wake over the SAME persisted SQLite storage.
+  const engine2 = new GatewayDOEngine(adapter, alarmTarget, 90_000, clockMs + 1_000);
+  assert.equal(
+    engine2.gatewayGeneration,
+    gen1,
+    "DO eviction wake over intact storage must preserve gateway_generation",
+  );
+  assert.equal(
+    engine2.listMarks("sl-evict")[0].terminal.kind,
+    "open",
+    "DO eviction wake must NOT clobber live in-flight open marks before alarm()",
+  );
+  engine2.closeMark(
+    openRes.mark.gateway_generation,
+    openRes.mark.mark_seq,
+    {
+      kind: "completed",
+      usage: { input_tokens: 25, output_tokens: 10, cost_micros: null },
+      delivered: true,
+    },
+    clockMs + 1_500,
+  );
+  assert.equal(engine2.listMarks("sl-evict")[0].terminal.kind, "completed");
+
+  // Idempotent refill with target_grant_tokens does not double-add.
+  engine2.refillSlice("sl-evict", {
+    add_tokens: 500,
+    add_cost_micros: 0,
+    target_grant_tokens: 1_500,
+  });
+  engine2.refillSlice("sl-evict", {
+    add_tokens: 500,
+    add_cost_micros: 0,
+    target_grant_tokens: 1_500,
+  });
+  const revEvict = engine2.revokeSlice("sl-evict", "done", clockMs + 2_000);
+  assert.equal(revEvict.unspent_tokens_returned, 1_465);
+
+  // Worker-level P0-6, P1-7, P2-5 tests: 0-byte chunk loop, usage.iterations[], missing usage, non-object JSON, and deadline abort.
+  const { adapter: workerAdapter } = makeNodeSqliteAdapter();
+  const realNow = Date.now();
+  const wEngine = new GatewayDOEngine(workerAdapter, null, 90_000, realNow);
+  const env: GatewayWorkerEnv = {
+    KATA_GATEWAY_CONTROL_TOKEN: "cf-l3-token",
+    ANTHROPIC_API_KEY: "cf-l3-key",
+    OPENAI_API_KEY: "cf-l3-oai",
+  };
+  let workerMode: "zero_byte_sse" | "iterations_json" | "no_usage_json" | "non_object_json" | "slow_fetch" =
+    "zero_byte_sse";
+  const waitUntilPromises: Promise<unknown>[] = [];
+  const execCtx = { waitUntil: (p: Promise<unknown>) => { waitUntilPromises.push(p); } };
+  const handler = createGatewayFetchHandler(
+    wEngine,
+    env,
+    async (_input, init) => {
+      if (workerMode === "zero_byte_sse") {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new Uint8Array(0));
+            c.enqueue(enc.encode('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":12}}}\n\n'));
+            c.enqueue(new Uint8Array(0));
+            c.enqueue(enc.encode('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":8}}\n\n'));
+            c.enqueue(enc.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+            c.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (workerMode === "iterations_json") {
+        return Response.json({
+          id: "msg_iter",
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            iterations: [
+              { input_tokens: 30, output_tokens: 5 },
+              { input_tokens: 10, output_tokens: 2 },
+            ],
+          },
+        });
+      }
+      if (workerMode === "no_usage_json") {
+        return Response.json({ id: "msg_empty", content: [] });
+      }
+      if (workerMode === "non_object_json") {
+        return new Response("[1,2,3]", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return await new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        sig?.addEventListener("abort", () => reject(new Error("aborted_by_deadline")));
+      });
+    },
+    () => Date.now(),
+    execCtx,
+  );
+
+  const grantFor = (sliceId: string, deadlineMs: number) =>
+    wEngine.grantSlice(
+      {
+        slice_id: sliceId,
+        attempt_id: `att-${sliceId}`,
+        lease_epoch: 1,
+        node_id: "node-l3",
+        node_public_key_hex: node.publicKeyHex,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: "anthropic_messages",
+        login_mode: "api_key",
+        allowed_models: ["claude-sonnet-4"],
+        deadline_unix_ms: deadlineMs,
+        scopes: [],
+        grant_tokens: 1_000,
+        grant_cost_micros: null,
+      },
+      Date.now(),
+    );
+
+  const postAnth = async (sliceId: string) =>
+    handler(
+      await signProxyRequest({
+        url: "https://kata-gateway.workers.dev",
+        path: "/v1/messages",
+        sliceId,
+        attemptId: `att-${sliceId}`,
+        nodeIncarnation: 1,
+        nowMs: Date.now(),
+        nodePublicKeyHex: node.publicKeyHex,
+        nodePrivateKey: node.privateKey,
+        body: { model: "claude-sonnet-4", stream: false },
+      }),
+      execCtx,
+    );
+
+  // Zero-byte chunks in SSE stream must not stall or prematurely end pull().
+  grantFor("sl-0byte", Date.now() + 60_000);
+  workerMode = "zero_byte_sse";
+  const r0 = await postAnth("sl-0byte");
+  assert.equal(r0.status, 200);
+  const text0 = await r0.text();
+  await Promise.all(waitUntilPromises);
+  assert.ok(text0.includes("message_stop"));
+  assert.deepEqual(wEngine.listMarks("sl-0byte")[0].terminal, {
+    kind: "completed",
+    usage: { input_tokens: 12, output_tokens: 8, cache_read_tokens: 0, cache_creation_tokens: 0, cost_micros: null },
+    delivered: true,
+  });
+
+  // `usage.iterations[]` summing.
+  grantFor("sl-iter", Date.now() + 60_000);
+  workerMode = "iterations_json";
+  assert.equal((await postAnth("sl-iter")).status, 200);
+  assert.deepEqual(wEngine.listMarks("sl-iter")[0].terminal, {
+    kind: "completed",
+    usage: { input_tokens: 40, output_tokens: 7, cache_read_tokens: 0, cache_creation_tokens: 0, cost_micros: null },
+    delivered: true,
+  });
+
+  // Missing usage on HTTP 200 -> Unknown{upstream_usage_missing, delivered: true}.
+  grantFor("sl-nousage", Date.now() + 60_000);
+  workerMode = "no_usage_json";
+  assert.equal((await postAnth("sl-nousage")).status, 200);
+  assert.deepEqual(wEngine.listMarks("sl-nousage")[0].terminal, {
+    kind: "unknown",
+    reason: "upstream_usage_missing",
+    delivered: true,
+  });
+
+  // Non-object JSON array -> 502 + Unknown{upstream_json_non_object, delivered: false}.
+  grantFor("sl-nonobj", Date.now() + 60_000);
+  workerMode = "non_object_json";
+  assert.equal((await postAnth("sl-nonobj")).status, 502);
+  assert.deepEqual(wEngine.listMarks("sl-nonobj")[0].terminal, {
+    kind: "unknown",
+    reason: "upstream_json_non_object",
+    delivered: false,
+  });
+
+  // P1-7: Short deadline aborts hung upstream fetch promptly with 403 deadline_passed.
+  grantFor("sl-deadline", Date.now() + 150);
+  workerMode = "slow_fetch";
+  const rSlow = await postAnth("sl-deadline");
+  assert.equal(rSlow.status, 403);
+  assert.deepEqual(wEngine.listMarks("sl-deadline")[0].terminal, {
+    kind: "unknown",
+    reason: "deadline_passed",
+    delivered: false,
   });
 });

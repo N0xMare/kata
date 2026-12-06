@@ -233,21 +233,28 @@ impl Dispatcher {
         cause: &str,
         on_worker: Option<&str>,
     ) -> KataResult<bool> {
-        let gateway_outcome = self
-            .close_gateway_slice_before_settlement(attempt_id, false, cause)
-            .await;
-        let Some(settled) = self.settle_capsule_attempt_with_gateway(
-            attempt_id,
-            cause,
-            on_worker,
-            SettlementVerdict::ProvenAmbiguous,
-            SettlementReport::Unreported,
-            SettlementPremise::Live,
-            SettledAs::FailedUnlessStopped,
-            Some(&gateway_outcome),
-        )?
-        else {
-            return Ok(false);
+        let settled = {
+            let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+            if self.attempt_is_terminal(attempt_id)? {
+                return Ok(false);
+            }
+            let gateway_outcome = self
+                .close_gateway_slice_before_settlement(attempt_id, false, cause)
+                .await;
+            let Some(settled) = self.settle_capsule_attempt_with_gateway(
+                attempt_id,
+                cause,
+                on_worker,
+                SettlementVerdict::ProvenAmbiguous,
+                SettlementReport::Unreported,
+                SettlementPremise::Live,
+                SettledAs::FailedUnlessStopped,
+                Some(&gateway_outcome),
+            )?
+            else {
+                return Ok(false);
+            };
+            settled
         };
         self.stop_settled_capsule_attempt(attempt_id, cause, &settled)
             .await;
@@ -268,21 +275,28 @@ impl Dispatcher {
         cause: &str,
         overdue: kata_core::operational::StartOverdue<'_>,
     ) -> KataResult<bool> {
-        let gateway_outcome = self
-            .close_gateway_slice_before_settlement(attempt_id, false, cause)
-            .await;
-        let Some(settled) = self.settle_capsule_attempt_with_gateway(
-            attempt_id,
-            cause,
-            Some(overdue.worker),
-            SettlementVerdict::ProvenAmbiguous,
-            SettlementReport::Unreported,
-            SettlementPremise::StartOverdue(overdue),
-            SettledAs::FailedUnlessStopped,
-            Some(&gateway_outcome),
-        )?
-        else {
-            return Ok(false);
+        let settled = {
+            let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+            if self.attempt_is_terminal(attempt_id)? {
+                return Ok(false);
+            }
+            let gateway_outcome = self
+                .close_gateway_slice_before_settlement(attempt_id, false, cause)
+                .await;
+            let Some(settled) = self.settle_capsule_attempt_with_gateway(
+                attempt_id,
+                cause,
+                Some(overdue.worker),
+                SettlementVerdict::ProvenAmbiguous,
+                SettlementReport::Unreported,
+                SettlementPremise::StartOverdue(overdue),
+                SettledAs::FailedUnlessStopped,
+                Some(&gateway_outcome),
+            )?
+            else {
+                return Ok(false);
+            };
+            settled
         };
         self.stop_settled_capsule_attempt(attempt_id, cause, &settled)
             .await;
@@ -1626,6 +1640,10 @@ impl Dispatcher {
         worker_id: &str,
         error: &KataError,
     ) {
+        let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+        if self.attempt_is_terminal(attempt_id).unwrap_or(false) {
+            return;
+        }
         let cause = format!("the dispatch frame was not delivered to worker {worker_id}: {error}");
         let gateway_outcome = self
             .close_gateway_slice_before_settlement(attempt_id, false, &cause)
@@ -1719,6 +1737,10 @@ impl Dispatcher {
         error: &KataError,
         premise: SettlementPremise<'_>,
     ) -> bool {
+        let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+        if self.attempt_is_terminal(attempt_id).unwrap_or(false) {
+            return false;
+        }
         let cause = format!(
             "the dispatch frame was not confirmed delivered to worker {worker_id}: {error}"
         );

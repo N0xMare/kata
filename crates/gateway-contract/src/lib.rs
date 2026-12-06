@@ -318,10 +318,16 @@ pub struct SliceGrantResponse {
 /// Control-plane refill adding escrowed grant to an open slice (`POST /control/v1/slices/{id}/refill`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SliceRefillRequest {
-    /// Additional tokens escrowed.
+    /// Additional tokens escrowed (used when `target_grant_tokens` is `None`).
     pub add_tokens: u64,
-    /// Additional micro-USD escrowed.
+    /// Additional micro-USD escrowed (used when `target_grant_cost_micros` is `None`).
     pub add_cost_micros: u64,
+    /// Optional idempotent target cumulative token grant (`MAX(grant_tokens, target)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_grant_tokens: Option<u64>,
+    /// Optional idempotent target cumulative micro-USD grant (`MAX(grant_cost_micros, target)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_grant_cost_micros: Option<u64>,
 }
 
 /// Measured wire usage extracted from upstream provider responses (never harness-claimed).

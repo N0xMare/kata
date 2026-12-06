@@ -154,15 +154,21 @@ impl ResultReactor {
         if !self.lease_managed_disconnect {
             self.heartbeat.record_heartbeat(&self.worker_id);
         }
+        let mut pending_closes: Vec<JoinHandle<()>> = Vec::new();
         loop {
             match self.transport.recv().await {
                 Ok(msg) => {
-                    if let Err(e) = self.handle_message_with_spawn(msg, true) {
-                        warn!(
-                            worker_id = %self.worker_id,
-                            error = %e,
-                            "reactor: handle_message error (continuing)"
-                        );
+                    pending_closes.retain(|handle| !handle.is_finished());
+                    match self.handle_message_with_spawn(msg, true) {
+                        Ok(Some(handle)) => pending_closes.push(handle),
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(
+                                worker_id = %self.worker_id,
+                                error = %e,
+                                "reactor: handle_message error (continuing)"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -185,6 +191,13 @@ impl ResultReactor {
                             "reactor: exited (lease-managed)"
                         );
                         return;
+                    }
+                    // Wait for any already-received reported terminals whose
+                    // pre-settlement gateway slice close is still in flight so
+                    // `handle_worker_death` does not race ahead and overwrite a
+                    // reported completion/failure with an unreported loss.
+                    for handle in pending_closes.drain(..) {
+                        let _ = handle.await;
                     }
                     info!(
                         worker_id = %self.worker_id,
@@ -218,7 +231,7 @@ impl ResultReactor {
     /// messages through the reactor without needing a real transport.
     #[cfg(feature = "test-support")]
     pub fn handle_message_for_test(&self, msg: WorkerMessage) -> KataResult<()> {
-        self.handle_message_with_spawn(msg, false)
+        self.handle_message_with_spawn(msg, false).map(|_| ())
     }
 
     /// Async test entry point that awaits pre-settlement Model Gateway slice
@@ -253,6 +266,7 @@ impl ResultReactor {
                 agent,
                 egress_refusals,
             } => {
+                let _settlement_guard = self.dispatcher.lock_attempt_settlement(attempt_id).await;
                 let gateway_outcome = if self.dispatcher.has_gateway_slice_for_attempt(attempt_id) {
                     Some(
                         self.dispatcher
@@ -305,6 +319,8 @@ impl ResultReactor {
                     .execution_lifecycle()
                     .db()
                     .buffer_worker_failure(&input)?;
+                let _settlement_guard =
+                    self.dispatcher.lock_attempt_settlement(assignment_id).await;
                 let gateway_outcome =
                     if self.dispatcher.has_gateway_slice_for_attempt(assignment_id) {
                         Some(
@@ -325,7 +341,7 @@ impl ResultReactor {
                         gateway_outcome.as_ref(),
                     )
             }
-            other => self.handle_message_with_spawn(other, false),
+            other => self.handle_message_with_spawn(other, false).map(|_| ()),
         }
     }
 
@@ -333,7 +349,7 @@ impl ResultReactor {
         &self,
         msg: WorkerMessage,
         spawn_gateway_close: bool,
-    ) -> kata_types::error::KataResult<()> {
+    ) -> kata_types::error::KataResult<Option<JoinHandle<()>>> {
         if !self.dispatcher.startup_recovery_dispatch_is_open()
             && matches!(
                 &msg,
@@ -347,7 +363,7 @@ impl ResultReactor {
                 worker_id = %self.worker_id,
                 "reactor: rejected authority-mutating worker frame before startup recovery completed"
             );
-            return Ok(());
+            return Ok(None);
         }
         // THE INGRESS FENCE, run before any arm below reads a payload.
         //
@@ -359,7 +375,7 @@ impl ResultReactor {
         // `WorkerMessage::fenced_attempt` answers `Some` for every variant that
         // names an attempt, so a new one is fenced by construction.
         if self.refuse_frame_that_cannot_be_attributed(&msg)? {
-            return Ok(());
+            return Ok(None);
         }
         // THE DURABLE STOP-ACK, taken from the frame that proves it.
         //
@@ -435,7 +451,7 @@ impl ResultReactor {
                     // Heartbeat frames for concurrent slots on the same node.
                     let face = self.dispatcher.execution_lifecycle();
                     let Some(recovered) = face.db().recovered_attempt(attempt_id)? else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     if recovered.is_terminal() {
                         capsule_completion_superseded(
@@ -444,11 +460,13 @@ impl ResultReactor {
                             &payload.result,
                             "terminal",
                         );
-                        return Ok(());
+                        return Ok(None);
                     }
                     let dispatcher = Arc::clone(&self.dispatcher);
                     let worker_id = self.worker_id.clone();
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
+                        let _settlement_guard =
+                            dispatcher.lock_attempt_settlement(attempt_id).await;
                         let gateway_outcome = dispatcher
                             .close_gateway_slice_before_settlement(
                                 attempt_id,
@@ -470,7 +488,7 @@ impl ResultReactor {
                             );
                         }
                     });
-                    return Ok(());
+                    return Ok(Some(handle));
                 }
                 complete_capsule_with_gateway(&self.dispatcher, &self.worker_id, payload, None)?;
             }
@@ -499,7 +517,9 @@ impl ResultReactor {
                 {
                     let dispatcher = Arc::clone(&self.dispatcher);
                     let worker_id = self.worker_id.clone();
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
+                        let _settlement_guard =
+                            dispatcher.lock_attempt_settlement(assignment_id).await;
                         let gateway_outcome = dispatcher
                             .close_gateway_slice_before_settlement(
                                 assignment_id,
@@ -519,7 +539,7 @@ impl ResultReactor {
                             );
                         }
                     });
-                    return Ok(());
+                    return Ok(Some(handle));
                 }
                 self.dispatcher.adjudicate_worker_failure_input(&input)?;
             }
@@ -598,7 +618,7 @@ impl ResultReactor {
                 self.handle_capsule_progress(attempt_id, byte_offset, preview, dropped);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn refuse_frame_that_cannot_be_attributed(&self, msg: &WorkerMessage) -> KataResult<bool> {

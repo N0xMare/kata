@@ -94,6 +94,8 @@ export interface SliceGrantResponse {
 export interface SliceRefillRequest {
   add_tokens: number;
   add_cost_micros: number;
+  target_grant_tokens?: number | null;
+  target_grant_cost_micros?: number | null;
 }
 
 export interface MarkUsage {

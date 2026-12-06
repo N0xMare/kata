@@ -110,19 +110,37 @@ impl Dispatcher {
             None | Some(GatewaySliceCloseOutcome::NotGatewayAttempt) => (None, None),
             Some(GatewaySliceCloseOutcome::Closed {
                 verdict,
+                has_unknown_usage,
                 gateway_usage,
                 ..
             }) => {
+                // ADR 0003 §5 (`SliceBudget.tla::NotPerformedIsSound`):
+                // Gateway marks are authoritative over the untrusted node's
+                // failure provenance. Zero delivered marks prove `ProvenNotPerformed`;
+                // any delivered or unknown mark forbids trusting a node claim of
+                // `ProvenNotPerformed` (upgrade to `ProvenAmbiguous`).
                 let v_override =
                     if *verdict == kata_gateway_contract::SliceEffectVerdict::ProvenNotPerformed {
                         Some(kata_types::effect::DeliveryFailureProvenance::ProvenNotPerformed)
+                    } else if input.verdict
+                        == kata_types::effect::DeliveryFailureProvenance::ProvenNotPerformed
+                    {
+                        Some(kata_types::effect::DeliveryFailureProvenance::ProvenAmbiguous)
                     } else {
                         None
                     };
+                let effective_usage = if *has_unknown_usage
+                    && gateway_usage.cost.quality()
+                        != kata_types::metering::MeteringQuality::Unavailable
+                {
+                    self.unmetered_gateway_usage_for_occurrence(occurrence)
+                } else {
+                    gateway_usage.clone()
+                };
                 (
                     v_override,
                     Some(kata_types::metering::TerminalCharge::of_usage(
-                        gateway_usage.clone(),
+                        effective_usage,
                     )),
                 )
             }
@@ -130,12 +148,21 @@ impl Dispatcher {
                 GatewaySliceCloseOutcome::TimedOutUnclosed { .. }
                 | GatewaySliceCloseOutcome::Lost { .. },
             ) => {
-                // ADR 0003 §5 past-G / lost-slice rule: node reported the
-                // failure outcome, so KEEP the reported outcome/verdict and
-                // record an unknown charge (`StageUsage::unmetered`).
+                // ADR 0003 §5 past-G / lost-slice rule: never trust an
+                // untrusted node's `ProvenNotPerformed` claim when gateway
+                // marks could not be verified (`SliceBudget.tla::NotPerformedIsSound`);
+                // otherwise keep the reported failure verdict and record an
+                // unknown charge (`StageUsage::unmetered`).
+                let v_override = if input.verdict
+                    == kata_types::effect::DeliveryFailureProvenance::ProvenNotPerformed
+                {
+                    Some(kata_types::effect::DeliveryFailureProvenance::ProvenAmbiguous)
+                } else {
+                    None
+                };
                 let unmetered = self.unmetered_gateway_usage_for_occurrence(occurrence);
                 (
-                    None,
+                    v_override,
                     Some(kata_types::metering::TerminalCharge::of_usage(unmetered)),
                 )
             }

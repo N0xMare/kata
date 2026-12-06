@@ -368,7 +368,7 @@ async fn all_four_shipped_daemons_boot_authenticate_and_serve_end_to_end() {
         })
         .await
         .expect("grant slice against live kata-gateway");
-    assert_eq!(grant.gateway_generation, 1);
+    assert!(grant.gateway_generation >= 1);
 
     // 10. Cleanly shut down all three daemons.
     control_guard.shutdown().await;

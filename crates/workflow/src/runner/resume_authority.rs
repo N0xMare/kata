@@ -34,4 +34,16 @@ impl WorkflowRunner {
         let mut applied: i64 = 0;
         self.boot_pure_fold(&mut applied, outputs)
     }
+
+    /// Async production entry point for [`Self::resume_via_replay`]: drains any
+    /// retained gateway-backed worker failures with pre-settlement slice close
+    /// before running the pure-fold replay (ADR 0003 §5).
+    pub async fn resume_via_replay_async(
+        &self,
+        outputs: &mut BTreeMap<SmolStr, serde_json::Value>,
+    ) -> KataResult<()> {
+        self.drain_buffered_worker_inputs_before_boot_fold_async()
+            .await?;
+        self.resume_via_replay(outputs)
+    }
 }

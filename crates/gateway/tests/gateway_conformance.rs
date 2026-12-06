@@ -214,7 +214,7 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
         })
         .await
         .unwrap();
-    assert_eq!(grant_a.gateway_generation, 1);
+    assert!(grant_a.gateway_generation >= 1);
 
     control
         .grant_slice(&SliceGrantRequest {
@@ -598,12 +598,16 @@ async fn gateway_enforces_credentials_marks_cross_slice_bounds_revocation_and_cr
         .unwrap();
     assert_eq!(admitted.mark.terminal, MarkTerminal::Open);
 
+    let initial_gen = journal.gateway_generation();
     gw_handle.abort();
     upstream_handle.abort();
     drop(journal);
 
+    // Normal restart preserving `gateway.db` (`SliceBudget.tla::GwBoot`):
+    // `gateway_generation` stays unchanged while any leftover `Open` mark
+    // closes as `Unknown { reason: "gateway_lost", delivered: true }`.
     let restarted = GatewayJournal::open(&db_path, unix_now_ms()).unwrap();
-    assert_eq!(restarted.gateway_generation(), 2);
+    assert_eq!(restarted.gateway_generation(), initial_gen);
     let recovered_marks = restarted.list_marks(Some("slice-crash")).unwrap();
     assert_eq!(recovered_marks.len(), 1);
     assert_eq!(
@@ -845,6 +849,8 @@ async fn slice_grant_exhausted_refill_cost_pricing_and_admission_mirror_rollback
             &SliceRefillRequest {
                 add_tokens: 80,
                 add_cost_micros: 2_000,
+                target_grant_tokens: None,
+                target_grant_cost_micros: None,
             },
         )
         .await
@@ -1446,6 +1452,8 @@ async fn streaming_post_head_cuts_incomplete_eof_sse_error_truncated_json_and_li
             &SliceRefillRequest {
                 add_tokens: 100,
                 add_cost_micros: 0,
+                target_grant_tokens: None,
+                target_grant_cost_micros: None,
             },
         )
         .await
@@ -1459,6 +1467,369 @@ async fn streaming_post_head_cuts_incomplete_eof_sse_error_truncated_json_and_li
             }
         ),
         "expected BoundUnprovableAfterUnknownUsage on refill of unknown slice, got {refill_unknown_err:?}"
+    );
+
+    gw_handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn gateway_l3_hardening_live_revoke_connect_mirror_wipe_and_usage_invariants() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. P0-3: Normal restart preserves `gateway_generation`; wiping `gateway.db`
+    //    while keeping `admission_mirror.db` advances `gateway_generation` strictly +1.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+    let mirror_path = dir.path().join("admission_mirror.db");
+    let mirror1 = Arc::new(kata_gateway::AdmissionMirror::open(&mirror_path).unwrap());
+    let j1 = GatewayJournal::open_with_mirror(&db_path, mirror1, unix_now_ms()).unwrap();
+    let gen1 = j1.gateway_generation();
+    assert!(gen1 >= 1);
+    drop(j1);
+
+    let mirror2 = Arc::new(kata_gateway::AdmissionMirror::open(&mirror_path).unwrap());
+    let j2 = GatewayJournal::open_with_mirror(&db_path, mirror2, unix_now_ms()).unwrap();
+    assert_eq!(
+        j2.gateway_generation(),
+        gen1,
+        "normal restart with intact gateway.db must preserve gateway_generation"
+    );
+    drop(j2);
+
+    std::fs::remove_file(&db_path).unwrap();
+    let mirror3 = Arc::new(kata_gateway::AdmissionMirror::open(&mirror_path).unwrap());
+    let j3 = GatewayJournal::open_with_mirror(&db_path, mirror3, unix_now_ms()).unwrap();
+    assert_eq!(
+        j3.gateway_generation(),
+        gen1 + 1,
+        "wiped gateway.db must bump gateway_generation via surviving AdmissionMirror"
+    );
+    drop(j3);
+
+    // 2. P0-1 & P0-6: Live SliceRevoke cancels stalled upstream connect immediately;
+    //    HTTP 200 non-object JSON -> 502 Unknown; HTTP 200 missing usage -> Unknown;
+    //    cost-bounded HTTP 200 missing cost -> Unknown; `usage.iterations[]` summed.
+    let mode = Arc::new(AtomicUsize::new(0));
+    let connect_entered = Arc::new(tokio::sync::Notify::new());
+    let mode_h = Arc::clone(&mode);
+    let entered_h = Arc::clone(&connect_entered);
+    let upstream_router = Router::new()
+        .route(
+            "/v1/messages",
+            post(move |_headers: HeaderMap, _body: Bytes| {
+                let mode_h = Arc::clone(&mode_h);
+                let entered_h = Arc::clone(&entered_h);
+                async move {
+                    match mode_h.load(Ordering::SeqCst) {
+                        0 => {
+                            // Mode 0: hang before response headers to test P0-1 revoke during connect.
+                            entered_h.notify_waiters();
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                Bytes::from_static(br#"{"usage":{"input_tokens":1,"output_tokens":1}}"#),
+                            )
+                        }
+                        1 => {
+                            // Mode 1: non-object JSON array.
+                            (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                Bytes::from_static(b"[1, 2, 3]"),
+                            )
+                        }
+                        2 => {
+                            // Mode 2: HTTP 200 JSON missing usage.
+                            (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                Bytes::from_static(br#"{"id":"msg_no_usage","content":[]}"#),
+                            )
+                        }
+                        _ => {
+                            // Mode 3: `usage.iterations[]` summing when top-level counts are 0.
+                            (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                Bytes::from_static(
+                                    br#"{"id":"msg_iter","usage":{"input_tokens":0,"output_tokens":0,"iterations":[{"input_tokens":40,"output_tokens":10},{"input_tokens":20,"output_tokens":5}]}}"#,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                // OpenAI Chat Completions with tokens but NO `usage.cost` on cost-bounded slice.
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    Bytes::from_static(
+                        br#"{"id":"chatcmpl_1","usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                    ),
+                )
+            }),
+        );
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_router).await;
+    });
+
+    let upstream_url = format!("http://{upstream_addr}");
+    let gw_db = dir.path().join("gw_l3.db");
+    let journal = Arc::new(GatewayJournal::open(&gw_db, unix_now_ms()).unwrap());
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::AnthropicMessages,
+        UpstreamProvider::anthropic_api_key(&upstream_url, "sk-ant-l3"),
+    );
+    upstreams.insert(
+        ModelProtocol::OpenAiChatCompletions,
+        UpstreamProvider::bearer(&upstream_url, "sk-oai-l3"),
+    );
+    let state = Arc::new(
+        GatewayServerState::new(
+            Arc::clone(&journal),
+            GatewayServerConfig {
+                control_bearer_token: "l3-token".to_owned(),
+                upstreams,
+                max_auth_skew_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    );
+    let (gw_url, gw_handle) = spawn_router(gateway_router(state)).await;
+
+    let control = GatewayControlClient::new(&gw_url, "l3-token").unwrap();
+    assert_eq!(
+        control.healthz_generation().await.unwrap(),
+        Some(journal.gateway_generation())
+    );
+
+    let key = SigningKey::from_seed([0x6B; 32]);
+    let pub_hex = hex::encode(key.verifying_key().to_bytes());
+    let node = Arc::new(GatewayNodeClient::new(&gw_url, key).unwrap());
+    let deadline = unix_now_ms() + 60_000;
+
+    let grant_anth = |id: &str| SliceGrantRequest {
+        slice_id: id.to_owned(),
+        attempt_id: format!("att-{id}"),
+        lease_epoch: 1,
+        node_id: "node-l3".to_owned(),
+        node_public_key_hex: pub_hex.clone(),
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::AnthropicMessages,
+        login_mode: LoginMode::ApiKey,
+        allowed_models: vec!["claude-sonnet-4".to_owned()],
+        deadline_unix_ms: deadline,
+        scopes: Vec::new(),
+        grant_tokens: Some(1_000),
+        grant_cost_micros: None,
+        model_rates: BTreeMap::new(),
+    };
+
+    // 2a. P0-1: Revoke while upstream connect is hung -> cancels promptly without waiting 30s.
+    control.grant_slice(&grant_anth("sl-hang")).await.unwrap();
+    mode.store(0, Ordering::SeqCst);
+    let node_clone = Arc::clone(&node);
+    let req_task = tokio::spawn(async move {
+        node_clone
+            .post_model_request(
+                ModelProtocol::AnthropicMessages,
+                "sl-hang",
+                "att-sl-hang",
+                1,
+                None,
+                &[],
+                br#"{"model":"claude-sonnet-4","stream":false}"#.to_vec(),
+            )
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connect_entered.notified(),
+    )
+    .await
+    .expect("upstream connect should start");
+    let closed_hang = control
+        .revoke_slice("sl-hang", "abort_hung_connect")
+        .await
+        .unwrap();
+    assert!(closed_hang.has_unknown_usage);
+    let hang_err = tokio::time::timeout(std::time::Duration::from_secs(5), req_task)
+        .await
+        .expect("SliceRevoke must wake hung upstream connect promptly via wait_for")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            hang_err,
+            GatewayContractError::Refused {
+                code: GatewayRefusalCode::AttemptFenced,
+                should_retry: false,
+                ..
+            }
+        ),
+        "expected AttemptFenced on live revoke during connect, got {hang_err:?}"
+    );
+
+    // 2b. P0-6: Non-object JSON array -> 502 + Unknown{upstream_json_non_object, delivered: false}.
+    control.grant_slice(&grant_anth("sl-nonobj")).await.unwrap();
+    mode.store(1, Ordering::SeqCst);
+    let nonobj_err = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-nonobj",
+            "att-sl-nonobj",
+            1,
+            None,
+            &[],
+            br#"{"model":"claude-sonnet-4","stream":false}"#.to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            nonobj_err,
+            GatewayContractError::Refused {
+                should_retry: false,
+                ..
+            }
+        ),
+        "expected non-retryable refusal for non-object JSON, got {nonobj_err:?}"
+    );
+    assert_eq!(
+        control.list_marks(Some("sl-nonobj")).await.unwrap()[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_json_non_object".to_owned(),
+            delivered: false,
+        }
+    );
+
+    // 2c. P0-6: HTTP 200 missing usage -> Unknown{upstream_usage_missing, delivered: true}.
+    control
+        .grant_slice(&grant_anth("sl-nousage"))
+        .await
+        .unwrap();
+    mode.store(2, Ordering::SeqCst);
+    let nousage_resp = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-nousage",
+            "att-sl-nousage",
+            1,
+            None,
+            &[],
+            br#"{"model":"claude-sonnet-4","stream":false}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nousage_resp.status_code, 200);
+    assert_eq!(
+        control.list_marks(Some("sl-nousage")).await.unwrap()[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_usage_missing".to_owned(),
+            delivered: true,
+        }
+    );
+
+    // 2d. P0-6: `usage.iterations[]` summing -> Completed with 60 in + 15 out.
+    control.grant_slice(&grant_anth("sl-iter")).await.unwrap();
+    mode.store(3, Ordering::SeqCst);
+    let iter_resp = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-iter",
+            "att-sl-iter",
+            1,
+            None,
+            &[],
+            br#"{"model":"claude-sonnet-4","stream":false}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(iter_resp.status_code, 200);
+    assert_eq!(
+        control.list_marks(Some("sl-iter")).await.unwrap()[0].terminal,
+        MarkTerminal::Completed {
+            usage: kata_gateway::MarkUsage {
+                input_tokens: 60,
+                output_tokens: 15,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_micros: None,
+            },
+            delivered: true,
+        }
+    );
+
+    // 2e. P0-6: Cost-bounded Chat Completions missing `usage.cost` -> Unknown{upstream_cost_missing}.
+    control
+        .grant_slice(&SliceGrantRequest {
+            slice_id: "sl-nocost".to_owned(),
+            attempt_id: "att-sl-nocost".to_owned(),
+            lease_epoch: 1,
+            node_id: "node-l3".to_owned(),
+            node_public_key_hex: pub_hex.clone(),
+            node_incarnation: 1,
+            node_generation: 1,
+            protocol: ModelProtocol::OpenAiChatCompletions,
+            login_mode: LoginMode::ApiKey,
+            allowed_models: vec!["openai/gpt-5".to_owned()],
+            deadline_unix_ms: deadline,
+            scopes: vec![ScopeBound {
+                scope_id: "exec:cost-bound".to_owned(),
+                max_tokens: None,
+                max_cost_micros: Some(10_000),
+            }],
+            grant_tokens: None,
+            grant_cost_micros: Some(5_000),
+            model_rates: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let nocost_resp = node
+        .post_model_request(
+            ModelProtocol::OpenAiChatCompletions,
+            "sl-nocost",
+            "att-sl-nocost",
+            1,
+            None,
+            &[],
+            br#"{"model":"openai/gpt-5","stream":false}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nocost_resp.status_code, 200);
+    assert_eq!(
+        control.list_marks(Some("sl-nocost")).await.unwrap()[0].terminal,
+        MarkTerminal::Unknown {
+            reason: "upstream_cost_missing".to_owned(),
+            delivered: true,
+        }
+    );
+
+    // 2f. P1-2: Idempotent refill with `target_grant_tokens` does NOT double-credit.
+    control.grant_slice(&grant_anth("sl-idem")).await.unwrap();
+    let idem_req = SliceRefillRequest {
+        add_tokens: 500,
+        add_cost_micros: 0,
+        target_grant_tokens: Some(1_500),
+        target_grant_cost_micros: None,
+    };
+    control.refill_slice("sl-idem", &idem_req).await.unwrap();
+    control.refill_slice("sl-idem", &idem_req).await.unwrap();
+    let closed_idem = control.revoke_slice("sl-idem", "done").await.unwrap();
+    assert_eq!(
+        closed_idem.unspent_tokens_returned, 1_500,
+        "idempotent retry of SliceRefillRequest with target_grant_tokens must not double-add"
     );
 
     gw_handle.abort();

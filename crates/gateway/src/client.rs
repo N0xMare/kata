@@ -201,18 +201,32 @@ impl GatewayControlClient {
     /// Probe the Model Gateway liveness endpoint (`GET /healthz`).
     /// Works identically against Linux `bin/kata-gateway` and `cloudflare/gateway/`.
     pub async fn healthz(&self) -> Result<(), GatewayContractError> {
+        self.healthz_generation().await.map(|_| ())
+    }
+
+    /// Probe `GET /healthz` and return the gateway's reported `gateway_generation`
+    /// when included in the JSON payload.
+    pub async fn healthz_generation(&self) -> Result<Option<u64>, GatewayContractError> {
         let url = format!("{}/healthz", self.base_url);
         let resp =
             self.client.get(&url).send().await.map_err(|err| {
                 GatewayContractError::Unavailable(format!("gateway healthz: {err}"))
             })?;
-        if resp.status().is_success() {
-            return Ok(());
+        if !resp.status().is_success() {
+            return Err(GatewayContractError::Unavailable(format!(
+                "gateway healthz returned HTTP {}",
+                resp.status().as_u16()
+            )));
         }
-        Err(GatewayContractError::Unavailable(format!(
-            "gateway healthz returned HTTP {}",
-            resp.status().as_u16()
-        )))
+        let bytes = resp.bytes().await.ok();
+        let gateway_gen = bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .and_then(|v| {
+                v.get("gateway_generation")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        Ok(gateway_gen)
     }
 
     /// Grant a new spend slice (`POST /control/v1/slices`).

@@ -133,9 +133,9 @@ export function extractUsageFromJson(parsed: unknown): MarkUsage {
     return empty;
   }
 
-  const baseInput = finiteNonNeg(u.input_tokens ?? u.prompt_tokens);
-  const anthropicCacheRead = finiteNonNeg(u.cache_read_input_tokens);
-  const anthropicCacheCreate = finiteNonNeg(u.cache_creation_input_tokens);
+  let baseInput = finiteNonNeg(u.input_tokens ?? u.prompt_tokens);
+  let anthropicCacheRead = finiteNonNeg(u.cache_read_input_tokens);
+  let anthropicCacheCreate = finiteNonNeg(u.cache_creation_input_tokens);
 
   const details = (u.input_tokens_details ?? u.prompt_tokens_details) as
     | Record<string, unknown>
@@ -143,13 +143,34 @@ export function extractUsageFromJson(parsed: unknown): MarkUsage {
   const openaiCached =
     details && typeof details === "object" ? finiteNonNeg(details.cached_tokens) : 0;
 
+  let outputTokens = finiteNonNeg(u.output_tokens ?? u.completion_tokens);
+
+  // Anthropic server-side tool/compaction turns can report all-zero top-level
+  // counts with billed tokens inside `usage.iterations[]` (parity with Rust).
+  if (
+    baseInput === 0 &&
+    outputTokens === 0 &&
+    anthropicCacheRead === 0 &&
+    anthropicCacheCreate === 0 &&
+    openaiCached === 0 &&
+    Array.isArray(u.iterations)
+  ) {
+    for (const item of u.iterations) {
+      if (!item || typeof item !== "object") continue;
+      const it = item as Record<string, unknown>;
+      baseInput += finiteNonNeg(it.input_tokens);
+      outputTokens += finiteNonNeg(it.output_tokens);
+      anthropicCacheRead += finiteNonNeg(it.cache_read_input_tokens);
+      anthropicCacheCreate += finiteNonNeg(it.cache_creation_input_tokens);
+    }
+  }
+
   const inputTokens = baseInput + anthropicCacheRead + anthropicCacheCreate;
   const cacheReadTokens = Math.min(inputTokens, Math.max(anthropicCacheRead, openaiCached));
   const cacheCreationTokens = Math.min(
     Math.max(0, inputTokens - cacheReadTokens),
     anthropicCacheCreate,
   );
-  const outputTokens = finiteNonNeg(u.output_tokens ?? u.completion_tokens);
 
   let costMicros: number | null = null;
   if (typeof u.cost_micros === "number" && Number.isFinite(u.cost_micros) && u.cost_micros >= 0) {

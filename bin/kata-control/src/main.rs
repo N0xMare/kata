@@ -810,11 +810,9 @@ fn derive_gateway_budget_scopes(
     else {
         return Ok(Vec::new());
     };
-    let Ok(program) =
+    let program =
         serde_json::from_slice::<kata_program::execution_program::ExecutionProgram>(&program_bytes)
-    else {
-        return Ok(Vec::new());
-    };
+            .map_err(|err| format!("decode program_json for execution {execution_id}: {err}"))?;
     let attempt_stage_id = operational
         .attempt(attempt_id)
         .map_err(|err| format!("read attempt {attempt_id}: {err}"))?
@@ -1059,8 +1057,9 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         )?;
 
         // ADR 0003 §5 (`SliceBudget.tla::NewSliceAfterOwedRevokes`): flush owed
-        // revokes ahead of granting a new slice on this gateway generation.
-        self.settler.flush_owed_revokes_inner().await;
+        // revokes and reconcile any gateway generation jump BEFORE debiting
+        // escrow for a new slice.
+        self.settler.flush_owed_revokes_inner().await?;
 
         let attempt_id = assignment.attempt_id.to_string();
         let slice_id = format!("slice-{attempt_id}");
@@ -1125,6 +1124,43 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             }
         };
 
+        // Re-flush owed revokes immediately before `grant_slice` in case a
+        // sibling entered `revoking`/`unclosed` while we waited for escrow, and
+        // refuse to grant if this attempt already settled terminal.
+        if let Err(err) = self.settler.flush_owed_revokes_inner().await {
+            if self
+                .operational
+                .abort_pending_gateway_slice(&slice_id)
+                .unwrap_or(false)
+            {
+                self.settler.escrow_returned_notify.notify_waiters();
+            }
+            return Err(err);
+        }
+        if self
+            .operational
+            .recovered_attempt(assignment.attempt_id)
+            .map_err(|err| {
+                format!(
+                    "check attempt {} liveness before grant: {err}",
+                    assignment.attempt_id
+                )
+            })?
+            .is_some_and(|r| r.is_terminal())
+        {
+            if self
+                .operational
+                .abort_pending_gateway_slice(&slice_id)
+                .unwrap_or(false)
+            {
+                self.settler.escrow_returned_notify.notify_waiters();
+            }
+            return Err(format!(
+                "attempt {} settled terminal before grant_slice({slice_id})",
+                assignment.attempt_id
+            ));
+        }
+
         let wire_scopes: Vec<kata_gateway_contract::ScopeBound> = scope_specs
             .iter()
             .map(|s| kata_gateway_contract::ScopeBound {
@@ -1151,14 +1187,38 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             model_rates,
         };
         match self.client.grant_slice(&req).await {
-            Ok(resp) => {
-                if let Err(err) = self
-                    .operational
-                    .confirm_gateway_slice_open(&slice_id, resp.gateway_generation)
-                {
-                    tracing::warn!(%slice_id, error = %err, "failed to confirm gateway slice open");
+            Ok(resp) => match self
+                .operational
+                .confirm_gateway_slice_open(&slice_id, resp.gateway_generation)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Attempt settled while `grant_slice` was in flight, or
+                    // `reconcile_gateway_generation` inside `confirm_gateway_slice_open`
+                    // froze an enclosing scope after a gateway data-loss bump.
+                    // Revoke immediately on the gateway and never hand the slice to the node.
+                    let _ = self
+                        .client
+                        .revoke_slice(&slice_id, "late_or_fenced_grant")
+                        .await;
+                    if self
+                        .operational
+                        .abort_pending_gateway_slice(&slice_id)
+                        .unwrap_or(false)
+                    {
+                        self.settler.escrow_returned_notify.notify_waiters();
+                    }
+                    return Err(format!(
+                        "gateway slice {slice_id} rejected on confirm_open (attempt terminal or enclosing scope frozen)"
+                    ));
                 }
-            }
+                Err(err) => {
+                    let _ = self
+                        .operational
+                        .begin_gateway_slice_revoke(assignment.attempt_id);
+                    return Err(format!("confirm_gateway_slice_open({slice_id}): {err}"));
+                }
+            },
             Err(err) => {
                 if matches!(
                     err,
@@ -1216,7 +1276,12 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
 
         // Flush owed revokes first so any recently-settled sibling returns
         // unspent escrow and `SliceBudget.tla::NewSliceAfterOwedRevokes` holds.
-        self.settler.flush_owed_revokes_inner().await;
+        if let Err(reason) = self.settler.flush_owed_revokes_inner().await {
+            return SliceRefillOutcome::Denied {
+                code: "slice_fenced".to_owned(),
+                reason,
+            };
+        }
 
         let chunk_tokens = requested_tokens
             .filter(|&v| v > 0)
@@ -1246,10 +1311,14 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                 RefillEscrowOutcome::Granted {
                     added_tokens,
                     added_cost_micros,
+                    new_grant_tokens,
+                    new_grant_cost_micros,
                 } => {
                     let rpc_req = kata_gateway_contract::SliceRefillRequest {
                         add_tokens: added_tokens,
                         add_cost_micros: added_cost_micros,
+                        target_grant_tokens: new_grant_tokens,
+                        target_grant_cost_micros: new_grant_cost_micros,
                     };
                     match self.client.refill_slice(slice_id, &rpc_req).await {
                         Ok(()) => {
@@ -1272,6 +1341,14 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                             ..
                         }) => {
                             let _ = self.operational.mark_gateway_slice_lost(slice_id, &message);
+                            if let Ok(Ok(Some(gw_gen))) = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                self.client.healthz_generation(),
+                            )
+                            .await
+                            {
+                                let _ = self.operational.reconcile_gateway_generation(gw_gen);
+                            }
                             return SliceRefillOutcome::Denied {
                                 code: "slice_fenced".to_owned(),
                                 reason: message,
@@ -1288,6 +1365,29 @@ impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
                                 .freeze_gateway_scopes_for_slice(slice_id, &message);
                             return SliceRefillOutcome::Denied {
                                 code: "scope_frozen".to_owned(),
+                                reason: message,
+                            };
+                        }
+                        Err(kata_gateway_contract::GatewayContractError::Refused {
+                            code:
+                                kata_gateway_contract::GatewayRefusalCode::InvalidRequest
+                                | kata_gateway_contract::GatewayRefusalCode::InvalidSignature,
+                            message,
+                            ..
+                        }) => {
+                            if self
+                                .operational
+                                .rollback_gateway_slice_refill(
+                                    slice_id,
+                                    added_tokens,
+                                    added_cost_micros,
+                                )
+                                .unwrap_or(false)
+                            {
+                                self.settler.escrow_returned_notify.notify_waiters();
+                            }
+                            return SliceRefillOutcome::Denied {
+                                code: "slice_fenced".to_owned(),
                                 reason: message,
                             };
                         }
@@ -1558,14 +1658,47 @@ struct ControlGatewaySliceSettler {
 }
 
 impl ControlGatewaySliceSettler {
-    async fn flush_owed_revokes_inner(&self) {
-        let owed = match self.operational.owed_gateway_slice_revokes() {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to list owed gateway slice revokes");
-                return;
+    async fn flush_owed_revokes_inner(&self) -> std::result::Result<(), String> {
+        if self
+            .operational
+            .has_unsettled_gateway_slices()
+            .map_err(|err| format!("check unsettled gateway slices: {err}"))?
+        {
+            match tokio::time::timeout(Duration::from_secs(5), self.client.healthz_generation())
+                .await
+            {
+                Ok(Ok(Some(gw_gen))) => {
+                    let lost = self
+                        .operational
+                        .reconcile_gateway_generation(gw_gen)
+                        .map_err(|err| format!("reconcile gateway_generation {gw_gen}: {err}"))?;
+                    if lost > 0 {
+                        tracing::warn!(
+                            gateway_generation = gw_gen,
+                            lost_slices = lost,
+                            "observed Model Gateway generation jump; marked stale slices lost and froze enclosing scopes"
+                        );
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    return Err(format!(
+                        "Model Gateway healthz probe failed before slice grant/refill: {err}"
+                    ));
+                }
+                Err(_) => {
+                    return Err(
+                        "Model Gateway healthz probe timed out before slice grant/refill"
+                            .to_owned(),
+                    );
+                }
             }
-        };
+        }
+
+        let owed = self
+            .operational
+            .owed_gateway_slice_revokes()
+            .map_err(|err| format!("list owed gateway slice revokes: {err}"))?;
         for slice in owed {
             let rpc = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1575,6 +1708,9 @@ impl ControlGatewaySliceSettler {
             .await;
             match rpc {
                 Ok(Ok(closed)) => {
+                    let _ = self
+                        .operational
+                        .reconcile_gateway_generation(closed.gateway_generation);
                     let (adopted_marks, total_tokens, total_cost) =
                         convert_gateway_marks_to_adopted(&closed.marks);
                     let any_unknown = closed.has_unknown_usage
@@ -1611,6 +1747,10 @@ impl ControlGatewaySliceSettler {
                                 error = %err,
                                 "failed to commit late gateway slice close"
                             );
+                            return Err(format!(
+                                "failed to commit owed gateway slice close for {}: {err}",
+                                slice.slice_id
+                            ));
                         }
                     }
                 }
@@ -1619,9 +1759,14 @@ impl ControlGatewaySliceSettler {
                     message,
                     ..
                 })) => {
-                    let _ = self
-                        .operational
-                        .mark_gateway_slice_lost(&slice.slice_id, &message);
+                    self.operational
+                        .mark_gateway_slice_lost(&slice.slice_id, &message)
+                        .map_err(|err| {
+                            format!(
+                                "mark owed gateway slice {} lost after AttemptFenced: {err}",
+                                slice.slice_id
+                            )
+                        })?;
                 }
                 Ok(Err(err)) => {
                     tracing::debug!(
@@ -1629,15 +1774,24 @@ impl ControlGatewaySliceSettler {
                         error = %err,
                         "owed gateway slice revoke resend deferred (gateway unavailable)"
                     );
+                    return Err(format!(
+                        "owed gateway slice revoke for {} failed: {err}",
+                        slice.slice_id
+                    ));
                 }
                 Err(_) => {
                     tracing::debug!(
                         slice_id = %slice.slice_id,
                         "owed gateway slice revoke resend timed out; will retry"
                     );
+                    return Err(format!(
+                        "owed gateway slice revoke for {} timed out",
+                        slice.slice_id
+                    ));
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1684,11 +1838,21 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
 
             match slice.status {
                 GatewaySliceStatus::Closed => {
-                    let adopted = self
-                        .operational
-                        .adopted_gateway_marks(attempt_id)
-                        .map(adopted_records_to_new_marks)
-                        .unwrap_or_default();
+                    let adopted = match self.operational.adopted_gateway_marks(attempt_id) {
+                        Ok(rows) => adopted_records_to_new_marks(rows),
+                        Err(err) => {
+                            tracing::warn!(
+                                %attempt_id,
+                                slice_id = %slice.slice_id,
+                                error = %err,
+                                "failed to read adopted_gateway_marks for closed slice; failing closed"
+                            );
+                            return GatewaySliceCloseOutcome::TimedOutUnclosed {
+                                slice_id: slice.slice_id,
+                                reason: format!("read adopted_gateway_marks failed: {err}"),
+                            };
+                        }
+                    };
                     let verdict = evaluate_adopted_verdict(&adopted, node_reported_outcome);
                     let usage = compute_gateway_stage_usage(
                         &adopted,
@@ -1738,6 +1902,9 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
                 .await
                 {
                     Ok(Ok(closed)) => {
+                        let _ = self
+                            .operational
+                            .reconcile_gateway_generation(closed.gateway_generation);
                         let verdict = kata_gateway_contract::evaluate_slice_effect_verdict(
                             &closed.marks,
                             node_reported_outcome,
@@ -1787,15 +1954,20 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
                                 };
                             }
                             Err(err) => {
+                                let commit_err =
+                                    format!("durable slice close commit failed: {err}");
                                 tracing::warn!(
                                     %attempt_id,
                                     slice_id = %slice.slice_id,
                                     error = %err,
-                                    "failed to durably commit closed gateway slice"
+                                    "failed to durably commit closed gateway slice; marking unclosed and freezing scopes"
                                 );
+                                let _ = self
+                                    .operational
+                                    .mark_gateway_slice_unclosed(&slice.slice_id, &commit_err);
                                 return GatewaySliceCloseOutcome::TimedOutUnclosed {
                                     slice_id: slice.slice_id,
-                                    reason: format!("durable slice close commit failed: {err}"),
+                                    reason: commit_err,
                                 };
                             }
                         }
@@ -1860,7 +2032,9 @@ impl kata_workflow::dispatcher::GatewaySliceSettler for ControlGatewaySliceSettl
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            self.flush_owed_revokes_inner().await;
+            if let Err(err) = self.flush_owed_revokes_inner().await {
+                tracing::debug!(error = %err, "periodic owed gateway slice revoke flush deferred");
+            }
         })
     }
 }
@@ -2325,7 +2499,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     // 2b. Reconcile `<identity_dir>/admission.db` with the gateway's
     //     revocation mirror BEFORE accepting any node `Hello` or opening the API
     //     (ADR 0003 §2, `Restore.tla` M0 F4/F6).
-    reconcile_admission_mirror_on_boot(
+    let boot_gateway_generation = reconcile_admission_mirror_on_boot(
         &admission_registry,
         gateway_live.as_ref().map(|(_, gw)| gw.as_ref()),
     )
@@ -2351,6 +2525,18 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         OperationalDb::open_with_cas(data_dir.join("operational.db"), stage_cache.shared_cas())
             .context("open operational.db")?,
     );
+    if let Some(boot_gw_gen) = boot_gateway_generation {
+        let lost = operational
+            .reconcile_gateway_generation(boot_gw_gen)
+            .context("reconcile persisted gateway slices against current gateway_generation")?;
+        if lost > 0 {
+            tracing::warn!(
+                gateway_generation = boot_gw_gen,
+                lost_slices = lost,
+                "gateway generation changed since prior control run; marked stale slices lost and froze enclosing scopes"
+            );
+        }
+    }
     // ADR 0003 §4: advance durable `control_incarnation` on every boot inside
     // the current `control_generation` so live nodes can `Resume` across a
     // normal restart while pre-restore nodes are refused `LeaseLapsed`.
@@ -2995,7 +3181,7 @@ fn mirror_revocations_to_inputs(
 async fn reconcile_admission_mirror_on_boot(
     registry: &NodeRegistry,
     gateway: Option<&GatewayControlClient>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let pending = registry
         .is_restore_adoption_pending()
         .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?;
@@ -3009,7 +3195,7 @@ async fn reconcile_admission_mirror_on_boot(
                  re-admit nodes manually)"
             );
         }
-        return Ok(());
+        return Ok(None);
     };
 
     // Always inspect the gateway's mirror first so even a manually rolled-back
@@ -3064,7 +3250,7 @@ async fn reconcile_admission_mirror_on_boot(
                     gateway_generation,
                     "synchronized admission mirror with Model Gateway"
                 );
-                return Ok(());
+                return Ok(Some(gateway_generation));
             }
             kata_gateway_contract::AdmissionMirrorSyncResponse::AdmissionRolledBack {
                 mirror: newer,
@@ -3089,7 +3275,7 @@ async fn reconcile_admission_mirror_on_boot(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn wait_for_shutdown_signal() {

@@ -437,6 +437,10 @@ impl Dispatcher {
                 ),
             };
             self.clear_attempt_known_unsent(attempt_id);
+            let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+            if self.attempt_is_terminal(attempt_id)? {
+                continue;
+            }
             let gateway_outcome = self
                 .close_gateway_slice_before_settlement(attempt_id, false, &cause)
                 .await;
@@ -479,6 +483,10 @@ impl Dispatcher {
                 let disp = self.clone();
                 let worker_owned = worker_id.to_owned();
                 tokio::spawn(async move {
+                    let _settlement_guard = disp.lock_attempt_settlement(attempt_id).await;
+                    if disp.attempt_is_terminal(attempt_id).unwrap_or(false) {
+                        return;
+                    }
                     let cause = format!(
                         "remote node {worker_owned} reconnected with fresh Hello after prior \
                          incarnation lost sight of gateway-sliced attempt {attempt_id}"
@@ -523,6 +531,10 @@ impl Dispatcher {
                 ),
                 RemoteHelloVerdict::DeferToMarks => unreachable!(),
             };
+            let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+            if self.attempt_is_terminal(attempt_id)? {
+                continue;
+            }
             let gateway_outcome = self
                 .close_gateway_slice_before_settlement(attempt_id, false, &cause)
                 .await;
@@ -672,6 +684,10 @@ impl Dispatcher {
                     "remote node {worker_id} incarnation ({node_generation}, {node_incarnation}) \
                      lease window W elapsed without Resume or Hello"
                 );
+                let _settlement_guard = self.lock_attempt_settlement(attempt_id).await;
+                if self.attempt_is_terminal(attempt_id)? {
+                    continue;
+                }
                 let gateway_outcome = self
                     .close_gateway_slice_before_settlement(attempt_id, false, &cause)
                     .await;

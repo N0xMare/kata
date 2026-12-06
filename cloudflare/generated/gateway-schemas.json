@@ -2016,16 +2016,34 @@
       "description": "Control-plane refill adding escrowed grant to an open slice (`POST /control/v1/slices/{id}/refill`).",
       "properties": {
         "add_cost_micros": {
-          "description": "Additional micro-USD escrowed.",
+          "description": "Additional micro-USD escrowed (used when `target_grant_cost_micros` is `None`).",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
         },
         "add_tokens": {
-          "description": "Additional tokens escrowed.",
+          "description": "Additional tokens escrowed (used when `target_grant_tokens` is `None`).",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "target_grant_cost_micros": {
+          "description": "Optional idempotent target cumulative micro-USD grant (`MAX(grant_cost_micros, target)`).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target_grant_tokens": {
+          "description": "Optional idempotent target cumulative token grant (`MAX(grant_tokens, target)`).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

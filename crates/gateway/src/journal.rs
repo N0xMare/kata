@@ -69,6 +69,10 @@ pub struct AdmittedMark {
     pub model_rate: Option<ModelPricingRate>,
     /// Unix epoch ms after which the proxy must cut the active upstream stream.
     pub deadline_unix_ms: u64,
+    /// Whether this slice or any enclosing scope enforces a token bound.
+    pub is_token_bounded: bool,
+    /// Whether this slice or any enclosing scope enforces a cost bound.
+    pub is_cost_bounded: bool,
 }
 
 /// One `slice_scopes` row `(scope_id, max_tokens, max_cost_micros)`.
@@ -241,8 +245,11 @@ impl GatewayJournal {
                 })?;
         }
 
-        // Advance `gateway_generation` on every boot and convert any leftover
-        // `Open` mark into `Unknown { reason: "gateway_lost", delivered: true }`.
+        // Preserve `gateway_generation` across normal restarts that keep
+        // `gateway.db` (`SliceBudget.tla::GwBoot`) while allocating a brand-new
+        // generation whenever `gateway.db` is created or wiped
+        // (`SliceBudget.tla::GwLoseData`). Leftover `Open` marks from a
+        // crashed gateway process ALWAYS settle to `Unknown { gateway_lost }`.
         let tx = conn
             .transaction()
             .map_err(|err| GatewayContractError::Unavailable(format!("begin boot tx: {err}")))?;
@@ -255,13 +262,22 @@ impl GatewayJournal {
             )
             .optional()
             .map_err(|err| GatewayContractError::Unavailable(format!("read generation: {err}")))?;
-        let new_gen = prev_gen.unwrap_or(0) + 1;
-        tx.execute(
-            "INSERT INTO gateway_meta (id, gateway_generation) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET gateway_generation = excluded.gateway_generation",
-            params![new_gen],
-        )
-        .map_err(|err| GatewayContractError::Unavailable(format!("update generation: {err}")))?;
+        let active_gen: u64 = if let Some(existing) = prev_gen.filter(|&g| g > 0) {
+            let g = u64::try_from(existing).unwrap_or(1);
+            mirror.note_gateway_generation(g)?;
+            g
+        } else {
+            let fresh = mirror.allocate_fresh_gateway_generation()?;
+            tx.execute(
+                "INSERT INTO gateway_meta (id, gateway_generation) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET gateway_generation = excluded.gateway_generation",
+                params![i64::try_from(fresh).unwrap_or(i64::MAX)],
+            )
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("update generation: {err}"))
+            })?;
+            fresh
+        };
 
         let lost_terminal = MarkTerminal::Unknown {
             reason: "gateway_lost".to_owned(),
@@ -289,7 +305,7 @@ impl GatewayJournal {
         Ok(Self {
             conn: Mutex::new(conn),
             mirror,
-            gateway_generation: u64::try_from(new_gen).unwrap_or(1),
+            gateway_generation: active_gen,
         })
     }
 
@@ -460,12 +476,24 @@ impl GatewayJournal {
 
         tx.execute(
             "UPDATE slices
-             SET grant_tokens = CASE WHEN grant_tokens IS NULL THEN NULL ELSE grant_tokens + ?1 END,
-                 grant_cost_micros = CASE WHEN grant_cost_micros IS NULL THEN NULL ELSE grant_cost_micros + ?2 END
-             WHERE slice_id = ?3 AND closed = 0",
+             SET grant_tokens = CASE
+                     WHEN grant_tokens IS NULL THEN NULL
+                     WHEN ?3 IS NOT NULL THEN MAX(grant_tokens, ?3)
+                     ELSE grant_tokens + ?1
+                 END,
+                 grant_cost_micros = CASE
+                     WHEN grant_cost_micros IS NULL THEN NULL
+                     WHEN ?4 IS NOT NULL THEN MAX(grant_cost_micros, ?4)
+                     ELSE grant_cost_micros + ?2
+                 END
+             WHERE slice_id = ?5 AND closed = 0",
             params![
                 i64::try_from(req.add_tokens).unwrap_or(i64::MAX),
                 i64::try_from(req.add_cost_micros).unwrap_or(i64::MAX),
+                req.target_grant_tokens
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                req.target_grant_cost_micros
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 slice_id,
             ],
         )
@@ -814,6 +842,11 @@ impl GatewayJournal {
         tx.commit()
             .map_err(|err| GatewayContractError::Unavailable(format!("commit Open mark: {err}")))?;
 
+        let is_token_bounded =
+            grant_tokens.is_some() || scopes.iter().any(|(_, max_tok, _)| max_tok.is_some());
+        let is_cost_bounded =
+            grant_cost_micros.is_some() || scopes.iter().any(|(_, _, max_cost)| max_cost.is_some());
+
         Ok(AdmittedMark {
             mark: MarkRecord {
                 gateway_generation: self.gateway_generation,
@@ -829,6 +862,8 @@ impl GatewayJournal {
             login_mode: slice_login_mode,
             model_rate,
             deadline_unix_ms,
+            is_token_bounded,
+            is_cost_bounded,
         })
     }
 
