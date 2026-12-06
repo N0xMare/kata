@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 use kata_core::operational::{
     CapsuleApprovalOutcome, HeadCommitAdvance, MainAttemptSpec, MainResolution, OccurrenceBinding,
-    WorkspaceEffectApprovalDecision, WorkspaceEffectClaimOutcome, WorkspaceEffectGateScope,
-    WorkspaceEffectSpec, WorkspaceEffectVerdict, workspace_effect_spec,
+    WorkspaceEffectApprovalDecision, WorkspaceEffectClaimOutcome, WorkspaceEffectCompanion,
+    WorkspaceEffectGateScope, WorkspaceEffectSpec, WorkspaceEffectVerdict, workspace_effect_spec,
 };
 use kata_core::store::cas::CasStore;
 use kata_core::{InvocationKind, InvocationRecord, OperationalDb, ProgramRecord, SubmitOutcome};
 use kata_types::approval::ApprovalPrincipal;
-use kata_types::execution::CandidateTreePin;
+use kata_types::error::KataError;
+use kata_types::execution::{CandidateTreePin, ParkedExecution};
 use kata_types::execution_contract::{OccurrenceRef, OperationContractId, OperationPath};
 use kata_types::primitives::ContentHash;
 use kata_types::tree_artifact::TreeManifest;
@@ -182,6 +183,48 @@ fn raw_candidate(rig: &Rig, execution: Ulid) -> (String, String) {
         .expect("the head row reads raw")
 }
 
+/// Every evidence row of `execution`, read through a second raw handle, as
+/// `(claimed evidence id, evidence json)` joined on the parked-candidate claim.
+fn raw_parked_evidence(rig: &Rig, execution: Ulid) -> Vec<(Vec<u8>, serde_json::Value)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        rig.dir.path().join("operational.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("the read-only observer opens the operational db");
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM execution_evidence WHERE execution_id = ?1",
+            [execution.to_bytes().as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.evidence_id, e.evidence_json
+               FROM execution_evidence_claims c
+               JOIN execution_evidence e ON e.evidence_id = c.evidence_id
+              WHERE c.execution_id = ?1 AND c.claim_key = 'terminal_parked_candidate:v1'",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([execution.to_bytes().as_ref()], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (id, json) = row.unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            (id, record["evidence"].clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        usize::try_from(total).unwrap(),
+        rows.len(),
+        "every evidence row is the claimed one"
+    );
+    rows
+}
+
 fn gate_scope(effect: &WorkspaceEffectSpec) -> WorkspaceEffectGateScope {
     WorkspaceEffectGateScope {
         op: effect.op.as_str().to_owned(),
@@ -268,11 +311,11 @@ fn a_commit_resolve_swaps_the_head_candidate_and_names_a_moved_one() {
     rig.db
         .resolve_workspace_effect_attempt(
             attempt_id,
-            Some(&HeadCommitAdvance {
+            Some(WorkspaceEffectCompanion::Commit(HeadCommitAdvance {
                 expected_candidate: "cand-one",
                 new_candidate: "cand-two",
                 committed_commit: "committed-one",
-            }),
+            })),
             &MainResolution::Complete { output: &output },
         )
         .expect("the resolve commits")
@@ -300,11 +343,11 @@ fn a_commit_resolve_swaps_the_head_candidate_and_names_a_moved_one() {
         .db
         .resolve_workspace_effect_attempt(
             stale,
-            Some(&HeadCommitAdvance {
+            Some(WorkspaceEffectCompanion::Commit(HeadCommitAdvance {
                 expected_candidate: "cand-one",
                 new_candidate: "cand-three",
                 committed_commit: "committed-two",
-            }),
+            })),
             &MainResolution::Complete { output: &output },
         )
         .expect_err("a stale expected candidate refuses by name");
@@ -321,6 +364,145 @@ fn a_commit_resolve_swaps_the_head_candidate_and_names_a_moved_one() {
         raw_candidate(&rig, execution),
         ("cand-two".to_owned(), "committed-one".to_owned())
     );
+}
+
+/// A `park` resolve records the execution's parked-candidate evidence
+/// (`auto_parked: false`) under `terminal_parked_candidate:v1` IN the resolve
+/// commit — read back through a second raw handle. A second park resolve naming
+/// the same ref and commit (whatever identity it carries) answers with the
+/// recorded row; one naming another commit is a `Storage` conflict that rolls
+/// its own resolve back, attempt and evidence both.
+#[test]
+fn resolving_a_park_effect_records_parked_candidate_evidence_atomically() {
+    let rig = rig();
+    let execution = Ulid::new();
+    submit(&rig, execution);
+    let output = serde_json::json!({"content": "{}", "stop_reason": "effect_applied"});
+    let parked = ParkedExecution {
+        status: "parked".to_owned(),
+        parked_ref: format!("parked/{execution}"),
+        commit_sha: "delivered-one".to_owned(),
+        identity: None,
+    };
+
+    let first = Ulid::new();
+    rig.db
+        .claim_workspace_effect_attempt(
+            first,
+            &spec(execution),
+            &effect(WorkspaceEffectOp::Park, "cand-one"),
+            None,
+        )
+        .unwrap();
+    let resolved = rig
+        .db
+        .resolve_workspace_effect_attempt(
+            first,
+            Some(WorkspaceEffectCompanion::Park(&parked)),
+            &MainResolution::Complete { output: &output },
+        )
+        .expect("the resolve commits")
+        .expect("a pending attempt resolves");
+    let recorded = resolved
+        .recorded_evidence
+        .expect("a park resolve names the evidence it recorded");
+    assert_eq!(recorded.evidence.parked_candidate.as_ref(), Some(&parked));
+    assert!(!recorded.evidence.auto_parked);
+
+    assert_eq!(raw_state(&rig, first).as_deref(), Some("completed"));
+    let rows = raw_parked_evidence(&rig, execution);
+    assert_eq!(rows.len(), 1, "exactly one evidence row: {rows:?}");
+    let (claimed_id, evidence) = &rows[0];
+    assert_eq!(
+        *claimed_id,
+        recorded.id.to_bytes().to_vec(),
+        "the claim names the row the resolve returned"
+    );
+    assert_eq!(
+        evidence["parked_candidate"]["parked_ref"],
+        parked.parked_ref
+    );
+    assert_eq!(evidence["parked_candidate"]["commit_sha"], "delivered-one");
+    assert_eq!(evidence["parked_candidate"]["status"], "parked");
+    assert!(
+        evidence.get("auto_parked").is_none_or(|flag| flag == false),
+        "an explicit park is never auto-parked: {evidence}"
+    );
+
+    // The same park, read back with a richer identity: idempotent.
+    let same = Ulid::new();
+    rig.db
+        .claim_workspace_effect_attempt(
+            same,
+            &stage_spec(execution, "park-again", vec![1]),
+            &effect(WorkspaceEffectOp::Park, "cand-one"),
+            None,
+        )
+        .unwrap();
+    let richer = ParkedExecution {
+        identity: Some(kata_types::execution::ExecutionWorkspaceIdentity {
+            schema_version: kata_types::execution::EXECUTION_WORKSPACE_IDENTITY_SCHEMA_VERSION,
+            execution_id: execution.to_string(),
+            invocation_id: None,
+            stage_name: None,
+            backend: "jj".to_owned(),
+            workspace_ref: None,
+            workspace_commit_sha: None,
+            base_ref: None,
+            base_commit_sha: None,
+            target_ref: Some(parked.parked_ref.clone()),
+            target_commit_sha: Some(parked.commit_sha.clone()),
+            author: Some("someone".to_owned()),
+        }),
+        ..parked.clone()
+    };
+    let again = rig
+        .db
+        .resolve_workspace_effect_attempt(
+            same,
+            Some(WorkspaceEffectCompanion::Park(&richer)),
+            &MainResolution::Complete { output: &output },
+        )
+        .expect("a same-ref, same-commit park resolve is idempotent")
+        .expect("a pending attempt resolves");
+    assert_eq!(again.recorded_evidence.as_ref(), Some(&recorded));
+    assert_eq!(raw_state(&rig, same).as_deref(), Some("completed"));
+    assert_eq!(raw_parked_evidence(&rig, execution).len(), 1);
+
+    // Another commit under the same claim: a conflict that rolls back.
+    let conflicting = Ulid::new();
+    rig.db
+        .claim_workspace_effect_attempt(
+            conflicting,
+            &stage_spec(execution, "park-other", vec![2]),
+            &effect(WorkspaceEffectOp::Park, "cand-one"),
+            None,
+        )
+        .unwrap();
+    let other = ParkedExecution {
+        commit_sha: "delivered-two".to_owned(),
+        ..parked.clone()
+    };
+    let err = rig
+        .db
+        .resolve_workspace_effect_attempt(
+            conflicting,
+            Some(WorkspaceEffectCompanion::Park(&other)),
+            &MainResolution::Complete { output: &output },
+        )
+        .expect_err("a park naming another commit conflicts");
+    assert!(
+        matches!(&err, KataError::Storage(text) if text.contains("parked-candidate evidence conflict")),
+        "{err:?}"
+    );
+    assert_eq!(
+        raw_state(&rig, conflicting).as_deref(),
+        Some("pending"),
+        "the conflict rolls the attempt's resolve back"
+    );
+    let rows = raw_parked_evidence(&rig, execution);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1["parked_candidate"]["commit_sha"], "delivered-one");
 }
 
 /// The gate: a claim with `approval` parks `awaiting_approval` carrying the

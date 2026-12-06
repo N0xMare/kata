@@ -3324,6 +3324,13 @@ impl WorkflowExecutor {
         } else {
             let ref_name = parked_ref_name_for_label(execution_id, None);
             match provider.lookup_parked_workspace(&key, &ref_name)? {
+                // An explicit park already recorded this ref: it is the
+                // run's park, not the closeout's.
+                Some(candidate)
+                    if recorded_parked_candidate_binds(ledger, execution_id, &candidate) =>
+                {
+                    return Ok(());
+                }
                 Some(candidate) => candidate,
                 None => return Ok(()),
             }
@@ -3640,7 +3647,14 @@ impl WorkflowExecutor {
                                 ),
                             )
                         })? {
-                            Some(candidate)
+                            // A ref an explicit park already recorded is that
+                            // park's evidence, kept as written.
+                            (!recorded_parked_candidate_binds(
+                                self.dispatcher.ledger(),
+                                execution_id,
+                                &candidate,
+                            ))
+                            .then_some(candidate)
                         } else {
                             // A completed `promote` (or `park`) effect already
                             // tore down the execution workspace before a later
@@ -4298,6 +4312,14 @@ impl WorkflowExecutor {
                             // sufficient terminal evidence.
                             let ref_name = parked_ref_name_for_label(execution_id, None);
                             match provider.lookup_parked_workspace(&key, &ref_name) {
+                                // An explicit park already recorded this
+                                // ref: its evidence stands as written.
+                                Ok(Some(candidate))
+                                    if recorded_parked_candidate_binds(
+                                        &ledger_clone,
+                                        execution_id,
+                                        &candidate,
+                                    ) => {}
                                 Ok(Some(candidate)) => {
                                     if let Err(error) = persist_parked_candidate_evidence(
                                         &ledger_clone,
@@ -6321,7 +6343,7 @@ impl WorkflowExecutor {
                 return;
             }
         };
-        record.evidence.parked_candidate = Some(parked_execution_from_workspace(&candidate));
+        record.evidence.parked_candidate = Some(candidate.to_parked_execution());
         record.evidence.auto_parked = true;
         match persist_parked_candidate_evidence(
             self.dispatcher.ledger(),
@@ -9140,30 +9162,41 @@ pub fn persist_parked_candidate_evidence(
     candidate: &ParkedWorkspace,
     auto_parked: bool,
 ) -> kata_types::error::KataResult<()> {
+    let parked = candidate.to_parked_execution();
+    // The identity is not compared: each recorder reads it back with its own
+    // richness (a `workspace_effect` park's resolve, the operator's park, a
+    // closeout's lookup), and the ref and commit are what the repository fixes.
+    let records_this_park = |evidence: &ExecutionEvidence| {
+        evidence.auto_parked == auto_parked
+            && evidence.parked_candidate.as_ref().is_some_and(|held| {
+                held.status == parked.status
+                    && held.parked_ref == parked.parked_ref
+                    && held.commit_sha == parked.commit_sha
+            })
+    };
+    let existing = ledger.execution_evidence_records(execution_id);
+    if let Some(record) = existing
+        .iter()
+        .find(|record| record.evidence.parked_candidate.is_some())
+    {
+        if records_this_park(&record.evidence) {
+            return Ok(());
+        }
+        return Err(KataError::Storage(format!(
+            "parked-candidate evidence conflict for execution {execution_id}: durable candidate differs from deterministic closeout candidate"
+        )));
+    }
     let evidence = ExecutionEvidence {
         execution_program: None,
-        parked_candidate: Some(parked_execution_from_workspace(candidate)),
+        parked_candidate: Some(parked.clone()),
         auto_parked,
         ..ExecutionEvidence::default()
     };
-    let existing = ledger.execution_evidence_records(execution_id);
-    for record in &existing {
-        if record.evidence.parked_candidate.is_some() {
-            if record.evidence.parked_candidate == evidence.parked_candidate
-                && record.evidence.auto_parked == auto_parked
-            {
-                return Ok(());
-            }
-            return Err(KataError::Storage(format!(
-                "parked-candidate evidence conflict for execution {execution_id}: durable candidate differs from deterministic closeout candidate"
-            )));
-        }
-    }
     if ledger
         .append_execution_evidence_claimed(
             execution_id,
-            "terminal_parked_candidate:v1",
-            evidence.clone(),
+            kata_core::TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+            evidence,
         )?
         .is_some()
     {
@@ -9171,8 +9204,8 @@ pub fn persist_parked_candidate_evidence(
     }
     if ledger
         .execution_evidence_records(execution_id)
-        .into_iter()
-        .any(|record| record.evidence == evidence)
+        .iter()
+        .any(|record| records_this_park(&record.evidence))
     {
         Ok(())
     } else {
@@ -9241,15 +9274,24 @@ fn persist_closeout_park_refusal_evidence(
     }
 }
 
-fn parked_execution_from_workspace(
+/// Whether `execution_id`'s recorded parked candidate — explicit or automatic —
+/// names `candidate`'s ref and commit. A workspace-gone closeout that finds
+/// `parked/<exec>` reads it first: a ref an explicit `workspace_effect` park
+/// already recorded (`auto_parked: false`) is that park, and re-recording it as
+/// an auto-park would be the evidence conflict that keeps the lifecycle
+/// `Terminalizing` forever.
+fn recorded_parked_candidate_binds(
+    ledger: &kata_core::InFlightLedger,
+    execution_id: Ulid,
     candidate: &ParkedWorkspace,
-) -> kata_types::execution::ParkedExecution {
-    kata_types::execution::ParkedExecution {
-        status: "parked".to_string(),
-        parked_ref: candidate.ref_name.clone(),
-        commit_sha: candidate.commit_sha.clone(),
-        identity: candidate.identity.clone(),
-    }
+) -> bool {
+    ledger
+        .execution_evidence_records(execution_id)
+        .into_iter()
+        .filter_map(|record| record.evidence.parked_candidate)
+        .any(|held| {
+            held.parked_ref == candidate.ref_name && held.commit_sha == candidate.commit_sha
+        })
 }
 
 /// Whether `action` is a valid server-side apply action for `decision`, routed

@@ -526,12 +526,15 @@ pub struct ExecutionEvidence {
     /// budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_runtime_authority: Option<ExecutionCheckedRuntimeAuthorityEvidence>,
-    /// Candidate branch created by `kata run park` or by automatic parking
-    /// of a failed isolated execution.
+    /// Candidate branch created by an explicit park — the operator's `kata run
+    /// park`, or a workflow's `stage(agent = "workspace_effect", op = "park")`,
+    /// recorded in the same transaction that resolves that stage — or by a
+    /// closeout's automatic parking. An execution records at most one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_candidate: Option<ParkedExecution>,
-    /// True when this evidence was written by the failure-path automatic
-    /// parker rather than an explicit operator `park` request.
+    /// True when this evidence was written by a closeout's automatic parker
+    /// rather than an explicit park (the operator's request or a workflow's
+    /// `park` stage).
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_parked: bool,
     /// The terminal closeout's park of this execution's candidate was refused

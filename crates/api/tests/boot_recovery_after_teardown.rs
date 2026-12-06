@@ -302,16 +302,29 @@ fn seed_fixture(dir: &Path) {
     write_executable(
         &dir.join("bin/gh"),
         &format!(
-            "#!/bin/sh\nprintf '%s|' \"$@\" >> {d}/gh.log; printf '\\n' >> {d}/gh.log\n\
+            "#!{sh}\nprintf '%s|' \"$@\" >> {d}/gh.log; printf '\\n' >> {d}/gh.log\n\
              case \"$1 $2\" in\n\
                'pr list') echo '[]' ;;\n\
                'pr create') echo 'https://forge.test/o/r/pull/7' ;;\n\
                'repo view') echo \"{{\\\"nameWithOwner\\\":\\\"${{3#*/}}\\\"}}\" ;;\n\
                *) exit 2 ;;\n\
              esac\n",
+            sh = shell_on_path(),
             d = dir.display()
         ),
     );
+}
+
+/// `sh`'s absolute path on this process's `PATH`: a hermetic host need not
+/// carry `/bin/sh`, and a fake `gh` whose interpreter cannot exec reads as a
+/// missing tool.
+fn shell_on_path() -> String {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("sh"))
+        .find(|candidate| candidate.is_file())
+        .expect("`sh` is on PATH")
+        .display()
+        .to_string()
 }
 
 fn jj_provider(repo: &Path) -> Arc<dyn kata_effects_contract::ExecutionWorkspaceProvider> {
@@ -681,6 +694,43 @@ fn head_candidate(dir: &Path, execution: Ulid) -> String {
         .expect("the head row reads")
 }
 
+/// The execution's parked-candidate evidence, read off the raw plane:
+/// `(parked_ref, commit_sha, auto_parked)` for every row that names one.
+fn parked_candidate_evidence(dir: &Path, execution: Ulid) -> Vec<(String, String, bool)> {
+    let conn = raw(dir);
+    let mut statement = conn
+        .prepare("SELECT evidence_json FROM execution_evidence WHERE execution_id = ?1")
+        .unwrap();
+    statement
+        .query_map([execution.to_bytes().as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+        .filter_map(|bytes| {
+            let record: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+            let evidence = &record["evidence"];
+            let parked = evidence.get("parked_candidate")?.as_object()?;
+            Some((
+                parked["parked_ref"].as_str().unwrap().to_owned(),
+                parked["commit_sha"].as_str().unwrap().to_owned(),
+                evidence["auto_parked"].as_bool().unwrap_or(false),
+            ))
+        })
+        .collect()
+}
+
+/// The explicit park's evidence — one row naming `parked/<exec>` at the commit
+/// git's ref names, `auto_parked: false`.
+fn assert_explicit_park_evidence(dir: &Path, execution: Ulid) {
+    let commit = git_rev(&dir.join("repo"), &format!("refs/heads/parked/{execution}"))
+        .expect("the parked ref resolves in git");
+    assert_eq!(
+        parked_candidate_evidence(dir, execution),
+        [(format!("parked/{execution}"), commit, false)],
+        "the explicit park's evidence names git's parked commit"
+    );
+}
+
 /// A recovery that settled the pending effects and died again before the
 /// run moved on: a main re-opened over the node runs the effect sweep alone —
 /// the production door the pre-fold pass calls — and is dropped.
@@ -853,6 +903,10 @@ async fn a_main_killed_after_the_park_published_boots_and_resolves_it() {
     );
     assert!(!workspace_dir(dir, execution).exists());
     assert_eq!(attempt_states(dir, execution, "ship"), ["pending"]);
+    assert!(
+        parked_candidate_evidence(dir, execution).is_empty(),
+        "the child died before its resolve recorded any evidence"
+    );
 
     let (_rig, executor) = boot_node(dir);
     assert_eq!(
@@ -867,6 +921,7 @@ async fn a_main_killed_after_the_park_published_boots_and_resolves_it() {
         git_rev(&dir.join("repo"), &parked).as_deref(),
         Some(candidate.as_str())
     );
+    assert_explicit_park_evidence(dir, execution);
 }
 
 /// **A park that resolved, then the main died before the run moved on.** As
@@ -892,6 +947,8 @@ async fn a_main_killed_after_the_park_resolved_boots_and_completes() {
     settle_pending_effects_and_die(dir, execution);
     assert_eq!(attempt_states(dir, execution, "ship"), ["completed"]);
     assert_eq!(lifecycle_state(dir, execution), "running");
+    // The sweep's resolve committed the evidence with the attempt's terminal.
+    assert_explicit_park_evidence(dir, execution);
     let parked = format!("refs/heads/parked/{execution}");
     let candidate = head_candidate(dir, execution);
 
@@ -907,6 +964,7 @@ async fn a_main_killed_after_the_park_resolved_boots_and_completes() {
         git_rev(&dir.join("repo"), &parked).as_deref(),
         Some(candidate.as_str())
     );
+    assert_explicit_park_evidence(dir, execution);
 }
 
 /// **A promote whose landing parked for revalidation, its teardown done and
@@ -1352,6 +1410,7 @@ async fn a_main_killed_inside_the_park_teardown_boots_and_finishes_it() {
         git_rev(&dir.join("repo"), &parked).as_deref(),
         Some(candidate.as_str())
     );
+    assert_explicit_park_evidence(dir, execution);
 }
 
 /// Every regular file under `dir`, recursively.

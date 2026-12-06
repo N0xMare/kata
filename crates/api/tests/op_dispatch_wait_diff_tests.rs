@@ -924,3 +924,559 @@ async fn candidate_diff_refusals_are_typed() {
     .await;
     assert_eq!(same.total_bytes, Some(0));
 }
+
+// ===========================================================================
+// A workflow's own `park` stage — the parked-candidate evidence its resolve
+// records, read by every surface and checked against git.
+// ===========================================================================
+
+/// The validation criterion the park packs declare, and the proof stage's
+/// stdout that passes it.
+const PARK_CRITERIA: &str = r#"validation_criteria = [validation_criterion("proof", description = "the proof stage", stage = "proof", required = True)]"#;
+const PARK_PASSING: &str = r#"{"criteria":[{"criterion_id":"proof","status":"passed"}]}"#;
+
+/// A main over `<dir>/node` — a real `oci` node: the rig's planes, its
+/// bookkeeper, result reactor and delivery service, and an executor wired to
+/// the jj provider over `<dir>/repo`. Opened again over the same directory it is
+/// a restarted main.
+fn park_node(
+    dir: &std::path::Path,
+) -> (
+    kata_workflow::test_harness::OciNodeRig,
+    Arc<WorkflowExecutor>,
+) {
+    use kata_workflow::test_harness::{OCI_RIG_WORKER, OciNodeRig};
+    kata_types::node_profile::mark_node_installed();
+    let rig = OciNodeRig::open(&dir.join("node"));
+    rig.declare_bound_environment();
+    let bookkeeper = Arc::clone(&rig.dispatcher);
+    tokio::spawn(async move { bookkeeper.run_bookkeeper().await });
+    let reactor = kata_workflow::reactor::ResultReactor::new(
+        smol_str::SmolStr::new(OCI_RIG_WORKER),
+        Arc::clone(&rig.main_side),
+        Arc::clone(&rig.dispatcher),
+        Arc::new(kata_transport::heartbeat::HeartbeatMonitor::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )),
+    );
+    tokio::spawn(async move { reactor.run().await });
+    let provider: Arc<dyn kata_effects_contract::ExecutionWorkspaceProvider> = Arc::new(
+        <kata_vcs::JjBackend as kata_vcs::VcsBackend>::open(&dir.join("repo"))
+            .expect("open jj backend"),
+    );
+    let executor = Arc::new(
+        WorkflowExecutor::new(
+            Arc::clone(&rig.dispatcher),
+            Arc::clone(&rig.supervisor),
+            Arc::new(kata_program::library::WorkflowLibrary::new(vec![])),
+        )
+        .with_execution_lifecycle(rig.dispatcher.execution_lifecycle())
+        .with_cache_store(Arc::clone(&rig.store))
+        .with_workspace_provider(provider),
+    );
+    let delivery = kata_workflow::delivery_service::DeliveryService::new(
+        Arc::clone(executor.execution_lifecycle().db()),
+        Arc::clone(rig.dispatcher.ledger()),
+    );
+    delivery.catch_up().expect("initial delivery");
+    tokio::spawn(async move { delivery.run().await });
+    (rig, executor)
+}
+
+/// `<dir>/repo` with one commit on `main`; answers that commit.
+fn seed_park_repo(dir: &std::path::Path) -> String {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    kata_test_utils::git::init_git_repo_at(&repo);
+    git(&repo, &["rev-parse", "main"]).trim().to_owned()
+}
+
+/// Before `stage` submits, write `shipped.txt` into the execution's workspace,
+/// snapshot it as a writable stage's edit would, and record the new `@` as the
+/// head row's candidate (raw: the apply door is crate-private) — so the run's
+/// `commit` finalizes a candidate whose tree differs from the base.
+fn edit_before(stage: &'static str, dir: &std::path::Path, op_path: std::path::PathBuf) {
+    let repo = dir.join("repo");
+    kata_workflow::test_harness::interleave_before_a_stage_submit(Arc::new(
+        move |execution_id, submitted| {
+            use kata_effects_contract::{ExecutionWorkspaceKey, ExecutionWorkspaceProvider};
+            if submitted != stage {
+                return;
+            }
+            let backend = <kata_vcs::JjBackend as kata_vcs::VcsBackend>::open(&repo)
+                .expect("open jj backend");
+            let key = ExecutionWorkspaceKey::execution(execution_id);
+            let handle = ExecutionWorkspaceProvider::lookup_workspace(&backend, &key)
+                .unwrap()
+                .expect("the execution workspace stands before its commit");
+            std::fs::write(handle.path.join("shipped.txt"), "the stage wrote this\n").unwrap();
+            kata_vcs::VcsBackend::commit(
+                &backend,
+                &kata_types::AgentId(execution_id),
+                "a writable stage's edit",
+            )
+            .unwrap();
+            let candidate =
+                ExecutionWorkspaceProvider::workspace_effect_candidate_commit(&backend, &key)
+                    .unwrap()
+                    .expect("the workspace names its @");
+            let moved = rusqlite::Connection::open(&op_path)
+                .unwrap()
+                .execute(
+                    "UPDATE execution_work_tree_heads SET candidate_commit_id = ?1 \
+                     WHERE execution_id = ?2",
+                    rusqlite::params![candidate, execution_id.to_bytes().as_slice()],
+                )
+                .unwrap();
+            assert_eq!(moved, 1, "the head row's candidate moved");
+        },
+    ));
+}
+
+/// Every execution-evidence row of `execution`, read through a SECOND, read-only
+/// handle on the operational db.
+fn raw_evidence_rows(op_path: &std::path::Path, execution: Ulid) -> Vec<Value> {
+    let conn =
+        rusqlite::Connection::open_with_flags(op_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut statement = conn
+        .prepare("SELECT evidence_json FROM execution_evidence WHERE execution_id = ?1")
+        .unwrap();
+    statement
+        .query_map([execution.to_bytes().as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+        .map(|bytes| {
+            let record: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+            record["evidence"].clone()
+        })
+        .collect()
+}
+
+/// The one raw evidence row an explicit park recorded: `parked/<exec>` at
+/// `commit`, `auto_parked` false.
+fn assert_raw_explicit_park(op_path: &std::path::Path, execution: Ulid, commit: &str) {
+    let rows = raw_evidence_rows(op_path, execution);
+    let parked: Vec<&Value> = rows
+        .iter()
+        .filter(|row| {
+            row.get("parked_candidate")
+                .is_some_and(|value| !value.is_null())
+        })
+        .collect();
+    assert_eq!(
+        parked.len(),
+        1,
+        "exactly one parked-candidate row: {rows:?}"
+    );
+    assert_eq!(parked[0]["parked_candidate"]["status"], "parked");
+    assert_eq!(
+        parked[0]["parked_candidate"]["parked_ref"],
+        format!("parked/{execution}")
+    );
+    assert_eq!(parked[0]["parked_candidate"]["commit_sha"], commit);
+    assert!(
+        parked[0]
+            .get("auto_parked")
+            .is_none_or(|flag| flag == false),
+        "an explicit park is never auto-parked: {}",
+        parked[0]
+    );
+}
+
+/// The lifecycle row's state, read through a second, read-only handle.
+fn raw_lifecycle(op_path: &std::path::Path, execution: Ulid) -> String {
+    rusqlite::Connection::open_with_flags(op_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row(
+            "SELECT state FROM execution_lifecycle WHERE execution_id = ?1",
+            [execution.to_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// **A workflow's `commit → park` is ONE parked candidate every surface agrees
+/// on with git.** The park's resolve records `parked_candidate`
+/// (`auto_parked: false`) — read off a raw read-only handle — naming the commit
+/// git's `parked/<exec>` and `exec-<exec>` both name (the COMMITTED commit, not
+/// the empty `@` on top of it). The live record, the workspace snapshot
+/// (promotion blocked `already_parked`, parking parked and not auto), `observe`
+/// and `candidate_diff` (byte for byte git's diff) read it before any restart;
+/// the operator's `park_candidate` over it is idempotent — its differently-built
+/// identity no conflict; and a restarted main reads the same.
+///
+/// **Would red if:** the park resolve recorded no evidence (no raw row; the
+/// read path backfills `auto_parked: true`; promotion not `already_parked`), or
+/// the operator park compared whole `ParkedExecution` values (a
+/// `parked-candidate evidence conflict`).
+#[kata_test_utils::kata_timeout]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_commit_then_park_records_its_parked_candidate_for_every_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = seed_park_repo(dir.path());
+    let repo = dir.path().join("repo");
+    let (rig, executor) = park_node(dir.path());
+    edit_before("snap", dir.path(), rig.op_path.clone());
+    let pump_dir = Arc::new(tempfile::tempdir().unwrap());
+    let (mock, _pump) = rig.scripted_worker(pump_dir);
+    mock.push(kata_test_utils::MockResponse::Text(PARK_PASSING.to_owned()));
+    let source = format!(
+        "proof = stage(id = \"proof\", agent = \"shell\", run = \"printf 'proof\\\\n'\")\n\
+         snap = stage(id = \"snap\", agent = \"workspace_effect\", op = \"commit\", depends_on = [\"proof\"])\n\
+         ship = stage(id = \"ship\", agent = \"workspace_effect\", op = \"park\", depends_on = [\"snap\"])\n\
+         workflow(\"workflow-park\", root = [proof, snap, ship], worktree_isolated = True, {PARK_CRITERIA})\n"
+    );
+    let program = compile_starlark_execution_program(&source, "workflow-park.star", &[])
+        .expect("the pack compiles");
+    let id = executor
+        .submit_execution_program(program)
+        .expect("the pack submits");
+    let record = wait_terminal(&executor, &id).await;
+    assert_eq!(record.status, ExecutionStatus::Completed, "{record:?}");
+    let execution = Ulid::from_string(&id).unwrap();
+
+    // git: the parked ref IS the committed commit, and it carries the edit.
+    let parked_ref = format!("parked/{id}");
+    let git_commit = git(
+        &repo,
+        &["rev-parse", "--verify", &format!("{parked_ref}^{{commit}}")],
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-parse", "--verify", &format!("exec-{id}^{{commit}}")]
+        )
+        .trim(),
+        git_commit,
+        "the park parked the commit effect's commit, not the empty @ above it"
+    );
+    let git_paths: Vec<String> = git(&repo, &["diff", "--name-only", &base, &git_commit])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(git_paths, ["shipped.txt"]);
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+
+    // The live surfaces, before any restart.
+    let live = executor
+        .try_get_execution(&id)
+        .unwrap()
+        .expect("the execution reads");
+    let parked = live
+        .evidence
+        .parked_candidate
+        .as_ref()
+        .expect("the live record names the parked candidate");
+    assert_eq!(parked.parked_ref, parked_ref);
+    assert_eq!(parked.commit_sha, git_commit);
+    assert!(!live.evidence.auto_parked);
+    let snapshot = executor.execution_workspace_snapshot(execution).unwrap();
+    assert!(!snapshot.promotion.available, "{:?}", snapshot.promotion);
+    assert!(
+        snapshot
+            .promotion
+            .blockers
+            .iter()
+            .any(|blocker| blocker == "already_parked"),
+        "{:?}",
+        snapshot.promotion
+    );
+    assert!(snapshot.parking.parked, "{:?}", snapshot.parking);
+    assert!(!snapshot.parking.auto_parked, "{:?}", snapshot.parking);
+    let observed: kata_op_contract::responses::ObserveResponse = serde_json::from_value(
+        invoke_operation(&executor, Operation::Observe, json!({"execution_id": id}))
+            .await
+            .expect("observe succeeds"),
+    )
+    .expect("typed observe");
+    assert_eq!(observed.parked_ref.as_deref(), Some(parked_ref.as_str()));
+    assert_eq!(
+        observed.candidate_commit.as_deref(),
+        Some(git_commit.as_str())
+    );
+    assert_eq!(observed.changed_files, git_paths);
+    let diff = candidate_diff_ok(&executor, json!({"execution_id": id})).await;
+    assert_eq!(diff.head_commit, git_commit);
+    assert_eq!(diff.base_commit, base);
+    assert_eq!(diff.parked_ref.as_deref(), Some(parked_ref.as_str()));
+    assert_eq!(diff.changed_files, git_paths);
+    assert_eq!(diff.diff, git_diff(&repo, &base, &git_commit, &[]));
+
+    // The operator's park over the workflow's: idempotent, nothing re-recorded.
+    let again = executor
+        .park_candidate(execution, None)
+        .expect("the operator's park adopts the workflow's");
+    assert_eq!(again.ref_name, parked_ref);
+    assert_eq!(again.commit_sha, git_commit);
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+
+    // A restarted main reads the same durable candidate.
+    drop(executor);
+    let (_reopened_rig, reopened) = park_node(dir.path());
+    let reread = reopened
+        .try_get_execution(&id)
+        .unwrap()
+        .expect("the restarted main reads the execution");
+    assert_eq!(
+        reread
+            .evidence
+            .parked_candidate
+            .as_ref()
+            .map(|parked| (parked.parked_ref.as_str(), parked.commit_sha.as_str())),
+        Some((parked_ref.as_str(), git_commit.as_str()))
+    );
+    assert!(!reread.evidence.auto_parked);
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+}
+
+/// **An explicit park beside a failing sibling closes out `Failed`, its park
+/// kept as written.** `ship` parks (and tears the workspace down) while a
+/// sibling branch still runs; the sibling then fails. The closeout finds the
+/// workspace gone and `parked/<exec>` standing — the run's OWN park, already
+/// recorded — so it neither re-records it as an auto-park (the evidence
+/// conflict that would keep the lifecycle `terminalizing`) nor lets the read
+/// path backfill one: the raw lifecycle is `failed` and the raw row stays
+/// `auto_parked: false` at git's parked commit, before and after a restart.
+#[kata_test_utils::kata_timeout]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_park_beside_a_failing_sibling_settles_failed_with_its_park() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_park_repo(dir.path());
+    let repo = dir.path().join("repo");
+    let (rig, executor) = park_node(dir.path());
+    let pump_dir = Arc::new(tempfile::tempdir().unwrap());
+    let (mock, _pump) = rig.scripted_worker(pump_dir);
+    mock.push(kata_test_utils::MockResponse::Text(PARK_PASSING.to_owned()));
+    // `slow`'s answer holds the worker while `ship` parks at the main; `bad`,
+    // after it, fails.
+    mock.push(kata_test_utils::MockResponse::Sleep(1_500));
+    mock.push(kata_test_utils::MockResponse::Hang);
+    let source = format!(
+        "proof = stage(id = \"proof\", agent = \"shell\", run = \"printf 'proof\\\\n'\")\n\
+         ship = stage(id = \"ship\", agent = \"workspace_effect\", op = \"park\", depends_on = [\"proof\"])\n\
+         slow = stage(id = \"slow\", agent = \"shell\", run = \"true\", depends_on = [\"proof\"])\n\
+         bad = stage(id = \"bad\", agent = \"shell\", run = \"false\", depends_on = [\"slow\"])\n\
+         workflow(\"workflow-park-sibling\", root = [proof, ship, slow, bad], worktree_isolated = True, {PARK_CRITERIA})\n"
+    );
+    let program = compile_starlark_execution_program(&source, "workflow-park-sibling.star", &[])
+        .expect("the pack compiles");
+    let id = executor
+        .submit_execution_program(program)
+        .expect("the pack submits");
+    let execution = Ulid::from_string(&id).unwrap();
+    let record = wait_terminal(&executor, &id).await;
+    assert_eq!(record.status, ExecutionStatus::Failed, "{record:?}");
+    let parked_ref = format!("parked/{id}");
+    let git_commit = git(
+        &repo,
+        &["rev-parse", "--verify", &format!("{parked_ref}^{{commit}}")],
+    )
+    .trim()
+    .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while raw_lifecycle(&rig.op_path, execution) == "terminalizing" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(raw_lifecycle(&rig.op_path, execution), "failed");
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+    let live = executor.try_get_execution(&id).unwrap().unwrap();
+    assert_eq!(
+        live.evidence
+            .parked_candidate
+            .as_ref()
+            .map(|parked| parked.commit_sha.as_str()),
+        Some(git_commit.as_str())
+    );
+    assert!(
+        !live.evidence.auto_parked,
+        "the read path backfilled an auto-park"
+    );
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+
+    drop(executor);
+    let (_reopened_rig, reopened) = park_node(dir.path());
+    reopened
+        .resume_in_flight_runs()
+        .expect("the restarted main boots");
+    let reread = reopened.try_get_execution(&id).unwrap().unwrap();
+    assert_eq!(reread.status, ExecutionStatus::Failed);
+    assert!(!reread.evidence.auto_parked);
+    assert_eq!(raw_lifecycle(&rig.op_path, execution), "failed");
+    assert_raw_explicit_park(&rig.op_path, execution, &git_commit);
+}
+
+/// **A resumed failed-run closeout keeps an explicit park as written.** The
+/// run's own park already published `parked/<exec>`, tore the workspace down
+/// and recorded `auto_parked: false` under the parked-candidate claim (what a
+/// `park` stage's resolve commits); then a stage fails and the run resumes. Its
+/// workspace-gone closeout finds that ref — and, its evidence already binding
+/// the ref and commit, records nothing: the raw lifecycle settles `failed` with
+/// the ONE explicit row standing.
+///
+/// **Would red if:** the closeout re-recorded the ref as an auto-park (the
+/// `parked-candidate evidence conflict` keeps the lifecycle `terminalizing`).
+#[kata_test_utils::kata_timeout]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_failed_closeout_keeps_an_explicit_park_as_written() {
+    use kata_effects_contract::{ExecutionWorkspaceKey, ExecutionWorkspaceProvider};
+    let rig = candidate_rig(
+        "closeout-keeps-explicit-park",
+        &[("shipped.txt", "shipped\n")],
+        true,
+    );
+    let execution = rig.execution_id;
+    let op_path = rig.op_dir.path().join("operational.db");
+    let key = ExecutionWorkspaceKey::execution(execution);
+    let parked = ExecutionWorkspaceProvider::park_workspace(&*rig.probe, &key, None)
+        .expect("the run's own park");
+    assert!(
+        ExecutionWorkspaceProvider::lookup_workspace(&*rig.probe, &key)
+            .unwrap()
+            .is_none(),
+        "the park tore the workspace down"
+    );
+    let executor = Arc::clone(&rig.stack.executor);
+    executor
+        .dispatcher_for_test()
+        .ledger()
+        .append_execution_evidence_claimed(
+            execution,
+            kata_core::TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+            kata_types::execution::ExecutionEvidence {
+                parked_candidate: Some(parked.to_parked_execution()),
+                auto_parked: false,
+                ..kata_types::execution::ExecutionEvidence::default()
+            },
+        )
+        .expect("record the explicit park")
+        .expect("the claim is fresh");
+    let git_commit = git(
+        rig.repo.path(),
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("parked/{execution}^{{commit}}"),
+        ],
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(git_commit, parked.commit_sha);
+    assert_raw_explicit_park(&op_path, execution, &git_commit);
+
+    executor
+        .dispatcher_for_test()
+        .mark_failed_and_fold_attempt(rig.attempt, "injected stage failure")
+        .expect("persist the failed stage");
+    assert_eq!(executor.resume_in_flight_runs().unwrap(), [execution]);
+    let id = execution.to_string();
+    let record = wait_terminal(&executor, &id).await;
+    assert_eq!(record.status, ExecutionStatus::Failed);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while raw_lifecycle(&op_path, execution) == "terminalizing" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(raw_lifecycle(&op_path, execution), "failed");
+    assert_raw_explicit_park(&op_path, execution, &git_commit);
+    let live = executor.try_get_execution(&id).unwrap().unwrap();
+    assert!(!live.evidence.auto_parked);
+    assert_eq!(
+        live.evidence
+            .parked_candidate
+            .map(|parked| parked.commit_sha),
+        Some(git_commit)
+    );
+}
+
+/// **A `Terminalizing` failed-run repair keeps an explicit park as written.**
+/// Exercises `repair_terminalizing_execution`'s `recorded_parked_candidate_binds`
+/// guard directly: after an explicit park tears down the workspace and writes
+/// `auto_parked: false` under `TERMINAL_PARKED_CANDIDATE_CLAIM_KEY`, a failed
+/// closeout latches `Terminalizing` and crashes before finishing. Boot repair
+/// (`resume_in_flight_runs`) sees the standing `parked/<exec>` ref already bound
+/// by the explicit park, records no conflicting auto-park, and settles `failed`.
+#[kata_test_utils::kata_timeout]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminalizing_failed_repair_keeps_an_explicit_park_as_written() {
+    use kata_effects_contract::{ExecutionWorkspaceKey, ExecutionWorkspaceProvider};
+    let rig = candidate_rig(
+        "terminalizing-repair-keeps-explicit-park",
+        &[("shipped.txt", "shipped\n")],
+        true,
+    );
+    let execution = rig.execution_id;
+    let op_path = rig.op_dir.path().join("operational.db");
+    let key = ExecutionWorkspaceKey::execution(execution);
+    let parked = ExecutionWorkspaceProvider::park_workspace(&*rig.probe, &key, None)
+        .expect("the run's own park");
+    assert!(
+        ExecutionWorkspaceProvider::lookup_workspace(&*rig.probe, &key)
+            .unwrap()
+            .is_none(),
+        "the park tore the workspace down"
+    );
+    let executor = Arc::clone(&rig.stack.executor);
+    executor
+        .dispatcher_for_test()
+        .ledger()
+        .append_execution_evidence_claimed(
+            execution,
+            kata_core::TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+            kata_types::execution::ExecutionEvidence {
+                parked_candidate: Some(parked.to_parked_execution()),
+                auto_parked: false,
+                ..kata_types::execution::ExecutionEvidence::default()
+            },
+        )
+        .expect("record the explicit park")
+        .expect("the claim is fresh");
+    let git_commit = git(
+        rig.repo.path(),
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("parked/{execution}^{{commit}}"),
+        ],
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(git_commit, parked.commit_sha);
+
+    executor
+        .dispatcher_for_test()
+        .mark_failed_and_fold_attempt(rig.attempt, "injected stage failure")
+        .expect("persist the failed stage");
+    executor
+        .execution_lifecycle()
+        .begin_terminalization(
+            execution,
+            kata_workflow::execution_program_store::ExecutionLifecycleState::Failed,
+            &kata_workflow::execution_program_store::ExecutionTerminalReason::new(
+                "failed",
+                "injected terminalizing crash after explicit park",
+            ),
+        )
+        .expect("latch Terminalizing Failed");
+    assert_eq!(raw_lifecycle(&op_path, execution), "terminalizing");
+
+    // Boot repair runs `repair_terminalizing_execution` synchronously (no runner
+    // spawned) and settles the Terminalizing run directly to `failed`.
+    assert_eq!(executor.resume_in_flight_runs().unwrap(), [execution]);
+    assert_eq!(raw_lifecycle(&op_path, execution), "failed");
+    assert_raw_explicit_park(&op_path, execution, &git_commit);
+    let id = execution.to_string();
+    let live = executor.try_get_execution(&id).unwrap().unwrap();
+    assert_eq!(live.status, ExecutionStatus::Failed);
+    assert!(!live.evidence.auto_parked);
+    assert_eq!(
+        live.evidence
+            .parked_candidate
+            .map(|parked| parked.commit_sha),
+        Some(git_commit)
+    );
+}

@@ -34,14 +34,15 @@ use std::sync::Arc;
 
 use kata_core::operational::{
     AttemptLifecycle, HeadCommitAdvance, MainResolution, MainResolvePremise,
-    PendingWorkspaceEffect, WorkspaceEffectSpec,
+    PendingWorkspaceEffect, WorkspaceEffectCompanion, WorkspaceEffectSpec,
 };
-use kata_effects_contract::WorkspaceEffectClass;
 use kata_effects_contract::{
     ExecutionWorkspaceHandle, ExecutionWorkspaceKey, ExecutionWorkspaceProvider,
     FORGE_EXPORT_UNCOMMITTED_CANDIDATE, Forge,
 };
+use kata_effects_contract::{WorkspaceEffectClass, execution_workspace_identity};
 use kata_types::error::{KataError, KataResult};
+use kata_types::execution::ParkedExecution;
 use kata_types::target::{TARGET_NOT_LANDABLE, TargetRefusal};
 use kata_types::workflow::WorkspaceEffectOp;
 use ulid::Ulid;
@@ -116,6 +117,42 @@ pub enum EffectPerformed {
         /// The finalized commit — the head row's new `committed_commit_id`.
         committed_commit: String,
     },
+    /// `park` additionally records the execution's parked-candidate evidence
+    /// (`auto_parked: false`) in the resolving transaction.
+    Park {
+        /// The stage's output envelope.
+        output: serde_json::Value,
+        /// The parked candidate the evidence names.
+        parked: Box<ParkedExecution>,
+    },
+}
+
+/// What a performed effect writes beside its resolve, owned so the borrowed
+/// [`WorkspaceEffectCompanion`] can be lent from it.
+enum OwnedCompanion {
+    Commit {
+        expected_candidate: String,
+        new_candidate: String,
+        committed_commit: String,
+    },
+    Park(Box<ParkedExecution>),
+}
+
+impl OwnedCompanion {
+    fn borrow(&self) -> WorkspaceEffectCompanion<'_> {
+        match self {
+            Self::Commit {
+                expected_candidate,
+                new_candidate,
+                committed_commit,
+            } => WorkspaceEffectCompanion::Commit(HeadCommitAdvance {
+                expected_candidate,
+                new_candidate,
+                committed_commit,
+            }),
+            Self::Park(parked) => WorkspaceEffectCompanion::Park(parked),
+        }
+    }
 }
 
 /// The envelope one `workspace_effect` stage's recorded output carries —
@@ -371,7 +408,7 @@ impl Dispatcher {
         // (the `commit` verb's post-publish checkout failure is exactly that),
         // so it propagates and leaves the attempt `pending` for the sweep's
         // repository-facts classify — the same shape `apply_and_resolve` uses.
-        let (output_value, reason_value, update) = match performed {
+        let (output_value, reason_value, companion) = match performed {
             Ok(EffectPerformed::Output(output)) => (Some(output), None, None),
             Ok(EffectPerformed::Commit {
                 output,
@@ -381,8 +418,15 @@ impl Dispatcher {
             }) => (
                 Some(output),
                 None,
-                Some((expected_candidate, new_candidate, committed_commit)),
+                Some(OwnedCompanion::Commit {
+                    expected_candidate,
+                    new_candidate,
+                    committed_commit,
+                }),
             ),
+            Ok(EffectPerformed::Park { output, parked }) => {
+                (Some(output), None, Some(OwnedCompanion::Park(parked)))
+            }
             Err(KataError::Validation(reason)) => (None, Some(reason), None),
             Err(error) => return Err(error),
         };
@@ -394,19 +438,21 @@ impl Dispatcher {
                 terminal_charge: None,
             }
         };
-        let update_ref = update
-            .as_ref()
-            .map(|(expected, new, committed)| HeadCommitAdvance {
-                expected_candidate: expected,
-                new_candidate: new,
-                committed_commit: committed,
-            });
         // A crash AFTER the resolve commits and before this returns is benign —
-        // the attempt is terminal and the sweep drains nothing.
-        if db
-            .resolve_workspace_effect_attempt(attempt_id, update_ref.as_ref(), &resolution)?
-            .is_none()
+        // the attempt is terminal, its park evidence committed with it, and the
+        // sweep drains nothing.
+        let resolved = db.resolve_workspace_effect_attempt(
+            attempt_id,
+            companion.as_ref().map(OwnedCompanion::borrow),
+            &resolution,
+        )?;
+        if let Some(evidence) = resolved
+            .as_ref()
+            .and_then(|resolved| resolved.recorded_evidence.clone())
         {
+            self.ledger().cache_execution_evidence(evidence);
+        }
+        if resolved.is_none() {
             // Premise lapsed between the drivable re-check and the resolve:
             // under the perform lock the only other settler is the outcome's
             // terminalization drain, which marks the attempt `cancelled` in
@@ -468,23 +514,27 @@ impl Dispatcher {
                 // spec metadata, never the ref name (execution-scoped refs are
                 // unambiguous under recovery and cannot collide cross-execution).
                 let ref_name = provider.parked_ref_name(&key, None);
-                if let Some(sha) = Self::parked_ref_commit(provider, &key, &ref_name)?
-                    && sha == spec.delivered_commit
+                if let Some(parked) = provider.lookup_parked_workspace(&key, &ref_name)?
+                    && parked.commit_sha == spec.delivered_commit
                 {
                     Self::finish_owed_teardown(provider, &key, &tag)?;
-                    return Ok(EffectPerformed::Output(effect_output(
+                    let output = effect_output(
                         stage_name,
                         effect_envelope(
                             spec.op,
                             serde_json::json!({
-                                "ref_name": ref_name,
-                                "commit_sha": sha,
+                                "ref_name": parked.ref_name,
+                                "commit_sha": parked.commit_sha,
                             })
                             .as_object()
                             .cloned()
                             .unwrap_or_default(),
                         ),
-                    )));
+                    );
+                    return Ok(EffectPerformed::Park {
+                        output,
+                        parked: Box::new(parked.to_parked_execution()),
+                    });
                 }
                 let parked = provider.park_workspace_effect(
                     &key,
@@ -492,7 +542,7 @@ impl Dispatcher {
                     &spec.delivered_commit,
                     &tag,
                 )?;
-                Ok(EffectPerformed::Output(effect_output(
+                let output = effect_output(
                     stage_name,
                     effect_envelope(
                         spec.op,
@@ -504,7 +554,11 @@ impl Dispatcher {
                         .cloned()
                         .unwrap_or_default(),
                     ),
-                )))
+                );
+                Ok(EffectPerformed::Park {
+                    output,
+                    parked: Box::new(parked.to_parked_execution()),
+                })
             }
             WorkspaceEffectOp::Promote => {
                 // Reconcile-first: a promote whose landing already ran classifies
@@ -581,17 +635,6 @@ impl Dispatcher {
                  drive_forge_export"
             ))),
         }
-    }
-
-    /// The parked ref's commit, if it resolves — the park reconcile-first's read.
-    fn parked_ref_commit(
-        provider: &Arc<dyn ExecutionWorkspaceProvider>,
-        key: &ExecutionWorkspaceKey,
-        ref_name: &str,
-    ) -> KataResult<Option<String>> {
-        Ok(provider
-            .lookup_parked_workspace(key, ref_name)?
-            .map(|parked| parked.commit_sha))
     }
 
     /// The teardown a performed `park` or `promote` still owes. Both verbs
@@ -920,11 +963,11 @@ impl Dispatcher {
                 );
                 db.resolve_workspace_effect_attempt(
                     attempt.attempt_id,
-                    Some(&HeadCommitAdvance {
+                    Some(WorkspaceEffectCompanion::Commit(HeadCommitAdvance {
                         expected_candidate: &attempt.spec.candidate_commit,
                         new_candidate: &new_wc_commit_id,
                         committed_commit: &commit_sha,
-                    }),
+                    })),
                     &MainResolution::Complete { output: &output },
                 )?;
                 Ok(())
@@ -947,11 +990,32 @@ impl Dispatcher {
                         .unwrap_or_default(),
                     ),
                 );
-                db.resolve_workspace_effect_attempt(
+                // The identity a parked ref reads back as — the one
+                // `lookup_parked_workspace` composes; the evidence binds the
+                // ref and the commit, which the repository fixes.
+                let parked = ParkedExecution {
+                    status: "parked".to_owned(),
+                    parked_ref: ref_name.clone(),
+                    commit_sha: commit_sha.clone(),
+                    identity: Some(execution_workspace_identity(
+                        &key,
+                        provider.backend(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(ref_name.clone()),
+                        Some(commit_sha.clone()),
+                    )),
+                };
+                let resolved = db.resolve_workspace_effect_attempt(
                     attempt.attempt_id,
-                    None,
+                    Some(WorkspaceEffectCompanion::Park(&parked)),
                     &MainResolution::Complete { output: &output },
                 )?;
+                if let Some(evidence) = resolved.and_then(|resolved| resolved.recorded_evidence) {
+                    self.ledger().cache_execution_evidence(evidence);
+                }
                 Ok(())
             }
             WorkspaceEffectClass::Promoted {

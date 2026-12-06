@@ -45,12 +45,38 @@ use kata_types::workflow::{ForgeExportSpec, WorkspaceEffectOp};
 use rusqlite::{OptionalExtension, params};
 use ulid::Ulid;
 
+use super::evidence::{
+    ExecutionEvidenceClaimOutcome, ExecutionEvidenceRecord, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+    claim_and_insert_evidence_in_tx, claimed_execution_evidence_in_tx,
+};
 use super::main_attempt::{
     MAIN_ATTEMPT_PARKED_KIND, MainAttemptSpec, MainOperation, MainResolution,
     MainResolutionPayload, MainResolvePremise,
 };
 use super::work_tree_head::HeadCommitAdvance;
 use super::{AttemptLifecycle, OperationalDb, TransitionEffect, TransitionWrite};
+
+/// What a `completed` `workspace_effect` resolve writes beside the attempt's
+/// terminal, in the same transaction.
+pub enum WorkspaceEffectCompanion<'a> {
+    /// A `commit` advances the head row, compare-and-swapped on the candidate
+    /// the attempt was claimed against.
+    Commit(HeadCommitAdvance<'a>),
+    /// A `park` records the execution's parked-candidate evidence
+    /// (`auto_parked: false`) under [`TERMINAL_PARKED_CANDIDATE_CLAIM_KEY`].
+    Park(&'a kata_types::execution::ParkedExecution),
+}
+
+/// A `workspace_effect` resolve that committed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedWorkspaceEffect {
+    /// The resolving transition's sequence.
+    pub seq: i64,
+    /// The parked-candidate evidence row a `park` companion recorded — or the
+    /// identical one an earlier resolve already recorded; `None` for every
+    /// other companion.
+    pub recorded_evidence: Option<ExecutionEvidenceRecord>,
+}
 
 /// The durable spec an `oci` `workspace_effect` attempt carries — everything
 /// the perform arm, the approval gate and the recovery sweep need.
@@ -179,6 +205,42 @@ pub struct CompletedWorkspaceEffect {
     pub stage_id: String,
     /// The durable spec the claim recorded.
     pub spec: WorkspaceEffectSpec,
+}
+
+/// The row already holding `execution_id`'s parked-candidate claim, when it
+/// records the park `record` would — the same `(status, parked_ref,
+/// commit_sha)` and `auto_parked: false`. Any other holder (an auto-park, a
+/// different commit, a claim whose row is gone) is a conflict that rolls the
+/// resolve back.
+fn claimed_park_matching(
+    tx: &rusqlite::Transaction<'_>,
+    execution_id: Ulid,
+    record: &ExecutionEvidenceRecord,
+) -> KataResult<ExecutionEvidenceRecord> {
+    let existing =
+        claimed_execution_evidence_in_tx(tx, execution_id, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY)?;
+    let binds = |existing: &ExecutionEvidenceRecord| match (
+        &existing.evidence.parked_candidate,
+        &record.evidence.parked_candidate,
+    ) {
+        (Some(held), Some(parked)) => {
+            !existing.evidence.auto_parked
+                && held.status == parked.status
+                && held.parked_ref == parked.parked_ref
+                && held.commit_sha == parked.commit_sha
+        }
+        _ => false,
+    };
+    match existing {
+        Some(existing) if binds(&existing) => Ok(existing),
+        existing => Err(KataError::Storage(format!(
+            "parked-candidate evidence conflict for execution {execution_id}: the park resolve \
+             would record {:?}, but its claim {TERMINAL_PARKED_CANDIDATE_CLAIM_KEY} holds {:?}; \
+             the resolve rolls back",
+            record.evidence.parked_candidate,
+            existing.map(|row| row.evidence),
+        ))),
+    }
 }
 
 /// Decode a main attempt's blob → `Some(spec)` when it is a `workspace_effect`.
@@ -376,12 +438,22 @@ impl OperationalDb {
     }
 
     /// RESOLVE a pending `workspace_effect` attempt — `completed` with `output`
-    /// or `failed` with `reason` — inside ONE writer transaction, and for a
-    /// `commit` op advancing the head row's `candidate_commit_id` and
-    /// `committed_commit_id` compare-and-swapped on the candidate the attempt
-    /// was claimed against (`commit_advance`). A stale candidate rolls the
-    /// resolve back with the `workspace_effect_candidate_moved` refusal, so a
-    /// resolve never lands on a head the attempt did not see.
+    /// or `failed` with `reason` — inside ONE writer transaction, with its
+    /// `companion` in the same commit:
+    ///
+    /// * [`WorkspaceEffectCompanion::Commit`] advances the head row's
+    ///   `candidate_commit_id` and `committed_commit_id` compare-and-swapped on
+    ///   the candidate the attempt was claimed against. A stale candidate rolls
+    ///   the resolve back with the `workspace_effect_candidate_moved` refusal,
+    ///   so a resolve never lands on a head the attempt did not see.
+    /// * [`WorkspaceEffectCompanion::Park`] records the parked-candidate
+    ///   evidence (`auto_parked: false`) under
+    ///   [`TERMINAL_PARKED_CANDIDATE_CLAIM_KEY`], so no crash can leave a
+    ///   `completed` park with no evidence naming its ref. A claim already held
+    ///   by a row naming the same `(status, parked_ref, commit_sha)` with
+    ///   `auto_parked: false` is that row, returned (the identity is not
+    ///   compared: recorders read it back with different richness); any other
+    ///   holder rolls the resolve back with `Storage`.
     ///
     /// Premise: `pending` — a parked gate resolves through
     /// `decide_workspace_effect_approval`, never through this door. A
@@ -391,9 +463,9 @@ impl OperationalDb {
     pub fn resolve_workspace_effect_attempt(
         &self,
         attempt_id: Ulid,
-        commit_advance: Option<&HeadCommitAdvance<'_>>,
+        companion: Option<WorkspaceEffectCompanion<'_>>,
         resolution: &MainResolution<'_>,
-    ) -> KataResult<Option<i64>> {
+    ) -> KataResult<Option<ResolvedWorkspaceEffect>> {
         let execution_id = self
             .attempt(attempt_id)?
             .map(|row| row.execution_id)
@@ -403,18 +475,35 @@ impl OperationalDb {
                 ))
             })?;
         let payload = self.prepare_main_resolution(execution_id, resolution)?;
+        let park_evidence = match &companion {
+            Some(WorkspaceEffectCompanion::Park(parked)) => {
+                let record = ExecutionEvidenceRecord {
+                    id: Ulid::new(),
+                    execution_id,
+                    created_at_ms: kata_types::time::now_ms(),
+                    evidence: kata_types::execution::ExecutionEvidence {
+                        parked_candidate: Some((*parked).clone()),
+                        auto_parked: false,
+                        ..kata_types::execution::ExecutionEvidence::default()
+                    },
+                };
+                let bytes = super::evidence::encode(&record)?;
+                Some((record, bytes))
+            }
+            Some(WorkspaceEffectCompanion::Commit(_)) | None => None,
+        };
         self.in_writer_txn(|tx| {
             super::forge_intent::refuse_open_forge_intent_in_tx(tx, attempt_id)?;
-            let resolved = Self::resolve_main_attempt_in_tx(
+            let Some(seq) = Self::resolve_main_attempt_in_tx(
                 tx,
                 attempt_id,
                 MainResolvePremise::ParkedIn(AttemptLifecycle::Pending),
                 &payload,
-            )?;
-            if resolved.is_none() {
+            )?
+            else {
                 return Ok(None);
-            }
-            if let Some(advance) = commit_advance {
+            };
+            if let Some(WorkspaceEffectCompanion::Commit(advance)) = &companion {
                 let moved = Self::advance_head_past_commit_in_tx(tx, execution_id, advance)?;
                 if !moved {
                     return Err(KataError::Validation(format!(
@@ -426,7 +515,27 @@ impl OperationalDb {
                     )));
                 }
             }
-            Ok(resolved)
+            let Some((record, bytes)) = &park_evidence else {
+                return Ok(Some(ResolvedWorkspaceEffect {
+                    seq,
+                    recorded_evidence: None,
+                }));
+            };
+            let recorded = match claim_and_insert_evidence_in_tx(
+                tx,
+                TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+                record,
+                bytes,
+            )? {
+                ExecutionEvidenceClaimOutcome::Claimed => record.clone(),
+                ExecutionEvidenceClaimOutcome::AlreadyClaimed => {
+                    claimed_park_matching(tx, execution_id, record)?
+                }
+            };
+            Ok(Some(ResolvedWorkspaceEffect {
+                seq,
+                recorded_evidence: Some(recorded),
+            }))
         })
     }
 

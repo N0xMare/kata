@@ -2125,7 +2125,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     WriterTxn {
         scope: "operational/workspace_effect.rs::OperationalDb::resolve_workspace_effect_attempt",
         standing: Standing::NoCell(
-            "The resolving transaction: the effect attempt terminal AND — for `commit` — `execution_work_tree_heads` compare-and-swapped onto the rewritten candidate in one commit. Its post-commit window is armed at `after_workspace_effect_jj_publish_before_resolution` (kata_workflow::workspace_effect); the CAS refusal is what `a_commit_effect_lands_once_and_advances_the_head` and the moved-candidate cell pin",
+            "The resolving transaction: the effect attempt terminal AND — for `commit` — `execution_work_tree_heads` compare-and-swapped onto the rewritten candidate, or — for `park` — the `terminal_parked_candidate:v1` claim and its parked-candidate evidence row (`auto_parked: false`), in one commit. Its pre-commit window is armed at `after_workspace_effect_jj_publish_before_resolution` (kata_workflow::workspace_effect), which leaves neither the terminal nor the evidence; the CAS refusal is what `a_commit_effect_lands_once_and_advances_the_head` and the moved-candidate cell pin, and the park evidence's atomicity, idempotence and conflict rollback what `resolving_a_park_effect_records_parked_candidate_evidence_atomically` (operational_workspace_effect) pins",
         ),
     },
     WriterTxn {

@@ -59,7 +59,7 @@ pub use operational::{
     OPERATIONAL_INDEXES, OPERATIONAL_SCHEMA_VERSION, OPERATIONAL_TABLE_COLUMNS, OPERATIONAL_TABLES,
     OperationalDb, ProgramRecord, ProgramView, RebindOutcome, RefusedFireOutcome,
     ScheduleFiringOutcome, ScheduleFiringRow, ScheduleInstall, ScheduleRow, StoredCasRoot,
-    SubmitOutcome, refuse_newer_operational_schema,
+    SubmitOutcome, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY, refuse_newer_operational_schema,
 };
 pub use sqlite_immutable::inspect_optional_immutable_sqlite;
 pub use telemetry::{

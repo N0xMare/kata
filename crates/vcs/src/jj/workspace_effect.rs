@@ -472,25 +472,28 @@ impl JjBackend {
             // Refuse BEFORE the ref is written and BEFORE the teardown — a park
             // that refused after `remove_workspace` destroyed the work it
             // refused to publish.
-            self.publishable_author("park", &commit_sha)?;
+            let author = self.publishable_author("park", &commit_sha)?;
             workspace_effect_crash_point("before_jj_publish");
             self.set_local_bookmark_tagged(&ref_name, &commit_sha, Some(effect_tag))?;
             workspace_effect_crash_point("after_jj_publish_before_teardown");
             self.remove_workspace_tagged(&agent, Some(effect_tag), barrier)?;
-            let identity = Some(kata_effects_contract::execution_workspace_identity(
-                key,
-                kata_effects_contract::ExecutionWorkspaceBackend::Jj,
-                Some(format!(
-                    "{}{}",
-                    crate::EXECUTION_REF_PREFIX,
-                    key.execution_id
-                )),
-                Some(commit_sha.clone()),
-                self.trunk_name_for_evidence(),
-                None,
-                Some(ref_name.clone()),
-                Some(commit_sha.clone()),
-            ));
+            let identity = Some(
+                kata_effects_contract::execution_workspace_identity(
+                    key,
+                    kata_effects_contract::ExecutionWorkspaceBackend::Jj,
+                    Some(format!(
+                        "{}{}",
+                        crate::EXECUTION_REF_PREFIX,
+                        key.execution_id
+                    )),
+                    Some(commit_sha.clone()),
+                    self.trunk_name_for_evidence(),
+                    None,
+                    Some(ref_name.clone()),
+                    Some(commit_sha.clone()),
+                )
+                .with_author(Some(author)),
+            );
             Ok(ParkedWorkspace {
                 ref_name,
                 commit_sha,

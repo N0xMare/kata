@@ -147,6 +147,14 @@ impl InFlightLedger {
         }
     }
 
+    /// Make an evidence row a durable transaction already committed — a
+    /// `workspace_effect` park's resolve writes its parked candidate beside the
+    /// attempt's terminal — visible to this process's reads, which the bind's
+    /// load would otherwise show only after a restart. Writes nothing durable.
+    pub fn cache_execution_evidence(&self, record: ExecutionEvidenceRecord) {
+        self.evidence_rows.insert(record.id, record);
+    }
+
     pub fn execution_evidence_records(&self, execution_id: Ulid) -> Vec<ExecutionEvidenceRecord> {
         let mut rows = self
             .evidence_rows

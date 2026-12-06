@@ -258,7 +258,7 @@ impl WorkflowExecutor {
             false,
         )
         .map_err(|e| ExecutorError::RunnerBuildFailed(e.to_string()))?;
-        let parked = parked_execution_from_workspace(&candidate);
+        let parked = candidate.to_parked_execution();
         let application = self.controller_application_evidence(
             execution_id,
             context,
@@ -1044,7 +1044,7 @@ impl WorkflowExecutor {
             false,
         )
         .map_err(|e| ExecutorError::RunnerBuildFailed(e.to_string()))?;
-        let parked = parked_execution_from_workspace(&candidate);
+        let parked = candidate.to_parked_execution();
         let resumed_context = ExecutionControllerApplicationContext {
             decision_id: context.decision_id,
             decision: context.decision,
@@ -1141,7 +1141,7 @@ impl WorkflowExecutor {
         if candidate.commit_sha.trim().is_empty() {
             return Ok(None);
         }
-        Ok(Some(parked_execution_from_workspace(&candidate)))
+        Ok(Some(candidate.to_parked_execution()))
     }
 
     /// OBSERVE-ONLY: has this promote claim's side effect DURABLY LANDED?

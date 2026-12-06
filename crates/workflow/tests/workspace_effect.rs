@@ -405,6 +405,57 @@ fn git_rev(repo: &Path, reference: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Every execution-evidence row of the fixture's execution, read through a
+/// SECOND, read-only handle on the operational db — never kata's reader.
+fn raw_evidence(fx: &Fixture) -> Vec<serde_json::Value> {
+    let conn = rusqlite::Connection::open_with_flags(
+        &fx.planes.op_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT evidence_json FROM execution_evidence WHERE execution_id = ?1")
+        .unwrap();
+    stmt.query_map(
+        rusqlite::params![fx.execution_id.to_bytes().as_slice()],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .unwrap()
+    .map(|bytes| {
+        let record: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+        record["evidence"].clone()
+    })
+    .collect()
+}
+
+/// The one durable parked-candidate evidence row an explicit `park` recorded
+/// names `commit` — read off the raw db — with `auto_parked: false`, and the
+/// live ledger already serves the same candidate without a restart.
+fn assert_park_evidence(fx: &Fixture, commit: &str) {
+    let parked_ref = format!("parked/{}", fx.execution_id);
+    let rows = raw_evidence(fx);
+    assert_eq!(rows.len(), 1, "exactly one evidence row: {rows:?}");
+    let evidence = &rows[0];
+    assert_eq!(evidence["parked_candidate"]["status"], "parked");
+    assert_eq!(evidence["parked_candidate"]["parked_ref"], parked_ref);
+    assert_eq!(evidence["parked_candidate"]["commit_sha"], commit);
+    assert!(
+        evidence.get("auto_parked").is_none_or(|flag| flag == false),
+        "an explicit park is never auto-parked: {evidence}"
+    );
+    let live = fx
+        .dispatcher
+        .ledger()
+        .execution_evidence_records(fx.execution_id);
+    let parked = live
+        .iter()
+        .find_map(|record| record.evidence.parked_candidate.clone())
+        .expect("the live ledger serves the committed parked candidate");
+    assert_eq!(parked.parked_ref, parked_ref);
+    assert_eq!(parked.commit_sha, commit);
+    assert!(live.iter().all(|record| !record.evidence.auto_parked));
+}
+
 fn attempt_state(fx: &Fixture, attempt_id: Ulid) -> String {
     let conn = rusqlite::Connection::open(&fx.planes.op_path).unwrap();
     conn.query_row(
@@ -565,6 +616,8 @@ fn a_park_effect_publishes_the_ref_and_removes_the_workspace() {
         "the workspace is torn down"
     );
     assert_eq!(attempt_state(&fx, attempt_id), "completed");
+    let parked_commit = git_rev(&repo, &ref_name).unwrap();
+    assert_park_evidence(&fx, &parked_commit);
     // The sweep sees no pending work on a second pass.
     assert!(
         fx.planes
@@ -780,6 +833,18 @@ fn a_moved_candidate_fails_the_effect_by_name() {
     assert!(
         payload.contains("oci_candidate_diverged"),
         "the typed refusal reached the transition: {payload}"
+    );
+    assert!(
+        git_rev(
+            &dir.path().join("repo"),
+            &format!("parked/{}", fx.execution_id)
+        )
+        .is_none(),
+        "the refused park published no ref"
+    );
+    assert!(
+        raw_evidence(&fx).is_empty(),
+        "a refused park records no parked-candidate evidence"
     );
     spec.candidate_commit.clear();
 }
@@ -1183,6 +1248,10 @@ fn crash_after_workspace_effect_jj_publish_before_resolution() {
         dir.path(),
         "crash_after_workspace_effect_jj_publish_before_resolution",
     );
+    assert!(
+        raw_evidence(&fx).is_empty(),
+        "the child died before its resolve: no evidence row"
+    );
     let key = ExecutionWorkspaceKey::execution(fx.execution_id);
     let ref_name = fx.backend.parked_ref_name(&key, None);
     // The child's verb ran to its end, teardown included; its resolve did not.
@@ -1206,6 +1275,9 @@ fn crash_after_workspace_effect_jj_publish_before_resolution() {
             .is_none(),
         "the workspace the child's verb tore down stays gone"
     );
+    // The crash window left the evidence unwritten; the recovery resolve
+    // wrote it in the same commit as the attempt's terminal.
+    assert_park_evidence(&fx, &spec.candidate_commit);
 }
 
 /// Armed crash AFTER the push landed but BEFORE its receipt
@@ -2856,6 +2928,7 @@ fn a_commit_then_park_parks_the_committed_commit() {
         content["commit_sha"], commit_sha,
         "the park's envelope names the commit git parked"
     );
+    assert_park_evidence(&fx, &commit_sha);
 }
 
 /// **`commit → promote → forge_export` pushes the COMMITTED commit** to the
@@ -3204,7 +3277,7 @@ fn fake_gh(dir: &Path, repo: &Path) -> Arc<dyn kata_effects_contract::Forge> {
     let gh = bin.join("gh");
     std::fs::write(
         &gh,
-        format!(
+        absolute_interpreter(&format!(
             "#!/bin/sh\nprintf '%s|' \"$@\" | tr '\\n' ' ' >> {d}/gh.log; printf '\\n' >> {d}/gh.log\n\
              case \"$1 $2\" in\n\
                'pr list') printf '[]\\n' ;;\n\
@@ -3212,7 +3285,7 @@ fn fake_gh(dir: &Path, repo: &Path) -> Arc<dyn kata_effects_contract::Forge> {
                'repo view') printf '{{\"nameWithOwner\":\"%s\"}}\\n' \"${{3#*/}}\" ;;\n\
              esac\n",
             d = dir.display()
-        ),
+        )),
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -6677,7 +6750,10 @@ fn counted_origin(dir: &Path, repo: &Path) -> std::path::PathBuf {
     let hook = origin.join("hooks").join("post-receive");
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\ncat >> '{}'\n", dir.join("pushes.log").display()),
+        absolute_interpreter(&format!(
+            "#!/bin/sh\ncat >> '{}'\n",
+            dir.join("pushes.log").display()
+        )),
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -6811,7 +6887,7 @@ else:
     .replace("@STATE@", &dir.join("gh-prs.json").display().to_string())
     .replace("@FAULTS@", &dir.join("gh-faults").display().to_string())
     .replace("@LOG@", &dir.join("gh-argv.log").display().to_string());
-    std::fs::write(&gh, script).unwrap();
+    std::fs::write(&gh, absolute_interpreter(&script)).unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     gh
 }
@@ -7373,11 +7449,11 @@ fn a_push_whose_remote_vanishes_stays_open_then_fails_not_performed_with_its_err
     let hook = origin.join("hooks").join("pre-receive");
     std::fs::write(
         &hook,
-        format!(
+        absolute_interpreter(&format!(
             "#!/bin/sh\nmv '{}' '{}'\nexit 1\n",
             origin.display(),
             away.display()
-        ),
+        )),
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8042,8 +8118,31 @@ fn crash_after_forge_pr_receipt_recorded_does_not_recreate_pr() {
 fn pre_receive(origin: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     let hook = origin.join("hooks").join("pre-receive");
-    std::fs::write(&hook, script).unwrap();
+    std::fs::write(&hook, absolute_interpreter(script)).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `script` with its `#!/bin/sh` or `#!/usr/bin/env -S python3` interpreter
+/// line rewritten to that interpreter's absolute path on this process's
+/// `PATH`: a hermetic host need not carry `/bin/sh` or `/usr/bin/env`, and a
+/// fake whose interpreter cannot exec reads as a missing tool, not as the fault
+/// it fakes.
+fn absolute_interpreter(script: &str) -> String {
+    let on_path = |name: &str| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("`{name}` is not on PATH"))
+            .display()
+            .to_string()
+    };
+    if let Some(rest) = script.strip_prefix("#!/bin/sh\n") {
+        return format!("#!{}\n{rest}", on_path("sh"));
+    }
+    if let Some(rest) = script.strip_prefix("#!/usr/bin/env -S python3") {
+        return format!("#!{}{rest}", on_path("python3"));
+    }
+    panic!("an unexpected interpreter line: {script}");
 }
 
 /// **A push the remote declines, at the lease, on the live leg.** The remote's

@@ -151,7 +151,9 @@ pub use chain::{
 #[cfg(any(test, feature = "test-support"))]
 pub use environments::debug_environment_columns;
 pub use environments::{ENVIRONMENT_BOUND_TO_LIVE_ATTEMPT, EnvironmentDeclaration, EnvironmentRow};
-pub use evidence::{ExecutionEvidenceClaimOutcome, ExecutionEvidenceRecord};
+pub use evidence::{
+    ExecutionEvidenceClaimOutcome, ExecutionEvidenceRecord, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+};
 pub use expansion::{
     ExpansionApprovalDecision, ExpansionClaimOutcome, ExpansionGatePark, ExpansionSpec,
     ExpansionVerdict, PendingExpansion, expansion_spec,
@@ -207,9 +209,10 @@ pub use work_tree_head::{
 };
 pub use work_tree_head::{HeadCommitAdvance, WorkTreeHeadAdvance};
 pub use workspace_effect::{
-    CompletedWorkspaceEffect, PendingWorkspaceEffect, WorkspaceEffectApprovalDecision,
-    WorkspaceEffectClaimOutcome, WorkspaceEffectGatePark, WorkspaceEffectGateScope,
-    WorkspaceEffectSpec, WorkspaceEffectVerdict, workspace_effect_spec,
+    CompletedWorkspaceEffect, PendingWorkspaceEffect, ResolvedWorkspaceEffect,
+    WorkspaceEffectApprovalDecision, WorkspaceEffectClaimOutcome, WorkspaceEffectCompanion,
+    WorkspaceEffectGatePark, WorkspaceEffectGateScope, WorkspaceEffectSpec, WorkspaceEffectVerdict,
+    workspace_effect_spec,
 };
 
 pub use schema::{

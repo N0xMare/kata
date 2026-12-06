@@ -482,6 +482,17 @@ workspace standing. That includes a teardown a crash interrupted partway: a dire
 whose working-copy commit the view no longer names is no live workspace
 (`lookup_workspace`), so recovery neither repairs nor classifies its `@`, and the
 teardown, idempotent step by step, finishes it — a directory left half-removed included.
+A `park` stage's resolve — the perform's, its reconcile-first's and
+the sweep's alike — records the execution's `parked_candidate` evidence (`auto_parked:
+false`, under the claim `terminal_parked_candidate:v1`) in the SAME transaction as the
+attempt's terminal (`WorkspaceEffectCompanion::Park`), so no crash leaves a completed park
+with no evidence, and `observe`, `candidate_diff` and promotion's `already_parked` read
+the run's own park live. A claim already held by the same `(parked_ref, commit_sha)` as an
+explicit park is that park (the identity is not compared); any other holder rolls the
+resolve back. The operator's `park_candidate` over it is idempotent by the same rule, and a
+workspace-gone closeout that finds the ref bound by recorded evidence
+(`recorded_parked_candidate_binds`) records nothing rather than conflict it into an
+auto-park.
 When the sweep cannot classify a pending effect at all — the workspace lookup or the op's
 classify returns an error, a typed one included (the frozen branch gone after a rename) —
 it records the attempt failed under

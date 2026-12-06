@@ -153,6 +153,21 @@ pub struct ParkedWorkspace {
     pub identity: Option<ExecutionWorkspaceIdentity>,
 }
 
+impl ParkedWorkspace {
+    /// The execution evidence's `parked_candidate` for this park — the one
+    /// mapping every recorder (the operator park, the closeout parks, a
+    /// `workspace_effect` park's resolve) writes.
+    #[must_use]
+    pub fn to_parked_execution(&self) -> kata_types::execution::ParkedExecution {
+        kata_types::execution::ParkedExecution {
+            status: "parked".to_owned(),
+            parked_ref: self.ref_name.clone(),
+            commit_sha: self.commit_sha.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
 /// Durable reference created by integrating a workspace into the trusted base.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotedWorkspace {

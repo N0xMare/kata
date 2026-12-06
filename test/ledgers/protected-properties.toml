@@ -3922,6 +3922,38 @@ at = "docs/spec/protected-properties.md#workspace-effect"
 quote = "`workspace_effect` ops (park, promote, commit, forge export) run at the main as typed, authorized, op-log-tagged effects"
 
 [[construct.cell]]
+package = "kata-core"
+binary = "operational_workspace_effect"
+test = "resolving_a_park_effect_records_parked_candidate_evidence_atomically"
+kind = "host-free"
+layer = "L1"
+pins = "a `park` resolve (`WorkspaceEffectCompanion::Park`) commits the attempt `completed` AND one `execution_evidence` row with its `terminal_parked_candidate:v1` claim (`auto_parked` false, the parked ref and commit) — read through a second read-only handle; a second park resolve naming the same ref and commit with a richer identity answers the recorded row and writes nothing; one naming another commit is a `Storage` `parked-candidate evidence conflict` that rolls its own resolve back (the attempt stays `pending`, still one row). Red with the park evidence dropped from the resolve"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_workflow_commit_then_park_records_its_parked_candidate_for_every_surface"
+kind = "host-free"
+layer = "L1"
+pins = "a real `oci` node runs proof → commit → park over a stage-written file: git's `parked/<exec>` and `exec-<exec>` name the same committed commit; ONE raw `parked_candidate` row (read-only handle) names it with `auto_parked` false; before any restart the live record, the workspace snapshot (promotion unavailable with `already_parked`, parking parked and not auto), `observe` (parked ref, candidate commit, git's `--name-only` paths) and `candidate_diff` (head, base, ref, byte-for-byte `git diff`) agree; the operator's `park_candidate` over it succeeds and writes nothing; a restarted main reads the same. Red with the park evidence dropped from the resolve (no row; an auto-park backfilled) and with the operator park comparing whole `ParkedExecution` values (an evidence conflict)"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "an_explicit_park_beside_a_failing_sibling_settles_failed_with_its_park"
+kind = "host-free"
+layer = "L1"
+pins = "a real `oci` node runs a park stage beside a sibling branch that then fails: the run reads Failed, the raw lifecycle row reads `failed` (never stuck `terminalizing`) and ONE raw `parked_candidate` row names git's `parked/<exec>` commit with `auto_parked` false — live, and after a restarted main boots"
+
+[[construct.cell]]
+package = "kata-api"
+binary = "op_dispatch_wait_diff_tests"
+test = "a_resumed_failed_closeout_keeps_an_explicit_park_as_written"
+kind = "host-free"
+layer = "L1"
+pins = "an explicit park (ref published, workspace torn down, `auto_parked` false under `terminal_parked_candidate:v1`) then a failed stage and a resume: the workspace-gone resumed closeout finds `parked/<exec>` bound by that evidence and records nothing — the raw lifecycle reads `failed`, ONE raw parked-candidate row stands at git's commit, `auto_parked` false. Red with `recorded_parked_candidate_binds` answering false: the closeout's auto-park conflicts and the run never settles"
+
+[[construct.cell]]
 package = "kata-workflow"
 binary = "workspace_effect"
 test = "a_commit_effect_lands_once_and_advances_the_head"
@@ -3935,7 +3967,7 @@ binary = "workspace_effect"
 test = "a_park_effect_publishes_the_ref_and_removes_the_workspace"
 kind = "host-free"
 layer = "L1"
-pins = "the parked ref names the recorded candidate (read by git), the workspace is torn down, the attempt completes and the sweep then finds no pending workspace effect"
+pins = "the parked ref names the recorded candidate (read by git), the workspace is torn down, the attempt completes and the sweep then finds no pending workspace effect; ONE raw `execution_evidence` row (second read-only handle) records `parked_candidate` at `parked/<exec>` and git's parked commit with `auto_parked` false, and the live ledger serves it without a restart"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -4127,7 +4159,7 @@ binary = "workspace_effect"
 test = "a_commit_then_park_parks_the_committed_commit"
 kind = "host-free"
 layer = "L1"
-pins = "after a `commit`, a `park` claimed through the provider's delivered-commit rule parks the COMMITTED commit: `parked/<exec>` is the commit envelope's `commit_sha` (cross-checked against git's `exec-<id>`) and its subject is the effect's description, read by git; the park envelope names that commit and the workspace is gone — never the empty `@` the commit left. Red at the base: the ref named an undescribed commit whose parent was `exec-<id>`"
+pins = "after a `commit`, a `park` claimed through the provider's delivered-commit rule parks the COMMITTED commit: `parked/<exec>` is the commit envelope's `commit_sha` (cross-checked against git's `exec-<id>`) and its subject is the effect's description, read by git; the park envelope names that commit and the workspace is gone — never the empty `@` the commit left. Red at the base: the ref named an undescribed commit whose parent was `exec-<id>`. The raw parked-candidate evidence names that committed commit, `auto_parked` false"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -4375,7 +4407,7 @@ binary = "workspace_effect"
 test = "a_moved_candidate_fails_the_effect_by_name"
 kind = "host-free"
 layer = "L1"
-pins = "a workspace `@` that is no longer the recorded candidate fails the effect `oci_candidate_diverged` (the typed refusal in the transition payload)"
+pins = "a workspace `@` that is no longer the recorded candidate fails the effect `oci_candidate_diverged` (the typed refusal in the transition payload); the refused park publishes no `parked/<exec>` (git) and records no raw `execution_evidence` row"
 
 [[construct.cell]]
 package = "kata-workflow"
@@ -17930,7 +17962,7 @@ binary = "workspace_effect"
 test = "crash_after_workspace_effect_jj_publish_before_resolution"
 kind = "host-free"
 layer = "L1"
-pins = "the armed child dies after the park verb returned (ref published, workspace already torn down) and no resolve; the sweep's classifier reads the parked ref and resolves — never a second publish. The window before the verb's teardown is the in-verb cells' below"
+pins = "the armed child dies after the park verb returned (ref published, workspace already torn down) and no resolve — no raw `execution_evidence` row; the sweep's classifier reads the parked ref and resolves — never a second publish — committing the `parked_candidate` evidence (`auto_parked` false, git's parked commit) with the attempt's terminal. The window before the verb's teardown is the in-verb cells' below"
 
 [[crash_family.boundary.cell]]
 package = "kata-workflow"
@@ -18074,7 +18106,7 @@ binary = "boot_recovery_after_teardown"
 test = "a_main_killed_after_the_park_published_boots_and_resolves_it"
 kind = "host-free"
 layer = "L1"
-pins = "boot recovery of a pending park whose verb published: `parked/<exec>` names the head row's candidate (git, raw handle) and the workspace is gone; the restarted main boots (classified Parked), the sweep resolves the attempt `completed` and the run completes, the ref unmoved"
+pins = "boot recovery of a pending park whose verb published: `parked/<exec>` names the head row's candidate (git, raw handle) and the workspace is gone; the restarted main boots (classified Parked), the sweep resolves the attempt `completed` and the run completes, the ref unmoved; no raw evidence row before the boot, and after it ONE raw `parked_candidate` row at git's `parked/<exec>` commit with `auto_parked` false"
 
 [[crash_family.boundary.cell]]
 package = "kata-api"
@@ -18082,7 +18114,7 @@ binary = "boot_recovery_after_teardown"
 test = "a_main_killed_after_the_park_resolved_boots_and_completes"
 kind = "host-free"
 layer = "L1"
-pins = "boot recovery after a completed park: as the published-park cell, then a recovering main's sweep resolves the park `completed` and dies before the run moves; the next boot accepts the completed park with no workspace and the raw lifecycle row reads `completed`, the parked ref unmoved"
+pins = "boot recovery after a completed park: as the published-park cell, then a recovering main's sweep resolves the park `completed` and dies before the run moves; the next boot accepts the completed park with no workspace and the raw lifecycle row reads `completed`, the parked ref unmoved; right after the sweep's resolve, and after the run completes, ONE raw `parked_candidate` row names git's parked commit with `auto_parked` false"
 
 [[crash_family.boundary.cell]]
 package = "kata-api"
@@ -18114,7 +18146,7 @@ binary = "boot_recovery_after_teardown"
 test = "a_main_killed_inside_the_park_teardown_boots_and_finishes_it"
 kind = "host-free"
 layer = "L1"
-pins = "a real `oci` main in a child writes a park's `parked/<exec>` at the candidate and dies inside its teardown after the store's `forget` (`after_forget_before_remove_dir`): the ref by git, the directory with `.jj`, `ship` pending (raw handle); the restarted main resumes it, the sweep removes the directory and resolves `ship` completed, the run completes and the parked ref is unmoved (git); red with the lookup's registration check removed"
+pins = "a real `oci` main in a child writes a park's `parked/<exec>` at the candidate and dies inside its teardown after the store's `forget` (`after_forget_before_remove_dir`): the ref by git, the directory with `.jj`, `ship` pending (raw handle); the restarted main resumes it, the sweep removes the directory and resolves `ship` completed, the run completes and the parked ref is unmoved (git), ONE raw `parked_candidate` row naming its commit with `auto_parked` false; red with the lookup's registration check removed"
 
 [[crash_family.boundary.cell]]
 package = "kata-workflow"

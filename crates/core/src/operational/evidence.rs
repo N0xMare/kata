@@ -24,11 +24,17 @@
 
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution::ExecutionEvidence;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use super::OperationalDb;
+
+/// The claim key of an execution's ONE recorded parked candidate — whichever
+/// recorder parks first (a `workspace_effect` park's resolve, the operator's
+/// park, a closeout's park) owns it, and every later recorder must find the
+/// same `(parked_ref, commit_sha)` under it or refuse.
+pub const TERMINAL_PARKED_CANDIDATE_CLAIM_KEY: &str = "terminal_parked_candidate:v1";
 
 /// Durable execution-level evidence that is not itself a worker assignment.
 ///
@@ -89,30 +95,7 @@ impl OperationalDb {
         record: &ExecutionEvidenceRecord,
     ) -> KataResult<ExecutionEvidenceClaimOutcome> {
         let bytes = encode(record)?;
-        self.in_writer_txn(|tx| {
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO execution_evidence_claims
-                         (execution_id, claim_key, evidence_id, created_at_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        record.execution_id.to_bytes().as_ref(),
-                        claim_key,
-                        record.id.to_bytes().as_ref(),
-                        created_at_ms(record),
-                    ],
-                )
-                .map_err(|error| {
-                    KataError::Storage(format!(
-                        "operational.db insert execution evidence claim: {error}"
-                    ))
-                })?;
-            if inserted == 0 {
-                return Ok(ExecutionEvidenceClaimOutcome::AlreadyClaimed);
-            }
-            insert_evidence(tx, record, &bytes)?;
-            Ok(ExecutionEvidenceClaimOutcome::Claimed)
-        })
+        self.in_writer_txn(|tx| claim_and_insert_evidence_in_tx(tx, claim_key, record, &bytes))
     }
 
     /// Every execution-level evidence row on this plane, in the deterministic
@@ -214,6 +197,66 @@ pub(super) fn insert_evidence(
         KataError::Storage(format!("operational.db append execution evidence: {error}"))
     })?;
     Ok(())
+}
+
+/// Claim `(record.execution_id, claim_key)` and insert `record` only if this
+/// caller won the claim — inside the CALLER'S transaction, so the claim, the row
+/// and whatever else the transaction writes commit together.
+/// `pub(super)` — `append_execution_evidence_claimed` runs it alone, and
+/// `workspace_effect` runs it inside a `park` attempt's resolve.
+pub(super) fn claim_and_insert_evidence_in_tx(
+    tx: &Transaction<'_>,
+    claim_key: &str,
+    record: &ExecutionEvidenceRecord,
+    bytes: &[u8],
+) -> KataResult<ExecutionEvidenceClaimOutcome> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO execution_evidence_claims
+                 (execution_id, claim_key, evidence_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                record.execution_id.to_bytes().as_ref(),
+                claim_key,
+                record.id.to_bytes().as_ref(),
+                created_at_ms(record),
+            ],
+        )
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db insert execution evidence claim: {error}"
+            ))
+        })?;
+    if inserted == 0 {
+        return Ok(ExecutionEvidenceClaimOutcome::AlreadyClaimed);
+    }
+    insert_evidence(tx, record, bytes)?;
+    Ok(ExecutionEvidenceClaimOutcome::Claimed)
+}
+
+/// The evidence row `(execution_id, claim_key)`'s claim names, read inside the
+/// caller's transaction; `None` when the key is unclaimed or its row is gone.
+pub(super) fn claimed_execution_evidence_in_tx(
+    tx: &Transaction<'_>,
+    execution_id: Ulid,
+    claim_key: &str,
+) -> KataResult<Option<ExecutionEvidenceRecord>> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT e.evidence_json
+               FROM execution_evidence_claims c
+               JOIN execution_evidence e ON e.evidence_id = c.evidence_id
+              WHERE c.execution_id = ?1 AND c.claim_key = ?2",
+            params![execution_id.to_bytes().as_ref(), claim_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db read claimed execution evidence: {error}"
+            ))
+        })?;
+    bytes.as_deref().map(decode).transpose()
 }
 
 /// The record's instant as the column's `i64`. SATURATING, exactly as `ledger.db`
