@@ -957,8 +957,9 @@ impl ExecutionWorkspaceProvider for JjBackend {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<kata_effects_contract::RecordedTextDiff> {
-        JjBackend::recorded_commit_text_diff(self, base_commit, head_commit, max_bytes)
+        JjBackend::recorded_commit_text_diff(self, base_commit, head_commit, max_bytes, path)
     }
 
     fn workspace_effect_candidate_commit(

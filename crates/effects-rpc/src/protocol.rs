@@ -440,6 +440,9 @@ pub enum EffectsRpcRequest {
         base_commit: String,
         head_commit: String,
         max_bytes: usize,
+        /// Exact file or directory prefix the diff is limited to; `None` for
+        /// the whole diff.
+        path: Option<String>,
     },
     WorkspaceEffectCandidateCommit {
         key: ExecutionWorkspaceKey,

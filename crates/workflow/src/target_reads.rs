@@ -81,7 +81,7 @@ impl TargetReads {
         let (base, head) = self.range()?;
         Some(self.diff.get_or_init(|| {
             self.provider("diff")?
-                .recorded_commit_text_diff(base, head, MAX_TARGET_DIFF_BYTES)
+                .recorded_commit_text_diff(base, head, MAX_TARGET_DIFF_BYTES, None)
                 .map_err(|err| format!("target.diff: {err}"))
         }))
     }

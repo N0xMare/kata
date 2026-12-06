@@ -1331,12 +1331,14 @@ mod diff_probe {
             base_commit: &str,
             head_commit: &str,
             max_bytes: usize,
+            path: Option<&str>,
         ) -> KataResult<RecordedTextDiff> {
             ExecutionWorkspaceProvider::recorded_commit_text_diff(
                 &*self.inner,
                 base_commit,
                 head_commit,
                 max_bytes,
+                path,
             )
         }
 

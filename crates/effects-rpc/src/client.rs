@@ -980,11 +980,13 @@ impl ExecutionWorkspaceProvider for RemoteEffectsClient {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<RecordedTextDiff> {
         match self.call_simple(&EffectsRpcRequest::RecordedCommitTextDiff {
             base_commit: base_commit.to_owned(),
             head_commit: head_commit.to_owned(),
             max_bytes,
+            path: path.map(str::to_owned),
         })? {
             EffectsRpcResponse::RecordedTextDiff { diff } => Ok(diff),
             other => Err(unexpected_response("RecordedCommitTextDiff", &other)),
@@ -1581,6 +1583,7 @@ mod tests {
                 base_commit: s(),
                 head_commit: s(),
                 max_bytes: 0,
+                path: Some(s()),
             },
             EffectsRpcRequest::WorkspaceEffectCandidateCommit { key: key() },
             EffectsRpcRequest::CommitTreeId { commit_sha: s() },

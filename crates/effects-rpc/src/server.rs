@@ -787,9 +787,10 @@ fn dispatch_blocking(
             base_commit,
             head_commit,
             max_bytes,
+            path,
         } => {
             let diff = provider
-                .recorded_commit_text_diff(&base_commit, &head_commit, max_bytes)
+                .recorded_commit_text_diff(&base_commit, &head_commit, max_bytes, path.as_deref())
                 .map_err(|e| map_kata_err(&e))?;
             Ok(EffectsRpcResponse::RecordedTextDiff { diff })
         }

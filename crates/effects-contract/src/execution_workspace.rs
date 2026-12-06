@@ -1285,23 +1285,35 @@ pub trait ExecutionWorkspaceProvider: Send + Sync {
     ) -> KataResult<Vec<RecordedPathChange>>;
 
     /// The git-format text diff from `base_commit`'s tree to `head_commit`'s,
-    /// at most `max_bytes` long — the `{{ target.diff }}` answer, `base_commit`
-    /// the target's frozen merge base and `head_commit` its frozen head. Like
-    /// [`Self::recorded_commit_diff`], a function of the two ids. The text ends
-    /// at a whole line, and once the next line would pass `max_bytes` no later
-    /// file is read and the answer is marked truncated.
+    /// at most `max_bytes` long (used by `{{ target.diff }}` and read-only
+    /// candidate diff inspection). Like [`Self::recorded_commit_diff`], a
+    /// function of the two ids. The text ends at a whole line, and once the
+    /// next line would pass `max_bytes` no later file is read and the answer
+    /// is marked truncated.
+    ///
+    /// `path`, when `Some`, keeps only the entries whose repository-relative
+    /// path equals it exactly or lies under it as a directory prefix (`sub/dir`
+    /// keeps `sub/dir/a.txt` but not `sub/dir_other/a.txt`). Leading `./`
+    /// segments and trailing `/` are ignored, and `""` / `"."` / `"./"` filter
+    /// nothing; a leading `/` names no repository-relative path and answers
+    /// empty text. Filtering happens at the tree-diff matcher level before
+    /// unrelated directories or blobs are read, so an excluded subtree neither
+    /// costs a read nor spends the byte bound. A filter that matches nothing
+    /// answers empty text, not truncated.
     ///
     /// # Errors
     ///
     /// `Internal` when either id is not valid hex or names no commit in the
-    /// store, and the store's own read refusal — among them a directory that
-    /// differs between the two trees (the root does whenever anything changed)
-    /// holding an entry name that is not UTF-8, which jj-lib will not read.
+    /// store, and the store's own read refusal on any visited tree (root,
+    /// ancestors of `path`, and differing subtrees matching `path`) — among
+    /// them a directory holding an entry name that is not UTF-8, which jj-lib
+    /// will not read.
     fn recorded_commit_text_diff(
         &self,
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<RecordedTextDiff>;
 
     /// The workspace's `@` commit id — the

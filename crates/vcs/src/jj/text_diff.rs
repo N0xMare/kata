@@ -18,8 +18,12 @@
 //! from git's default algorithm on the same pair of files.
 //!
 //! The text is cut at a whole line once the next line would pass the caller's
-//! byte bound, and no later file is read. Paths and contents are what the
-//! commits' authors wrote: the text is untrusted.
+//! byte bound, and no later file is read. An optional path filter (an exact
+//! file, or a directory prefix ending at a `/` boundary) drives a `jj-lib`
+//! prefix matcher so excluded subtrees and blobs are neither visited nor read
+//! and spend none of the bound; read errors on visited trees (root, ancestors
+//! of the filter, and differing matching subtrees) are always propagated. Paths
+//! and contents are what the commits' authors wrote: the text is untrusted.
 
 use std::fmt::Write as _;
 
@@ -32,9 +36,10 @@ use jj_lib::diff_presentation::unified::{
     DiffLineType, GitDiffPart, git_diff_part, unified_diff_hunks,
 };
 use jj_lib::files::FileMergeHunkLevel;
-use jj_lib::matchers::EverythingMatcher;
+use jj_lib::matchers::{EverythingMatcher, Matcher, NothingMatcher, PrefixMatcher};
 use jj_lib::merge::{Diff, SameChange};
 use jj_lib::merged_tree::TreeDiffEntry;
+use jj_lib::repo_path::RepoPath;
 use jj_lib::tree_merge::MergeOptions;
 use kata_types::{KataError, KataResult};
 
@@ -52,7 +57,9 @@ impl JjBackend {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<RecordedTextDiff> {
+        let filter = path.and_then(normalize_path_filter);
         let (store, base, head) = self.recorded_commit_trees(base_commit, head_commit)?;
         let what = format!("{base_commit}..{head_commit}");
         let options = ConflictMaterializeOptions {
@@ -65,35 +72,59 @@ impl JjBackend {
         };
         let labels = ConflictLabels::unlabeled();
         let mut out = BoundedText::new(max_bytes);
-        let matcher = EverythingMatcher;
-        let mut stream = base.diff_stream(&head, &matcher);
-        while let Some(TreeDiffEntry { path, values }) = Self::block_on(stream.next()) {
+        let matcher: Box<dyn Matcher> = match filter {
+            None => Box::new(EverythingMatcher),
+            Some(prefix) => match RepoPath::from_internal_string(prefix) {
+                Ok(repo_path) => Box::new(PrefixMatcher::new([repo_path])),
+                Err(_) => Box::new(NothingMatcher),
+            },
+        };
+        let mut stream = base.diff_stream(&head, matcher.as_ref());
+        while let Some(TreeDiffEntry {
+            path: entry_path,
+            values,
+        }) = Self::block_on(stream.next())
+        {
             let values = values
                 .map_err(|err| KataError::Internal(format!("failed to diff {what}: {err}")))?;
             let part = |value| -> KataResult<GitDiffPart> {
-                let materialized = Self::block_on(materialize_tree_value(
-                    &store, &path, value, &labels,
-                ))
-                .map_err(|err| {
+                let materialized =
+                    Self::block_on(materialize_tree_value(&store, &entry_path, value, &labels))
+                        .map_err(|err| {
+                            KataError::Internal(format!(
+                                "failed to read {} in {what}: {err}",
+                                entry_path.as_internal_file_string()
+                            ))
+                        })?;
+                git_diff_part(&entry_path, materialized, &options).map_err(|err| {
                     KataError::Internal(format!(
                         "failed to read {} in {what}: {err}",
-                        path.as_internal_file_string()
-                    ))
-                })?;
-                git_diff_part(&path, materialized, &options).map_err(|err| {
-                    KataError::Internal(format!(
-                        "failed to read {} in {what}: {err}",
-                        path.as_internal_file_string()
+                        entry_path.as_internal_file_string()
                     ))
                 })
             };
             let parts = Diff::new(part(values.before)?, part(values.after)?);
-            if !write_file_diff(&mut out, path.as_internal_file_string(), &parts) {
+            if !write_file_diff(&mut out, entry_path.as_internal_file_string(), &parts) {
                 break;
             }
         }
         Ok(out.finish())
     }
+}
+
+/// The caller's path filter without any leading `./` or trailing `/`;
+/// `None` when nothing (or only `.`) is left, which filters nothing.
+/// A leading `/` is preserved as `Some` so it fails repo-relative path parsing
+/// and matches nothing rather than silently widening to the whole repository.
+fn normalize_path_filter(mut path: &str) -> Option<&str> {
+    if path.starts_with('/') {
+        return Some(path);
+    }
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.trim_start_matches('/');
+    }
+    let path = path.trim_end_matches('/');
+    (!path.is_empty() && path != ".").then_some(path)
 }
 
 /// Text that refuses a line once it would pass `max` bytes, and every line
@@ -281,7 +312,24 @@ fn hunk_range(range: &std::ops::Range<usize>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedText, hunk_range};
+    use super::{BoundedText, hunk_range, normalize_path_filter};
+
+    /// A leading `./` (repeated) and trailing `/` are dropped; nothing left
+    /// means no filter.
+    #[test]
+    fn a_path_filter_is_normalized() {
+        assert_eq!(normalize_path_filter("a.txt"), Some("a.txt"));
+        assert_eq!(normalize_path_filter("././sub/dir//"), Some("sub/dir"));
+        assert_eq!(normalize_path_filter(".//sub/dir"), Some("sub/dir"));
+        assert_eq!(normalize_path_filter("./"), None);
+        assert_eq!(normalize_path_filter("."), None);
+        assert_eq!(normalize_path_filter("./."), None);
+        assert_eq!(normalize_path_filter(".//"), None);
+        assert_eq!(normalize_path_filter(""), None);
+        assert_eq!(normalize_path_filter("/"), Some("/"));
+        assert_eq!(normalize_path_filter("///"), Some("///"));
+        assert_eq!(normalize_path_filter("/a.txt"), Some("/a.txt"));
+    }
 
     /// git's spelling of a hunk range: an empty range names the line before
     /// it, a one-line range drops its count.

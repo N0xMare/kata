@@ -201,6 +201,48 @@ async fn unix_socket_effects_rpc_round_trips_jj_lifecycle_forge_auth_and_idle_ex
             "diff should contain rpc-added.txt: {diff:?}"
         );
 
+        // The text diff's path filter crosses the socket: `None` and an exact
+        // path keep the file, while a path matching nothing answers empty text.
+        let unfiltered = client_for_blocking
+            .recorded_commit_text_diff(
+                &base_tree.base_commit,
+                &committed.commit_sha,
+                1024 * 1024,
+                None,
+            )
+            .expect("unfiltered recorded_commit_text_diff");
+        let filtered = client_for_blocking
+            .recorded_commit_text_diff(
+                &base_tree.base_commit,
+                &committed.commit_sha,
+                1024 * 1024,
+                Some("./rpc-added.txt"),
+            )
+            .expect("filtered recorded_commit_text_diff");
+        assert_eq!(unfiltered, filtered);
+        assert!(!filtered.truncated);
+        assert!(
+            filtered
+                .text
+                .starts_with("diff --git a/rpc-added.txt b/rpc-added.txt\n"),
+            "the filtered diff is rpc-added.txt's: {filtered:?}"
+        );
+        assert!(
+            filtered
+                .text
+                .contains("+written-via-isolated-kata-effects\n")
+        );
+        let unmatched = client_for_blocking
+            .recorded_commit_text_diff(
+                &base_tree.base_commit,
+                &committed.commit_sha,
+                1024 * 1024,
+                Some("no/such/path"),
+            )
+            .expect("unmatched recorded_commit_text_diff");
+        assert_eq!(unmatched.text, "", "the path filter reached the provider");
+        assert!(!unmatched.truncated);
+
         // Park workspace effect so git exports `refs/heads/parked/<exec_id>`.
         let parked = client_for_blocking
             .park_workspace_effect(
@@ -1117,12 +1159,14 @@ impl ExecutionWorkspaceProvider for DelayingProvider {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<RecordedTextDiff> {
         ExecutionWorkspaceProvider::recorded_commit_text_diff(
             &*self.inner,
             base_commit,
             head_commit,
             max_bytes,
+            path,
         )
     }
 

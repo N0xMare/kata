@@ -12185,12 +12185,14 @@ impl kata_effects_contract::ExecutionWorkspaceProvider for TimeoutApply {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> kata_types::error::KataResult<kata_effects_contract::RecordedTextDiff> {
         kata_effects_contract::ExecutionWorkspaceProvider::recorded_commit_text_diff(
             self.inner.as_ref(),
             base_commit,
             head_commit,
             max_bytes,
+            path,
         )
     }
 

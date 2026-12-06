@@ -1716,12 +1716,14 @@ impl ExecutionWorkspaceProvider for Interposed {
         base_commit: &str,
         head_commit: &str,
         max_bytes: usize,
+        path: Option<&str>,
     ) -> KataResult<kata_effects_contract::RecordedTextDiff> {
         ExecutionWorkspaceProvider::recorded_commit_text_diff(
             self.inner.as_ref(),
             base_commit,
             head_commit,
             max_bytes,
+            path,
         )
     }
 

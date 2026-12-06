@@ -81,7 +81,7 @@ fn the_text_diff_is_the_diff_git_writes() {
     let (_tmp, repo, base, head) = fixture();
     let backend = JjBackend::open(&repo).expect("adopt the repository");
     let diff = backend
-        .recorded_commit_text_diff(&base, &head, 1024 * 1024)
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
         .expect("the diff renders");
     let expected = git_diff(&repo, &base, &head);
     assert!(!diff.truncated, "a small diff is whole");
@@ -173,7 +173,7 @@ fn a_hostile_path_is_quoted_exactly_as_git_quotes_it() {
     let (_tmp, repo, base, head) = hostile_fixture();
     let backend = JjBackend::open(&repo).expect("adopt the repository");
     let diff = backend
-        .recorded_commit_text_diff(&base, &head, 1024 * 1024)
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
         .expect("the diff renders");
     let expected = git(
         &repo,
@@ -224,7 +224,7 @@ fn a_bounded_text_diff_is_a_whole_line_prefix_of_gits() {
     let expected = git_diff(&repo, &base, &head);
     let bound = expected.len() / 2;
     let diff = backend
-        .recorded_commit_text_diff(&base, &head, bound)
+        .recorded_commit_text_diff(&base, &head, bound, None)
         .expect("the diff renders");
     assert!(diff.truncated);
     assert!(diff.text.len() <= bound, "{} > {bound}", diff.text.len());
@@ -240,7 +240,7 @@ fn a_bounded_text_diff_is_a_whole_line_prefix_of_gits() {
     );
 
     let whole = backend
-        .recorded_commit_text_diff(&base, &head, expected.len())
+        .recorded_commit_text_diff(&base, &head, expected.len(), None)
         .expect("the diff renders");
     assert!(!whole.truncated);
     assert_eq!(whole.text, expected);
@@ -302,7 +302,7 @@ fn a_path_that_is_not_utf8_fails_the_read_unless_its_tree_is_unchanged() {
             );
         }
         let text = backend
-            .recorded_commit_text_diff(&base, &head, 1024 * 1024)
+            .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
             .expect_err("the text diff refuses a tree holding a non-UTF-8 name");
         assert!(
             text.to_string().contains(&format!("{base}..{head}")),
@@ -316,7 +316,7 @@ fn a_path_that_is_not_utf8_fails_the_read_unless_its_tree_is_unchanged() {
     let (_tmp, repo, base, head) = non_utf8_fixture("sub", false);
     let backend = JjBackend::open(&repo).expect("adopt the repository");
     let diff = backend
-        .recorded_commit_text_diff(&base, &head, 1024 * 1024)
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
         .expect("an unchanged directory is not read");
     assert_eq!(diff.text, git_diff(&repo, &base, &head));
     assert_eq!(
@@ -326,4 +326,204 @@ fn a_path_that_is_not_utf8_fails_the_read_unless_its_tree_is_unchanged() {
             .len(),
         1
     );
+}
+
+/// `git diff base head -- <pathspec>`: git's own diff of the paths under one
+/// pathspec, the oracle for a filtered text diff.
+fn git_diff_of(repo: &Path, base: &str, head: &str, pathspec: &str) -> String {
+    git(
+        repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--abbrev=10",
+            base,
+            head,
+            "--",
+            pathspec,
+        ],
+    )
+}
+
+/// A repository whose head adds `a_huge.txt` (far past any bound below and
+/// first in path order), `z_target.txt`, two files under `sub/dir/`, and
+/// `sub/dir_other/file.txt` — a sibling sharing `sub/dir` as a string prefix
+/// but not as a directory.
+fn filter_fixture() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("project");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo_at(&repo);
+    std::fs::write(repo.join("z_target.txt"), b"before\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let huge = "huge line\n".repeat(4096);
+    std::fs::write(repo.join("a_huge.txt"), huge).unwrap();
+    std::fs::write(repo.join("z_target.txt"), b"before\nafter\n").unwrap();
+    for (dir, name) in [
+        ("sub/dir", "one.txt"),
+        ("sub/dir/deep", "two.txt"),
+        ("sub/dir_other", "file.txt"),
+    ] {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+        std::fs::write(repo.join(dir).join(name), format!("{dir}/{name}\n")).unwrap();
+    }
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "head"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    (tmp, repo, base, head)
+}
+
+/// An exact file filter renders that file whole even when an earlier file
+/// alone passes the bound: the earlier file is skipped before it is read, so
+/// it spends none of the bound.
+#[test]
+fn an_exact_path_filter_skips_an_earlier_file_past_the_bound() {
+    let (_tmp, repo, base, head) = filter_fixture();
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+    let bound = 4096;
+    let unfiltered = backend
+        .recorded_commit_text_diff(&base, &head, bound, None)
+        .expect("the diff renders");
+    assert!(unfiltered.truncated, "a_huge.txt alone passes the bound");
+    assert!(!unfiltered.text.contains("z_target.txt"));
+
+    let expected = git_diff_of(&repo, &base, &head, "z_target.txt");
+    assert!(expected.contains("+after"), "the oracle holds the change");
+    for filter in ["z_target.txt", "./z_target.txt"] {
+        let diff = backend
+            .recorded_commit_text_diff(&base, &head, bound, Some(filter))
+            .expect("the diff renders");
+        assert!(!diff.truncated, "{filter}: the target fits the bound");
+        assert_eq!(diff.text, expected, "{filter}");
+    }
+}
+
+/// A directory filter keeps every file under it, at any depth, and nothing
+/// that merely shares its spelling as a string prefix.
+#[test]
+fn a_directory_path_filter_keeps_only_paths_under_that_directory() {
+    let (_tmp, repo, base, head) = filter_fixture();
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+    let expected = git_diff_of(&repo, &base, &head, "sub/dir/");
+    for shape in ["b/sub/dir/one.txt", "b/sub/dir/deep/two.txt"] {
+        assert!(expected.contains(shape), "the oracle holds {shape}");
+    }
+    for filter in ["sub/dir", "sub/dir/", "./sub/dir/"] {
+        let diff = backend
+            .recorded_commit_text_diff(&base, &head, 4096, Some(filter))
+            .expect("the diff renders");
+        assert!(!diff.truncated, "{filter}");
+        assert_eq!(diff.text, expected, "{filter}");
+        assert!(
+            !diff.text.contains("sub/dir_other"),
+            "{filter}: a sibling is not under it"
+        );
+        assert!(!diff.text.contains("a_huge.txt"), "{filter}");
+    }
+}
+
+/// A filter that matches no changed path (or names an absolute path) answers
+/// empty, whole text, while root/dot filters behave identically to `None`.
+#[test]
+fn a_path_filter_matching_nothing_answers_empty_text() {
+    let (_tmp, repo, base, head) = filter_fixture();
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+    for filter in [
+        "missing.txt",
+        "sub/di",
+        "z_target",
+        "/",
+        "///",
+        "/z_target.txt",
+    ] {
+        let diff = backend
+            .recorded_commit_text_diff(&base, &head, 4096, Some(filter))
+            .expect("the diff renders");
+        assert_eq!(diff.text, "", "{filter}");
+        assert!(!diff.truncated, "{filter}");
+    }
+    let unfiltered = backend
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
+        .expect("unfiltered diff renders");
+    for root_filter in ["", ".", "./", "./.", ".//"] {
+        let diff = backend
+            .recorded_commit_text_diff(&base, &head, 1024 * 1024, Some(root_filter))
+            .expect("root filter renders");
+        assert_eq!(diff, unfiltered, "{root_filter} must equal unfiltered");
+    }
+}
+
+/// Truncation still holds at a whole line under a path filter, and excluded
+/// blobs are never read from the git object store.
+#[test]
+fn a_filtered_diff_truncates_on_its_own_match_and_never_reads_excluded_blobs() {
+    let (_tmp, repo, base, head) = filter_fixture();
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+
+    let expected_huge = git_diff_of(&repo, &base, &head, "a_huge.txt");
+    let truncated = backend
+        .recorded_commit_text_diff(&base, &head, 4096, Some("a_huge.txt"))
+        .expect("filtered truncation renders");
+    assert!(truncated.truncated);
+    assert!(truncated.text.len() <= 4096);
+    assert!(expected_huge.starts_with(&truncated.text));
+
+    // Remove `a_huge.txt`'s loose git blob object: an unfiltered diff must now
+    // fail reading `a_huge.txt`, while filtering to `z_target.txt` must still
+    // succeed because the excluded blob is never materialized.
+    let huge_oid = git(&repo, &["rev-parse", &format!("{head}:a_huge.txt")])
+        .trim()
+        .to_owned();
+    let loose_obj = repo
+        .join(".git/objects")
+        .join(&huge_oid[..2])
+        .join(&huge_oid[2..]);
+    assert!(
+        loose_obj.is_file(),
+        "sanity: loose git object exists at {}",
+        loose_obj.display()
+    );
+    std::fs::remove_file(&loose_obj).expect("remove loose blob for a_huge.txt");
+
+    backend
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, None)
+        .expect_err("unfiltered diff must fail when a_huge.txt blob is missing");
+    let expected_z = git_diff_of(&repo, &base, &head, "z_target.txt");
+    let filtered = backend
+        .recorded_commit_text_diff(&base, &head, 4096, Some("z_target.txt"))
+        .expect("filtered diff must never read excluded a_huge.txt blob");
+    assert!(!filtered.truncated);
+    assert_eq!(filtered.text, expected_z);
+}
+
+/// A path filter propagates tree-read errors on visited trees (root and
+/// ancestors/matching subtrees) instead of silently answering empty text, while
+/// pruning unrelated sibling subtrees via `PrefixMatcher`.
+#[test]
+fn a_filtered_diff_propagates_visited_tree_errors_and_prunes_unrelated_subtrees() {
+    // Non-UTF-8 entry in the changed root tree: filtering to `kept.txt` still
+    // visits root and must refuse rather than returning empty text.
+    let (_tmp, repo, base, head) = non_utf8_fixture("", true);
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+    backend
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, Some("kept.txt"))
+        .expect_err("filtered diff must not swallow root non-UTF-8 tree error");
+
+    // Non-UTF-8 entry inside changed `sub/`: filtering inside `sub/` must fail,
+    // while filtering to unrelated `kept.txt` prunes `sub/` and succeeds.
+    let (_tmp, repo, base, head) = non_utf8_fixture("sub", true);
+    let backend = JjBackend::open(&repo).expect("adopt the repository");
+    backend
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, Some("sub/other.txt"))
+        .expect_err("filtered diff into non-UTF-8 subtree must fail");
+    let kept = backend
+        .recorded_commit_text_diff(&base, &head, 1024 * 1024, Some("kept.txt"))
+        .expect("filtered diff to unrelated file must prune non-UTF-8 sibling subtree");
+    assert!(!kept.truncated);
+    assert_eq!(kept.text, git_diff_of(&repo, &base, &head, "kept.txt"));
 }
