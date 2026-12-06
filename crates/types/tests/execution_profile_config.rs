@@ -122,7 +122,7 @@ fn a_node_refuses_a_disabled_start_deadline_by_name() {
                 "[node]\nid = \"n\"\ndata_dir = \"{data}\"\n\n\
                  [workers]\ndispatch_deadline_ms = 30000\nassignment_start_deadline_ms = \
                  {deadline}\nheartbeat_interval_ms = 10000\nheartbeat_grace_ms = 30000\n\
-                 max_workers = 4\ntransports = [{{ type = \"supervised_node\" }}]\n\n[api]\nbind = \
+                 max_workers = 4\n\n[api]\nbind = \
                  \"127.0.0.1:0\"\nauth = {{ type = \"disabled\" }}\n\n[agents.shell]\n",
                 data = dir.path().join("data").display(),
             ),

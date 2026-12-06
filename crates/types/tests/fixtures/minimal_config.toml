@@ -15,9 +15,6 @@ heartbeat_interval_ms = 2500
 heartbeat_grace_ms = 10000
 max_workers = 16
 
-[[workers.transports]]
-type = "supervised_node"
-
 [api]
 bind = "127.0.0.1:8400"
 

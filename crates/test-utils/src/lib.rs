@@ -28,7 +28,6 @@ pub mod inotify;
 // Cross-process per-uid serialization for tests that drive a product
 // immutable-SQLite inspection. See the module docs for the false FAIL it removes.
 pub mod inspection_lock;
-pub mod live;
 pub mod mock_agent;
 // A spawned main's API endpoint, read off what only that main writes.
 pub mod own_main;

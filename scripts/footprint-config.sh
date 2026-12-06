@@ -18,7 +18,7 @@
 # no declared agent entry is launched at boot either way (a model turn runs
 # only when a stage dispatches one). Everything the RSS
 # floor actually watches — `[runtime]` dispatch
-# concurrency, `[workers]`, the supervised-node transport, `[api]`, prometheus
+# concurrency, `[workers]`, `[api]`, prometheus
 # `[telemetry]`, the `[containment]` policy — is untouched, and the ceiling is
 # a ~5x shape guard, not a tripwire.
 #

@@ -15,7 +15,6 @@ use kata_types::agent::BillingBackend;
 use kata_types::cache::TokenUsage;
 use kata_types::config::{
     ApiAuthConfig, ApiConfig, KataConfig, NodeConfig, RuntimeConfig, WorkerPoolConfig,
-    WorkerTransportConfig,
 };
 
 use kata_types::metering::{EstimateBasis, MeteredCost, MeteringQuality, ProviderCost};
@@ -58,7 +57,6 @@ fn config_with_pricing(model: &str, input_rate: f64) -> String {
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {
-            transports: vec![WorkerTransportConfig::SupervisedNode {}],
             dispatch_deadline_ms: 5_000,
             assignment_start_deadline_ms: 900_000,
             heartbeat_interval_ms: 2_500,

@@ -37,7 +37,6 @@ fn write_config(path: &Path, data_dir: &Path, id: &str, extra_agents: &str) {
         format!(
             "[node]\nid = {id:?}\ndata_dir = {:?}\n\n\
              [workers]\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\
              dispatch_deadline_ms = 5000\n\
              heartbeat_interval_ms = 2500\n\
              heartbeat_grace_ms = 10000\n\

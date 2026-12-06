@@ -150,10 +150,6 @@ pub fn config_check(path: &Path) -> Result<()> {
     println!("  node.data_dir = {}", cfg.node.data_dir.display());
     println!("  api.bind      = {}", cfg.api.bind);
     println!("  api.auth      = {}", api_auth_label(&cfg.api.auth));
-    println!(
-        "  workers.transports = {} configured",
-        cfg.workers.transports.len()
-    );
     println!("  workers.max_workers = {}", cfg.workers.max_workers);
     println!(
         "  runtime.max_concurrent_dispatches = {} (concurrent dispatch submissions; NOT running stages)",

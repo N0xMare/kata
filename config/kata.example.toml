@@ -116,32 +116,26 @@ max_active_execution_bytes   = 536870912 # 512 MiB; hard maximum: 8 GiB
 model_reuse_max_age_secs     = 604800  # 7 days (the default's value)
 
 # Worker pool
-# The main hosts no worker: every worker is a separate `kata-worker` process.
-# Default: `supervised_node` — `kata serve` starts one node beside itself on
-# `<data_dir>/node.sock` and starts it again when it ends. `local_socket` is a
-# socket for `kata-worker` daemons you start yourself. There is no cross-host
-# worker: the transport `type` is `supervised_node` or `local_socket`; the
-# removed `in_process` is refused by name, and any other type refuses the
-# config at load.
+# Under ADR 0003's split-plane topology, `kata-control` hosts no worker and
+# binds no local worker Unix socket: enrolled `kata-worker connect` daemons
+# connect outbound to `kata-control serve --node-session-listen <addr>`.
+# Legacy `workers.transports` (`in_process`, `supervised_node`, `local_socket`)
+# is refused at load.
 [workers]
-# How long the main waits for a worker's transport to take a capsule frame. A
-# send still pending then, on a worker that holds no started attempt and whose
-# slot has not freed within that window, settles its attempt PROVEN AMBIGUOUS
-# (the write is not cancelled, so the frame may still arrive) and the main sends
-# a fenced stop; a send queued behind a running attempt keeps waiting. 0 is
-# refused at load.
+# How long the control plane waits for a worker's transport to take a capsule
+# frame. A send still pending then, on a worker that holds no started attempt
+# and whose slot has not freed within that window, settles its attempt PROVEN
+# AMBIGUOUS (the write is not cancelled, so the frame may still arrive) and the
+# control plane sends a fenced stop; a send queued behind a running attempt
+# keeps waiting. 0 is refused at load.
 dispatch_deadline_ms  = 30000
 assignment_start_deadline_ms = 900000
-# Every worker heartbeats every half `heartbeat_interval_ms` (the main binds the
-# interval into each daemon's enrollment), and the main sweeps every interval. A
-# worker past interval + grace of OBSERVED silence is settled dead; a stall that
-# holds up the main's sweep counts as at most one interval of it. 0 is refused at
-# load, and so is a grace shorter than the interval.
+# Every worker heartbeats every half `heartbeat_interval_ms`, and the control
+# plane sweeps every interval. 0 is refused at load, and so is a grace shorter
+# than the interval.
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms    = 30000
 max_workers           = 4
-[[workers.transports]]
-type = "supervised_node"
 
 # ── API server ─────────────────────────────────────────────
 [api]
@@ -209,7 +203,8 @@ type = "disabled"
 # `source = "env:<VAR>"` the worker's own environment. Under `kata service
 # install` that environment is the owner-only snapshot the install takes, so the
 # install copies <VAR> from the shell it runs in and refuses while <VAR> is unset
-# (a main with no `supervised_node` transport starts no node and copies none);
+# The control plane passes credentials to the Model Gateway (`kata-gateway`),
+# never to execution nodes or capsules;
 # to rotate the key, stop the service, re-run `kata service install --config
 # <path> --apply` with the new value exported, and start it again.
 [agents.default]

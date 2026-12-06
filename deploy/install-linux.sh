@@ -785,7 +785,6 @@ dispatch_deadline_ms = 30000
 heartbeat_interval_ms = 2000
 heartbeat_grace_ms = 6000
 max_workers = 8
-transports = [{ type = "supervised_node" }]
 
 [api]
 bind = "${API_BIND}"

@@ -18,7 +18,7 @@ fn minimal_config_loads_and_validates() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal_config.toml");
     let cfg = load_config_placeholder(&path).expect("fixture should load");
     assert_eq!(cfg.node.id, "main-a");
-    assert!(!cfg.workers.transports.is_empty());
+    assert_eq!(cfg.workers.max_workers, 16);
     assert_eq!(cfg.api.bind, "127.0.0.1:8400");
 }
 

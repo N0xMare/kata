@@ -258,7 +258,6 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
 
     // ── [workers] — constructed from the boot snapshot ───────────────
     let WorkerPoolConfig {
-        transports,
         dispatch_deadline_ms,
         assignment_start_deadline_ms,
         heartbeat_interval_ms,
@@ -266,12 +265,6 @@ pub fn classify_changes(old: &KataConfig, new: &KataConfig) -> ConfigReloadPlan 
         max_workers,
     } = workers;
     let new_workers = &new.workers;
-    note(
-        &mut cold,
-        "workers.transports",
-        transports,
-        &new_workers.transports,
-    );
     note(
         &mut cold,
         "workers.dispatch_deadline_ms",

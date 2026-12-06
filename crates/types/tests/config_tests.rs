@@ -10,11 +10,11 @@ use kata_types::config::{
     DEFAULT_GIT_VIEW_HISTORY_BYTES_CEILING, DISPATCH_DEADLINE_DISABLED, GitViewConfig,
     HEARTBEAT_GRACE_BELOW_INTERVAL, HEARTBEAT_INTERVAL_DISABLED, KataConfig, KnobStatus,
     MAX_ACTIVE_EXECUTION_BYTES, MAX_ACTIVE_EXECUTIONS, NodeConfig, NormalizePaths, RuntimeConfig,
-    TelemetryConfig, VcsConfig, WorkerPoolConfig, WorkerSharedSecret, WorkerTransportConfig,
-    agent_backend_knob_registry, api_knob_registry, containment_knob_registry, expand_tilde_with,
-    load_config_placeholder, load_worker_config, load_worker_shared_secret, node_knob_registry,
-    parse_kata_config, runtime_knob_registry, section_inert_knobs, telemetry_knob_registry,
-    vcs_knob_registry, workers_knob_registry,
+    TelemetryConfig, VcsConfig, WorkerPoolConfig, WorkerSharedSecret, agent_backend_knob_registry,
+    api_knob_registry, containment_knob_registry, expand_tilde_with, load_config_placeholder,
+    load_worker_config, load_worker_shared_secret, node_knob_registry, parse_kata_config,
+    runtime_knob_registry, section_inert_knobs, telemetry_knob_registry, vcs_knob_registry,
+    workers_knob_registry,
 };
 use kata_types::error::KataError;
 use kata_types::test_support::json_roundtrip;
@@ -39,7 +39,6 @@ fn sample_config() -> KataConfig {
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {
-            transports: vec![WorkerTransportConfig::SupervisedNode {}],
             dispatch_deadline_ms: 5_000,
             assignment_start_deadline_ms: 900_000,
             heartbeat_interval_ms: 2_500,
@@ -324,9 +323,6 @@ dispatch_deadline_ms = 30000
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms = 30000
 
-[[workers.transports]]
-type = "supervised_node"
-
 [api]
 bind = "127.0.0.1:8400"
 
@@ -393,69 +389,40 @@ fn kata_config_json_roundtrip() {
     json_roundtrip(sample_config());
 }
 
-/// **A config naming the removed `in_process` transport is refused by name,
-/// with its recourse.** The main hosts no worker: `[[workers.transports]] type
-/// = "in_process"` is refused `worker_transport_in_process_removed`, naming
-/// both transports that exist and the path of the refused element, through
-/// `load_config` — the operator's door — and a bare table, with or without
-/// other keys. The refused set is exactly a transport whose `type` is
-/// `"in_process"`: the same config with `type = "supervised_node"` loads, and
-/// an unknown type is still refused as unknown, its expected list naming only
-/// the two types that exist.
-///
-/// **Would red if:** `in_process` parsed again (watched at the base, where it
-/// was the default transport), or the refusal fell through to serde's generic
-/// unknown-variant text.
+/// **A config naming the removed `workers.transports` key (`in_process`,
+/// `supervised_node`, `local_socket`) is refused by name with its split-plane
+/// recourse.** Under ADR 0003 S1 `kata-control` hosts no worker and binds no
+/// local worker socket; `workers.transports` is removed from `kata.toml` and
+/// refused `workers_transports_removed`, naming `kata-control serve --node-session-listen`
+/// and `kata-worker connect`. The same config without `workers.transports` loads.
 #[test]
 fn an_in_process_transport_is_refused_by_name_with_its_recourse() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kata.toml");
-    let config =
-        DOC_MINIMAL_CONFIG.replace(r#"type = "supervised_node""#, r#"type = "in_process""#);
-    assert!(
-        config.contains(r#"type = "in_process""#),
-        "the fixture names the refused transport"
-    );
-    std::fs::write(&path, &config).unwrap();
-    let error = load_config_placeholder(&path).expect_err("in_process is removed");
-    let message = error.to_string();
-    for named in [
-        "worker_transport_in_process_removed",
-        "workers.transports",
-        r#"{ type = "supervised_node" }"#,
-        r#"type = "local_socket""#,
+    for block in [
+        "[[workers.transports]]\ntype = \"in_process\"",
+        "[[workers.transports]]\ntype = \"supervised_node\"",
+        "[[workers.transports]]\ntype = \"local_socket\"\npath = \"worker.sock\"",
     ] {
-        assert!(
-            message.contains(named),
-            "the refusal names `{named}`: {message}"
-        );
-    }
-    for table in [
-        r#"type = "in_process""#,
-        "type = \"in_process\"\nbuffer = 4",
-    ] {
-        let error = toml::from_str::<WorkerTransportConfig>(table)
-            .expect_err("a bare in_process table is refused");
-        assert!(
-            error
-                .to_string()
-                .contains("worker_transport_in_process_removed"),
-            "{table:?}: {error}"
-        );
+        let config = format!("{DOC_MINIMAL_CONFIG}\n{block}\n");
+        std::fs::write(&path, &config).unwrap();
+        let error = load_config_placeholder(&path).expect_err("workers.transports is removed");
+        let message = error.to_string();
+        for named in [
+            "workers_transports_removed",
+            "workers.transports",
+            "kata-control serve --node-session-listen",
+            "kata-worker connect",
+        ] {
+            assert!(
+                message.contains(named),
+                "the refusal for `{block}` must name `{named}`: {message}"
+            );
+        }
     }
 
     std::fs::write(&path, DOC_MINIMAL_CONFIG).unwrap();
-    load_config_placeholder(&path).expect("the same config naming supervised_node loads");
-    let unknown = toml::from_str::<WorkerTransportConfig>(r#"type = "embedded""#)
-        .expect_err("an unknown type stays unknown");
-    let unknown = unknown.to_string();
-    assert!(
-        unknown.contains("unknown variant `embedded`")
-            && unknown.contains("supervised_node")
-            && unknown.contains("local_socket")
-            && !unknown.contains("in_process"),
-        "the unknown-type refusal lists exactly the types that exist: {unknown}"
-    );
+    load_config_placeholder(&path).expect("the same config without workers.transports loads");
 }
 
 #[test]
@@ -465,31 +432,8 @@ fn worker_capacity_requires_nonzero_bound_and_one_supervised_node() {
     let error = config.validate().expect_err("zero capacity must fail");
     assert!(error.to_string().contains("max_workers must be greater"));
 
-    config.workers.max_workers = 2;
-    config
-        .workers
-        .transports
-        .push(WorkerTransportConfig::SupervisedNode {});
-    let error = config
-        .validate()
-        .expect_err("two supervised nodes must fail");
-    assert!(error.to_string().contains("at most one"));
-
-    config.workers.transports = vec![
-        WorkerTransportConfig::SupervisedNode {},
-        WorkerTransportConfig::LocalSocket {
-            path: "/tmp/local.sock".into(),
-        },
-    ];
     config.workers.max_workers = 1;
-    let error = config
-        .validate()
-        .expect_err("every configured provider needs usable capacity");
-    assert!(
-        error
-            .to_string()
-            .contains("every configured provider usable")
-    );
+    config.validate().expect("nonzero max_workers validates");
 }
 
 #[test]
@@ -597,9 +541,6 @@ dispatch_deadline_ms = 30000
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms = 30000
 max_workers = 4
-
-[[workers.transports]]
-type = "supervised_node"
 "#
     )
 }
@@ -1435,13 +1376,12 @@ fn agents_map_parses_multi_entry_toml() {
 fn worker_pool_config_defaults_parse() {
     // A `[workers]` section that carries only the required keys still parses
     // and fills every defaulted knob.
-    let toml_text = r#"
-transports = [{ type = "supervised_node" }]
+    let toml_text = r"
 dispatch_deadline_ms = 5000
 heartbeat_interval_ms = 2500
 heartbeat_grace_ms = 10000
 max_workers = 4
-"#;
+";
     let cfg: WorkerPoolConfig = toml::from_str(toml_text).unwrap();
     assert_eq!(cfg.assignment_start_deadline_ms, 900_000);
 }
@@ -1682,8 +1622,6 @@ dispatch_deadline_ms = 30000
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms = 30000
 max_workers = 4
-[[workers.transports]]
-type = "supervised_node"
 "#;
     std::fs::write(&path, text).unwrap();
     let cfg = load_config_placeholder(&path).expect("config must load");
@@ -1761,8 +1699,6 @@ dispatch_deadline_ms = 30000
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms = 30000
 max_workers = 4
-[[workers.transports]]
-type = "supervised_node"
 "#;
     std::fs::write(&path, text).unwrap();
     let cfg = load_config_placeholder(&path).expect("config must load");
@@ -2128,10 +2064,10 @@ fn remote_worker_enrollment_is_refused_from_both_ends() {
     );
     let message = main_error.to_string();
     for named in [
-        "unknown variant `web_socket`",
+        "workers_transports_removed",
         "workers.transports",
-        "supervised_node",
-        "local_socket",
+        "kata-control serve --node-session-listen",
+        "kata-worker connect",
     ] {
         assert!(
             message.contains(named),
@@ -2282,7 +2218,7 @@ fn a_host_login_source_and_the_host_logins_field_are_refused() {
 /// The `[node]`/`[workers]`/`[api]` sections of a loadable `kata.toml`, with no
 /// `[agents]` table, so each D-5 cell plants exactly the agent blocks it names.
 const D5_NODE: &str = "[node]\nid = \"d5\"\ndata_dir = \"data\"\n\n[workers]\n\
-                       transports = [{ type = \"supervised_node\" }]\nmax_workers = 4\n\
+                       max_workers = 4\n\
                        dispatch_deadline_ms = 30000\nheartbeat_interval_ms = 10000\n\
                        heartbeat_grace_ms = 30000\n\n[api]\n\
                        bind = \"127.0.0.1:8400\"\nauth = { type = \"disabled\" }\n";

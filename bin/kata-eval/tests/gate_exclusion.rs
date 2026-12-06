@@ -5832,11 +5832,7 @@ fn spawns_the_product(source: &str) -> bool {
         .lines()
         .map(str::trim_start)
         .filter(|line| !line.starts_with("//"))
-        .any(|line| {
-            line.contains("CARGO_BIN_EXE_")
-                || line.contains("spawn_supervised_main")
-                || line.contains("spawn_main_with_local_socket")
-        })
+        .any(|line| line.contains("CARGO_BIN_EXE_"))
 }
 
 /// Does this source point a spawn at a config that needs a model CLI, and if so

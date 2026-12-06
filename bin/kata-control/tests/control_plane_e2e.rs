@@ -26,7 +26,6 @@ async fn kata_control_serves_facts_and_compiles_source_bundle_in_confined_child(
         format!(
             "[node]\nid = \"control-e2e\"\ndata_dir = {:?}\n\n\
              [workers]\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\
              dispatch_deadline_ms = 5000\n\
              heartbeat_interval_ms = 2500\n\
              heartbeat_grace_ms = 10000\n\

@@ -155,7 +155,6 @@ assignment_start_deadline_ms = 900000
 heartbeat_interval_ms = 10000
 heartbeat_grace_ms = 30000
 max_workers = 4
-transports = [{{ type = "supervised_node" }}]
 
 [api]
 bind = "127.0.0.1:8400"

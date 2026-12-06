@@ -16878,7 +16878,7 @@ binary = "config_manager_tests"
 test = "a_misspelled_key_in_any_section_is_refused_by_every_load_door"
 kind = "host-free"
 layer = "L1"
-pins = "a key no kata.toml table declares is refused, never silently defaulted, naming key and dotted path, through `load`, `load_initial_snapshot` and `reload` (which keeps the previous config and logs the refusal) — one misspelling in the root, `[node]`, `[node] environment`'s `integrity_policy`, `[runtime]`, `[workers]`, `[api]`, `[vcs]`, `[telemetry]`, `[containment]`, `[git_view]`, `[pricing]`, a `[[pricing.models]]` row, a `supervised_node` `[[workers.transports]]` element, and a `shell` and a harness `[agents.<label>]` entry"
+pins = "a key no kata.toml table declares is refused, never silently defaulted, naming key and dotted path, through `load`, `load_initial_snapshot` and `reload` (which keeps the previous config and logs the refusal) — one misspelling in the root, `[node]`, `[node] environment`'s `integrity_policy`, `[runtime]`, `[workers]`, `[api]`, `[vcs]`, `[telemetry]`, `[containment]`, `[git_view]`, `[pricing]`, a `[[pricing.models]]` row, and a `shell` and a harness `[agents.<label>]` entry"
 
 [[construct.cell]]
 package = "kata-core"

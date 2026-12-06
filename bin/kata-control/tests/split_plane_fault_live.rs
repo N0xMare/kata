@@ -231,8 +231,7 @@ fn write_control_config(cfg_path: &Path, data_dir: &Path) {
              dispatch_deadline_ms = 30000\n\
              heartbeat_interval_ms = 500\n\
              heartbeat_grace_ms = 2500\n\
-             max_workers = 4\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\n\
+             max_workers = 4\n\n\
              [api]\n\
              bind = \"127.0.0.1:0\"\n\
              [api.auth]\n\

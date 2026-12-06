@@ -787,13 +787,12 @@ pub struct SandboxDirective {
 ///
 /// # What would keep one sound
 ///
-/// Nothing in placement. Every enrollment door refuses a worker outside the
-/// main's own host — `WorkerTransportConfig` has no network variant, so a
-/// `web_socket` worker transport fails to parse, and `load_worker_config` refuses a
-/// non-`unix://` endpoint
-/// (`remote_worker_enrollment_is_refused_from_both_ends`) — for reasons of the
-/// attempt protocol, not of the filesystem. Today no directive field carries a
-/// presumption at all (see [`SandboxDirective::shared_filesystem_presumptions`]).
+/// Under ADR 0003/0005 split-plane execution, remote `kata-worker` nodes run with
+/// zero shared filesystem via the Content Plane (`kata-content-plane`), so today no
+/// directive field carries a shared-filesystem presumption at all (see
+/// [`SandboxDirective::shared_filesystem_presumptions`]). Legacy `workers.transports`
+/// is removed from `kata.toml` and `load_worker_config` refuses non-`unix://` endpoints
+/// (`remote_worker_enrollment_is_refused_from_both_ends`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedFilesystemPresumption<'a> {
     /// RFC-6901 JSON pointer to the value inside the serialized frame that

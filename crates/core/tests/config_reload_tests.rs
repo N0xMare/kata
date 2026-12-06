@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use kata_core::config_reload::{apply_reload, classify_changes};
 use kata_types::config::{
     ApiAuthConfig, ApiConfig, KataConfig, NodeConfig, RuntimeConfig, WorkerPoolConfig,
-    WorkerTransportConfig,
 };
 
 fn sample_config() -> KataConfig {
@@ -33,7 +32,6 @@ fn sample_config() -> KataConfig {
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {
-            transports: vec![WorkerTransportConfig::SupervisedNode {}],
             dispatch_deadline_ms: 5000,
             assignment_start_deadline_ms: 900_000,
             heartbeat_interval_ms: 2500,

@@ -24,7 +24,7 @@ use kata_core::telemetry::{
 use kata_test_utils::held_port::HeldPort;
 use kata_types::config::{
     ApiAuthConfig, ApiConfig, KataConfig, NodeConfig, RuntimeConfig, TelemetryConfig,
-    TelemetryExport, WorkerPoolConfig, WorkerTransportConfig,
+    TelemetryExport, WorkerPoolConfig,
 };
 use kata_types::error::KataError;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriter};
@@ -79,7 +79,6 @@ fn dummy_config() -> KataConfig {
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {
-            transports: vec![WorkerTransportConfig::SupervisedNode {}],
             dispatch_deadline_ms: 5_000,
             assignment_start_deadline_ms: 900_000,
             heartbeat_interval_ms: 2_500,

@@ -17,9 +17,7 @@ use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode,
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use kata_types::config::{
-    ApiAuthConfig, KataConfig, NormalizePaths, WorkerTransportConfig, parse_kata_config,
-};
+use kata_types::config::{ApiAuthConfig, KataConfig, NormalizePaths, parse_kata_config};
 use kata_types::error::{KataError, KataResult};
 
 use crate::config_reload::apply_reload;
@@ -475,7 +473,6 @@ impl ConfigManager {
         let mut config = parse_kata_config(text, path)?;
         config.normalize_paths();
         resolve_config_relative_paths(&mut config, path)?;
-        validate_main_owned_local_socket_paths(&config)?;
         config.validate()?;
         Ok(config)
     }
@@ -531,34 +528,6 @@ fn same_config_snapshot(left: &std::fs::Metadata, right: &std::fs::Metadata) -> 
     left.len() == right.len() && left.modified().ok() == right.modified().ok()
 }
 
-fn validate_main_owned_local_socket_paths(config: &KataConfig) -> KataResult<()> {
-    let mut paths = std::collections::HashSet::new();
-    for transport in &config.workers.transports {
-        let WorkerTransportConfig::LocalSocket { path } = transport else {
-            continue;
-        };
-        if path.parent() != Some(config.node.data_dir.as_path()) {
-            return Err(KataError::Config(format!(
-                "local worker socket {} must be a direct child of node.data_dir {}; local capacity is owned by the locked main data directory",
-                path.display(),
-                config.node.data_dir.display()
-            )));
-        }
-        // The directory's length never matters (the socket is addressed through its
-        // parent's descriptor); the NAME's does, and is refused here so `kata serve`
-        // and `kata doctor` name it before anything binds.
-        kata_types::unix_socket_name::socket_file_name(path)
-            .map_err(|refusal| KataError::Config(format!("local worker socket: {refusal}")))?;
-        if !paths.insert(path.clone()) {
-            return Err(KataError::Config(format!(
-                "local worker socket path {} is configured more than once",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Resolve every path-bearing main configuration field from the canonical
 /// directory containing `kata.toml`. Process working directory is never an
 /// input to installed-main identity, provider selection, credentials, or
@@ -571,20 +540,7 @@ fn resolve_config_relative_paths(config: &mut KataConfig, config_path: &Path) ->
         ))
     })?;
     config.node.data_dir = resolve_relative(base, &config.node.data_dir);
-    let data_dir = config.node.data_dir.clone();
     config.vcs.jj_repo = resolve_relative(base, &config.vcs.jj_repo);
-    for transport in &mut config.workers.transports {
-        match transport {
-            WorkerTransportConfig::SupervisedNode {} => {}
-            WorkerTransportConfig::LocalSocket { path } => {
-                // Local worker listeners are main-owned runtime artifacts.
-                // Resolve their relative names inside the locked data
-                // directory so stale-socket cleanup can never target an
-                // arbitrary path relative to the caller or config checkout.
-                *path = resolve_relative(&data_dir, path);
-            }
-        }
-    }
     if let ApiAuthConfig::SignedToken {
         verifying_key_file: Some(path),
         ..

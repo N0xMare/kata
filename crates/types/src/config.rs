@@ -585,74 +585,15 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// Per-worker-transport configuration: how the main obtains execution
-/// capacity. A worker is always a separate process; the main hosts none.
-///
-/// Deserialized through [`WorkerTransportSpelling`], so a `type = "in_process"`
-/// table is refused by name with its recourse
-/// ([`WORKER_TRANSPORT_IN_PROCESS_REMOVED`]) rather than told it is unknown, and
-/// an unknown type's refusal lists only the two types that exist.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkerTransportConfig {
-    /// A `kata-worker` the main starts beside itself and starts again when it
-    /// ends, dialing the main-owned socket `<data_dir>/node.sock`.
-    SupervisedNode {},
-    /// Unix domain socket the main listens on for `kata-worker` daemons the
-    /// operator starts. Same-machine only.
-    LocalSocket {
-        /// Path to the Unix socket.
-        path: PathBuf,
-    },
-}
+/// Refusal when a `kata.toml` `[workers]` section declares the removed
+/// `transports` key (`in_process`, `supervised_node`, `local_socket`).
+pub const WORKERS_TRANSPORTS_REMOVED: &str = "workers_transports_removed: \
+     `workers.transports` (`in_process`, `supervised_node`, `local_socket`) is removed under \
+     ADR 0003's split-plane topology: `kata-control` hosts no worker and binds no local \
+     worker Unix socket. Delete `workers.transports` from `kata.toml`, run `kata-control serve \
+     --node-session-listen <addr>`, and connect enrolled `kata-worker connect` daemons instead";
 
-/// The two transport types a config may spell, closed.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum WorkerTransportSpelling {
-    SupervisedNode {},
-    LocalSocket { path: PathBuf },
-}
-
-/// The refusal of a `type = "in_process"` transport, with its recourse.
-pub const WORKER_TRANSPORT_IN_PROCESS_REMOVED: &str = "worker_transport_in_process_removed: \
-     `type = \"in_process\"` is removed: the main hosts no worker, a worker is always a \
-     separate `kata-worker` process. Declare `{ type = \"supervised_node\" }` for \
-     `kata-control serve` to start and supervise one beside it, or `{ type = \"local_socket\", \
-     path = \"<data_dir>/<name>\" }` for `kata-worker` daemons you start yourself";
-
-/// Refused set: exactly a transport table whose `type` is the string
-/// `"in_process"`, whatever else it holds. Every other table is decoded by
-/// [`WorkerTransportSpelling`], which refuses an unknown type or key by name.
-impl<'de> Deserialize<'de> for WorkerTransportConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let table = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        if table.get("type").and_then(serde_json::Value::as_str) == Some("in_process") {
-            return Err(serde::de::Error::custom(
-                WORKER_TRANSPORT_IN_PROCESS_REMOVED,
-            ));
-        }
-        match WorkerTransportSpelling::deserialize(serde_json::Value::Object(table))
-            .map_err(serde::de::Error::custom)?
-        {
-            WorkerTransportSpelling::SupervisedNode {} => Ok(Self::SupervisedNode {}),
-            WorkerTransportSpelling::LocalSocket { path } => Ok(Self::LocalSocket { path }),
-        }
-    }
-}
-
-impl NormalizePaths for WorkerTransportConfig {
-    fn normalize_paths(&mut self) {
-        match self {
-            WorkerTransportConfig::SupervisedNode {} => {}
-            WorkerTransportConfig::LocalSocket { path } => {
-                *path = expand_tilde(path);
-            }
-        }
-    }
-}
-
-/// Worker-pool configuration owned by the main.
+/// Worker-pool configuration owned by the control plane.
 ///
 /// **This section is where a per-worker in-flight cap would go, and there
 /// deliberately is not one.** Concurrency is a CONFIG surface, not an authoring
@@ -662,35 +603,11 @@ impl NormalizePaths for WorkerTransportConfig {
 /// attribute, because a workflow pulled off a shelf must not carry the
 /// concurrency of the box it was written on.
 ///
-/// That settles WHERE a cap would live, not that one ships. The backlog a cap
-/// would bound is countable per worker, split by whether the worker has
-/// acknowledged the work, as `kata_worker_inflight_depth` — see
-/// `Dispatcher::record_queue_plane_metrics` in `kata-workflow` — so a ceiling
-/// proposed on this struct could be tuned against a reading that exists. That
-/// gauge is not a decision to ship one.
-///
-/// # Which shapes the consumed-knob rule below actually reaches
-///
-/// An untunable cap landing HERE — a new top-level serde field on this struct —
-/// is refused by the consumed-knob guard: this bag has a
-/// [`workers_knob_registry`] cross-checked against its serde surface, so an
-/// UNCLASSIFIED field fails `just test-crate types` AND `kata config check` via
-/// [`KataConfig::validate`]. The same holds for [`RuntimeConfig`].
-///
-/// It does NOT hold for a PER-TRANSPORT cap — the two shipped transports
-/// backpressure at wildly different depths, so the natural
-/// place for a ceiling is inside a [`WorkerTransportConfig`] variant. [`KnobStatus`]
-/// says so in its own doc: the guard is **non-recursive**, and
-/// `WorkerTransportConfig` fields are named there as explicitly out of scope. A
-/// cap added there would be inert and silent, and the guard would not say a
-/// word. That
-/// is an argument for putting one here if it ever ships — not evidence that the
-/// guard already forbids the alternative.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Every top-level serde field on this struct is cross-checked by
+/// [`workers_knob_registry`] so an unclassified field fails `just test-crate types`
+/// and `kata config check`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WorkerPoolConfig {
-    /// Enabled transports.
-    pub transports: Vec<WorkerTransportConfig>,
     /// Send-side dispatch deadline: how long the main waits for the
     /// selected worker transport to take a capsule frame. A send still pending at
     /// the deadline on a worker that holds no started attempt settles its attempt
@@ -707,18 +624,61 @@ pub struct WorkerPoolConfig {
     pub assignment_start_deadline_ms: u64,
     /// Heartbeat interval: the period of the main's heartbeat sweep and of its
     /// deadline sweep, and twice the period every worker of this main heartbeats
-    /// at (`kata_transport::heartbeat::worker_send_period`, bound into a daemon's
-    /// enrollment). 0 is refused at load ([`HEARTBEAT_INTERVAL_DISABLED`]).
+    /// at (`kata_transport::heartbeat::worker_send_period`). 0 is refused at load
+    /// ([`HEARTBEAT_INTERVAL_DISABLED`]).
     pub heartbeat_interval_ms: u64,
     /// How much observed silence past `heartbeat_interval_ms` before a worker is
     /// marked dead and its in-flight attempts settled. Shorter than
     /// `heartbeat_interval_ms` is refused at load
     /// ([`HEARTBEAT_GRACE_BELOW_INTERVAL`]).
     pub heartbeat_grace_ms: u64,
-    /// Maximum workers this main will admit. With a `supervised_node`
-    /// transport one slot is the node's own, admitted only through
-    /// `node.sock`; every `local_socket` path shares the rest.
+    /// Maximum enrolled execution nodes this control plane will admit concurrently.
     pub max_workers: u32,
+}
+
+fn reject_removed_workers_transports<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(WORKERS_TRANSPORTS_REMOVED))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerPoolConfigWire {
+    #[serde(default, deserialize_with = "reject_removed_workers_transports")]
+    transports: (),
+    dispatch_deadline_ms: u64,
+    #[serde(default = "default_assignment_start_deadline_ms")]
+    assignment_start_deadline_ms: u64,
+    heartbeat_interval_ms: u64,
+    heartbeat_grace_ms: u64,
+    max_workers: u32,
+}
+
+/// Deserializes `[workers]` directly through serde's derived `Field`
+/// identifier visitor (`WorkerPoolConfigWire`) so `serde_path_to_error`
+/// preserves exact dotted paths (`workers.<key>`) on every unknown field,
+/// while refusing the removed `workers.transports` key by name with its
+/// split-plane recourse.
+impl<'de> Deserialize<'de> for WorkerPoolConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let WorkerPoolConfigWire {
+            transports: (),
+            dispatch_deadline_ms,
+            assignment_start_deadline_ms,
+            heartbeat_interval_ms,
+            heartbeat_grace_ms,
+            max_workers,
+        } = WorkerPoolConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            dispatch_deadline_ms,
+            assignment_start_deadline_ms,
+            heartbeat_interval_ms,
+            heartbeat_grace_ms,
+            max_workers,
+        })
+    }
 }
 
 fn default_assignment_start_deadline_ms() -> u64 {
@@ -876,7 +836,6 @@ impl NormalizePaths for VcsConfig {
 impl Default for WorkerPoolConfig {
     fn default() -> Self {
         Self {
-            transports: Vec::new(),
             dispatch_deadline_ms: default_dispatch_deadline_ms(),
             assignment_start_deadline_ms: default_assignment_start_deadline_ms(),
             heartbeat_interval_ms: 10_000,
@@ -887,11 +846,7 @@ impl Default for WorkerPoolConfig {
 }
 
 impl NormalizePaths for WorkerPoolConfig {
-    fn normalize_paths(&mut self) {
-        for t in &mut self.transports {
-            t.normalize_paths();
-        }
-    }
+    fn normalize_paths(&mut self) {}
 }
 
 /// One `[agents.<label>]` entry. The LABEL decides what it declares, and the
@@ -1990,8 +1945,7 @@ pub struct AgentCredentialDecl {
 /// Deliberately **out of scope** (each an explicit non-goal, not a silent gap):
 /// - The guard is **non-recursive**: it enumerates only each bag's top-level
 ///   serde keys, not fields of nested objects — [`ApiAuthConfig`] sub-fields
-///   (`verifying_key_env`/`file`), and any
-///   [`WorkerTransportConfig`] fields. Those nested fields are
+///   (`verifying_key_env`/`file`). Those nested fields are
 ///   validated separately in [`KataConfig::validate`] and are all consumed
 ///   today; an inert field added *inside* a nested struct is NOT caught by
 ///   this guard.
@@ -2207,32 +2161,26 @@ pub fn node_knob_registry() -> &'static [(&'static str, KnobStatus)] {
 pub fn workers_knob_registry() -> &'static [(&'static str, KnobStatus)] {
     &[
         (
-            "transports",
-            KnobStatus::Consumed(
-                "bin/kata boot: local-socket listeners and the supervised node (cli::solo)",
-            ),
-        ),
-        (
             "dispatch_deadline_ms",
             KnobStatus::Consumed(
-                "bin/kata boot Dispatcher::with_send_timeout (bounds each capsule dispatch send)",
+                "kata-control boot Dispatcher::with_send_timeout (bounds each capsule dispatch send)",
             ),
         ),
         (
             "assignment_start_deadline_ms",
-            KnobStatus::Consumed("bin/kata boot start-deadline reaper"),
+            KnobStatus::Consumed("kata-control boot start-deadline reaper"),
         ),
         (
             "heartbeat_interval_ms",
-            KnobStatus::Consumed("bin/kata boot heartbeat-monitor interval"),
+            KnobStatus::Consumed("kata-control boot heartbeat-monitor interval"),
         ),
         (
             "heartbeat_grace_ms",
-            KnobStatus::Consumed("bin/kata boot heartbeat disconnect grace"),
+            KnobStatus::Consumed("kata-control boot heartbeat disconnect grace"),
         ),
         (
             "max_workers",
-            KnobStatus::Consumed("bin/kata main worker admission cap"),
+            KnobStatus::Consumed("kata-control worker admission cap"),
         ),
     ]
 }
@@ -2603,40 +2551,11 @@ impl KataConfig {
             }
             _ => {}
         }
-        if self.workers.transports.is_empty() {
-            return Err(KataError::Validation(
-                "workers.transports must be non-empty for a local main".into(),
-            ));
-        }
         if self.workers.max_workers == 0 {
             return Err(KataError::Validation(
-                "workers.max_workers must be greater than zero: configured capacity providers are mandatory and each admitted worker consumes one slot"
+                "workers.max_workers must be greater than zero: each admitted worker consumes one slot"
                     .into(),
             ));
-        }
-        let supervised_count = self
-            .workers
-            .transports
-            .iter()
-            .filter(|transport| matches!(transport, WorkerTransportConfig::SupervisedNode {}))
-            .count();
-        if supervised_count > 1 {
-            return Err(KataError::Validation(
-                "workers.transports may contain at most one type = \"supervised_node\" entry; kata-control serve starts exactly one node for it"
-                    .into(),
-            ));
-        }
-        let has_local_socket = self
-            .workers
-            .transports
-            .iter()
-            .any(|transport| matches!(transport, WorkerTransportConfig::LocalSocket { .. }));
-        let minimum_workers = supervised_count + usize::from(has_local_socket);
-        if (self.workers.max_workers as usize) < minimum_workers {
-            return Err(KataError::Validation(format!(
-                "workers.max_workers={} cannot make every configured provider usable: require at least {minimum_workers} — one slot for the supervised node and one local-socket admission slot",
-                self.workers.max_workers
-            )));
         }
         if self.vcs.jj_repo.as_os_str().is_empty() {
             return Err(KataError::Validation(
@@ -2703,8 +2622,7 @@ impl KataConfig {
 ///
 /// The typed parse refuses every key no section declares — every section type is
 /// `deny_unknown_fields` — naming the dotted path it sits at (`runtime.<key>`, or
-/// the `agents.<label>` / `workers.transports[0]` entry an agent block's or a
-/// `type =`-tagged table's key sits in).
+/// the `agents.<label>` entry an agent block's key sits in).
 ///
 /// What this does not close are the maps whose keys are the operator's own names:
 /// the `[agents]` labels and an agent's `env` variable names. Every table nested in a
@@ -2718,8 +2636,7 @@ pub fn parse_kata_config(text: &str, source: &Path) -> KataResult<KataConfig> {
 
 /// Deserialize a TOML file's text as `T`, naming the dotted key path an error sits at
 /// — `runtime.<key>` for an undeclared key in a plain table, the entry
-/// (`agents.<label>`, `workers.transports[0]`) for one inside an agent block or a
-/// `type =`-tagged table, whose own text names the key. toml's error alone carries a line and
+/// (`agents.<label>`) for one inside an agent block, whose own text names the key. toml's error alone carries a line and
 /// column, not the section the key was written under.
 fn parse_config_toml<T: serde::de::DeserializeOwned>(text: &str, source: &Path) -> KataResult<T> {
     serde_path_to_error::deserialize(toml::Deserializer::new(text)).map_err(|error| {

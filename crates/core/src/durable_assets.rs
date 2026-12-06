@@ -800,36 +800,6 @@ pub const DURABLE_ASSETS: &[DurableAsset] = &[
         registration: Registration::Unregistered,
         snapshot_rank: SnapshotRank::NotCaptured,
     },
-    DurableAsset {
-        family: "pidfiles/locks",
-        // The PATH is operator-declared (`workers.transports[].path`); the
-        // convention is `<data_dir>/worker.sock`.
-        location: AssetLocation::DataDirFile("worker.sock"),
-        // The owner is whatever calls `bind(2)`, not the module that assembles
-        // the config: `LocalSocketListener::listen` creates the inode (and
-        // unlinks a stale one).
-        owner: "kata_transport::local_socket::LocalSocketListener",
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "a Unix socket is not a file a copy can reproduce",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
-    DurableAsset {
-        family: "pidfiles/locks",
-        // Local Unix-socket transport listener, when bound under `<data_dir>`.
-        location: AssetLocation::DataDirFile("node.sock"),
-        owner: "kata_transport::local_socket::LocalSocketListener",
-        authority: AssetAuthority::Transient,
-        capture: CaptureRule::Excluded {
-            because: "a Unix socket is not a file a copy can reproduce",
-        },
-        retention: RetentionRule::ProcessLifetime,
-        registration: Registration::Unregistered,
-        snapshot_rank: SnapshotRank::NotCaptured,
-    },
     // -- publish-through-rename residue --------------------------------------
     //
     // The tmp half of a write-then-rename publish that `data_dir_lock` performs

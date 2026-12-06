@@ -53,7 +53,6 @@ use kata_core::config_manager::{WatchHandle, WatchProgress};
 use kata_core::{ConfigManager, MAX_CONFIG_FILE_BYTES};
 use kata_types::config::{
     ApiAuthConfig, ApiConfig, KataConfig, NodeConfig, RuntimeConfig, WorkerPoolConfig,
-    WorkerTransportConfig,
 };
 
 fn sample_config() -> KataConfig {
@@ -75,7 +74,6 @@ fn sample_config() -> KataConfig {
         },
         runtime: RuntimeConfig::default(),
         workers: WorkerPoolConfig {
-            transports: vec![WorkerTransportConfig::SupervisedNode {}],
             dispatch_deadline_ms: 5000,
             assignment_start_deadline_ms: 900_000,
             heartbeat_interval_ms: 2500,
@@ -195,46 +193,11 @@ fn relative_runtime_paths_resolve_from_canonical_config_directory() {
     let mut config = sample_config();
     config.node.data_dir = PathBuf::from("data");
     config.vcs.jj_repo = PathBuf::from("..");
-    config.workers.transports = vec![WorkerTransportConfig::LocalSocket {
-        path: PathBuf::from("worker.sock"),
-    }];
     std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
 
     let loaded = ConfigManager::load(&path).unwrap().snapshot();
     assert_eq!(loaded.node.data_dir, config_dir.join("data"));
     assert_eq!(loaded.vcs.jj_repo, dir.path().join("project"));
-    assert_eq!(
-        loaded.workers.transports,
-        vec![WorkerTransportConfig::LocalSocket {
-            path: config_dir.join("data/worker.sock"),
-        }]
-    );
-}
-
-#[test]
-fn local_socket_must_be_unique_and_owned_by_the_main_data_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kata.toml");
-    let mut config = sample_config();
-    config.node.data_dir = PathBuf::from("data");
-    config.workers.transports = vec![WorkerTransportConfig::LocalSocket {
-        path: PathBuf::from("../outside.sock"),
-    }];
-    std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
-    let error = ConfigManager::load(&path).unwrap_err().to_string();
-    assert!(error.contains("direct child"), "{error}");
-
-    config.workers.transports = vec![
-        WorkerTransportConfig::LocalSocket {
-            path: PathBuf::from("worker.sock"),
-        },
-        WorkerTransportConfig::LocalSocket {
-            path: PathBuf::from("worker.sock"),
-        },
-    ];
-    std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
-    let error = ConfigManager::load(&path).unwrap_err().to_string();
-    assert!(error.contains("more than once"), "{error}");
 }
 
 #[test]
@@ -676,8 +639,7 @@ fn planted_entry(document: &mut toml::Table, section: &str, entry: &str) {
 /// name it at, and the config text carrying it.
 ///
 /// The path is the SECTION and the key for a plain table (`runtime.<key>`), and the
-/// ENTRY for an `[agents.<label>]` or a `type =`-tagged `[[workers.transports]]`
-/// element — whose refusal names the key in its own text (`unknown field `<key>``, or
+/// ENTRY for an `[agents.<label>]` block — whose refusal names the key in its own text (`unknown field `<key>``, or
 /// `shell_agent_block_keys` under `[agents.shell]`).
 fn misspelled_key_legs() -> Vec<(&'static str, &'static str, String)> {
     fn leg(
@@ -751,20 +713,6 @@ fn misspelled_key_legs() -> Vec<(&'static str, &'static str, String)> {
             "git_view.history_dept",
             "history_dept",
             in_section("git_view", "history_dept", toml::Value::Integer(5)),
-        ),
-        leg(
-            "workers.transports[0]",
-            "pth",
-            |document: &mut toml::Table| {
-                table_at(document, "workers").insert(
-                    "transports".to_owned(),
-                    toml::from_str::<toml::Table>(
-                        "transports = [{ type = \"supervised_node\", pth = \"/tmp/kata.sock\" }]",
-                    )
-                    .unwrap()["transports"]
-                        .clone(),
-                );
-            },
         ),
         leg(
             "node.environment.integrity_policy.require_signatures_from",
@@ -846,7 +794,7 @@ fn names_key_and_section(error: &str, at: &str, key: &str) -> bool {
 /// The refused set exercised: one misspelling in the root table and in each of
 /// `[node]`, `[node] environment`'s `integrity_policy` table, `[runtime]`, `[workers]`,
 /// `[api]`, `[vcs]`, `[telemetry]`, `[containment]`, `[git_view]`, `[pricing]` itself
-/// and a `[[pricing.models]]` row, a `supervised_node` `[[workers.transports]]` element and
+/// and a `[[pricing.models]]` row, and a `shell` and harness `[agents.<label>]` entry.
 /// an `[agents.<label>]` entry (a `shell` and a `codex` one).
 ///
 /// **Watched red:** before `deny_unknown_fields`, every leg loaded through every door. The

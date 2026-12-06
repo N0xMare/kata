@@ -194,7 +194,6 @@ async fn all_four_shipped_daemons_boot_authenticate_and_serve_end_to_end() {
         format!(
             "[node]\nid = \"multi-daemon-control\"\ndata_dir = {:?}\n\n\
              [workers]\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\
              dispatch_deadline_ms = 5000\n\
              heartbeat_interval_ms = 2500\n\
              heartbeat_grace_ms = 10000\n\
@@ -398,7 +397,6 @@ async fn remote_node_enrollment_pool_registration_and_revocation_e2e() {
         format!(
             "[node]\nid = \"control-node-e2e\"\ndata_dir = {:?}\n\n\
              [workers]\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\
              dispatch_deadline_ms = 5000\n\
              heartbeat_interval_ms = 2500\n\
              heartbeat_grace_ms = 10000\n\

@@ -228,8 +228,7 @@ fn split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_
              dispatch_deadline_ms = 30000\n\
              heartbeat_interval_ms = 1000\n\
              heartbeat_grace_ms = 10000\n\
-             max_workers = 4\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\n\
+             max_workers = 4\n\n\
              [api]\n\
              bind = \"127.0.0.1:0\"\n\
              [api.auth]\n\
@@ -623,8 +622,7 @@ fn split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git
              dispatch_deadline_ms = 30000\n\
              heartbeat_interval_ms = 1000\n\
              heartbeat_grace_ms = 10000\n\
-             max_workers = 4\n\
-             transports = [{{ type = \"supervised_node\" }}]\n\n\
+             max_workers = 4\n\n\
              [api]\n\
              bind = \"127.0.0.1:0\"\n\
              [api.auth]\n\
