@@ -62,6 +62,7 @@ pub mod identity_algebra;
 // (`kata_types::nix_environment::*`) so names like `StorePath`, `Provenance` and
 // `RetentionIntent` do not land on the flat crate root.
 pub mod nix_environment;
+pub mod pricing;
 pub mod primitives;
 // WHICH exact files one portable TREE artifact is.
 // Pure types and refusals — no I/O and no CAS. Path-qualified

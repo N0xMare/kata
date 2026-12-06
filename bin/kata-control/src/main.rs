@@ -950,6 +950,11 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let effects_io_timeout = effects_io_timeout(opts.effects_io_timeout_secs)?;
     let manager = ConfigManager::load(&opts.config_path)
         .with_context(|| format!("load config {}", opts.config_path.display()))?;
+    if let (Some(raw), Some(digest)) = (manager.initial_content(), manager.initial_content_digest())
+    {
+        kata_types::pricing::load_overrides_from_snapshot(raw, manager.path(), digest)
+            .context("load [pricing] overrides from validated kata.toml snapshot")?;
+    }
     let cfg = manager.get();
 
     // Install node-scoped policy facts (agents, ceilings, containment, egress)
