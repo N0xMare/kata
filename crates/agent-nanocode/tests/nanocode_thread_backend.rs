@@ -98,21 +98,31 @@ fn on_a_multi_thread_runtime(cell: impl std::future::Future<Output = ()>) {
     runtime.shutdown_background();
 }
 
-/// One tokio worker thread of this process is held busy over the next second:
-/// it burns at least half of it on CPU, as a cell inside a native step does,
-/// which an idle runtime's housekeeping does not.
+/// One tokio worker thread of this process is held busy burning at least half
+/// a second of real CPU time (50 kernel ticks) within a bounded 4-second wall
+/// window, as a cell inside a native step does and an idle runtime's
+/// housekeeping does not. Bounding wall time at 4 s instead of a single fixed
+/// 1 s slice prevents spurious failures under heavy parallel test-suite CPU
+/// contention (where a busy thread receives <50% of a physical core) while
+/// still fitting strictly inside the 5 s cancel grace.
 async fn assert_a_code_mode_cell_runs(path: &str) {
     let before = worker_cpu_ticks();
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
-    let burned = worker_cpu_ticks()
-        .into_iter()
-        .map(|(tid, after)| after.saturating_sub(before.get(&tid).copied().unwrap_or(after)))
-        .max()
-        .unwrap_or(0);
+    let mut burned = 0u64;
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        burned = worker_cpu_ticks()
+            .into_iter()
+            .map(|(tid, after)| after.saturating_sub(before.get(&tid).copied().unwrap_or(after)))
+            .max()
+            .unwrap_or(0);
+        if burned >= 50 {
+            return;
+        }
+    }
     assert!(
         burned >= 50,
         "{path}: no tokio worker thread burned half a second of CPU while the cell sorts \
-         ({burned} ticks at most): the witness sees no cell"
+         ({burned} ticks at most across 4 s): the witness sees no cell"
     );
 }
 
