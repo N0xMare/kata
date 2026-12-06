@@ -4995,11 +4995,13 @@ product-cli-smoke: build-debug
 
     # 2. Boot the split-plane stack: kata-effects + kata-control + delegated kata-worker connect.
     data_dir="$repo/.kata/data"
-    mkdir -p "$data_dir"
-    ctrl_pub="$("$control_bin" keygen --out-dir "$data_dir")"
-    node_pub="$("$worker_bin" keygen --out-dir "$tmp/node-state")"
-    "$control_bin" node token-create --config "$cfg" --name "cli-smoke-node" --slots 2 --out "$tmp/join.json" >/dev/null
-    "$control_bin" node admit --config "$cfg" --token-file "$tmp/join.json" --pubkey "$node_pub" >/dev/null
+    ctrl_id_dir="$repo/.kata/identity"
+    node_id_dir="$tmp/node-identity"
+    mkdir -p "$data_dir" "$ctrl_id_dir" "$node_id_dir"
+    ctrl_pub="$("$control_bin" keygen --out-dir "$ctrl_id_dir")"
+    node_pub="$("$worker_bin" keygen --out-dir "$node_id_dir")"
+    "$control_bin" node token-create --config "$cfg" --identity-dir "$ctrl_id_dir" --name "cli-smoke-node" --slots 2 --out "$tmp/join.json" >/dev/null
+    "$control_bin" node admit --config "$cfg" --identity-dir "$ctrl_id_dir" --token-file "$tmp/join.json" --pubkey "$node_pub" >/dev/null
 
     effects_sock="$tmp/effects.sock"
     "$effects_bin" \
@@ -5019,6 +5021,7 @@ product-cli-smoke: build-debug
     cp_token="product-cli-smoke-cp-token"
     "$control_bin" serve \
         --config "$cfg" \
+        --identity-dir "$ctrl_id_dir" \
         --effects-socket "$effects_sock" \
         --content-plane-listen "127.0.0.1:0" \
         --content-plane-token "$cp_token" \
@@ -5032,7 +5035,10 @@ product-cli-smoke: build-debug
     cp_addr="$(sed -n 's/^KATA_CONTENT_PLANE_LISTENING=//p' "$tmp/control.log" | head -n 1)"
     ws_addr="$(sed -n 's/^KATA_NODE_SESSION_LISTENING=//p' "$tmp/control.log" | head -n 1)"
     api_addr="$(sed -n 's/^KATA_CONTROL_LISTENING=//p' "$tmp/control.log" | head -n 1)"
-    test -n "$api_addr"
+    if [ -z "$api_addr" ]; then
+        cat "$tmp/control.log" >&2 || true
+        false
+    fi
     api="http://${api_addr}"
 
     systemd-run $(oci_smoke_delegate_args 600) \
@@ -5040,6 +5046,7 @@ product-cli-smoke: build-debug
         --control-url "ws://${ws_addr}/ws" \
         --control-pubkey "$ctrl_pub" \
         --state-dir "$tmp/node-state" \
+        --identity-dir "$node_id_dir" \
         --content-plane-url "http://${cp_addr}" \
         --content-plane-token "$cp_token" \
         --slots 2 \
