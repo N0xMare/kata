@@ -2383,8 +2383,8 @@ _containment-preconditions:
 
     # 6. Residue that makes a live smoke misreport. Not fatal to the KERNEL question, so
     #    it is reported as blocking only when it will actually break a boot.
-    if [ -e "$HOME/.local/state/kata/main-attachment.json" ] && ! pgrep -x kata >/dev/null 2>&1; then
-        note "attachment" "STALE $HOME/.local/state/kata/main-attachment.json with no live kata"
+    if [ -e "$HOME/.local/state/kata/main-attachment.json" ] && ! pgrep -x kata-control >/dev/null 2>&1; then
+        note "attachment" "STALE $HOME/.local/state/kata/main-attachment.json with no live kata-control"
         note "" "  — remove it, or the product smokes read a node that is not there."
         bad=1
     else
@@ -2711,12 +2711,11 @@ gold-loop-smoke: build-debug
     teardown_secs="${KATA_GOLD_LOOP_TEARDOWN_SECS:-30}"
     node_still_visible() {
         # Poll the EXACT condition the next check evaluates. `solo_alive` (the
-        # harness) is the precise "our node" predicate; the two `pgrep -x` arms
-        # are the surface `pgrep-stale` itself keys on, so a process visible to
-        # it can never be missed here.
+        # harness) is the precise "our node" predicate; `kata-daemon-pids.py`
+        # is the exact surface `pgrep-stale` itself keys on, so a process
+        # visible to it can never be missed here.
         solo_alive && return 0
-        pgrep -x kata >/dev/null 2>&1 && return 0
-        pgrep -x kata-worker >/dev/null 2>&1 && return 0
+        python3 -B scripts/kata-daemon-pids.py --any && return 0
         return 1
     }
     stop_node_and_wait() {
@@ -2732,16 +2731,15 @@ gold-loop-smoke: build-debug
         deadline=$(( $(date +%s) + teardown_secs ))
         while node_still_visible; do
             if [ "$(date +%s)" -ge "$deadline" ]; then
-                echo "gold-loop-smoke: a kata process is STILL up ${teardown_secs}s after TERM/KILL." >&2
+                echo "gold-loop-smoke: a kata daemon is STILL up ${teardown_secs}s after TERM/KILL." >&2
                 echo "  This is a genuine leak, not the teardown race; \`just pgrep-stale\` below" >&2
                 echo "  will name it. Surviving processes:" >&2
-                pgrep -a -x kata >&2 || true
-                pgrep -a -x kata-worker >&2 || true
+                python3 -B scripts/kata-daemon-pids.py --describe >&2 || true
                 return 1
             fi
             sleep 0.2
         done
-        echo "gold-loop-smoke: node down (pid $pid), nothing named kata is left"
+        echo "gold-loop-smoke: node down (pid $pid), no kata daemon is left"
         return 0
     }
 
@@ -5862,8 +5860,11 @@ approve-latest: build
 
 # Report stale processes that `pgrep-kata` structurally CANNOT see.
 #
-# `pgrep-kata` matches `pgrep -x kata` / `-x kata-worker` — exact binary names. It
-# answers "is a kata daemon running", correctly, and nothing more. Read as "is the host
+# `pgrep-kata` matches the split-plane Kata daemons (`kata-control`,
+# `kata-effects`, `kata-worker`, `kata-gateway`) and non-MCP `kata` CLI
+# processes via `scripts/kata-daemon-pids.py` (excluding stateless `kata mcp`
+# editor bridges, which hold no ports, DBs, or leases). It answers "is a kata
+# daemon running", correctly, and nothing more. Read as "is the host
 # clean" it misses idle processes that are invisible to it and burn zero CPU (so are
 # invisible to `/proc/loadavg` too), for example:
 #
@@ -5917,8 +5918,8 @@ pgrep-stale:
        && command -v flock >/dev/null 2>&1 && [ -e "$lane_lock" ]; then
         flock -n "$lane_lock" true 2>/dev/null || lane_live=1
     fi
-    for name in kata kata-worker; do
-        if pids=$(pgrep -x "$name" 2>/dev/null); then
+    for name in kata-control kata-effects kata-worker kata-gateway kata; do
+        if pids=$(python3 -B scripts/kata-daemon-pids.py --name "$name" 2>/dev/null); then
             if [ "$lane_live" -eq 1 ]; then
                 echo "$pids  ($name — a LIVE installed-main run holds the lane lock; not residue)"
                 siblings=1
@@ -6071,43 +6072,40 @@ pgrep-stale:
         exit 1
     fi
 
-# Report every live Kata process.
+# Report every live Kata daemon (and non-MCP `kata` CLI process).
 pgrep-kata:
     #!/usr/bin/env bash
     set -euo pipefail
     any=0
-    if stragglers=$(pgrep -x kata 2>/dev/null); then
-        echo "$stragglers  (kata)"
-        any=1
-    fi
-    if stragglers=$(pgrep -x kata-worker 2>/dev/null); then
-        echo "$stragglers  (kata-worker)"
-        any=1
-    fi
+    for name in kata-control kata-effects kata-worker kata-gateway kata; do
+        if stragglers=$(python3 -B scripts/kata-daemon-pids.py --name "$name" 2>/dev/null); then
+            echo "$stragglers  ($name)"
+            any=1
+        fi
+    done
     if [ "$any" -eq 0 ]; then
         echo "no stale kata processes"
     else
         exit 1
     fi
 
-# Gracefully stop exact-name Kata processes, wait up to 3s, then escalate.
+# Gracefully stop Kata daemons (and non-MCP `kata` processes), wait up to 3s, then escalate.
+# Leaves stateless `kata mcp` editor bridges untouched.
 kill-kata:
     #!/usr/bin/env bash
     set -euo pipefail
     killed=0
-    for name in kata kata-worker; do
-        for pid in $(pgrep -x "$name" 2>/dev/null || true); do
-            kill -TERM "$pid" 2>/dev/null || true
-            for _ in $(seq 30); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 0.1
-            done
-            if kill -0 "$pid" 2>/dev/null; then
-                kill -KILL "$pid" 2>/dev/null || true
-                sleep 0.2
-            fi
-            killed=$((killed+1))
+    for pid in $(python3 -B scripts/kata-daemon-pids.py --pids 2>/dev/null || true); do
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in $(seq 30); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
         done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+            sleep 0.2
+        fi
+        killed=$((killed+1))
     done
     if [ "$killed" -gt 0 ]; then
         echo "killed $killed process(es)"
@@ -6226,6 +6224,7 @@ dev-loop-check:
     # source-tree guard every tier ends on. Each proves its own refusals here.
     python3 -B scripts/check-junit-ran.py --self-test
     python3 -B scripts/source-tree-guard.py --self-test
+    python3 -B scripts/kata-daemon-pids.py --self-test
     # The coordination scripts' host-free parts, each over scratch repositories and
     # flags; each script's header says what its `--self-test` proves. The four that
     # source scripts/gate-env.sh run with XDG_RUNTIME_DIR under a parent that cannot
@@ -6386,8 +6385,8 @@ host-check:
     fi
     # 3. a stale attachment descriptor makes `kata run --wait` misreport, and
     #    `footprint-check` (which boots a real installed main) is in the gate.
-    if [ -e "$HOME/.local/state/kata/main-attachment.json" ] && ! pgrep -x kata >/dev/null 2>&1; then
-        echo "  STALE $HOME/.local/state/kata/main-attachment.json with no live kata — remove it"
+    if [ -e "$HOME/.local/state/kata/main-attachment.json" ] && ! pgrep -x kata-control >/dev/null 2>&1; then
+        echo "  STALE $HOME/.local/state/kata/main-attachment.json with no live kata-control — remove it"
         bad=1
     fi
     # 4. the gate's irreducible host tools. These are not designed away like

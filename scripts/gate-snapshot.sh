@@ -62,8 +62,9 @@
 #      containment run (the default wait is 2400s), which is sequential execution with
 #      a worse failure mode — footprint-check's own 180s boot budget starts only once
 #      it wins the lock.
-#   3. `pgrep-stale` CANNOT BE SCOPED TO A RUN. It matches exact process NAMES
-#      (`pgrep -x kata`, `kata-worker`) with no path, cwd or target-dir
+#   3. `pgrep-stale` CANNOT BE SCOPED TO A RUN. It matches exact daemon process NAMES
+#      (`kata-control`, `kata-effects`, `kata-worker`, `kata-gateway`, and non-MCP `kata`
+#      via `scripts/kata-daemon-pids.py`) with no path, cwd or target-dir
 #      discrimination. Its one sibling excuse is "somebody else holds the installed-main
 #      lock", and that excuse is deliberately disabled for the holder itself
 #      (`KATA_INSTALLED_MAIN_LOCK_HELD=1`) — so containment's own opening hygiene
