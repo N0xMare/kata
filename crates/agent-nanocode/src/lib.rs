@@ -24,7 +24,9 @@ use kata_code_mode_host::CodeModeLimits;
 pub mod adapter;
 pub mod credential;
 
-pub use adapter::{GatewayAuthConfig, HarnessAuth, NanocodeAdapter};
+pub use adapter::{
+    GatewayAuthConfig, GatewayRefillOutcome, HarnessAuth, NanocodeAdapter, SliceRefillRequester,
+};
 
 /// Install [`CODE_MODE_LIMITS`] for every Code Mode host this process spawns
 /// afterwards, and run each host's cells in an interpreter process: this

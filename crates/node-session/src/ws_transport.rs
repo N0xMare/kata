@@ -1324,6 +1324,17 @@ impl RemoteNodeClient {
         })
     }
 
+    /// Cheap clonable handle for issuing `SliceRefillRequest` frames on this
+    /// live WebSocket session without moving or borrowing [`RemoteNodeClient`].
+    #[must_use]
+    pub fn slice_refill_handle(&self) -> RemoteSliceRefillHandle {
+        RemoteSliceRefillHandle {
+            alive: Arc::clone(&self.alive),
+            outbound_tx: self.outbound_tx.clone(),
+            pending_refills: Arc::clone(&self.pending_refills),
+        }
+    }
+
     /// Verified [`ControlWelcome`] received during the handshake.
     #[must_use]
     pub const fn welcome(&self) -> &ControlWelcome {
@@ -1348,6 +1359,60 @@ impl RemoteNodeClient {
     #[must_use]
     pub fn subscribe_lease_deadlines(&self) -> watch::Receiver<u64> {
         self.lease_deadline_rx.clone()
+    }
+}
+
+/// Cheap clonable handle allowing a worker's Model Gateway HTTP layer to send
+/// `SliceRefillRequest` frames over a live [`RemoteNodeClient`] session
+/// (ADR 0003 §5).
+#[derive(Clone)]
+pub struct RemoteSliceRefillHandle {
+    alive: Arc<AtomicBool>,
+    outbound_tx: mpsc::Sender<NodeToControlFrame>,
+    pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>>,
+}
+
+impl RemoteSliceRefillHandle {
+    /// Send a `SliceRefillRequest` to `kata-control` and await `SliceRefillResult`.
+    pub async fn request_slice_refill(
+        &self,
+        slice_id: String,
+        attempt_id: String,
+        requested_tokens: Option<u64>,
+        requested_cost_micros: Option<u64>,
+    ) -> Result<SliceRefillOutcome, SessionError> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(SessionError::Transport(
+                "remote node session is closed".to_owned(),
+            ));
+        }
+        let mut req_nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut req_nonce);
+        let request_id = hex::encode(req_nonce);
+        let (tx, rx) = oneshot::channel();
+        self.pending_refills.lock().insert(request_id.clone(), tx);
+        if self
+            .outbound_tx
+            .send(NodeToControlFrame::SliceRefillRequest {
+                request_id: request_id.clone(),
+                slice_id,
+                attempt_id,
+                requested_tokens,
+                requested_cost_micros,
+            })
+            .await
+            .is_err()
+        {
+            self.pending_refills.lock().remove(&request_id);
+            return Err(SessionError::Transport(
+                "remote node outbound channel closed".to_owned(),
+            ));
+        }
+        rx.await.map_err(|_| {
+            SessionError::Transport(
+                "remote node session closed before SliceRefillResult arrived".to_owned(),
+            )
+        })
     }
 }
 

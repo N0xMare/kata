@@ -481,43 +481,167 @@ pub(crate) struct ResponsesHttpLayer {
     pub(crate) gateway: Option<super::GatewayAuthConfig>,
 }
 
+/// Maximum automatic `SliceRefill` retries per single logical model request
+/// before giving up (bounds degenerate tiny-chunk configurations).
+const MAX_SLICE_REFILL_ATTEMPTS: usize = 8;
+
+/// Send a Model Gateway request with Ed25519 signing, automatic
+/// `SliceGrantExhausted` (HTTP 429) refill + re-sign without consuming `Wire`'s
+/// retry budget, and non-blocking proactive refill on `x-kata-slice-low-water: true`
+/// (ADR 0003 §5).
+async fn send_with_gateway_refill(
+    gw: &super::GatewayAuthConfig,
+    canonical_path: &str,
+    mut request: layer::Request,
+    next: layer::Next<'_>,
+) -> Result<layer::Response, layer::Error> {
+    use nanocode_sync::StreamExt as _;
+
+    if request.body.as_bytes().is_none() {
+        let collected = request
+            .body
+            .collect()
+            .await
+            .map_err(|err| err.unsent(true))?;
+        request.body = collected.into();
+    }
+    request.headers.remove("x-api-key");
+    request.headers.remove(nanocode_http::header::AUTHORIZATION);
+
+    let method = request.method.clone();
+    let url = request.url.clone();
+    let base_headers = request.headers.clone();
+    let raw_body = request
+        .body
+        .as_bytes()
+        .map_or_else(Vec::new, |b| b.to_vec());
+
+    for attempt in 0..=MAX_SLICE_REFILL_ATTEMPTS {
+        let mut headers = base_headers.clone();
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        for (name, value) in gw.sign_request_headers(canonical_path, &raw_body, now_ms) {
+            if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
+                headers.insert(nanocode_http::header::HeaderName::from_static(name), hval);
+            }
+        }
+        let signed_req = layer::Request {
+            method: method.clone(),
+            url: url.clone(),
+            headers,
+            body: raw_body.clone().into(),
+        };
+        let response = next.send(signed_req).await?;
+        let status_u16 = response.status.as_u16();
+        if (200..=299).contains(&status_u16) {
+            let low_water = response
+                .headers
+                .get(kata_gateway_contract::HEADER_SLICE_LOW_WATER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if low_water
+                && let Some(refiller) = gw.refill_requester.clone()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let slice_id = gw.slice_id.clone();
+                let attempt_id = gw.attempt_id.clone();
+                handle.spawn(async move {
+                    let _ = refiller.request_refill(&slice_id, &attempt_id).await;
+                });
+            }
+            return Ok(response);
+        }
+
+        if status_u16 == 429
+            && let Some(refiller) = gw.refill_requester.as_ref()
+        {
+            let (status, mut resp_headers, mut body, events) = response.into_parts();
+            let mut bytes = Vec::new();
+            let mut read_err = None;
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(chunk) => bytes.extend_from_slice(&chunk),
+                    Err(err) => {
+                        read_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if read_err.is_none()
+                && let Ok(err_body) =
+                    serde_json::from_slice::<kata_gateway_contract::GatewayErrorBody>(&bytes)
+                && err_body.code == kata_gateway_contract::GatewayRefusalCode::SliceGrantExhausted
+            {
+                if attempt < MAX_SLICE_REFILL_ATTEMPTS {
+                    match refiller.request_refill(&gw.slice_id, &gw.attempt_id).await {
+                        super::GatewayRefillOutcome::Refilled { .. } => {
+                            // Zero marks were opened and zero bytes went upstream;
+                            // re-sign fresh timestamp headers and re-send immediately.
+                            continue;
+                        }
+                        super::GatewayRefillOutcome::Exhausted { reason }
+                        | super::GatewayRefillOutcome::Frozen { reason }
+                        | super::GatewayRefillOutcome::Fenced { reason } => {
+                            resp_headers.insert(
+                                nanocode_http::header::HeaderName::from_static("x-should-retry"),
+                                nanocode_http::header::HeaderValue::from_static("false"),
+                            );
+                            let denied_body = serde_json::json!({
+                                "code": "bound_exhausted",
+                                "message": format!("gateway slice refill denied: {reason}"),
+                                "should_retry": false,
+                            })
+                            .to_string()
+                            .into_bytes();
+                            let rebuilt = layer::Response::new(
+                                status,
+                                resp_headers,
+                                Box::pin(nanocode_sync::stream::iter(vec![Ok(denied_body)])),
+                            );
+                            return Ok(with_events(rebuilt, events));
+                        }
+                    }
+                }
+                resp_headers.insert(
+                    nanocode_http::header::HeaderName::from_static("x-should-retry"),
+                    nanocode_http::header::HeaderValue::from_static("false"),
+                );
+            }
+            let stream_items = if let Some(err) = read_err {
+                vec![Ok(bytes), Err(err)]
+            } else {
+                vec![Ok(bytes)]
+            };
+            let rebuilt = layer::Response::new(
+                status,
+                resp_headers,
+                Box::pin(nanocode_sync::stream::iter(stream_items)),
+            );
+            return Ok(with_events(rebuilt, events));
+        }
+        return Ok(response);
+    }
+    Err(layer::Error::new("exceeded maximum gateway slice refill attempts").unsent(true))
+}
+
 impl nanocode_backend_codex::client::transport::layer::Layer for ResponsesHttpLayer {
     fn send<'a>(
         &'a self,
-        mut request: layer::Request,
+        request: layer::Request,
         next: layer::Next<'a>,
     ) -> layer::BoxFuture<'a, Result<layer::Response, layer::Error>> {
         let wire = Arc::clone(&self.wire);
         let gateway = self.gateway.clone();
         Box::pin(async move {
-            if let Some(gw) = gateway.as_ref() {
-                if request.body.as_bytes().is_none() {
-                    let collected = request
-                        .body
-                        .collect()
-                        .await
-                        .map_err(|err| err.unsent(true))?;
-                    request.body = collected.into();
-                }
-                request.headers.remove("x-api-key");
-                request.headers.remove(nanocode_http::header::AUTHORIZATION);
+            let response = if let Some(gw) = gateway.as_ref() {
                 let canonical_path = if request.url.contains("/chat/completions") {
                     kata_gateway_contract::ModelProtocol::OpenAiChatCompletions.canonical_path()
                 } else {
                     kata_gateway_contract::ModelProtocol::OpenAiResponses.canonical_path()
                 };
-                let raw_body = request.body.as_bytes().map_or(&[][..], |b| b.as_ref());
-                let now_ms =
-                    u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
-                for (name, value) in gw.sign_request_headers(canonical_path, raw_body, now_ms) {
-                    if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
-                        request
-                            .headers
-                            .insert(nanocode_http::header::HeaderName::from_static(name), hval);
-                    }
-                }
-            }
-            let response = next.send(request).await?;
+                send_with_gateway_refill(gw, canonical_path, request, next).await?
+            } else {
+                next.send(request).await?
+            };
             if (200..=299).contains(&response.status.as_u16()) {
                 if layer::retry::should_retry(&response.headers) == Some(false) {
                     wire.set_inflight_no_retry_on_cut();
@@ -809,30 +933,26 @@ pub(crate) fn send_messages<'a>(
         if let Err(refusal) = wire.admit(&key) {
             return Err(layer::Error::new(refusal.message()).unsent(true));
         }
-        let mut request = match super::session::without_claude_code_blocks(request) {
+        let request = match super::session::without_claude_code_blocks(request) {
             Ok(request) => request,
             Err(refusal) => return Err(layer::Error::new(refusal).unsent(true)),
         };
         // Credential-free Model Gateway mode (ADR 0003 §5, ADR 0005 Layer 4):
-        // strip placeholder client auth headers and attach signed Ed25519 node headers.
-        if let Some(gw) = gateway.as_ref() {
-            request.headers.remove("x-api-key");
-            request.headers.remove(nanocode_http::header::AUTHORIZATION);
-            let raw_body = request.body.as_bytes().map_or(&[][..], |b| b.as_ref());
-            let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
-            for (name, value) in gw.sign_request_headers(
+        // strip placeholder client auth headers, sign Ed25519 node headers,
+        // automatically refill on `SliceGrantExhausted` without consuming the
+        // wire attempt budget, and proactively refill on `x-kata-slice-low-water`.
+        let send_result = if let Some(gw) = gateway.as_ref() {
+            send_with_gateway_refill(
+                gw,
                 kata_gateway_contract::ModelProtocol::AnthropicMessages.canonical_path(),
-                raw_body,
-                now_ms,
-            ) {
-                if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&value) {
-                    request
-                        .headers
-                        .insert(nanocode_http::header::HeaderName::from_static(name), hval);
-                }
-            }
-        }
-        match next.send(request).await {
+                request,
+                next,
+            )
+            .await
+        } else {
+            next.send(request).await
+        };
+        match send_result {
             Err(error) => {
                 let charge = if error.is_unsent() {
                     Charge::Nothing
@@ -2072,5 +2192,231 @@ mod tests {
                 cache_write: 20,
             })
         );
+    }
+
+    struct QueuedSender(Mutex<std::collections::VecDeque<layer::Response>>);
+
+    impl layer::Sender for QueuedSender {
+        fn send(
+            &self,
+            _request: layer::Request,
+        ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
+            let next = self
+                .0
+                .lock()
+                .expect("queue lock")
+                .pop_front()
+                .expect("queued mock response");
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    struct ScriptedRefiller {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        outcome: super::super::GatewayRefillOutcome,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::SliceRefillRequester for ScriptedRefiller {
+        async fn request_refill(
+            &self,
+            _slice_id: &str,
+            _attempt_id: &str,
+        ) -> super::super::GatewayRefillOutcome {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.outcome.clone()
+        }
+    }
+
+    fn slice_exhausted_429() -> layer::Response {
+        let mut headers = nanocode_http::header::HeaderMap::new();
+        headers.insert(
+            nanocode_http::header::CONTENT_TYPE,
+            nanocode_http::header::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            nanocode_http::header::HeaderName::from_static("x-should-retry"),
+            nanocode_http::header::HeaderValue::from_static("true"),
+        );
+        let body = serde_json::to_vec(&kata_gateway_contract::GatewayErrorBody {
+            code: kata_gateway_contract::GatewayRefusalCode::SliceGrantExhausted,
+            message: "slice chunk exhausted; request refill".into(),
+            should_retry: true,
+        })
+        .unwrap();
+        layer::Response::new(
+            nanocode_http::StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            chunks(vec![Ok(body)]),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_messages_refills_on_slice_grant_exhausted_without_consuming_wire_budget() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refiller = Arc::new(ScriptedRefiller {
+            calls: Arc::clone(&calls),
+            outcome: super::super::GatewayRefillOutcome::Refilled {
+                added_tokens: 5_000,
+                added_cost_micros: 0,
+            },
+        });
+        let gw = super::super::GatewayAuthConfig {
+            base_url: "http://127.0.0.1:9".to_owned(),
+            slice_id: "slice-1".to_owned(),
+            attempt_id: "att-1".to_owned(),
+            node_incarnation: 1,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: kata_crypto::SigningKey::from_seed([11u8; 32]),
+            refill_requester: Some(refiller),
+        };
+        let mut ok_headers = nanocode_http::header::HeaderMap::new();
+        ok_headers.insert(
+            nanocode_http::header::CONTENT_TYPE,
+            nanocode_http::header::HeaderValue::from_static("application/json"),
+        );
+        ok_headers.insert(
+            nanocode_http::header::HeaderName::from_static(
+                kata_gateway_contract::HEADER_SLICE_LOW_WATER,
+            ),
+            nanocode_http::header::HeaderValue::from_static("true"),
+        );
+        let ok_body = message_response(&serde_json::json!({
+            "input_tokens": 120,
+            "output_tokens": 30,
+        }));
+        let ok_resp = layer::Response::new(
+            nanocode_http::StatusCode::OK,
+            ok_headers,
+            chunks(vec![Ok(ok_body)]),
+        );
+        let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
+            slice_exhausted_429(),
+            ok_resp,
+        ])));
+        let wire = Arc::new(Wire::default());
+        let request = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#
+                .to_vec()
+                .into(),
+        };
+        let resp = send_messages(&wire, Some(&gw), request, layer::Next::new(&sender))
+            .await
+            .expect("429 SliceGrantExhausted must automatically refill and return 200");
+        assert_eq!(resp.status.as_u16(), 200);
+        let _ = drained(resp).await;
+        // Zero failures recorded on Wire -> attempt budget untouched!
+        assert_eq!(
+            wire.usage(),
+            Some(TokenUsage {
+                input: 120,
+                output: 30,
+                cache_read: 0,
+                cache_write: 0
+            })
+        );
+        // Wait briefly for the spawned proactive low-water refill to execute too.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "1 synchronous refill on 429 SliceGrantExhausted + 1 proactive low-water refill"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_messages_latches_do_not_retry_when_slice_refill_is_exhausted() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refiller = Arc::new(ScriptedRefiller {
+            calls: Arc::clone(&calls),
+            outcome: super::super::GatewayRefillOutcome::Exhausted {
+                reason: "scope exec:1 token ceiling spent".into(),
+            },
+        });
+        let gw = super::super::GatewayAuthConfig {
+            base_url: "http://127.0.0.1:9".to_owned(),
+            slice_id: "slice-2".to_owned(),
+            attempt_id: "att-2".to_owned(),
+            node_incarnation: 1,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: kata_crypto::SigningKey::from_seed([12u8; 32]),
+            refill_requester: Some(refiller),
+        };
+        let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
+            slice_exhausted_429(),
+        ])));
+        let wire = Arc::new(Wire::default());
+        let body = br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#;
+        let request = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/messages".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: body.to_vec().into(),
+        };
+        let resp = send_messages(&wire, Some(&gw), request, layer::Next::new(&sender))
+            .await
+            .expect("denied refill hands back 429 with x-should-retry: false");
+        assert_eq!(resp.status.as_u16(), 429);
+        assert_eq!(layer::retry::should_retry(&resp.headers), Some(false));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Re-sending the exact same logical request is now refused DoNotRetry by Wire.
+        let key = blake3::hash(body).to_hex().to_string();
+        assert!(matches!(wire.admit(&key), Err(Refusal::DoNotRetry)));
+    }
+
+    #[tokio::test]
+    async fn responses_http_layer_refills_on_slice_grant_exhausted_and_resigns() {
+        use nanocode_backend_codex::client::transport::layer::Layer as _;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refiller = Arc::new(ScriptedRefiller {
+            calls: Arc::clone(&calls),
+            outcome: super::super::GatewayRefillOutcome::Refilled {
+                added_tokens: 10_000,
+                added_cost_micros: 0,
+            },
+        });
+        let gw = super::super::GatewayAuthConfig {
+            base_url: "http://127.0.0.1:9".to_owned(),
+            slice_id: "slice-oai".to_owned(),
+            attempt_id: "att-oai".to_owned(),
+            node_incarnation: 2,
+            login_mode: kata_gateway_contract::LoginMode::ApiKey,
+            node_signing_key: kata_crypto::SigningKey::from_seed([13u8; 32]),
+            refill_requester: Some(refiller),
+        };
+        let mut ok_headers = nanocode_http::header::HeaderMap::new();
+        ok_headers.insert(
+            nanocode_http::header::CONTENT_TYPE,
+            nanocode_http::header::HeaderValue::from_static("application/json"),
+        );
+        let ok_resp = layer::Response::new(
+            nanocode_http::StatusCode::OK,
+            ok_headers,
+            chunks(vec![Ok(br#"{"id":"resp_1"}"#.to_vec())]),
+        );
+        let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
+            slice_exhausted_429(),
+            ok_resp,
+        ])));
+        let layer = ResponsesHttpLayer {
+            wire: Arc::new(Wire::default()),
+            gateway: Some(gw),
+        };
+        let req = layer::Request {
+            method: nanocode_http::Method::POST,
+            url: "http://127.0.0.1:9/v1/responses".to_owned(),
+            headers: nanocode_http::header::HeaderMap::new(),
+            body: br#"{"model":"gpt-5","input":"hi"}"#.to_vec().into(),
+        };
+        let resp = layer
+            .send(req, layer::Next::new(&sender))
+            .await
+            .expect("OpenAI Responses layer must automatically refill and return 200");
+        assert_eq!(resp.status.as_u16(), 200);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -66,6 +66,8 @@ pub struct RemoteGatewayContext {
     pub node_incarnation: Arc<AtomicU64>,
     /// Per-attempt slice grants delivered by `kata-control` ahead of `Dispatch`.
     pub slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+    /// Automatic `SliceRefill` requester backed by the active `kata-control` WS.
+    pub refill_requester: Option<Arc<dyn kata_agent_nanocode::SliceRefillRequester>>,
 }
 
 impl std::fmt::Debug for RemoteGatewayContext {
@@ -154,6 +156,7 @@ impl AgentCredentialSource {
                 node_incarnation: ctx.node_incarnation.load(Ordering::Acquire),
                 login_mode,
                 node_signing_key: ctx.node_signing_key.clone(),
+                refill_requester: ctx.refill_requester.clone(),
             });
         Some(ResolvedAgentCredential {
             turn_credential: Some(kata_types::agent::HarnessCredential::new(auth)),

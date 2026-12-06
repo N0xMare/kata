@@ -50,5 +50,5 @@ pub use protocol::{
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, GatewaySliceRefiller,
     NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient, RemoteNodeSessionServer,
-    RemoteNodeTransport, SessionAuthorityHook, effective_session_slots,
+    RemoteNodeTransport, RemoteSliceRefillHandle, SessionAuthorityHook, effective_session_slots,
 };

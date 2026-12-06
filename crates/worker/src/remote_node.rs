@@ -274,11 +274,110 @@ struct ResumableNodeTransport {
     local_shutdown_tx: watch::Sender<bool>,
 }
 
+struct ResumableSliceRefiller {
+    current: Arc<Mutex<Option<kata_node_session::RemoteSliceRefillHandle>>>,
+    session_changed: Arc<tokio::sync::Notify>,
+    alive: Arc<AtomicBool>,
+}
+
+impl ResumableSliceRefiller {
+    fn new() -> Self {
+        Self {
+            current: Arc::new(Mutex::new(None)),
+            session_changed: Arc::new(tokio::sync::Notify::new()),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn set_handle(&self, handle: Option<kata_node_session::RemoteSliceRefillHandle>) {
+        *self.current.lock() = handle;
+        self.session_changed.notify_waiters();
+    }
+
+    fn terminate(&self) {
+        self.alive.store(false, Ordering::Release);
+        *self.current.lock() = None;
+        self.session_changed.notify_waiters();
+    }
+}
+
+#[async_trait::async_trait]
+impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
+    async fn request_refill(
+        &self,
+        slice_id: &str,
+        attempt_id: &str,
+    ) -> kata_agent_nanocode::GatewayRefillOutcome {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if !self.alive.load(Ordering::Acquire) {
+                return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                    reason: "remote node session terminated".to_owned(),
+                };
+            }
+            let handle = self.current.lock().clone();
+            if let Some(h) = handle {
+                match h
+                    .request_slice_refill(slice_id.to_owned(), attempt_id.to_owned(), None, None)
+                    .await
+                {
+                    Ok(kata_node_session::SliceRefillOutcome::Granted {
+                        granted_tokens,
+                        granted_cost_micros,
+                    }) => {
+                        return kata_agent_nanocode::GatewayRefillOutcome::Refilled {
+                            added_tokens: granted_tokens.unwrap_or(0),
+                            added_cost_micros: granted_cost_micros.unwrap_or(0),
+                        };
+                    }
+                    Ok(kata_node_session::SliceRefillOutcome::Denied { code, reason }) => {
+                        return match code.as_str() {
+                            "bound_exhausted" => {
+                                kata_agent_nanocode::GatewayRefillOutcome::Exhausted { reason }
+                            }
+                            "scope_frozen" => {
+                                kata_agent_nanocode::GatewayRefillOutcome::Frozen { reason }
+                            }
+                            _ => kata_agent_nanocode::GatewayRefillOutcome::Fenced { reason },
+                        };
+                    }
+                    Err(err) => {
+                        if !self.alive.load(Ordering::Acquire)
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                                reason: format!("slice refill transport failed: {err}"),
+                            };
+                        }
+                        // Transient WS drop during Resume — wait briefly for the resumed session.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            self.session_changed.notified(),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                    reason: "timed out waiting for resumed kata-control session during SliceRefill"
+                        .to_owned(),
+                };
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), self.session_changed.notified())
+                    .await;
+        }
+    }
+}
+
 struct ResumableSupervisorArgs {
     initial_client: RemoteNodeClient,
     base_client_cfg: NodeSessionClientConfig,
     intake_journal: Arc<NodeIntakeJournal>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+    refiller: Arc<ResumableSliceRefiller>,
     active_attempts: Arc<Mutex<HashSet<Ulid>>>,
     lease_deadline_tx: watch::Sender<u64>,
     control_identity_tx: watch::Sender<(u64, u64)>,
@@ -337,6 +436,7 @@ impl ResumableNodeTransport {
             base_client_cfg,
             intake_journal,
             gateway_slices,
+            refiller,
             active_attempts,
             lease_deadline_tx,
             control_identity_tx,
@@ -344,6 +444,7 @@ impl ResumableNodeTransport {
         } = args;
 
         let mut active_client = initial_client;
+        refiller.set_handle(Some(active_client.slice_refill_handle()));
         let control_generation = active_client.welcome().payload.control_generation;
         let mut last_control_incarnation = active_client.welcome().payload.control_incarnation;
         let mut current_deadline_ns = active_client.current_lease_deadline_ns();
@@ -436,6 +537,7 @@ impl ResumableNodeTransport {
             }
 
             let was_revoked = active_client.is_revoked();
+            refiller.set_handle(None);
             let _ = active_client.shutdown().await;
             let unflushed = active_client.take_unflushed_messages();
             for msg in unflushed.into_iter().rev() {
@@ -607,7 +709,9 @@ impl ResumableNodeTransport {
                 dec_pending_delivery(&pending_delivery, &msg);
             }
             active_client = resumed;
+            refiller.set_handle(Some(active_client.slice_refill_handle()));
             if flush_failed {
+                refiller.set_handle(None);
                 let _ = active_client.shutdown().await;
             }
         }
@@ -772,10 +876,14 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let gateway_incarnation = Arc::new(AtomicU64::new(0));
+    let slice_refiller = Arc::new(ResumableSliceRefiller::new());
     capsule_route.bind_remote_gateway(crate::agent_credential::RemoteGatewayContext {
         node_signing_key: node_signing_key.clone(),
         node_incarnation: Arc::clone(&gateway_incarnation),
         slices: Arc::clone(&gateway_slices),
+        refill_requester: Some(
+            Arc::clone(&slice_refiller) as Arc<dyn kata_agent_nanocode::SliceRefillRequester>
+        ),
     });
     let intake_ctx = crate::node_intake::NodeIntakeContext::new(Arc::clone(&intake_journal), 0, 0);
     capsule_route.bind_remote_intake(intake_ctx.clone());
@@ -930,6 +1038,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 base_client_cfg,
                 intake_journal: Arc::clone(&intake_journal),
                 gateway_slices: Arc::clone(&gateway_slices),
+                refiller: Arc::clone(&slice_refiller),
                 active_attempts: Arc::clone(&active_attempts),
                 lease_deadline_tx: lease_deadline_tx.clone(),
                 control_identity_tx: control_identity_tx.clone(),
@@ -975,6 +1084,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         let outcome = supervisor_handle
             .await
             .unwrap_or(ReconnectOutcome::Shutdown);
+        slice_refiller.set_handle(None);
         match outcome {
             ReconnectOutcome::Shutdown => break,
             ReconnectOutcome::Revoked => {
@@ -1001,6 +1111,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         }
     }
 
+    slice_refiller.terminate();
     break_with_err(&mut watchdog_handle, &signal_task);
     final_result
 }

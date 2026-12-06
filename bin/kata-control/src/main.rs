@@ -130,6 +130,24 @@ struct ServeArgs {
     #[arg(long, env = "KATA_GATEWAY_SLICE_MAX_TOKENS", default_value_t = 500_000)]
     gateway_slice_max_tokens: u64,
 
+    /// Maximum token chunk escrowed per initial slice grant or automatic `SliceRefill`
+    /// on token-bounded scopes (ADR 0003 §5, default 50_000 tokens).
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_SLICE_CHUNK_TOKENS",
+        default_value_t = 50_000
+    )]
+    gateway_slice_chunk_tokens: u64,
+
+    /// Maximum cost chunk (micro-USD) escrowed per initial slice grant or automatic
+    /// `SliceRefill` on cost-bounded scopes (ADR 0003 §5, default 250_000 = $0.25).
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_SLICE_CHUNK_COST_MICROS",
+        default_value_t = 250_000
+    )]
+    gateway_slice_chunk_cost_micros: u64,
+
     /// Grace window `G` (ms) that pre-settlement `SliceRevoke` waits for `SliceClosed`
     /// before marking a slice `unclosed` and freezing enclosing scopes (ADR 0003 §5,
     /// default 60_000 ms).
@@ -454,6 +472,8 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
+                gateway_slice_chunk_tokens,
+                gateway_slice_chunk_cost_micros,
                 gateway_settlement_grace_ms,
                 node_session_listen,
                 node_lease_ttl_ms,
@@ -479,6 +499,8 @@ async fn run(cli: Cli) -> Result<()> {
                 gateway_url,
                 gateway_control_token,
                 gateway_slice_max_tokens,
+                gateway_slice_chunk_tokens,
+                gateway_slice_chunk_cost_micros,
                 gateway_settlement_grace_ms,
                 node_session_listen,
                 node_lease_ttl_ms,
@@ -773,6 +795,194 @@ fn parse_or_hash_executor_term(term_hex: &str) -> ContentHash {
     ContentHash::new(*digest.as_bytes())
 }
 
+/// Derive all enclosing bounded gateway scopes (`exec:<id>`, `stage:<id>:<base>`,
+/// `loop:<id>:<worker>`) for an attempt from the execution's durable checked
+/// [`kata_program::execution_program::ExecutionProgram`] (ADR 0003 §5).
+fn derive_gateway_budget_scopes(
+    operational: &Arc<OperationalDb>,
+    execution_id: Ulid,
+    attempt_id: Ulid,
+) -> std::result::Result<Vec<kata_core::operational::GatewayScopeSpec>, String> {
+    let Some(program_bytes) =
+        kata_core::operational::ExecutionLifecycleView::new(Arc::clone(operational))
+            .program_json(execution_id)
+            .map_err(|err| format!("read program_json for execution {execution_id}: {err}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(program) =
+        serde_json::from_slice::<kata_program::execution_program::ExecutionProgram>(&program_bytes)
+    else {
+        return Ok(Vec::new());
+    };
+    let attempt_stage_id = operational
+        .attempt(attempt_id)
+        .map_err(|err| format!("read attempt {attempt_id}: {err}"))?
+        .map(|a| a.stage_id);
+    let base_stage_id = attempt_stage_id.as_deref().map(|raw| {
+        let stripped = kata_program::loops::base_stage_name(&SmolStr::new(raw));
+        kata_types::execution_contract::parse_child_invocation_stage_name(stripped.as_str())
+            .map_or(stripped, |(base, _)| base)
+    });
+
+    let mut scopes = Vec::new();
+
+    // 1. Execution scope: `workflow(bounds=[..])` + `workflow_budget` (halt).
+    let mut exec_token_limit: Option<u64> = None;
+    let mut exec_cost_limit: Option<u64> = None;
+    for b in &program.bounds {
+        match b {
+            kata_types::bound::Bound::Tokens { tokens } => {
+                exec_token_limit = Some(exec_token_limit.map_or(*tokens, |cur| cur.min(*tokens)));
+            }
+            kata_types::bound::Bound::Cost { micro_usd } => {
+                exec_cost_limit =
+                    Some(exec_cost_limit.map_or(*micro_usd, |cur| cur.min(*micro_usd)));
+            }
+            kata_types::bound::Bound::Time { .. } => {}
+        }
+    }
+    if let kata_types::budget::BudgetPolicy::Halt { limit_micro_usd } = program.workflow_budget {
+        exec_cost_limit =
+            Some(exec_cost_limit.map_or(limit_micro_usd, |cur| cur.min(limit_micro_usd)));
+    }
+    if exec_token_limit.is_some() || exec_cost_limit.is_some() {
+        scopes.push(kata_core::operational::GatewayScopeSpec {
+            scope_id: format!("exec:{execution_id}"),
+            token_limit: exec_token_limit,
+            cost_limit_micros: exec_cost_limit,
+        });
+    }
+
+    if let Some(ref base) = base_stage_id {
+        let stage_key = kata_types::workflow::StageId(base.clone());
+
+        // 2. Stage scope: per-stage `cost_budget("halt", ...)`.
+        if let Some(stage) = program.stages.get(&stage_key)
+            && let kata_types::budget::BudgetPolicy::Halt { limit_micro_usd } =
+                stage.policies.cost_budget
+        {
+            scopes.push(kata_core::operational::GatewayScopeSpec {
+                scope_id: format!("stage:{execution_id}:{base}"),
+                token_limit: None,
+                cost_limit_micros: Some(limit_micro_usd),
+            });
+        }
+
+        // 3. Loop scope(s): any `review_loop` covering `base` with token or cost bounds.
+        for review_loop in &program.review_loops {
+            let covers_stage = review_loop.reviewer_stage == *base
+                || review_loop
+                    .effective_body_stages()
+                    .iter()
+                    .any(|s| s == &stage_key);
+            if !covers_stage {
+                continue;
+            }
+            let mut loop_token_limit: Option<u64> = None;
+            let mut loop_cost_limit: Option<u64> = None;
+            for b in &review_loop.bounds {
+                match b {
+                    kata_types::bound::Bound::Tokens { tokens } => {
+                        loop_token_limit =
+                            Some(loop_token_limit.map_or(*tokens, |cur| cur.min(*tokens)));
+                    }
+                    kata_types::bound::Bound::Cost { micro_usd } => {
+                        loop_cost_limit =
+                            Some(loop_cost_limit.map_or(*micro_usd, |cur| cur.min(*micro_usd)));
+                    }
+                    kata_types::bound::Bound::Time { .. } => {}
+                }
+            }
+            if loop_token_limit.is_some() || loop_cost_limit.is_some() {
+                scopes.push(kata_core::operational::GatewayScopeSpec {
+                    scope_id: format!("loop:{execution_id}:{}", review_loop.worker_stage),
+                    token_limit: loop_token_limit,
+                    cost_limit_micros: loop_cost_limit,
+                });
+            }
+        }
+    }
+
+    Ok(scopes)
+}
+
+/// Build per-model integer micro-USD/MTok pricing rates shipped on
+/// `SliceGrantRequest` and enforce fail-closed `metering_unavailable` when an
+/// enclosing scope is cost-bounded on an unpriceable protocol/model/login mode
+/// (ADR 0003 §5).
+fn build_gateway_model_rates(
+    protocol: ModelProtocol,
+    login_mode: LoginMode,
+    allowed_models: &[String],
+    any_cost_bound: bool,
+) -> std::result::Result<
+    std::collections::BTreeMap<String, kata_gateway_contract::ModelPricingRate>,
+    String,
+> {
+    let mut rates = std::collections::BTreeMap::new();
+    if protocol == ModelProtocol::AnthropicMessages {
+        for (model, r) in kata_types::pricing::effective_micro_usd_rates_for_backend(
+            kata_types::agent::BillingBackend::Anthropic,
+        ) {
+            rates.insert(
+                model,
+                kata_gateway_contract::ModelPricingRate {
+                    input_micro_usd_per_mtok: r.input_micro_usd_per_mtok,
+                    output_micro_usd_per_mtok: r.output_micro_usd_per_mtok,
+                    cache_read_micro_usd_per_mtok: r.cache_read_micro_usd_per_mtok,
+                    cache_write_micro_usd_per_mtok: r.cache_write_micro_usd_per_mtok,
+                },
+            );
+        }
+    }
+
+    if any_cost_bound {
+        if login_mode == LoginMode::ChatGptOAuth {
+            return Err(
+                "metering_unavailable: cost_bound / cost_budget(\"halt\") is refused on \
+                 subscription login (`chat_gpt_oauth`) because flat-rate plans have no per-token price"
+                    .to_owned(),
+            );
+        }
+        match protocol {
+            ModelProtocol::AnthropicMessages => {
+                for model in allowed_models {
+                    if !rates.contains_key(model) {
+                        return Err(format!(
+                            "metering_unavailable: cost-bounded Anthropic model `{model}` has no \
+                             list price in kata's price table or `[[pricing.models]]` overrides"
+                        ));
+                    }
+                }
+            }
+            ModelProtocol::OpenAiResponses => {
+                return Err(
+                    "metering_unavailable: cost-bounded `open_ai_responses` has no built-in \
+                     billing backend price table; use `token_bound` or an OpenRouter \
+                     chat-completions provider that reports wire cost"
+                        .to_owned(),
+                );
+            }
+            ModelProtocol::OpenAiChatCompletions => {
+                // OpenRouter / OpenAI-compatible chat completions report wire `usage.cost`.
+            }
+        }
+    }
+    Ok(rates)
+}
+
+/// Choose an initial or refill escrow chunk size (`min(min_limit / 4, max_chunk).max(1)`),
+/// keeping chunks small enough for concurrent sibling sharing while avoiding excessive
+/// refill round-trips.
+fn compute_escrow_chunk(min_scope_limit: Option<u64>, configured_chunk: u64) -> u64 {
+    let Some(limit) = min_scope_limit else {
+        return 0;
+    };
+    let quarter = (limit / 4).max(1);
+    quarter.min(configured_chunk.max(1)).min(limit.max(1))
+}
+
 /// Control-plane Model Gateway slice minter invoked right before an `Agent`
 /// capsule dispatch is transmitted to a remote `kata-node` over WebSocket.
 struct ControlGatewaySliceMinter {
@@ -781,7 +991,8 @@ struct ControlGatewaySliceMinter {
     operational: Arc<OperationalDb>,
     cas: Arc<kata_core::store::CasStore>,
     settler: Arc<ControlGatewaySliceSettler>,
-    max_tokens: u64,
+    chunk_tokens: u64,
+    chunk_cost_micros: u64,
 }
 
 #[async_trait::async_trait]
@@ -831,6 +1042,22 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             .map(|m| vec![m.to_string()])
             .unwrap_or_default();
 
+        // Derive enclosing bounded scopes (execution, stage, loop) from the
+        // durable checked ExecutionProgram and build per-model pricing rates.
+        let scope_specs = derive_gateway_budget_scopes(
+            &self.operational,
+            assignment.execution_id,
+            assignment.attempt_id,
+        )?;
+        let min_token_limit = scope_specs.iter().filter_map(|s| s.token_limit).min();
+        let min_cost_limit = scope_specs.iter().filter_map(|s| s.cost_limit_micros).min();
+        let model_rates = build_gateway_model_rates(
+            protocol,
+            login_mode,
+            &allowed_models,
+            min_cost_limit.is_some(),
+        )?;
+
         // ADR 0003 §5 (`SliceBudget.tla::NewSliceAfterOwedRevokes`): flush owed
         // revokes ahead of granting a new slice on this gateway generation.
         self.settler.flush_owed_revokes_inner().await;
@@ -846,6 +1073,10 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         let wall_ms = capsule.budgets().wall_time_ms.max(60_000);
         let deadline_unix_ms = now_ms.saturating_add(wall_ms);
 
+        let desired_chunk_tokens = compute_escrow_chunk(min_token_limit, self.chunk_tokens);
+        let desired_chunk_cost_micros =
+            compute_escrow_chunk(min_cost_limit, self.chunk_cost_micros);
+
         let escrow_req = kata_core::operational::EscrowSliceRequest {
             slice_id: slice_id.clone(),
             execution_id: assignment.execution_id,
@@ -855,29 +1086,53 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             node_incarnation: node.current_incarnation,
             protocol: protocol.as_str().to_owned(),
             login_mode: login_mode.as_str().to_owned(),
-            scopes: Vec::new(),
-            desired_chunk_tokens: self.max_tokens,
-            desired_chunk_cost_micros: 0,
+            scopes: scope_specs.clone(),
+            desired_chunk_tokens,
+            desired_chunk_cost_micros,
             deadline_unix_ms: i64::try_from(deadline_unix_ms).unwrap_or(i64::MAX),
         };
-        match self
-            .operational
-            .escrow_gateway_slice(&escrow_req)
-            .map_err(|err| format!("escrow_gateway_slice({slice_id}): {err}"))?
-        {
-            kata_core::operational::EscrowSliceOutcome::Escrowed(_) => {}
-            kata_core::operational::EscrowSliceOutcome::ScopeFrozen { scope_id, reason } => {
-                return Err(format!(
-                    "gateway scope {scope_id} is frozen ({reason}); refusing new slice {slice_id}"
-                ));
-            }
-            kata_core::operational::EscrowSliceOutcome::BoundExhausted { scope_id, .. } => {
-                return Err(format!(
-                    "gateway scope {scope_id} budget exhausted; refusing new slice {slice_id}"
-                ));
-            }
-        }
 
+        // Wait briefly for sibling slices holding escrowed budget to close and
+        // return unspent headroom before declaring a bounded scope exhausted.
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let escrowed_row = loop {
+            match self
+                .operational
+                .escrow_gateway_slice(&escrow_req)
+                .map_err(|err| format!("escrow_gateway_slice({slice_id}): {err}"))?
+            {
+                kata_core::operational::EscrowSliceOutcome::Escrowed(row) => break row,
+                kata_core::operational::EscrowSliceOutcome::ScopeFrozen { scope_id, reason } => {
+                    return Err(format!(
+                        "gateway scope {scope_id} is frozen ({reason}); refusing new slice {slice_id}"
+                    ));
+                }
+                kata_core::operational::EscrowSliceOutcome::BoundExhausted {
+                    scope_id: _,
+                    siblings_hold_escrow: true,
+                } if tokio::time::Instant::now() < wait_deadline => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.settler.escrow_returned_notify.notified(),
+                    )
+                    .await;
+                }
+                kata_core::operational::EscrowSliceOutcome::BoundExhausted { scope_id, .. } => {
+                    return Err(format!(
+                        "gateway scope {scope_id} budget exhausted; refusing new slice {slice_id}"
+                    ));
+                }
+            }
+        };
+
+        let wire_scopes: Vec<kata_gateway_contract::ScopeBound> = scope_specs
+            .iter()
+            .map(|s| kata_gateway_contract::ScopeBound {
+                scope_id: s.scope_id.clone(),
+                max_tokens: s.token_limit,
+                max_cost_micros: s.cost_limit_micros,
+            })
+            .collect();
         let req = SliceGrantRequest {
             slice_id: slice_id.clone(),
             attempt_id: attempt_id.clone(),
@@ -890,10 +1145,10 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             login_mode,
             allowed_models,
             deadline_unix_ms,
-            scopes: Vec::new(),
-            grant_tokens: Some(self.max_tokens),
-            grant_cost_micros: None,
-            model_rates: std::collections::BTreeMap::new(),
+            scopes: wire_scopes,
+            grant_tokens: escrowed_row.grant_tokens,
+            grant_cost_micros: escrowed_row.grant_cost_micros,
+            model_rates,
         };
         match self.client.grant_slice(&req).await {
             Ok(resp) => {
@@ -932,6 +1187,153 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
             slice_id,
             login_mode: login_mode.as_str().to_owned(),
         }))
+    }
+}
+
+/// Control-plane automatic `SliceRefill` handler servicing
+/// `NodeToControlFrame::SliceRefillRequest` frames over the node session WS
+/// (ADR 0003 §5, `SliceBudget.tla::Refill` & `NoRefillWhenFrozen`).
+struct ControlGatewaySliceRefiller {
+    client: Arc<GatewayControlClient>,
+    operational: Arc<OperationalDb>,
+    settler: Arc<ControlGatewaySliceSettler>,
+    chunk_tokens: u64,
+    chunk_cost_micros: u64,
+}
+
+#[async_trait::async_trait]
+impl kata_node_session::GatewaySliceRefiller for ControlGatewaySliceRefiller {
+    async fn refill_slice(
+        &self,
+        node: &AdmittedNode,
+        slice_id: &str,
+        _attempt_id: &str,
+        requested_tokens: Option<u64>,
+        requested_cost_micros: Option<u64>,
+    ) -> kata_node_session::SliceRefillOutcome {
+        use kata_core::operational::RefillEscrowOutcome;
+        use kata_node_session::SliceRefillOutcome;
+
+        // Flush owed revokes first so any recently-settled sibling returns
+        // unspent escrow and `SliceBudget.tla::NewSliceAfterOwedRevokes` holds.
+        self.settler.flush_owed_revokes_inner().await;
+
+        let chunk_tokens = requested_tokens
+            .filter(|&v| v > 0)
+            .map_or(self.chunk_tokens, |v| v.min(self.chunk_tokens));
+        let chunk_cost_micros = requested_cost_micros
+            .filter(|&v| v > 0)
+            .map_or(self.chunk_cost_micros, |v| v.min(self.chunk_cost_micros));
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let decision = match self.operational.escrow_gateway_slice_refill(
+                slice_id,
+                &node.node_id,
+                node.current_incarnation,
+                chunk_tokens,
+                chunk_cost_micros,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    return SliceRefillOutcome::Denied {
+                        code: "slice_fenced".to_owned(),
+                        reason: format!("escrow_gateway_slice_refill failed: {err}"),
+                    };
+                }
+            };
+            match decision {
+                RefillEscrowOutcome::Granted {
+                    added_tokens,
+                    added_cost_micros,
+                } => {
+                    let rpc_req = kata_gateway_contract::SliceRefillRequest {
+                        add_tokens: added_tokens,
+                        add_cost_micros: added_cost_micros,
+                    };
+                    match self.client.refill_slice(slice_id, &rpc_req).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                %slice_id,
+                                node_id = %node.node_id,
+                                added_tokens,
+                                added_cost_micros,
+                                "escrowed and pushed Model Gateway SliceRefill"
+                            );
+                            return SliceRefillOutcome::Granted {
+                                granted_tokens: (added_tokens > 0).then_some(added_tokens),
+                                granted_cost_micros: (added_cost_micros > 0)
+                                    .then_some(added_cost_micros),
+                            };
+                        }
+                        Err(kata_gateway_contract::GatewayContractError::Refused {
+                            code: kata_gateway_contract::GatewayRefusalCode::AttemptFenced,
+                            message,
+                            ..
+                        }) => {
+                            let _ = self.operational.mark_gateway_slice_lost(slice_id, &message);
+                            return SliceRefillOutcome::Denied {
+                                code: "slice_fenced".to_owned(),
+                                reason: message,
+                            };
+                        }
+                        Err(kata_gateway_contract::GatewayContractError::Refused {
+                            code:
+                                kata_gateway_contract::GatewayRefusalCode::BoundUnprovableAfterUnknownUsage,
+                            message,
+                            ..
+                        }) => {
+                            let _ = self
+                                .operational
+                                .freeze_gateway_scopes_for_slice(slice_id, &message);
+                            return SliceRefillOutcome::Denied {
+                                code: "scope_frozen".to_owned(),
+                                reason: message,
+                            };
+                        }
+                        Err(err) => {
+                            return SliceRefillOutcome::Denied {
+                                code: "slice_fenced".to_owned(),
+                                reason: format!("gateway refill_slice RPC failed: {err}"),
+                            };
+                        }
+                    }
+                }
+                RefillEscrowOutcome::WaitForSibling { scope_id } => {
+                    if tokio::time::Instant::now() >= wait_deadline {
+                        return SliceRefillOutcome::Denied {
+                            code: "bound_exhausted".to_owned(),
+                            reason: format!(
+                                "timed out waiting for sibling slice in scope {scope_id} to return escrow"
+                            ),
+                        };
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.settler.escrow_returned_notify.notified(),
+                    )
+                    .await;
+                }
+                RefillEscrowOutcome::Exhausted { reason, .. } => {
+                    return SliceRefillOutcome::Denied {
+                        code: "bound_exhausted".to_owned(),
+                        reason,
+                    };
+                }
+                RefillEscrowOutcome::Frozen { reason, .. } => {
+                    return SliceRefillOutcome::Denied {
+                        code: "scope_frozen".to_owned(),
+                        reason,
+                    };
+                }
+                RefillEscrowOutcome::Fenced { reason } => {
+                    return SliceRefillOutcome::Denied {
+                        code: "slice_fenced".to_owned(),
+                        reason,
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -1474,6 +1876,8 @@ struct ServeOpts {
     gateway_url: Option<String>,
     gateway_control_token: String,
     gateway_slice_max_tokens: u64,
+    gateway_slice_chunk_tokens: u64,
+    gateway_slice_chunk_cost_micros: u64,
     gateway_settlement_grace_ms: u64,
     node_session_listen: Option<String>,
     node_lease_ttl_ms: u64,
@@ -2168,6 +2572,11 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         let accept_dispatcher = Arc::clone(&dispatcher);
         let accept_heartbeat = Arc::clone(&heartbeat);
         let source_main_id = cfg.node.id.clone();
+        let effective_chunk_tokens = opts
+            .gateway_slice_chunk_tokens
+            .min(opts.gateway_slice_max_tokens.max(1))
+            .max(1);
+        let effective_chunk_cost_micros = opts.gateway_slice_chunk_cost_micros.max(1);
         let slice_minter: Option<Arc<dyn GatewaySliceMinter>> = gateway_live
             .as_ref()
             .zip(control_gateway_settler.as_ref())
@@ -2178,8 +2587,21 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     operational: Arc::clone(&operational),
                     cas: stage_cache.shared_cas(),
                     settler: Arc::clone(settler),
-                    max_tokens: opts.gateway_slice_max_tokens,
+                    chunk_tokens: effective_chunk_tokens,
+                    chunk_cost_micros: effective_chunk_cost_micros,
                 }) as Arc<dyn GatewaySliceMinter>
+            });
+        let slice_refiller: Option<Arc<dyn kata_node_session::GatewaySliceRefiller>> = gateway_live
+            .as_ref()
+            .zip(control_gateway_settler.as_ref())
+            .map(|((_, client), settler)| {
+                Arc::new(ControlGatewaySliceRefiller {
+                    client: Arc::clone(client),
+                    operational: Arc::clone(&operational),
+                    settler: Arc::clone(settler),
+                    chunk_tokens: effective_chunk_tokens,
+                    chunk_cost_micros: effective_chunk_cost_micros,
+                }) as Arc<dyn kata_node_session::GatewaySliceRefiller>
             });
         Some(tokio::spawn(async move {
             accept_dispatcher.wait_for_startup_recovery_dispatch().await;
@@ -2188,6 +2610,9 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     Ok(connected) => {
                         if let Some(minter) = &slice_minter {
                             connected.transport.set_slice_minter(Arc::clone(minter));
+                        }
+                        if let Some(refiller) = &slice_refiller {
+                            connected.transport.set_slice_refiller(Arc::clone(refiller));
                         }
                         let node_id = connected.node.node_id.clone();
                         let node_name = connected.node.node_name.clone();

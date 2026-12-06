@@ -77,6 +77,32 @@ pub(crate) use session::{
 ///
 /// Holds ZERO provider API keys or OAuth tokens — only the gateway URL,
 /// slice/attempt fence, and the node's own Ed25519 signing key. The gateway
+/// Outcome of an automatic `SliceRefillRequest` sent to `kata-control` when a
+/// Model Gateway slice chunk is exhausted or crosses low-water (ADR 0003 §5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatewayRefillOutcome {
+    /// Additional chunk was escrowed and granted on the Model Gateway.
+    Refilled {
+        added_tokens: u64,
+        added_cost_micros: u64,
+    },
+    /// Enclosing bounded scope is exhausted (no sibling escrow left to return).
+    Exhausted { reason: String },
+    /// Enclosing bounded scope is frozen by an `Unknown` mark, `unclosed`, or `lost` slice.
+    Frozen { reason: String },
+    /// Slice is closed, unknown, expired, or session terminated.
+    Fenced { reason: String },
+}
+
+/// Callback implemented by `kata-worker` over the remote node WebSocket session
+/// to request a `SliceRefill` from `kata-control` (works identically across
+/// Topology A Linux `kata-gateway` and Topology B Cloudflare `gateway/`).
+#[async_trait::async_trait]
+pub trait SliceRefillRequester: Send + Sync {
+    /// Request an additional escrowed chunk for `(slice_id, attempt_id)`.
+    async fn request_refill(&self, slice_id: &str, attempt_id: &str) -> GatewayRefillOutcome;
+}
+
 /// authenticates the node signature, enforces spend slices and marks, strips
 /// any client auth header, and injects the provider credential server-side.
 #[derive(Clone)]
@@ -93,6 +119,8 @@ pub struct GatewayAuthConfig {
     pub login_mode: kata_gateway_contract::LoginMode,
     /// Node's Ed25519 signing key (redacted in `Debug`).
     pub node_signing_key: kata_crypto::SigningKey,
+    /// Optional automatic `SliceRefill` requester wired by `kata-worker connect`.
+    pub refill_requester: Option<Arc<dyn SliceRefillRequester>>,
 }
 
 impl std::fmt::Debug for GatewayAuthConfig {
@@ -104,6 +132,7 @@ impl std::fmt::Debug for GatewayAuthConfig {
             .field("node_incarnation", &self.node_incarnation)
             .field("login_mode", &self.login_mode)
             .field("node_signing_key", &"<redacted>")
+            .field("has_refill_requester", &self.refill_requester.is_some())
             .finish()
     }
 }
@@ -378,6 +407,7 @@ mod tests {
                     node_incarnation: 1,
                     login_mode: kata_gateway_contract::LoginMode::ApiKey,
                     node_signing_key: kata_crypto::SigningKey::from_seed([7u8; 32]),
+                    refill_requester: None,
                 }),
                 "HarnessAuth::Gateway(<redacted>)",
             ),
@@ -399,6 +429,7 @@ mod tests {
             node_incarnation: 3,
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: sk.clone(),
+            refill_requester: None,
         };
         let body = br#"{"model":"claude-sonnet-4"}"#;
         let headers = cfg.sign_request_headers("/v1/messages", body, 1_700_000_000_000);
