@@ -8,13 +8,14 @@
 
 use kata_crypto::SigningKey;
 use kata_gateway_contract::{
-    AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest, AdmissionMirrorSyncResponse,
-    GatewayContractError, GatewayErrorBody, HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE,
-    HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY, HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP,
-    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, LoginMode, MarkRecord,
-    ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,
-    OAuthRefreshLockResponse, SliceClosedResponse, SliceGrantRequest, SliceGrantResponse,
-    SliceRefillRequest, SliceRevokeRequest, node_request_signing_bytes,
+    AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest, AdmissionMirrorSyncResponse, CfAccessAuth,
+    GatewayContractError, GatewayErrorBody, HEADER_ATTEMPT_ID, HEADER_CF_ACCESS_CLIENT_ID,
+    HEADER_CF_ACCESS_CLIENT_SECRET, HEADER_LOGIN_MODE, HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY,
+    HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP, HEADER_SHOULD_RETRY, HEADER_SLICE_ID,
+    HEADER_SLICE_LOW_WATER, LoginMode, MarkRecord, ModelProtocol, NodeRevocationSyncRequest,
+    NodeRevocationSyncResponse, OAuthRefreshLockRequest, OAuthRefreshLockResponse,
+    SliceClosedResponse, SliceGrantRequest, SliceGrantResponse, SliceRefillRequest,
+    SliceRevokeRequest, node_request_signing_bytes,
 };
 use reqwest::header;
 use sha2::{Digest as _, Sha256};
@@ -38,6 +39,7 @@ pub struct NodeProxyResponse {
 pub struct GatewayNodeClient {
     base_url: String,
     node_signing_key: SigningKey,
+    cf_access: Option<CfAccessAuth>,
     client: reqwest::Client,
 }
 
@@ -49,6 +51,7 @@ impl std::fmt::Debug for GatewayNodeClient {
                 "node_pubkey",
                 &hex::encode(self.node_signing_key.verifying_key().to_bytes()),
             )
+            .field("has_cf_access", &self.cf_access.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -60,14 +63,32 @@ impl GatewayNodeClient {
         node_signing_key: SigningKey,
     ) -> Result<Self, GatewayContractError> {
         ensure_rustls_provider();
-        let client = reqwest::Client::builder().build().map_err(|err| {
-            GatewayContractError::Unavailable(format!("gateway node client init: {err}"))
-        })?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("gateway node client init: {err}"))
+            })?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             node_signing_key,
+            cf_access: None,
             client,
         })
+    }
+
+    /// Attach optional Cloudflare Access Service Token headers to every outbound request.
+    #[must_use]
+    pub fn with_cf_access(mut self, auth: CfAccessAuth) -> Self {
+        self.cf_access = Some(auth);
+        self
+    }
+
+    /// Conditionally attach Cloudflare Access Service Token headers.
+    #[must_use]
+    pub fn with_optional_cf_access(mut self, auth: Option<CfAccessAuth>) -> Self {
+        self.cf_access = auth;
+        self
     }
 
     /// Sign and send a model request for `(slice_id, attempt_id, node_incarnation)`
@@ -112,6 +133,11 @@ impl GatewayNodeClient {
             .header(HEADER_NODE_INCARNATION, node_incarnation.to_string());
         if let Some(mode) = login_mode {
             req = req.header(HEADER_LOGIN_MODE, mode.as_str());
+        }
+        if let Some(cf) = &self.cf_access {
+            req = req
+                .header(HEADER_CF_ACCESS_CLIENT_ID, &cf.client_id)
+                .header(HEADER_CF_ACCESS_CLIENT_SECRET, &cf.client_secret);
         }
         for (k, v) in extra_headers {
             req = req.header(*k, *v);
@@ -165,6 +191,7 @@ impl GatewayNodeClient {
 pub struct GatewayControlClient {
     base_url: String,
     bearer_token: String,
+    cf_access: Option<CfAccessAuth>,
     client: reqwest::Client,
 }
 
@@ -173,6 +200,7 @@ impl std::fmt::Debug for GatewayControlClient {
         f.debug_struct("GatewayControlClient")
             .field("base_url", &self.base_url)
             .field("bearer_token", &"<redacted>")
+            .field("has_cf_access", &self.cf_access.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -184,14 +212,41 @@ impl GatewayControlClient {
         bearer_token: impl Into<String>,
     ) -> Result<Self, GatewayContractError> {
         ensure_rustls_provider();
-        let client = reqwest::Client::builder().build().map_err(|err| {
-            GatewayContractError::Unavailable(format!("gateway control client init: {err}"))
-        })?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                GatewayContractError::Unavailable(format!("gateway control client init: {err}"))
+            })?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             bearer_token: bearer_token.into(),
+            cf_access: None,
             client,
         })
+    }
+
+    /// Attach Cloudflare Access Service Token headers to every outbound control request.
+    #[must_use]
+    pub fn with_cf_access(mut self, auth: CfAccessAuth) -> Self {
+        self.cf_access = Some(auth);
+        self
+    }
+
+    /// Conditionally attach Cloudflare Access Service Token headers.
+    #[must_use]
+    pub fn with_optional_cf_access(mut self, auth: Option<CfAccessAuth>) -> Self {
+        self.cf_access = auth;
+        self
+    }
+
+    fn apply_cf_access(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(cf) = &self.cf_access {
+            req.header(HEADER_CF_ACCESS_CLIENT_ID, &cf.client_id)
+                .header(HEADER_CF_ACCESS_CLIENT_SECRET, &cf.client_secret)
+        } else {
+            req
+        }
     }
 
     fn auth_header(&self) -> String {
@@ -208,24 +263,33 @@ impl GatewayControlClient {
     /// when included in the JSON payload.
     pub async fn healthz_generation(&self) -> Result<Option<u64>, GatewayContractError> {
         let url = format!("{}/healthz", self.base_url);
-        let resp =
-            self.client.get(&url).send().await.map_err(|err| {
-                GatewayContractError::Unavailable(format!("gateway healthz: {err}"))
-            })?;
+        let resp = self
+            .apply_cf_access(self.client.get(&url))
+            .send()
+            .await
+            .map_err(|err| GatewayContractError::Unavailable(format!("gateway healthz: {err}")))?;
         if !resp.status().is_success() {
             return Err(GatewayContractError::Unavailable(format!(
                 "gateway healthz returned HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let bytes = resp.bytes().await.ok();
-        let gateway_gen = bytes
-            .as_deref()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-            .and_then(|v| {
-                v.get("gateway_generation")
-                    .and_then(serde_json::Value::as_u64)
-            });
+        let bytes = resp.bytes().await.map_err(|err| {
+            GatewayContractError::Unavailable(format!("read gateway healthz body: {err}"))
+        })?;
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+            GatewayContractError::Unavailable(format!(
+                "gateway healthz returned non-JSON payload: {err}"
+            ))
+        })?;
+        if payload.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Err(GatewayContractError::Unavailable(
+                "gateway healthz JSON payload missing ok=true".to_owned(),
+            ));
+        }
+        let gateway_gen = payload
+            .get("gateway_generation")
+            .and_then(serde_json::Value::as_u64);
         Ok(gateway_gen)
     }
 
@@ -247,11 +311,13 @@ impl GatewayControlClient {
         let body = serde_json::to_vec(req)
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
         let resp = self
-            .client
-            .post(&url)
-            .header(header::AUTHORIZATION, self.auth_header())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .apply_cf_access(
+                self.client
+                    .post(&url)
+                    .header(header::AUTHORIZATION, self.auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body),
+            )
             .send()
             .await
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
@@ -290,9 +356,11 @@ impl GatewayControlClient {
     ) -> Result<AdmissionMirrorSnapshot, GatewayContractError> {
         let url = format!("{}/control/v1/admission-mirror", self.base_url);
         let resp = self
-            .client
-            .get(&url)
-            .header(header::AUTHORIZATION, self.auth_header())
+            .apply_cf_access(
+                self.client
+                    .get(&url)
+                    .header(header::AUTHORIZATION, self.auth_header()),
+            )
             .send()
             .await
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
@@ -327,9 +395,11 @@ impl GatewayControlClient {
             None => format!("{}/control/v1/marks", self.base_url),
         };
         let resp = self
-            .client
-            .get(&url)
-            .header(header::AUTHORIZATION, self.auth_header())
+            .apply_cf_access(
+                self.client
+                    .get(&url)
+                    .header(header::AUTHORIZATION, self.auth_header()),
+            )
             .send()
             .await
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
@@ -361,11 +431,13 @@ impl GatewayControlClient {
         let body = serde_json::to_vec(payload)
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
         let resp = self
-            .client
-            .post(&url)
-            .header(header::AUTHORIZATION, self.auth_header())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .apply_cf_access(
+                self.client
+                    .post(&url)
+                    .header(header::AUTHORIZATION, self.auth_header())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body),
+            )
             .send()
             .await
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;

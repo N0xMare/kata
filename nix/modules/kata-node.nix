@@ -117,6 +117,18 @@ in
       description = "Absolute host path to an owner-only systemd EnvironmentFile holding `KATA_CONTENT_PLANE_TOKEN` (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
+    gatewayCfAccessClientId = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`) for Model Gateways protected by Cloudflare Access Service Auth.";
+    };
+
+    gatewayCfAccessClientSecretFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute host path to an owner-only (`0600`) file holding this node's Cloudflare Access Service Token client secret (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
     slots = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2;
@@ -342,7 +354,13 @@ in
           ]
           ++ lib.optionals (cfg.firecrackerCacheDir != null) [
             "KATA_FIRECRACKER_CACHE_DIR=${cfg.firecrackerCacheDir}"
-          ];
+          ]
+          ++ lib.optional (
+            cfg.gatewayCfAccessClientId != null
+          ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"
+          ++ lib.optional (
+            cfg.gatewayCfAccessClientSecretFile != null
+          ) "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE=${cfg.gatewayCfAccessClientSecretFile}";
 
         ExecStartPre = lib.mkIf (cfg.isolationClass == "oci") (
           pkgs.writeShellScript "kata-node-provision-provider" ''

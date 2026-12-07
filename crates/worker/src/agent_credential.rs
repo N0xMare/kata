@@ -68,6 +68,9 @@ pub struct RemoteGatewayContext {
     pub slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     /// Automatic `SliceRefill` requester backed by the active `kata-control` WS.
     pub refill_requester: Option<Arc<dyn kata_agent_nanocode::SliceRefillRequester>>,
+    /// Optional Cloudflare Access Service Token headers when the gateway runs
+    /// behind a Cloudflare Access Service Auth policy.
+    pub cf_access: Option<kata_gateway_contract::CfAccessAuth>,
 }
 
 impl std::fmt::Debug for RemoteGatewayContext {
@@ -157,6 +160,7 @@ impl AgentCredentialSource {
                 login_mode,
                 node_signing_key: ctx.node_signing_key.clone(),
                 refill_requester: ctx.refill_requester.clone(),
+                cf_access: ctx.cf_access.clone(),
             });
         Some(ResolvedAgentCredential {
             turn_credential: Some(kata_types::agent::HarnessCredential::new(auth)),

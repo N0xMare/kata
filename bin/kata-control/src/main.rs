@@ -126,6 +126,21 @@ struct ServeArgs {
     #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
     gateway_control_token: String,
 
+    /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
+    /// when `--gateway-url` sits behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
+    gateway_cf_access_client_id: Option<String>,
+
+    /// Optional owner-only (`0600`) file holding the Cloudflare Access Service Token
+    /// client secret (`CF-Access-Client-Secret`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
+    gateway_cf_access_client_secret_file: Option<PathBuf>,
+
+    /// Optional inline Cloudflare Access Service Token client secret (alternative
+    /// to `--gateway-cf-access-client-secret-file` for `kata-control`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET")]
+    gateway_cf_access_client_secret: Option<String>,
+
     /// Per-slice token ceiling granted to remote nodes at the Model Gateway.
     #[arg(long, env = "KATA_GATEWAY_SLICE_MAX_TOKENS", default_value_t = 500_000)]
     gateway_slice_max_tokens: u64,
@@ -424,6 +439,15 @@ enum NodeCommand {
         /// Control-plane bearer token for `--gateway-url`.
         #[arg(long, env = "KATA_GATEWAY_CONTROL_TOKEN", default_value = "")]
         gateway_control_token: String,
+        /// Optional Cloudflare Access Service Token client ID for `--gateway-url`.
+        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
+        gateway_cf_access_client_id: Option<String>,
+        /// Optional owner-only (`0600`) Cloudflare Access Service Token secret file.
+        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
+        gateway_cf_access_client_secret_file: Option<PathBuf>,
+        /// Optional inline Cloudflare Access Service Token secret.
+        #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET")]
+        gateway_cf_access_client_secret: Option<String>,
     },
     /// Manage declared Nix node environments in `<node.data_dir>/operational.db`.
     Environment {
@@ -471,6 +495,9 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_io_timeout_secs,
                 gateway_url,
                 gateway_control_token,
+                gateway_cf_access_client_id,
+                gateway_cf_access_client_secret_file,
+                gateway_cf_access_client_secret,
                 gateway_slice_max_tokens,
                 gateway_slice_chunk_tokens,
                 gateway_slice_chunk_cost_micros,
@@ -488,6 +515,12 @@ async fn run(cli: Cli) -> Result<()> {
                 r2_access_key_id,
                 r2_secret_access_key,
             } = *args;
+            let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
+                gateway_cf_access_client_id.as_deref(),
+                gateway_cf_access_client_secret_file.as_deref(),
+                gateway_cf_access_client_secret.as_deref(),
+            )
+            .context("resolve Cloudflare Access credentials for Model Gateway")?;
             serve(ServeOpts {
                 config_path: config,
                 identity_dir,
@@ -498,6 +531,7 @@ async fn run(cli: Cli) -> Result<()> {
                 effects_io_timeout_secs,
                 gateway_url,
                 gateway_control_token,
+                gateway_cf_access,
                 gateway_slice_max_tokens,
                 gateway_slice_chunk_tokens,
                 gateway_slice_chunk_cost_micros,
@@ -734,7 +768,16 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
             name,
             gateway_url,
             gateway_control_token,
+            gateway_cf_access_client_id,
+            gateway_cf_access_client_secret_file,
+            gateway_cf_access_client_secret,
         } => {
+            let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
+                gateway_cf_access_client_id.as_deref(),
+                gateway_cf_access_client_secret_file.as_deref(),
+                gateway_cf_access_client_secret.as_deref(),
+            )
+            .context("resolve Cloudflare Access credentials for Model Gateway")?;
             let (_identity_dir, registry) =
                 open_node_registry_for_config(&config, identity_dir.as_deref())?;
             let mut record = registry
@@ -745,7 +788,8 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
                 .map_err(|err| anyhow::anyhow!("read admission_seq: {err}"))?;
             if let Some(gw_url) = gateway_url {
                 let gw = GatewayControlClient::new(&gw_url, gateway_control_token)
-                    .map_err(|err| anyhow::anyhow!("build gateway control client: {err}"))?;
+                    .map_err(|err| anyhow::anyhow!("build gateway control client: {err}"))?
+                    .with_optional_cf_access(gateway_cf_access);
                 gw.sync_node_revocation(&NodeRevocationSyncRequest {
                     node_id: record.node_id.clone(),
                     node_public_key_hex: record.public_key_hex.clone(),
@@ -2049,6 +2093,7 @@ struct ServeOpts {
     effects_io_timeout_secs: u64,
     gateway_url: Option<String>,
     gateway_control_token: String,
+    gateway_cf_access: Option<kata_gateway::CfAccessAuth>,
     gateway_slice_max_tokens: u64,
     gateway_slice_chunk_tokens: u64,
     gateway_slice_chunk_cost_micros: u64,
@@ -2479,22 +2524,22 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         };
 
     // 2. Optional Model Gateway liveness check (works for Linux `kata-gateway` or `cloudflare/gateway/`).
-    let gateway_live: Option<(String, Arc<GatewayControlClient>)> = if let Some(gateway_url) =
-        opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty())
-    {
-        let gw_client = Arc::new(
-            GatewayControlClient::new(gateway_url, opts.gateway_control_token)
-                .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?,
-        );
-        gw_client
-            .healthz()
-            .await
-            .map_err(|err| anyhow::anyhow!("verify model gateway at {gateway_url}: {err}"))?;
-        tracing::info!(gateway_url, "verified Model Gateway healthz");
-        Some((gateway_url.to_owned(), gw_client))
-    } else {
-        None
-    };
+    let gateway_live: Option<(String, Arc<GatewayControlClient>)> =
+        if let Some(gateway_url) = opts.gateway_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            let gw_client = Arc::new(
+                GatewayControlClient::new(gateway_url, opts.gateway_control_token)
+                    .map_err(|err| anyhow::anyhow!("init gateway client for {gateway_url}: {err}"))?
+                    .with_optional_cf_access(opts.gateway_cf_access.clone()),
+            );
+            gw_client
+                .healthz()
+                .await
+                .map_err(|err| anyhow::anyhow!("verify model gateway at {gateway_url}: {err}"))?;
+            tracing::info!(gateway_url, "verified Model Gateway healthz");
+            Some((gateway_url.to_owned(), gw_client))
+        } else {
+            None
+        };
 
     // 2b. Reconcile `<identity_dir>/admission.db` with the gateway's
     //     revocation mirror BEFORE accepting any node `Hello` or opening the API

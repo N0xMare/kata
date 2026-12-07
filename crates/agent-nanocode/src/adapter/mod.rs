@@ -121,6 +121,9 @@ pub struct GatewayAuthConfig {
     pub node_signing_key: kata_crypto::SigningKey,
     /// Optional automatic `SliceRefill` requester wired by `kata-worker connect`.
     pub refill_requester: Option<Arc<dyn SliceRefillRequester>>,
+    /// Optional Cloudflare Access Service Token headers when the gateway runs
+    /// behind a Cloudflare Access Service Auth policy (redacted in `Debug`).
+    pub cf_access: Option<kata_gateway_contract::CfAccessAuth>,
 }
 
 impl std::fmt::Debug for GatewayAuthConfig {
@@ -133,6 +136,7 @@ impl std::fmt::Debug for GatewayAuthConfig {
             .field("login_mode", &self.login_mode)
             .field("node_signing_key", &"<redacted>")
             .field("has_refill_requester", &self.refill_requester.is_some())
+            .field("has_cf_access", &self.cf_access.is_some())
             .finish()
     }
 }
@@ -408,6 +412,9 @@ mod tests {
                     login_mode: kata_gateway_contract::LoginMode::ApiKey,
                     node_signing_key: kata_crypto::SigningKey::from_seed([7u8; 32]),
                     refill_requester: None,
+                    cf_access: Some(
+                        kata_gateway_contract::CfAccessAuth::new("cid-1", key).unwrap(),
+                    ),
                 }),
                 "HarnessAuth::Gateway(<redacted>)",
             ),
@@ -430,6 +437,7 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: sk.clone(),
             refill_requester: None,
+            cf_access: None,
         };
         let body = br#"{"model":"claude-sonnet-4"}"#;
         let headers = cfg.sign_request_headers("/v1/messages", body, 1_700_000_000_000);

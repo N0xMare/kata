@@ -4524,6 +4524,7 @@ async fn a_post_head_stream_cut_marked_not_to_retry_is_sent_once() {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: gw_sk,
             refill_requester: None,
+            cf_access: None,
         },
     ))));
     let (mut session, _witness) = open(&NanocodeAdapter::openai(), DoubleConfig::default());

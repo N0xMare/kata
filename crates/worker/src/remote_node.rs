@@ -51,6 +51,8 @@ pub enum RemoteNodePlanesMode {
     },
 }
 
+pub use kata_gateway_contract::CfAccessAuth;
+
 /// Configuration for `kata-worker connect` dialing `kata-control` outbound.
 #[derive(Debug, Clone)]
 pub struct RemoteNodeConnectConfig {
@@ -82,6 +84,9 @@ pub struct RemoteNodeConnectConfig {
     pub firecracker_env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
     /// Optional NVMe directory override caching Firecracker runtime & env EROFS images.
     pub firecracker_cache_dir: Option<PathBuf>,
+    /// Optional Cloudflare Access Service Token headers attached when dialing
+    /// a Model Gateway behind Cloudflare Access Service Auth.
+    pub gateway_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
 }
 
 /// Load an existing owner-only Ed25519 node signing key or generate a new one
@@ -1005,6 +1010,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         refill_requester: Some(
             Arc::clone(&slice_refiller) as Arc<dyn kata_agent_nanocode::SliceRefillRequester>
         ),
+        cf_access: cfg.gateway_cf_access.clone(),
     });
     let intake_ctx = crate::node_intake::NodeIntakeContext::new(Arc::clone(&intake_journal), 0, 0);
     capsule_route.bind_remote_intake(intake_ctx.clone());

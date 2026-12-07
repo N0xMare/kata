@@ -141,9 +141,11 @@ write_file() {
 }
 
 # A key an execution node must never hold: provider API keys, forge tokens, R2
-# credentials, the gateway control token. worker.env stays secret-free.
+# credentials, the gateway control token. worker.env stays secret-free
+# (file-path reference `KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE` is allowed).
 is_worker_secret_key() {
   case "$1" in
+    KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE) return 1 ;;
     *_API_KEY|*SECRET*|*ACCESS_KEY*|*TOKEN*|KATA_R2_*|GH_*|GITHUB_*) return 0 ;;
     *) return 1 ;;
   esac

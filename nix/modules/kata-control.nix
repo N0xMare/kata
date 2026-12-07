@@ -84,6 +84,18 @@ in
       description = "Optional Model Gateway base URL (Linux `kata-gateway` or `cloudflare/gateway/`).";
     };
 
+    gatewayCfAccessClientId = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`) when `gatewayUrl` is protected by Cloudflare Access Service Auth.";
+    };
+
+    gatewayCfAccessClientSecretFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute host path to an owner-only (`0600`) file holding the Cloudflare Access Service Token client secret (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -200,6 +212,12 @@ in
         ++ lib.optional (cfg.effectsSocket != null) "KATA_EFFECTS_SOCKET=${cfg.effectsSocket}"
         ++ lib.optional (cfg.effectsRepoName != null) "KATA_EFFECTS_REPO_NAME=${cfg.effectsRepoName}"
         ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
+        ++ lib.optional (
+          cfg.gatewayCfAccessClientId != null
+        ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"
+        ++ lib.optional (
+          cfg.gatewayCfAccessClientSecretFile != null
+        ) "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE=${cfg.gatewayCfAccessClientSecretFile}"
         ++ lib.optionals (cfg.contentPlane == "r2") [
           "KATA_R2_ENDPOINT=${cfg.r2.endpoint}"
           "KATA_R2_BUCKET=${cfg.r2.bucket}"

@@ -1835,3 +1835,223 @@ async fn gateway_l3_hardening_live_revoke_connect_mirror_wipe_and_usage_invarian
     gw_handle.abort();
     upstream_handle.abort();
 }
+
+#[tokio::test]
+async fn cf_access_headers_pass_edge_gate_refuse_redirects_and_never_leak_upstream() {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::{HeaderValue, StatusCode};
+    use axum::middleware::{self, Next};
+    use axum::response::{IntoResponse, Response};
+    use kata_gateway::{CfAccessAuth, HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seen_upstream_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_upstream_headers);
+
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap, _body: Bytes| {
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                let mut map = BTreeMap::new();
+                for (k, v) in &headers {
+                    if let Ok(s) = v.to_str() {
+                        map.insert(k.as_str().to_owned(), s.to_owned());
+                    }
+                }
+                seen.lock().push(map);
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    Bytes::from_static(
+                        br#"{"id":"msg_cf_1","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                    ),
+                )
+            }
+        }),
+    );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let journal =
+        Arc::new(GatewayJournal::open(tmp.path().join("gateway.db"), unix_now_ms()).unwrap());
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::AnthropicMessages,
+        UpstreamProvider::anthropic_api_key(&upstream_url, "sk-ant-real"),
+    );
+    let state = Arc::new(
+        GatewayServerState::new(
+            Arc::clone(&journal),
+            GatewayServerConfig {
+                control_bearer_token: "ctrl-token".to_owned(),
+                upstreams,
+                max_auth_skew_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    );
+
+    // Wrap `gateway_router` in a simulated Cloudflare Access edge layer that
+    // redirects unauthenticated or wrong-role requests (HTTP 302 -> HTML login).
+    async fn cf_access_edge(req: Request<Body>, next: Next) -> Response {
+        let path = req.uri().path();
+        if path == "/cdn-cgi/access/login" {
+            return (
+                StatusCode::OK,
+                [("content-type", "text/html")],
+                "<html><body>Cloudflare Access Login</body></html>",
+            )
+                .into_response();
+        }
+        let cid = req
+            .headers()
+            .get(HEADER_CF_ACCESS_CLIENT_ID)
+            .and_then(|v| v.to_str().ok());
+        let csec = req
+            .headers()
+            .get(HEADER_CF_ACCESS_CLIENT_SECRET)
+            .and_then(|v| v.to_str().ok());
+        let allowed = if path.starts_with("/control/") {
+            cid == Some("ctrl-id") && csec == Some("ctrl-secret")
+        } else {
+            (cid == Some("ctrl-id") && csec == Some("ctrl-secret"))
+                || (cid == Some("wrk-id") && csec == Some("wrk-secret"))
+        };
+        if !allowed {
+            let mut resp = StatusCode::FOUND.into_response();
+            resp.headers_mut().insert(
+                axum::http::header::LOCATION,
+                HeaderValue::from_static("/cdn-cgi/access/login"),
+            );
+            return resp;
+        }
+        next.run(req).await
+    }
+
+    let edge_app = gateway_router(state)
+        .route(
+            "/cdn-cgi/access/login",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/html")],
+                    "<html><body>Cloudflare Access Login</body></html>",
+                )
+            }),
+        )
+        .layer(middleware::from_fn(cf_access_edge));
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_url = format!("http://{}", gw_listener.local_addr().unwrap());
+    let gw_handle = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, edge_app).await;
+    });
+
+    // 1. Unauthenticated client MUST fail closed on HTTP 302 (never follow redirect to HTML login).
+    let unauth_ctrl = GatewayControlClient::new(&gw_url, "ctrl-token").unwrap();
+    let err = unauth_ctrl.healthz().await.unwrap_err();
+    assert!(
+        err.to_string().contains("302"),
+        "expected HTTP 302 refusal without CF Access headers, got: {err}"
+    );
+
+    // 2. Worker Access token is blocked on `/control/*` (role separation at the edge).
+    let wrk_auth = CfAccessAuth::new("wrk-id", "wrk-secret").unwrap();
+    let wrong_role_ctrl = GatewayControlClient::new(&gw_url, "ctrl-token")
+        .unwrap()
+        .with_cf_access(wrk_auth.clone());
+    assert!(wrong_role_ctrl.healthz().await.is_ok());
+    assert!(wrong_role_ctrl.list_marks(None).await.is_err());
+
+    // 3. Control Access token passes `/healthz` and `/control/v1/*`.
+    let ctrl_auth = CfAccessAuth::new("ctrl-id", "ctrl-secret").unwrap();
+    let ctrl = GatewayControlClient::new(&gw_url, "ctrl-token")
+        .unwrap()
+        .with_cf_access(ctrl_auth);
+    assert!(ctrl.healthz().await.is_ok());
+
+    let node_key = SigningKey::from_seed([0xAB; 32]);
+    let node_pub = hex::encode(node_key.verifying_key().to_bytes());
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-cf-1".to_owned(),
+        attempt_id: "att-cf-1".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-cf".to_owned(),
+        node_public_key_hex: node_pub,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::AnthropicMessages,
+        login_mode: LoginMode::ApiKey,
+        allowed_models: vec!["claude-sonnet-4-6".to_owned()],
+        deadline_unix_ms: unix_now_ms() + 60_000,
+        scopes: vec![],
+        grant_tokens: Some(1_000),
+        grant_cost_micros: None,
+        model_rates: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+
+    // 4. Worker Access token passes `/v1/messages`, and CF-Access-* headers are NEVER forwarded upstream.
+    let node = GatewayNodeClient::new(&gw_url, node_key)
+        .unwrap()
+        .with_cf_access(wrk_auth);
+    let resp = node
+        .post_model_request(
+            ModelProtocol::AnthropicMessages,
+            "sl-cf-1",
+            "att-cf-1",
+            1,
+            None,
+            &[],
+            br#"{"model":"claude-sonnet-4-6","stream":false}"#.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status_code, 200);
+
+    {
+        let forwarded = seen_upstream_headers.lock();
+        assert_eq!(forwarded.len(), 1);
+        assert!(
+            !forwarded[0].contains_key(HEADER_CF_ACCESS_CLIENT_ID),
+            "CF-Access-Client-Id must NEVER be forwarded upstream"
+        );
+        assert!(
+            !forwarded[0].contains_key(HEADER_CF_ACCESS_CLIENT_SECRET),
+            "CF-Access-Client-Secret must NEVER be forwarded upstream"
+        );
+        assert_eq!(
+            forwarded[0].get("x-api-key").map(String::as_str),
+            Some("sk-ant-real")
+        );
+    }
+
+    // 5. Non-JSON 200 HTML response on `/healthz` is refused cleanly.
+    let html_app = Router::new().route(
+        "/healthz",
+        axum::routing::get(|| async {
+            (
+                StatusCode::OK,
+                [("content-type", "text/html")],
+                "<html>login</html>",
+            )
+        }),
+    );
+    let (html_url, html_handle) = spawn_router(html_app).await;
+    let html_ctrl = GatewayControlClient::new(&html_url, "ctrl-token").unwrap();
+    let html_err = html_ctrl.healthz().await.unwrap_err();
+    assert!(
+        html_err.to_string().contains("non-JSON"),
+        "expected non-JSON refusal on HTML healthz, got: {html_err}"
+    );
+
+    html_handle.abort();
+    gw_handle.abort();
+    upstream_handle.abort();
+}

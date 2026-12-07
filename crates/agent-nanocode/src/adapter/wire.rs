@@ -556,6 +556,24 @@ async fn send_with_gateway_refill(
                 headers.insert(nanocode_http::header::HeaderName::from_static(name), hval);
             }
         }
+        if let Some(cf) = &gw.cf_access {
+            if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&cf.client_id) {
+                headers.insert(
+                    nanocode_http::header::HeaderName::from_static(
+                        kata_gateway_contract::HEADER_CF_ACCESS_CLIENT_ID,
+                    ),
+                    hval,
+                );
+            }
+            if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&cf.client_secret) {
+                headers.insert(
+                    nanocode_http::header::HeaderName::from_static(
+                        kata_gateway_contract::HEADER_CF_ACCESS_CLIENT_SECRET,
+                    ),
+                    hval,
+                );
+            }
+        }
         let signed_req = layer::Request {
             method: method.clone(),
             url: url.clone(),
@@ -2340,6 +2358,7 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: kata_crypto::SigningKey::from_seed([11u8; 32]),
             refill_requester: Some(refiller),
+            cf_access: None,
         };
         let mut ok_headers = nanocode_http::header::HeaderMap::new();
         ok_headers.insert(
@@ -2415,6 +2434,7 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: kata_crypto::SigningKey::from_seed([12u8; 32]),
             refill_requester: Some(refiller),
+            cf_access: None,
         };
         let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
             slice_exhausted_429(),
@@ -2458,6 +2478,7 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: kata_crypto::SigningKey::from_seed([13u8; 32]),
             refill_requester: Some(refiller),
+            cf_access: None,
         };
         let mut ok_headers = nanocode_http::header::HeaderMap::new();
         ok_headers.insert(
@@ -2534,6 +2555,9 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: signing_key,
             refill_requester: None,
+            cf_access: Some(
+                kata_gateway_contract::CfAccessAuth::new("cf-id-worker", "cf-sec-worker").unwrap(),
+            ),
         };
         let plain_json =
             br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#;
@@ -2576,6 +2600,20 @@ mod tests {
         assert!(
             !out_headers.contains_key(nanocode_http::header::CONTENT_LENGTH),
             "stale compressed content-length must be stripped"
+        );
+        assert_eq!(
+            out_headers
+                .get(kata_gateway_contract::HEADER_CF_ACCESS_CLIENT_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("cf-id-worker"),
+            "CF-Access-Client-Id must be attached when configured"
+        );
+        assert_eq!(
+            out_headers
+                .get(kata_gateway_contract::HEADER_CF_ACCESS_CLIENT_SECRET)
+                .and_then(|v| v.to_str().ok()),
+            Some("cf-sec-worker"),
+            "CF-Access-Client-Secret must be attached when configured"
         );
         let parsed: serde_json::Value =
             serde_json::from_slice(&out_body).expect("gateway body must be plain JSON");
@@ -2632,6 +2670,7 @@ mod tests {
             login_mode: kata_gateway_contract::LoginMode::ApiKey,
             node_signing_key: kata_crypto::SigningKey::from_seed([22u8; 32]),
             refill_requester: Some(refiller),
+            cf_access: None,
         };
         let make_ok = || {
             let mut h = nanocode_http::header::HeaderMap::new();

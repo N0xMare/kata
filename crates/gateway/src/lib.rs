@@ -23,8 +23,9 @@ pub use client::{GatewayControlClient, GatewayNodeClient, NodeProxyResponse};
 pub use journal::{AdmittedMark, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayJournal, OpenMarkRequest};
 pub use kata_gateway_contract::{
     ALLOWED_CLIENT_FORWARD_HEADERS, AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest,
-    AdmissionMirrorSyncResponse, DEFAULT_GATEWAY_SETTLEMENT_GRACE_MS, GATEWAY_NODE_AUTH_DOMAIN,
-    GATEWAY_PROTOCOL_VERSION, GatewayContractError, GatewayErrorBody, GatewayRefusalCode,
+    AdmissionMirrorSyncResponse, CfAccessAuth, DEFAULT_GATEWAY_SETTLEMENT_GRACE_MS,
+    GATEWAY_NODE_AUTH_DOMAIN, GATEWAY_PROTOCOL_VERSION, GatewayContractError, GatewayErrorBody,
+    GatewayRefusalCode, HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET,
     HEADER_SHOULD_RETRY, HEADER_SLICE_LOW_WATER, LoginMode, MAX_AUTH_SKEW_MS, MarkRecord,
     MarkTerminal, MarkUsage, MirroredAdmittedNode, MirroredRevocation, ModelPricingRate,
     ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,

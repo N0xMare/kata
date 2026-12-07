@@ -3,6 +3,11 @@
   "name": "kata-gateway",
   "main": "src/worker.ts",
   "compatibility_date": "2026-04-01",
+  // Never expose public *.workers.dev or per-version preview URLs bound to live
+  // provider API keys / GatewayDO. Route through a private zone hostname behind
+  // Cloudflare Access Service Auth instead (see `deploy.mjs --hostname ... --configure-access`).
+  "workers_dev": false,
+  "preview_urls": false,
   "durable_objects": {
     "bindings": [
       {

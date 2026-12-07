@@ -175,27 +175,31 @@ Browse [workflows/examples/](../workflows/examples/README.md) for complete patte
 
 ### Deploy the Edge Model Gateway
 
-With `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEY`, and `ANTHROPIC_API_KEY` (and/or `OPENAI_API_KEY`) in `.env`:
+With `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEY`, and `ANTHROPIC_API_KEY` (and/or `OPENAI_API_KEY`) in `.env`, deploy onto a private-zone hostname behind path-scoped Cloudflare Access Service Auth (`workers.dev` and `preview_urls` stay disabled):
 
 ```sh
-node cloudflare/gateway/deploy.mjs
+node cloudflare/gateway/deploy.mjs \
+  --hostname <opaque-subdomain>.<your-zone> \
+  --configure-access
 ```
 
-This compiles `cloudflare/gateway/src/*.ts` using Node's built-in TypeScript stripping (zero `wrangler` or `npm install`), deploys the Worker + SQLite `GatewayDO`, writes an owner-only control bearer token to `~/.config/kata/gateway-control.token`, and verifies `/healthz` and `/control/v1/marks`.
+This compiles `cloudflare/gateway/src/*.ts` using Node's built-in TypeScript stripping (zero `wrangler` or `npm install`), deploys the Worker + SQLite `GatewayDO`, disables `workers.dev` and per-version `preview_urls`, binds a proxied `AAAA 100::` record + Workers Route covered by Universal SSL wildcard TLS, configures two path-scoped Cloudflare Access Service Auth apps (`<hostname>/control/*` allowing only `kata-control`, and `<hostname>` allowing `kata-worker` + `kata-control`), saves all tokens owner-only (`0600`) under `~/.config/kata/`, and verifies edge blocking, role isolation, `/healthz`, and `/control/v1/marks`.
 
-### Wire `kata-control` to R2 + Cloudflare Gateway
+### Wire `kata-control` and `kata-worker` to R2 + Cloudflare Gateway
 
-Start `kata-control` with R2 SigV4 credentials (held **only** by `kata-control`, never sent to workers):
+Start `kata-control` with R2 SigV4 credentials and its Access Service Token (held **only** by `kata-control`, never sent to workers):
 
 ```sh
 export KATA_GATEWAY_CONTROL_TOKEN="$(cat ~/.config/kata/gateway-control.token)"
+export KATA_GATEWAY_CF_ACCESS_CLIENT_ID="$(cat ~/.config/kata/gateway-cf-access-control.id)"
+export KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE="$HOME/.config/kata/gateway-cf-access-control.secret"
 export KATA_R2_ACCESS_KEY_ID="<r2-access-key-id>"
 export KATA_R2_SECRET_ACCESS_KEY="<r2-secret-access-key>"
 
 kata-control serve \
   --config kata.toml \
   --effects-socket /run/kata/effects.sock \
-  --gateway-url https://kata-gateway.<subdomain>.workers.dev \
+  --gateway-url https://<opaque-subdomain>.<your-zone> \
   --content-plane-listen 0.0.0.0:8401 \
   --content-plane-token "$CP_TOKEN" \
   --r2-endpoint "https://<account-id>.r2.cloudflarestorage.com" \
@@ -203,7 +207,7 @@ kata-control serve \
   --node-session-listen 0.0.0.0:8402
 ```
 
-Enrolled `kata-worker` nodes automatically upload/download CAS objects directly via short-lived R2 SigV4 presigned URLs (with R2 enforcing exact `content-length` and `x-amz-content-sha256`), and sign model requests with their own Ed25519 node keys.
+Enrolled `kata-worker` nodes pass their separate worker Access Service Token (`--gateway-cf-access-client-id` + `--gateway-cf-access-client-secret-file` / `KATA_GATEWAY_CF_ACCESS_CLIENT_ID` + `KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE`, enforced owner-only `0600` — blocked from `/control/*` at Cloudflare's edge), upload/download CAS objects directly via short-lived R2 SigV4 presigned URLs (with R2 enforcing exact `content-length` and `x-amz-content-sha256`), and sign model requests with their own Ed25519 node keys.
 
 ---
 

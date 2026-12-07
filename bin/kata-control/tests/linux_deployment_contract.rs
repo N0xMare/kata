@@ -823,6 +823,18 @@ fn env_files_carry_path_and_a_rerun_preserves_operator_keys() {
     append("control.env", "KATA_R2_BUCKET=operator-bucket");
     append("effects.env", "KATA_EFFECTS_COMMIT_NAME=Operator");
     append("worker.env", "OPENAI_API_KEY=sk-leaked");
+    append(
+        "worker.env",
+        "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET=inline-leaked",
+    );
+    append(
+        "worker.env",
+        "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=cf-worker-id",
+    );
+    append(
+        "worker.env",
+        "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE=/etc/kata/worker-access.secret",
+    );
 
     assert_success(&run_staged(&home, &root, &mock_bin, &extra));
 
@@ -858,6 +870,26 @@ fn env_files_carry_path_and_a_rerun_preserves_operator_keys() {
         Some("Operator")
     );
     assert_eq!(env_value(&cfg.join("worker.env"), "OPENAI_API_KEY"), None);
+    assert_eq!(
+        env_value(
+            &cfg.join("worker.env"),
+            "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET"
+        ),
+        None,
+        "inline CF Access secret must still be dropped from worker.env"
+    );
+    assert_eq!(
+        env_value(&cfg.join("worker.env"), "KATA_GATEWAY_CF_ACCESS_CLIENT_ID").as_deref(),
+        Some("cf-worker-id")
+    );
+    assert_eq!(
+        env_value(
+            &cfg.join("worker.env"),
+            "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE"
+        )
+        .as_deref(),
+        Some("/etc/kata/worker-access.secret")
+    );
     for file in ["control.env", "effects.env", "worker.env", "gateway.env"] {
         assert_eq!(mode_of(&cfg.join(file)), 0o600, "{file} mode");
         let keys: Vec<_> = read_env(&cfg.join(file))

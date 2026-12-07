@@ -260,6 +260,14 @@ struct ConnectArgs {
     /// Maximum local NVMe EROFS cache size in bytes (default: 8 GiB).
     #[arg(long, env = "KATA_NODE_CACHE_BYTES", default_value_t = 8 * 1024 * 1024 * 1024)]
     node_cache_bytes: u64,
+    /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
+    /// attached when calling a Model Gateway behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
+    gateway_cf_access_client_id: Option<String>,
+    /// Optional owner-only (`0600`) file holding the Cloudflare Access Service Token
+    /// client secret (`CF-Access-Client-Secret`). Execution nodes never take inline secrets.
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
+    gateway_cf_access_client_secret_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -420,7 +428,15 @@ fn main() -> Result<()> {
                 r2_bucket,
                 r2_region,
                 node_cache_bytes,
+                gateway_cf_access_client_id,
+                gateway_cf_access_client_secret_file,
             } = *args;
+            let gateway_cf_access = kata_worker::remote_node::CfAccessAuth::resolve_optional(
+                gateway_cf_access_client_id.as_deref(),
+                gateway_cf_access_client_secret_file.as_deref(),
+                None,
+            )
+            .context("resolve Cloudflare Access credentials for Model Gateway")?;
             let identity_dir = identity_dir.unwrap_or_else(|| {
                 kata_types::identity_dir::default_sibling_identity_dir(&state_dir)
             });
@@ -482,6 +498,7 @@ fn main() -> Result<()> {
                 firecracker_binaries,
                 firecracker_env_erofs,
                 firecracker_cache_dir,
+                gateway_cf_access,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
         }

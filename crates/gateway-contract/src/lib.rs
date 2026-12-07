@@ -47,6 +47,135 @@ pub const HEADER_SHOULD_RETRY: &str = "x-should-retry";
 /// escrowed chunk falls below 25%, allowing proactive background refill.
 pub const HEADER_SLICE_LOW_WATER: &str = "x-kata-slice-low-water";
 
+/// Optional Cloudflare Access Service Token headers attached when a Model
+/// Gateway runs behind a Cloudflare Access Service Auth policy.
+/// Never listed in [`ALLOWED_CLIENT_FORWARD_HEADERS`] so gateways never leak
+/// edge auth credentials upstream to model providers.
+pub const HEADER_CF_ACCESS_CLIENT_ID: &str = "cf-access-client-id";
+pub const HEADER_CF_ACCESS_CLIENT_SECRET: &str = "cf-access-client-secret";
+
+/// Optional Cloudflare Access Service Token credentials attached to outbound
+/// requests targeting a Model Gateway behind Cloudflare Access Service Auth.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CfAccessAuth {
+    /// Service Token client ID (`CF-Access-Client-Id`).
+    pub client_id: String,
+    /// Service Token client secret (`CF-Access-Client-Secret`), redacted in `Debug`.
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for CfAccessAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CfAccessAuth")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CfAccessAuth {
+    fn invalid(message: impl Into<String>) -> GatewayContractError {
+        GatewayContractError::Refused {
+            code: GatewayRefusalCode::InvalidRequest,
+            message: message.into(),
+            should_retry: false,
+        }
+    }
+
+    /// Construct and validate a Cloudflare Access Service Token pair.
+    pub fn new(
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Result<Self, GatewayContractError> {
+        let client_id = client_id.into().trim().to_owned();
+        let client_secret = client_secret.into().trim().to_owned();
+        if client_id.is_empty() {
+            return Err(Self::invalid(
+                "Cloudflare Access client_id must be non-empty",
+            ));
+        }
+        if client_secret.is_empty() {
+            return Err(Self::invalid(
+                "Cloudflare Access client_secret must be non-empty",
+            ));
+        }
+        if client_id.contains(['\r', '\n']) || client_secret.contains(['\r', '\n']) {
+            return Err(Self::invalid(
+                "Cloudflare Access credentials must not contain CR/LF",
+            ));
+        }
+        Ok(Self {
+            client_id,
+            client_secret,
+        })
+    }
+
+    /// Load `client_secret` from an owner-only (`0600`) regular file (refusing
+    /// symlinks and group/world-readable permissions on Unix).
+    pub fn from_id_and_secret_file(
+        client_id: impl Into<String>,
+        secret_file: &std::path::Path,
+    ) -> Result<Self, GatewayContractError> {
+        let meta = std::fs::symlink_metadata(secret_file).map_err(|err| {
+            Self::invalid(format!(
+                "stat Cloudflare Access secret file {}: {err}",
+                secret_file.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Self::invalid(format!(
+                "Cloudflare Access secret file {} must be a regular non-symlink file",
+                secret_file.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(Self::invalid(format!(
+                    "Cloudflare Access secret file {} has mode {mode:04o}; must be owner-only (0600)",
+                    secret_file.display()
+                )));
+            }
+        }
+        let raw_secret = std::fs::read_to_string(secret_file).map_err(|err| {
+            Self::invalid(format!(
+                "read Cloudflare Access secret file {}: {err}",
+                secret_file.display()
+            ))
+        })?;
+        Self::new(client_id, raw_secret)
+    }
+
+    /// Resolve optional Cloudflare Access credentials from CLI/env inputs.
+    /// Refuses partial configurations (client ID without secret or vice versa)
+    /// and ambiguous configurations (both secret file and inline secret set).
+    pub fn resolve_optional(
+        client_id: Option<&str>,
+        secret_file: Option<&std::path::Path>,
+        inline_secret: Option<&str>,
+    ) -> Result<Option<Self>, GatewayContractError> {
+        let id = client_id.map(str::trim).filter(|s| !s.is_empty());
+        let inline = inline_secret.map(str::trim).filter(|s| !s.is_empty());
+        let file = secret_file.filter(|p| !p.as_os_str().is_empty());
+        match (id, file, inline) {
+            (None, None, None) => Ok(None),
+            (Some(id), Some(path), None) => Self::from_id_and_secret_file(id, path).map(Some),
+            (Some(id), None, Some(secret)) => Self::new(id, secret).map(Some),
+            (Some(_), Some(_), Some(_)) => Err(Self::invalid(
+                "specify either Cloudflare Access secret file or inline secret, not both",
+            )),
+            (Some(_), None, None) => Err(Self::invalid(
+                "Cloudflare Access client_id set without secret file or secret",
+            )),
+            (None, Some(_), _) | (None, None, Some(_)) => Err(Self::invalid(
+                "Cloudflare Access secret set without client_id",
+            )),
+        }
+    }
+}
+
 /// Strict allowlist of client headers forwarded upstream by the gateway.
 /// Every credential header (`authorization`, `x-api-key`, `cookie`, etc.) is
 /// dropped before forwarding and replaced with the gateway's own credential.
@@ -782,5 +911,63 @@ mod tests {
         assert!(schemas.contains_key("GatewayRefusalCode"));
         assert!(schemas.contains_key("AdmissionMirrorSnapshot"));
         assert!(schemas.contains_key("ModelPricingRate"));
+    }
+
+    #[test]
+    fn cf_access_auth_enforces_owner_only_files_redaction_and_completeness() {
+        let auth = CfAccessAuth::new("  cid-123  ", "  sec-super-secret \n").unwrap();
+        assert_eq!(auth.client_id, "cid-123");
+        assert_eq!(auth.client_secret, "sec-super-secret");
+        let dbg = format!("{auth:?}");
+        assert!(dbg.contains("cid-123"));
+        assert!(!dbg.contains("sec-super-secret"));
+
+        assert!(CfAccessAuth::new("", "sec").is_err());
+        assert!(CfAccessAuth::new("cid", "   ").is_err());
+        assert!(CfAccessAuth::new("cid\r\nX", "sec").is_err());
+        assert!(CfAccessAuth::new("cid", "sec\nbad").is_err());
+
+        // `resolve_optional` refuses partial or ambiguous inputs.
+        assert_eq!(
+            CfAccessAuth::resolve_optional(None, None, None).unwrap(),
+            None
+        );
+        assert!(CfAccessAuth::resolve_optional(Some("cid"), None, None).is_err());
+        assert!(CfAccessAuth::resolve_optional(None, None, Some("sec")).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "kata-cf-access-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_path = dir.join("access.secret");
+        std::fs::write(&secret_path, "file-secret-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Group/world readable -> refused.
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(CfAccessAuth::from_id_and_secret_file("cid-f", &secret_path).is_err());
+            // Owner-only 0600 -> accepted.
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = CfAccessAuth::resolve_optional(Some("cid-f"), Some(&secret_path), None)
+                .unwrap()
+                .expect("loaded auth");
+            assert_eq!(loaded.client_secret, "file-secret-value");
+            // Both file and inline secret -> refused.
+            assert!(
+                CfAccessAuth::resolve_optional(Some("cid-f"), Some(&secret_path), Some("inline"))
+                    .is_err()
+            );
+            // Symlink -> refused.
+            let link_path = dir.join("access.link");
+            std::os::unix::fs::symlink(&secret_path, &link_path).unwrap();
+            assert!(CfAccessAuth::from_id_and_secret_file("cid-f", &link_path).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
