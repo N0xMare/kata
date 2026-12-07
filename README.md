@@ -38,6 +38,12 @@ flowchart LR
 - [Nix](https://nixos.org/download/) (`nix-command flakes`) for pinned containment runtimes and deterministic capsule environments.
 - Rust via [rustup](https://rustup.rs/) (`rust-toolchain.toml` pins stable + `x86_64-unknown-linux-musl`).
 
+### Install with Nix (pre-built via Cachix)
+```sh
+nix profile install github:N0xMare/kata --accept-flake-config
+```
+Installs all shipped binaries (`kata`, `kata-control`, `kata-gateway`, `kata-effects`, `kata-worker`, `kata-provider-{youki,firecracker}`, `kata-oci-hook`, and static musl `kata-toolhost` / `kata-vm-init`) plus `share/kata/` directly from `katacode.cachix.org` without compiling Rust. The flake also exports pinned runtime packages (`.#youki`, `.#firecracker`, `.#firecracker-kernel`) and declarative NixOS modules under [nix/modules/](nix/modules/).
+
 ### Build from source
 ```sh
 git clone https://github.com/N0xMare/kata && cd kata
@@ -46,7 +52,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolho
 ```
 
 ### Linux systemd deployment
-Use [deploy/install-linux.sh](deploy/install-linux.sh) (`--mode user|system`, `--role`, `--repo NAME=PATH`, `--isolation oci|microvm`; it installs the static musl `kata-toolhost`) or the NixOS modules under [nix/modules/](nix/modules/). See [docs/quickstart.md](docs/quickstart.md) for a complete 5-minute walkthrough.
+Use [deploy/install-linux.sh](deploy/install-linux.sh) (`--mode user|system`, `--role`, `--repo NAME=PATH`, `--isolation oci|microvm`; pass `--bin-dir "$(nix build github:N0xMare/kata --accept-flake-config --no-link --print-out-paths)/bin"` to deploy the Cachix-cached Nix build without compiling) or the NixOS modules under [nix/modules/](nix/modules/). See [docs/quickstart.md](docs/quickstart.md) for a complete 5-minute walkthrough.
 
 ---
 

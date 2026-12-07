@@ -10,7 +10,26 @@ Get kata running locally in a few minutes with split-plane daemons (`kata-contro
 - **For OCI isolation:** unprivileged user namespaces + AppArmor profile for pinned `youki`.
 - **For Firecracker microVM isolation:** read/write access to `/dev/kvm`.
 
-## 2. Build the Binaries
+## 2. Install or Build the Binaries
+
+### Option A: Install pre-built binaries with Nix (Cachix — fastest)
+
+The flake declares `katacode.cachix.org`, so `--accept-flake-config` substitutes the pre-built binaries and pinned runtimes instead of compiling Rust or the guest kernel locally:
+
+```sh
+# Install the kata CLI, split-plane daemons, and static musl guest binaries onto PATH:
+nix profile install github:N0xMare/kata --accept-flake-config
+
+# Realize the pinned containment runtime(s) from Cachix:
+nix build github:N0xMare/kata#youki --accept-flake-config -o .kata/youki-root
+# Optional Firecracker KVM microVM (VMM 1.16.1 + PVH kernel 6.18.53):
+nix build github:N0xMare/kata#firecracker --accept-flake-config -o .kata/firecracker-root
+nix build github:N0xMare/kata#firecracker-kernel --accept-flake-config -o .kata/firecracker-kernel-root
+```
+
+To deploy those Nix-built binaries with `deploy/install-linux.sh` in step 3 without compiling from source, pass `--bin-dir "$(nix build github:N0xMare/kata --accept-flake-config --no-link --print-out-paths)/bin"` (it includes the static musl `kata-toolhost` and `kata-vm-init`). On NixOS, use `nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}` directly from the flake.
+
+### Option B: Build from source
 
 ```sh
 git clone https://github.com/N0xMare/kata && cd kata
@@ -18,15 +37,15 @@ cargo build --release --locked
 cargo build --release --locked --target x86_64-unknown-linux-musl -p kata-toolhost -p kata-vm-init
 ```
 
-Build the pinned containment runtime(s) via Nix:
+Build (or substitute from `katacode.cachix.org`) the pinned containment runtime(s) via Nix:
 
 ```sh
 # Rootless OCI (youki 0.7.0 with seccomp + patches):
-nix build -o .kata/youki-root -f nix/youki.nix
+nix build --accept-flake-config .#youki -o .kata/youki-root
 
 # Optional Firecracker KVM microVM (VMM 1.16.1 + PVH kernel 6.18.53):
-nix build -o .kata/firecracker-root -f nix/firecracker.nix
-nix build -o .kata/firecracker-kernel-root -f nix/firecracker-kernel.nix
+nix build --accept-flake-config .#firecracker -o .kata/firecracker-root
+nix build --accept-flake-config .#firecracker-kernel -o .kata/firecracker-kernel-root
 ```
 
 Verify your worker host before starting daemons:

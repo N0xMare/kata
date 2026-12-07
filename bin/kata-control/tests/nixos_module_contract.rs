@@ -129,6 +129,11 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
         "KATA_EXTERNAL_PROVIDER_STORE=",
         "KATA_EXTERNAL_EXECUTION_PROVIDER=youki",
         "KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=",
+        "KATA_FIRECRACKER_PROVIDER_BIN=",
+        "KATA_FIRECRACKER_INIT_BIN=",
+        "KATA_FIRECRACKER_TOOLHOST_BIN=",
+        "firecrackerPackage",
+        "firecrackerKernelPackage",
         "environmentFile =",
     ] {
         assert!(
@@ -136,6 +141,10 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
             "nix/modules/kata-node.nix is missing required headless NixOS directive: `{required}`"
         );
     }
+    assert!(
+        !node_nix.contains("KATA_EXTERNAL_EXECUTION_PROVIDER=firecracker"),
+        "nix/modules/kata-node.nix must not set OCI KATA_EXTERNAL_EXECUTION_PROVIDER in microvm mode"
+    );
     assert!(
         !node_nix.contains("KATA_CONTENT_PLANE_TOKEN=${cfg."),
         "nix/modules/kata-node.nix must not interpolate secrets into /nix/store unit files; use environmentFile"

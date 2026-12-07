@@ -209,7 +209,16 @@ are executed as separate host programs or booted as a guest kernel:
   --------------------------------  --------  ---------------------------------
   Firecracker VMM                   1.16.1    Apache-2.0
   Linux guest kernel (PVH vmlinux)  6.18.53   GPL-2.0-only
-  erofs-utils (`mkfs.erofs`)        1.8.10    GPL-2.0-or-later OR Apache-2.0
+  erofs-utils (`mkfs.erofs`)        1.9.4     GPL-2.0-or-later OR Apache-2.0
+
+Redistribution. `just cache-push` pushes the flake's `firecracker` and
+`firecracker-kernel` outputs to kata's binary cache, katacode.cachix.org.
+`firecracker` and `erofs-utils` are unmodified nixpkgs builds already served by
+cache.nixos.org. `kata-firecracker-vmlinux` is built from unmodified upstream
+Linux 6.18.53 source (`pkgs.linuxPackages.kernel.src` at the pinned nixpkgs
+revision in `flake.lock` / `nix/nixpkgs-pin.nix`, fetched from kernel.org) with
+the deterministic kernel configuration and build script in
+`nix/firecracker-kernel.nix`.
 
 ==============================================================================
 7. Other material

@@ -1,0 +1,189 @@
+# Release-only workflow: assumes maintainers have already passed local L1 + L2
+# gates on trusted Linux/KVM hardware before tagging `vX.Y.Z`.
+#
+# On a `v*` tag push (or manual `workflow_dispatch` re-run for an existing tag):
+#   1. Validates tag format, `Cargo.toml` version parity, and `CHANGELOG.md` entry.
+#   2. Runs the Nix flake checks (`kata-build`, `youki-pin`, `firecracker-pin`,
+#      `packaged-layout`).
+#   3. Pushes ONLY the four release outputs (`.#kata`, `.#youki`, `.#firecracker`,
+#      `.#firecracker-kernel`) to `katacode.cachix.org` and verifies HTTP 200 `.narinfo`.
+#   4. Creates or updates the GitHub Release from `CHANGELOG.md`.
+#
+# Required repository secret: `CACHIX_AUTH_TOKEN` (write token for `katacode`).
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, push to Cachix, and publish (e.g. v0.0.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Nix package, push Cachix, and publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "release: REFUSED — invalid semver tag '$tag' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          prerelease="false"
+          case "$version" in
+            *-*) prerelease="true" ;;
+          esac
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=$tag version=$version prerelease=$prerelease"
+
+      - name: Verify CACHIX_AUTH_TOKEN secret is configured
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CACHIX_AUTH_TOKEN:-}" ]; then
+            echo "release: REFUSED — repository secret CACHIX_AUTH_TOKEN is unset." >&2
+            echo "Configure it under Settings -> Secrets and variables -> Actions for cache 'katacode'." >&2
+            exit 1
+          fi
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Validate Cargo.toml parity and render release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out /tmp/release-notes.md
+          head -n 20 /tmp/release-notes.md
+
+      - name: Reclaim runner disk space for Nix + Rust workspace build
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            extra-substituters = https://katacode.cachix.org
+            extra-trusted-public-keys = katacode.cachix.org-1:F9Q2oVULvBhPpfp9CmEeD/aHy5i2JMkHK83C/HISZIU=
+
+      - name: Configure Cachix (substitution + auth; explicit push only)
+        uses: cachix/cachix-action@v15
+        with:
+          name: katacode
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          skipPush: true
+
+      - name: Run Nix flake checks
+        run: |
+          set -euo pipefail
+          system=x86_64-linux
+          names="$(nix eval --raw ".#checks.$system" \
+            --apply 'checks: builtins.concatStringsSep " " (builtins.attrNames checks)')"
+          if [ -z "$names" ]; then
+            echo "flake-checks: FAIL — flake defines no checks.$system" >&2
+            exit 1
+          fi
+          attrs=()
+          for name in $names; do
+            attrs+=(".#checks.$system.$name")
+          done
+          nix build --no-link "${attrs[@]}"
+          echo "flake-checks: OK — checks.$system: $names"
+
+      - name: Build and push release outputs to Cachix
+        run: |
+          set -euo pipefail
+          kata_out="$(nix build .#kata --no-link --print-out-paths)"
+          youki_out="$(nix build .#youki --no-link --print-out-paths)"
+          fc_out="$(nix build .#firecracker --no-link --print-out-paths)"
+          kernel_out="$(nix build .#firecracker-kernel --no-link --print-out-paths)"
+          cachix push katacode "$kata_out" "$youki_out" "$fc_out" "$kernel_out"
+
+          for pair in \
+            "kata:$kata_out" \
+            "youki:$youki_out" \
+            "firecracker:$fc_out" \
+            "firecracker-kernel:$kernel_out"; do
+            attr="${pair%%:*}"
+            path="${pair#*:}"
+            hash="$(basename "$path" | cut -d- -f1)"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' "https://katacode.cachix.org/$hash.narinfo")"
+            echo "VERIFIED $attr: $path -> cachix_http=$code"
+            if [ "$code" != "200" ]; then
+              echo "release: FAIL — $attr ($path) returned HTTP $code from katacode.cachix.org" >&2
+              exit 1
+            fi
+          done
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "kata $RELEASE_VERSION" \
+              --notes-file /tmp/release-notes.md
+          else
+            flags=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            else
+              flags+=(--latest)
+            fi
+            gh release create "$RELEASE_TAG" \
+              --title "kata $RELEASE_VERSION" \
+              --notes-file /tmp/release-notes.md \
+              "${flags[@]}"
+          fi

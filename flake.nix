@@ -1,8 +1,8 @@
 {
-  description = "kata — an agentic code-execution workflow engine (Linux x86-64, rootless youki)";
+  description = "kata — an agentic code-execution workflow engine (Linux x86-64, rootless youki & Firecracker KVM)";
 
   # The kata binary cache. Pushed by `just cache-push` (kata's own outputs and
-  # the patched youki ONLY).
+  # the pinned containment runtimes ONLY: youki, Firecracker, guest kernel).
   nixConfig = {
     extra-substituters = [ "https://katacode.cachix.org" ];
     extra-trusted-public-keys = [ "katacode.cachix.org-1:F9Q2oVULvBhPpfp9CmEeD/aHy5i2JMkHK83C/HISZIU=" ];
@@ -109,6 +109,7 @@
         "kata-gateway"
         "kata-effects"
         "kata-worker"
+        "kata-provider-firecracker"
       ];
 
       # The provider's kata-built bytes — `kata-provider-youki` and the OCI
@@ -124,27 +125,28 @@
         "kata-oci-hook"
       ];
 
-      # The provider entry's capsule init, `toolhost/kata-toolhost`: a nanocode
-      # agent capsule execs it as PID 1 from the read-only `/.kata` bind, and
-      # the capsule's root filesystem is a Nix closure plus mappings with no
-      # dynamic loader, so it is built STATIC: the source install's own command
+      # The static musl guest binaries — `toolhost/kata-toolhost` (capsule init
+      # inside rootless OCI and microVM agent turns) and `kata-vm-init` (guest
+      # PID 1 inside Firecracker KVM microVMs): both run inside guest rootfs
+      # environments with no dynamic loader, so they are built STATIC together
       # (`cargo build --release --locked --target x86_64-unknown-linux-musl -p
-      # kata-toolhost`), with the pinned toolchain (rust-toolchain.toml names its
-      # musl rust-std) and pkgsStatic's musl C compiler as the target's linker.
+      # kata-toolhost -p kata-vm-init`), with the pinned toolchain and
+      # pkgsStatic's musl C compiler as the target's linker.
       # Build scripts stay on the build platform's compiler: under
       # `pkgsStatic.makeRustPlatform` every `build-script-build` died of SIGSEGV
-      # (measured), so only the target's linker is pkgsStatic's. Its own
-      # derivation over the same source as `kataPkg`, so the source digest it
-      # states in its Hello is the one the worker compiled in.
+      # (measured), so only the target's linker is pkgsStatic's. Built over the
+      # same source as `kataPkg`, so the source digest `kata-toolhost` states in
+      # its Hello is the one `kata-worker` compiled in.
       providerToolhost = "toolhost/kata-toolhost";
+      microvmInit = "kata-vm-init";
       toolhostTarget = "x86_64-unknown-linux-musl";
-      kataToolhost =
+      kataGuestBins =
         (pkgs.makeRustPlatform {
           cargo = toolchain;
           rustc = toolchain;
         }).buildRustPackage
           {
-            pname = "kata-toolhost";
+            pname = "kata-guest-bins";
             version = (lib.importTOML ./Cargo.toml).workspace.package.version;
             src = ./.;
             cargoDeps = kataCargoVendor;
@@ -154,12 +156,14 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslCc}/bin/${muslCc.targetPrefix}cc";
             buildPhase = ''
               runHook preBuild
-              cargo build --release --locked --offline --target ${toolhostTarget} -p kata-toolhost
+              cargo build --release --locked --offline --target ${toolhostTarget} \
+                -p kata-toolhost -p kata-vm-init
               runHook postBuild
             '';
             installPhase = ''
               runHook preInstall
               install -Dm755 target/${toolhostTarget}/release/kata-toolhost $out/bin/kata-toolhost
+              install -Dm755 target/${toolhostTarget}/release/kata-vm-init $out/bin/kata-vm-init
               runHook postInstall
             '';
             auditable = false;
@@ -177,7 +181,7 @@
       providerIp = "${pkgs.iproute2}/bin/ip";
 
       installKata = targetDir: ''
-        mkdir -p $out/bin $out/share/kata/provider-source
+        mkdir -p $out/bin $out/share/kata/provider-source $out/share/kata/microvm
         for b in ${lib.concatStringsSep " " shippedBins}; do
           install -Dm755 ${targetDir}/$b $out/bin/$b
         done
@@ -185,7 +189,10 @@
           install -Dm755 ${targetDir}/$b $out/share/kata/provider-source/$b
           ln -s ../share/kata/provider-source/$b $out/bin/$b
         done
-        install -Dm755 ${kataToolhost}/bin/kata-toolhost $out/share/kata/provider-source/${providerToolhost}
+        install -Dm755 ${kataGuestBins}/bin/kata-toolhost $out/share/kata/provider-source/${providerToolhost}
+        ln -s ../share/kata/provider-source/${providerToolhost} $out/bin/kata-toolhost
+        install -Dm755 ${kataGuestBins}/bin/kata-vm-init $out/share/kata/microvm/${microvmInit}
+        ln -s ../share/kata/microvm/${microvmInit} $out/bin/${microvmInit}
         install -Dm644 ${kataShare}/share/kata/provider-members.toml $out/share/kata/provider-members.toml
         install -Dm644 ${kataShare}/share/kata/node-environment.toml $out/share/kata/node-environment.toml
         cp -r ${./workflows/std} $out/share/kata/workflows
@@ -343,6 +350,8 @@
         kata = kataPkg;
         default = kataPkg;
         youki = import ./nix/youki.nix { inherit pkgs; };
+        firecracker = import ./nix/firecracker.nix { inherit pkgs; };
+        firecracker-kernel = import ./nix/firecracker-kernel.nix { inherit pkgs; };
         # `nix/node-environment.nix`, evaluated with this flake's pkgs — the
         # container-tools `oci` substrate and the source of the packaged
         # `share/kata/node-environment.toml` render.
@@ -361,6 +370,8 @@
           kataNodeModule = import ./nix/modules/kata-node.nix {
             kataDefaultPackage = self.packages.${system}.kata;
             youkiDefaultPackage = self.packages.${system}.youki;
+            firecrackerDefaultPackage = self.packages.${system}.firecracker;
+            firecrackerKernelDefaultPackage = self.packages.${system}.firecracker-kernel;
             nodeEnvDefaultPackage = self.packages.${system}.node-env;
           };
           kataControlModule = import ./nix/modules/kata-control.nix {
@@ -430,6 +441,30 @@
             echo "youki-pin-check: $got == pinned store_path"
             touch $out
           '';
+        firecracker-pin =
+          let
+            pin = builtins.fromTOML (builtins.readFile ./config/firecracker-pin.toml);
+            fc = self.packages.${system}.firecracker;
+            kernel = self.packages.${system}.firecracker-kernel;
+          in
+          pkgs.runCommand "firecracker-pin-check" { } ''
+            check_pin() {
+              label="$1"
+              want="$2"
+              got="$3"
+              if [ "$want" != "$got" ]; then
+                echo "firecracker-pin-check: FAIL ($label)" >&2
+                echo "  pinned store_path: $want" >&2
+                echo "  flake output:      $got" >&2
+                exit 1
+              fi
+              echo "firecracker-pin-check ($label): $got == pinned store_path"
+            }
+            check_pin firecracker "${pin.firecracker.store_path}" "$(readlink -f "${fc}/bin/firecracker")"
+            check_pin mkfs_erofs "${pin.mkfs_erofs.store_path}" "$(readlink -f "${fc}/bin/mkfs.erofs")"
+            check_pin kernel "${pin.kernel.store_path}" "${kernel}/vmlinux"
+            touch $out
+          '';
         # The layout `kata host setup` probes beside the installed binary:
         # `share/kata/provider-source` must hold the kata-built provider
         # members as REGULAR files (a symlink provisions a by-hash entry whose
@@ -458,17 +493,36 @@
                 exit 1
               fi
             done
-            # The capsule init runs where no dynamic loader is: no PT_INTERP
-            # and no NEEDED entry.
-            toolhost=${kata}/share/kata/provider-source/${providerToolhost}
-            if ${pkgs.binutils-unwrapped}/bin/readelf -lW "$toolhost" | grep -q 'INTERP'; then
-              echo "packaged-layout: $toolhost names a program interpreter; the capsule init must be static" >&2
-              exit 1
-            fi
-            if ${pkgs.binutils-unwrapped}/bin/readelf -dW "$toolhost" | grep -q '(NEEDED)'; then
-              echo "packaged-layout: $toolhost needs a shared library; the capsule init must be static" >&2
-              exit 1
-            fi
+            # The capsule and microVM guest inits run where no dynamic loader
+            # is: no PT_INTERP and no NEEDED entry.
+            for bin_rel in \
+              share/kata/provider-source/${providerToolhost} \
+              share/kata/microvm/${microvmInit}; do
+              guest_bin=${kata}/$bin_rel
+              if [ ! -f "$guest_bin" ] || [ -L "$guest_bin" ]; then
+                echo "packaged-layout: $guest_bin is absent or not a regular file" >&2
+                exit 1
+              fi
+              if [ ! -x "$guest_bin" ]; then
+                echo "packaged-layout: $guest_bin is not executable" >&2
+                exit 1
+              fi
+              if ${pkgs.binutils-unwrapped}/bin/readelf -lW "$guest_bin" | grep -q 'INTERP'; then
+                echo "packaged-layout: $guest_bin names a program interpreter; guest init must be static" >&2
+                exit 1
+              fi
+              if ${pkgs.binutils-unwrapped}/bin/readelf -dW "$guest_bin" | grep -q '(NEEDED)'; then
+                echo "packaged-layout: $guest_bin needs a shared library; guest init must be static" >&2
+                exit 1
+              fi
+            done
+            # `kata-worker` resolves sibling Firecracker binaries (`bin/`).
+            for sibling in kata-provider-firecracker kata-vm-init kata-toolhost; do
+              if [ ! -x "${kata}/bin/$sibling" ]; then
+                echo "packaged-layout: ${kata}/bin/$sibling is missing or not executable" >&2
+                exit 1
+              fi
+            done
             if [ -e ${kata}/share/kata/provider-source/ip ] || [ -L ${kata}/share/kata/provider-source/ip ]; then
               echo "packaged-layout: the package ships share/kata/provider-source/ip; ip is declared, not copied" >&2
               exit 1

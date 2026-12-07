@@ -397,11 +397,24 @@ class FlakeRoutingTests(unittest.TestCase):
 
     def test_the_flake_inputs_route_to_the_flake_checks(self):
         rows = MODULE["parse_table"]((MODULE["ROOT"] / MODULE["TABLE_DOC"]).read_text())
-        for path in ("flake.nix", "flake.lock", "nix/youki.nix", "config/youki-pin.toml"):
+        for path in (
+            "flake.nix",
+            "flake.lock",
+            "nix/youki.nix",
+            "nix/firecracker.nix",
+            "config/youki-pin.toml",
+            "config/firecracker-pin.toml",
+        ):
             with self.subTest(path=path):
                 recipes, unrouted, _, _ = MODULE["plan"]([path], rows)
                 self.assertEqual(unrouted, [])
                 self.assertIn("flake-checks", recipes)
+
+    def test_github_release_workflow_routes_to_dev_loop_check(self):
+        rows = MODULE["parse_table"]((MODULE["ROOT"] / MODULE["TABLE_DOC"]).read_text())
+        recipes, unrouted, _, _ = MODULE["plan"]([".github/workflows/release.yml"], rows)
+        self.assertEqual(unrouted, [])
+        self.assertIn("dev-loop-check", recipes)
 
 
 class CrateGraphTests(unittest.TestCase):

@@ -398,13 +398,16 @@ install-nix:
 
 # Push the build artifacts to the katacode Cachix cache so users and CI
 # substitute instead of building. Pushes ONLY the kata package and the
-# patched youki.
+# pinned containment runtimes (patched youki, Firecracker + erofs-utils,
+# and the deterministic PVH Linux guest kernel).
 cache-push:
     #!/usr/bin/env bash
     set -euo pipefail
     kata_out="$(nix build .#kata --max-jobs 4 --cores 32 --no-link --print-out-paths)"
     youki_out="$(nix build .#youki --no-link --print-out-paths)"
-    cachix push katacode "$kata_out" "$youki_out"
+    fc_out="$(nix build .#firecracker --no-link --print-out-paths)"
+    kernel_out="$(nix build .#firecracker-kernel --no-link --print-out-paths)"
+    cachix push katacode "$kata_out" "$youki_out" "$fc_out" "$kernel_out"
 
 
 # ─── Testing (always nextest, never plain `cargo test`) ──────
@@ -1929,14 +1932,15 @@ cold-build:
     echo "cold-build: OK — $(du -sh "$dir" | cut -f1) in $dir"
 
 # The flake's own checks: EVERY attribute of `checks.x86_64-linux` in flake.nix, as
-# `nix eval` lists them (kata-build, youki-pin, packaged-layout today) — the kata
-# package Nix builds from this tree (its vendored-dependency hashes included), the
-# youki derivation equal to config/youki-pin.toml's `store_path`, and the packaged
-# layout (kata-built provider members real executables, the capsule init STATIC, `ip`
-# declared and not copied, the node-environment declaration naming every root). Nothing
-# else runs them: `cold-build` is plain cargo, and `package` / `cache-push` are no
-# tier's steps. L2 (`gate-nightly`), and `just verify` for a diff to the flake, its lock,
-# `nix/**` or the youki pin; never L1 — it is a Nix build of the whole workspace.
+# `nix eval` lists them (kata-build, youki-pin, firecracker-pin, packaged-layout) —
+# the kata package Nix builds from this tree (its vendored-dependency hashes included),
+# the youki and Firecracker/kernel derivations equal to config/{youki,firecracker}-pin.toml's
+# `store_path` entries, and the packaged layout (kata-built provider members real
+# executables, the capsule and microVM guest inits STATIC, `ip` declared and not copied,
+# the node-environment declaration naming every root). Nothing else runs them:
+# `cold-build` is plain cargo, and `package` / `cache-push` are no tier's steps.
+# L2 (`gate-nightly`), and `just verify` for a diff to the flake, its lock, `nix/**`,
+# or the youki/Firecracker pins; never L1 — it is a Nix build of the whole workspace.
 # REFUSES: no `nix` on PATH, a flake with no checks for the system, and any check that
 # does not build. `--no-link`, so the run leaves no `result` link in the tree.
 flake-checks:
@@ -6225,6 +6229,7 @@ dev-loop-check:
     python3 -B scripts/check-message-whitespace.py
     python3 -B scripts/test-smoke-discovery.py
     python3 -B scripts/test-regress.py
+    python3 -B scripts/release-notes.py --self-test
     python3 -B scripts/check-test-partition.py --self-test
     # The two gate checks that read the run instead of repeating it: the JUnit
     # "ran and passed" check behind agent-accept / test-conformance, and the

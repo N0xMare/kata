@@ -11,7 +11,13 @@
 #   via signed substitution without running untrusted PR flake builds.
 # - Zero inbound firewall ports opened: `kata-node` dials `kata-control`
 #   outbound over WSS/HTTPS using its owner-only Ed25519 identity key.
-{ kataDefaultPackage, youkiDefaultPackage, nodeEnvDefaultPackage }:
+{
+  kataDefaultPackage,
+  youkiDefaultPackage,
+  firecrackerDefaultPackage,
+  firecrackerKernelDefaultPackage,
+  nodeEnvDefaultPackage,
+}:
 {
   config,
   lib,
@@ -35,6 +41,18 @@ in
       type = lib.types.package;
       default = youkiDefaultPackage;
       description = "Pinned patched `youki` OCI runtime package.";
+    };
+
+    firecrackerPackage = lib.mkOption {
+      type = lib.types.package;
+      default = firecrackerDefaultPackage;
+      description = "Pinned Firecracker VMM + `erofs-utils` package (ADR 0006).";
+    };
+
+    firecrackerKernelPackage = lib.mkOption {
+      type = lib.types.package;
+      default = firecrackerKernelDefaultPackage;
+      description = "Pinned deterministic PVH Linux `vmlinux` guest kernel for Firecracker microVMs (ADR 0006).";
     };
 
     nodeEnvPackage = lib.mkOption {
@@ -222,12 +240,17 @@ in
       extra-trusted-public-keys = cfg.trustedPublicKeys;
     };
 
-    # Keep the pinned youki runtime and built-in node-env substrate live in /nix/store.
-    environment.systemPackages = [
-      cfg.package
-      cfg.youkiPackage
-      cfg.nodeEnvPackage
-    ];
+    # Keep the pinned runtime for the active isolation class and built-in node-env substrate live in /nix/store.
+    environment.systemPackages =
+      [
+        cfg.package
+        cfg.nodeEnvPackage
+      ]
+      ++ lib.optionals (cfg.isolationClass == "oci") [ cfg.youkiPackage ]
+      ++ lib.optionals (cfg.isolationClass == "microvm") [
+        cfg.firecrackerPackage
+        cfg.firecrackerKernelPackage
+      ];
 
     # Dedicated system slice for headless rootless-OCI capsule delegation without
     # requiring `systemd --user` / `logind` sessions.
@@ -247,7 +270,11 @@ in
     };
 
     systemd.services.kata-node = {
-      description = "kata execution node (rootless OCI on pinned youki)";
+      description =
+        if cfg.isolationClass == "microvm" then
+          "kata execution node (Firecracker KVM microVM)"
+        else
+          "kata execution node (rootless OCI on pinned youki)";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -286,7 +313,7 @@ in
 
         EnvironmentFile =
           lib.optional (cfg.environmentFile != null) cfg.environmentFile
-          ++ [ "-${cfg.stateDir}/provider.env" ];
+          ++ lib.optional (cfg.isolationClass == "oci") "-${cfg.stateDir}/provider.env";
 
         Environment =
           [
@@ -295,14 +322,16 @@ in
             "KATA_CONTROL_URL=${cfg.controlUrl}"
             "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
             "KATA_NODE_SLOTS=${toString cfg.slots}"
-            "KATA_EXTERNAL_PROVIDER_STORE=${cfg.stateDir}/providers"
           ]
           ++ lib.optionals (cfg.isolationClass == "oci") [
+            "KATA_EXTERNAL_PROVIDER_STORE=${cfg.stateDir}/providers"
             "KATA_EXTERNAL_EXECUTION_PROVIDER=youki"
           ]
           ++ lib.optionals (cfg.isolationClass == "microvm") [
-            "KATA_EXTERNAL_EXECUTION_PROVIDER=firecracker"
             "KATA_ISOLATION_CLASS=microvm"
+            "KATA_FIRECRACKER_PROVIDER_BIN=${cfg.package}/bin/kata-provider-firecracker"
+            "KATA_FIRECRACKER_INIT_BIN=${cfg.package}/share/kata/microvm/kata-vm-init"
+            "KATA_FIRECRACKER_TOOLHOST_BIN=${cfg.package}/share/kata/provider-source/toolhost/kata-toolhost"
           ]
           ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
           ++ lib.optionals (cfg.contentPlaneUrl != null) [
@@ -315,21 +344,23 @@ in
             "KATA_FIRECRACKER_CACHE_DIR=${cfg.firecrackerCacheDir}"
           ];
 
-        ExecStartPre = pkgs.writeShellScript "kata-node-provision-provider" ''
-          set -euo pipefail
-          stage="$(${pkgs.coreutils}/bin/mktemp -d "${cfg.stateDir}/.provider-stage-XXXXXX")"
-          trap '${pkgs.coreutils}/bin/rm -rf "$stage"' EXIT
-          ${pkgs.coreutils}/bin/cp -rL "${cfg.package}/share/kata/provider-source/." "$stage/"
-          ${pkgs.coreutils}/bin/cp -L "${pkgs.iproute2}/bin/ip" "$stage/ip"
-          ${pkgs.coreutils}/bin/chmod 0755 "$stage/ip"
-          out="$(KATA_EXTERNAL_PROVIDER_STORE="${cfg.stateDir}/providers" \
-            "${cfg.package}/bin/kata-worker" sandbox install-external-provider --name youki "$stage")"
-          addr="$(printf '%s\n' "$out" | ${pkgs.gnused}/bin/sed -n 's/^export KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=//p')"
-          test -n "$addr"
-          printf 'KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=%s\n' "$addr" > "${cfg.stateDir}/provider.env.tmp"
-          ${pkgs.coreutils}/bin/chmod 0600 "${cfg.stateDir}/provider.env.tmp"
-          ${pkgs.coreutils}/bin/mv "${cfg.stateDir}/provider.env.tmp" "${cfg.stateDir}/provider.env"
-        '';
+        ExecStartPre = lib.mkIf (cfg.isolationClass == "oci") (
+          pkgs.writeShellScript "kata-node-provision-provider" ''
+            set -euo pipefail
+            stage="$(${pkgs.coreutils}/bin/mktemp -d "${cfg.stateDir}/.provider-stage-XXXXXX")"
+            trap '${pkgs.coreutils}/bin/rm -rf "$stage"' EXIT
+            ${pkgs.coreutils}/bin/cp -rL "${cfg.package}/share/kata/provider-source/." "$stage/"
+            ${pkgs.coreutils}/bin/cp -L "${pkgs.iproute2}/bin/ip" "$stage/ip"
+            ${pkgs.coreutils}/bin/chmod 0755 "$stage/ip"
+            out="$(KATA_EXTERNAL_PROVIDER_STORE="${cfg.stateDir}/providers" \
+              "${cfg.package}/bin/kata-worker" sandbox install-external-provider --name youki "$stage")"
+            addr="$(printf '%s\n' "$out" | ${pkgs.gnused}/bin/sed -n 's/^export KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=//p')"
+            test -n "$addr"
+            printf 'KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=%s\n' "$addr" > "${cfg.stateDir}/provider.env.tmp"
+            ${pkgs.coreutils}/bin/chmod 0600 "${cfg.stateDir}/provider.env.tmp"
+            ${pkgs.coreutils}/bin/mv "${cfg.stateDir}/provider.env.tmp" "${cfg.stateDir}/provider.env"
+          ''
+        );
 
         ExecStart = "${cfg.package}/bin/kata-worker connect ${lib.escapeShellArgs cfg.extraArgs}";
       };
