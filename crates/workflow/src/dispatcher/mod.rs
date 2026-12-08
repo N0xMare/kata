@@ -861,6 +861,139 @@ impl Dispatcher {
             })
     }
 
+    /// SELECT a worker satisfying an optional explicit
+    /// [`IsolationClass`](kata_types::sandbox::IsolationClass) and the capsule's
+    /// policy constraints (ADR 0006, ADR 0007).
+    ///
+    /// When `has_build_cache` is `false`, delegates directly to
+    /// [`Self::select_capsule_worker_for`].
+    ///
+    /// When `has_build_cache` is `true`:
+    /// - Explicit `Some(IsolationClass::MicroVm)` is refused fail-closed with
+    ///   `build_cache_microvm_unsupported`.
+    /// - Every worker advertising [`ISOLATION_MICROVM_CAPABILITY`] is excluded from
+    ///   placement, including when `isolation` is `None` (unpinned), so a
+    ///   build-cache capsule can never land on a Firecracker microVM node where the
+    ///   OCI build-cache proxy bridge is absent.
+    /// - When `isolation` is `None` and excluding `isolation:microvm` workers leaves
+    ///   no eligible certified OCI worker, refuses fail-closed naming both
+    ///   [`NO_OCI_WORKER_AVAILABLE`] and `build_cache_microvm_unsupported`.
+    pub fn select_capsule_worker_for_policy(
+        &self,
+        isolation: Option<kata_types::sandbox::IsolationClass>,
+        has_build_cache: bool,
+    ) -> KataResult<SmolStr> {
+        if !has_build_cache {
+            return self.select_capsule_worker_for(isolation);
+        }
+        if isolation == Some(kata_types::sandbox::IsolationClass::MicroVm) {
+            return Err(KataError::Validation(
+                "build_cache_microvm_unsupported: a capsule declaring `build_cache` cannot be \
+                 placed on `isolation = \"microvm\"`; scoped build_cache is supported on rootless \
+                 OCI capsules only"
+                    .to_owned(),
+            ));
+        }
+        let mut excluded_microvm: Vec<SmolStr> = self
+            .supervisor
+            .iter_workers()
+            .filter(|entry| {
+                entry
+                    .value()
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == ISOLATION_MICROVM_CAPABILITY)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        excluded_microvm.sort();
+        match isolation {
+            Some(kata_types::sandbox::IsolationClass::Oci) => {
+                let requirements = [ISOLATION_OCI_CAPABILITY.to_owned()];
+                self.scheduler
+                    .select_worker_excluding(
+                        &requirements,
+                        &excluded_microvm,
+                        kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired,
+                    )
+                    .map_err(|refusal| {
+                        KataError::Validation(format!(
+                            "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `oci` \
+                             (capability `{ISOLATION_OCI_CAPABILITY}`) with `build_cache`, and no \
+                             live certified non-microvm OCI worker advertises it (zero weaker \
+                             fallback). The scheduler's refusal: {refusal}"
+                        ))
+                    })
+            }
+            None => {
+                let (requirements, containment) = CAPSULE_PLACEMENT;
+                self.scheduler
+                    .select_worker_excluding(requirements, &excluded_microvm, containment)
+                    .map_err(|refusal| {
+                        if excluded_microvm.is_empty() {
+                            KataError::Validation(format!(
+                                "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with \
+                                 certified containment, and none is registered. The scheduler's \
+                                 refusal: {refusal}"
+                            ))
+                        } else {
+                            let skipped: Vec<&str> =
+                                excluded_microvm.iter().map(SmolStr::as_str).collect();
+                            KataError::Validation(format!(
+                                "{NO_OCI_WORKER_AVAILABLE}: build_cache_microvm_unsupported: a \
+                                 capsule declaring `build_cache` requires a rootless OCI worker \
+                                 and refuses `{ISOLATION_MICROVM_CAPABILITY}` workers ({}); no \
+                                 eligible non-microvm certified worker is registered. The \
+                                 scheduler's refusal: {refusal}",
+                                skipped.join(", ")
+                            ))
+                        }
+                    })
+            }
+            Some(kata_types::sandbox::IsolationClass::MicroVm) => unreachable!(),
+        }
+    }
+
+    /// Inspect the stored [`Capsule`](kata_types::execution_contract::Capsule) in CAS
+    /// for `frame` and report whether it declares a scoped `build_cache` permit.
+    ///
+    /// Used by placement doors that hold only a durable
+    /// [`CapsuleAssignment`](kata_transport::types::CapsuleAssignment) frame
+    /// (approval-gate dispatch and crash-recovery dispatch) so they enforce the exact
+    /// same OCI-only / no-microvm placement rule as direct submission.
+    pub(crate) fn capsule_has_build_cache(
+        &self,
+        frame: &kata_transport::types::CapsuleAssignment,
+    ) -> KataResult<bool> {
+        let lifecycle = self.execution_lifecycle();
+        let cas = lifecycle.db().output_cas().ok_or_else(|| {
+            KataError::Storage(
+                "capsule placement policy requires a bound content store (`output_cas`)".to_owned(),
+            )
+        })?;
+        let bytes = cas.get_verified(
+            &frame.capsule.object,
+            frame.capsule.size_bytes,
+            kata_types::execution_contract::Capsule::MAXIMUM_ENCODED_BYTES,
+        )?;
+        let capsule: kata_types::execution_contract::Capsule = serde_json::from_slice(&bytes)
+            .map_err(|error| {
+                KataError::Storage(format!(
+                    "capsule {} does not decode when checking placement policy: {error}",
+                    frame.capsule.id.0
+                ))
+            })?;
+        if capsule.id() != frame.capsule.id {
+            return Err(KataError::Storage(format!(
+                "capsule object {} decoded id {} disagrees with frame capsule id {}",
+                frame.capsule.object,
+                capsule.id().0,
+                frame.capsule.id.0
+            )));
+        }
+        Ok(capsule.build_cache().is_some())
+    }
+
     /// DELIVER one authorized capsule attempt's frame to `worker_id`.
     ///
     /// The frame is READ OUT OF THE DURABLE ROW the authorization wrote, never composed
@@ -2548,6 +2681,437 @@ mod queue_plane_metrics_tests {
                 .unwrap()
                 .as_str(),
             "oci-node-1"
+        );
+    }
+
+    fn seed_claimed_build_cache_attempt(
+        db: &kata_core::OperationalDb,
+        cas: &kata_core::store::cas::CasStore,
+        execution_id: Ulid,
+        stage: &str,
+    ) -> Ulid {
+        use kata_core::operational::{
+            ArtifactDeclaration, AttemptClaimSpec, CapsuleDeclaration, CasRootOwner,
+            EnvironmentDeclaration, OccurrenceBinding,
+        };
+        use kata_types::execution_contract::{
+            ArtifactPrivacy, ArtifactRef, BuildCachePolicy, Capsule, CapsuleBudgets,
+            CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess, GuestMapping, GuestPath,
+            OccurrenceRef, OperationContractId, OperationPath, PlatformId, PreparedActionId,
+        };
+        use kata_types::primitives::ContentHash;
+
+        let occurrence = OccurrenceRef::new(
+            kata_types::workflow::ExecutionId(execution_id),
+            ContentHash::new([0x11; 32]),
+            OperationContractId(ContentHash::new([0x42; 32])),
+            OperationPath(vec![0]),
+        );
+        let member = cas
+            .put_durable(format!("recovery-bc-work-{execution_id}-{stage}").as_bytes())
+            .expect("work member");
+        let work_manifest = kata_types::tree_artifact::TreeManifest::new(vec![
+            kata_types::tree_artifact::TreeEntry {
+                path: kata_types::tree_artifact::TreePath::new("w").expect("w"),
+                node: kata_types::tree_artifact::TreeNode::File {
+                    mode: kata_types::tree_artifact::TreeEntryMode::Regular,
+                    object: member.object_id(),
+                    size_bytes: member.size(),
+                },
+            },
+        ])
+        .expect("work manifest");
+        let work = cas
+            .put_durable(&work_manifest.manifest_bytes().expect("manifest bytes"))
+            .expect("work object");
+        let work_ref = ArtifactRef::new(work.object_id(), work.size(), ArtifactPrivacy::Private);
+        db.declare_artifact(
+            &ArtifactDeclaration::for_durable_tree(
+                &work_manifest,
+                work_ref.privacy(),
+                CasRootOwner::Execution(execution_id),
+                &work,
+            )
+            .expect("work decl"),
+        )
+        .expect("work row");
+        let environment = [0x6E; 32];
+        if db.environment(environment).expect("readable").is_none() {
+            let manifest = cas
+                .put_durable(b"recovery-build-cache-env-manifest")
+                .expect("env manifest");
+            db.declare_environment(
+                &EnvironmentDeclaration::for_staged_root(
+                    environment,
+                    &manifest,
+                    [0x6F; 32],
+                    "recovery-build-cache-env",
+                    [0x33; 32],
+                    "01JZZZZZZZZZZZZZZZZZZZZZE8",
+                )
+                .expect("env decl"),
+            )
+            .expect("env row");
+        }
+        let capsule = Capsule::new(
+            occurrence.id(),
+            PreparedActionId(ContentHash::new([0x04; 32])),
+            EnvironmentId(ContentHash::new(environment)),
+            PlatformId(ContentHash::new([0x33; 32])),
+            vec![GuestMapping {
+                artifact: work_ref.id(),
+                guest_path: GuestPath::new("/work").expect("/work"),
+                access: GuestAccess::ReadWrite,
+            }],
+            CapsuleProcess::Command {
+                argv: vec!["sh".into(), "-c".into(), "true".into()],
+            },
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 30_000,
+                output_bytes: 1 << 20,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: 1 << 20,
+                result_entries: 64,
+                work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .expect("capsule")
+        .with_build_cache(BuildCachePolicy::read_only("proj-cache").expect("policy"));
+        let bytes = serde_json::to_vec(&capsule).expect("capsule bytes");
+        let durable = cas.put_durable(&bytes).expect("capsule object");
+        db.declare_capsule(
+            &CapsuleDeclaration::for_durable_object(&capsule, &bytes, &durable)
+                .expect("capsule decl"),
+        )
+        .expect("capsule row");
+        let attempt_id = Ulid::new();
+        let frame = kata_transport::types::DispatchFrame::Capsule(Box::new(
+            kata_transport::types::CapsuleAssignment {
+                attempt_id,
+                execution_id,
+                occurrence_id: occurrence.id(),
+                capsule: kata_transport::types::CapsuleRef {
+                    id: capsule.id(),
+                    object: durable.object_id(),
+                    size_bytes: durable.size(),
+                },
+                lease_epoch: 0,
+                placed_on: SmolStr::default(),
+                command_id: None,
+                effect_domain: None,
+                start_deadline_ms: None,
+                progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+                trace: kata_transport::types::TraceContext::default(),
+                isolation: None,
+                worker_incarnation: 0,
+                control_generation: 0,
+                control_incarnation: 0,
+            },
+        ));
+        let assignment_json = serde_json::to_vec(&frame).expect("frame json");
+        db.claim_attempt(
+            execution_id,
+            attempt_id,
+            &AttemptClaimSpec {
+                stage_id: stage.to_owned(),
+                assignment_json,
+                initial_state: "pending".to_owned(),
+                run_ordinal: 0,
+                worker_id: None,
+                occurrence: OccurrenceBinding::new(
+                    occurrence,
+                    Some(capsule.action()),
+                    Some(capsule.id()),
+                ),
+            },
+        )
+        .expect("claim");
+        attempt_id
+    }
+
+    #[tokio::test]
+    async fn recovery_dispatch_stored_claim_excludes_microvm_for_build_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = crate::test_harness::OciNodeRig::open_with_caps(
+            dir.path(),
+            &["sh"],
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_MICROVM_CAPABILITY.to_owned(),
+            ],
+        );
+        kata_types::node_profile::mark_node_installed();
+        let program = kata_program::execution_program::compile_starlark_execution_program(
+            "compile = stage(id = \"compile\", agent = \"shell\", run = \"true\")\n\
+             workflow(\"recovery-bc\", root = [compile])\n",
+            "recovery-bc.star",
+            &[],
+        )
+        .expect("program compiles");
+        let face = rig.dispatcher.execution_lifecycle();
+
+        let exec_refused = Ulid::new();
+        face.put_current_program(exec_refused, &program)
+            .expect("admit");
+        let _claim_refused =
+            seed_claimed_build_cache_attempt(&rig.db, &rig.cas, exec_refused, "compile");
+
+        let err = rig
+            .dispatcher
+            .dispatch_claims_left_undispatched(exec_refused)
+            .await
+            .expect_err("recovery must refuse microVM-only pool for build_cache claim")
+            .to_string();
+        assert!(
+            err.contains("build_cache_microvm_unsupported")
+                && err.contains(super::NO_OCI_WORKER_AVAILABLE),
+            "expected build_cache_microvm_unsupported + no_oci_worker_available, got: {err}"
+        );
+        let received =
+            tokio::time::timeout(Duration::from_millis(200), rig.worker_side.recv_frame()).await;
+        assert!(
+            received.is_err(),
+            "microVM worker must receive zero frames during refused recovery: {received:?}"
+        );
+
+        // Now add a higher-slot microVM node and a lower-slot OCI node: recovery
+        // must skip all microVM nodes and deliver strictly to z-oci-node.
+        let (fc_home, fc_worker) = kata_transport::InProcessTransport::pair(8);
+        let fc_domain = rig
+            .dispatcher
+            .enroll_worker_membrane(
+                "a-fc-node",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        let _fc_peer = rig.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("a-fc-node"),
+            Arc::new(fc_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_MICROVM_CAPABILITY.to_owned(),
+            ],
+            crate::test_harness::rig_worker_containment(),
+            8,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            fc_domain,
+        );
+        let (oci_home, oci_worker) = kata_transport::InProcessTransport::pair(8);
+        let oci_domain = rig
+            .dispatcher
+            .enroll_worker_membrane(
+                "z-oci-node",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        let _oci_peer = rig.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("z-oci-node"),
+            Arc::new(oci_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_OCI_CAPABILITY.to_owned(),
+            ],
+            crate::test_harness::rig_worker_containment(),
+            1,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            oci_domain,
+        );
+
+        let exec_placed = Ulid::new();
+        face.put_current_program(exec_placed, &program)
+            .expect("admit");
+        let claim_placed =
+            seed_claimed_build_cache_attempt(&rig.db, &rig.cas, exec_placed, "compile");
+
+        let dispatched = rig
+            .dispatcher
+            .dispatch_claims_left_undispatched(exec_placed)
+            .await
+            .expect("recovery places build_cache claim onto z-oci-node");
+        assert_eq!(dispatched, vec![claim_placed]);
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), oci_worker.recv_frame())
+            .await
+            .expect("z-oci-node receives recovered capsule")
+            .expect("transport delivers");
+        match frame {
+            kata_transport::types::DispatchFrame::Capsule(capsule) => {
+                assert_eq!(capsule.attempt_id, claim_placed);
+                assert_eq!(capsule.placed_on.as_str(), "z-oci-node");
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), fc_worker.recv_frame())
+                .await
+                .is_err(),
+            "a-fc-node must receive zero frames during recovery"
+        );
+    }
+
+    #[test]
+    fn select_capsule_worker_for_policy_excludes_microvm_workers_for_build_cache() {
+        let dispatcher = dispatcher();
+
+        // Register a microVM-only node first.
+        let (fc_home, _fc_worker) = kata_transport::InProcessTransport::pair(16);
+        let fc_domain = dispatcher
+            .enroll_worker_membrane(
+                "a-fc-node",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("a-fc-node"),
+            Arc::new(fc_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_MICROVM_CAPABILITY.to_owned(),
+            ],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "certified Firecracker microVM".to_owned(),
+            },
+            8,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            fc_domain,
+        );
+
+        // Without build_cache, unpinned placement still picks a-fc-node.
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for_policy(None, false)
+                .unwrap()
+                .as_str(),
+            "a-fc-node"
+        );
+
+        // With build_cache and unpinned isolation, microVM-only pool refuses fail-closed.
+        let err = dispatcher
+            .select_capsule_worker_for_policy(None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(super::NO_OCI_WORKER_AVAILABLE)
+                && err.contains("build_cache_microvm_unsupported")
+                && err.contains("a-fc-node"),
+            "expected no_oci_worker_available + build_cache_microvm_unsupported naming a-fc-node, got: {err}"
+        );
+
+        // With build_cache and explicit MicroVm isolation, refuses fail-closed immediately.
+        let err = dispatcher
+            .select_capsule_worker_for_policy(
+                Some(kata_types::sandbox::IsolationClass::MicroVm),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("build_cache_microvm_unsupported"),
+            "expected build_cache_microvm_unsupported, got: {err}"
+        );
+
+        // A worker advertising BOTH isolation:oci and isolation:microvm is STILL excluded.
+        let (dual_home, _dual_worker) = kata_transport::InProcessTransport::pair(16);
+        let dual_domain = dispatcher
+            .enroll_worker_membrane(
+                "b-dual-node",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("b-dual-node"),
+            Arc::new(dual_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_OCI_CAPABILITY.to_owned(),
+                super::ISOLATION_MICROVM_CAPABILITY.to_owned(),
+            ],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "dual-tagged worker".to_owned(),
+            },
+            4,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            dual_domain,
+        );
+        assert!(
+            dispatcher
+                .select_capsule_worker_for_policy(
+                    Some(kata_types::sandbox::IsolationClass::Oci),
+                    true
+                )
+                .is_err(),
+            "dual-tagged microvm+oci worker must be excluded when has_build_cache is true"
+        );
+        assert!(
+            dispatcher
+                .select_capsule_worker_for_policy(None, true)
+                .is_err(),
+            "dual-tagged microvm+oci worker must also be excluded for unpinned build_cache"
+        );
+
+        // Enrolling a plain certified OCI worker (even without explicit isolation:oci tag,
+        // as test rigs register) satisfies unpinned build_cache while skipping a-fc-node.
+        let (plain_home, _plain_worker) = kata_transport::InProcessTransport::pair(16);
+        let plain_domain = dispatcher
+            .enroll_worker_membrane(
+                "z-plain-oci",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("z-plain-oci"),
+            Arc::new(plain_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec!["agent:shell".to_owned()],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "certified rootless-OCI".to_owned(),
+            },
+            1,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            plain_domain,
+        );
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for_policy(None, true)
+                .unwrap()
+                .as_str(),
+            "z-plain-oci"
+        );
+
+        // Enrolling an explicitly labeled isolation:oci worker satisfies explicit Oci too.
+        let (oci_home, _oci_worker) = kata_transport::InProcessTransport::pair(16);
+        let oci_domain = dispatcher
+            .enroll_worker_membrane(
+                "z-labeled-oci",
+                kata_types::identity::WorkerMembraneId(Ulid::new()),
+            )
+            .unwrap();
+        dispatcher.supervisor.register_worker_with_effect_domain(
+            SmolStr::new("z-labeled-oci"),
+            Arc::new(oci_home) as Arc<dyn kata_transport::WorkerTransport>,
+            vec![
+                "agent:shell".to_owned(),
+                super::ISOLATION_OCI_CAPABILITY.to_owned(),
+            ],
+            kata_types::containment_claim::ClaimedContainment::Available {
+                evidence: "certified rootless-OCI".to_owned(),
+            },
+            1,
+            *crate::test_harness::oci_rig_executor_term().digest(),
+            oci_domain,
+        );
+        assert_eq!(
+            dispatcher
+                .select_capsule_worker_for_policy(
+                    Some(kata_types::sandbox::IsolationClass::Oci),
+                    true
+                )
+                .unwrap()
+                .as_str(),
+            "z-labeled-oci"
         );
     }
 }

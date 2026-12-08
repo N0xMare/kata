@@ -117,8 +117,10 @@ impl Dispatcher {
     ) -> KataResult<CapsuleApprovalOutcome> {
         self.await_restore_dispatch_hold().await;
         let subject = self.capsule_gate_subject(attempt_id)?;
+        let has_build_cache = self.capsule_has_build_cache(&subject.frame)?;
         let choose = || {
-            let worker = self.select_capsule_worker_for(subject.frame.isolation)?;
+            let worker =
+                self.select_capsule_worker_for_policy(subject.frame.isolation, has_build_cache)?;
             Ok(ApprovedDispatch {
                 command: crate::authorization::capsule_dispatch_command(&subject.frame, &worker)?,
                 worker_incarnation: self.supervisor.worker_incarnation(&worker),

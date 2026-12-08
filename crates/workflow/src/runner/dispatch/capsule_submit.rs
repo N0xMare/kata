@@ -450,9 +450,8 @@ impl WorkflowRunner {
             checked_stage,
             &self.execution_program.sandbox_profiles,
         );
-        if checked_stage.policies.build_cache.is_some()
-            && isolation == Some(kata_types::sandbox::IsolationClass::MicroVm)
-        {
+        let has_build_cache = capsule.build_cache().is_some();
+        if has_build_cache && isolation == Some(kata_types::sandbox::IsolationClass::MicroVm) {
             return Err(KataError::Validation(format!(
                 "build_cache_microvm_unsupported: stage \"{}\" declares `build_cache` alongside \
                  `isolation = \"microvm\"`; scoped build_cache is supported on rootless OCI \
@@ -460,7 +459,10 @@ impl WorkflowRunner {
                 checked_stage.stage_id.0
             )));
         }
-        let place = || self.dispatcher.select_capsule_worker_for(isolation);
+        let place = || {
+            self.dispatcher
+                .select_capsule_worker_for_policy(isolation, has_build_cache)
+        };
         // The stage's authored `requires`, judged against the bound
         // environment before anything is claimed or published.
         crate::authorization::refuse_requirements_not_in_the_environment(
