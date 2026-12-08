@@ -1373,3 +1373,118 @@ async fn client_disconnect_during_slow_oauth_refresh_closes_mark_not_forwarded()
     );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn chatgpt_oauth_sse_without_content_type_header_streams_and_settles_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+    let login_dir = dir.path().join("logins");
+    ensure_owner_only_dir(&login_dir).unwrap();
+
+    // Real chatgpt.com/backend-api/codex/responses returns HTTP 200 SSE with NO Content-Type.
+    let upstream_router = Router::new().route(
+        "/backend-api/codex/responses",
+        post(|| async {
+            let sse = concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ct_none\"}}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ct_none\",\"status\":\"completed\",\"usage\":{\"input_tokens\":21,\"output_tokens\":9}}}\n\n",
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let upstream_base = spawn_router(upstream_router).await;
+
+    let oauth_store =
+        Arc::new(GatewayOAuthStore::new(&login_dir, OAuthIssuerConfig::default()).unwrap());
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let state = Arc::new(
+        GatewayServerState::new(
+            journal,
+            GatewayServerConfig {
+                control_bearer_token: "ctrl-ct-none".to_owned(),
+                max_auth_skew_ms: kata_gateway::MAX_AUTH_SKEW_MS,
+                upstreams: HashMap::new(),
+            },
+        )
+        .unwrap()
+        .with_oauth_store(oauth_store)
+        .with_chatgpt_base_url(format!("{upstream_base}/backend-api/codex")),
+    );
+    let gw_base = spawn_router(gateway_router(state)).await;
+
+    let ctrl = GatewayControlClient::new(&gw_base, "ctrl-ct-none").unwrap();
+    ctrl.upsert_oauth_credential(&OAuthCredentialUpsertRequest {
+        provider: OAuthProvider::ChatGpt.as_str().to_owned(),
+        access_token: "chatgpt-live-tok".to_owned(),
+        refresh_token: "chatgpt-rt".to_owned(),
+        expires_at_unix_ms: Some(unix_now_ms() + 3_600_000),
+        account_id: Some("acct-codex-1".to_owned()),
+        organization_id: None,
+        scopes: Vec::new(),
+        fedramp: false,
+        project: None,
+    })
+    .await
+    .unwrap();
+
+    let node_sk = SigningKey::from_seed([55u8; 32]);
+    let node_pub = hex::encode(node_sk.verifying_key().to_bytes());
+    let deadline = unix_now_ms() + 60_000;
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-ct-none".to_owned(),
+        attempt_id: "att-ct-none".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-ct-none".to_owned(),
+        node_public_key_hex: node_pub,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::OpenAiResponses,
+        login_mode: LoginMode::ChatGptOAuth,
+        allowed_models: vec!["gpt-6-luna".to_owned()],
+        model_rates: BTreeMap::new(),
+        deadline_unix_ms: deadline,
+        scopes: Vec::new(),
+        grant_tokens: Some(1_000),
+        grant_cost_micros: None,
+    })
+    .await
+    .unwrap();
+
+    let node = GatewayNodeClient::new(&gw_base, node_sk).unwrap();
+    let resp = node
+        .post_model_request(
+            ModelProtocol::OpenAiResponses,
+            "sl-ct-none",
+            "att-ct-none",
+            1,
+            Some(LoginMode::ChatGptOAuth),
+            &[],
+            br#"{"model":"gpt-6-luna","stream":true,"input":"hi"}"#.to_vec(),
+        )
+        .await
+        .expect("missing Content-Type SSE must stream cleanly");
+    assert_eq!(resp.status_code, 200);
+    assert_eq!(resp.should_retry, Some(false));
+    let body_text = String::from_utf8(resp.body).unwrap();
+    assert!(body_text.contains("response.completed"), "{body_text}");
+
+    let marks = ctrl.list_marks(Some("sl-ct-none")).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    match &marks[0].terminal {
+        MarkTerminal::Completed { usage, delivered } => {
+            assert!(*delivered);
+            assert_eq!(usage.input_tokens, 21);
+            assert_eq!(usage.output_tokens, 9);
+        }
+        other => panic!("expected Completed mark, got {other:?}"),
+    }
+    assert_eq!(
+        read_marks_readonly_sqlite(&db_path, "sl-ct-none"),
+        vec![("completed".to_owned(), 21, 9)]
+    );
+}

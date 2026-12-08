@@ -1799,3 +1799,96 @@ test("GatewayDOEngine refuses legacy unversioned or mismatched SQLite schemas fa
   const reopened = new GatewayDOEngine(fresh.adapter, null);
   assert.equal(reopened.gatewayGeneration, first.gatewayGeneration);
 });
+
+test("Cloudflare Worker streams HTTP 200 ChatGPT OAuth SSE responses with absent Content-Type header", async () => {
+  const { adapter } = makeNodeSqliteAdapter();
+  const engine = new GatewayDOEngine(adapter, null, 90_000, 1_700_000_000_000);
+  const node = await generateEd25519NodeKeypair();
+  const nowMs = 1_700_000_000_000;
+
+  engine.upsertOAuthCredential(
+    {
+      provider: "chatgpt",
+      access_token: "chatgpt-live-tok",
+      refresh_token: "chatgpt-rt",
+      expires_at_unix_ms: nowMs + 3_600_000,
+      account_id: "acct-codex-1",
+      scopes: [],
+      fedramp: false,
+    },
+    nowMs,
+  );
+  engine.grantSlice(
+    {
+      slice_id: "sl-cf-ct-none",
+      attempt_id: "att-cf-ct-none",
+      lease_epoch: 1,
+      node_id: "node-cf-ct",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "open_ai_responses",
+      login_mode: "chat_gpt_oauth",
+      allowed_models: ["gpt-6-luna"],
+      deadline_unix_ms: nowMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    nowMs,
+  );
+
+  const pending: Promise<unknown>[] = [];
+  const execCtx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) };
+  const sseText =
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_cf_1"}}\n\n' +
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_cf_1","status":"completed","usage":{"input_tokens":19,"output_tokens":7}}}\n\n';
+  const mockFetch: FetchLike = async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(sseText));
+        c.close();
+      },
+    });
+    // Explicitly omit Content-Type header (matching chatgpt.com/backend-api/codex/responses).
+    return new Response(stream, { status: 200 });
+  };
+
+  const handler = createGatewayFetchHandler(
+    engine,
+    {
+      KATA_GATEWAY_CONTROL_TOKEN: "ctrl-tok",
+      CHATGPT_BACKEND_BASE_URL: "https://mock-chatgpt.test/backend-api/codex",
+    },
+    mockFetch,
+    () => nowMs,
+    execCtx,
+  );
+  const resp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/responses",
+      sliceId: "sl-cf-ct-none",
+      attemptId: "att-cf-ct-none",
+      nodeIncarnation: 1,
+      loginMode: "chat_gpt_oauth",
+      nowMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      body: { model: "gpt-6-luna", stream: true, input: "hi" },
+    }),
+  );
+  assert.equal(resp.status, 200);
+  assert.equal(resp.headers.get("content-type"), "text/event-stream");
+  const text = await resp.text();
+  assert.ok(text.includes("response.completed"));
+  await Promise.all(pending);
+
+  const marks = engine.listMarks("sl-cf-ct-none");
+  assert.equal(marks.length, 1);
+  assert.equal(marks[0].terminal.kind, "completed");
+  if (marks[0].terminal.kind === "completed") {
+    assert.equal(marks[0].terminal.usage.input_tokens, 19);
+    assert.equal(marks[0].terminal.usage.output_tokens, 7);
+  }
+});

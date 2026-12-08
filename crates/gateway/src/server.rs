@@ -1422,7 +1422,7 @@ async fn proxy_model_request(
     //    single-flight OAuth refresh under a NEW mark if upstream returns 401).
     let mut attempt = 0u8;
     let mut refreshed_token: Option<crate::oauth::ResolvedOAuthToken> = None;
-    let (mark, model_rate, deadline_unix_ms, is_cost_bounded, upstream_resp) = loop {
+    let (mark, resolved_login_mode, model_rate, deadline_unix_ms, is_cost_bounded, upstream_resp) = loop {
         let admitted = match state.journal.admit_and_open_mark(&OpenMarkRequest {
             slice_id: &slice_id,
             attempt_id: &attempt_id,
@@ -1611,6 +1611,7 @@ async fn proxy_model_request(
 
         break (
             mark,
+            admitted.login_mode,
             admitted.model_rate,
             admitted.deadline_unix_ms,
             admitted.is_cost_bounded,
@@ -1619,19 +1620,37 @@ async fn proxy_model_request(
     };
 
     let status_u16 = upstream_resp.status().as_u16();
-    let resp_content_type = upstream_resp
+    let raw_content_type = upstream_resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_owned();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_sse = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("stream"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        || resolved_login_mode == LoginMode::ChatGptOAuth;
+    let is_sse = (200..300).contains(&status_u16)
+        && match raw_content_type {
+            Some(ct) => ct.to_ascii_lowercase().contains("text/event-stream"),
+            // Real ChatGPT Codex Responses (`chatgpt.com/backend-api/codex/responses`)
+            // returns HTTP 200 SSE streams with no `Content-Type` header.
+            None => requested_sse,
+        };
+    let resp_content_type = if is_sse {
+        raw_content_type.unwrap_or("text/event-stream").to_owned()
+    } else {
+        raw_content_type.unwrap_or("application/json").to_owned()
+    };
 
     // 7A. Streaming HTTP 200 SSE proxy (M0 F3 post-head cut refusal + live revoke cut).
-    if (200..300).contains(&status_u16)
-        && resp_content_type
-            .to_ascii_lowercase()
-            .contains("text/event-stream")
-    {
+    if is_sse {
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         let pump_state = Arc::clone(&state);
         let low_water = state.journal.is_slice_low_water(&slice_id).unwrap_or(false);

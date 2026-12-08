@@ -930,14 +930,19 @@ export function createGatewayFetchHandler(
         break;
       }
 
-      const ct = upstreamResp.headers.get("content-type") ?? "application/json";
-
-      // ── Streaming HTTP 200 SSE proxy (M0 F3 post-head cut refusal) ───────
-      if (
+      const rawCt = upstreamResp.headers.get("content-type")?.trim() || null;
+      const requestedSse =
+        parsedBody?.stream === true ||
+        (request.headers.get("accept")?.toLowerCase().includes("text/event-stream") ?? false) ||
+        admitted.resolved_login_mode === "chat_gpt_oauth";
+      const isSse =
         upstreamResp.status >= 200 &&
         upstreamResp.status < 300 &&
-        ct.toLowerCase().includes("text/event-stream")
-      ) {
+        (rawCt !== null ? rawCt.toLowerCase().includes("text/event-stream") : requestedSse);
+      const ct = isSse ? (rawCt ?? "text/event-stream") : (rawCt ?? "application/json");
+
+      // ── Streaming HTTP 200 SSE proxy (M0 F3 post-head cut refusal) ───────
+      if (isSse) {
         const observer = new SseStreamObserver(protocol, admitted.model_rate);
         const reader = upstreamResp.body?.getReader() ?? null;
         let settled = false;
