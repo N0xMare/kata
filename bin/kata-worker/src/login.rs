@@ -3,7 +3,7 @@
 //!
 //! Every file lives in the effective owner's logins directory
 //! (`~/.config/kata/logins/`, the home resolved from the account record, never
-//! `HOME`). The files and their checks are `kata_agent_nanocode::credential`'s;
+//! `HOME`). The files and their checks are `kata_login_store`'s;
 //! this module is the operator's door to them. It never reads another tool's
 //! login.
 
@@ -14,8 +14,8 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Subcommand, ValueEnum};
-use kata_agent_nanocode::credential::{
-    self, DeviceCode, Issuer, LoginCheck, LoginFile, LoginProvider, LoginState,
+use kata_login_store::{
+    self as credential, DeviceCode, Issuer, LoginCheck, LoginFile, LoginProvider, LoginState,
 };
 
 const MAX_API_KEY_BYTES: u64 = 4096;
