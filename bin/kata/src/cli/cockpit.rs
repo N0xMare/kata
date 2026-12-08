@@ -290,7 +290,7 @@ pub(crate) fn format_post_completion_hints(
     }
     if workspace.can_park {
         lines.push(format!(
-            "  next: park    -> {}",
+            "  next: park    -> {}", // kata-spacing: intentional
             paint(ansi, CYAN, &format!("kata park {execution_id}"))
         ));
     }

@@ -2344,7 +2344,7 @@ fn capsule_build_cache_is_omitted_when_none_and_deterministically_hashed_when_so
     let bc_then_sc = base
         .clone()
         .with_build_cache(policy.clone())
-        .with_shell_capture(spec.clone())
+        .with_shell_capture(spec)
         .unwrap();
     let sc_then_bc = base
         .clone()
