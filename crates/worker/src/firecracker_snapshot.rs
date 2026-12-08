@@ -639,8 +639,47 @@ impl Drop for StagedSnapshotDir {
     }
 }
 
+/// Verify that an existing warm snapshot root directory is a real, non-symlink
+/// directory owned by the current effective UID with no group or world
+/// permissions (`mode & 0o077 == 0`). Never follows symlinks and never silently
+/// `chmod`s a loose directory.
+fn verify_warm_snapshot_root_meta(root_dir: &Path, meta: &fs::Metadata) -> KataResult<()> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(KataError::Validation(format!(
+            "warm snapshot root `{}` is not a real directory (symlink or non-directory refused)",
+            root_dir.display()
+        )));
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != euid || (mode & 0o077) != 0 {
+        return Err(KataError::Validation(format!(
+            "warm snapshot root `{}` must be an owner-only (0700) directory owned by uid {euid}; \
+             got uid {} mode {mode:04o} (refusing to silently chmod)",
+            root_dir.display(),
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
+/// Fail-closed pre-flight check for a warm snapshot root path: if it already
+/// exists on disk, verify it is a real owner-only (`0700`) directory without
+/// following symlinks or modifying permissions. Absent paths return `Ok(())`
+/// and will be created `0700` by [`WarmSnapshotStore::open`].
+pub fn verify_warm_snapshot_root_if_exists(root_dir: &Path) -> KataResult<()> {
+    match fs::symlink_metadata(root_dir) {
+        Ok(meta) => verify_warm_snapshot_root_meta(root_dir, &meta),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KataError::Internal(format!(
+            "stat warm snapshot root `{}`: {err}",
+            root_dir.display()
+        ))),
+    }
+}
+
 /// Atomic, fail-closed, bounded-LRU Firecracker warm snapshot store rooted at
-/// `<worker_state>/fc-snapshots/`.
+/// `<state_dir>/fc-snapshots/` (or `<worker_state>/fc-snapshots/`).
 #[derive(Clone, Debug)]
 pub struct WarmSnapshotStore {
     inner: Arc<Mutex<StoreInner>>,
@@ -650,19 +689,42 @@ impl WarmSnapshotStore {
     /// Open (or create with `0700` permissions) a warm snapshot store at `root_dir`,
     /// sweeping abandoned `.stage-*` directories and indexing any valid committed
     /// snapshots already on disk.
+    ///
+    /// Fails closed if `root_dir` already exists as a symlink, non-directory,
+    /// wrong owner, or group/world-accessible directory (`mode & 0o077 != 0`),
+    /// without following symlinks, mutating permissions, or sweeping entries.
     pub fn open(root_dir: PathBuf, config: WarmSnapshotConfig) -> KataResult<Self> {
-        fs::create_dir_all(&root_dir).map_err(|e| {
-            KataError::Internal(format!(
-                "create warm snapshot root `{}`: {e}",
-                root_dir.display()
-            ))
-        })?;
-        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            KataError::Internal(format!(
-                "chmod 0700 warm snapshot root `{}`: {e}",
-                root_dir.display()
-            ))
-        })?;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let meta = match fs::symlink_metadata(&root_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&root_dir)
+                    && create_err.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(KataError::Internal(format!(
+                        "create warm snapshot root `{}`: {create_err}",
+                        root_dir.display()
+                    )));
+                }
+                fs::symlink_metadata(&root_dir).map_err(|e| {
+                    KataError::Internal(format!(
+                        "stat warm snapshot root `{}` after create: {e}",
+                        root_dir.display()
+                    ))
+                })?
+            }
+            Err(e) => {
+                return Err(KataError::Internal(format!(
+                    "stat warm snapshot root `{}`: {e}",
+                    root_dir.display()
+                )));
+            }
+        };
+        verify_warm_snapshot_root_meta(&root_dir, &meta)?;
 
         let mut inner = StoreInner {
             root_dir: root_dir.clone(),
@@ -1567,4 +1629,82 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_refuses_symlink_and_preserves_target_contents_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = target.join(".stage-keep");
+        fs::create_dir(&marker).unwrap();
+        let link = dir.path().join("snap-symlink");
+        symlink(&target, &link).unwrap();
+
+        let err = WarmSnapshotStore::open(link, WarmSnapshotConfig::default())
+            .expect_err("symlinked warm snapshot root must be refused fail-closed")
+            .to_string();
+        assert!(
+            err.to_lowercase().contains("symlink") || err.contains("not a real directory"),
+            "expected symlink refusal error, got: {err}"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().mode() & 0o777,
+            0o755,
+            "target directory mode must remain untouched"
+        );
+        assert!(
+            marker.is_dir(),
+            "target contents must never be swept through a refused symlink"
+        );
+    }
+
+    #[test]
+    fn open_refuses_loose_existing_dir_without_chmodding_or_sweeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("loose-snaps");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = loose.join(".stage-keep");
+        fs::create_dir(&marker).unwrap();
+
+        let err = WarmSnapshotStore::open(loose.clone(), WarmSnapshotConfig::default())
+            .expect_err("group/world accessible warm snapshot root must be refused fail-closed")
+            .to_string();
+        assert!(
+            err.contains("0700") || err.contains("owner-only"),
+            "expected owner-only 0700 refusal error, got: {err}"
+        );
+        assert_eq!(
+            fs::metadata(&loose).unwrap().mode() & 0o777,
+            0o755,
+            "loose directory must NEVER be silently chmod'ed"
+        );
+        assert!(
+            marker.is_dir(),
+            "refused directory contents must never be swept"
+        );
+    }
+
+    #[test]
+    fn open_refuses_regular_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"plain").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = WarmSnapshotStore::open(file, WarmSnapshotConfig::default())
+            .expect_err("regular file path must be refused fail-closed")
+            .to_string();
+        assert!(
+            err.contains("directory"),
+            "expected non-directory refusal error, got: {err}"
+        );
+    }
 }

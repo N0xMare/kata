@@ -587,17 +587,6 @@ impl CapsuleRoute {
         }
     }
 
-    /// Pin a Model Gateway URL onto an admitted route's credential source,
-    /// enforcing strict zero-credential Model Gateway posture (ADR 0003 §5 S3).
-    pub fn enforce_gateway_url(&self, gateway_url: impl Into<String>) {
-        match &self.backing {
-            Backing::Oci(oci) => oci.credentials.enforce_gateway_url(gateway_url),
-            Backing::Firecracker(fc) => fc.credentials.enforce_gateway_url(gateway_url),
-            #[cfg(any(test, feature = "test-support"))]
-            Backing::StandIn(_) => {}
-        }
-    }
-
     /// Bind a credential-free Model Gateway context onto an admitted OCI route
     /// once `kata-worker connect` completes its mutual Ed25519 handshake.
     pub fn bind_remote_gateway(&self, ctx: crate::agent_credential::RemoteGatewayContext) {

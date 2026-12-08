@@ -525,6 +525,7 @@ fn main() -> Result<()> {
             let control_public_key =
                 kata_worker::remote_node::parse_verifying_key_or_file(&control_pubkey)?;
             let key_path = node_key_file.unwrap_or_else(|| identity_dir.join("node.ed25519.key"));
+            let main_data_dir_check = main_data_dir.clone();
             let planes = match (content_plane_url, main_data_dir) {
                 (Some(url), _) if !url.trim().is_empty() => {
                     kata_worker::remote_node::RemoteNodePlanesMode::RemoteHttp {
@@ -551,7 +552,12 @@ fn main() -> Result<()> {
             let firecracker_warm_snapshots = resolve_firecracker_warm_snapshots_config(
                 isolation_class,
                 firecracker_jailer.is_some(),
-                &state_dir,
+                &WarmSnapshotCollisionDirs {
+                    state: &state_dir,
+                    identity: &identity_dir,
+                    firecracker_cache: firecracker_cache_dir.as_deref(),
+                    main_data: main_data_dir_check.as_deref(),
+                },
                 firecracker_warm_snapshots,
                 firecracker_snapshot_dir,
                 firecracker_snapshot_max_entries,
@@ -1490,10 +1496,89 @@ fn resolve_firecracker_jailer_config(
     Ok(Some(cfg))
 }
 
+struct WarmSnapshotCollisionDirs<'a> {
+    state: &'a Path,
+    identity: &'a Path,
+    firecracker_cache: Option<&'a Path>,
+    main_data: Option<&'a Path>,
+}
+
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve `path` by canonicalizing its longest existing ancestor prefix and
+/// appending the remaining lexically normalized components, so alias paths
+/// (e.g. `/var/run` vs `/run` or `sub/..`) compare identically even before the
+/// leaf directory exists on disk.
+fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
+    let norm = lexical_normalize_abs(path);
+    let mut cur = norm.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name);
+                cur = parent;
+            }
+            _ => return norm,
+        }
+    }
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if lexical_normalize_abs(a) == lexical_normalize_abs(b) {
+        return true;
+    }
+    if resolve_with_existing_ancestor(a) == resolve_with_existing_ancestor(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_firecracker_warm_snapshots_config(
     isolation_class: kata_types::sandbox::IsolationClass,
     jailer_enabled: bool,
-    state_dir: &Path,
+    dirs: &WarmSnapshotCollisionDirs<'_>,
     enabled: bool,
     snapshot_dir: Option<PathBuf>,
     max_entries: Option<usize>,
@@ -1542,8 +1627,39 @@ fn resolve_firecracker_warm_snapshots_config(
             }
             dir
         }
-        None => state_dir.join("fc-snapshots"),
+        None => dirs.state.join("fc-snapshots"),
     };
+
+    let oci_worker_state = dirs.state.join("oci-worker-state");
+    let default_fc_cache = dirs.state.join("firecracker-erofs-cache");
+    let mut forbidden: Vec<(&str, &Path)> = vec![
+        ("--state-dir", dirs.state),
+        ("--identity-dir", dirs.identity),
+        ("<state_dir>/oci-worker-state", oci_worker_state.as_path()),
+        (
+            "<state_dir>/firecracker-erofs-cache",
+            default_fc_cache.as_path(),
+        ),
+    ];
+    if let Some(fc_cache) = dirs.firecracker_cache {
+        forbidden.push(("--firecracker-cache-dir", fc_cache));
+    }
+    if let Some(main_data) = dirs.main_data {
+        forbidden.push(("--main-data-dir", main_data));
+    }
+    for (label, reserved) in forbidden {
+        if paths_refer_to_same_dir(&resolved_dir, reserved) {
+            bail!(
+                "firecracker_warm_snapshots_dir_collision: --firecracker-snapshot-dir ({}) must \
+                 be a dedicated directory distinct from {label} ({})",
+                resolved_dir.display(),
+                reserved.display()
+            );
+        }
+    }
+    kata_worker::firecracker_snapshot::verify_warm_snapshot_root_if_exists(&resolved_dir)
+        .map_err(|err| anyhow::anyhow!("firecracker_warm_snapshots_invalid: {err}"))?;
+
     Ok(Some(
         kata_worker::capsule_route::FirecrackerWarmSnapshotsOptions {
             snapshot_dir: Some(resolved_dir),
@@ -1606,7 +1722,14 @@ fn resolve_build_cache_store(
                 "build_cache_r2_incomplete: --build-cache-r2 requires --r2-bucket (R2_BUCKET)"
             )
         })?;
-    let r2_cfg = load_r2_config_from_env(endpoint, bucket, r2_region)?;
+    let region = r2_region.trim();
+    if region.is_empty() {
+        bail!(
+            "build_cache_r2_incomplete: --build-cache-r2 requires non-empty --r2-region \
+             (R2_REGION)"
+        );
+    }
+    let r2_cfg = load_r2_config_from_env(endpoint, bucket, region)?;
     let store = kata_content_plane::build_cache::R2BuildCacheStore::new(r2_cfg)
         .map_err(|err| anyhow::anyhow!("init R2 build-cache store: {err}"))?;
     Ok(Some(std::sync::Arc::new(store)))
@@ -2003,10 +2126,16 @@ mod tests {
         );
         assert_eq!(args.firecracker_snapshot_max_entries, Some(4));
 
+        let test_dirs = WarmSnapshotCollisionDirs {
+            state: Path::new("/tmp/state"),
+            identity: Path::new("/tmp/state-identity"),
+            firecracker_cache: None,
+            main_data: None,
+        };
         let ws_cfg = resolve_firecracker_warm_snapshots_config(
             kata_types::sandbox::IsolationClass::MicroVm,
             false,
-            Path::new("/tmp/state"),
+            &test_dirs,
             true,
             None,
             None,
@@ -2028,7 +2157,7 @@ mod tests {
             resolve_firecracker_warm_snapshots_config(
                 kata_types::sandbox::IsolationClass::Oci,
                 false,
-                Path::new("/tmp/state"),
+                &test_dirs,
                 true,
                 None,
                 None,
@@ -2041,7 +2170,7 @@ mod tests {
             resolve_firecracker_warm_snapshots_config(
                 kata_types::sandbox::IsolationClass::MicroVm,
                 true,
-                Path::new("/tmp/state"),
+                &test_dirs,
                 true,
                 None,
                 None,
@@ -2054,7 +2183,7 @@ mod tests {
             resolve_firecracker_warm_snapshots_config(
                 kata_types::sandbox::IsolationClass::MicroVm,
                 false,
-                Path::new("/tmp/state"),
+                &test_dirs,
                 false,
                 Some(PathBuf::from("/tmp/snaps")),
                 None,
@@ -2067,7 +2196,7 @@ mod tests {
             resolve_firecracker_warm_snapshots_config(
                 kata_types::sandbox::IsolationClass::MicroVm,
                 false,
-                Path::new("/tmp/state"),
+                &test_dirs,
                 true,
                 None,
                 Some(0),
@@ -2075,6 +2204,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("firecracker_warm_snapshots_invalid")
+        );
+        assert!(
+            resolve_firecracker_warm_snapshots_config(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                false,
+                &test_dirs,
+                true,
+                Some(PathBuf::from("/tmp/state")),
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_warm_snapshots_dir_collision")
         );
 
         // 2. Build-cache proxy local & R2 flags parse and validate fail-closed.

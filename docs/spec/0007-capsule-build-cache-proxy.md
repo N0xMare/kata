@@ -37,7 +37,15 @@ boundaries:
 
 ## Decision
 
-### 1. Contract & Permit Model (`kata_types::execution_contract`)
+### 1. Authoring, Contract & Permit Model (`kata_program`, `kata_types::execution_contract`)
+
+Workflows opt in per deterministic shell stage in Starlark via the native
+`build_cache(scope, mode="read_only", max_object_bytes=None, max_write_bytes=None)`
+helper passed to `stage(..., build_cache=...)` (and forwarded by
+`workflows/std/kata/std.star` shell helpers). `kata check` (`validate_build_cache`)
+and capsule assembly (`assemble_capsule`) refuse non-shell stages, egress or
+host-sandbox stages, invalid scopes/modes/limits, and `isolation = "microvm"`
+fail-closed (`build_cache_microvm_unsupported`).
 
 `Capsule` carries an optional `build_cache: Option<BuildCachePolicy>` field
 serialized with `#[serde(default, skip_serializing_if = "Option::is_none")]`:
@@ -150,8 +158,15 @@ beside `egress_handoff` and `oci_bundle`:
     `R2BuildCacheStore` reusing `--r2-endpoint` (`R2_ENDPOINT`), `--r2-bucket`
     (`R2_BUCKET`), `--r2-region` (`R2_REGION`), and
     `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`.
+  - **MicroVM fail-closed boundary:** `build_cache` is supported strictly on
+    `Offline` OCI capsules (`--isolation oci`). `isolation = "microvm"` fails
+    closed across `kata check` (`validate_build_cache`), capsule assembly
+    (`assemble_capsule`), placement/dispatch (never routes `build_cache` capsules
+    to `isolation:microvm` workers), and `FirecrackerStageDriver`
+    (`build_cache_microvm_unsupported` in `drive_capsule`,
+    `drive_capsule_with_build_cache`, and `launch_interactive`).
   - Both flags are mutually exclusive and fail closed under `--isolation microvm`
-    or when R2 configuration/credentials are incomplete.
+    or when R2 configuration/region/credentials are incomplete.
   - On NixOS, configure declaratively via
     `services.kata.node.buildCache.{enable,backend,dir,r2.{endpoint,bucket,region}}`
     in `nix/modules/kata-node.nix` (disabled by default; R2 keys are supplied

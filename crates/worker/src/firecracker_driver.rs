@@ -1002,6 +1002,13 @@ impl CapsuleDriver for FirecrackerStageDriver {
         assign_by: Instant,
         mut cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<OciStageOutput, OciDriveRefusal> {
+        if request.capsule.build_cache().is_some() {
+            return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                "build_cache_microvm_unsupported: Firecracker microVM isolation does not support \
+                 capsule build_cache proxies; omit build_cache or run on an OCI worker (ADR 0007)"
+                    .to_owned(),
+            )));
+        }
         let attempt_root = OwnedAttemptRoot::acquire(&self.attempt_root(attempt_tag))
             .map_err(OciDriveRefusal::AttemptRootUnavailable)?;
         match fs::read_dir(attempt_root.path()).map(|mut e| e.next().is_some()) {
@@ -1302,11 +1309,41 @@ impl CapsuleDriver for FirecrackerStageDriver {
         }
     }
 
+    async fn drive_capsule_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+        _build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
+        if request.capsule.build_cache().is_some() {
+            return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+                "build_cache_microvm_unsupported: Firecracker microVM isolation does not support \
+                 capsule build_cache proxies; omit build_cache or run on an OCI worker (ADR 0007)"
+                    .to_owned(),
+            )));
+        }
+        self.drive_capsule(attempt_tag, request, assign_by, cancel)
+            .await
+    }
+
     async fn launch_interactive(
         &self,
         attempt_tag: &str,
         request: &OciStageRequest<'_>,
     ) -> Result<Box<dyn InteractivePlacement>, InteractiveLaunchRefusal> {
+        if request.capsule.build_cache().is_some() {
+            return Err(InteractiveLaunchRefusal::Placement(
+                OciDriveRefusal::PlanRefused(KataError::Validation(
+                    "build_cache_microvm_unsupported: Firecracker microVM isolation does not \
+                     support capsule build_cache proxies (ADR 0007)"
+                        .to_owned(),
+                )),
+            ));
+        }
         let attempt_root_path = self.attempt_root(attempt_tag);
         let owned_root = OwnedAttemptRoot::acquire(&attempt_root_path).map_err(|err| {
             InteractiveLaunchRefusal::Placement(OciDriveRefusal::AttemptRootUnavailable(err))
@@ -1884,5 +1921,200 @@ mod tests {
         assert!(!id.contains('_'));
         assert!(id.len() <= 64);
         assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    }
+
+    #[tokio::test]
+    async fn firecracker_driver_refuses_build_cache_capsule_fail_closed() {
+        use kata_content_plane::build_cache::LocalBuildCacheStore;
+        use kata_firecracker_protocol::PinnedArtifact;
+        use kata_types::execution_contract::{
+            ArtifactId, ArtifactPrivacy, ArtifactRef, BuildCachePolicy, Capsule, CapsuleBudgets,
+            CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess, GuestMapping, GuestPath,
+            OccurrenceId, PlatformRef, PreparedActionId,
+        };
+        use kata_types::nix_environment::{
+            ClosureEntry, IntegrityPolicy, NarVerification, NixEnvironmentManifest, Provenance,
+            RetentionClass, RetentionIntent, StorePath,
+        };
+        use kata_types::primitives::{ContentHash, ObjectId};
+        use kata_types::sandbox::NetPolicy;
+        use kata_types::tree_artifact::TreeManifest;
+
+        use crate::materialize::{BlobSource, StorePathKind, StorePathProbe, TreeResolver};
+
+        struct PanicProbe;
+        impl StorePathProbe for PanicProbe {
+            fn inspect(&self, path: &StorePath) -> KataResult<Option<StorePathKind>> {
+                panic!("build_cache must be refused before probing closure {path:?}");
+            }
+        }
+        struct PanicTrees;
+        impl TreeResolver for PanicTrees {
+            fn tree_manifest(&self, artifact: ArtifactId) -> KataResult<TreeManifest> {
+                panic!("build_cache must be refused before resolving {artifact:?}");
+            }
+            fn tree_reference(&self, artifact: ArtifactId) -> KataResult<ArtifactRef> {
+                panic!("build_cache must be refused before referencing {artifact:?}");
+            }
+        }
+        struct PanicBlobs;
+        impl BlobSource for PanicBlobs {
+            fn read_verified(&self, obj: ObjectId, _: u64, _: u64) -> KataResult<Vec<u8>> {
+                panic!("build_cache must be refused before reading {obj:?}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker_state = dir.path().join("worker-state");
+        let basis = FirecrackerMeasuredBasis {
+            firecracker: PinnedArtifact {
+                store_path: "/nonexistent/firecracker".into(),
+                sha256: "1".repeat(64),
+            },
+            mkfs_erofs: PinnedArtifact {
+                store_path: "/nonexistent/mkfs.erofs".into(),
+                sha256: "2".repeat(64),
+            },
+            kernel: PinnedArtifact {
+                store_path: "/nonexistent/vmlinux".into(),
+                sha256: "3".repeat(64),
+            },
+            guest_init_sha256: "4".repeat(64),
+            boot_args_sha256: "5".repeat(64),
+            cpu_template: None,
+            kvm_api_version: 12,
+        };
+        let driver = FirecrackerStageDriver {
+            basis,
+            binaries: FirecrackerBinaries {
+                provider_bin: dir.path().join("nonexistent-provider"),
+                guest_init_bin: dir.path().join("nonexistent-init"),
+                toolhost_bin: Some(dir.path().join("nonexistent-toolhost")),
+            },
+            worker_state: worker_state.clone(),
+            erofs_cache_dir_override: None,
+            boot_args: "console=ttyS0".to_owned(),
+            env_erofs: None,
+            jailer: None,
+            warm_snapshots: None,
+            lease_deadlines: Arc::default(),
+        };
+
+        let store_path = StorePath::new("/nix/store/0000000000000000000000000000000d-fixture")
+            .expect("valid store path");
+        let platform = PlatformRef::new("x86_64-linux", ContentHash::new([11; 32]));
+        let env = NixEnvironmentManifest::new(
+            "fc-build-cache-refusal",
+            platform.clone(),
+            Provenance::StorePaths {
+                nixpkgs_attribute: "nixpkgs#pkgsStatic.busybox".into(),
+            },
+            vec![store_path.clone()],
+            vec![ClosureEntry {
+                store_path: store_path.clone(),
+                nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                nar_size: 1024,
+                references: Vec::new(),
+                ca: None,
+            }],
+            vec![GuestPath::new(format!("{}/bin", store_path.as_str())).unwrap()],
+            IntegrityPolicy {
+                verify: NarVerification::NarHashOnly,
+                sigs_needed: 0,
+                required_signers: Vec::new(),
+                allow_unsigned_content_addressed: true,
+                verify_contents_at_declare: false,
+            },
+            ArtifactPrivacy::Public,
+            RetentionIntent {
+                class: RetentionClass::Cache,
+            },
+            "nix-store --realise",
+        )
+        .expect("valid env");
+
+        let map = |p: &str, b: u8| GuestMapping {
+            artifact: ArtifactId(ContentHash::new([b; 32])),
+            guest_path: GuestPath::new(p.to_owned()).unwrap(),
+            access: GuestAccess::ReadWrite,
+        };
+        let capsule = Capsule::new(
+            OccurrenceId(ContentHash::new([1; 32])),
+            PreparedActionId(ContentHash::new([2; 32])),
+            EnvironmentId(ContentHash::new([3; 32])),
+            platform.id(),
+            vec![map("/work", 20), map("/out", 21), map("/tmp", 22)],
+            CapsuleProcess::Command {
+                argv: vec!["/bin/true".into()],
+            },
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 5_000,
+                output_bytes: 1024 * 1024,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 64,
+                result_bytes: kata_types::execution_contract::CAPSULE_RESULT_BYTES,
+                result_entries: kata_types::execution_contract::CAPSULE_RESULT_ENTRIES,
+                work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            None,
+        )
+        .expect("valid capsule")
+        .with_build_cache(BuildCachePolicy::read_only("rust-deps").unwrap());
+
+        let req = OciStageRequest {
+            capsule: &capsule,
+            environment: &env,
+            network: NetPolicy::Offline,
+            trees: &PanicTrees,
+            source: &PanicBlobs,
+            probe: &PanicProbe,
+            execution_id: ulid::Ulid::new(),
+            intake: None,
+        };
+        let assign_by = Instant::now() + std::time::Duration::from_secs(30);
+
+        // 1. Direct `drive_capsule` must refuse fail-closed BEFORE creating attempt root or spawning.
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let err1 = driver
+            .drive_capsule("fc-bc-direct", &req, assign_by, rx1)
+            .await
+            .err()
+            .expect("FirecrackerStageDriver::drive_capsule must refuse build_cache");
+        match &err1 {
+            OciDriveRefusal::PlanRefused(KataError::Validation(msg)) => {
+                assert!(
+                    msg.contains("build_cache_microvm_unsupported"),
+                    "expected build_cache_microvm_unsupported, got: {msg}"
+                );
+            }
+            other => panic!("expected PlanRefused(Validation), got: {other:?}"),
+        }
+
+        // 2. `drive_capsule_with_build_cache` (even with a real store attached) must also refuse fail-closed.
+        let store = Arc::new(LocalBuildCacheStore::new(dir.path().join("bc-store")).unwrap());
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let err2 = driver
+            .drive_capsule_with_build_cache("fc-bc-store", &req, assign_by, rx2, Some(store))
+            .await
+            .err()
+            .expect(
+                "FirecrackerStageDriver::drive_capsule_with_build_cache must refuse build_cache",
+            );
+        match &err2 {
+            OciDriveRefusal::PlanRefused(KataError::Validation(msg)) => {
+                assert!(
+                    msg.contains("build_cache_microvm_unsupported"),
+                    "expected build_cache_microvm_unsupported, got: {msg}"
+                );
+            }
+            other => panic!("expected PlanRefused(Validation), got: {other:?}"),
+        }
+        assert!(
+            !worker_state.exists(),
+            "no attempt root or worker state should be created on early build_cache refusal"
+        );
     }
 }

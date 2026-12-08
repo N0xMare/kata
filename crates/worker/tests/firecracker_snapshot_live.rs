@@ -783,7 +783,10 @@ fn warm_snapshot_store_lru_eviction_respects_active_in_use_pins() {
     let (rootfs, rootfs_sha, env_img, env_sha) = create_fake_backing_drives(dir.path());
     let store_root = dir.path().join("fc-snapshots");
 
-    // Seed an abandoned staging dir to confirm `open()` sweeps it cleanly.
+    // Seed an abandoned staging dir inside an owner-only 0700 root to confirm
+    // `open()` sweeps it cleanly.
+    fs::create_dir(&store_root).unwrap();
+    fs::set_permissions(&store_root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir_all(store_root.join(".stage-abandoned-999-1")).unwrap();
 
     let store = WarmSnapshotStore::open(

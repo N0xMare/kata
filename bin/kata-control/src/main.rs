@@ -2808,7 +2808,7 @@ fn read_owner_only_secret_file(path: &Path, flag_name: &str) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .with_context(|| format!("{flag_name}: open {}", path.display()))?
     };

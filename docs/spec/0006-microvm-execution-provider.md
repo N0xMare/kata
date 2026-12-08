@@ -252,9 +252,11 @@ mode; `jailer` mode stays on cold boot fail-closed):
     lookup and provider capture/commit so local-closure and prebuilt-EROFS
     lookup keys always match committed manifest keys.
   Moving ANY axis by 1 bit misses the store and never aliases a stale snapshot.
-- **Atomic on-disk store & pinned LRU (`<worker_state>/fc-snapshots/<key_hex>/`):**
-  - Root and entry directories are owner-only (`0700`); captures stage into
-    `.stage-*` (`0700`, swept on restart).
+- **Atomic on-disk store & pinned LRU (`<state_dir>/fc-snapshots/<key_hex>/`, or `<worker_state>/fc-snapshots/<key_hex>/` via `with_default_warm_snapshots`):**
+  - Root and entry directories are owner-only (`0700`); `WarmSnapshotStore::open`
+    fails closed if an existing root path is a symlink, non-directory, wrong UID,
+    or group/world-accessible (`mode & 0o077 != 0`), never silently `chmod`ing a
+    loose directory. Captures stage into `.stage-*` (`0700`, swept on restart).
   - `vmstate.bin` and `mem.bin` are sealed strictly read-only (`0444`, zero
     write bits), then `manifest.json` (`0600`, `#[serde(deny_unknown_fields)]`,
     carrying SHA-256 + byte lengths of both files and full `WarmSnapshotKeyInputs`)
@@ -320,7 +322,10 @@ mode; `jailer` mode stays on cold boot fail-closed):
     `--firecracker-jailer-*`).
   - `--firecracker-snapshot-dir <path>` (`KATA_FIRECRACKER_SNAPSHOT_DIR`):
     optional directory override storing `<key_hex>/` warm snapshots (defaults to
-    `<state_dir>/fc-snapshots`; requires `--firecracker-warm-snapshots`).
+    `<state_dir>/fc-snapshots`; requires `--firecracker-warm-snapshots`; must be
+    a dedicated owner-only `0700` non-symlink directory distinct from
+    `--state-dir`, `--identity-dir`, `--firecracker-cache-dir`,
+    `--main-data-dir`, and `<state_dir>/oci-worker-state`).
   - `--firecracker-snapshot-max-entries <N>`
     (`KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES`): optional bounded-LRU entry cap
     (default `8`, must be `>= 1`; requires `--firecracker-warm-snapshots`).

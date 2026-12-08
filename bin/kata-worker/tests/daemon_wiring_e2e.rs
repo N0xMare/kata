@@ -203,6 +203,25 @@ fn kata_worker_connect_refuses_invalid_gateway_warm_snapshot_and_build_cache_fla
             envs: vec![],
             expected: "R2_ACCESS_KEY_ID",
         },
+        RefusalCase {
+            label: "build-cache-r2 with empty r2-region",
+            args: vec![
+                "--isolation",
+                "oci",
+                "--build-cache-r2",
+                "--r2-endpoint",
+                "https://acct.r2.cloudflarestorage.com",
+                "--r2-bucket",
+                "kata-cache",
+                "--r2-region",
+                "   ",
+            ],
+            envs: vec![
+                ("R2_ACCESS_KEY_ID", "test-ak"),
+                ("R2_SECRET_ACCESS_KEY", "test-sk"),
+            ],
+            expected: "build_cache_r2_incomplete",
+        },
     ];
 
     for case in &cases {
@@ -224,4 +243,180 @@ fn kata_worker_connect_refuses_invalid_gateway_warm_snapshot_and_build_cache_fla
             case.expected
         );
     }
+}
+
+#[test]
+fn kata_worker_connect_refuses_snapshot_dir_collisions_symlinks_and_loose_perms_fail_closed() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("node-state");
+    let identity_dir = tmp.path().join("node-identity");
+    let fc_cache_dir = tmp.path().join("fc-cache");
+    let main_data_dir = tmp.path().join("main-data");
+    let oci_worker_state = state_dir.join("oci-worker-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&fc_cache_dir).unwrap();
+    std::fs::create_dir_all(&main_data_dir).unwrap();
+
+    // 1. Collisions with --state-dir, --identity-dir, --firecracker-cache-dir,
+    //    --main-data-dir, and <state_dir>/oci-worker-state (including lexical `..` alias).
+    let state_dotdot = state_dir.join("sub/..");
+    let collision_cases: [(&str, Vec<String>); 6] = [
+        (
+            "collides with --state-dir",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                state_dir.to_string_lossy().into_owned(),
+            ],
+        ),
+        (
+            "collides with --state-dir via sub/..",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                state_dotdot.to_string_lossy().into_owned(),
+            ],
+        ),
+        (
+            "collides with --identity-dir",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--identity-dir".into(),
+                identity_dir.to_string_lossy().into_owned(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                identity_dir.to_string_lossy().into_owned(),
+            ],
+        ),
+        (
+            "collides with --firecracker-cache-dir",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--firecracker-cache-dir".into(),
+                fc_cache_dir.to_string_lossy().into_owned(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                fc_cache_dir.to_string_lossy().into_owned(),
+            ],
+        ),
+        (
+            "collides with --main-data-dir",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--main-data-dir".into(),
+                main_data_dir.to_string_lossy().into_owned(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                main_data_dir.to_string_lossy().into_owned(),
+            ],
+        ),
+        (
+            "collides with <state_dir>/oci-worker-state",
+            vec![
+                "--isolation".into(),
+                "microvm".into(),
+                "--firecracker-warm-snapshots".into(),
+                "--firecracker-snapshot-dir".into(),
+                oci_worker_state.to_string_lossy().into_owned(),
+            ],
+        ),
+    ];
+
+    for (label, args) in &collision_cases {
+        let mut cmd = Command::new(worker_bin());
+        cmd.args([
+            "connect",
+            "--control-url",
+            "ws://127.0.0.1:9",
+            "--control-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]);
+        if !args.iter().any(|a| a == "--main-data-dir") {
+            cmd.args(["--content-plane-url", "http://127.0.0.1:9"]);
+        }
+        cmd.args(args)
+            .env_remove("KATA_FIRECRACKER_WARM_SNAPSHOTS")
+            .env_remove("KATA_FIRECRACKER_SNAPSHOT_DIR")
+            .env_remove("KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES")
+            .env(kata_types::KATA_NO_DOTENV, "1");
+        let out = cmd.output().expect("spawn kata-worker connect");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{label}: expected fail-closed exit\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("firecracker_warm_snapshots_dir_collision"),
+            "{label}: expected firecracker_warm_snapshots_dir_collision in stderr, got:\n{stderr}"
+        );
+    }
+
+    // 2. Symlinked --firecracker-snapshot-dir must be refused before connecting, leaving target untouched.
+    let target = tmp.path().join("symlink-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = tmp.path().join("snap-link");
+    symlink(&target, &link).unwrap();
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "microvm",
+            "--firecracker-warm-snapshots",
+            "--firecracker-snapshot-dir",
+            link.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with symlink snapshot dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "symlink snapshot dir must fail");
+    assert!(
+        stderr.contains("symlink") || stderr.contains("not a real directory"),
+        "expected symlink refusal, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "target dir permissions must remain untouched"
+    );
+
+    // 3. Loose existing 0755 --firecracker-snapshot-dir must be refused without chmodding it.
+    let loose = tmp.path().join("loose-snaps");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "microvm",
+            "--firecracker-warm-snapshots",
+            "--firecracker-snapshot-dir",
+            loose.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with loose snapshot dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "loose 0755 snapshot dir must fail");
+    assert!(
+        stderr.contains("0700") || stderr.contains("owner-only"),
+        "expected 0700 owner-only refusal, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "loose dir permissions must remain untouched (0755)"
+    );
 }
