@@ -1,0 +1,20 @@
+{
+  "name": "@kata/sdk",
+  "version": "0.0.2",
+  "description": "Zero-dependency schema-generated TypeScript SDK for the kata REST and SSE API.",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/live.test.mjs",
+    "typecheck": "tsc --noEmit"
+  }
+}

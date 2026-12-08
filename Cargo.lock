@@ -3655,6 +3655,7 @@ dependencies = [
  "kata-workflow",
  "reqwest",
  "rustls",
+ "schemars",
  "serde",
  "serde_json",
  "smol_str",

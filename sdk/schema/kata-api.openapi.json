@@ -1,0 +1,4261 @@
+{
+  "components": {
+    "schemas": {
+      "ApiErrorBody": {
+        "description": "Error body emitted by REST endpoints on 4xx/5xx responses.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": "string"
+          },
+          "head": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unknown": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "valid_values": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "ApiErrorBody",
+        "type": "object"
+      },
+      "ApproveExecutionRequest": {
+        "description": "Request body for `POST /api/v1/executions/{id}/approve`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id"
+        ],
+        "title": "ApproveExecutionRequest",
+        "type": "object"
+      },
+      "ApproveExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/approve`.",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ApproveExecutionResponse",
+        "type": "object"
+      },
+      "AssignmentStatus": {
+        "description": "Tagged assignment lifecycle status carried inside SSE `LedgerEvent` frames.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "pending"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "awaiting_approval"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "worker_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "child_execution_id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "awaiting_child_completion"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "child_execution_id",
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "dispatched"
+                ],
+                "type": "string"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "worker_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "running"
+                ],
+                "type": "string"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "worker_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "completed"
+                ],
+                "type": "string"
+              },
+              "worker_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "worker_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "cancelled"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "worker_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "orphaned"
+                ],
+                "type": "string"
+              },
+              "prev_worker": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "stalled"
+                ],
+                "type": "string"
+              },
+              "last_heartbeat_at_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "stalled_for_secs": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "worker_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "last_heartbeat_at_ms",
+              "stalled_for_secs",
+              "worker_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "AssignmentStatus"
+      },
+      "CancelExecutionRequest": {
+        "description": "Optional request body for `POST /api/v1/executions/{id}/cancel`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "CancelExecutionRequest",
+        "type": "object"
+      },
+      "CancelExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/cancel`.",
+        "properties": {
+          "assignments_asked_to_stop": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "child_executions_cancelled": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "main_side_settled": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignments_asked_to_stop",
+          "child_executions_cancelled",
+          "main_side_settled",
+          "status"
+        ],
+        "title": "CancelExecutionResponse",
+        "type": "object"
+      },
+      "CapsuleNetworkPosture": {
+        "description": "Capsule network posture (`offline` or `egress` with exact allowlist).",
+        "oneOf": [
+          {
+            "properties": {
+              "posture": {
+                "enum": [
+                  "offline"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "posture"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "allowlist": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "posture": {
+                "enum": [
+                  "egress"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "allowlist",
+              "posture"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "CapsuleNetworkPosture"
+      },
+      "CheckDiagnostic": {
+        "description": "One structured diagnostic emitted by `Operation::Check` (Starlark parse/eval failure or static verifier finding).",
+        "properties": {
+          "code": {
+            "description": "Stable diagnostic code when available (e.g. `V001`, `parse`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hint": {
+            "description": "Suggested remediation, if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "description": "1-based source line number when available.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "Concise actionable diagnostic message.",
+            "type": "string"
+          },
+          "severity": {
+            "description": "Severity label (`error` / `warning` / `info`).",
+            "type": "string"
+          },
+          "stage": {
+            "description": "Stage name the diagnostic pertains to, if stage-scoped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message",
+          "severity"
+        ],
+        "title": "CheckDiagnostic",
+        "type": "object"
+      },
+      "CheckOpEnvelope": {
+        "description": "Operation envelope returned by `POST /api/v1/ops/check`.",
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CheckResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "op": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "op",
+          "schema_version"
+        ],
+        "title": "CheckOpEnvelope",
+        "type": "object"
+      },
+      "CheckRequest": {
+        "description": "`Operation::Check` — compile + check a workflow into the checked IR.",
+        "properties": {
+          "all": {
+            "default": false,
+            "description": "Check every effective workflow in the layered library. Served on the caller's machine (the CLI, `kata mcp`); the REST face refuses it `usage`.",
+            "type": "boolean"
+          },
+          "deny_warnings": {
+            "default": false,
+            "description": "Treat verifier warnings as a failure.",
+            "type": "boolean"
+          },
+          "source_bundle": {
+            "description": "Canonical self-verifying `SourceBundle` JSON payload compiled inside the server's confined evaluation child (zero server-side filesystem reads)."
+          },
+          "workflow": {
+            "description": "Workflow library name or path to a `.star` workflow. Resolved on the caller's workstation (CLI, `kata mcp`); `kata mcp` packs a named library entry into `source_bundle` before calling `POST /api/v1/ops/check`. `None` with `all == true` checks every effective local library workflow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "CheckRequest",
+        "type": "object"
+      },
+      "CheckResponse": {
+        "description": "Response for `Operation::Check`.",
+        "properties": {
+          "capsule_networks": {
+            "description": "What each capsule-running stage's network will be on this node: one row per capsule a stage can run — a shell stage's one, an agent stage's primary then every fallback panel member, each naming its `agent`. Empty when the check ran with no node installed (see [`Self::deferred_node_facts`]), and for `all = true`.",
+            "items": {
+              "$ref": "#/components/schemas/StageCapsuleNetwork"
+            },
+            "type": "array"
+          },
+          "deferred_node_facts": {
+            "default": [],
+            "description": "The node-dependent fact classes this check DEFERRED — exactly the classes it did not judge: `agents` (`[agents]` declarations, credential pairings), `ceilings` (`[node] *_ceiling`) and `egress` (`[node] egress_allow`) when the process installed no node (`kata check` on a host with no booted node), `environment` (the bound environment's `PATH` programs) when it bound none — all judged at admission instead. Empty on a booted node.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diagnostics": {
+            "description": "Structured error/warning diagnostics for single-turn debugging.",
+            "items": {
+              "$ref": "#/components/schemas/CheckDiagnostic"
+            },
+            "type": "array"
+          },
+          "error_count": {
+            "description": "Verifier error-diagnostic count.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "info_count": {
+            "description": "Verifier info-diagnostic count.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Workflow name.",
+            "type": "string"
+          },
+          "passed": {
+            "description": "Whether the checked program passed the verifier (respecting `deny_warnings`).",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Verifier status label (`pass` / `warn` / `error`).",
+            "type": "string"
+          },
+          "warning_count": {
+            "description": "Verifier warning-diagnostic count.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error_count",
+          "info_count",
+          "name",
+          "passed",
+          "status",
+          "warning_count"
+        ],
+        "title": "CheckResponse",
+        "type": "object"
+      },
+      "CockpitTimelineEvent": {
+        "description": "One chronological entry in `GET /api/v1/executions/{id}/timeline`.",
+        "properties": {
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "model": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stage": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_call_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at_ms",
+          "kind"
+        ],
+        "title": "CockpitTimelineEvent",
+        "type": "object"
+      },
+      "ContainmentConfig": {
+        "description": "Containment policy section of `GET /api/v1/deployment/facts`.",
+        "properties": {
+          "require_contained_model_stages": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "require_contained_model_stages"
+        ],
+        "title": "ContainmentConfig",
+        "type": "object"
+      },
+      "CreateExecutionRequest": {
+        "description": "Request body for `POST /api/v1/executions`.",
+        "properties": {
+          "external_inputs": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalInputAppendRequest"
+            },
+            "type": "array"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "source_bundle": {
+            "$ref": "#/components/schemas/SourceBundle"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source_bundle"
+        ],
+        "title": "CreateExecutionRequest",
+        "type": "object"
+      },
+      "CreateExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions` (`202 Accepted`).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "CreateExecutionResponse",
+        "type": "object"
+      },
+      "DeploymentFactsDocument": {
+        "description": "Self-verifying deployment facts snapshot served by `GET /api/v1/deployment/facts`.",
+        "properties": {
+          "agents": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "budget_ceilings": {
+            "$ref": "#/components/schemas/NodeBudgetCeilings"
+          },
+          "containment": {
+            "$ref": "#/components/schemas/ContainmentConfig"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "egress_allow": {
+            "items": {
+              "$ref": "#/components/schemas/EgressAuthority"
+            },
+            "type": "array"
+          },
+          "environment_programs": {
+            "default": null,
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "profile_ceilings": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProfileResourceCeiling"
+            },
+            "type": "object"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agents",
+          "budget_ceilings",
+          "containment",
+          "digest",
+          "egress_allow",
+          "schema_version"
+        ],
+        "title": "DeploymentFactsDocument",
+        "type": "object"
+      },
+      "EgressAuthority": {
+        "description": "Exact `host:port` egress authority in `GET /api/v1/deployment/facts`.",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "port"
+        ],
+        "title": "EgressAuthority",
+        "type": "object"
+      },
+      "EscrowScopeSnapshot": {
+        "description": "One durable row from `gateway_budget_scopes`, projected for operators.",
+        "properties": {
+          "ceiling_microdollars": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frozen_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_microdollars": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reserved_microdollars": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "scope_id": {
+            "type": "string"
+          },
+          "settled_microdollars": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "token_ceiling": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tokens_remaining": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tokens_reserved": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "tokens_settled": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scope_id"
+        ],
+        "title": "EscrowScopeSnapshot",
+        "type": "object"
+      },
+      "EscrowSliceSnapshot": {
+        "description": "One durable row from `gateway_slices`, projected for operators.",
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "grant_cost_microdollars": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "grant_tokens": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "has_unknown_usage": {
+            "default": false,
+            "type": "boolean"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "refill_count": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "slice_id": {
+            "type": "string"
+          },
+          "spent_cost_microdollars": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "spent_tokens": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "stage_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "protocol",
+          "slice_id",
+          "stage_id",
+          "status"
+        ],
+        "title": "EscrowSliceSnapshot",
+        "type": "object"
+      },
+      "ExecutionDiffResponse": {
+        "description": "Response body of `GET /api/v1/executions/{id}/diff`.",
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "base_commit": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diff": {
+            "default": "",
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "head_commit": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parked_ref": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_bytes": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available",
+          "execution_id"
+        ],
+        "title": "ExecutionDiffResponse",
+        "type": "object"
+      },
+      "ExecutionEscrowSummary": {
+        "description": "Real-time execution-scoped budget & gateway slice escrow telemetry.",
+        "properties": {
+          "active_slices": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "burn_rate_microdollars_per_min": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "ceiling_microdollars": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "frozen": {
+            "default": false,
+            "type": "boolean"
+          },
+          "frozen_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_microdollars": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reserved_microdollars": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "scopes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EscrowScopeSnapshot"
+            },
+            "type": "array"
+          },
+          "settled_microdollars": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "slices": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EscrowSliceSnapshot"
+            },
+            "type": "array"
+          },
+          "token_ceiling": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tokens_remaining": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tokens_reserved": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "tokens_settled": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "elapsed_ms",
+          "execution_id"
+        ],
+        "title": "ExecutionEscrowSummary",
+        "type": "object"
+      },
+      "ExecutionGraph": {
+        "description": "Response body of `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/GraphEdge"
+            },
+            "type": "array"
+          },
+          "elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "error": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "escrow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionEscrowSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "finished_at_ms": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "is_cyclic": {
+            "type": "boolean"
+          },
+          "loops": {
+            "items": {
+              "$ref": "#/components/schemas/GraphLoop"
+            },
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            },
+            "type": "array"
+          },
+          "pause_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "pending_approvals": {
+            "items": {
+              "$ref": "#/components/schemas/GraphPendingApproval"
+            },
+            "type": "array"
+          },
+          "running_cost_micro_usd": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "started_at_ms": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stats": {
+            "$ref": "#/components/schemas/GraphStats"
+          },
+          "status": {
+            "type": "string"
+          },
+          "submitted_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "workflow_name": {
+            "type": "string"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphWorkspaceActions"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "edges",
+          "elapsed_ms",
+          "execution_id",
+          "is_cyclic",
+          "loops",
+          "nodes",
+          "paused",
+          "pending_approvals",
+          "running_cost_micro_usd",
+          "stats",
+          "status",
+          "submitted_at_ms",
+          "workflow_name"
+        ],
+        "title": "ExecutionGraph",
+        "type": "object"
+      },
+      "ExecutionProgramIdentity": {
+        "description": "Checked execution-program identity attached to `ExecutionRecord`.",
+        "properties": {
+          "program_hash": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "workflow_class": {
+            "$ref": "#/components/schemas/WorkflowClassIdentity"
+          }
+        },
+        "required": [
+          "program_hash",
+          "schema_version",
+          "workflow_class"
+        ],
+        "title": "ExecutionProgramIdentity",
+        "type": "object"
+      },
+      "ExecutionRecord": {
+        "description": "Execution lifecycle record returned by `GET /api/v1/executions` and `GET /api/v1/executions/{id}`.",
+        "properties": {
+          "agent_invocation_graph": true,
+          "capsule_networks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ExecutionStageCapsuleNetwork"
+            },
+            "type": "array"
+          },
+          "child_cost_micro_usd": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": true,
+          "execution_program": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionProgramIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finished_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "metering": true,
+          "outputs": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "pause_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "routing": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RoutingDecision"
+            },
+            "type": "array"
+          },
+          "running_cost_micro_usd": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "started_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExecutionStatus"
+          },
+          "submitted_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "target": true,
+          "warnings": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "worker_id": {
+            "type": "string"
+          },
+          "workflow_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "submitted_at_ms",
+          "worker_id",
+          "workflow_name"
+        ],
+        "title": "ExecutionRecord",
+        "type": "object"
+      },
+      "ExecutionStageCapsuleNetwork": {
+        "description": "Declared capsule network row attached to `ExecutionRecord.capsule_networks`.",
+        "properties": {
+          "capsule_id": {
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/CapsuleNetworkPosture"
+          },
+          "stage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "capsule_id",
+          "network",
+          "stage"
+        ],
+        "title": "ExecutionStageCapsuleNetwork",
+        "type": "object"
+      },
+      "ExecutionStatus": {
+        "description": "Aggregate execution lifecycle status on `ExecutionRecord`.",
+        "enum": [
+          "pending",
+          "running",
+          "paused",
+          "completed",
+          "failed",
+          "cancelled"
+        ],
+        "title": "ExecutionStatus",
+        "type": "string"
+      },
+      "ExecutionTimelineResponse": {
+        "description": "Response body of `GET /api/v1/executions/{id}/timeline`.",
+        "properties": {
+          "elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "escrow": {
+            "$ref": "#/components/schemas/ExecutionEscrowSummary"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/CockpitTimelineEvent"
+            },
+            "type": "array"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "stage_logs": {
+            "items": {
+              "$ref": "#/components/schemas/StageLogTail"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          },
+          "workflow_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "elapsed_ms",
+          "escrow",
+          "events",
+          "execution_id",
+          "stage_logs",
+          "status",
+          "workflow_name"
+        ],
+        "title": "ExecutionTimelineResponse",
+        "type": "object"
+      },
+      "ExecutionWorkspaceIdentity": {
+        "additionalProperties": false,
+        "description": "Workspace identity provenance attached to `ParkedExecution`.",
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backend": {
+            "type": "string"
+          },
+          "base_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "invocation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "stage_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "backend",
+          "execution_id",
+          "schema_version"
+        ],
+        "title": "ExecutionWorkspaceIdentity",
+        "type": "object"
+      },
+      "ExternalInputAppendRequest": {
+        "description": "Side-channel external input row accepted on submission or `POST /api/v1/executions/{id}/external-inputs`.",
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "input_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": true,
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_stage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "text"
+        ],
+        "title": "ExternalInputAppendRequest",
+        "type": "object"
+      },
+      "GraphEdge": {
+        "description": "One directed edge in `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "from": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          },
+          "traversed_count": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active",
+          "from",
+          "kind",
+          "to",
+          "traversed_count"
+        ],
+        "title": "GraphEdge",
+        "type": "object"
+      },
+      "GraphLoop": {
+        "description": "One review-loop summary in `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "current_iteration": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_iterations": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "reviewer_stage": {
+            "type": "string"
+          },
+          "worker_stage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "current_iteration",
+          "id",
+          "max_iterations",
+          "reviewer_stage",
+          "worker_stage"
+        ],
+        "title": "GraphLoop",
+        "type": "object"
+      },
+      "GraphNode": {
+        "description": "One node in `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "approval_required": {
+            "default": false,
+            "type": "boolean"
+          },
+          "attempt_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "in_loop": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "iterations": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "live_preview": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sandbox": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "worker_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent",
+          "id",
+          "iterations",
+          "kind",
+          "state"
+        ],
+        "title": "GraphNode",
+        "type": "object"
+      },
+      "GraphPendingApproval": {
+        "description": "Pending approval summary attached to `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "stage_name"
+        ],
+        "title": "GraphPendingApproval",
+        "type": "object"
+      },
+      "GraphStats": {
+        "description": "Cluster + execution stage counts embedded in `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "active_assignments": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "active_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "completed_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "failed_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "slots_total": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "workers_alive": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_assignments",
+          "active_stages",
+          "completed_stages",
+          "failed_stages",
+          "slots_total",
+          "total_stages",
+          "workers_alive"
+        ],
+        "title": "GraphStats",
+        "type": "object"
+      },
+      "GraphWorkspaceActions": {
+        "description": "Compact workspace action availability embedded in `GET /api/v1/executions/{id}/graph`.",
+        "properties": {
+          "can_park": {
+            "type": "boolean"
+          },
+          "can_promote": {
+            "type": "boolean"
+          },
+          "has_candidate": {
+            "type": "boolean"
+          },
+          "parked": {
+            "type": "boolean"
+          },
+          "parked_ref": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parking_blockers": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parking_status": {
+            "type": "string"
+          },
+          "promotion_blockers": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "promotion_status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "can_park",
+          "can_promote",
+          "has_candidate",
+          "parked",
+          "parking_status",
+          "promotion_status"
+        ],
+        "title": "GraphWorkspaceActions",
+        "type": "object"
+      },
+      "HealthSnapshot": {
+        "description": "Response body of `GET /api/v1/health`.",
+        "properties": {
+          "last_updated_millis": {
+            "description": "Unix millis of the last subsystem health report (`0` if none reported).",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "subsystems": {
+            "description": "Per-subsystem health pairs sorted by subsystem identifier.",
+            "items": {
+              "items": [
+                {
+                  "$ref": "#/components/schemas/SubsystemId"
+                },
+                {
+                  "$ref": "#/components/schemas/SubsystemHealth"
+                }
+              ],
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "last_updated_millis",
+          "subsystems"
+        ],
+        "title": "HealthSnapshot",
+        "type": "object"
+      },
+      "LedgerEvent": {
+        "description": "Payload of `event: ledger` SSE frames from `GET /api/v1/events`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "new_status": {
+            "$ref": "#/components/schemas/AssignmentStatus"
+          },
+          "output": true,
+          "stage_name": {
+            "type": "string"
+          },
+          "terminal_charge": true
+        },
+        "required": [
+          "assignment_id",
+          "execution_id",
+          "new_status",
+          "stage_name"
+        ],
+        "title": "LedgerEvent",
+        "type": "object"
+      },
+      "NodeBudgetCeilings": {
+        "description": "Node-wide capsule budget ceilings in `GET /api/v1/deployment/facts`.",
+        "properties": {
+          "capsule_memory_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "capsule_process_count": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "work_delta_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "work_delta_entries": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "output_bytes",
+          "work_delta_bytes",
+          "work_delta_entries"
+        ],
+        "title": "NodeBudgetCeilings",
+        "type": "object"
+      },
+      "OpError": {
+        "description": "A typed operation error carried in an [`crate::OpEnvelope`]. Implements `std::error::Error` so a CLI handler can return it through `anyhow`, and the binary's `main` downcasts to recover the [`OpErrorCode`] and its exit code.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/OpErrorCode",
+            "description": "The machine-classified error code driving the exit code."
+          },
+          "message": {
+            "description": "A human-readable message. Never load-bearing for machine dispatch.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether re-attempting the identical operation may succeed (e.g. a transient network failure). `false` for usage/not-found/conflict.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "title": "OpError",
+        "type": "object"
+      },
+      "OpErrorCode": {
+        "description": "A machine-classified operation error code. The `exit_code` mapping is the deterministic CLI exit contract every face shares: the CLI `main` maps a failed [`crate::OpEnvelope`]'s code onto `process::exit`, and the MCP/REST faces surface the same code so an agent driver never has to parse prose.\n\nThe mapping is TOTAL and STABLE — golden-tested. Never renumber an existing code; add a new variant if a new class is needed.",
+        "oneOf": [
+          {
+            "description": "Caller error: bad flags/args, mutually-exclusive options, missing required target. Exit 2.",
+            "enum": [
+              "usage"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The addressed resource (execution id, workflow, parked gate) does not exist. Exit 3.",
+            "enum": [
+              "not_found"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The operation conflicts with current state (already terminal, already promoted, wrong lifecycle phase). Exit 4.",
+            "enum": [
+              "conflict"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The engine attempted the operation and failed internally. Exit 5.",
+            "enum": [
+              "engine"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The CLI/client could not reach the API node (transport/connect error). Exit 6.",
+            "enum": [
+              "network"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Required execution capacity/provider is unavailable. Exit 7.",
+            "enum": [
+              "capacity"
+            ],
+            "type": "string"
+          }
+        ],
+        "title": "OpErrorCode"
+      },
+      "ParkExecutionRequest": {
+        "description": "Optional request body for `POST /api/v1/executions/{id}/park`.",
+        "properties": {
+          "ref_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ParkExecutionRequest",
+        "type": "object"
+      },
+      "ParkedExecution": {
+        "description": "Response body of `POST /api/v1/executions/{id}/park`.",
+        "properties": {
+          "commit_sha": {
+            "type": "string"
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionWorkspaceIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parked_ref": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit_sha",
+          "parked_ref",
+          "status"
+        ],
+        "title": "ParkedExecution",
+        "type": "object"
+      },
+      "PauseExecutionRequest": {
+        "description": "Optional request body for `POST /api/v1/executions/{id}/pause`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "PauseExecutionRequest",
+        "type": "object"
+      },
+      "PauseExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/pause`.",
+        "properties": {
+          "already_paused": {
+            "type": "boolean"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "already_paused",
+          "paused",
+          "status"
+        ],
+        "title": "PauseExecutionResponse",
+        "type": "object"
+      },
+      "PendingApproval": {
+        "description": "One parked assignment awaiting operator sign-off (`GET /api/v1/approvals`).",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "awaiting_since_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "capsule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingCapsuleGate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "expansion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingExpansionGate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "params": {
+            "default": [],
+            "items": true,
+            "type": "array"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "stage_name": {
+            "type": "string"
+          },
+          "target": true,
+          "workspace_effect": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingWorkspaceEffectGate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "assignment_id",
+          "execution_id",
+          "reason",
+          "stage_name"
+        ],
+        "title": "PendingApproval",
+        "type": "object"
+      },
+      "PendingCapsuleGate": {
+        "description": "Capsule detail attached to a pending approval gate.",
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "capsule_id": {
+            "type": "string"
+          },
+          "environment_id": {
+            "type": "string"
+          },
+          "network": {
+            "$ref": "#/components/schemas/CapsuleNetworkPosture"
+          },
+          "produces_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "work_tree_artifact_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "argv",
+          "capsule_id",
+          "environment_id",
+          "network",
+          "work_tree_artifact_id"
+        ],
+        "title": "PendingCapsuleGate",
+        "type": "object"
+      },
+      "PendingExpansionGate": {
+        "description": "Bounded-expansion detail attached to a pending approval gate.",
+        "properties": {
+          "iterations": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "maximum": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "iterations",
+          "maximum",
+          "path",
+          "stage"
+        ],
+        "title": "PendingExpansionGate",
+        "type": "object"
+      },
+      "PendingWorkspaceEffectGate": {
+        "description": "Workspace-effect detail attached to a pending approval gate.",
+        "properties": {
+          "candidate_commit": {
+            "type": "string"
+          },
+          "candidate_tree_id": {
+            "type": "string"
+          },
+          "forge_base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_remote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate_commit",
+          "candidate_tree_id",
+          "op",
+          "target"
+        ],
+        "title": "PendingWorkspaceEffectGate",
+        "type": "object"
+      },
+      "ProfileResourceCeiling": {
+        "description": "Optional per-profile resource ceiling overrides in `GET /api/v1/deployment/facts`.",
+        "properties": {
+          "capsule_memory_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "capsule_process_count": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "work_delta_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "work_delta_entries": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "ProfileResourceCeiling",
+        "type": "object"
+      },
+      "ProgressEvent": {
+        "description": "Payload of `event: progress` SSE frames from `GET /api/v1/events`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "byte_offset": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "dropped": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "preview": {
+            "type": "string"
+          },
+          "stage_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "at_ms",
+          "byte_offset",
+          "execution_id",
+          "preview",
+          "stage_name"
+        ],
+        "title": "ProgressEvent",
+        "type": "object"
+      },
+      "PromoteExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/promote`.",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "PromoteExecutionResponse",
+        "type": "object"
+      },
+      "RejectExecutionRequest": {
+        "description": "Request body for `POST /api/v1/executions/{id}/reject`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "reason"
+        ],
+        "title": "RejectExecutionRequest",
+        "type": "object"
+      },
+      "RejectExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/reject`.",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "RejectExecutionResponse",
+        "type": "object"
+      },
+      "ResumeExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/resume`.",
+        "properties": {
+          "resumed": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resumed",
+          "status"
+        ],
+        "title": "ResumeExecutionResponse",
+        "type": "object"
+      },
+      "RoutingDecision": {
+        "description": "Branch routing decision recorded on `ExecutionRecord.routing`.",
+        "properties": {
+          "condition": {
+            "type": "string"
+          },
+          "not_taken": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "taken": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "condition",
+          "not_taken",
+          "taken"
+        ],
+        "title": "RoutingDecision",
+        "type": "object"
+      },
+      "SourceBundle": {
+        "description": "Canonical self-verifying workflow source bundle accepted by `POST /api/v1/executions` and `POST /api/v1/ops/check`.",
+        "properties": {
+          "digest": {
+            "description": "Canonical BLAKE3 self-verifying digest (`kata.source_bundle.v1\\0`) over all fields.",
+            "type": "string"
+          },
+          "entry": {
+            "description": "Canonical relative POSIX path of the root `.star` workflow inside `files`.",
+            "type": "string"
+          },
+          "expected_program_hash": {
+            "description": "Optional expected compiled `ExecutionProgram::program_hash` (64 hex chars).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_hashes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Per-file BLAKE3 content hashes (`kata.workflow.frontend_source.v1`) matching `files`.",
+            "type": "object"
+          },
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Every Starlark source file needed to compile `entry`, keyed by relative path.",
+            "type": "object"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "subworkflows": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Mapping from `subworkflow(pack = \"<name>\")` pack name to relative file path.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "digest",
+          "entry",
+          "file_hashes",
+          "files",
+          "schema_version"
+        ],
+        "title": "SourceBundle",
+        "type": "object"
+      },
+      "SseEventFrame": {
+        "description": "Typed Server-Sent Event frame emitted by `GET /api/v1/events`.",
+        "oneOf": [
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/LedgerEvent"
+              },
+              "event": {
+                "enum": [
+                  "ledger"
+                ],
+                "type": "string"
+              },
+              "id": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "data",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ProgressEvent"
+              },
+              "event": {
+                "enum": [
+                  "progress"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "boolean"
+              },
+              "event": {
+                "enum": [
+                  "progress_lagged"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ExecutionEscrowSummary"
+              },
+              "event": {
+                "enum": [
+                  "escrow"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "string"
+              },
+              "event": {
+                "enum": [
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "data",
+              "event"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "SseEventFrame"
+      },
+      "StageCapsuleNetwork": {
+        "description": "One stage's capsule network, as the `check` and `observe` operations state it.",
+        "properties": {
+          "agent": {
+            "description": "On a `check` row of an agent stage, the agent label the capsule runs under — the primary or a fallback panel member, each stated on its own row. Absent on a shell stage's row and on every `observe` row (which states each DECLARED capsule's own network, whichever member it ran).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allowlist": {
+            "description": "The exact `host:port` authorities the capsule may reach; empty for `offline`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "posture": {
+            "description": "`offline`, or `egress` (authored `net = \"host\"`).",
+            "type": "string"
+          },
+          "stage": {
+            "description": "The stage.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allowlist",
+          "posture",
+          "stage"
+        ],
+        "title": "StageCapsuleNetwork",
+        "type": "object"
+      },
+      "StageLogTail": {
+        "description": "Bounded stage log tail + session summary for one stage.",
+        "properties": {
+          "attempt_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "byte_offset": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "model_calls": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "model_reported": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "progress_dropped": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "scratch_commits": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "session_events_dropped": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "source": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "stderr_tail": {
+            "type": "string"
+          },
+          "stdout_tail": {
+            "type": "string"
+          },
+          "stop_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_calls": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "source",
+          "stage",
+          "state",
+          "stderr_tail",
+          "stdout_tail",
+          "truncated"
+        ],
+        "title": "StageLogTail",
+        "type": "object"
+      },
+      "SubsystemHealth": {
+        "description": "Operational health of a single subsystem in `GET /api/v1/health`.",
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "healthy"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "state": {
+                "enum": [
+                  "degraded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "since",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "since": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "state": {
+                "enum": [
+                  "unavailable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "since",
+              "state"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "SubsystemHealth"
+      },
+      "SubsystemId": {
+        "description": "Subsystem identifier in `GET /api/v1/health`.",
+        "enum": [
+          "agent",
+          "workflow",
+          "storage",
+          "vcs",
+          "api",
+          "core",
+          "worker_pool"
+        ],
+        "title": "SubsystemId",
+        "type": "string"
+      },
+      "SystemStatus": {
+        "description": "Coarse system identity + uptime snapshot.",
+        "properties": {
+          "attachment_protocol_version": {
+            "default": null,
+            "description": "Installed-main attachment protocol spoken by the live server.",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "binary_version": {
+            "default": null,
+            "description": "Version of the authoritative kata binary, not the client library.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_endpoint": {
+            "default": null,
+            "description": "Control endpoint the main bound and advertised.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "directory_id": {
+            "default": null,
+            "description": "Immutable data-directory identity for an authoritative main.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded_binary_digest": {
+            "default": null,
+            "description": "Digest of the executable bytes loaded by the authoritative process.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded_config_digest": {
+            "default": null,
+            "description": "Digest of the config bytes loaded by the running authoritative main.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded_config_path": {
+            "default": null,
+            "description": "Canonical config path loaded by the running main.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded_service_environment_digest": {
+            "default": null,
+            "description": "Digest of the exact service-environment snapshot loaded at boot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_action": {
+            "default": null,
+            "description": "Operator-legible remediation when the state is not fully ready.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "Stable identifier for this kata node. `\"unknown\"` only appears in direct test fixtures that do not attach runtime identity.",
+            "type": "string"
+          },
+          "process_generation": {
+            "default": null,
+            "description": "Per-boot authority generation for an authoritative main.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "process_mode": {
+            "default": "",
+            "description": "Installed/scratch/unknown authority mode.",
+            "type": "string"
+          },
+          "ready": {
+            "default": false,
+            "description": "True only after the listener and runtime prerequisites are ready.",
+            "type": "boolean"
+          },
+          "recovery_state": {
+            "default": "",
+            "description": "`ready`, `degraded`, `recovering`, or an exact fail-closed state.",
+            "type": "string"
+          },
+          "uptime_seconds": {
+            "description": "Wall-clock seconds since the API started accepting requests.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "uptime_seconds"
+        ],
+        "title": "SystemStatus",
+        "type": "object"
+      },
+      "VersionInfo": {
+        "description": "Wire-format snapshot of the running kata daemon's build provenance.\n\nReturned by `GET /api/v1/version`.",
+        "properties": {
+          "build_time": {
+            "description": "RFC-3339 UTC timestamp of when the binary was compiled.",
+            "type": "string"
+          },
+          "git_dirty": {
+            "description": "Whether the source tree was dirty at build time.",
+            "type": "boolean"
+          },
+          "git_sha": {
+            "description": "Full git commit SHA the daemon was built from.",
+            "type": "string"
+          },
+          "pkg_version": {
+            "description": "Cargo package version of the running daemon.",
+            "type": "string"
+          },
+          "release_digest": {
+            "default": "",
+            "description": "Deterministic BLAKE3 release digest over workspace sources, `Cargo.lock`, and `config/youki-pin.toml` (ADR 0003 §9).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "build_time",
+          "git_dirty",
+          "git_sha",
+          "pkg_version"
+        ],
+        "title": "VersionInfo",
+        "type": "object"
+      },
+      "WorkerSnapshot": {
+        "description": "Read-only snapshot of one registered worker (`GET /api/v1/workers`).",
+        "properties": {
+          "active_assignment_count": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "alive": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "slots": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "transport": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_assignment_count",
+          "alive",
+          "capabilities",
+          "id",
+          "slots",
+          "transport"
+        ],
+        "title": "WorkerSnapshot",
+        "type": "object"
+      },
+      "WorkflowClassIdentity": {
+        "description": "Workflow-class identity embedded inside `ExecutionProgramIdentity`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "schema_version"
+        ],
+        "title": "WorkflowClassIdentity",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "kata-ed25519-token",
+        "description": "Scoped Ed25519-signed API bearer token (Operate / Approve / Admin).",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Authoritative operator REST and SSE schema for kata-control / kata-api.",
+    "title": "kata-api",
+    "version": "0.0.2",
+    "x-kata-schema-version": 1
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/approvals": {
+      "get": {
+        "operationId": "listApprovals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PendingApproval"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Pending approval gates."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "List all parked assignments currently awaiting operator approval."
+      }
+    },
+    "/api/v1/deployment/facts": {
+      "get": {
+        "operationId": "getDeploymentFacts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentFactsDocument"
+                }
+              }
+            },
+            "description": "Deployment facts document."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Deployment facts not wired."
+          }
+        },
+        "summary": "Self-verifying deployment admission facts snapshot."
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "streamEvents",
+        "parameters": [
+          {
+            "description": "Restrict frames to one execution ULID.",
+            "in": "query",
+            "name": "execution_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated AssignmentStatus kind filter.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Resume after durable delivery sequence number.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Merge periodic event: escrow frames for execution_id.",
+            "in": "query",
+            "name": "cockpit",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseEventFrame"
+                }
+              }
+            },
+            "description": "Server-Sent Event stream."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid status filter or execution_id."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "416": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Requested cursor exceeds current delivery head."
+          }
+        },
+        "summary": "Server-Sent Events stream of ledger transitions, live progress, and cockpit escrow snapshots."
+      }
+    },
+    "/api/v1/executions": {
+      "get": {
+        "operationId": "listExecutions",
+        "parameters": [
+          {
+            "description": "Maximum number of executions to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of executions to skip.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Comma-separated lifecycle status tags.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ExecutionRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Execution records."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unknown status filter tag."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "List executions with optional status filter and pagination."
+      },
+      "post": {
+        "operationId": "submitWorkflow",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExecutionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateExecutionResponse"
+                }
+              }
+            },
+            "description": "Execution admitted."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid bundle, params, target, or workflow compile failure."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Executor or eval-child unavailable."
+          }
+        },
+        "summary": "Submit a canonical self-verifying SourceBundle for execution."
+      }
+    },
+    "/api/v1/executions/{id}": {
+      "get": {
+        "operationId": "getExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionRecord"
+                }
+              }
+            },
+            "description": "Execution record."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          }
+        },
+        "summary": "Fetch a single execution record."
+      }
+    },
+    "/api/v1/executions/{id}/approve": {
+      "post": {
+        "operationId": "approveExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveExecutionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApproveExecutionResponse"
+                }
+              }
+            },
+            "description": "Gate approved."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Gate conflict."
+          }
+        },
+        "summary": "Approve a parked human-approval gate (requires Approve scope)."
+      }
+    },
+    "/api/v1/executions/{id}/cancel": {
+      "post": {
+        "operationId": "cancelExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelExecutionRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelExecutionResponse"
+                }
+              }
+            },
+            "description": "Cancellation requested."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "Request cancellation of an in-flight execution."
+      }
+    },
+    "/api/v1/executions/{id}/diff": {
+      "get": {
+        "operationId": "getExecutionDiff",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Repo-relative path filter.",
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum diff bytes returned.",
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionDiffResponse"
+                }
+              }
+            },
+            "description": "Candidate diff response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid path filter, max_bytes, or execution id."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          }
+        },
+        "summary": "Bounded unified candidate workspace diff against execution base commit."
+      }
+    },
+    "/api/v1/executions/{id}/graph": {
+      "get": {
+        "operationId": "getExecutionGraph",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionGraph"
+                }
+              }
+            },
+            "description": "Live execution graph."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Malformed execution id."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          }
+        },
+        "summary": "Live DAG + cyclic loop topology, escrow telemetry, and workspace action readiness."
+      }
+    },
+    "/api/v1/executions/{id}/park": {
+      "post": {
+        "operationId": "parkExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParkExecutionRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParkedExecution"
+                }
+              }
+            },
+            "description": "Candidate parked."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution or workspace not found."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Precondition failed."
+          }
+        },
+        "summary": "Snapshot an isolated candidate commit under refs/heads/parked/... (requires Approve scope)."
+      }
+    },
+    "/api/v1/executions/{id}/pause": {
+      "post": {
+        "operationId": "pauseExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseExecutionRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseExecutionResponse"
+                }
+              }
+            },
+            "description": "Pause latched."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution already terminal."
+          }
+        },
+        "summary": "Durably pause an execution at its next stage boundary."
+      }
+    },
+    "/api/v1/executions/{id}/promote": {
+      "post": {
+        "operationId": "promoteExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteExecutionResponse"
+                }
+              }
+            },
+            "description": "Candidate promoted."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution or workspace not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Target trunk conflict."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Validation precondition failed."
+          }
+        },
+        "summary": "Fast-forward trunk from a validated isolated execution candidate (requires Approve scope)."
+      }
+    },
+    "/api/v1/executions/{id}/reject": {
+      "post": {
+        "operationId": "rejectExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectExecutionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RejectExecutionResponse"
+                }
+              }
+            },
+            "description": "Gate rejected."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Gate conflict."
+          }
+        },
+        "summary": "Reject a parked human-approval gate (requires Approve scope)."
+      }
+    },
+    "/api/v1/executions/{id}/resume": {
+      "post": {
+        "operationId": "resumeExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeExecutionResponse"
+                }
+              }
+            },
+            "description": "Execution resumed."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution already terminal."
+          }
+        },
+        "summary": "Clear a durable pause latch on an execution."
+      }
+    },
+    "/api/v1/executions/{id}/timeline": {
+      "get": {
+        "operationId": "getExecutionTimeline",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter events and logs to one stage.",
+            "in": "query",
+            "name": "stage",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Bounded tail length per stage log.",
+            "in": "query",
+            "name": "max_log_bytes",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum timeline events to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionTimelineResponse"
+                }
+              }
+            },
+            "description": "Execution timeline."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid query bounds or execution id."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          }
+        },
+        "summary": "Structured stage transitions, decoded session evidence, bounded log tails, and escrow metrics."
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthSnapshot"
+                }
+              }
+            },
+            "description": "All subsystems healthy or degraded."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthSnapshot"
+                }
+              }
+            },
+            "description": "One or more subsystems unavailable."
+          }
+        },
+        "security": [],
+        "summary": "Subsystem health snapshot (unauthenticated)."
+      }
+    },
+    "/api/v1/ops/check": {
+      "post": {
+        "operationId": "checkWorkflow",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckOpEnvelope"
+                }
+              }
+            },
+            "description": "Check operation envelope."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "Compile and statically verify a canonical SourceBundle via the confined eval-child."
+      }
+    },
+    "/api/v1/system/status": {
+      "get": {
+        "operationId": "getSystemStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemStatus"
+                }
+              }
+            },
+            "description": "System status snapshot."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "Node identity, readiness, and uptime snapshot."
+      }
+    },
+    "/api/v1/version": {
+      "get": {
+        "operationId": "getVersion",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionInfo"
+                }
+              }
+            },
+            "description": "Daemon build provenance."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Version info not wired."
+          }
+        },
+        "summary": "Running daemon build provenance and release digest."
+      }
+    },
+    "/api/v1/workers": {
+      "get": {
+        "operationId": "listWorkers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkerSnapshot"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Worker inventory."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          }
+        },
+        "summary": "List registered worker nodes and live slot utilization."
+      }
+    }
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ]
+}

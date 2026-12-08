@@ -7,10 +7,11 @@
 //! backwards-compatible because `serde` ignores unknown fields by
 //! default.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Coarse system identity + uptime snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SystemStatus {
     /// Stable identifier for this kata node. `"unknown"` only appears in
     /// direct test fixtures that do not attach runtime identity.

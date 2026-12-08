@@ -86,6 +86,7 @@ pub mod client;
 pub mod error;
 pub mod events;
 pub mod execution;
+pub mod openapi;
 pub mod operator_projection;
 pub mod types;
 

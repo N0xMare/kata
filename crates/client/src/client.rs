@@ -18,6 +18,7 @@ use kata_op_contract::responses::{
 };
 use kata_op_contract::{OpEnvelope, Operation};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -154,7 +155,7 @@ struct CancelBody<'a> {
 /// comment at the emitting site; `main_side_settled` counts the parked main-resolved waits
 /// and never-dispatched approval gates the cancel settled `cancelled` itself. The server sends all three counts on every
 /// success, so a body missing one is refused at decode rather than read as zero.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 pub struct CancelOutcome {
     /// Live worker attempts whose worker was ASKED to stop.
     pub assignments_asked_to_stop: usize,
@@ -165,7 +166,7 @@ pub struct CancelOutcome {
 }
 
 /// Server response shape for `POST /api/v1/executions/{id}/pause`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 pub struct PauseOutcome {
     /// Whether the execution holds a durable pause latch.
     pub paused: bool,
@@ -174,7 +175,7 @@ pub struct PauseOutcome {
 }
 
 /// Server response shape for `POST /api/v1/executions/{id}/resume`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 pub struct ResumeOutcome {
     /// Whether an active pause latch was cleared (`false` if already running).
     pub resumed: bool,
@@ -185,7 +186,7 @@ pub struct ResumeOutcome {
 /// [`crate::types::ExecutionRecord`] (just the fields the CLI shows
 /// inline) so scripts can `jq -r .id`, `jq -r .status` without
 /// scrolling past the full record envelope.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 pub struct CurrentExecution {
     /// Execution id (Ulid as string).
     pub id: String,
@@ -200,7 +201,7 @@ pub struct CurrentExecution {
 /// Wire-format snapshot of the running kata daemon's build provenance.
 ///
 /// Returned by `GET /api/v1/version`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 pub struct VersionInfo {
     /// Full git commit SHA the daemon was built from.
     pub git_sha: String,

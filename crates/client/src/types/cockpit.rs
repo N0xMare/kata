@@ -2,10 +2,11 @@
 //! `/api/v1/executions/{id}/timeline`, `/api/v1/executions/{id}/diff`, and
 //! `event: escrow` SSE frames.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Real-time execution-scoped budget & gateway slice escrow telemetry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionEscrowSummary {
     pub execution_id: String,
     pub elapsed_ms: u64,
@@ -40,7 +41,7 @@ pub struct ExecutionEscrowSummary {
 }
 
 /// One durable row from `gateway_budget_scopes`, projected for operators.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EscrowScopeSnapshot {
     pub scope_id: String,
     #[serde(default)]
@@ -64,7 +65,7 @@ pub struct EscrowScopeSnapshot {
 }
 
 /// One durable row from `gateway_slices`, projected for operators.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EscrowSliceSnapshot {
     pub slice_id: String,
     pub attempt_id: String,
@@ -86,7 +87,7 @@ pub struct EscrowSliceSnapshot {
 }
 
 /// One chronological entry in `GET /api/v1/executions/{id}/timeline`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CockpitTimelineEvent {
     #[serde(default)]
     pub seq: Option<i64>,
@@ -109,7 +110,7 @@ pub struct CockpitTimelineEvent {
 }
 
 /// Bounded stage log tail + session summary for one stage.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StageLogTail {
     pub stage: String,
     #[serde(default)]
@@ -138,7 +139,7 @@ pub struct StageLogTail {
 }
 
 /// Response body of `GET /api/v1/executions/{id}/timeline`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionTimelineResponse {
     pub execution_id: String,
     pub workflow_name: String,
@@ -150,7 +151,7 @@ pub struct ExecutionTimelineResponse {
 }
 
 /// Response body of `GET /api/v1/executions/{id}/diff`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionDiffResponse {
     pub execution_id: String,
     pub available: bool,
@@ -173,7 +174,7 @@ pub struct ExecutionDiffResponse {
 }
 
 /// Compact workspace action availability embedded in `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GraphWorkspaceActions {
     pub has_candidate: bool,
@@ -191,7 +192,7 @@ pub struct GraphWorkspaceActions {
 }
 
 /// One node in `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphNode {
     pub id: String,
     pub kind: String,
@@ -215,7 +216,7 @@ pub struct GraphNode {
 }
 
 /// One directed edge in `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphEdge {
     pub from: String,
     pub to: String,
@@ -227,7 +228,7 @@ pub struct GraphEdge {
 }
 
 /// One review-loop summary in `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphLoop {
     pub id: String,
     pub worker_stage: String,
@@ -238,7 +239,7 @@ pub struct GraphLoop {
 }
 
 /// Pending approval summary attached to `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphPendingApproval {
     pub assignment_id: String,
     pub stage_name: String,
@@ -247,7 +248,7 @@ pub struct GraphPendingApproval {
 }
 
 /// Cluster + execution stage counts embedded in `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GraphStats {
     pub total_stages: usize,
     pub active_stages: usize,
@@ -259,7 +260,7 @@ pub struct GraphStats {
 }
 
 /// Response body of `GET /api/v1/executions/{id}/graph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecutionGraph {
     pub execution_id: String,
     pub workflow_name: String,
