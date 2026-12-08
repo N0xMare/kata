@@ -108,6 +108,11 @@ struct SseParams {
     /// Resume from this durable-log sequence (exclusive). The
     /// `Last-Event-ID` header takes precedence when both are present.
     since: Option<u64>,
+    /// When `true` alongside `execution_id`, merge live `event: escrow`
+    /// snapshots carrying real-time scope escrow and burn-rate metrics into the
+    /// SSE stream. Omitted / `false` keeps the default wire stream untouched.
+    #[serde(default)]
+    cockpit: bool,
 }
 
 /// 400 body returned when an unknown status kind is requested.
@@ -195,6 +200,22 @@ async fn stream_events(
         .or(params.since);
 
     let execution_id_filter = params.execution_id;
+    let cockpit_exec_id = if params.cockpit {
+        match execution_id_filter.as_deref() {
+            Some(raw) => match ulid::Ulid::from_string(raw) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return super::err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid execution_id {raw:?} for cockpit stream"),
+                    );
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // Obtain a reliable ledger stream so broadcast Lagged errors never
     // close the connection — the relay task transparently re-syncs from
@@ -225,13 +246,18 @@ async fn stream_events(
                         .into_response();
                 }
             };
-            Some((ledger_stream, head, exec.subscribe_progress()))
+            Some((
+                ledger_stream,
+                head,
+                exec.subscribe_progress(),
+                std::sync::Arc::clone(exec),
+            ))
         }
     };
 
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
         match reliable_stream {
-            Some((rx, head, prx)) => {
+            Some((rx, head, prx, exec_handle)) => {
                 // Reject since values that exceed the current delivery head.
                 if let Some(s) = since
                     && s > head
@@ -307,7 +333,33 @@ async fn stream_events(
                         }
                     }
                 });
-                Box::pin(stream::select(ledger_stream, progress_stream))
+                let base = stream::select(ledger_stream, progress_stream);
+                if let Some(target_exec_id) = cockpit_exec_id {
+                    let escrow_stream = stream::unfold(
+                        (exec_handle, target_exec_id, false, false),
+                        |(exec, exec_id, sent_initial, done)| async move {
+                            if done {
+                                return None;
+                            }
+                            if sent_initial {
+                                tokio::time::sleep(SSE_ESCROW_SNAPSHOT_INTERVAL).await;
+                            }
+                            match super::cockpit::execution_escrow_snapshot(&exec, exec_id) {
+                                Ok(Some((summary, terminal))) => {
+                                    let frame = serde_json::to_string(&summary).ok().map(|json| {
+                                        Ok(Event::default().event("escrow").data(json))
+                                    });
+                                    Some((frame, (exec, exec_id, true, terminal)))
+                                }
+                                Ok(None) | Err(_) => None,
+                            }
+                        },
+                    )
+                    .filter_map(|item| async move { item });
+                    Box::pin(stream::select(base, escrow_stream))
+                } else {
+                    Box::pin(base)
+                }
             }
             None => Box::pin(stream::once(async {
                 Ok(Event::default()
@@ -338,3 +390,7 @@ async fn stream_events(
 /// `the_client_read_bound_survives_a_lost_server_keep_alive` in
 /// `crates/client/tests/transport_bounds_tests.rs` fails when the two drift.
 pub const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Cadence of live `event: escrow` snapshots emitted when a client opts into
+/// `?cockpit=true&execution_id=<id>`.
+const SSE_ESCROW_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);

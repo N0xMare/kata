@@ -3,6 +3,7 @@
 //! Links ZERO runtime, database, VCS, worker, agent, or Linux-only crates.
 
 mod api_token;
+mod cockpit;
 mod context;
 mod evidence;
 mod init;
@@ -12,14 +13,11 @@ mod output;
 mod skill;
 mod types;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use futures::StreamExt as _;
 use kata_client::KataClient;
 use kata_op_contract::OpError;
 use kata_program::bundle::pack_source_bundle_from_file;
@@ -317,14 +315,16 @@ pub enum Command {
     /// Approve a parked execution gate.
     Approve {
         execution_id: String,
-        #[arg(long, default_value = "operator")]
-        approver: String,
+        /// Optional assignment ID (auto-resolved when the execution has exactly
+        /// one pending approval gate).
+        assignment_id: Option<String>,
     },
     /// Reject a parked execution gate.
     Reject {
         execution_id: String,
-        #[arg(long, default_value = "operator")]
-        approver: String,
+        /// Optional assignment ID (auto-resolved when the execution has exactly
+        /// one pending approval gate).
+        assignment_id: Option<String>,
         #[arg(long, default_value = "rejected via kata")]
         reason: String,
     },
@@ -838,21 +838,46 @@ fn dispatch(cli: Cli) -> Result<()> {
         }),
         Command::Approve {
             execution_id,
-            approver,
+            assignment_id,
         } => block_on(async {
             let client = build_client(api_url_opt, context_opt)?;
-            client.approve(&execution_id, &approver).await?;
-            println!("approved {execution_id}");
+            let assignment_id =
+                resolve_gate_assignment_id(&client, &execution_id, assignment_id).await?;
+            client.approve(&execution_id, &assignment_id).await?;
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "approved": execution_id,
+                        "assignment_id": assignment_id,
+                    }))?
+                ),
+                OutputFormat::Human => println!("approved {execution_id} ({assignment_id})"),
+            }
             Ok(())
         }),
         Command::Reject {
             execution_id,
-            approver,
+            assignment_id,
             reason,
         } => block_on(async {
             let client = build_client(api_url_opt, context_opt)?;
-            client.reject(&execution_id, &approver, &reason).await?;
-            println!("rejected {execution_id}");
+            let assignment_id =
+                resolve_gate_assignment_id(&client, &execution_id, assignment_id).await?;
+            client
+                .reject(&execution_id, &assignment_id, &reason)
+                .await?;
+            match format {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "rejected": execution_id,
+                        "assignment_id": assignment_id,
+                        "reason": reason,
+                    }))?
+                ),
+                OutputFormat::Human => println!("rejected {execution_id} ({assignment_id})"),
+            }
             Ok(())
         }),
         Command::Mcp { no_engine, connect } => block_on(async {
@@ -1273,7 +1298,7 @@ async fn run_workflow_submit(
         return Ok(());
     }
 
-    let final_rec = watch_execution(&client, exec.id(), format).await?;
+    let final_rec = cockpit::watch_execution_cockpit(&client, exec.id(), format).await?;
     match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&final_rec)?);
@@ -1557,63 +1582,42 @@ fn run_context_cmd(
     }
 }
 
-async fn watch_execution(
+async fn resolve_gate_assignment_id(
     client: &KataClient,
     execution_id: &str,
-    format: OutputFormat,
-) -> Result<ExecutionRecord> {
-    if matches!(format, OutputFormat::Human) {
-        eprintln!("watching execution {execution_id}...");
+    explicit: Option<String>,
+) -> Result<String> {
+    if let Some(id) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Ok(id);
     }
-
-    let mut seen_stages: BTreeSet<String> = BTreeSet::new();
-    let mut sse = client
-        .subscribe_events(None)
-        .await
-        .ok()
-        .map(|s| s.filter_execution(execution_id.to_owned()));
-
-    loop {
-        let rec = client.observe(execution_id).await?;
-        if matches!(format, OutputFormat::Human)
-            && let Some(outputs) = &rec.outputs
-        {
-            for (stage, val) in outputs {
-                if seen_stages.insert(stage.clone()) {
-                    let exit = val.get("exit_code").and_then(serde_json::Value::as_i64);
-                    eprintln!(
-                        "  [stage completed] {stage}{}",
-                        exit.map(|c| format!(" (exit={c})")).unwrap_or_default()
-                    );
-                }
-            }
-        }
-        if rec.status.is_terminal() {
-            return Ok(rec);
-        }
-
-        if let Some(stream) = sse.as_mut() {
-            match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    if matches!(format, OutputFormat::Human) {
-                        eprintln!("  [stage] {} -> {:?}", ev.stage_name, ev.new_status);
-                    }
-                }
-                Ok(None | Some(Err(_))) => {
-                    sse = None;
-                }
-                Err(_) => {}
-            }
-        } else {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+    let matches: Vec<_> = client
+        .list_approvals()
+        .await?
+        .into_iter()
+        .filter(|a| a.execution_id == execution_id)
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(only.assignment_id.clone()),
+        [] => bail!(
+            "no pending approval gate found for execution {execution_id}; check `kata approvals`"
+        ),
+        many => {
+            let ids = many
+                .iter()
+                .map(|a| format!("{} ({})", a.assignment_id, a.stage_name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "execution {execution_id} has {} pending approval gates; pass an explicit \
+                 assignment_id: {ids}",
+                many.len()
+            );
         }
     }
 }
 
 fn format_micro_usd(micro_usd: u64) -> String {
-    let dollars = micro_usd / 1_000_000;
-    let frac = (micro_usd % 1_000_000) / 100;
-    format!("${dollars}.{frac:04}")
+    cockpit::format_micro_usd(micro_usd)
 }
 
 fn print_execution_summary(rec: &ExecutionRecord) {
@@ -1777,4 +1781,80 @@ fn roots_with_file_parent(path: &Path) -> Vec<PathBuf> {
         roots.insert(0, parent.to_path_buf());
     }
     roots
+}
+
+#[cfg(test)]
+mod approve_reject_tests {
+    use super::*;
+    use axum::Router;
+    use axum::routing::get;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn resolve_gate_assignment_id_auto_resolves_single_gate_and_refuses_ambiguous() {
+        const EXEC_ONE: &str = "01HV0VZTBP7TX5DQ1V0G7WB3S1";
+        const EXEC_TWO: &str = "01HV0VZTBP7TX5DQ1V0G7WB3S2";
+        const EXEC_NONE: &str = "01HV0VZTBP7TX5DQ1V0G7WB3S3";
+        let app = Router::new().route(
+            "/api/v1/approvals",
+            get(|| async {
+                axum::Json(json!([
+                    {
+                        "execution_id": EXEC_ONE,
+                        "assignment_id": "01HV0VZTBP7TX5DQ1V0G7WB3A1",
+                        "stage_name": "deploy",
+                        "reason": "approve deploy"
+                    },
+                    {
+                        "execution_id": EXEC_TWO,
+                        "assignment_id": "01HV0VZTBP7TX5DQ1V0G7WB3A2",
+                        "stage_name": "gate_a",
+                        "reason": "gate a"
+                    },
+                    {
+                        "execution_id": EXEC_TWO,
+                        "assignment_id": "01HV0VZTBP7TX5DQ1V0G7WB3A3",
+                        "stage_name": "gate_b",
+                        "reason": "gate b"
+                    }
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = KataClient::new(format!("http://{addr}")).unwrap();
+
+        // Explicit assignment_id is returned directly without querying.
+        assert_eq!(
+            resolve_gate_assignment_id(&client, EXEC_NONE, Some("01EXPLICIT".to_owned()))
+                .await
+                .unwrap(),
+            "01EXPLICIT"
+        );
+        // Single pending gate auto-resolves cleanly.
+        assert_eq!(
+            resolve_gate_assignment_id(&client, EXEC_ONE, None)
+                .await
+                .unwrap(),
+            "01HV0VZTBP7TX5DQ1V0G7WB3A1"
+        );
+        // Multiple pending gates refuse cleanly naming both IDs.
+        let ambig = resolve_gate_assignment_id(&client, EXEC_TWO, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ambig.contains("01HV0VZTBP7TX5DQ1V0G7WB3A2"), "{ambig}");
+        assert!(ambig.contains("01HV0VZTBP7TX5DQ1V0G7WB3A3"), "{ambig}");
+        // Zero pending gates refuse cleanly.
+        assert!(
+            resolve_gate_assignment_id(&client, EXEC_NONE, None)
+                .await
+                .is_err()
+        );
+
+        srv.abort();
+    }
 }

@@ -1,3 +1,5 @@
+import { createSseBuffer, feedSseChunk, type ParsedSseFrame } from "./cockpit";
+
 export type ExecutionStatus =
   | "pending"
   | "running"
@@ -35,6 +37,145 @@ export interface PendingApproval {
   reason?: string | null;
 }
 
+export interface EscrowScopeSnapshot {
+  scope_id: string;
+  ceiling_microdollars?: number | null;
+  reserved_microdollars: number;
+  settled_microdollars: number;
+  remaining_microdollars?: number | null;
+  token_ceiling?: number | null;
+  tokens_reserved: number;
+  tokens_settled: number;
+  tokens_remaining?: number | null;
+  frozen_reason?: string | null;
+}
+
+export interface EscrowSliceSnapshot {
+  slice_id: string;
+  attempt_id: string;
+  stage_id: string;
+  status: string;
+  protocol: string;
+  grant_cost_microdollars?: number | null;
+  spent_cost_microdollars: number;
+  grant_tokens?: number | null;
+  spent_tokens: number;
+  refill_count: number;
+  has_unknown_usage: boolean;
+}
+
+export interface ExecutionEscrowSummary {
+  execution_id: string;
+  elapsed_ms: number;
+  ceiling_microdollars?: number | null;
+  reserved_microdollars: number;
+  settled_microdollars: number;
+  remaining_microdollars?: number | null;
+  burn_rate_microdollars_per_min: number;
+  active_slices: number;
+  token_ceiling?: number | null;
+  tokens_reserved: number;
+  tokens_settled: number;
+  tokens_remaining?: number | null;
+  frozen: boolean;
+  frozen_reason?: string | null;
+  scopes: EscrowScopeSnapshot[];
+  slices: EscrowSliceSnapshot[];
+}
+
+export interface CockpitTimelineEvent {
+  seq?: number | null;
+  at_ms: number;
+  kind: string;
+  stage?: string | null;
+  attempt_id?: string | null;
+  state?: string | null;
+  tool_call_id?: string | null;
+  model?: string | null;
+  status?: string | null;
+  detail?: string | null;
+}
+
+export interface StageLogTail {
+  stage: string;
+  attempt_id?: string | null;
+  state: string;
+  source: string;
+  stdout_tail: string;
+  stderr_tail: string;
+  truncated: boolean;
+  byte_offset?: number | null;
+  progress_dropped: number;
+  tool_calls: number;
+  model_calls: number;
+  session_events_dropped: number;
+  scratch_commits: number;
+  model_reported?: string | null;
+  stop_reason?: string | null;
+}
+
+export interface ExecutionTimelineResponse {
+  execution_id: string;
+  workflow_name: string;
+  status: string;
+  elapsed_ms: number;
+  escrow: ExecutionEscrowSummary;
+  events: CockpitTimelineEvent[];
+  stage_logs: StageLogTail[];
+}
+
+export interface ExecutionDiffResponse {
+  execution_id: string;
+  available: boolean;
+  unavailable_reason?: string | null;
+  base_commit?: string | null;
+  head_commit?: string | null;
+  parked_ref?: string | null;
+  changed_files: string[];
+  diff: string;
+  truncated: boolean;
+  total_bytes?: number | null;
+}
+
+export interface ParkedExecution {
+  status: string;
+  parked_ref: string;
+  commit_sha: string;
+}
+
+export interface GraphWorkspaceActions {
+  has_candidate: boolean;
+  can_promote: boolean;
+  can_park: boolean;
+  parked: boolean;
+  parked_ref?: string | null;
+  promotion_status: string;
+  promotion_blockers: string[];
+  parking_status: string;
+  parking_blockers: string[];
+}
+
+export interface SseProgressPayload {
+  execution_id: string;
+  assignment_id: string;
+  stage_name: string;
+  byte_offset: number;
+  preview: string;
+  dropped?: number;
+  at_ms: number;
+}
+
+export interface SseLedgerPayload {
+  execution_id: string;
+  assignment_id: string;
+  stage_name: string;
+  new_status?: {
+    kind: string;
+    worker_id?: string | null;
+    reason?: string | null;
+  };
+}
+
 export interface GraphNode {
   id: string;
   kind: "agent" | "shell" | "effect" | "sleep" | "subworkflow" | "memory" | "join";
@@ -50,6 +191,8 @@ export interface GraphNode {
   iterations: number;
   duration_ms?: number | null;
   worker_id?: string | null;
+  attempt_id?: string | null;
+  live_preview?: string | null;
   sandbox?: string | null;
   approval_required: boolean;
   in_loop?: string | null;
@@ -84,6 +227,8 @@ export interface ExecutionGraph {
   finished_at_ms?: number | null;
   elapsed_ms: number;
   running_cost_micro_usd: number;
+  escrow?: ExecutionEscrowSummary | null;
+  workspace?: GraphWorkspaceActions | null;
   error?: string | null;
   is_cyclic: boolean;
   nodes: GraphNode[];
@@ -136,7 +281,18 @@ export class KataApiClient {
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}: ${body || res.statusText}`);
+      let detail = body || res.statusText;
+      try {
+        const parsed = JSON.parse(body) as { error?: string; reason?: string };
+        if (parsed.error && parsed.reason) {
+          detail = `${parsed.error}: ${parsed.reason}`;
+        } else if (parsed.error) {
+          detail = parsed.error;
+        }
+      } catch {
+        // Keep raw body text.
+      }
+      throw new Error(`HTTP ${res.status}: ${detail}`);
     }
     return (await res.json()) as T;
   }
@@ -159,6 +315,33 @@ export class KataApiClient {
 
   getGraph(executionId: string): Promise<ExecutionGraph> {
     return this.request(`/executions/${encodeURIComponent(executionId)}/graph`);
+  }
+
+  getTimeline(
+    executionId: string,
+    opts?: { stage?: string; maxLogBytes?: number; limit?: number },
+  ): Promise<ExecutionTimelineResponse> {
+    const params = new URLSearchParams();
+    if (opts?.stage) params.set("stage", opts.stage);
+    if (opts?.maxLogBytes != null) params.set("max_log_bytes", String(opts.maxLogBytes));
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return this.request(
+      `/executions/${encodeURIComponent(executionId)}/timeline${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  getDiff(
+    executionId: string,
+    opts?: { path?: string; maxBytes?: number },
+  ): Promise<ExecutionDiffResponse> {
+    const params = new URLSearchParams();
+    if (opts?.path) params.set("path", opts.path);
+    if (opts?.maxBytes != null) params.set("max_bytes", String(opts.maxBytes));
+    const qs = params.toString();
+    return this.request(
+      `/executions/${encodeURIComponent(executionId)}/diff${qs ? `?${qs}` : ""}`,
+    );
   }
 
   getStageOutput(executionId: string, stage: string): Promise<unknown> {
@@ -209,12 +392,23 @@ export class KataApiClient {
     });
   }
 
+  park(executionId: string, refName?: string): Promise<ParkedExecution> {
+    const payload = refName && refName.trim() ? { ref_name: refName.trim() } : {};
+    return this.request(`/executions/${encodeURIComponent(executionId)}/park`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
   /**
    * Fetch-based SSE subscription supporting `Authorization: Bearer` headers
-   * (native EventSource cannot carry custom auth headers).
+   * (native EventSource cannot carry custom auth headers). When `executionId`
+   * is provided, subscribes with `?execution_id=<id>&cockpit=true` to stream
+   * live `ledger`, `progress`, `progress_lagged`, and `escrow` frames.
    */
-  subscribeEvents(
-    onEvent: () => void,
+  subscribeCockpitEvents(
+    executionId: string | null,
+    onFrame: (frame: ParsedSseFrame) => void,
     onStatus: (state: "connected" | "reconnecting" | "disconnected") => void,
   ): () => void {
     const controller = new AbortController();
@@ -223,7 +417,10 @@ export class KataApiClient {
     const connect = async (): Promise<void> => {
       while (!closed) {
         try {
-          const res = await fetch(`${this.base()}/api/v1/events`, {
+          const qs = executionId
+            ? `?execution_id=${encodeURIComponent(executionId)}&cockpit=true`
+            : "";
+          const res = await fetch(`${this.base()}/api/v1/events${qs}`, {
             headers: {
               ...this.headers(false),
               Accept: "text/event-stream",
@@ -236,15 +433,13 @@ export class KataApiClient {
           onStatus("connected");
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
-          let buf = "";
+          const buf = createSseBuffer();
           while (!closed) {
             const { done, value } = await reader.read();
             if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const chunks = buf.split("\n\n");
-            buf = chunks.pop() ?? "";
-            if (chunks.some((c) => c.includes("data:"))) {
-              onEvent();
+            const frames = feedSseChunk(buf, decoder.decode(value, { stream: true }));
+            for (const frame of frames) {
+              onFrame(frame);
             }
           }
         } catch {

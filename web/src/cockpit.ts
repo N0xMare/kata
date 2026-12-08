@@ -1,0 +1,446 @@
+import type {
+  CockpitTimelineEvent,
+  ExecutionEscrowSummary,
+  SseLedgerPayload,
+  SseProgressPayload,
+} from "./api";
+
+export const MAX_LIVE_EVENTS = 250;
+
+export type DiffLineKind = "file_header" | "hunk" | "add" | "del" | "context";
+
+export interface ParsedDiffLine {
+  kind: DiffLineKind;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export interface EscrowMeterView {
+  hasCeiling: boolean;
+  settledUsd: string;
+  reservedUsd: string;
+  remainingUsd: string;
+  ceilingUsd: string;
+  burnRateLabel: string;
+  settledPct: number;
+  reservedPct: number;
+  usedPct: number;
+  activeSlices: number;
+  frozen: boolean;
+  frozenReason: string | null;
+  tokenSummary: string | null;
+}
+
+export interface ParsedSseFrame {
+  id: number | null;
+  event: string;
+  data: string;
+}
+
+export interface SseBuffer {
+  remainder: string;
+}
+
+export interface CockpitStreamState {
+  escrow: ExecutionEscrowSummary | null;
+  liveEvents: CockpitTimelineEvent[];
+  liveStagePreviews: Record<string, string[]>;
+  progressLagged: boolean;
+  lastSeq: number | null;
+  needsRefresh: boolean;
+}
+
+export type TimelineKindFilter = "all" | "tools" | "logs" | "stages";
+
+export function formatUsd(microUsd: number): string {
+  const safe = Number.isFinite(microUsd) && microUsd > 0 ? Math.floor(microUsd) : 0;
+  const dollars = Math.floor(safe / 1_000_000);
+  const frac = Math.floor((safe % 1_000_000) / 100);
+  return `$${dollars}.${String(frac).padStart(4, "0")}`;
+}
+
+export function formatBurnRate(microPerMin: number): string {
+  if (!Number.isFinite(microPerMin) || microPerMin <= 0) {
+    return "$0.0000/min";
+  }
+  return `${formatUsd(microPerMin)}/min`;
+}
+
+export function formatTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.floor(tokens));
+}
+
+export function computeEscrowMeter(escrow: ExecutionEscrowSummary): EscrowMeterView {
+  const ceiling = escrow.ceiling_microdollars ?? null;
+  const settled = Math.max(0, escrow.settled_microdollars || 0);
+  const reserved = Math.max(0, escrow.reserved_microdollars || 0);
+  const remaining =
+    escrow.remaining_microdollars != null
+      ? Math.max(0, escrow.remaining_microdollars)
+      : ceiling != null
+        ? Math.max(0, ceiling - settled - reserved)
+        : null;
+
+  let settledPct = 0;
+  let reservedPct = 0;
+  if (ceiling != null && ceiling > 0) {
+    settledPct = Math.min(100, (settled / ceiling) * 100);
+    reservedPct = Math.min(100 - settledPct, (reserved / ceiling) * 100);
+  }
+  const usedPct = Math.min(100, settledPct + reservedPct);
+
+  let tokenSummary: string | null = null;
+  if (
+    escrow.token_ceiling != null ||
+    escrow.tokens_settled > 0 ||
+    escrow.tokens_reserved > 0
+  ) {
+    const spent = formatTokens(escrow.tokens_settled);
+    const res = escrow.tokens_reserved > 0 ? ` (+${formatTokens(escrow.tokens_reserved)} res)` : "";
+    const cap = escrow.token_ceiling != null ? ` / ${formatTokens(escrow.token_ceiling)}` : "";
+    tokenSummary = `${spent}${res}${cap} tok`;
+  }
+
+  return {
+    hasCeiling: ceiling != null && ceiling > 0,
+    settledUsd: formatUsd(settled),
+    reservedUsd: formatUsd(reserved),
+    remainingUsd: remaining != null ? formatUsd(remaining) : "—",
+    ceilingUsd: ceiling != null ? formatUsd(ceiling) : "unbounded",
+    burnRateLabel:
+      escrow.burn_rate_microdollars_per_min > 0
+        ? formatBurnRate(escrow.burn_rate_microdollars_per_min)
+        : "idle",
+    settledPct: Number(settledPct.toFixed(2)),
+    reservedPct: Number(reservedPct.toFixed(2)),
+    usedPct: Number(usedPct.toFixed(2)),
+    activeSlices: escrow.active_slices || 0,
+    frozen: Boolean(escrow.frozen),
+    frozenReason: escrow.frozen_reason ?? null,
+    tokenSummary,
+  };
+}
+
+const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+/**
+ * Parse a unified diff into typed, line-numbered entries without ever touching
+ * HTML. Every line's raw text stays verbatim for safe `textContent` rendering.
+ */
+export function parseUnifiedDiff(diff: string): ParsedDiffLine[] {
+  if (!diff) return [];
+  const rawLines = diff.replace(/\r\n/g, "\n").split("\n");
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  const parsed: ParsedDiffLine[] = [];
+  let oldNum: number | null = null;
+  let newNum: number | null = null;
+
+  for (const line of rawLines) {
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("new file mode ") ||
+      line.startsWith("deleted file mode ")
+    ) {
+      oldNum = null;
+      newNum = null;
+      parsed.push({ kind: "file_header", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    const hunk = HUNK_RE.exec(line);
+    if (hunk) {
+      oldNum = Number.parseInt(hunk[1], 10);
+      newNum = Number.parseInt(hunk[2], 10);
+      parsed.push({ kind: "hunk", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      const currNew = newNum;
+      if (newNum !== null) newNum += 1;
+      parsed.push({ kind: "add", oldLine: null, newLine: currNew, text: line });
+      continue;
+    }
+
+    if (line.startsWith("-")) {
+      const currOld = oldNum;
+      if (oldNum !== null) oldNum += 1;
+      parsed.push({ kind: "del", oldLine: currOld, newLine: null, text: line });
+      continue;
+    }
+
+    if (line.startsWith("\\")) {
+      parsed.push({ kind: "context", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    const currOld = oldNum;
+    const currNew = newNum;
+    if (oldNum !== null) oldNum += 1;
+    if (newNum !== null) newNum += 1;
+    parsed.push({ kind: "context", oldLine: currOld, newLine: currNew, text: line });
+  }
+
+  return parsed;
+}
+
+/**
+ * Minimal DOM interfaces so `renderDiffLinesSafe` works identically in browser
+ * DOM (`Document` / `HTMLElement`) and lightweight Node unit tests without any
+ * HTML string interpolation.
+ */
+export interface SafeDomElement<Self = unknown> {
+  className: string;
+  textContent: string | null;
+  appendChild<T extends Self>(child: T): T;
+}
+
+export interface SafeDomDocument<E extends SafeDomElement<E>> {
+  createElement(tag: string): E;
+}
+
+/**
+ * Render parsed diff lines into `container` strictly through `createElement` +
+ * `textContent` — zero `innerHTML`, zero XSS surface.
+ */
+export function renderDiffLinesSafe<E extends SafeDomElement<E>>(
+  doc: SafeDomDocument<E>,
+  container: E,
+  lines: ParsedDiffLine[],
+): void {
+  for (const line of lines) {
+    const row = doc.createElement("div");
+    row.className = `diff-line diff-${line.kind}`;
+
+    const oldCell = doc.createElement("span");
+    oldCell.className = "diff-ln";
+    oldCell.textContent = line.oldLine !== null ? String(line.oldLine) : "";
+
+    const newCell = doc.createElement("span");
+    newCell.className = "diff-ln";
+    newCell.textContent = line.newLine !== null ? String(line.newLine) : "";
+
+    const codeCell = doc.createElement("span");
+    codeCell.className = "diff-code";
+    codeCell.textContent = line.text;
+
+    row.appendChild(oldCell);
+    row.appendChild(newCell);
+    row.appendChild(codeCell);
+    container.appendChild(row);
+  }
+}
+
+export function createSseBuffer(): SseBuffer {
+  return { remainder: "" };
+}
+
+/**
+ * Incrementally parse a decoded UTF-8 SSE text chunk into complete frames,
+ * preserving partial trailing frames across chunk boundaries.
+ */
+export function feedSseChunk(buf: SseBuffer, chunk: string): ParsedSseFrame[] {
+  const normalized = (buf.remainder + chunk).replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  buf.remainder = blocks.pop() ?? "";
+  const frames: ParsedSseFrame[] = [];
+
+  for (const block of blocks) {
+    let eventName = "";
+    let id: number | null = null;
+    const dataLines: string[] = [];
+
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      const colonIdx = line.indexOf(":");
+      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+      let val = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+      if (val.startsWith(" ")) val = val.slice(1);
+
+      if (field === "event") {
+        eventName = val;
+      } else if (field === "data") {
+        dataLines.push(val);
+      } else if (field === "id") {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isFinite(parsed) && parsed >= 0) id = parsed;
+      }
+    }
+
+    if (eventName || dataLines.length > 0) {
+      frames.push({
+        id,
+        event: eventName || "message",
+        data: dataLines.join("\n"),
+      });
+    }
+  }
+  return frames;
+}
+
+export function createCockpitStreamState(): CockpitStreamState {
+  return {
+    escrow: null,
+    liveEvents: [],
+    liveStagePreviews: {},
+    progressLagged: false,
+    lastSeq: null,
+    needsRefresh: false,
+  };
+}
+
+function appendBounded(
+  list: CockpitTimelineEvent[],
+  ev: CockpitTimelineEvent,
+): CockpitTimelineEvent[] {
+  const next = [...list, ev];
+  return next.length > MAX_LIVE_EVENTS ? next.slice(next.length - MAX_LIVE_EVENTS) : next;
+}
+
+/**
+ * Pure state-transition reducer for live SSE frames (`escrow`, `progress`,
+ * `ledger`, `progress_lagged`). Malformed JSON payloads are ignored safely
+ * without corrupting existing cockpit state.
+ */
+export function applyCockpitSseFrame(
+  state: CockpitStreamState,
+  frame: ParsedSseFrame,
+  selectedExecId: string | null,
+): CockpitStreamState {
+  if (frame.event === "progress_lagged") {
+    return { ...state, progressLagged: true };
+  }
+
+  if (frame.event === "escrow") {
+    try {
+      const payload = JSON.parse(frame.data) as ExecutionEscrowSummary;
+      if (selectedExecId && payload.execution_id !== selectedExecId) {
+        return state;
+      }
+      return { ...state, escrow: payload };
+    } catch {
+      return state;
+    }
+  }
+
+  if (frame.event === "progress") {
+    try {
+      const payload = JSON.parse(frame.data) as SseProgressPayload;
+      if (selectedExecId && payload.execution_id !== selectedExecId) {
+        return state;
+      }
+      const ev: CockpitTimelineEvent = {
+        at_ms: payload.at_ms,
+        kind: "stage_progress",
+        stage: payload.stage_name,
+        attempt_id: payload.assignment_id,
+        detail: payload.preview,
+      };
+      const prevStageLines = state.liveStagePreviews[payload.stage_name] ?? [];
+      const nextStageLines = payload.preview
+        ? [...prevStageLines, payload.preview].slice(-40)
+        : prevStageLines;
+      return {
+        ...state,
+        liveEvents: payload.preview ? appendBounded(state.liveEvents, ev) : state.liveEvents,
+        liveStagePreviews: {
+          ...state.liveStagePreviews,
+          [payload.stage_name]: nextStageLines,
+        },
+      };
+    } catch {
+      return state;
+    }
+  }
+
+  if (frame.event === "ledger") {
+    try {
+      const payload = JSON.parse(frame.data) as SseLedgerPayload;
+      const nextSeq = frame.id ?? state.lastSeq;
+      if (selectedExecId && payload.execution_id !== selectedExecId) {
+        return { ...state, lastSeq: nextSeq, needsRefresh: true };
+      }
+      const ev: CockpitTimelineEvent = {
+        seq: frame.id,
+        at_ms: Date.now(),
+        kind: "stage_transition",
+        stage: payload.stage_name,
+        attempt_id: payload.assignment_id,
+        state: payload.new_status?.kind ?? "unknown",
+        detail: payload.new_status?.worker_id
+          ? `worker=${payload.new_status.worker_id}`
+          : payload.new_status?.reason ?? payload.new_status?.kind ?? "transition",
+      };
+      return {
+        ...state,
+        lastSeq: nextSeq,
+        needsRefresh: true,
+        liveEvents: appendBounded(state.liveEvents, ev),
+      };
+    } catch {
+      return state;
+    }
+  }
+
+  return state;
+}
+
+export function matchesTimelineFilter(
+  ev: CockpitTimelineEvent,
+  kindFilter: TimelineKindFilter,
+  stageFilter: string | null,
+): boolean {
+  if (stageFilter && ev.stage !== stageFilter) return false;
+  if (kindFilter === "all") return true;
+  if (kindFilter === "tools") {
+    return (
+      ev.kind === "tool_call" ||
+      ev.kind === "tool_result" ||
+      ev.kind === "model_call" ||
+      ev.kind === "code_mode_limit" ||
+      ev.kind === "code_mode_interpreter_ended" ||
+      ev.kind === "turn_end"
+    );
+  }
+  if (kindFilter === "logs") {
+    return ev.kind === "stage_progress" || ev.kind === "notice";
+  }
+  return ev.kind === "stage_transition";
+}
+
+export function mergeTimelineEvents(
+  durable: CockpitTimelineEvent[],
+  live: CockpitTimelineEvent[],
+  kindFilter: TimelineKindFilter,
+  stageFilter: string | null,
+): CockpitTimelineEvent[] {
+  const seen = new Set<string>();
+  const combined: CockpitTimelineEvent[] = [];
+  for (const ev of [...durable, ...live]) {
+    if (!matchesTimelineFilter(ev, kindFilter, stageFilter)) continue;
+    const key = [
+      ev.kind,
+      ev.stage ?? "",
+      ev.attempt_id ?? "",
+      ev.seq ?? "",
+      ev.tool_call_id ?? "",
+      ev.model ?? "",
+      ev.state ?? "",
+      ev.status ?? "",
+      ev.detail ?? "",
+    ].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(ev);
+  }
+  return combined.slice(-MAX_LIVE_EVENTS);
+}

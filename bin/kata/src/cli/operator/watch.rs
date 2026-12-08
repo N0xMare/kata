@@ -242,6 +242,7 @@ pub(super) async fn watch_execution(
                     Some(Ok(EventFrame::ProgressLagged)) => {
                         emit_watch(WatchLine::ProgressLagged { at_ms: now_ms() })?;
                     }
+                    Some(Ok(EventFrame::Escrow(_))) => {}
                     Some(Err(err)) => {
                         eprintln!("kata: sse error: {err}");
                         consecutive_errors += 1;

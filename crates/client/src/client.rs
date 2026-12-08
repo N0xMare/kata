@@ -35,12 +35,13 @@ use crate::operator_projection::{
 };
 use crate::types::{
     AgentRunCapabilities, AgentRunRequest, AgentRunResult, ExecutionControllerApplyFinalizeRequest,
-    ExecutionControllerApplyRequest, ExecutionControllerApplyResponse,
-    ExecutionExternalInputAppendRequest, ExecutionExternalInputAppendResponse,
+    ExecutionControllerApplyRequest, ExecutionControllerApplyResponse, ExecutionDiffResponse,
+    ExecutionExternalInputAppendRequest, ExecutionExternalInputAppendResponse, ExecutionGraph,
     ExecutionHumanRequestAnswerRequest, ExecutionHumanRequestAnswerResponse, ExecutionRecord,
-    ExecutionWorkspaceSnapshot, HealthSnapshot, LedgerEvent, MemoryObject, MemoryObjectKind,
-    MemoryObjectStatus, MemoryProposal, MemoryProposalResponse, MemorySnapshot, ParkedExecution,
-    PendingApproval, SystemStatus, WorkerInventory, WorkspaceAwarenessSnapshot,
+    ExecutionTimelineResponse, ExecutionWorkspaceSnapshot, HealthSnapshot, LedgerEvent,
+    MemoryObject, MemoryObjectKind, MemoryObjectStatus, MemoryProposal, MemoryProposalResponse,
+    MemorySnapshot, ParkedExecution, PendingApproval, SystemStatus, WorkerInventory,
+    WorkspaceAwarenessSnapshot,
 };
 
 /// Environment variable read by CLI-oriented constructors for the
@@ -545,6 +546,84 @@ impl KataClient {
             .get(self.url(&format!("/executions/{id}")))
             .send()
             .await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
+    /// `GET /api/v1/executions/{id}/graph` — live DAG + cyclic loop topology,
+    /// escrow summary, workspace action readiness, and pending approvals.
+    pub async fn execution_graph(
+        &self,
+        execution_id: impl AsRef<str>,
+    ) -> Result<ExecutionGraph, KataClientError> {
+        let exec = execution_id.as_ref();
+        let resp = self
+            .inner
+            .http
+            .get(self.url(&format!("/executions/{exec}/graph")))
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
+    /// `GET /api/v1/executions/{id}/timeline` — structured stage transitions,
+    /// live progress previews, decoded `SessionEvidence` agent tool-call
+    /// timeline, bounded stage log tails, and live escrow telemetry.
+    pub async fn execution_timeline(
+        &self,
+        execution_id: impl AsRef<str>,
+        stage: Option<&str>,
+        max_log_bytes: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<ExecutionTimelineResponse, KataClientError> {
+        let exec = execution_id.as_ref();
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(stage) = stage.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("stage", stage.to_owned()));
+        }
+        if let Some(max_log_bytes) = max_log_bytes {
+            query.push(("max_log_bytes", max_log_bytes.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        let mut request = self
+            .inner
+            .http
+            .get(self.url(&format!("/executions/{exec}/timeline")));
+        if !query.is_empty() {
+            request = request.query(&query);
+        }
+        let resp = request.send().await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
+    /// `GET /api/v1/executions/{id}/diff` — bounded unified candidate diff
+    /// preview (`available: false` when the execution has no candidate commit).
+    pub async fn execution_diff(
+        &self,
+        execution_id: impl AsRef<str>,
+        path: Option<&str>,
+        max_bytes: Option<u32>,
+    ) -> Result<ExecutionDiffResponse, KataClientError> {
+        let exec = execution_id.as_ref();
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(path) = path {
+            query.push(("path", path.to_owned()));
+        }
+        if let Some(max_bytes) = max_bytes {
+            query.push(("max_bytes", max_bytes.to_string()));
+        }
+        let mut request = self
+            .inner
+            .http
+            .get(self.url(&format!("/executions/{exec}/diff")));
+        if !query.is_empty() {
+            request = request.query(&query);
+        }
+        let resp = request.send().await?;
         let resp = ok_or_status(resp).await?;
         decode_json(resp).await
     }
@@ -1478,6 +1557,36 @@ impl KataClient {
         } else {
             format!("{}?{}", self.url("/events"), parts.join("&"))
         };
+        let resp = self
+            .inner
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await?;
+        let status_code = resp.status();
+        if !status_code.is_success() {
+            return Err(map_status(resp).await);
+        }
+        Ok(EventFrameStream::from_response(resp))
+    }
+
+    /// `GET /api/v1/events?execution_id=<id>&cockpit=true` — live cockpit SSE
+    /// stream carrying `ledger`, `progress`, `progress_lagged`, and periodic
+    /// `escrow` snapshots for one execution.
+    pub async fn subscribe_cockpit_frames(
+        &self,
+        execution_id: &str,
+        since: Option<u64>,
+    ) -> Result<EventFrameStream, KataClientError> {
+        let mut parts = vec![
+            format!("execution_id={execution_id}"),
+            "cockpit=true".to_owned(),
+        ];
+        if let Some(s) = since {
+            parts.push(format!("since={s}"));
+        }
+        let url = format!("{}?{}", self.url("/events"), parts.join("&"));
         let resp = self
             .inner
             .http

@@ -148,6 +148,7 @@ fn human_gate_routes() -> Vec<(Method, String)> {
         (Method::POST, format!("/api/v1/executions/{EID}/approve")),
         (Method::POST, format!("/api/v1/executions/{EID}/reject")),
         (Method::POST, format!("/api/v1/executions/{EID}/promote")),
+        (Method::POST, format!("/api/v1/executions/{EID}/park")),
         (
             Method::POST,
             format!("/api/v1/executions/{EID}/human-request-answer"),
@@ -258,6 +259,23 @@ async fn operate_token_is_accepted_on_operate_routes() {
             got,
             StatusCode::OK,
             "GET {uri} must be accepted for Operate"
+        );
+    }
+    for uri in [
+        format!("/api/v1/executions/{EID}/graph"),
+        format!("/api/v1/executions/{EID}/timeline"),
+        format!("/api/v1/executions/{EID}/diff"),
+    ] {
+        let got = status(&cfg, Method::GET, &uri, Some(&operate)).await;
+        assert_ne!(
+            got,
+            StatusCode::UNAUTHORIZED,
+            "GET {uri} must authenticate for Operate"
+        );
+        assert_ne!(
+            got,
+            StatusCode::FORBIDDEN,
+            "GET {uri} must be authorized for Operate"
         );
     }
 }

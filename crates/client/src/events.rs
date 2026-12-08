@@ -57,7 +57,7 @@ use std::task::{Context, Poll};
 use futures::{Stream, StreamExt};
 
 use crate::error::KataClientError;
-use crate::types::{LedgerEvent, ProgressEvent};
+use crate::types::{ExecutionEscrowSummary, LedgerEvent, ProgressEvent};
 
 /// One parsed SSE frame from `/api/v1/events`.
 ///
@@ -75,6 +75,9 @@ pub enum EventFrame {
     Progress(ProgressEvent),
     /// Progress channel lagged. Ledger replay is unaffected.
     ProgressLagged,
+    /// Live scope escrow and burn-rate snapshot (emitted when subscribed with
+    /// `?cockpit=true&execution_id=<id>`).
+    Escrow(ExecutionEscrowSummary),
 }
 
 impl EventFrame {
@@ -82,6 +85,7 @@ impl EventFrame {
         match self {
             Self::Ledger(event) => Some(event.execution_id.to_string()),
             Self::Progress(event) => Some(event.execution_id.to_string()),
+            Self::Escrow(summary) => Some(summary.execution_id.clone()),
             Self::ProgressLagged => None,
         }
     }
@@ -360,7 +364,9 @@ impl SseParser {
         while let Some((item, seq)) = self.next_frame() {
             match item {
                 Ok(EventFrame::Ledger(event)) => return Some((Ok(event), seq)),
-                Ok(EventFrame::Progress(_) | EventFrame::ProgressLagged) => {}
+                Ok(
+                    EventFrame::Progress(_) | EventFrame::ProgressLagged | EventFrame::Escrow(_),
+                ) => {}
                 Err(err) => return Some((Err(err), seq)),
             }
         }
@@ -461,6 +467,12 @@ impl SseParser {
             "progress_lagged" => {
                 self.queue.push_back((Ok(EventFrame::ProgressLagged), seq));
             }
+            "escrow" => match serde_json::from_str::<ExecutionEscrowSummary>(&self.data) {
+                Ok(summary) => self.queue.push_back((Ok(EventFrame::Escrow(summary)), seq)),
+                Err(e) => self
+                    .queue
+                    .push_back((Err(KataClientError::invalid_body(e)), seq)),
+            },
             "lagged" => {
                 self.queue.push_back((
                     Err(KataClientError::sse(

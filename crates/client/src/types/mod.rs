@@ -15,9 +15,15 @@
 //!
 //! * [`system`]     — `GET /api/v1/system/status` payload.
 
+pub mod cockpit;
 pub mod system;
 
 pub use crate::error::DiagnosticContextValue;
+pub use cockpit::{
+    CockpitTimelineEvent, EscrowScopeSnapshot, EscrowSliceSnapshot, ExecutionDiffResponse,
+    ExecutionEscrowSummary, ExecutionGraph, ExecutionTimelineResponse, GraphEdge, GraphLoop,
+    GraphNode, GraphPendingApproval, GraphStats, GraphWorkspaceActions, StageLogTail,
+};
 pub use system::SystemStatus;
 
 // Pure re-exports of canonical `kata-types` wire surfaces. Grouped

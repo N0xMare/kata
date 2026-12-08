@@ -598,6 +598,12 @@ async fn get_execution_graph(
         });
 
         let worker_id = latest.and_then(|att| att.row.worker_id.clone());
+        let attempt_id = latest.map(|att| att.row.attempt_id.to_string());
+        let live_preview = latest.and_then(|att| {
+            executor
+                .live_progress_for_attempt(att.row.attempt_id)
+                .and_then(|snap| snap.recent_previews.last().cloned())
+        });
 
         nodes_json.push(json!({
             "id": sid,
@@ -607,6 +613,8 @@ async fn get_execution_graph(
             "iterations": iterations,
             "duration_ms": duration_ms,
             "worker_id": worker_id,
+            "attempt_id": attempt_id,
+            "live_preview": live_preview,
             "sandbox": sandbox_by_stage.get(sid).copied(),
             "approval_required": stage.policies.approval_required,
             "in_loop": loop_for_stage.get(sid),
@@ -698,6 +706,39 @@ async fn get_execution_graph(
         })
         .collect();
 
+    let escrow = match super::cockpit::build_execution_escrow_summary(
+        executor,
+        execution_id,
+        &record,
+        Some(&program),
+        &attempts,
+        now_ms,
+    ) {
+        Ok(summary) => serde_json::to_value(summary).unwrap_or(json!(null)),
+        Err(error) => return error.into_response(),
+    };
+
+    let workspace = executor
+        .execution_workspace_snapshot(execution_id)
+        .ok()
+        .map(|ws| {
+            let has_candidate = ws.worktree.is_some()
+                || ws.parking.candidate.is_some()
+                || ws.promotion.available
+                || ws.parking.available;
+            json!({
+                "has_candidate": has_candidate,
+                "can_promote": ws.promotion.available && ws.promotion.safe_to_promote,
+                "can_park": ws.parking.available && !ws.parking.parked,
+                "parked": ws.parking.parked,
+                "parked_ref": ws.parking.candidate.as_ref().map(|c| c.parked_ref.as_str()),
+                "promotion_status": ws.promotion.status,
+                "promotion_blockers": ws.promotion.blockers,
+                "parking_status": ws.parking.status,
+                "parking_blockers": ws.parking.blockers,
+            })
+        });
+
     Json(json!({
         "execution_id": record.id,
         "workflow_name": record.workflow_name,
@@ -709,6 +750,8 @@ async fn get_execution_graph(
         "finished_at_ms": record.finished_at_ms,
         "elapsed_ms": elapsed_ms,
         "running_cost_micro_usd": record.running_cost_micro_usd,
+        "escrow": escrow,
+        "workspace": workspace,
         "error": record.error,
         "is_cyclic": !program.review_loops.is_empty(),
         "nodes": nodes_json,

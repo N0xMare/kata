@@ -194,6 +194,8 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             "/api/v1/executions"
             | "/api/v1/executions/{id}"
             | "/api/v1/executions/{id}/graph"
+            | "/api/v1/executions/{id}/timeline"
+            | "/api/v1/executions/{id}/diff"
             | "/api/v1/executions/{id}/workspace"
             | "/api/v1/executions/{id}/stages/{stage}/output"
             | "/api/v1/approvals"
@@ -349,6 +351,17 @@ mod tests {
             ),
             ApiScope::Operate
         );
+        for tmpl in [
+            "/api/v1/executions/{id}/graph",
+            "/api/v1/executions/{id}/timeline",
+            "/api/v1/executions/{id}/diff",
+        ] {
+            assert_eq!(
+                required_scope(&Method::GET, Some(tmpl), "/api/v1/executions/01H/x"),
+                ApiScope::Operate,
+                "{tmpl} must require Operate"
+            );
+        }
         // Removed server-side workflow discovery route fails closed to Admin.
         assert_eq!(
             required_scope(&Method::GET, Some("/api/v1/workflows"), "/api/v1/workflows"),

@@ -122,7 +122,9 @@ pub async fn collect_worker_attribution(
                     break;
                 }
             }
-            Ok(Some(Ok(EventFrame::Progress(_) | EventFrame::ProgressLagged))) => {}
+            Ok(Some(Ok(
+                EventFrame::Progress(_) | EventFrame::ProgressLagged | EventFrame::Escrow(_),
+            ))) => {}
             Ok(Some(Err(_)) | None) | Err(_) => break,
         }
     }

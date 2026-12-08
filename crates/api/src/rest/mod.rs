@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod approvals;
+pub mod cockpit;
 pub mod deployment;
 pub mod events;
 pub mod memory;
@@ -149,6 +150,7 @@ impl IntoResponse for ExecutorError {
 pub fn rest_router() -> Router<AppState> {
     Router::new()
         .merge(workflows::router())
+        .merge(cockpit::router())
         .merge(approvals::router())
         .merge(deployment::router())
         .merge(ops::router())

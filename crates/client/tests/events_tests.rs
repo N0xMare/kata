@@ -479,6 +479,41 @@ fn frame_stream_preserves_progress_events() {
 }
 
 #[test]
+fn frame_stream_preserves_escrow_events_and_ledger_stream_ignores_them() {
+    let body = concat!(
+        "event: escrow\n",
+        "data: {\"execution_id\":\"01HV0VZTBP7TX5DQ1V0G7WB3SK\",\"elapsed_ms\":30000,",
+        "\"ceiling_microdollars\":500000,\"reserved_microdollars\":50000,",
+        "\"settled_microdollars\":60000,\"remaining_microdollars\":390000,",
+        "\"burn_rate_microdollars_per_min\":120000,\"active_slices\":1,",
+        "\"token_ceiling\":100000,\"tokens_reserved\":10000,\"tokens_settled\":15000,",
+        "\"tokens_remaining\":75000,\"frozen\":false,\"scopes\":[],\"slices\":[]}\n\n",
+        "event: ledger\n",
+        "data: {\"execution_id\":\"01HV0VZTBP7TX5DQ1V0G7WB3SK\",",
+        "\"assignment_id\":\"01HV0VZTBP7TX5DQ1V0G7WB3SM\",",
+        "\"stage_name\":\"implement\",\"new_status\":{\"kind\":\"running\",\"worker_id\":\"w1\"},",
+        "\"output\":null}\n\n",
+    );
+    let frames = parse_frames(body);
+    assert_eq!(frames.len(), 2);
+    match frames[0].0.as_ref().unwrap() {
+        EventFrame::Escrow(summary) => {
+            assert_eq!(summary.execution_id, "01HV0VZTBP7TX5DQ1V0G7WB3SK");
+            assert_eq!(summary.ceiling_microdollars, Some(500_000));
+            assert_eq!(summary.reserved_microdollars, 50_000);
+            assert_eq!(summary.settled_microdollars, 60_000);
+            assert_eq!(summary.remaining_microdollars, Some(390_000));
+            assert_eq!(summary.burn_rate_microdollars_per_min, 120_000);
+            assert_eq!(summary.active_slices, 1);
+        }
+        other => panic!("expected escrow frame, got {other:?}"),
+    }
+    let ledger_only = parse_all(body);
+    assert_eq!(ledger_only.len(), 1);
+    assert!(ledger_only[0].0.is_ok());
+}
+
+#[test]
 fn ledger_stream_ignores_progress_events() {
     let body = concat!(
         "event: progress\n",

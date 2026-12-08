@@ -1,29 +1,59 @@
 import {
   KataApiClient,
+  type CockpitTimelineEvent,
+  type ExecutionDiffResponse,
+  type ExecutionEscrowSummary,
   type ExecutionGraph,
   type ExecutionSummary,
+  type ExecutionTimelineResponse,
+  type GraphNode,
   type PendingApproval,
+  type StageLogTail,
   type WorkerSnapshot,
 } from "./api";
-import { fmtDuration, renderGraphSvg } from "./graph";
+import {
+  applyCockpitSseFrame,
+  computeEscrowMeter,
+  createCockpitStreamState,
+  formatTokens,
+  formatUsd,
+  mergeTimelineEvents,
+  parseUnifiedDiff,
+  renderDiffLinesSafe,
+  type CockpitStreamState,
+  type TimelineKindFilter,
+} from "./cockpit";
+import { buildGraphSvgElement, fmtDuration } from "./graph";
 
 const STORAGE_URL_KEY = "kata.web.apiUrl";
 const STORAGE_TOKEN_KEY = "kata.web.token";
+
+type InspectorTab = "timeline" | "diff" | "stage" | "escrow";
 
 interface AppModel {
   apiUrl: string;
   token: string;
   sseState: "connected" | "reconnecting" | "disconnected";
+  sseExecId: string | null;
   filter: "all" | "active" | "paused" | "completed" | "failed";
   executions: ExecutionSummary[];
   workers: WorkerSnapshot[];
   approvals: PendingApproval[];
   selectedExecId: string | null;
   selectedStage: string | null;
+  activeTab: InspectorTab;
+  timelineFilter: TimelineKindFilter;
+  timelineStageFilter: string | null;
+  diffPathFilter: string | null;
   graph: ExecutionGraph | null;
+  timeline: ExecutionTimelineResponse | null;
+  diff: ExecutionDiffResponse | null;
+  diffLoading: boolean;
   stageOutput: string | null;
+  stream: CockpitStreamState;
   zoom: number;
   error: string | null;
+  toast: { kind: "ok" | "error"; text: string } | null;
   busyAction: boolean;
 }
 
@@ -31,33 +61,117 @@ const model: AppModel = {
   apiUrl: localStorage.getItem(STORAGE_URL_KEY) || "http://127.0.0.1:8400",
   token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
   sseState: "disconnected",
+  sseExecId: null,
   filter: "all",
   executions: [],
   workers: [],
   approvals: [],
   selectedExecId: null,
   selectedStage: null,
+  activeTab: "timeline",
+  timelineFilter: "all",
+  timelineStageFilter: null,
+  diffPathFilter: null,
   graph: null,
+  timeline: null,
+  diff: null,
+  diffLoading: false,
   stageOutput: null,
+  stream: createCockpitStreamState(),
   zoom: 1,
   error: null,
+  toast: null,
   busyAction: false,
 };
 
 let client = new KataApiClient({ apiUrl: model.apiUrl, token: model.token });
 let stopSse: (() => void) | null = null;
 let refreshTimer: number | null = null;
+let sseRefreshDebounce: number | null = null;
+let toastTimer: number | null = null;
+let executionLoadSeq = 0;
 
-function esc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+interface ShellRefs {
+  brandDot: HTMLSpanElement;
+  sseLabel: HTMLSpanElement;
+  urlInput: HTMLInputElement;
+  tokenInput: HTMLInputElement;
+  statsStrip: HTMLElement;
+  sidebarHeadCount: HTMLSpanElement;
+  filtersBar: HTMLElement;
+  runList: HTMLElement;
+  controlBar: HTMLElement;
+  escrowBar: HTMLElement;
+  toastBar: HTMLElement;
+  graphStage: HTMLElement;
+  inspectorTabs: HTMLElement;
+  inspectorBody: HTMLElement;
 }
 
-function fmtUsd(microUsd: number): string {
-  return `$${(microUsd / 1_000_000).toFixed(4)}`;
+let shell: ShellRefs | null = null;
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  opts?: {
+    className?: string;
+    text?: string;
+    title?: string;
+    type?: string;
+    disabled?: boolean;
+    onClick?: (ev: MouseEvent) => void;
+  },
+  ...children: Array<Node | string | null | undefined>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (opts?.className) node.className = opts.className;
+  if (opts?.text !== undefined) node.textContent = opts.text;
+  if (opts?.title) node.title = opts.title;
+  if (opts?.type && "type" in node) {
+    (node as HTMLButtonElement | HTMLInputElement).type = opts.type;
+  }
+  if (opts?.disabled && "disabled" in node) {
+    (node as HTMLButtonElement).disabled = true;
+  }
+  if (opts?.onClick) {
+    const handler = opts.onClick;
+    (node as HTMLElement).addEventListener("click", (ev) => handler(ev));
+  }
+  for (const child of children) {
+    if (child == null) continue;
+    if (typeof child === "string") {
+      node.appendChild(document.createTextNode(child));
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+function fmtClock(atMs: number): string {
+  if (!Number.isFinite(atMs) || atMs <= 0) return "--:--:--";
+  const d = new Date(atMs);
+  return d.toTimeString().slice(0, 8);
+}
+
+function shortSha(sha?: string | null): string {
+  if (!sha) return "—";
+  return sha.length > 12 ? sha.slice(0, 12) : sha;
+}
+
+function showToast(kind: "ok" | "error", text: string): void {
+  model.toast = { kind, text };
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    model.toast = null;
+    renderToast();
+  }, 5000);
+  renderToast();
+}
+
+function activeEscrow(): ExecutionEscrowSummary | null {
+  return model.stream.escrow ?? model.timeline?.escrow ?? model.graph?.escrow ?? null;
 }
 
 function filteredExecutions(): ExecutionSummary[] {
@@ -69,6 +183,44 @@ function filteredExecutions(): ExecutionSummary[] {
     return sorted.filter((e) => e.status === "running" || e.status === "pending");
   }
   return sorted.filter((e) => e.status === model.filter);
+}
+
+function bindSseStream(executionId: string | null): void {
+  if (stopSse) {
+    stopSse();
+    stopSse = null;
+  }
+  model.sseExecId = executionId;
+  stopSse = client.subscribeCockpitEvents(
+    executionId,
+    (frame) => {
+      const next = applyCockpitSseFrame(model.stream, frame, model.selectedExecId);
+      const shouldRefresh = next.needsRefresh;
+      model.stream = shouldRefresh ? { ...next, needsRefresh: false } : next;
+
+      if (frame.event === "escrow") {
+        renderEscrowBar();
+        if (model.activeTab === "escrow") renderInspectorBody();
+      } else if (frame.event === "progress" || frame.event === "progress_lagged") {
+        if (model.activeTab === "timeline" || model.activeTab === "stage") {
+          renderInspectorBody();
+        }
+      } else if (frame.event === "ledger") {
+        if (model.activeTab === "timeline") renderInspectorBody();
+      }
+
+      if (shouldRefresh && sseRefreshDebounce === null) {
+        sseRefreshDebounce = window.setTimeout(() => {
+          sseRefreshDebounce = null;
+          void refreshCluster();
+        }, 250);
+      }
+    },
+    (state) => {
+      model.sseState = state;
+      renderTopbarStatus();
+    },
+  );
 }
 
 async function refreshCluster(): Promise<void> {
@@ -87,23 +239,67 @@ async function refreshCluster(): Promise<void> {
       const sorted = [...executions].sort((a, b) => b.submitted_at_ms - a.submitted_at_ms);
       model.selectedExecId = sorted[0].id;
     }
+
+    if (model.selectedExecId !== model.sseExecId) {
+      model.stream = createCockpitStreamState();
+      bindSseStream(model.selectedExecId);
+    }
+
     if (model.selectedExecId) {
-      await refreshGraph(model.selectedExecId);
+      await refreshExecutionDetail(model.selectedExecId);
     }
   } catch (err) {
     model.error = err instanceof Error ? err.message : String(err);
   }
-  render();
+  renderAll();
 }
 
-async function refreshGraph(executionId: string): Promise<void> {
+async function refreshExecutionDetail(executionId: string): Promise<void> {
+  const seq = ++executionLoadSeq;
   try {
-    model.graph = await client.getGraph(executionId);
+    const [graph, timeline, diff] = await Promise.all([
+      client.getGraph(executionId),
+      client.getTimeline(executionId, { maxLogBytes: 8192, limit: 250 }),
+      client.getDiff(executionId, {
+        path: model.diffPathFilter ?? undefined,
+        maxBytes: 65536,
+      }),
+    ]);
+    if (seq !== executionLoadSeq || model.selectedExecId !== executionId) return;
+
+    model.graph = graph;
+    model.timeline = timeline;
+    model.diff = diff;
+    model.diffLoading = false;
+    if (!model.stream.escrow) {
+      model.stream = { ...model.stream, escrow: timeline.escrow };
+    }
     if (model.selectedStage) {
       await loadStageOutput(executionId, model.selectedStage);
     }
   } catch (err) {
+    if (seq !== executionLoadSeq) return;
+    model.diffLoading = false;
     model.error = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function refreshDiffOnly(executionId: string): Promise<void> {
+  model.diffLoading = true;
+  renderInspectorBody();
+  try {
+    const diff = await client.getDiff(executionId, {
+      path: model.diffPathFilter ?? undefined,
+      maxBytes: 65536,
+    });
+    if (model.selectedExecId === executionId) {
+      model.diff = diff;
+    }
+  } catch (err) {
+    model.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    model.diffLoading = false;
+    renderInspectorBody();
   }
 }
 
@@ -117,46 +313,163 @@ async function loadStageOutput(executionId: string, stage: string): Promise<void
   }
 }
 
+function selectExecution(executionId: string): void {
+  if (model.selectedExecId === executionId) return;
+  model.selectedExecId = executionId;
+  model.selectedStage = null;
+  model.timelineStageFilter = null;
+  model.diffPathFilter = null;
+  model.stageOutput = null;
+  model.graph = null;
+  model.timeline = null;
+  model.diff = null;
+  model.stream = createCockpitStreamState();
+  bindSseStream(executionId);
+  renderAll();
+  void refreshExecutionDetail(executionId).then(renderAll);
+}
+
+function selectStage(stageId: string): void {
+  model.selectedStage = stageId;
+  model.stageOutput = "Loading…";
+  model.activeTab = "stage";
+  renderAll();
+  if (model.selectedExecId) {
+    void loadStageOutput(model.selectedExecId, stageId).then(() => {
+      if (model.selectedStage === stageId) renderInspectorBody();
+    });
+  }
+}
+
 function reconnect(): void {
   localStorage.setItem(STORAGE_URL_KEY, model.apiUrl);
   localStorage.setItem(STORAGE_TOKEN_KEY, model.token);
   client = new KataApiClient({ apiUrl: model.apiUrl, token: model.token });
-  if (stopSse) stopSse();
-  let debounce: number | null = null;
-  stopSse = client.subscribeEvents(
-    () => {
-      if (debounce !== null) return;
-      debounce = window.setTimeout(() => {
-        debounce = null;
-        void refreshCluster();
-      }, 250);
-    },
-    (state) => {
-      model.sseState = state;
-      render();
-    },
-  );
+  model.stream = createCockpitStreamState();
+  bindSseStream(model.selectedExecId);
   void refreshCluster();
 }
 
-async function runAction(fn: () => Promise<unknown>): Promise<void> {
+async function runAction(
+  label: string,
+  fn: () => Promise<unknown>,
+  describeOk?: (res: unknown) => string,
+): Promise<void> {
   model.busyAction = true;
-  render();
+  model.error = null;
+  renderControlBar();
   try {
-    await fn();
+    const result = await fn();
+    showToast("ok", describeOk ? describeOk(result) : `${label} succeeded.`);
     await refreshCluster();
   } catch (err) {
-    model.error = err instanceof Error ? err.message : String(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    model.error = msg;
+    showToast("error", `${label} failed: ${msg}`);
   } finally {
     model.busyAction = false;
-    render();
+    renderAll();
   }
 }
 
-function render(): void {
+function mountShell(): ShellRefs | null {
   const root = document.getElementById("app");
-  if (!root) return;
+  if (!root) return null;
 
+  const brandDot = el("span", { className: "brand-dot disconnected", title: "SSE disconnected" });
+  const sseLabel = el("span", { className: "run-meta", text: "SSE: disconnected" });
+  const brand = el("div", { className: "brand" }, brandDot, el("span", { text: "kata cockpit" }), sseLabel);
+
+  const urlInput = el("input", { type: "text" });
+  urlInput.id = "api-url";
+  urlInput.value = model.apiUrl;
+  urlInput.placeholder = "http://127.0.0.1:8400";
+  urlInput.size = 28;
+  urlInput.addEventListener("input", () => {
+    model.apiUrl = urlInput.value;
+  });
+
+  const tokenInput = el("input", { type: "password" });
+  tokenInput.id = "api-token";
+  tokenInput.value = model.token;
+  tokenInput.placeholder = "Bearer token (optional)";
+  tokenInput.size = 22;
+  tokenInput.addEventListener("input", () => {
+    model.token = tokenInput.value;
+  });
+
+  const connectBtn = el("button", { className: "btn primary", type: "submit", text: "Connect" });
+  const connForm = el("form", { className: "conn-form" }, urlInput, tokenInput, connectBtn);
+  connForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    model.apiUrl = urlInput.value.trim();
+    model.token = tokenInput.value;
+    reconnect();
+  });
+
+  const topbar = el("header", { className: "topbar" }, brand, connForm);
+  const statsStrip = el("section", { className: "stats-strip" });
+
+  const sidebarHeadCount = el("span", { text: "Executions (0)" });
+  const refreshBtn = el("button", {
+    className: "chip",
+    type: "button",
+    text: "Refresh",
+    onClick: () => void refreshCluster(),
+  });
+  const sidebarHead = el("div", { className: "panel-head" }, sidebarHeadCount, refreshBtn);
+  const filtersBar = el("div", { className: "filters" });
+  const runList = el("div", { className: "run-list" });
+  const sidebar = el("aside", { className: "sidebar" }, sidebarHead, filtersBar, runList);
+
+  const controlBar = el("div", { className: "control-bar" });
+  const escrowBar = el("div", { className: "escrow-bar hidden" });
+  const toastBar = el("div", { className: "toast-host" });
+  const graphStage = el("div", { className: "graph-stage" });
+  const canvasPane = el(
+    "section",
+    { className: "canvas-pane" },
+    controlBar,
+    escrowBar,
+    toastBar,
+    graphStage,
+  );
+
+  const inspectorTabs = el("div", { className: "inspector-tabs" });
+  const inspectorBody = el("div", { className: "inspector-body" });
+  const inspector = el("aside", { className: "inspector" }, inspectorTabs, inspectorBody);
+
+  const workspace = el("main", { className: "workspace" }, sidebar, canvasPane, inspector);
+  const shellEl = el("div", { className: "shell" }, topbar, statsStrip, workspace);
+  root.replaceChildren(shellEl);
+
+  return {
+    brandDot,
+    sseLabel,
+    urlInput,
+    tokenInput,
+    statsStrip,
+    sidebarHeadCount,
+    filtersBar,
+    runList,
+    controlBar,
+    escrowBar,
+    toastBar,
+    graphStage,
+    inspectorTabs,
+    inspectorBody,
+  };
+}
+
+function renderTopbarStatus(): void {
+  if (!shell) return;
+  shell.brandDot.className = `brand-dot ${model.sseState}`;
+  shell.brandDot.title = `SSE ${model.sseState}`;
+  shell.sseLabel.textContent = `SSE: ${model.sseState}`;
+}
+
+function renderStatsStrip(): void {
+  if (!shell) return;
   const runningCount = model.executions.filter(
     (e) => e.status === "running" || e.status === "pending",
   ).length;
@@ -171,263 +484,969 @@ function render(): void {
     0,
   );
 
+  const statCard = (label: string, value: string, tone = "", title?: string) =>
+    el(
+      "div",
+      { className: "stat-card", title },
+      el("span", { className: "stat-label", text: label }),
+      el("span", { className: `stat-val ${tone}`.trim(), text: value }),
+    );
+
+  const workerTitle = model.workers
+    .map((w) => `${w.id} (${w.transport}: ${w.capabilities.join(",")})`)
+    .join("\n");
+
+  shell.statsStrip.replaceChildren(
+    statCard("Running", String(runningCount), "accent"),
+    statCard("Paused", String(pausedCount), "violet"),
+    statCard("Active Procs", String(activeProcs), "accent"),
+    statCard("Workers", `${aliveWorkers}/${model.workers.length}`, "green", workerTitle),
+    statCard("Approvals", String(model.approvals.length), "amber"),
+    statCard("Total Spend", formatUsd(totalCost)),
+  );
+}
+
+function renderSidebar(): void {
+  if (!shell) return;
+  shell.sidebarHeadCount.textContent = `Executions (${model.executions.length})`;
+
+  const filters: Array<AppModel["filter"]> = ["all", "active", "paused", "completed", "failed"];
+  shell.filtersBar.replaceChildren(
+    ...filters.map((f) =>
+      el("button", {
+        className: `chip ${model.filter === f ? "active" : ""}`,
+        type: "button",
+        text: f,
+        onClick: () => {
+          model.filter = f;
+          renderSidebar();
+        },
+      }),
+    ),
+  );
+
+  const runs = filteredExecutions();
+  if (runs.length === 0) {
+    shell.runList.replaceChildren(el("div", { className: "empty-state", text: "No executions found." }));
+    return;
+  }
+
+  const prevScroll = shell.runList.scrollTop;
+  const items = runs.map((e) => {
+    const elapsed = (e.finished_at_ms ?? Date.now()) - (e.started_at_ms ?? e.submitted_at_ms);
+    return el(
+      "button",
+      {
+        className: `run-item ${model.selectedExecId === e.id ? "selected" : ""}`,
+        type: "button",
+        onClick: () => selectExecution(e.id),
+      },
+      el(
+        "div",
+        { className: "run-row" },
+        el("span", { className: "run-name", text: e.workflow_name }),
+        el("span", { className: `badge ${e.status}`, text: e.status }),
+      ),
+      el(
+        "div",
+        { className: "run-row run-meta" },
+        el("span", { text: `${e.id.slice(0, 12)}…` }),
+        el("span", { text: `${fmtDuration(elapsed)} · ${formatUsd(e.running_cost_micro_usd || 0)}` }),
+      ),
+    );
+  });
+  shell.runList.replaceChildren(...items);
+  shell.runList.scrollTop = prevScroll;
+}
+
+function renderToast(): void {
+  if (!shell) return;
+  if (!model.toast) {
+    shell.toastBar.replaceChildren();
+    return;
+  }
+  const banner = el(
+    "div",
+    { className: `toast-banner ${model.toast.kind}` },
+    el("span", { text: model.toast.text }),
+    el("button", {
+      className: "chip",
+      type: "button",
+      text: "Dismiss",
+      onClick: () => {
+        model.toast = null;
+        renderToast();
+      },
+    }),
+  );
+  shell.toastBar.replaceChildren(banner);
+}
+
+function renderControlBar(): void {
+  if (!shell) return;
   const g = model.graph;
-  const selectedNode =
-    g && model.selectedStage
-      ? g.nodes.find((n) => n.id === model.selectedStage) ?? null
-      : null;
-
-  const runsHtml = filteredExecutions()
-    .map((e) => {
-      const elapsed =
-        (e.finished_at_ms ?? Date.now()) - (e.started_at_ms ?? e.submitted_at_ms);
-      return `
-        <button class="run-item ${model.selectedExecId === e.id ? "selected" : ""}" data-exec-id="${esc(e.id)}">
-          <div class="run-row">
-            <span class="run-name">${esc(e.workflow_name)}</span>
-            <span class="badge ${e.status}">${esc(e.status)}</span>
-          </div>
-          <div class="run-row run-meta">
-            <span>${esc(e.id.slice(0, 12))}…</span>
-            <span>${fmtDuration(elapsed)} · ${fmtUsd(e.running_cost_micro_usd || 0)}</span>
-          </div>
-        </button>`;
-    })
-    .join("");
-
   const isTerminal =
-    g && (g.status === "completed" || g.status === "failed" || g.status === "cancelled");
+    g != null && (g.status === "completed" || g.status === "failed" || g.status === "cancelled");
   const pendingApproval = g?.pending_approvals[0] ?? null;
+  const ws = g?.workspace ?? null;
 
-  root.innerHTML = `
-    <div class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-dot ${model.sseState}" title="SSE ${model.sseState}"></span>
-          <span>kata</span>
-          <span class="run-meta">SSE: ${model.sseState}</span>
-        </div>
-        <form class="conn-form" id="conn-form">
-          <input id="api-url" type="text" value="${esc(model.apiUrl)}" placeholder="http://127.0.0.1:8400" size="28" />
-          <input id="api-token" type="password" value="${esc(model.token)}" placeholder="Bearer token (optional)" size="22" />
-          <button class="btn primary" type="submit">Connect</button>
-        </form>
-      </header>
+  const left = el("div", { className: "run-row control-meta" });
+  if (g) {
+    left.append(
+      el("strong", { text: g.workflow_name }),
+      el("span", { className: `badge ${g.status}`, text: g.status }),
+      el("span", {
+        className: "run-meta",
+        text: `${g.is_cyclic ? "cyclic loop" : "DAG"} · ${fmtDuration(g.elapsed_ms)} · ${formatUsd(g.running_cost_micro_usd)}`,
+      }),
+    );
+    if (ws?.parked && ws.parked_ref) {
+      left.append(
+        el("span", {
+          className: "badge parked",
+          text: `parked: ${ws.parked_ref}`,
+        }),
+      );
+    }
+  } else {
+    left.append(el("span", { className: "run-meta", text: "Select an execution to inspect live cockpit" }));
+  }
 
-      <section class="stats-strip">
-        <div class="stat-card"><span class="stat-label">Running</span><span class="stat-val accent">${runningCount}</span></div>
-        <div class="stat-card"><span class="stat-label">Paused</span><span class="stat-val violet">${pausedCount}</span></div>
-        <div class="stat-card"><span class="stat-label">Active Procs</span><span class="stat-val accent">${activeProcs}</span></div>
-        <div class="stat-card" title="${esc(model.workers.map((w) => `${w.id} (${w.transport}: ${w.capabilities.join(",")})`).join("\n"))}">
-          <span class="stat-label">Workers</span><span class="stat-val green">${aliveWorkers}/${model.workers.length}</span>
-        </div>
-        <div class="stat-card"><span class="stat-label">Approvals</span><span class="stat-val amber">${model.approvals.length}</span></div>
-        <div class="stat-card"><span class="stat-label">Spend</span><span class="stat-val">${fmtUsd(totalCost)}</span></div>
-      </section>
-
-      <main class="workspace">
-        <aside class="sidebar">
-          <div class="panel-head">
-            <span>Executions (${model.executions.length})</span>
-            <button class="chip" id="btn-refresh">Refresh</button>
-          </div>
-          <div class="filters">
-            ${(["all", "active", "paused", "completed", "failed"] as const)
-              .map(
-                (f) =>
-                  `<button class="chip ${model.filter === f ? "active" : ""}" data-filter="${f}">${f}</button>`,
-              )
-              .join("")}
-          </div>
-          <div class="run-list">
-            ${runsHtml || `<div class="empty-state">No executions found.</div>`}
-          </div>
-        </aside>
-
-        <section class="canvas-pane">
-          <div class="control-bar">
-            <div class="run-row" style="gap:10px">
-              ${
-                g
-                  ? `<strong>${esc(g.workflow_name)}</strong>
-                     <span class="badge ${g.status}">${esc(g.status)}</span>
-                     <span class="run-meta">${g.is_cyclic ? "cyclic loop" : "DAG"} · ${fmtDuration(g.elapsed_ms)} · ${fmtUsd(g.running_cost_micro_usd)}</span>`
-                  : `<span class="run-meta">Select an execution to visualize its graph</span>`
-              }
-            </div>
-            <div class="run-row" style="gap:6px">
-              <button class="btn" id="zoom-out" title="Zoom out">−</button>
-              <button class="btn" id="zoom-reset" title="Reset zoom">${Math.round(model.zoom * 100)}%</button>
-              <button class="btn" id="zoom-in" title="Zoom in">+</button>
-              ${
-                g && !isTerminal && !g.paused
-                  ? `<button class="btn warn" id="act-pause" ${model.busyAction ? "disabled" : ""}>Pause</button>`
-                  : ""
-              }
-              ${
-                g && g.paused
-                  ? `<button class="btn primary" id="act-resume" ${model.busyAction ? "disabled" : ""}>Resume</button>`
-                  : ""
-              }
-              ${
-                g && !isTerminal
-                  ? `<button class="btn danger" id="act-cancel" ${model.busyAction ? "disabled" : ""}>Stop</button>`
-                  : ""
-              }
-              ${
-                pendingApproval
-                  ? `<button class="btn approve" id="act-approve" ${model.busyAction ? "disabled" : ""}>Approve ${esc(pendingApproval.stage_name)}</button>
-                     <button class="btn danger" id="act-reject" ${model.busyAction ? "disabled" : ""}>Reject</button>`
-                  : ""
-              }
-              ${
-                g && g.status === "completed"
-                  ? `<button class="btn approve" id="act-promote" ${model.busyAction ? "disabled" : ""}>Promote</button>`
-                  : ""
-              }
-            </div>
-          </div>
-
-          <div class="graph-stage">
-            ${
-              model.error
-                ? `<div class="error-banner">${esc(model.error)}</div>`
-                : g
-                  ? `<div style="transform: scale(${model.zoom}); transform-origin: center;">
-                       ${renderGraphSvg(g, model.selectedStage)}
-                     </div>`
-                  : `<div class="empty-state">Connect to a kata-control node to inspect live workflow graphs.</div>`
-            }
-          </div>
-        </section>
-
-        <aside class="inspector">
-          <div class="panel-head">
-            <span>${selectedNode ? `Stage · ${esc(selectedNode.id)}` : "Execution Details"}</span>
-          </div>
-          <div class="inspector-body">
-            ${
-              selectedNode && g
-                ? `
-                  <dl class="kv">
-                    <dt>State</dt><dd>${esc(selectedNode.state)}</dd>
-                    <dt>Kind</dt><dd>${esc(selectedNode.kind)}</dd>
-                    <dt>Agent</dt><dd>${esc(selectedNode.agent)}</dd>
-                    <dt>Worker</dt><dd>${esc(selectedNode.worker_id ?? "—")}</dd>
-                    <dt>Sandbox</dt><dd>${esc(selectedNode.sandbox ?? "—")}</dd>
-                    <dt>Iterations</dt><dd>${selectedNode.iterations}</dd>
-                    <dt>Duration</dt><dd>${fmtDuration(selectedNode.duration_ms)}</dd>
-                  </dl>
-                  <div class="stat-label">Stage Output (tail-bounded)</div>
-                  <pre class="log-box">${esc(model.stageOutput ?? "Loading…")}</pre>
-                `
-                : g
-                  ? `
-                    <dl class="kv">
-                      <dt>Execution</dt><dd>${esc(g.execution_id)}</dd>
-                      <dt>Status</dt><dd>${esc(g.status)}</dd>
-                      <dt>Topology</dt><dd>${g.is_cyclic ? `Cyclic (${g.loops.length} loop)` : "Acyclic DAG"}</dd>
-                      <dt>Stages</dt><dd>${g.stats.completed_stages}/${g.stats.total_stages} done (${g.stats.active_stages} active)</dd>
-                      <dt>Elapsed</dt><dd>${fmtDuration(g.elapsed_ms)}</dd>
-                      <dt>Spend</dt><dd>${fmtUsd(g.running_cost_micro_usd)}</dd>
-                      ${g.pause_reason ? `<dt>Pause Reason</dt><dd>${esc(g.pause_reason)}</dd>` : ""}
-                    </dl>
-                    ${g.error ? `<div class="error-banner">${esc(g.error)}</div>` : ""}
-                    <div class="empty-state">Click any stage node in the graph to inspect its output.</div>
-                  `
-                  : `<div class="empty-state">No execution selected.</div>`
-            }
-          </div>
-        </aside>
-      </main>
-    </div>
-  `;
-
-  // Wire listeners
-  document.getElementById("conn-form")?.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    model.apiUrl = (document.getElementById("api-url") as HTMLInputElement).value.trim();
-    model.token = (document.getElementById("api-token") as HTMLInputElement).value;
-    reconnect();
-  });
-
-  document.getElementById("btn-refresh")?.addEventListener("click", () => {
-    void refreshCluster();
-  });
-
-  root.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      model.filter = btn.dataset.filter as AppModel["filter"];
-      render();
-    });
-  });
-
-  root.querySelectorAll<HTMLButtonElement>("[data-exec-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      model.selectedExecId = btn.dataset.execId ?? null;
-      model.selectedStage = null;
-      model.stageOutput = null;
-      if (model.selectedExecId) {
-        void refreshGraph(model.selectedExecId).then(render);
-      }
-    });
-  });
-
-  root.querySelectorAll<SVGGElement>("[data-stage-id]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const stageId = el.dataset.stageId ?? null;
-      model.selectedStage = stageId;
-      model.stageOutput = "Loading…";
-      render();
-      if (model.selectedExecId && stageId) {
-        void loadStageOutput(model.selectedExecId, stageId).then(render);
-      }
-    });
-  });
-
-  document.getElementById("zoom-in")?.addEventListener("click", () => {
-    model.zoom = Math.min(2, +(model.zoom + 0.15).toFixed(2));
-    render();
-  });
-  document.getElementById("zoom-out")?.addEventListener("click", () => {
-    model.zoom = Math.max(0.4, +(model.zoom - 0.15).toFixed(2));
-    render();
-  });
-  document.getElementById("zoom-reset")?.addEventListener("click", () => {
-    model.zoom = 1;
-    render();
-  });
+  const actions = el("div", { className: "run-row control-actions" });
+  actions.append(
+    el("button", {
+      className: "btn",
+      type: "button",
+      text: "−",
+      title: "Zoom out",
+      onClick: () => {
+        model.zoom = Math.max(0.4, +(model.zoom - 0.15).toFixed(2));
+        renderGraphStage();
+        renderControlBar();
+      },
+    }),
+    el("button", {
+      className: "btn",
+      type: "button",
+      text: `${Math.round(model.zoom * 100)}%`,
+      title: "Reset zoom",
+      onClick: () => {
+        model.zoom = 1;
+        renderGraphStage();
+        renderControlBar();
+      },
+    }),
+    el("button", {
+      className: "btn",
+      type: "button",
+      text: "+",
+      title: "Zoom in",
+      onClick: () => {
+        model.zoom = Math.min(2, +(model.zoom + 0.15).toFixed(2));
+        renderGraphStage();
+        renderControlBar();
+      },
+    }),
+  );
 
   if (g) {
-    document.getElementById("act-pause")?.addEventListener("click", () => {
-      void runAction(() => client.pause(g.execution_id));
-    });
-    document.getElementById("act-resume")?.addEventListener("click", () => {
-      void runAction(() => client.resume(g.execution_id));
-    });
-    document.getElementById("act-cancel")?.addEventListener("click", () => {
-      void runAction(() => client.cancel(g.execution_id));
-    });
-    document.getElementById("act-promote")?.addEventListener("click", () => {
-      void runAction(() => client.promote(g.execution_id));
-    });
+    if (!isTerminal && !g.paused) {
+      actions.append(
+        el("button", {
+          className: "btn warn",
+          type: "button",
+          text: "Pause",
+          disabled: model.busyAction,
+          onClick: () => void runAction("Pause", () => client.pause(g.execution_id)),
+        }),
+      );
+    }
+    if (g.paused) {
+      actions.append(
+        el("button", {
+          className: "btn primary",
+          type: "button",
+          text: "Resume",
+          disabled: model.busyAction,
+          onClick: () => void runAction("Resume", () => client.resume(g.execution_id)),
+        }),
+      );
+    }
+    if (!isTerminal) {
+      actions.append(
+        el("button", {
+          className: "btn danger",
+          type: "button",
+          text: "Stop",
+          disabled: model.busyAction,
+          onClick: () => {
+            if (window.confirm(`Stop and cancel execution ${g.execution_id}?`)) {
+              void runAction("Stop", () => client.cancel(g.execution_id));
+            }
+          },
+        }),
+      );
+    }
     if (pendingApproval) {
-      document.getElementById("act-approve")?.addEventListener("click", () => {
-        void runAction(() => client.approve(g.execution_id, pendingApproval.assignment_id));
-      });
-      document.getElementById("act-reject")?.addEventListener("click", () => {
-        const reason = window.prompt("Rejection reason:", "rejected via dashboard");
-        if (reason !== null) {
-          void runAction(() =>
-            client.reject(g.execution_id, pendingApproval.assignment_id, reason),
-          );
-        }
-      });
+      actions.append(
+        el("button", {
+          className: "btn approve",
+          type: "button",
+          text: `Approve ${pendingApproval.stage_name}`,
+          disabled: model.busyAction,
+          onClick: () =>
+            void runAction(
+              "Approve",
+              () => client.approve(g.execution_id, pendingApproval.assignment_id),
+              () => `Approved stage ${pendingApproval.stage_name}.`,
+            ),
+        }),
+        el("button", {
+          className: "btn danger",
+          type: "button",
+          text: "Reject",
+          disabled: model.busyAction,
+          onClick: () => {
+            const reason = window.prompt(
+              `Reject stage "${pendingApproval.stage_name}" — reason:`,
+              "rejected via cockpit",
+            );
+            if (reason !== null && reason.trim() !== "") {
+              if (
+                window.confirm(
+                  `Confirm rejecting stage "${pendingApproval.stage_name}" on ${g.execution_id}?`,
+                )
+              ) {
+                void runAction(
+                  "Reject",
+                  () => client.reject(g.execution_id, pendingApproval.assignment_id, reason.trim()),
+                  () => `Rejected stage ${pendingApproval.stage_name}.`,
+                );
+              }
+            }
+          },
+        }),
+      );
+    }
+
+    const canPromote = ws ? ws.can_promote : g.status === "completed";
+    const showPromote = canPromote || (ws != null && ws.has_candidate && ws.promotion_blockers.length > 0);
+    if (showPromote) {
+      const blockers = ws?.promotion_blockers.join("; ") ?? "";
+      actions.append(
+        el("button", {
+          className: "btn approve",
+          type: "button",
+          text: "Promote",
+          title: canPromote ? "Promote candidate commit onto trunk" : `Blocked: ${blockers}`,
+          disabled: model.busyAction || !canPromote,
+          onClick: () => {
+            const filesNote =
+              model.diff && model.diff.available
+                ? ` (${model.diff.changed_files.length} changed file(s))`
+                : "";
+            if (window.confirm(`Promote execution ${g.execution_id}${filesNote} onto trunk?`)) {
+              void runAction(
+                "Promote",
+                () => client.promote(g.execution_id),
+                () => `Promoted execution ${g.execution_id} onto trunk.`,
+              );
+            }
+          },
+        }),
+      );
+    }
+
+    const canPark = ws ? ws.can_park : g.status === "completed";
+    const showPark = canPark || (ws != null && ws.has_candidate && !ws.parked && ws.parking_blockers.length > 0);
+    if (showPark) {
+      const blockers = ws?.parking_blockers.join("; ") ?? "";
+      actions.append(
+        el("button", {
+          className: "btn primary",
+          type: "button",
+          text: "Park",
+          title: canPark ? "Park candidate commit on a bookmark/branch ref" : `Blocked: ${blockers}`,
+          disabled: model.busyAction || !canPark,
+          onClick: () => {
+            const refName = window.prompt(
+              "Optional park ref name (leave blank for default):",
+              "",
+            );
+            if (refName !== null) {
+              void runAction(
+                "Park",
+                () => client.park(g.execution_id, refName),
+                (res) => {
+                  const parked = res as { parked_ref?: string };
+                  return parked?.parked_ref
+                    ? `Parked candidate at ${parked.parked_ref}.`
+                    : `Parked execution ${g.execution_id}.`;
+                },
+              );
+            }
+          },
+        }),
+      );
+    }
+  }
+
+  shell.controlBar.replaceChildren(left, actions);
+}
+
+function renderEscrowBar(): void {
+  if (!shell) return;
+  const escrow = activeEscrow();
+  if (!escrow) {
+    shell.escrowBar.className = "escrow-bar hidden";
+    shell.escrowBar.replaceChildren();
+    return;
+  }
+
+  const meter = computeEscrowMeter(escrow);
+  shell.escrowBar.className = `escrow-bar ${meter.frozen ? "escrow-frozen" : ""}`.trim();
+
+  const barTrack = el("div", { className: "escrow-track" });
+  const settledFill = el("div", { className: "escrow-fill settled" });
+  settledFill.style.width = `${meter.settledPct}%`;
+  const reservedFill = el("div", { className: "escrow-fill reserved" });
+  reservedFill.style.width = `${meter.reservedPct}%`;
+  barTrack.append(settledFill, reservedFill);
+
+  const metrics = el(
+    "div",
+    { className: "escrow-metrics" },
+    el("span", { className: "escrow-label", text: "ESCROW" }),
+    el("span", {
+      className: "escrow-val",
+      text: `${meter.settledUsd} settled`,
+    }),
+    el("span", {
+      className: "escrow-val amber",
+      text: `+ ${meter.reservedUsd} reserved`,
+    }),
+    el("span", {
+      className: "escrow-val muted",
+      text: `/ ${meter.ceilingUsd}`,
+    }),
+    meter.hasCeiling
+      ? el("span", {
+          className: "escrow-val green",
+          text: `${meter.remainingUsd} left (${meter.usedPct.toFixed(1)}%)`,
+        })
+      : null,
+    el("span", {
+      className: "escrow-pill burn",
+      text: `Burn: ${meter.burnRateLabel}`,
+    }),
+    el("span", {
+      className: "escrow-pill slices",
+      text: `Active slices: ${meter.activeSlices}`,
+    }),
+    meter.tokenSummary
+      ? el("span", { className: "escrow-pill tokens", text: meter.tokenSummary })
+      : null,
+    meter.frozen
+      ? el("span", {
+          className: "escrow-pill frozen",
+          text: `FROZEN${meter.frozenReason ? `: ${meter.frozenReason}` : ""}`,
+        })
+      : null,
+  );
+
+  shell.escrowBar.replaceChildren(metrics, barTrack);
+}
+
+function renderGraphStage(): void {
+  if (!shell) return;
+  if (model.error && !model.graph) {
+    shell.graphStage.replaceChildren(el("div", { className: "error-banner", text: model.error }));
+    return;
+  }
+  if (!model.graph) {
+    shell.graphStage.replaceChildren(
+      el("div", {
+        className: "empty-state",
+        text: "Connect to a kata-control node to inspect live workflow graphs.",
+      }),
+    );
+    return;
+  }
+
+  const wrapper = el("div", { className: "graph-zoom-wrap" });
+  wrapper.style.transform = `scale(${model.zoom})`;
+  wrapper.style.transformOrigin = "center";
+  wrapper.appendChild(
+    buildGraphSvgElement(document, model.graph, model.selectedStage, (stageId) =>
+      selectStage(stageId),
+    ),
+  );
+
+  if (model.error) {
+    const container = el(
+      "div",
+      { className: "graph-stage-col" },
+      el("div", { className: "error-banner", text: model.error }),
+      wrapper,
+    );
+    shell.graphStage.replaceChildren(container);
+  } else {
+    shell.graphStage.replaceChildren(wrapper);
+  }
+}
+
+function renderInspectorTabs(): void {
+  if (!shell) return;
+  const diffCount = model.diff?.available ? model.diff.changed_files.length : 0;
+  const tabs: Array<{ id: InspectorTab; label: string }> = [
+    { id: "timeline", label: "Timeline & Logs" },
+    { id: "diff", label: diffCount > 0 ? `Diff (${diffCount})` : "Diff" },
+    { id: "stage", label: model.selectedStage ? `Stage · ${model.selectedStage}` : "Overview" },
+    { id: "escrow", label: "Escrow" },
+  ];
+
+  shell.inspectorTabs.replaceChildren(
+    ...tabs.map((t) =>
+      el("button", {
+        className: `tab-btn ${model.activeTab === t.id ? "active" : ""}`,
+        type: "button",
+        text: t.label,
+        onClick: () => {
+          model.activeTab = t.id;
+          renderInspectorTabs();
+          renderInspectorBody();
+        },
+      }),
+    ),
+  );
+}
+
+function renderTimelineRow(ev: CockpitTimelineEvent): HTMLElement {
+  const metaParts: string[] = [];
+  if (ev.stage) metaParts.push(ev.stage);
+  if (ev.model) metaParts.push(ev.model);
+  if (ev.status) metaParts.push(ev.status);
+  if (ev.tool_call_id) metaParts.push(`#${ev.tool_call_id.slice(0, 8)}`);
+
+  return el(
+    "div",
+    { className: `tl-row kind-${ev.kind}` },
+    el(
+      "div",
+      { className: "tl-head" },
+      el("span", { className: "tl-time", text: fmtClock(ev.at_ms) }),
+      el("span", { className: `tl-kind kind-${ev.kind}`, text: ev.kind }),
+      metaParts.length > 0
+        ? el("span", { className: "tl-meta", text: metaParts.join(" · ") })
+        : null,
+    ),
+    ev.detail ? el("div", { className: "tl-detail", text: ev.detail }) : null,
+  );
+}
+
+function renderStageLogCard(tail: StageLogTail): HTMLElement {
+  const liveLines = model.stream.liveStagePreviews[tail.stage] ?? [];
+  const headerMeta = [
+    tail.state,
+    tail.source,
+    tail.tool_calls > 0 ? `${tail.tool_calls} tools` : null,
+    tail.model_calls > 0 ? `${tail.model_calls} model` : null,
+    tail.truncated ? "tail-bounded" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const card = el(
+    "div",
+    { className: "log-card" },
+    el(
+      "div",
+      { className: "log-card-head" },
+      el("strong", { text: tail.stage }),
+      el("span", { className: "run-meta", text: headerMeta }),
+    ),
+  );
+
+  if (tail.stdout_tail) {
+    card.append(
+      el("div", { className: "stat-label", text: "stdout" }),
+      el("pre", { className: "log-box compact", text: tail.stdout_tail }),
+    );
+  }
+  if (tail.stderr_tail) {
+    card.append(
+      el("div", { className: "stat-label", text: "stderr" }),
+      el("pre", { className: "log-box compact stderr", text: tail.stderr_tail }),
+    );
+  }
+  if (!tail.stdout_tail && !tail.stderr_tail && liveLines.length > 0) {
+    card.append(
+      el("div", { className: "stat-label", text: "live progress" }),
+      el("pre", { className: "log-box compact", text: liveLines.join("\n") }),
+    );
+  }
+  if (!tail.stdout_tail && !tail.stderr_tail && liveLines.length === 0) {
+    card.append(el("div", { className: "run-meta", text: "No log output captured yet." }));
+  }
+  return card;
+}
+
+function renderTimelineTab(container: HTMLElement): void {
+  if (!model.selectedExecId) {
+    container.replaceChildren(el("div", { className: "empty-state", text: "No execution selected." }));
+    return;
+  }
+
+  const kindFilters: Array<{ id: TimelineKindFilter; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "tools", label: "Tool / Model" },
+    { id: "logs", label: "Logs" },
+    { id: "stages", label: "Stages" },
+  ];
+
+  const filterRow = el("div", { className: "inline-chips" });
+  for (const kf of kindFilters) {
+    filterRow.append(
+      el("button", {
+        className: `chip ${model.timelineFilter === kf.id ? "active" : ""}`,
+        type: "button",
+        text: kf.label,
+        onClick: () => {
+          model.timelineFilter = kf.id;
+          renderInspectorBody();
+        },
+      }),
+    );
+  }
+
+  const stageNames = Array.from(
+    new Set([
+      ...(model.graph?.nodes.map((n) => n.id) ?? []),
+      ...(model.timeline?.stage_logs.map((l) => l.stage) ?? []),
+    ]),
+  );
+  if (stageNames.length > 0) {
+    const stageRow = el("div", { className: "inline-chips" });
+    stageRow.append(
+      el("button", {
+        className: `chip ${model.timelineStageFilter === null ? "active" : ""}`,
+        type: "button",
+        text: "All stages",
+        onClick: () => {
+          model.timelineStageFilter = null;
+          renderInspectorBody();
+        },
+      }),
+    );
+    for (const st of stageNames) {
+      stageRow.append(
+        el("button", {
+          className: `chip ${model.timelineStageFilter === st ? "active" : ""}`,
+          type: "button",
+          text: st,
+          onClick: () => {
+            model.timelineStageFilter = st;
+            renderInspectorBody();
+          },
+        }),
+      );
+    }
+    container.append(filterRow, stageRow);
+  } else {
+    container.append(filterRow);
+  }
+
+  if (model.stream.progressLagged) {
+    container.append(
+      el("div", {
+        className: "warn-banner",
+        text: "Live progress stream lagged; some intermediate log frames were skipped.",
+      }),
+    );
+  }
+
+  const events = mergeTimelineEvents(
+    model.timeline?.events ?? [],
+    model.stream.liveEvents,
+    model.timelineFilter,
+    model.timelineStageFilter,
+  );
+
+  const feedTitle = el("div", {
+    className: "section-head",
+    text: `Event & Tool-Call Timeline (${events.length})`,
+  });
+  container.append(feedTitle);
+
+  if (events.length === 0) {
+    container.append(
+      el("div", { className: "empty-state", text: "No matching timeline events yet." }),
+    );
+  } else {
+    const feed = el("div", { className: "tl-feed" });
+    for (const ev of events) {
+      feed.appendChild(renderTimelineRow(ev));
+    }
+    container.append(feed);
+  }
+
+  const stageLogs = (model.timeline?.stage_logs ?? []).filter(
+    (l) => !model.timelineStageFilter || l.stage === model.timelineStageFilter,
+  );
+  if (stageLogs.length > 0) {
+    container.append(
+      el("div", { className: "section-head", text: `Stage Log Tails (${stageLogs.length})` }),
+    );
+    for (const tail of stageLogs) {
+      container.append(renderStageLogCard(tail));
     }
   }
 }
 
+function renderDiffTab(container: HTMLElement): void {
+  const execId = model.selectedExecId;
+  if (!execId) {
+    container.replaceChildren(el("div", { className: "empty-state", text: "No execution selected." }));
+    return;
+  }
+  if (model.diffLoading) {
+    container.replaceChildren(el("div", { className: "empty-state", text: "Loading candidate diff…" }));
+    return;
+  }
+  const diff = model.diff;
+  if (!diff) {
+    container.replaceChildren(el("div", { className: "empty-state", text: "Diff not loaded yet." }));
+    return;
+  }
+  if (!diff.available) {
+    container.replaceChildren(
+      el("div", {
+        className: "empty-state",
+        text: diff.unavailable_reason || "No candidate diff available for this execution.",
+      }),
+    );
+    return;
+  }
+
+  const meta = el(
+    "div",
+    { className: "diff-meta" },
+    el("span", {
+      className: "run-meta",
+      title: `${diff.base_commit ?? ""}..${diff.head_commit ?? ""}`,
+      text: `${shortSha(diff.base_commit)}..${shortSha(diff.head_commit)}`,
+    }),
+    diff.parked_ref
+      ? el("span", { className: "badge parked", text: diff.parked_ref })
+      : null,
+    diff.truncated
+      ? el("span", {
+          className: "badge paused",
+          text: `truncated (${diff.total_bytes ?? "?"}B)`,
+        })
+      : null,
+    el("button", {
+      className: "chip",
+      type: "button",
+      text: "Reload",
+      onClick: () => void refreshDiffOnly(execId),
+    }),
+  );
+  container.append(meta);
+
+  if (diff.changed_files.length > 0) {
+    const fileChips = el("div", { className: "inline-chips" });
+    fileChips.append(
+      el("button", {
+        className: `chip ${model.diffPathFilter === null ? "active" : ""}`,
+        type: "button",
+        text: `All files (${diff.changed_files.length})`,
+        onClick: () => {
+          model.diffPathFilter = null;
+          void refreshDiffOnly(execId);
+        },
+      }),
+    );
+    for (const file of diff.changed_files) {
+      fileChips.append(
+        el("button", {
+          className: `chip ${model.diffPathFilter === file ? "active" : ""}`,
+          type: "button",
+          text: file,
+          onClick: () => {
+            model.diffPathFilter = file;
+            void refreshDiffOnly(execId);
+          },
+        }),
+      );
+    }
+    container.append(fileChips);
+  }
+
+  const parsed = parseUnifiedDiff(diff.diff);
+  if (parsed.length === 0) {
+    container.append(
+      el("div", { className: "empty-state", text: "Candidate has no textual diff changes." }),
+    );
+    return;
+  }
+
+  const diffBox = el("div", { className: "diff-viewer" });
+  renderDiffLinesSafe(document, diffBox, parsed);
+  container.append(diffBox);
+}
+
+function kvList(entries: Array<[string, string]>): HTMLDListElement {
+  const dl = el("dl", { className: "kv" });
+  for (const [k, v] of entries) {
+    dl.append(el("dt", { text: k }), el("dd", { text: v }));
+  }
+  return dl;
+}
+
+function renderStageOrOverviewTab(container: HTMLElement): void {
+  const g = model.graph;
+  if (!g) {
+    container.replaceChildren(el("div", { className: "empty-state", text: "No execution selected." }));
+    return;
+  }
+  const selectedNode: GraphNode | null = model.selectedStage
+    ? g.nodes.find((n) => n.id === model.selectedStage) ?? null
+    : null;
+
+  if (selectedNode) {
+    const tail = model.timeline?.stage_logs.find((l) => l.stage === selectedNode.id) ?? null;
+    const entries: Array<[string, string]> = [
+      ["Stage", selectedNode.id],
+      ["State", selectedNode.state],
+      ["Kind", selectedNode.kind],
+      ["Agent", selectedNode.agent],
+      ["Worker", selectedNode.worker_id ?? "—"],
+      ["Attempt", selectedNode.attempt_id ?? "—"],
+      ["Sandbox", selectedNode.sandbox ?? "—"],
+      ["Iterations", String(selectedNode.iterations)],
+      ["Duration", fmtDuration(selectedNode.duration_ms)],
+    ];
+    if (tail) {
+      entries.push(["Tool Calls", String(tail.tool_calls)]);
+      entries.push(["Model Calls", String(tail.model_calls)]);
+      if (tail.model_reported) entries.push(["Model", tail.model_reported]);
+      if (tail.stop_reason) entries.push(["Stop Reason", tail.stop_reason]);
+      if (tail.scratch_commits > 0) entries.push(["Scratch Commits", String(tail.scratch_commits)]);
+    }
+
+    container.append(
+      el(
+        "div",
+        { className: "run-row" },
+        el("span", { className: "section-head", text: `Stage · ${selectedNode.id}` }),
+        el("button", {
+          className: "chip",
+          type: "button",
+          text: "Execution overview",
+          onClick: () => {
+            model.selectedStage = null;
+            renderInspectorTabs();
+            renderInspectorBody();
+          },
+        }),
+      ),
+      kvList(entries),
+    );
+
+    const liveLines = model.stream.liveStagePreviews[selectedNode.id] ?? [];
+    if (selectedNode.live_preview || liveLines.length > 0) {
+      const previewText =
+        liveLines.length > 0 ? liveLines.join("\n") : selectedNode.live_preview ?? "";
+      container.append(
+        el("div", { className: "stat-label", text: "Live Progress" }),
+        el("pre", { className: "log-box compact", text: previewText }),
+      );
+    }
+
+    container.append(
+      el("div", { className: "stat-label", text: "Stage Output (tail-bounded)" }),
+      el("pre", { className: "log-box", text: model.stageOutput ?? "Loading…" }),
+    );
+    return;
+  }
+
+  const ws = g.workspace;
+  const overviewEntries: Array<[string, string]> = [
+    ["Execution", g.execution_id],
+    ["Status", g.status],
+    ["Topology", g.is_cyclic ? `Cyclic (${g.loops.length} loop)` : "Acyclic DAG"],
+    [
+      "Stages",
+      `${g.stats.completed_stages}/${g.stats.total_stages} done (${g.stats.active_stages} active)`,
+    ],
+    ["Elapsed", fmtDuration(g.elapsed_ms)],
+    ["Spend", formatUsd(g.running_cost_micro_usd)],
+  ];
+  if (g.pause_reason) overviewEntries.push(["Pause Reason", g.pause_reason]);
+  if (ws) {
+    overviewEntries.push(["Promotion", ws.promotion_status]);
+    overviewEntries.push(["Parking", ws.parked_ref ? `parked (${ws.parked_ref})` : ws.parking_status]);
+  }
+  container.append(kvList(overviewEntries));
+
+  if (ws && ws.promotion_blockers.length > 0) {
+    container.append(
+      el("div", {
+        className: "warn-banner",
+        text: `Promotion blockers: ${ws.promotion_blockers.join("; ")}`,
+      }),
+    );
+  }
+  if (g.error) {
+    container.append(el("div", { className: "error-banner", text: g.error }));
+  }
+  if (g.pending_approvals.length > 0) {
+    container.append(
+      el("div", {
+        className: "warn-banner",
+        text: `Pending approval on stage "${g.pending_approvals[0].stage_name}"${g.pending_approvals[0].reason ? `: ${g.pending_approvals[0].reason}` : ""}`,
+      }),
+    );
+  }
+  container.append(
+    el("div", {
+      className: "empty-state",
+      text: "Click any stage node in the graph to inspect its output and telemetry.",
+    }),
+  );
+}
+
+function renderEscrowTab(container: HTMLElement): void {
+  const escrow = activeEscrow();
+  if (!escrow) {
+    container.replaceChildren(
+      el("div", { className: "empty-state", text: "No escrow telemetry available." }),
+    );
+    return;
+  }
+  const meter = computeEscrowMeter(escrow);
+  container.append(
+    kvList([
+      ["Settled", meter.settledUsd],
+      ["Reserved", meter.reservedUsd],
+      ["Remaining", meter.remainingUsd],
+      ["Ceiling", meter.ceilingUsd],
+      ["Burn Rate", meter.burnRateLabel],
+      ["Active Slices", String(meter.activeSlices)],
+      ["Tokens", meter.tokenSummary ?? "0"],
+      ["Frozen", meter.frozen ? meter.frozenReason ?? "yes" : "no"],
+    ]),
+  );
+
+  container.append(
+    el("div", { className: "section-head", text: `Budget Scopes (${escrow.scopes.length})` }),
+  );
+  if (escrow.scopes.length === 0) {
+    container.append(
+      el("div", { className: "run-meta", text: "No durable gateway budget scopes recorded." }),
+    );
+  } else {
+    const list = el("div", { className: "escrow-list" });
+    for (const s of escrow.scopes) {
+      list.append(
+        el(
+          "div",
+          { className: "escrow-card" },
+          el(
+            "div",
+            { className: "run-row" },
+            el("strong", { text: s.scope_id }),
+            s.frozen_reason
+              ? el("span", { className: "badge failed", text: `frozen: ${s.frozen_reason}` })
+              : el("span", { className: "badge completed", text: "active" }),
+          ),
+          el("div", {
+            className: "run-meta",
+            text: `cost: ${formatUsd(s.settled_microdollars)} settled · ${formatUsd(s.reserved_microdollars)} res · cap ${s.ceiling_microdollars != null ? formatUsd(s.ceiling_microdollars) : "∞"}`,
+          }),
+          el("div", {
+            className: "run-meta",
+            text: `tokens: ${formatTokens(s.tokens_settled)} settled · ${formatTokens(s.tokens_reserved)} res · cap ${s.token_ceiling != null ? formatTokens(s.token_ceiling) : "∞"}`,
+          }),
+        ),
+      );
+    }
+    container.append(list);
+  }
+
+  container.append(
+    el("div", { className: "section-head", text: `Gateway Slices (${escrow.slices.length})` }),
+  );
+  if (escrow.slices.length === 0) {
+    container.append(
+      el("div", { className: "run-meta", text: "No gateway escrow slices issued." }),
+    );
+  } else {
+    const list = el("div", { className: "escrow-list" });
+    for (const sl of escrow.slices) {
+      list.append(
+        el(
+          "div",
+          { className: "escrow-card" },
+          el(
+            "div",
+            { className: "run-row" },
+            el("strong", { text: `${sl.stage_id} (${sl.protocol})` }),
+            el("span", { className: `badge ${sl.status === "open" ? "running" : "completed"}`, text: sl.status }),
+          ),
+          el("div", {
+            className: "run-meta",
+            text: `slice ${sl.slice_id.slice(0, 10)}… · spent ${formatUsd(sl.spent_cost_microdollars)} / grant ${sl.grant_cost_microdollars != null ? formatUsd(sl.grant_cost_microdollars) : "∞"} · refills ${sl.refill_count}`,
+          }),
+          el("div", {
+            className: "run-meta",
+            text: `tokens ${formatTokens(sl.spent_tokens)} / ${sl.grant_tokens != null ? formatTokens(sl.grant_tokens) : "∞"}${sl.has_unknown_usage ? " · unknown usage" : ""}`,
+          }),
+        ),
+      );
+    }
+    container.append(list);
+  }
+}
+
+function renderInspectorBody(): void {
+  if (!shell) return;
+  const prevScroll = shell.inspectorBody.scrollTop;
+  const frag = document.createDocumentFragment();
+  const wrapper = el("div", { className: "inspector-stack" });
+
+  if (model.activeTab === "timeline") {
+    renderTimelineTab(wrapper);
+  } else if (model.activeTab === "diff") {
+    renderDiffTab(wrapper);
+  } else if (model.activeTab === "stage") {
+    renderStageOrOverviewTab(wrapper);
+  } else {
+    renderEscrowTab(wrapper);
+  }
+
+  frag.appendChild(wrapper);
+  shell.inspectorBody.replaceChildren(frag);
+  shell.inspectorBody.scrollTop = prevScroll;
+}
+
+function renderAll(): void {
+  renderTopbarStatus();
+  renderStatsStrip();
+  renderSidebar();
+  renderControlBar();
+  renderEscrowBar();
+  renderToast();
+  renderGraphStage();
+  renderInspectorTabs();
+  renderInspectorBody();
+}
+
+shell = mountShell();
+renderAll();
 reconnect();
+
 refreshTimer = window.setInterval(() => {
   if (document.visibilityState === "visible") {
     void refreshCluster();
@@ -437,4 +1456,6 @@ refreshTimer = window.setInterval(() => {
 window.addEventListener("beforeunload", () => {
   if (stopSse) stopSse();
   if (refreshTimer !== null) window.clearInterval(refreshTimer);
+  if (sseRefreshDebounce !== null) window.clearTimeout(sseRefreshDebounce);
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
 });

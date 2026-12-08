@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  applyCockpitSseFrame,
+  computeEscrowMeter,
+  createCockpitStreamState,
+  createSseBuffer,
+  feedSseChunk,
+  formatBurnRate,
+  formatTokens,
+  formatUsd,
+  MAX_LIVE_EVENTS,
+  mergeTimelineEvents,
+  parseUnifiedDiff,
+  renderDiffLinesSafe,
+  type SafeDomDocument,
+  type SafeDomElement,
+} from "./cockpit.ts";
+
+class MockElement implements SafeDomElement<MockElement> {
+  readonly tag: string;
+  className = "";
+  textContent: string | null = null;
+  readonly children: MockElement[] = [];
+
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+
+  get innerHTML(): string {
+    throw new Error("XSS violation: innerHTML read is forbidden");
+  }
+
+  set innerHTML(_val: string) {
+    throw new Error("XSS violation: innerHTML write is forbidden");
+  }
+
+  appendChild<T extends MockElement>(child: T): T {
+    this.children.push(child);
+    return child;
+  }
+}
+
+function makeMockDoc(): SafeDomDocument<MockElement> {
+  return {
+    createElement(tag: string): MockElement {
+      return new MockElement(tag);
+    },
+  };
+}
+
+describe("unified diff parsing and zero-XSS rendering", () => {
+  it("parses headers, hunks, additions, deletions, context, and line numbers", () => {
+    const raw = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -10,4 +10,5 @@ export function demo() {",
+      " const keep = true;",
+      "-const oldVal = 1;",
+      "+const newVal = 2;",
+      "+const extra = 3;",
+      " return keep;",
+      "\\ No newline at end of file",
+      "",
+    ].join("\r\n");
+
+    const lines = parseUnifiedDiff(raw);
+    assert.equal(lines.length, 11);
+    assert.equal(lines[0].kind, "file_header");
+    assert.equal(lines[4].kind, "hunk");
+    assert.deepEqual(lines[5], {
+      kind: "context",
+      oldLine: 10,
+      newLine: 10,
+      text: " const keep = true;",
+    });
+    assert.deepEqual(lines[6], {
+      kind: "del",
+      oldLine: 11,
+      newLine: null,
+      text: "-const oldVal = 1;",
+    });
+    assert.deepEqual(lines[7], {
+      kind: "add",
+      oldLine: null,
+      newLine: 11,
+      text: "+const newVal = 2;",
+    });
+    assert.deepEqual(lines[8], {
+      kind: "add",
+      oldLine: null,
+      newLine: 12,
+      text: "+const extra = 3;",
+    });
+    assert.deepEqual(lines[9], {
+      kind: "context",
+      oldLine: 12,
+      newLine: 13,
+      text: " return keep;",
+    });
+    assert.equal(lines[10].kind, "context");
+    assert.equal(lines[10].oldLine, null);
+  });
+
+  it("renders adversarial HTML/XSS payloads strictly via textContent with zero innerHTML", () => {
+    const xssDiff = [
+      "@@ -1,2 +1,2 @@",
+      '-<img src=x onerror="alert(1)">',
+      '+<script>alert("xss")</script>',
+    ].join("\n");
+
+    const parsed = parseUnifiedDiff(xssDiff);
+    const doc = makeMockDoc();
+    const container = new MockElement("div");
+
+    renderDiffLinesSafe(doc, container, parsed);
+
+    assert.equal(container.children.length, 3);
+    assert.equal(container.children[0].className, "diff-line diff-hunk");
+    assert.equal(container.children[1].className, "diff-line diff-del");
+    assert.equal(container.children[1].children[0].textContent, "1");
+    assert.equal(container.children[1].children[1].textContent, "");
+    assert.equal(container.children[1].children[2].textContent, '-<img src=x onerror="alert(1)">');
+
+    assert.equal(container.children[2].className, "diff-line diff-add");
+    assert.equal(container.children[2].children[0].textContent, "");
+    assert.equal(container.children[2].children[1].textContent, "1");
+    assert.equal(container.children[2].children[2].textContent, '+<script>alert("xss")</script>');
+  });
+
+  it("enforces zero innerHTML / outerHTML / insertAdjacentHTML across all dashboard source files", () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const files = readdirSync(srcDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
+    assert.ok(files.length >= 4, "expected dashboard source files");
+    const forbidden = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b|\[\s*["'](innerHTML|outerHTML|insertAdjacentHTML)["']\s*\]|document\.write\s*\(/;
+    for (const file of files) {
+      const contents = readFileSync(join(srcDir, file), "utf8");
+      assert.doesNotMatch(contents, forbidden, `forbidden HTML sink found in ${file}`);
+    }
+  });
+});
+
+describe("escrow formatting and burn-rate meter", () => {
+  it("formats microdollars, burn rates, and token counts cleanly", () => {
+    assert.equal(formatUsd(0), "$0.0000");
+    assert.equal(formatUsd(-500), "$0.0000");
+    assert.equal(formatUsd(125_400), "$0.1254");
+    assert.equal(formatUsd(2_500_000), "$2.5000");
+    assert.equal(formatBurnRate(0), "$0.0000/min");
+    assert.equal(formatBurnRate(45_000), "$0.0450/min");
+    assert.equal(formatTokens(420), "420");
+    assert.equal(formatTokens(12_500), "12.5k");
+    assert.equal(formatTokens(1_500_000), "1.50M");
+  });
+
+  it("computes bounded escrow meter percentages, tokens, and frozen state", () => {
+    const meter = computeEscrowMeter({
+      execution_id: "exec-1",
+      elapsed_ms: 60_000,
+      ceiling_microdollars: 1_000_000,
+      reserved_microdollars: 250_000,
+      settled_microdollars: 350_000,
+      remaining_microdollars: 400_000,
+      burn_rate_microdollars_per_min: 350_000,
+      active_slices: 2,
+      token_ceiling: 100_000,
+      tokens_reserved: 5_000,
+      tokens_settled: 20_000,
+      tokens_remaining: 75_000,
+      frozen: true,
+      frozen_reason: "scope_exhausted",
+      scopes: [],
+      slices: [],
+    });
+
+    assert.equal(meter.hasCeiling, true);
+    assert.equal(meter.settledUsd, "$0.3500");
+    assert.equal(meter.reservedUsd, "$0.2500");
+    assert.equal(meter.remainingUsd, "$0.4000");
+    assert.equal(meter.ceilingUsd, "$1.0000");
+    assert.equal(meter.burnRateLabel, "$0.3500/min");
+    assert.equal(meter.settledPct, 35);
+    assert.equal(meter.reservedPct, 25);
+    assert.equal(meter.usedPct, 60);
+    assert.equal(meter.activeSlices, 2);
+    assert.equal(meter.frozen, true);
+    assert.equal(meter.frozenReason, "scope_exhausted");
+    assert.equal(meter.tokenSummary, "20.0k (+5.0k res) / 100.0k tok");
+  });
+
+  it("handles unbounded ceilings, zero burn rate, and clamps overflow safely", () => {
+    const unbounded = computeEscrowMeter({
+      execution_id: "exec-2",
+      elapsed_ms: 0,
+      ceiling_microdollars: null,
+      reserved_microdollars: 0,
+      settled_microdollars: 0,
+      remaining_microdollars: null,
+      burn_rate_microdollars_per_min: 0,
+      active_slices: 0,
+      token_ceiling: null,
+      tokens_reserved: 0,
+      tokens_settled: 0,
+      tokens_remaining: null,
+      frozen: false,
+      frozen_reason: null,
+      scopes: [],
+      slices: [],
+    });
+    assert.equal(unbounded.hasCeiling, false);
+    assert.equal(unbounded.ceilingUsd, "unbounded");
+    assert.equal(unbounded.remainingUsd, "—");
+    assert.equal(unbounded.burnRateLabel, "idle");
+    assert.equal(unbounded.tokenSummary, null);
+
+    const overflow = computeEscrowMeter({
+      execution_id: "exec-3",
+      elapsed_ms: 1000,
+      ceiling_microdollars: 100_000,
+      reserved_microdollars: 80_000,
+      settled_microdollars: 90_000,
+      remaining_microdollars: 0,
+      burn_rate_microdollars_per_min: 50_000,
+      active_slices: 1,
+      token_ceiling: null,
+      tokens_reserved: 0,
+      tokens_settled: 0,
+      tokens_remaining: null,
+      frozen: false,
+      frozen_reason: null,
+      scopes: [],
+      slices: [],
+    });
+    assert.equal(overflow.settledPct, 90);
+    assert.equal(overflow.reservedPct, 10);
+    assert.equal(overflow.usedPct, 100);
+  });
+});
+
+describe("SSE chunk parsing and cockpit state transitions", () => {
+  it("parses frames split across arbitrary chunk boundaries and ignores comments", () => {
+    const buf = createSseBuffer();
+    const first = feedSseChunk(buf, ":keepalive\r\n\r\nid: 7\r\nevent: ledger\r\ndata: {\"a\":");
+    assert.equal(first.length, 0);
+
+    const second = feedSseChunk(
+      buf,
+      "1}\r\n\r\nevent: escrow\ndata: {\"execution_id\":\"e1\"}\n\n",
+    );
+    assert.equal(second.length, 2);
+    assert.deepEqual(second[0], { id: 7, event: "ledger", data: '{"a":1}' });
+    assert.deepEqual(second[1], { id: null, event: "escrow", data: '{"execution_id":"e1"}' });
+  });
+
+  it("applies escrow, progress, ledger, and progress_lagged frames cleanly and bounds ring size", () => {
+    let state = createCockpitStreamState();
+
+    // Matching escrow frame updates live escrow snapshot.
+    state = applyCockpitSseFrame(
+      state,
+      {
+        id: null,
+        event: "escrow",
+        data: JSON.stringify({
+          execution_id: "exec-A",
+          elapsed_ms: 30_000,
+          ceiling_microdollars: 500_000,
+          reserved_microdollars: 100_000,
+          settled_microdollars: 50_000,
+          remaining_microdollars: 350_000,
+          burn_rate_microdollars_per_min: 100_000,
+          active_slices: 1,
+          token_ceiling: null,
+          tokens_reserved: 0,
+          tokens_settled: 0,
+          tokens_remaining: null,
+          frozen: false,
+          frozen_reason: null,
+          scopes: [],
+          slices: [],
+        }),
+      },
+      "exec-A",
+    );
+    assert.equal(state.escrow?.settled_microdollars, 50_000);
+    assert.equal(state.escrow?.active_slices, 1);
+
+    // Mismatched escrow frame is ignored.
+    const unchanged = applyCockpitSseFrame(
+      state,
+      {
+        id: null,
+        event: "escrow",
+        data: JSON.stringify({ execution_id: "exec-OTHER", settled_microdollars: 999 }),
+      },
+      "exec-A",
+    );
+    assert.equal(unchanged.escrow?.settled_microdollars, 50_000);
+
+    // Matching progress frame appends to liveEvents and liveStagePreviews.
+    state = applyCockpitSseFrame(
+      state,
+      {
+        id: null,
+        event: "progress",
+        data: JSON.stringify({
+          execution_id: "exec-A",
+          assignment_id: "att-1",
+          stage_name: "code",
+          byte_offset: 128,
+          preview: "running cargo test...",
+          at_ms: 1700000001000,
+        }),
+      },
+      "exec-A",
+    );
+    assert.equal(state.liveEvents.length, 1);
+    assert.equal(state.liveEvents[0].kind, "stage_progress");
+    assert.deepEqual(state.liveStagePreviews["code"], ["running cargo test..."]);
+
+    // Matching ledger frame updates seq, sets needsRefresh, and records stage_transition.
+    state = applyCockpitSseFrame(
+      state,
+      {
+        id: 42,
+        event: "ledger",
+        data: JSON.stringify({
+          execution_id: "exec-A",
+          assignment_id: "att-1",
+          stage_name: "code",
+          new_status: { kind: "completed", worker_id: "w-1" },
+        }),
+      },
+      "exec-A",
+    );
+    assert.equal(state.lastSeq, 42);
+    assert.equal(state.needsRefresh, true);
+    assert.equal(state.liveEvents.length, 2);
+    assert.equal(state.liveEvents[1].kind, "stage_transition");
+    assert.equal(state.liveEvents[1].detail, "worker=w-1");
+
+    // progress_lagged toggles flag without throwing; malformed JSON is ignored safely.
+    state = applyCockpitSseFrame(state, { id: null, event: "progress_lagged", data: "{}" }, "exec-A");
+    assert.equal(state.progressLagged, true);
+
+    const beforeBad = state;
+    state = applyCockpitSseFrame(state, { id: null, event: "escrow", data: "{not-json" }, "exec-A");
+    assert.equal(state, beforeBad);
+
+    // Ring buffer never exceeds MAX_LIVE_EVENTS.
+    for (let i = 0; i < MAX_LIVE_EVENTS + 30; i += 1) {
+      state = applyCockpitSseFrame(
+        state,
+        {
+          id: null,
+          event: "progress",
+          data: JSON.stringify({
+            execution_id: "exec-A",
+            assignment_id: "att-1",
+            stage_name: "code",
+            byte_offset: i,
+            preview: `line ${i}`,
+            at_ms: 1700000002000 + i,
+          }),
+        },
+        "exec-A",
+      );
+    }
+    assert.equal(state.liveEvents.length, MAX_LIVE_EVENTS);
+    assert.equal(state.liveEvents[state.liveEvents.length - 1].detail, `line ${MAX_LIVE_EVENTS + 29}`);
+  });
+
+  it("merges, deduplicates, and filters durable + live timeline events", () => {
+    const durable = [
+      {
+        seq: 1,
+        at_ms: 1000,
+        kind: "stage_transition",
+        stage: "plan",
+        attempt_id: "a1",
+        state: "running",
+        detail: "worker=w1",
+      },
+      {
+        at_ms: 1100,
+        kind: "tool_call",
+        stage: "code",
+        attempt_id: "a2",
+        tool_call_id: "tc1",
+        detail: "read_file src/lib.rs",
+      },
+      {
+        at_ms: 1200,
+        kind: "model_call",
+        stage: "code",
+        attempt_id: "a2",
+        model: "mock-model",
+        detail: "in=100 out=40",
+      },
+    ];
+    const live = [
+      // Duplicate of durable seq 1
+      {
+        seq: 1,
+        at_ms: 1000,
+        kind: "stage_transition",
+        stage: "plan",
+        attempt_id: "a1",
+        state: "running",
+        detail: "worker=w1",
+      },
+      {
+        at_ms: 1300,
+        kind: "stage_progress",
+        stage: "code",
+        attempt_id: "a2",
+        detail: "compiling...",
+      },
+    ];
+
+    assert.equal(mergeTimelineEvents(durable, live, "all", null).length, 4);
+    assert.equal(mergeTimelineEvents(durable, live, "tools", null).length, 2);
+    assert.equal(mergeTimelineEvents(durable, live, "logs", null).length, 1);
+    assert.equal(mergeTimelineEvents(durable, live, "stages", null).length, 1);
+    assert.equal(mergeTimelineEvents(durable, live, "all", "code").length, 3);
+    assert.equal(mergeTimelineEvents(durable, live, "tools", "plan").length, 0);
+  });
+});
