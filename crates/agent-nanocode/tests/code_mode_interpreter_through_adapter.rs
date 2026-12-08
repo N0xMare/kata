@@ -118,100 +118,110 @@ fn ends_recorded(session: &mut dyn AgentSession) -> Vec<SessionEvidenceEvent> {
 async fn a_bind_flood_is_a_heap_hit_on_both_kinds_and_ends_no_interpreter() {
     install_code_mode_limits();
 
-    let mock = MockProvider::start(vec![
-        claude_code_reply("r1", TEXT),
-        claude_code_reply("r2", BIND_FLOOD),
-        claude_code_reply("r3", TEXT),
-        claude_text_reply("DONE"),
-    ])
-    .await;
-    let (mut session, _witness) = open(&anthropic(&mock.url), DoubleConfig::default());
-    let outcome = turn(session.as_mut(), &anthropic_prompt("flood bound functions")).await;
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        4,
-        "anthropic: one model call per response: {outcome:?}"
-    );
-    let told = tool_result_texts(&requests[2], "toolu_r2").expect("the model was told the flood");
-    let [header, error, report] = told.as_slice() else {
-        panic!("anthropic: the flood's result is its header, error and report: {told:?}");
+    let messages = async {
+        let mock = MockProvider::start(vec![
+            claude_code_reply("r1", TEXT),
+            claude_code_reply("r2", BIND_FLOOD),
+            claude_code_reply("r3", TEXT),
+            claude_text_reply("DONE"),
+        ])
+        .await;
+        let (mut session, _witness) = open(&anthropic(&mock.url), DoubleConfig::default());
+        let outcome = turn(session.as_mut(), &anthropic_prompt("flood bound functions")).await;
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            4,
+            "anthropic: one model call per response: {outcome:?}"
+        );
+        let told =
+            tool_result_texts(&requests[2], "toolu_r2").expect("the model was told the flood");
+        let [header, error, report] = told.as_slice() else {
+            panic!("anthropic: the flood's result is its header, error and report: {told:?}");
+        };
+        assert!(
+            header.starts_with("Script failed")
+                && error == OUT_OF_MEMORY
+                && *report == memory_report(),
+            "anthropic: the flood failed on the heap limit: {told:?}"
+        );
+        let ran = tool_result_texts(&requests[3], "toolu_r3").expect("the model was told cell 3");
+        assert!(
+            ran.iter().any(|text| text == "a cell ran"),
+            "anthropic: the cell after the flood ran: {ran:?}"
+        );
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("anthropic: a heap hit is a cell outcome, not a turn outcome: {outcome:?}");
+        };
+        assert_eq!(response, "DONE");
+        assert_eq!(
+            ends_recorded(session.as_mut()),
+            [SessionEvidenceEvent::CodeModeLimit {
+                which: "memory".into()
+            }],
+            "anthropic: the evidence records the heap hit, and no interpreter end"
+        );
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "anthropic: {close:?}");
     };
-    assert!(
-        header.starts_with("Script failed") && error == OUT_OF_MEMORY && *report == memory_report(),
-        "anthropic: the flood failed on the heap limit: {told:?}"
-    );
-    let ran = tool_result_texts(&requests[3], "toolu_r3").expect("the model was told cell 3");
-    assert!(
-        ran.iter().any(|text| text == "a cell ran"),
-        "anthropic: the cell after the flood ran: {ran:?}"
-    );
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("anthropic: a heap hit is a cell outcome, not a turn outcome: {outcome:?}");
-    };
-    assert_eq!(response, "DONE");
-    assert_eq!(
-        ends_recorded(session.as_mut()),
-        [SessionEvidenceEvent::CodeModeLimit {
-            which: "memory".into()
-        }],
-        "anthropic: the evidence records the heap hit, and no interpreter end"
-    );
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "anthropic: {close:?}");
 
-    let mock = MockProvider::start(vec![
-        code_reply("r1", TEXT, usage(1, 0, 1)),
-        code_reply("r2", BIND_FLOOD, usage(1, 0, 1)),
-        code_reply("r3", TEXT, usage(1, 0, 1)),
-        message_reply("r4", "DONE", usage(1, 0, 1)),
-    ])
-    .await;
-    let (mut session, _witness) = open(&openai(&mock.url, None), DoubleConfig::default());
-    let outcome = turn(session.as_mut(), &openai_prompt("flood bound functions")).await;
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        4,
-        "openai: one model call per response: {outcome:?}"
-    );
-    assert!(header_of(&requests[2], "call_r2").starts_with("Script failed"));
-    assert_eq!(
-        call_outputs(&requests[2], "call_r2")
-            .iter()
-            .map(output_texts)
-            .collect::<Vec<_>>(),
-        [
-            vec![header_of(&requests[2], "call_r2"), OUT_OF_MEMORY.to_owned()],
-            vec![memory_report()]
-        ],
-        "openai: the flood failed on the heap limit, and the report follows as an output of its \
-         own"
-    );
-    assert_eq!(
-        call_outputs(&requests[3], "call_r3")
-            .iter()
-            .map(output_texts)
-            .collect::<Vec<_>>(),
-        [vec![
-            header_of(&requests[3], "call_r3"),
-            "a cell ran".to_owned()
-        ]],
-        "openai: the cell after the flood ran"
-    );
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("openai: a heap hit is a cell outcome, not a turn outcome: {outcome:?}");
+    let responses = async {
+        let mock = MockProvider::start(vec![
+            code_reply("r1", TEXT, usage(1, 0, 1)),
+            code_reply("r2", BIND_FLOOD, usage(1, 0, 1)),
+            code_reply("r3", TEXT, usage(1, 0, 1)),
+            message_reply("r4", "DONE", usage(1, 0, 1)),
+        ])
+        .await;
+        let (mut session, _witness) = open(&openai(&mock.url, None), DoubleConfig::default());
+        let outcome = turn(session.as_mut(), &openai_prompt("flood bound functions")).await;
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            4,
+            "openai: one model call per response: {outcome:?}"
+        );
+        assert!(header_of(&requests[2], "call_r2").starts_with("Script failed"));
+        assert_eq!(
+            call_outputs(&requests[2], "call_r2")
+                .iter()
+                .map(output_texts)
+                .collect::<Vec<_>>(),
+            [
+                vec![header_of(&requests[2], "call_r2"), OUT_OF_MEMORY.to_owned()],
+                vec![memory_report()]
+            ],
+            "openai: the flood failed on the heap limit, and the report follows as an output of \
+             its own"
+        );
+        assert_eq!(
+            call_outputs(&requests[3], "call_r3")
+                .iter()
+                .map(output_texts)
+                .collect::<Vec<_>>(),
+            [vec![
+                header_of(&requests[3], "call_r3"),
+                "a cell ran".to_owned()
+            ]],
+            "openai: the cell after the flood ran"
+        );
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("openai: a heap hit is a cell outcome, not a turn outcome: {outcome:?}");
+        };
+        assert_eq!(response, "DONE");
+        assert_eq!(
+            ends_recorded(session.as_mut()),
+            [SessionEvidenceEvent::CodeModeLimit {
+                which: "memory".into()
+            }],
+            "openai: the evidence records the heap hit, and no interpreter end"
+        );
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "openai: {close:?}");
     };
-    assert_eq!(response, "DONE");
-    assert_eq!(
-        ends_recorded(session.as_mut()),
-        [SessionEvidenceEvent::CodeModeLimit {
-            which: "memory".into()
-        }],
-        "openai: the evidence records the heap hit, and no interpreter end"
-    );
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "openai: {close:?}");
+
+    // Both kinds run concurrently on independent sessions and interpreter processes.
+    tokio::join!(messages, responses);
 
     let peak = peak_resident_bytes();
     assert!(

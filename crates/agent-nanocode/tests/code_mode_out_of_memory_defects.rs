@@ -29,6 +29,7 @@ mod quickjs_threads;
 mod code_mode_engine;
 
 use std::collections::BTreeSet;
+use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
 use code_mode_engine::{Cell, MIB, TRIVIAL, run};
@@ -69,6 +70,19 @@ const FORMER_DEFECTS: [&str; 3] = [
 
 /// The control: an operation that allocates objects, an array and a string.
 const CONTROL: &str = "return [1, { a: [2] }, 'x' + [3]];";
+
+/// Every operation the test sweeps, in order.
+const OPERATIONS: [&str; 4] = [
+    CONTROL,
+    FORMER_DEFECTS[0],
+    FORMER_DEFECTS[1],
+    FORMER_DEFECTS[2],
+];
+
+/// Selects one operation from [`OPERATIONS`] in a child process so all four
+/// sweeps run concurrently with isolated `live_workers: 1` and `/proc` child
+/// lists.
+const OPERATION_ENV: &str = "KATA_TEST_OOM_DEFECT_OPERATION";
 
 /// A cell that pads its heap to leave `headroom` of the `free` bytes a cell
 /// starts with, runs `operation` in a function of its own, and notifies
@@ -215,8 +229,10 @@ async fn sweep(operation: &str) -> Sweep {
 /// with the supervisor's report of its interpreter's end).
 #[tokio::test]
 async fn no_former_quickjs_out_of_memory_defect_ends_an_interpreter() {
-    install(LIMITS, Program::this_executable()).expect("the only limits this binary installs");
-    for operation in std::iter::once(CONTROL).chain(FORMER_DEFECTS) {
+    if let Ok(raw) = std::env::var(OPERATION_ENV) {
+        let index: usize = raw.parse().expect("an operation index");
+        let operation = OPERATIONS[index];
+        install(LIMITS, Program::this_executable()).expect("the only limits this binary installs");
         let sweep = sweep(operation).await;
         assert!(
             sweep.ran > 0,
@@ -231,5 +247,43 @@ async fn no_former_quickjs_out_of_memory_defect_ends_an_interpreter() {
             "{operation}: {sweep:?}"
         );
         assert_eq!(sweep.interpreters.len(), 1, "{operation}: {sweep:?}");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("this test binary");
+    let outcomes = futures::future::join_all(OPERATIONS.into_iter().enumerate().map(
+        |(index, operation)| {
+            let exe = exe.clone();
+            async move {
+                let output = tokio::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "no_former_quickjs_out_of_memory_defect_ends_an_interpreter",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(OPERATION_ENV, index.to_string())
+                    .output()
+                    .await
+                    .expect("run one sweep in a child");
+                (operation, output)
+            }
+        },
+    ))
+    .await;
+
+    for (operation, output) in outcomes {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{operation}: child ended {:?} (signal {:?}):\n{stderr}",
+            output.status,
+            output.status.signal()
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "{operation}: child did not pass its one sweep:\n{stdout}\n{stderr}"
+        );
     }
 }

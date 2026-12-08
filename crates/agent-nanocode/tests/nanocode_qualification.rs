@@ -3422,9 +3422,13 @@ async fn a_panic_unwinding_through_a_turn_still_ends_it() {
 
 /// A toolhost that swallows `Shutdown` (no `Bye`, no exit) is killed after the
 /// grace, and the kill's exit is what `close` reports, on either kind.
+///
+/// The kinds run concurrently, each on a session, mock and double of its own:
+/// each `close` waits out its graces on real time, so in sequence the cell cost
+/// their sum.
 #[tokio::test]
 async fn close_escalates_past_a_swallowed_shutdown() {
-    for kind in KINDS {
+    futures::future::join_all(KINDS.map(|kind| async move {
         let mock = MockProvider::start(vec![kind.answer("r1", "ok")]).await;
         let config = DoubleConfig {
             swallow_shutdown: true,
@@ -3450,7 +3454,8 @@ async fn close_escalates_past_a_swallowed_shutdown() {
             "{kind:?}: {:?}",
             witness.kinds()
         );
-    }
+    }))
+    .await;
 }
 
 /// How long `close` waits on each of its steps (`CLOSE_GRACE` in

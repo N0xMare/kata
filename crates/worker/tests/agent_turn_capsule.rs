@@ -1429,39 +1429,44 @@ fn told_for_cell(
 /// did not record a limit kata reported (fewer than two `memory` records).
 #[tokio::test]
 async fn a_turn_whose_cells_hit_the_heap_completes_and_its_later_cells_run() {
-    for kind in [
-        kata_types::agent::AdapterKind::NanocodeOpenai,
-        kata_types::agent::AdapterKind::NanocodeAnthropic,
-    ] {
-        let (requests, evidence) =
-            nanocode_cells_through_the_worker(kind, &CELLS_AFTER_HEAP_HITS).await;
-        assert_eq!(requests.len(), 6, "{kind:?}: one model call per response");
-        let last = &requests[5];
-        for (cell, told) in (1..).zip(TOLD_AFTER_HEAP_HITS) {
-            let texts = told_for_cell(kind, last, cell);
-            let (header, told) = match told {
-                None => (
-                    "Script failed",
-                    texts.iter().any(|text| text.ends_with(OUT_OF_MEMORY))
-                        && texts.iter().any(|text| text == MEMORY_REPORT),
-                ),
-                Some(own) => (
-                    "Script completed",
-                    texts.iter().any(|text| text == own)
-                        && !texts.iter().any(|text| text.contains("memory")),
-                ),
-            };
-            assert!(
-                texts.first().is_some_and(|first| first.starts_with(header)) && told,
-                "{kind:?}: cell {cell} told the model: {texts:?}"
+    // Both kinds run concurrently on independent rigs, mocks and interpreter processes.
+    futures::future::join_all(
+        [
+            kata_types::agent::AdapterKind::NanocodeOpenai,
+            kata_types::agent::AdapterKind::NanocodeAnthropic,
+        ]
+        .map(|kind| async move {
+            let (requests, evidence) =
+                nanocode_cells_through_the_worker(kind, &CELLS_AFTER_HEAP_HITS).await;
+            assert_eq!(requests.len(), 6, "{kind:?}: one model call per response");
+            let last = &requests[5];
+            for (cell, told) in (1..).zip(TOLD_AFTER_HEAP_HITS) {
+                let texts = told_for_cell(kind, last, cell);
+                let (header, told) = match told {
+                    None => (
+                        "Script failed",
+                        texts.iter().any(|text| text.ends_with(OUT_OF_MEMORY))
+                            && texts.iter().any(|text| text == MEMORY_REPORT),
+                    ),
+                    Some(own) => (
+                        "Script completed",
+                        texts.iter().any(|text| text == own)
+                            && !texts.iter().any(|text| text.contains("memory")),
+                    ),
+                };
+                assert!(
+                    texts.first().is_some_and(|first| first.starts_with(header)) && told,
+                    "{kind:?}: cell {cell} told the model: {texts:?}"
+                );
+            }
+            assert_eq!(
+                limits_in(&evidence),
+                ["memory", "memory"],
+                "{kind:?}: {evidence:?}"
             );
-        }
-        assert_eq!(
-            limits_in(&evidence),
-            ["memory", "memory"],
-            "{kind:?}: {evidence:?}"
-        );
-    }
+        }),
+    )
+    .await;
 }
 
 /// A cell that yields at 200 ms and then waits a minute on a timer: running,
@@ -2522,8 +2527,16 @@ fn a_call_its_connection_drops() -> impl Iterator<Item = mock_provider::Reply> {
 /// shutdown left an interpreter running (one is listed).
 #[tokio::test]
 async fn no_nanocode_cell_outlives_the_shutdown_a_native_step_included() {
-    let turn = |tail: &str, seed: u8| {
-        a_nanocode_turn(
+    const CASES: [(&str, u8); 2] = [
+        ("while (true) {}", 0x7a),
+        (quickjs_threads::A_LONG_NATIVE_STEP, 0x7b),
+    ];
+    const CASE_ENV: &str = "KATA_TEST_SHUTDOWN_CASE";
+
+    if let Ok(raw) = std::env::var(CASE_ENV) {
+        let index: usize = raw.parse().expect("a shutdown case index");
+        let (tail, seed) = CASES[index];
+        let refused = a_nanocode_turn(
             std::iter::once(mock_provider::code_reply(
                 "r1",
                 &format!(
@@ -2536,14 +2549,8 @@ async fn no_nanocode_cell_outlives_the_shutdown_a_native_step_included() {
             .collect(),
             seed,
         )
-    };
-    for (tail, seed) in [
-        ("while (true) {}", 0x7a),
-        (quickjs_threads::A_LONG_NATIVE_STEP, 0x7b),
-    ] {
-        let refused = turn(tail, seed)
-            .await
-            .expect_err("a turn whose model request failed is a refusal");
+        .await
+        .expect_err("a turn whose model request failed is a refusal");
         let ticks = ticks_over_a_second().await;
         assert!(
             ticks.interpreters.is_empty() && ticks.interpreters_burned == 0,
@@ -2564,6 +2571,45 @@ async fn no_nanocode_cell_outlives_the_shutdown_a_native_step_included() {
         assert!(
             !reason.contains("code_mode_workers_live"),
             "{tail}: the refusal names a live worker: {reason}"
+        );
+        return;
+    }
+
+    // Both turns run concurrently in separate child processes so each observes
+    // its own process-wide `/proc`, CPU ticks and `live_workers()` count.
+    let exe = std::env::current_exe().expect("this test binary");
+    let outcomes =
+        futures::future::join_all(CASES.into_iter().enumerate().map(|(index, (tail, _))| {
+            let exe = exe.clone();
+            async move {
+                let output = tokio::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "no_nanocode_cell_outlives_the_shutdown_a_native_step_included",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CASE_ENV, index.to_string())
+                    .output()
+                    .await
+                    .expect("run one shutdown case in a child");
+                (tail, output)
+            }
+        }))
+        .await;
+
+    for (tail, output) in outcomes {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{tail}: child ended {:?} (signal {:?}):\n{stderr}",
+            output.status,
+            std::os::unix::process::ExitStatusExt::signal(&output.status)
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed"),
+            "{tail}: child did not pass its one case:\n{stdout}\n{stderr}"
         );
     }
 }
@@ -3310,7 +3356,8 @@ async fn a_provider_refused_nanocode_turn_is_proven_not_performed_and_charged_no
 /// classification: `proven_ambiguous`, which the main never re-runs).
 #[tokio::test]
 async fn a_transient_nanocode_failure_is_not_performed_and_a_fresh_attempt_completes() {
-    for kind in NANOCODE_KINDS {
+    // Both kinds run concurrently on independent mocks, rigs and durable stores.
+    futures::future::join_all(NANOCODE_KINDS.map(|kind| async move {
         let attempts = WIRE_ATTEMPTS;
         let mut script = vec![kind.server_error(); attempts];
         script.push(kind.answers());
@@ -3350,7 +3397,8 @@ async fn a_transient_nanocode_failure_is_not_performed_and_a_fresh_attempt_compl
             "{kind:?}: {completed:?}"
         );
         assert_eq!(mock.requests().len(), attempts + 1, "{kind:?}");
-    }
+    }))
+    .await;
 }
 
 /// **A provider failure stays AMBIGUOUS exactly when a tool call ran in a

@@ -731,69 +731,77 @@ const CAUGHT_SMALL_OBJECT_FLOOD: &str = "// @exec: {\"yield_time_ms\": 300000}\n
 async fn a_heap_hit_no_catch_holds_is_told_and_recorded_on_both_kinds() {
     install_code_mode_limits();
 
-    let openai_mock = MockProvider::start(vec![
-        code_reply("r1", CAUGHT_SMALL_OBJECT_FLOOD, usage(1, 0, 1)),
-        message_reply("r2", "DONE", usage(1, 0, 1)),
-    ])
-    .await;
-    let (mut session, _witness) = open_scoped(
-        &openai(&openai_mock.url, None),
-        DoubleConfig::default(),
-        scope(),
-    );
-    let outcome = turn(session.as_mut(), &openai_prompt("fill the heap")).await;
-    let requests = openai_mock.requests();
-    assert_eq!(
-        requests.len(),
-        2,
-        "one model call per response: {outcome:?}"
-    );
-    let texts = output_texts(&requests[1], "call_r1");
-    assert!(
-        texts.len() == 2 && texts[0].starts_with("Script failed") && texts[1] == OUT_OF_MEMORY,
-        "the cell failed on the heap limit, past its catch: {texts:?}"
-    );
-    assert_eq!(reports(&requests[1], "call_r1"), [memory_report()]);
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+    let responses = async {
+        let openai_mock = MockProvider::start(vec![
+            code_reply("r1", CAUGHT_SMALL_OBJECT_FLOOD, usage(1, 0, 1)),
+            message_reply("r2", "DONE", usage(1, 0, 1)),
+        ])
+        .await;
+        let (mut session, _witness) = open_scoped(
+            &openai(&openai_mock.url, None),
+            DoubleConfig::default(),
+            scope(),
+        );
+        let outcome = turn(session.as_mut(), &openai_prompt("fill the heap")).await;
+        let requests = openai_mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one model call per response: {outcome:?}"
+        );
+        let texts = output_texts(&requests[1], "call_r1");
+        assert!(
+            texts.len() == 2 && texts[0].starts_with("Script failed") && texts[1] == OUT_OF_MEMORY,
+            "the cell failed on the heap limit, past its catch: {texts:?}"
+        );
+        assert_eq!(reports(&requests[1], "call_r1"), [memory_report()]);
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+        };
+        assert_eq!(response, "DONE");
+        assert_eq!(limits_recorded(session.as_mut()), ["memory"]);
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "{close:?}");
     };
-    assert_eq!(response, "DONE");
-    assert_eq!(limits_recorded(session.as_mut()), ["memory"]);
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "{close:?}");
 
-    let anthropic_mock = MockProvider::start(vec![
-        claude_code_reply("r1", CAUGHT_SMALL_OBJECT_FLOOD),
-        claude_text_reply("DONE"),
-    ])
-    .await;
-    let (mut session, _witness) = open_scoped(
-        &anthropic(&anthropic_mock.url),
-        DoubleConfig::default(),
-        scope(),
-    );
-    let outcome = turn(session.as_mut(), &anthropic_prompt("fill the heap")).await;
-    let requests = anthropic_mock.requests();
-    assert_eq!(
-        requests.len(),
-        2,
-        "one model call per response: {outcome:?}"
-    );
-    let texts = tool_result_texts(&requests[1], "toolu_r1").expect("the model was told the cell");
-    assert!(
-        texts.len() == 3
-            && texts[0].starts_with("Script failed")
-            && texts[1] == OUT_OF_MEMORY
-            && texts[2] == memory_report(),
-        "the cell failed on the heap limit, past its catch, and the report follows: {texts:?}"
-    );
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+    let messages = async {
+        let anthropic_mock = MockProvider::start(vec![
+            claude_code_reply("r1", CAUGHT_SMALL_OBJECT_FLOOD),
+            claude_text_reply("DONE"),
+        ])
+        .await;
+        let (mut session, _witness) = open_scoped(
+            &anthropic(&anthropic_mock.url),
+            DoubleConfig::default(),
+            scope(),
+        );
+        let outcome = turn(session.as_mut(), &anthropic_prompt("fill the heap")).await;
+        let requests = anthropic_mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one model call per response: {outcome:?}"
+        );
+        let texts =
+            tool_result_texts(&requests[1], "toolu_r1").expect("the model was told the cell");
+        assert!(
+            texts.len() == 3
+                && texts[0].starts_with("Script failed")
+                && texts[1] == OUT_OF_MEMORY
+                && texts[2] == memory_report(),
+            "the cell failed on the heap limit, past its catch, and the report follows: {texts:?}"
+        );
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+        };
+        assert_eq!(response, "DONE");
+        assert_eq!(limits_recorded(session.as_mut()), ["memory"]);
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "{close:?}");
     };
-    assert_eq!(response, "DONE");
-    assert_eq!(limits_recorded(session.as_mut()), ["memory"]);
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "{close:?}");
+
+    // Both kinds run concurrently on independent sessions and interpreter processes.
+    tokio::join!(responses, messages);
 }
 
 /// A cell that allocates 128 MiB of filled typed arrays, half of kata's heap
@@ -847,88 +855,96 @@ async fn the_cells_after_heap_hits_run_with_half_the_heap_on_both_kinds() {
     install_code_mode_limits();
     let told = told_after_heap_hits();
 
-    let mut script: Vec<_> = (1..)
-        .zip(AFTER_HEAP_HITS)
-        .map(|(cell, source)| code_reply(&format!("r{cell}"), source, usage(1, 0, 1)))
-        .collect();
-    script.push(message_reply("r6", "DONE", usage(1, 0, 1)));
-    let openai_mock = MockProvider::start(script).await;
-    let (mut session, _witness) = open_scoped(
-        &openai(&openai_mock.url, None),
-        DoubleConfig::default(),
-        scope(),
-    );
-    let outcome = turn(
-        session.as_mut(),
-        &openai_prompt("fill the heap, then go on"),
-    )
-    .await;
-    let requests = openai_mock.requests();
-    assert_eq!(
-        requests.len(),
-        6,
-        "one model call per response: {outcome:?}"
-    );
-    for (cell, told) in (1..).zip(&told) {
-        let call = format!("call_r{cell}");
-        let result = call_output(&requests[cell], &call).expect("the model was told the cell");
-        let failed = result.contains("Script failed");
-        assert!(
-            failed == told.starts_with("Script error:")
-                && last_text(&requests[cell], &call) == *told,
-            "cell {cell} told the model {told:?}: {result:.400}"
+    let responses = async {
+        let mut script: Vec<_> = (1..)
+            .zip(AFTER_HEAP_HITS)
+            .map(|(cell, source)| code_reply(&format!("r{cell}"), source, usage(1, 0, 1)))
+            .collect();
+        script.push(message_reply("r6", "DONE", usage(1, 0, 1)));
+        let openai_mock = MockProvider::start(script).await;
+        let (mut session, _witness) = open_scoped(
+            &openai(&openai_mock.url, None),
+            DoubleConfig::default(),
+            scope(),
         );
-    }
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
-    };
-    assert_eq!(response, "DONE");
-    assert_eq!(limits_recorded(session.as_mut()), ["memory", "memory"]);
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "{close:?}");
-
-    let mut script: Vec<_> = (1..)
-        .zip(AFTER_HEAP_HITS)
-        .map(|(cell, source)| claude_code_reply(&format!("r{cell}"), source))
-        .collect();
-    script.push(claude_text_reply("DONE"));
-    let anthropic_mock = MockProvider::start(script).await;
-    let (mut session, _witness) = open_scoped(
-        &anthropic(&anthropic_mock.url),
-        DoubleConfig::default(),
-        scope(),
-    );
-    let outcome = turn(
-        session.as_mut(),
-        &anthropic_prompt("fill the heap, then go on"),
-    )
-    .await;
-    let requests = anthropic_mock.requests();
-    assert_eq!(
-        requests.len(),
-        6,
-        "one model call per response: {outcome:?}"
-    );
-    for (cell, told) in (1..).zip(&told) {
-        let texts = tool_result_texts(&requests[cell], &format!("toolu_r{cell}"))
-            .expect("the model was told the cell");
-        let header = if told.starts_with("Script error:") {
-            "Script failed"
-        } else {
-            "Script completed"
+        let outcome = turn(
+            session.as_mut(),
+            &openai_prompt("fill the heap, then go on"),
+        )
+        .await;
+        let requests = openai_mock.requests();
+        assert_eq!(
+            requests.len(),
+            6,
+            "one model call per response: {outcome:?}"
+        );
+        for (cell, told) in (1..).zip(&told) {
+            let call = format!("call_r{cell}");
+            let result = call_output(&requests[cell], &call).expect("the model was told the cell");
+            let failed = result.contains("Script failed");
+            assert!(
+                failed == told.starts_with("Script error:")
+                    && last_text(&requests[cell], &call) == *told,
+                "cell {cell} told the model {told:?}: {result:.400}"
+            );
+        }
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
         };
-        assert!(
-            texts.first().is_some_and(|first| first.starts_with(header)) && texts.contains(told),
-            "cell {cell} told the model {told:?}: {texts:?}"
-        );
-    }
-    let TurnOutcome::Completed { response, .. } = &outcome else {
-        panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+        assert_eq!(response, "DONE");
+        assert_eq!(limits_recorded(session.as_mut()), ["memory", "memory"]);
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "{close:?}");
     };
-    assert_eq!(response, "DONE");
-    assert_eq!(limits_recorded(session.as_mut()), ["memory", "memory"]);
-    let close = session.close().await;
-    assert!(close.is_confirmed(), "{close:?}");
+
+    let messages = async {
+        let mut script: Vec<_> = (1..)
+            .zip(AFTER_HEAP_HITS)
+            .map(|(cell, source)| claude_code_reply(&format!("r{cell}"), source))
+            .collect();
+        script.push(claude_text_reply("DONE"));
+        let anthropic_mock = MockProvider::start(script).await;
+        let (mut session, _witness) = open_scoped(
+            &anthropic(&anthropic_mock.url),
+            DoubleConfig::default(),
+            scope(),
+        );
+        let outcome = turn(
+            session.as_mut(),
+            &anthropic_prompt("fill the heap, then go on"),
+        )
+        .await;
+        let requests = anthropic_mock.requests();
+        assert_eq!(
+            requests.len(),
+            6,
+            "one model call per response: {outcome:?}"
+        );
+        for (cell, told) in (1..).zip(&told) {
+            let texts = tool_result_texts(&requests[cell], &format!("toolu_r{cell}"))
+                .expect("the model was told the cell");
+            let header = if told.starts_with("Script error:") {
+                "Script failed"
+            } else {
+                "Script completed"
+            };
+            assert!(
+                texts.first().is_some_and(|first| first.starts_with(header))
+                    && texts.contains(told),
+                "cell {cell} told the model {told:?}: {texts:?}"
+            );
+        }
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("a limit hit is a cell outcome, not a turn outcome: {outcome:?}");
+        };
+        assert_eq!(response, "DONE");
+        assert_eq!(limits_recorded(session.as_mut()), ["memory", "memory"]);
+        let close = session.close().await;
+        assert!(close.is_confirmed(), "{close:?}");
+    };
+
+    // Both kinds run concurrently on independent sessions and interpreter processes.
+    tokio::join!(responses, messages);
 }
 
 /// A cell that emits one 47,900-byte text, 11,975 tokens at 4 bytes a token
