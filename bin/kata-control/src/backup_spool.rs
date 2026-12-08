@@ -38,19 +38,31 @@ pub struct BackupSpoolHandle {
 }
 
 impl BackupSpoolHandle {
-    /// Signal graceful shutdown and wait up to `timeout` for any in-flight
-    /// snapshot to finish before aborting.
-    pub async fn shutdown(self, timeout: Duration) {
+    /// Signal graceful shutdown and wait until any in-flight blocking backup
+    /// capture finishes cleanly before returning.
+    ///
+    /// Never calls `abort()` while a blocking capture may still be touching
+    /// SQLite or `spool_dir` — `kata-control serve` relies on this drain to
+    /// finish BEFORE dropping `authority_lock`. If an in-flight capture takes
+    /// longer than `warn_after`, emits a warning and continues awaiting until
+    /// the blocking worker exits cleanly.
+    pub async fn shutdown(self, warn_after: Duration) {
         let _ = self.shutdown_tx.send(true);
         let mut join = self.join;
         tokio::select! {
-            _ = &mut join => {}
-            () = tokio::time::sleep(timeout) => {
+            res = &mut join => {
+                if let Err(err) = res {
+                    tracing::error!(error = %err, "backup spool loop task panicked during shutdown");
+                }
+            }
+            () = tokio::time::sleep(warn_after) => {
                 tracing::warn!(
-                    timeout_ms = timeout.as_millis(),
-                    "backup spool task did not finish within shutdown timeout; aborting"
+                    warn_after_ms = warn_after.as_millis(),
+                    "backup spool capture still in flight during shutdown; waiting for blocking capture to drain cleanly before releasing authority lock"
                 );
-                join.abort();
+                if let Err(err) = join.await {
+                    tracing::error!(error = %err, "backup spool loop task panicked during shutdown drain");
+                }
             }
         }
     }
@@ -112,7 +124,6 @@ pub fn spawn_backup_spool_loop(
         .validate()
         .context("invalid --backup-spool-* configuration")?;
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let interval = Duration::from_secs(spool_cfg.interval_secs);
 
     tracing::info!(
@@ -123,56 +134,75 @@ pub fn spawn_backup_spool_loop(
         "starting continuous local backup spool loop (zero off-host credentials)"
     );
 
+    Ok(spawn_backup_spool_loop_with_capture(interval, move || {
+        match capture_control_snapshot_to_spool(
+            &data_dir,
+            &identity_dir,
+            Some(&config_manager),
+            &spool_cfg,
+        ) {
+            Ok(report) => {
+                tracing::info!(
+                    snapshot_id = %report.snapshot_id,
+                    databases = report.outcome.manifest.databases.len(),
+                    trees = report.outcome.manifest.tree_roots.len(),
+                    admission_included = report.admission_included,
+                    swept_staging = report.swept_staging_dirs.len(),
+                    pruned = report.pruned_snapshots.len(),
+                    "backup spool snapshot committed"
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "backup spool capture tick failed");
+            }
+        }
+    }))
+}
+
+fn spawn_backup_spool_loop_with_capture<F>(interval: Duration, capture_fn: F) -> BackupSpoolHandle
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let capture_fn = Arc::new(capture_fn);
+
     let join = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            tokio::select! {
+            let should_capture = tokio::select! {
                 biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         tracing::info!("backup spool loop stopping on shutdown signal");
-                        break;
+                        false
+                    } else {
+                        continue;
                     }
                 }
-                _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    let d = data_dir.clone();
-                    let id = identity_dir.clone();
-                    let cfg_mgr = Arc::clone(&config_manager);
-                    let sc = spool_cfg.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        capture_control_snapshot_to_spool(&d, &id, Some(&cfg_mgr), &sc)
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(report)) => {
-                            tracing::info!(
-                                snapshot_id = %report.snapshot_id,
-                                databases = report.outcome.manifest.databases.len(),
-                                trees = report.outcome.manifest.tree_roots.len(),
-                                admission_included = report.admission_included,
-                                swept_staging = report.swept_staging_dirs.len(),
-                                pruned = report.pruned_snapshots.len(),
-                                "backup spool snapshot committed"
-                            );
-                        }
-                        Ok(Err(err)) => {
-                            tracing::error!(error = %err, "backup spool capture tick failed");
-                        }
-                        Err(err) => {
-                            tracing::error!(error = %err, "backup spool capture worker panicked");
-                        }
-                    }
-                }
+                _ = ticker.tick() => !*shutdown_rx.borrow(),
+            };
+            if !should_capture {
+                break;
+            }
+
+            // Unconditionally await the blocking capture OUTSIDE `select!` so a
+            // shutdown signal arriving mid-capture never detaches the OS thread
+            // while it still touches SQLite or `spool_dir`.
+            let capture = Arc::clone(&capture_fn);
+            if let Err(err) = tokio::task::spawn_blocking(move || capture()).await {
+                tracing::error!(error = %err, "backup spool capture worker panicked");
+            }
+
+            if *shutdown_rx.borrow() {
+                tracing::info!("backup spool loop drained in-flight capture and stopping");
+                break;
             }
         }
     });
 
-    Ok(BackupSpoolHandle { shutdown_tx, join })
+    BackupSpoolHandle { shutdown_tx, join }
 }
 
 /// Options for `kata-control backup ship-r2`.
@@ -426,4 +456,53 @@ fn render_ship_report(spool_dir: &Path, report: &ShipSpoolReport) -> String {
     let _ = writeln!(out, "pruned_remote = {}", report.pruned_remote.len());
     let _ = writeln!(out, "-----------------------------------");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_drains_in_flight_blocking_capture_before_returning() {
+        let started = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
+
+        let s = Arc::clone(&started);
+        let f = Arc::clone(&in_flight);
+        let c = Arc::clone(&completed);
+        let handle = spawn_backup_spool_loop_with_capture(Duration::from_secs(60), move || {
+            f.store(true, Ordering::SeqCst);
+            s.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(250));
+            f.store(false, Ordering::SeqCst);
+            c.store(true, Ordering::SeqCst);
+        });
+
+        let wait_start = Instant::now();
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "blocking capture never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(in_flight.load(Ordering::SeqCst));
+
+        // Use a warn_after shorter than the 250ms blocking capture to prove
+        // shutdown logs a warning and STILL drains to completion without aborting.
+        handle.shutdown(Duration::from_millis(40)).await;
+
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "shutdown returned before in-flight blocking capture completed"
+        );
+        assert!(
+            !in_flight.load(Ordering::SeqCst),
+            "blocking capture thread was still in flight after shutdown returned"
+        );
+    }
 }

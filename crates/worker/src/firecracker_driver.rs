@@ -705,10 +705,12 @@ impl FirecrackerStageDriver {
 }
 
 fn sanitize_vm_id(tag: &str) -> String {
+    // Firecracker's `jailer --id` strictly accepts ASCII `[A-Za-z0-9-]+` (max 64
+    // chars) and rejects `_` with `InvalidInstanceId(InvalidChar('_'))`.
     let clean: String = tag
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c.is_ascii_alphanumeric() || c == '-' {
                 c
             } else {
                 '-'
@@ -1660,5 +1662,14 @@ mod tests {
         assert_eq!(clamp_lease(500, Some(300)), 300);
         assert_eq!(clamp_lease(200, Some(300)), 200);
         assert_eq!(clamp_lease(300, Some(300)), 300);
+    }
+
+    #[test]
+    fn sanitize_vm_id_maps_underscores_to_hyphens_for_firecracker_jailer() {
+        let id = sanitize_vm_id("stage_attempt_01/foo.bar");
+        assert_eq!(id, "fc-stage-attempt-01-foo-bar");
+        assert!(!id.contains('_'));
+        assert!(id.len() <= 64);
+        assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     }
 }

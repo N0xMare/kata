@@ -13,17 +13,45 @@
 
 use std::fs::{self, Permissions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kata_firecracker_protocol::{VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST};
 use serde::{Deserialize, Serialize};
 
-/// Linux `CAP_SYS_ADMIN` capability bit index (`21`).
+/// Linux capability bit indices required by Firecracker `jailer` under `--mode system`
+/// when running as a non-root service user (ADR 0006 §1).
+const CAP_CHOWN_BIT: u32 = 0;
+const CAP_SETGID_BIT: u32 = 6;
+const CAP_SETUID_BIT: u32 = 7;
+const CAP_SYS_CHROOT_BIT: u32 = 18;
 const CAP_SYS_ADMIN_BIT: u32 = 21;
+const CAP_MKNOD_BIT: u32 = 27;
+
+const REQUIRED_JAILER_CAPS: &[(u32, &str)] = &[
+    (CAP_CHOWN_BIT, "CAP_CHOWN"),
+    (CAP_SETGID_BIT, "CAP_SETGID"),
+    (CAP_SETUID_BIT, "CAP_SETUID"),
+    (CAP_SYS_CHROOT_BIT, "CAP_SYS_CHROOT"),
+    (CAP_SYS_ADMIN_BIT, "CAP_SYS_ADMIN"),
+    (CAP_MKNOD_BIT, "CAP_MKNOD"),
+];
+
+/// Bitmask of all Linux capabilities required by Firecracker `jailer` when not root.
+pub const REQUIRED_JAILER_CAP_MASK: u64 = (1u64 << CAP_CHOWN_BIT)
+    | (1u64 << CAP_SETGID_BIT)
+    | (1u64 << CAP_SETUID_BIT)
+    | (1u64 << CAP_SYS_CHROOT_BIT)
+    | (1u64 << CAP_SYS_ADMIN_BIT)
+    | (1u64 << CAP_MKNOD_BIT);
+
+/// Maximum host-side `AF_UNIX` `sockaddr_un.sun_path` byte length (Linux `SUN_LEN`
+/// is 108 bytes including NUL; leave headroom for socket path safety).
+const MAX_HOST_UNIX_SOCKET_BYTES: usize = 104;
 
 /// Wire-compatible Firecracker `jailer` configuration passed via
 /// `--jailer-config <json>` (matches `kata_types::config::FirecrackerJailerConfig`).
@@ -132,6 +160,11 @@ impl JailerChrootGuard {
                 ),
             ));
         }
+        // Best-effort reclaim ownership & directory permissions on directories
+        // that `jailer` chowned to `(uid, gid)` (such as `root/` and `root/dev`)
+        // so non-root `kata-node` (holding `CAP_CHOWN` without `CAP_DAC_OVERRIDE`)
+        // can remove the entire jail tree cleanly.
+        reclaim_tree_for_cleanup(&self.jail_dir);
         match fs::remove_dir_all(&self.jail_dir) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -203,22 +236,20 @@ pub fn validate_jailer_config(cfg: &JailerConfig) -> Result<(), (String, String)
     Ok(())
 }
 
-/// Validate a Firecracker `--id` / chroot directory component: non-empty,
-/// ASCII `[A-Za-z0-9_-]`, max 64 chars, no `/` or `..`.
+/// Validate a Firecracker `jailer --id` / chroot directory component:
+/// non-empty, ASCII `[A-Za-z0-9-]`, max 64 chars (pinned Firecracker `jailer`
+/// rejects `_`, `.`, `/`, and any character outside `[A-Za-z0-9-]`).
 pub fn validate_jailer_vm_id(vm_id: &str) -> Result<(), (String, String)> {
     if vm_id.is_empty()
         || vm_id.len() > 64
-        || vm_id.contains("..")
-        || vm_id.contains('/')
-        || vm_id.contains('\\')
         || !vm_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return Err((
             "jailer_vm_id_invalid".to_owned(),
             format!(
-                "Firecracker jailer vm_id `{vm_id}` must be 1..=64 ASCII [A-Za-z0-9_-] characters"
+                "Firecracker jailer vm_id `{vm_id}` must be 1..=64 ASCII [A-Za-z0-9-] characters"
             ),
         ));
     }
@@ -257,21 +288,29 @@ pub fn validated_exec_basename(exec_file: &Path) -> Result<String, (String, Stri
 }
 
 /// Fail-closed privilege check: refuse enabling Firecracker `jailer` in
-/// `--mode user` without root or `CAP_SYS_ADMIN`.
+/// `--mode user` without root or the full required capability set
+/// (`CAP_CHOWN`, `CAP_MKNOD`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SYS_ADMIN`,
+/// `CAP_SYS_CHROOT`).
 pub fn validate_jailer_privileges(
     effective_uid: u32,
-    has_cap_sys_admin: bool,
+    cap_eff: u64,
 ) -> Result<(), (String, String)> {
-    if effective_uid == 0 || has_cap_sys_admin {
+    if effective_uid == 0 || (cap_eff & REQUIRED_JAILER_CAP_MASK) == REQUIRED_JAILER_CAP_MASK {
         return Ok(());
     }
+    let missing: Vec<&str> = REQUIRED_JAILER_CAPS
+        .iter()
+        .filter_map(|&(bit, name)| ((cap_eff & (1u64 << bit)) == 0).then_some(name))
+        .collect();
     Err((
         "firecracker_jailer_requires_system_mode".to_owned(),
         format!(
-            "Firecracker jailer requires root or CAP_SYS_ADMIN (current euid={effective_uid}, \
-             CAP_SYS_ADMIN=false); run under `--mode system` (or NixOS \
+            "Firecracker jailer requires root or capabilities [CAP_CHOWN, CAP_MKNOD, CAP_SETGID, \
+             CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_CHROOT] (current euid={effective_uid}, \
+             missing=[{}]); run under `--mode system` (or NixOS \
              `services.kata.node.firecracker.jailer.enable = true`), or omit \
-             `--firecracker-jailer-*` for unprivileged `--mode user` execution"
+             `--firecracker-jailer-*` for unprivileged `--mode user` execution",
+            missing.join(", ")
         ),
     ))
 }
@@ -285,19 +324,18 @@ pub fn validate_current_process_jailer_privileges() -> Result<(), (String, Strin
             format!("cannot inspect /proc/self/status for jailer capabilities: {err}"),
         )
     })?;
-    let (euid, has_cap_sys_admin) =
-        parse_proc_status_euid_and_cap_sys_admin(&status).ok_or_else(|| {
-            (
-                "firecracker_jailer_requires_system_mode".to_owned(),
-                "failed to parse Uid/CapEff from /proc/self/status".to_owned(),
-            )
-        })?;
-    validate_jailer_privileges(euid, has_cap_sys_admin)
+    let (euid, cap_eff) = parse_proc_status_euid_and_cap_eff(&status).ok_or_else(|| {
+        (
+            "firecracker_jailer_requires_system_mode".to_owned(),
+            "failed to parse Uid/CapEff from /proc/self/status".to_owned(),
+        )
+    })?;
+    validate_jailer_privileges(euid, cap_eff)
 }
 
-/// Parse `(effective_uid, has_cap_sys_admin)` from Linux `/proc/self/status` text.
+/// Parse `(effective_uid, cap_eff)` from Linux `/proc/self/status` text.
 #[must_use]
-pub fn parse_proc_status_euid_and_cap_sys_admin(status: &str) -> Option<(u32, bool)> {
+pub fn parse_proc_status_euid_and_cap_eff(status: &str) -> Option<(u32, u64)> {
     let mut euid = None;
     let mut cap_eff = None;
     for line in status.lines() {
@@ -310,10 +348,7 @@ pub fn parse_proc_status_euid_and_cap_sys_admin(status: &str) -> Option<(u32, bo
             cap_eff = u64::from_str_radix(rest.trim(), 16).ok();
         }
     }
-    let euid = euid?;
-    let cap_eff = cap_eff?;
-    let has_sys_admin = (cap_eff & (1u64 << CAP_SYS_ADMIN_BIT)) != 0;
-    Some((euid, has_sys_admin))
+    Some((euid?, cap_eff?))
 }
 
 /// Prepare `<chroot_base_dir>/<exec_basename>/<vm_id>/root/`, stage read-only
@@ -335,9 +370,19 @@ pub fn prepare_jailer_chroot(
     let chroot_root = jail_dir.join("root");
     let host_run_dir = chroot_root.join("run");
     let host_scratch_dir = chroot_root.join("scratch");
+    let chroot_paths = JailedVmPaths::for_rootfs(host_rootfs);
+    let host_api_sock = chroot_root.join(chroot_paths.api_sock.trim_start_matches('/'));
+    let host_vsock_base = chroot_root.join(chroot_paths.vsock_uds.trim_start_matches('/'));
+    let host_vm_json = chroot_root.join(chroot_paths.vm_json.trim_start_matches('/'));
+    let host_vm_log = chroot_root.join(chroot_paths.vm_log.trim_start_matches('/'));
+
+    // Fail closed before creating directories if the host-side AF_UNIX socket
+    // paths would exceed Linux `sockaddr_un.sun_path` (`SUN_LEN = 108`).
+    validate_jailed_socket_paths(&host_api_sock, &host_vsock_base)?;
 
     // Clean any stale leftover directory for this vm_id, then construct fresh dirs.
     if jail_dir.symlink_metadata().is_ok() {
+        reclaim_tree_for_cleanup(&jail_dir);
         fs::remove_dir_all(&jail_dir).map_err(|err| {
             (
                 "jailer_chroot_io".to_owned(),
@@ -367,33 +412,34 @@ pub fn prepare_jailer_chroot(
         jail_dir: jail_dir.clone(),
     };
 
-    let chroot_paths = JailedVmPaths::for_rootfs(host_rootfs);
     let dst_kernel = chroot_root.join(chroot_paths.kernel_image.trim_start_matches('/'));
     let dst_rootfs = chroot_root.join(chroot_paths.rootfs.trim_start_matches('/'));
     let dst_env = chroot_root.join(chroot_paths.env_erofs.trim_start_matches('/'));
 
-    let kernel_mode = stage_readonly_artifact(host_kernel, &dst_kernel)
+    let kernel_mode = stage_readonly_artifact(host_kernel, &dst_kernel, cfg.uid, cfg.gid)
         .map_err(|err| ("jailer_stage_io".to_owned(), format!("stage kernel: {err}")))?;
-    let rootfs_mode = stage_readonly_artifact(host_rootfs, &dst_rootfs)
+    let rootfs_mode = stage_readonly_artifact(host_rootfs, &dst_rootfs, cfg.uid, cfg.gid)
         .map_err(|err| ("jailer_stage_io".to_owned(), format!("stage rootfs: {err}")))?;
-    let env_mode = stage_readonly_artifact(host_env_erofs, &dst_env).map_err(|err| {
-        (
-            "jailer_stage_io".to_owned(),
-            format!("stage env.erofs: {err}"),
-        )
-    })?;
+    let env_mode =
+        stage_readonly_artifact(host_env_erofs, &dst_env, cfg.uid, cfg.gid).map_err(|err| {
+            (
+                "jailer_stage_io".to_owned(),
+                format!("stage env.erofs: {err}"),
+            )
+        })?;
 
-    // Ensure the jailed UID/GID can traverse `root/` and write inside `run/` and `scratch/`.
+    // Keep `jail_dir`, `chroot_root`, `host_run_dir`, and `host_scratch_dir`
+    // owned by the provider UID (`kata-node`) so the provider can bind vsock
+    // sockets, write `vm.json`, create `firecracker.log`, and clean up without
+    // `CAP_DAC_OVERRIDE`. Grant group `cfg.gid` rwx (`0o770`) on `run/` and
+    // `scratch/` so the jailed Firecracker process can bind `/run/firecracker.sock`,
+    // dial `/run/vsock.sock_*`, write `/run/firecracker.log`, and use `/scratch`.
+    let _ = fs::set_permissions(&jail_dir, Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&chroot_root, Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&host_run_dir, Permissions::from_mode(0o770));
     let _ = fs::set_permissions(&host_scratch_dir, Permissions::from_mode(0o770));
-    try_chown_for_jail(&host_run_dir, cfg.uid, cfg.gid);
-    try_chown_for_jail(&host_scratch_dir, cfg.uid, cfg.gid);
-
-    let host_api_sock = chroot_root.join(chroot_paths.api_sock.trim_start_matches('/'));
-    let host_vsock_base = chroot_root.join(chroot_paths.vsock_uds.trim_start_matches('/'));
-    let host_vm_json = chroot_root.join(chroot_paths.vm_json.trim_start_matches('/'));
-    let host_vm_log = chroot_root.join(chroot_paths.vm_log.trim_start_matches('/'));
+    try_chown_group_for_jail(&host_run_dir, cfg.gid);
+    try_chown_group_for_jail(&host_scratch_dir, cfg.gid);
 
     Ok(PreparedJailerChroot {
         jail_dir,
@@ -487,27 +533,77 @@ pub fn build_jailer_argv(
     Ok(argv)
 }
 
-/// Stage a read-only artifact into `dst` via `hard_link`, falling back to
-/// `fs::copy` ONLY across mount boundaries (`EXDEV`) or kernel
-/// `fs.protected_hardlinks` ownership boundaries (`EPERM`/`EACCES`).
-pub fn stage_readonly_artifact(src: &Path, dst: &Path) -> io::Result<StagedFileMode> {
-    stage_readonly_artifact_with_linker(src, dst, |s, d| fs::hard_link(s, d))
+/// Decide whether a source regular file may safely be hard-linked into the
+/// jailer chroot as a read-only artifact for `(jail_uid, jail_gid)`.
+///
+/// Hard-linking is allowed ONLY when ALL of the following hold:
+/// 1. The source inode is neither owned by `jail_uid` nor group-owned by
+///    `jail_gid` (so the jailed VMM cannot `chmod` or mutate a shared host inode).
+/// 2. No write bits are set (`(src_mode & 0o222) == 0`).
+/// 3. World-read is set (`(src_mode & 0o004) != 0`), so the jailed UID/GID can
+///    read the file inside the chroot (excluding `0600`/`0640` cache files).
+#[must_use]
+pub const fn can_safely_hardlink_readonly(
+    source_user: u32,
+    source_group: u32,
+    source_mode: u32,
+    target_user: u32,
+    target_group: u32,
+) -> bool {
+    source_user != target_user
+        && source_group != target_group
+        && (source_mode & 0o222) == 0
+        && (source_mode & 0o004) != 0
+}
+
+/// Stage a read-only artifact into `dst` safely for `(target_user, target_group)`.
+///
+/// Hard-links ONLY when `src` is a real non-symlink regular file satisfying
+/// [`can_safely_hardlink_readonly`] (e.g., `/nix/store` `0:0 0444` images);
+/// otherwise — or on `EXDEV`/`EPERM`/`EACCES` — copies to an isolated new inode
+/// with mode `0o444`.
+pub fn stage_readonly_artifact(
+    src: &Path,
+    dst: &Path,
+    target_user: u32,
+    target_group: u32,
+) -> io::Result<StagedFileMode> {
+    stage_readonly_artifact_with_linker(src, dst, target_user, target_group, |s, d| {
+        fs::hard_link(s, d)
+    })
 }
 
 fn stage_readonly_artifact_with_linker(
     src: &Path,
     dst: &Path,
+    target_user: u32,
+    target_group: u32,
     hard_link_fn: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<StagedFileMode> {
+    let lmeta = fs::symlink_metadata(src)?;
+    let allow_hardlink = !lmeta.file_type().is_symlink()
+        && lmeta.file_type().is_file()
+        && can_safely_hardlink_readonly(
+            lmeta.uid(),
+            lmeta.gid(),
+            lmeta.mode(),
+            target_user,
+            target_group,
+        );
+    if !allow_hardlink {
+        return copy_readonly_artifact(src, dst);
+    }
     match hard_link_fn(src, dst) {
         Ok(()) => Ok(StagedFileMode::HardLinked),
-        Err(err) if is_copy_fallback_hardlink_error(&err) => {
-            fs::copy(src, dst)?;
-            let _ = fs::set_permissions(dst, Permissions::from_mode(0o444));
-            Ok(StagedFileMode::CopiedFallback)
-        }
+        Err(err) if is_copy_fallback_hardlink_error(&err) => copy_readonly_artifact(src, dst),
         Err(err) => Err(err),
     }
+}
+
+fn copy_readonly_artifact(src: &Path, dst: &Path) -> io::Result<StagedFileMode> {
+    fs::copy(src, dst)?;
+    fs::set_permissions(dst, Permissions::from_mode(0o444))?;
+    Ok(StagedFileMode::CopiedFallback)
 }
 
 fn is_copy_fallback_hardlink_error(err: &io::Error) -> bool {
@@ -521,35 +617,133 @@ fn is_copy_fallback_hardlink_error(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(18 | 1 | 13))
 }
 
-/// Best-effort safe `chown(2)` (via `rustix::fs::chown`) so the jailed UID/GID
-/// owns writable chroot dirs/sockets when running under `--mode system`.
-pub fn try_chown_for_jail(path: &Path, uid: u32, gid: u32) {
-    let uid = rustix::process::Uid::from_raw(uid);
+/// Best-effort safe `chown(2)` (via `rustix::fs::chown`) updating ONLY the
+/// group ownership to `gid` while keeping the provider UID as owner, so
+/// non-root `kata-node` keeps full owner access without `CAP_DAC_OVERRIDE`
+/// and the jailed Firecracker process gets group access (`0o770`/`0o660`/`0o440`).
+pub fn try_chown_group_for_jail(path: &Path, gid: u32) {
     let gid = rustix::process::Gid::from_raw(gid);
-    let _ = rustix::fs::chown(path, Some(uid), Some(gid));
+    let _ = rustix::fs::chown(path, None, Some(gid));
+}
+
+/// Best-effort reclaim of owner UID + directory `0o700` permissions inside
+/// `jail_dir` before `remove_dir_all` (never follows symlinks).
+fn reclaim_tree_for_cleanup(root: &Path) {
+    let euid = rustix::process::geteuid();
+    reclaim_tree_recursive(root, euid);
+}
+
+fn reclaim_tree_recursive(path: &Path, euid: rustix::process::Uid) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let _ = rustix::fs::chownat(
+        rustix::fs::CWD,
+        path,
+        Some(euid),
+        None,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    );
+    if meta.is_dir() {
+        let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                reclaim_tree_recursive(&entry.path(), euid);
+            }
+        }
+    }
+}
+
+fn validate_jailed_socket_paths(
+    host_api_sock: &Path,
+    host_vsock_base: &Path,
+) -> Result<(), (String, String)> {
+    let api_len = host_api_sock.as_os_str().as_encoded_bytes().len();
+    if api_len >= MAX_HOST_UNIX_SOCKET_BYTES {
+        return Err((
+            "jailer_vsock_path_too_long".to_owned(),
+            format!(
+                "jailed Firecracker API socket path `{}` is {api_len} bytes (limit < {MAX_HOST_UNIX_SOCKET_BYTES} for Linux SUN_LEN); use a shorter --firecracker-jailer-chroot-base",
+                host_api_sock.display()
+            ),
+        ));
+    }
+    for port in [VSOCK_PORT_CONTROL, VSOCK_PORT_TOOLHOST, VSOCK_PORT_EGRESS] {
+        let listener_path = format!("{}_{port}", host_vsock_base.display());
+        if listener_path.len() >= MAX_HOST_UNIX_SOCKET_BYTES {
+            return Err((
+                "jailer_vsock_path_too_long".to_owned(),
+                format!(
+                    "jailed Firecracker vsock listener path `{listener_path}` is {} bytes (limit < {MAX_HOST_UNIX_SOCKET_BYTES} for Linux SUN_LEN); use a shorter --firecracker-jailer-chroot-base",
+                    listener_path.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Connect from the host to Firecracker's jailed API socket
-/// (`<chroot_root>/run/firecracker.sock`), polling until it appears or `timeout`
-/// elapses.
+/// (`<chroot_root>/run/firecracker.sock`), polling until it appears, `timeout`
+/// elapses, `cancel` is raised, or `check_exited` reports the child exited.
 pub fn connect_jailed_api_socket(
     host_api_sock: &Path,
     timeout: Duration,
     cancel: &AtomicBool,
+    mut check_exited: impl FnMut() -> Option<String>,
 ) -> Result<UnixStream, String> {
     let deadline = Instant::now() + timeout;
+    let mut reclaimed_owner = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled while waiting for jailed Firecracker API socket".to_owned());
         }
+        if let Some(exit_diag) = check_exited() {
+            return Err(format!(
+                "jailed Firecracker exited before API socket `{}` became ready ({exit_diag})",
+                host_api_sock.display()
+            ));
+        }
         match UnixStream::connect(host_api_sock) {
             Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && !reclaimed_owner => {
+                // Under non-root `--mode system` (`User=kata-node` with `CAP_CHOWN`
+                // and zero `CAP_DAC_OVERRIDE`), Firecracker binds `/run/firecracker.sock`
+                // owned by `cfg.uid:cfg.gid` (`0755`), so `connect(2)` returns EACCES.
+                // Reclaiming owner UID via `CAP_CHOWN` (without following symlinks)
+                // lets the host connect without disturbing Firecracker's bound listener fd.
+                reclaimed_owner = true;
+                if fs::symlink_metadata(host_api_sock).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    let euid = rustix::process::geteuid();
+                    let _ = rustix::fs::chownat(
+                        rustix::fs::CWD,
+                        host_api_sock,
+                        Some(euid),
+                        None,
+                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                    );
+                    continue;
+                }
+                return Err(format!(
+                    "connect jailed Firecracker API socket `{}`: {err}",
+                    host_api_sock.display()
+                ));
+            }
             Err(err)
                 if matches!(
                     err.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
+                if let Some(exit_diag) = check_exited() {
+                    return Err(format!(
+                        "jailed Firecracker exited before API socket `{}` became ready ({exit_diag})",
+                        host_api_sock.display()
+                    ));
+                }
                 if Instant::now() >= deadline {
                     return Err(format!(
                         "timed out connecting to jailed Firecracker API socket `{}`: {err}",
@@ -576,7 +770,7 @@ pub fn probe_jailed_api_socket(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let mut stream = connect_jailed_api_socket(host_api_sock, timeout, cancel)?;
+    let mut stream = connect_jailed_api_socket(host_api_sock, timeout, cancel, || None)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream
@@ -613,7 +807,6 @@ fn validate_abs_clean_path(label: &str, code: &str, path: &Path) -> Result<(), (
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::net::UnixListener;
 
     use super::*;
@@ -678,36 +871,54 @@ mod tests {
             "jailer_cgroup_version_invalid"
         );
 
-        for bad_id in ["", "../escape", "a/b", "vm.id", "has space"] {
+        let overlong = "a".repeat(65);
+        for bad_id in [
+            "",
+            "../escape",
+            "a/b",
+            "vm.id",
+            "has space",
+            "fc-attempt_01",
+            overlong.as_str(),
+        ] {
             assert_eq!(
                 validate_jailer_vm_id(bad_id).unwrap_err().0,
                 "jailer_vm_id_invalid",
                 "must refuse vm_id `{bad_id}`"
             );
         }
-        validate_jailer_vm_id("fc-attempt_01").unwrap();
+        validate_jailer_vm_id("fc-attempt-01").unwrap();
     }
 
     #[test]
-    fn privilege_check_refuses_user_mode_and_admits_root_or_cap_sys_admin() {
-        let err = validate_jailer_privileges(1000, false).unwrap_err();
+    fn privilege_check_refuses_user_mode_and_partial_caps_and_admits_root_or_full_caps() {
+        let err = validate_jailer_privileges(1000, 0).unwrap_err();
         assert_eq!(err.0, "firecracker_jailer_requires_system_mode");
         assert!(err.1.contains("--mode system"), "{}", err.1);
+        assert!(err.1.contains("CAP_CHOWN"), "{}", err.1);
+        assert!(err.1.contains("CAP_SYS_CHROOT"), "{}", err.1);
 
-        validate_jailer_privileges(0, false).unwrap();
-        validate_jailer_privileges(1000, true).unwrap();
+        // CAP_SYS_ADMIN alone without CAP_CHOWN / CAP_SYS_CHROOT / CAP_MKNOD / SET*ID must refuse.
+        let partial = validate_jailer_privileges(1000, 1u64 << CAP_SYS_ADMIN_BIT).unwrap_err();
+        assert_eq!(partial.0, "firecracker_jailer_requires_system_mode");
+        assert!(partial.1.contains("CAP_CHOWN"), "{}", partial.1);
+        assert!(partial.1.contains("CAP_SYS_CHROOT"), "{}", partial.1);
+
+        validate_jailer_privileges(0, 0).unwrap();
+        validate_jailer_privileges(1000, REQUIRED_JAILER_CAP_MASK).unwrap();
 
         let status_unpriv =
             "Name:\tkata-provider\nUid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n";
         assert_eq!(
-            parse_proc_status_euid_and_cap_sys_admin(status_unpriv),
-            Some((1000, false))
+            parse_proc_status_euid_and_cap_eff(status_unpriv),
+            Some((1000, 0))
         );
-        let status_cap =
-            "Name:\tkata-provider\nUid:\t998\t998\t998\t998\nCapEff:\t0000000000200000\n";
+        let status_full_caps = format!(
+            "Name:\tkata-provider\nUid:\t998\t998\t998\t998\nCapEff:\t{REQUIRED_JAILER_CAP_MASK:016x}\n"
+        );
         assert_eq!(
-            parse_proc_status_euid_and_cap_sys_admin(status_cap),
-            Some((998, true))
+            parse_proc_status_euid_and_cap_eff(&status_full_caps),
+            Some((998, REQUIRED_JAILER_CAP_MASK))
         );
     }
 
@@ -769,8 +980,18 @@ mod tests {
         fs::write(&kernel, b"kernel-bytes").unwrap();
         fs::write(&rootfs, b"rootfs-bytes").unwrap();
         fs::write(&env_img, b"env-bytes").unwrap();
+        // Set 0o444 (immutable world-readable, matching /nix/store artifacts)
+        // on kernel & rootfs, and keep env_img at 0o600 (simulating UMask=0077
+        // cached image) to exercise BOTH safe hard-link AND forced isolated copy.
+        fs::set_permissions(&kernel, Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&rootfs, Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&env_img, Permissions::from_mode(0o600)).unwrap();
 
-        let cfg = sample_cfg(&chroot_base);
+        let current_user = rustix::process::geteuid().as_raw();
+        let current_group = rustix::process::getegid().as_raw();
+        let mut cfg = sample_cfg(&chroot_base);
+        cfg.uid = if current_user == 10001 { 10002 } else { 10001 };
+        cfg.gid = if current_group == 10001 { 10002 } else { 10001 };
         let exec = Path::new("/nix/store/abc-firecracker/bin/firecracker");
 
         let jail_dir_copy;
@@ -785,16 +1006,51 @@ mod tests {
             );
             assert_eq!(prepared.staging_modes.kernel, StagedFileMode::HardLinked);
             assert_eq!(prepared.staging_modes.rootfs, StagedFileMode::HardLinked);
-            assert_eq!(prepared.staging_modes.env_erofs, StagedFileMode::HardLinked);
+            assert_eq!(
+                prepared.staging_modes.env_erofs,
+                StagedFileMode::CopiedFallback,
+                "0600 cached artifact must be copied to an isolated 0444 inode"
+            );
             assert_eq!(
                 fs::metadata(prepared.chroot_root.join("vmlinux"))
                     .unwrap()
                     .ino(),
                 fs::metadata(&kernel).unwrap().ino(),
-                "same-mount staging must use hard link"
+                "0444 non-jail-owned artifact on same mount must use hard link"
             );
+            let staged_env_meta = fs::metadata(prepared.chroot_root.join("env.erofs")).unwrap();
+            assert_ne!(
+                staged_env_meta.ino(),
+                fs::metadata(&env_img).unwrap().ino(),
+                "0600 artifact must NOT share inode with host cache"
+            );
+            assert_eq!(staged_env_meta.mode() & 0o777, 0o444);
             assert!(prepared.host_run_dir.is_dir());
             assert!(prepared.host_scratch_dir.is_dir());
+            assert_eq!(
+                fs::metadata(&prepared.chroot_root).unwrap().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(&prepared.host_run_dir).unwrap().mode() & 0o777,
+                0o770
+            );
+            assert_eq!(
+                fs::metadata(&prepared.host_scratch_dir).unwrap().mode() & 0o777,
+                0o770
+            );
+            assert_eq!(
+                fs::metadata(&prepared.host_run_dir).unwrap().uid(),
+                current_user,
+                "host_run_dir must stay owned by provider UID (no CAP_DAC_OVERRIDE required)"
+            );
+
+            // Create a read-only subdir inside chroot_root to prove cleanup_now
+            // reclaims directory permissions before removing jail_dir.
+            let ro_dir = prepared.chroot_root.join("dev");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::write(ro_dir.join("placeholder"), b"x").unwrap();
+            fs::set_permissions(&ro_dir, Permissions::from_mode(0o500)).unwrap();
 
             // Simulate Firecracker listening on `<chroot_root>/run/firecracker.sock`.
             let listener = UnixListener::bind(&prepared.host_api_sock).unwrap();
@@ -818,17 +1074,152 @@ mod tests {
             "jailer chroot guard must clean up jail_dir on teardown"
         );
 
-        // Verify EXDEV fallback copies bytes cleanly with read-only permissions.
+        // Verify EXDEV fallback copies bytes cleanly with 0444 permissions.
         let copy_dst = tmp.path().join("copied-kernel");
-        let mode = stage_readonly_artifact_with_linker(&kernel, &copy_dst, |_, _| {
-            Err(io::Error::from_raw_os_error(18)) // EXDEV
-        })
+        let mode = stage_readonly_artifact_with_linker(
+            &kernel,
+            &copy_dst,
+            cfg.uid,
+            cfg.gid,
+            |_, _| Err(io::Error::from_raw_os_error(18)), // EXDEV
+        )
         .unwrap();
         assert_eq!(mode, StagedFileMode::CopiedFallback);
         assert_eq!(fs::read(&copy_dst).unwrap(), b"kernel-bytes");
+        assert_eq!(fs::metadata(&copy_dst).unwrap().mode() & 0o777, 0o444);
         assert_ne!(
             fs::metadata(&copy_dst).unwrap().ino(),
             fs::metadata(&kernel).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn stage_readonly_artifact_never_hardlinks_writable_unreadable_jail_owned_or_symlink_sources() {
+        // Pure predicate checks for jail UID/GID and mode bits.
+        assert!(can_safely_hardlink_readonly(0, 0, 0o100_444, 10001, 10001));
+        assert!(can_safely_hardlink_readonly(0, 0, 0o100_555, 10001, 10001));
+        assert!(!can_safely_hardlink_readonly(0, 0, 0o100_644, 10001, 10001));
+        assert!(!can_safely_hardlink_readonly(0, 0, 0o100_600, 10001, 10001));
+        assert!(!can_safely_hardlink_readonly(0, 0, 0o100_440, 10001, 10001));
+        assert!(!can_safely_hardlink_readonly(
+            10001, 0, 0o100_444, 10001, 10001
+        ));
+        assert!(!can_safely_hardlink_readonly(
+            0, 10001, 0o100_444, 10001, 10001
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let current_user = rustix::process::geteuid().as_raw();
+        let current_group = rustix::process::getegid().as_raw();
+        let other_user = if current_user == 10001 { 10002 } else { 10001 };
+        let other_group = if current_group == 10001 { 10002 } else { 10001 };
+
+        // 1. Writable 0644 file -> must copy (never invoke hard_link).
+        let writable = tmp.path().join("writable.erofs");
+        fs::write(&writable, b"writable").unwrap();
+        fs::set_permissions(&writable, Permissions::from_mode(0o644)).unwrap();
+        let dst_w = tmp.path().join("dst-writable");
+        let mode = stage_readonly_artifact_with_linker(
+            &writable,
+            &dst_w,
+            other_user,
+            other_group,
+            |_, _| panic!("hard_link must not be invoked for writable source"),
+        )
+        .unwrap();
+        assert_eq!(mode, StagedFileMode::CopiedFallback);
+        assert_eq!(fs::metadata(&dst_w).unwrap().mode() & 0o777, 0o444);
+        assert_ne!(
+            fs::metadata(&dst_w).unwrap().ino(),
+            fs::metadata(&writable).unwrap().ino()
+        );
+
+        // 2. Unreadable 0600 (UMask=0077) file -> must copy (never invoke hard_link).
+        let private = tmp.path().join("private.erofs");
+        fs::write(&private, b"private").unwrap();
+        fs::set_permissions(&private, Permissions::from_mode(0o600)).unwrap();
+        let dst_p = tmp.path().join("dst-private");
+        let mode = stage_readonly_artifact_with_linker(
+            &private,
+            &dst_p,
+            other_user,
+            other_group,
+            |_, _| panic!("hard_link must not be invoked for 0600 source"),
+        )
+        .unwrap();
+        assert_eq!(mode, StagedFileMode::CopiedFallback);
+        assert_eq!(fs::metadata(&dst_p).unwrap().mode() & 0o777, 0o444);
+
+        // 3. 0444 file owned by jail_uid (or jail_gid) -> must copy (never invoke hard_link).
+        let jail_owned = tmp.path().join("jail-owned.erofs");
+        fs::write(&jail_owned, b"owned").unwrap();
+        fs::set_permissions(&jail_owned, Permissions::from_mode(0o444)).unwrap();
+        let dst_u = tmp.path().join("dst-jail-uid");
+        let mode = stage_readonly_artifact_with_linker(
+            &jail_owned,
+            &dst_u,
+            current_user,
+            other_group,
+            |_, _| panic!("hard_link must not be invoked when src_uid == jail_uid"),
+        )
+        .unwrap();
+        assert_eq!(mode, StagedFileMode::CopiedFallback);
+        let dst_g = tmp.path().join("dst-jail-gid");
+        let mode = stage_readonly_artifact_with_linker(
+            &jail_owned,
+            &dst_g,
+            other_user,
+            current_group,
+            |_, _| panic!("hard_link must not be invoked when src_gid == jail_gid"),
+        )
+        .unwrap();
+        assert_eq!(mode, StagedFileMode::CopiedFallback);
+
+        // 4. Symlink source -> must copy into real file inside chroot (never hard_link symlink).
+        let link = tmp.path().join("link.erofs");
+        std::os::unix::fs::symlink(&jail_owned, &link).unwrap();
+        let dst_l = tmp.path().join("dst-link");
+        let mode =
+            stage_readonly_artifact_with_linker(&link, &dst_l, other_user, other_group, |_, _| {
+                panic!("hard_link must not be invoked for symlink source")
+            })
+            .unwrap();
+        assert_eq!(mode, StagedFileMode::CopiedFallback);
+        assert!(
+            !fs::symlink_metadata(&dst_l)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&dst_l).unwrap(), b"owned");
+    }
+
+    #[test]
+    fn prepare_jailer_chroot_refuses_sun_len_overflow_and_connect_fails_fast_on_child_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long_base = tmp.path().join("x".repeat(80));
+        let cfg = sample_cfg(&long_base);
+        let exec = Path::new("/nix/store/abc-firecracker/bin/firecracker");
+        let dummy = tmp.path().join("dummy");
+        fs::write(&dummy, b"ok").unwrap();
+        let err =
+            prepare_jailer_chroot(&cfg, exec, "fc-long-1", &dummy, &dummy, &dummy).unwrap_err();
+        assert_eq!(err.0, "jailer_vsock_path_too_long");
+        assert!(err.1.contains("SUN_LEN"), "{}", err.1);
+
+        // Fast-fail when jailed Firecracker exits before API socket appears.
+        let missing_sock = tmp.path().join("never-created.sock");
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let err = connect_jailed_api_socket(&missing_sock, Duration::from_secs(5), &cancel, || {
+            Some("exit status 1".to_owned())
+        })
+        .unwrap_err();
+        assert!(err.contains("exited before API socket"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "connect_jailed_api_socket must fail fast on child exit, took {:?}",
+            start.elapsed()
         );
     }
 }

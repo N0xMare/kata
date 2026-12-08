@@ -203,9 +203,10 @@ pub use restore_journal::RestoreJournal;
 pub use spool::{
     DEFAULT_SPOOL_INTERVAL_SECS, DEFAULT_SPOOL_RETENTION_COUNT, MIN_SPOOL_INTERVAL_SECS,
     MIN_SPOOL_RETENTION_COUNT, SPOOL_ADMISSION_DB_REL, SPOOL_INDEX_NAME,
-    SPOOL_INDEX_SCHEMA_VERSION, SPOOL_LATEST_NAME, SPOOL_SNAPSHOT_PREFIX, SPOOL_STAGING_PREFIX,
-    SnapshotSpoolConfig, SnapshotSpoolTier, SpoolCaptureReport, SpoolIndex, SpoolSnapshotEntry,
-    capture_to_spool, capture_to_spool_with_extra, list_committed_snapshots, mark_snapshot_shipped,
+    SPOOL_INDEX_SCHEMA_VERSION, SPOOL_LATEST_NAME, SPOOL_LOCK_NAME, SPOOL_SNAPSHOT_PREFIX,
+    SPOOL_STAGING_PREFIX, SnapshotSpoolConfig, SnapshotSpoolTier, SpoolCaptureReport, SpoolIndex,
+    SpoolLock, SpoolSnapshotEntry, capture_to_spool, capture_to_spool_with_extra,
+    list_committed_snapshots, lock_spool_exclusive, lock_spool_shared, mark_snapshot_shipped,
     read_spool_index, read_spool_latest, sweep_abandoned_staging_dirs, validate_snapshot_id,
 };
 pub use tier::{DurabilityTier, durability_tier};

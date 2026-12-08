@@ -2809,37 +2809,71 @@ impl FirecrackerJailerConfig {
         Ok(())
     }
 
-    /// Fail-closed check ensuring the current process holds root or
-    /// `CAP_SYS_ADMIN` required by Firecracker `jailer` (`--mode system`).
+    /// Fail-closed check ensuring the current process holds root or the full
+    /// Linux capability set required by Firecracker `jailer` (`CAP_CHOWN`,
+    /// `CAP_MKNOD`, `CAP_SETGID`, `CAP_SETUID`, `CAP_SYS_ADMIN`, `CAP_SYS_CHROOT`)
+    /// under `--mode system`.
     pub fn validate_current_process_privileges(&self) -> KataResult<()> {
         let status = std::fs::read_to_string("/proc/self/status").map_err(|err| {
             KataError::Validation(format!(
                 "firecracker_jailer_requires_system_mode: cannot inspect /proc/self/status: {err}"
             ))
         })?;
-        let (euid, has_cap_sys_admin) = parse_proc_status_jailer_privs(&status).ok_or_else(|| {
+        let (euid, cap_eff) = parse_proc_status_jailer_privs(&status).ok_or_else(|| {
             KataError::Validation(
                 "firecracker_jailer_requires_system_mode: cannot parse Uid/CapEff from /proc/self/status"
                     .to_owned(),
             )
         })?;
-        Self::validate_privileges(euid, has_cap_sys_admin)
+        Self::validate_privileges(euid, cap_eff)
     }
 
     /// Pure privilege validator testable without root: requires `effective_uid == 0`
-    /// or `CAP_SYS_ADMIN`.
-    pub fn validate_privileges(effective_uid: u32, has_cap_sys_admin: bool) -> KataResult<()> {
-        if effective_uid == 0 || has_cap_sys_admin {
+    /// or all bits of [`REQUIRED_JAILER_CAP_MASK`] in `cap_eff`.
+    pub fn validate_privileges(effective_uid: u32, cap_eff: u64) -> KataResult<()> {
+        if effective_uid == 0 || (cap_eff & REQUIRED_JAILER_CAP_MASK) == REQUIRED_JAILER_CAP_MASK {
             return Ok(());
         }
+        let missing: Vec<&str> = REQUIRED_JAILER_CAPS
+            .iter()
+            .filter_map(|&(bit, name)| ((cap_eff & (1u64 << bit)) == 0).then_some(name))
+            .collect();
         Err(KataError::Validation(format!(
             "firecracker_jailer_requires_system_mode: Firecracker jailer requires root or \
-             CAP_SYS_ADMIN (current euid={effective_uid}, CAP_SYS_ADMIN=false); deploy under \
+             capabilities [CAP_CHOWN, CAP_MKNOD, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, \
+             CAP_SYS_CHROOT] (current euid={effective_uid}, missing=[{}]); deploy under \
              `--mode system` (or NixOS `services.kata.node.firecracker.jailer.enable = true`), \
-             or omit `--firecracker-jailer-*` for unprivileged `--mode user` execution"
+             or omit `--firecracker-jailer-*` for unprivileged `--mode user` execution",
+            missing.join(", ")
         )))
     }
 }
+
+/// Linux capability bit indices required by Firecracker `jailer` under `--mode system`
+/// when running as a non-root service user (ADR 0006 §1).
+const CAP_CHOWN_BIT: u32 = 0;
+const CAP_SETGID_BIT: u32 = 6;
+const CAP_SETUID_BIT: u32 = 7;
+const CAP_SYS_CHROOT_BIT: u32 = 18;
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+const CAP_MKNOD_BIT: u32 = 27;
+
+const REQUIRED_JAILER_CAPS: &[(u32, &str)] = &[
+    (CAP_CHOWN_BIT, "CAP_CHOWN"),
+    (CAP_SETGID_BIT, "CAP_SETGID"),
+    (CAP_SETUID_BIT, "CAP_SETUID"),
+    (CAP_SYS_CHROOT_BIT, "CAP_SYS_CHROOT"),
+    (CAP_SYS_ADMIN_BIT, "CAP_SYS_ADMIN"),
+    (CAP_MKNOD_BIT, "CAP_MKNOD"),
+];
+
+/// Bitmask of all Linux capabilities required by Firecracker `jailer` when not root.
+pub const REQUIRED_JAILER_CAP_MASK: u64 = (1u64 << CAP_CHOWN_BIT)
+    | (1u64 << CAP_SETGID_BIT)
+    | (1u64 << CAP_SETUID_BIT)
+    | (1u64 << CAP_SYS_CHROOT_BIT)
+    | (1u64 << CAP_SYS_ADMIN_BIT)
+    | (1u64 << CAP_MKNOD_BIT);
 
 fn validate_abs_clean_jailer_path(label: &str, path: &Path) -> KataResult<()> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
@@ -2860,8 +2894,7 @@ fn validate_abs_clean_jailer_path(label: &str, path: &Path) -> KataResult<()> {
     Ok(())
 }
 
-fn parse_proc_status_jailer_privs(status: &str) -> Option<(u32, bool)> {
-    const CAP_SYS_ADMIN_BIT: u32 = 21;
+fn parse_proc_status_jailer_privs(status: &str) -> Option<(u32, u64)> {
     let mut euid = None;
     let mut cap_eff = None;
     for line in status.lines() {
@@ -2873,7 +2906,7 @@ fn parse_proc_status_jailer_privs(status: &str) -> Option<(u32, bool)> {
             cap_eff = u64::from_str_radix(rest.trim(), 16).ok();
         }
     }
-    Some((euid?, (cap_eff? & (1u64 << CAP_SYS_ADMIN_BIT)) != 0))
+    Some((euid?, cap_eff?))
 }
 
 #[cfg(test)]
@@ -2929,11 +2962,19 @@ mod firecracker_jailer_config_tests {
         );
         cfg.chroot_base_dir = PathBuf::from("/srv/jailer");
 
-        let priv_err = FirecrackerJailerConfig::validate_privileges(1000, false)
+        let priv_err = FirecrackerJailerConfig::validate_privileges(1000, 0)
             .unwrap_err()
             .to_string();
         assert!(priv_err.contains("--mode system"), "{priv_err}");
-        FirecrackerJailerConfig::validate_privileges(0, false).unwrap();
-        FirecrackerJailerConfig::validate_privileges(1000, true).unwrap();
+        assert!(priv_err.contains("CAP_CHOWN"), "{priv_err}");
+        assert!(priv_err.contains("CAP_SYS_CHROOT"), "{priv_err}");
+        // Partial capability set (e.g. CAP_SYS_ADMIN without CAP_CHOWN/CAP_SYS_CHROOT) must fail closed.
+        let partial_err = FirecrackerJailerConfig::validate_privileges(1000, 1u64 << 21)
+            .unwrap_err()
+            .to_string();
+        assert!(partial_err.contains("CAP_CHOWN"), "{partial_err}");
+        assert!(partial_err.contains("CAP_SYS_CHROOT"), "{partial_err}");
+        FirecrackerJailerConfig::validate_privileges(0, 0).unwrap();
+        FirecrackerJailerConfig::validate_privileges(1000, REQUIRED_JAILER_CAP_MASK).unwrap();
     }
 }

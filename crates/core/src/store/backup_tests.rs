@@ -2282,3 +2282,99 @@ fn snapshot_spool_operational_only_tier_omits_cas_tree() {
     restore_data_dir(&report.snapshot_dir, &restored, None).unwrap();
     assert!(restored.join("operational.db").is_file());
 }
+
+#[test]
+fn snapshot_spool_concurrent_capture_and_mark_shipped_are_serialized_without_corruption() {
+    let _inspection_lock = kata_test_utils::inspection_lock::hold();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("data");
+    std::fs::create_dir_all(&source).unwrap();
+    let spool_dir = root.path().join("spool");
+    let _op = crate::OperationalDb::open(source.join("operational.db")).unwrap();
+
+    let cfg = SnapshotSpoolConfig {
+        spool_dir: spool_dir.clone(),
+        interval_secs: 60,
+        retention_count: 16,
+        tier: SnapshotSpoolTier::OperationalOnly,
+    };
+    // Seed an initial snapshot that concurrent mark_snapshot_shipped threads can mark,
+    // plus an abandoned publish tmp file to confirm sweep cleans it up under lock.
+    let seed = capture_to_spool(&source, None, &cfg).unwrap();
+    std::fs::write(
+        spool_dir.join(format!(".{SPOOL_INDEX_NAME}.99999.01TEST.tmp")),
+        b"stale",
+    )
+    .unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+
+    let b1 = std::sync::Arc::clone(&barrier);
+    let src1 = source.clone();
+    let cfg1 = cfg.clone();
+    let t_cap1 = std::thread::spawn(move || {
+        b1.wait();
+        for _ in 0..4 {
+            capture_to_spool(&src1, None, &cfg1).expect("concurrent capture #1");
+        }
+    });
+
+    let b2 = std::sync::Arc::clone(&barrier);
+    let src2 = source.clone();
+    let cfg2 = cfg.clone();
+    let t_cap2 = std::thread::spawn(move || {
+        b2.wait();
+        for _ in 0..4 {
+            capture_to_spool(&src2, None, &cfg2).expect("concurrent capture #2");
+        }
+    });
+
+    let b3 = std::sync::Arc::clone(&barrier);
+    let sp3 = spool_dir.clone();
+    let seed_id = seed.snapshot_id.clone();
+    let t_mark = std::thread::spawn(move || {
+        b3.wait();
+        for i in 0..8_u64 {
+            mark_snapshot_shipped(&sp3, &seed_id, 1_796_700_000_000 + i)
+                .expect("concurrent mark_snapshot_shipped");
+        }
+    });
+
+    t_cap1.join().unwrap();
+    t_cap2.join().unwrap();
+    t_mark.join().unwrap();
+
+    let idx = read_spool_index(&spool_dir).unwrap();
+    assert_eq!(
+        idx.snapshots.len(),
+        9,
+        "1 seed + 8 concurrent captures must all be durably retained"
+    );
+    let seed_entry = idx
+        .snapshots
+        .iter()
+        .find(|e| e.snapshot_id == seed.snapshot_id)
+        .expect("seed snapshot must still be indexed");
+    assert!(
+        seed_entry.shipped_at_ms.is_some(),
+        "concurrent capture must not clobber mark_snapshot_shipped state"
+    );
+    assert_eq!(read_spool_latest(&spool_dir).unwrap(), idx.latest);
+
+    // Zero leftover `.tmp` or `.staging-*` entries after concurrent serialization.
+    let leftovers: Vec<String> = std::fs::read_dir(&spool_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+                || name.starts_with(SPOOL_STAGING_PREFIX)
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no leftover temp or staging entries may remain: {leftovers:?}"
+    );
+}

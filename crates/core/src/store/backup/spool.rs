@@ -16,7 +16,8 @@
 //!   local spool (ADR 0003 §10).
 
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use kata_types::time::now_ms;
@@ -29,7 +30,7 @@ use super::capture::{
     CaptureOutcome, backup_data_dir_databases_only, backup_data_dir_with_consistency_token,
 };
 use super::directories::create_real_directory;
-use super::files::{durable_publish, fsync_dir, read_regular_file_bounded};
+use super::files::{fsync_dir, read_regular_file_bounded};
 use super::limits::MAX_MANIFEST_BYTES;
 use super::manifest::read_manifest;
 
@@ -54,8 +55,109 @@ pub const SPOOL_INDEX_NAME: &str = "spool-index.json";
 /// Filename of the atomic plain-text pointer naming the newest committed snapshot ID.
 pub const SPOOL_LATEST_NAME: &str = "LATEST";
 
+/// Advisory `flock(2)` lock file at the root of `spool_dir` serializing spool
+/// writers (`capture_to_spool`, `mark_snapshot_shipped`,
+/// `sweep_abandoned_staging_dirs`) against concurrent readers/shippers
+/// (`lock_spool_shared`).
+pub const SPOOL_LOCK_NAME: &str = ".spool.lock";
+
 /// Prefix for uncommitted in-flight staging directories inside `spool_dir`.
 pub const SPOOL_STAGING_PREFIX: &str = ".staging-";
+
+/// Held advisory `flock(2)` guard on `<spool_dir>/.spool.lock`.
+///
+/// Dropping the guard closes the underlying file descriptor and releases the
+/// advisory lock automatically.
+#[derive(Debug)]
+pub struct SpoolLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+/// Acquire an exclusive advisory lock on `<spool_dir>/.spool.lock`, creating
+/// `spool_dir` (refusing symlinks) if needed.
+///
+/// # Errors
+///
+/// Returns [`KataError::Storage`] if `spool_dir` is a symlink or `.spool.lock`
+/// cannot be opened/locked.
+pub fn lock_spool_exclusive(spool_dir: &Path) -> KataResult<SpoolLock> {
+    create_real_directory(
+        spool_dir,
+        "backup spool",
+        "the local snapshot spool root must be a real directory, never a symlink",
+    )?;
+    acquire_spool_lock(spool_dir, true)
+}
+
+/// Acquire a shared advisory lock on `<spool_dir>/.spool.lock` (used by
+/// off-host shippers so retention pruning never deletes a snapshot directory
+/// while it is being uploaded).
+///
+/// Callers must drop the returned [`SpoolLock`] before calling
+/// [`mark_snapshot_shipped`] (which acquires an exclusive lock).
+///
+/// # Errors
+///
+/// Returns [`KataError::Storage`] if `.spool.lock` cannot be opened/locked.
+pub fn lock_spool_shared(spool_dir: &Path) -> KataResult<SpoolLock> {
+    acquire_spool_lock(spool_dir, false)
+}
+
+#[cfg(unix)]
+fn acquire_spool_lock(spool_dir: &Path, exclusive: bool) -> KataResult<SpoolLock> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let lock_path = spool_dir.join(SPOOL_LOCK_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o660)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|err| {
+            KataError::Storage(format!(
+                "backup spool: open lock file {} failed: {err}",
+                lock_path.display()
+            ))
+        })?;
+    let meta = file.metadata().map_err(|err| {
+        KataError::Storage(format!(
+            "backup spool: inspect lock file {} failed: {err}",
+            lock_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(KataError::Storage(format!(
+            "backup spool: lock path {} is not a regular file",
+            lock_path.display()
+        )));
+    }
+    let op = if exclusive {
+        rustix::fs::FlockOperation::LockExclusive
+    } else {
+        rustix::fs::FlockOperation::LockShared
+    };
+    loop {
+        match rustix::fs::flock(&file, op) {
+            Ok(()) => return Ok(SpoolLock { _file: file }),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => {
+                return Err(KataError::Storage(format!(
+                    "backup spool: flock {} failed: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_spool_lock(_spool_dir: &Path, _exclusive: bool) -> KataResult<SpoolLock> {
+    Ok(SpoolLock {})
+}
 
 /// Prefix for committed immutable snapshot directories inside `spool_dir`.
 pub const SPOOL_SNAPSHOT_PREFIX: &str = "spool-";
@@ -228,11 +330,21 @@ pub fn validate_snapshot_id(snapshot_id: &str) -> KataResult<()> {
 /// Sweep any leftover `.staging-*` directories or files inside `spool_dir`
 /// left behind by a prior crashed capture without touching committed snapshots.
 ///
+/// Acquires the exclusive `.spool.lock` so an in-flight capture is never swept.
+///
 /// # Errors
 ///
 /// Returns [`KataError::Storage`] if `spool_dir` cannot be enumerated or a
 /// leftover staging entry cannot be removed.
 pub fn sweep_abandoned_staging_dirs(spool_dir: &Path) -> KataResult<Vec<String>> {
+    if spool_dir.symlink_metadata().is_err() {
+        return Ok(Vec::new());
+    }
+    let _lock = lock_spool_exclusive(spool_dir)?;
+    sweep_abandoned_staging_dirs_locked(spool_dir)
+}
+
+fn sweep_abandoned_staging_dirs_locked(spool_dir: &Path) -> KataResult<Vec<String>> {
     let entries = match std::fs::read_dir(spool_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -245,6 +357,7 @@ pub fn sweep_abandoned_staging_dirs(spool_dir: &Path) -> KataResult<Vec<String>>
     };
 
     let mut swept = Vec::new();
+    let mut removed_any_tmp = false;
     for entry in entries {
         let entry = entry.map_err(|err| {
             KataError::Storage(format!(
@@ -256,7 +369,9 @@ pub fn sweep_abandoned_staging_dirs(spool_dir: &Path) -> KataResult<Vec<String>>
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !name.starts_with(SPOOL_STAGING_PREFIX) {
+        let is_staging = name.starts_with(SPOOL_STAGING_PREFIX);
+        let is_abandoned_publish_tmp = is_abandoned_spool_publish_tmp(name);
+        if !is_staging && !is_abandoned_publish_tmp {
             continue;
         }
         let path = entry.path();
@@ -268,6 +383,9 @@ pub fn sweep_abandoned_staging_dirs(spool_dir: &Path) -> KataResult<Vec<String>>
             ))
         })?;
         if file_type.is_dir() {
+            if !is_staging {
+                continue;
+            }
             std::fs::remove_dir_all(&path).map_err(|err| {
                 KataError::Storage(format!(
                     "backup spool: remove abandoned staging dir {} failed: {err}",
@@ -282,13 +400,26 @@ pub fn sweep_abandoned_staging_dirs(spool_dir: &Path) -> KataResult<Vec<String>>
                 ))
             })?;
         }
-        swept.push(name.to_owned());
+        if is_staging {
+            swept.push(name.to_owned());
+        } else {
+            removed_any_tmp = true;
+        }
     }
     swept.sort();
-    if !swept.is_empty() {
+    if !swept.is_empty() || removed_any_tmp {
         fsync_dir(spool_dir)?;
     }
     Ok(swept)
+}
+
+fn is_abandoned_spool_publish_tmp(name: &str) -> bool {
+    let index_prefix = format!(".{SPOOL_INDEX_NAME}.");
+    let latest_prefix = format!(".{SPOOL_LATEST_NAME}.");
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        && (name.starts_with(&index_prefix) || name.starts_with(&latest_prefix))
 }
 
 /// Capture one verified, consistent snapshot of `data_dir` into `spool_cfg.spool_dir`,
@@ -340,8 +471,13 @@ pub fn capture_to_spool_with_extra(
         let _ = std::fs::set_permissions(spool_dir, std::fs::Permissions::from_mode(0o700));
     }
 
+    // Serialize all spool mutations (staging sweep, index/LATEST publish, and
+    // post-commit retention pruning) against concurrent captures, `mark_snapshot_shipped`,
+    // and shared-lock readers/shippers.
+    let _spool_lock = acquire_spool_lock(spool_dir, true)?;
+
     // 1. Cleanly sweep any `.staging-*` directories abandoned by a prior crash.
-    let swept_staging_dirs = sweep_abandoned_staging_dirs(spool_dir)?;
+    let swept_staging_dirs = sweep_abandoned_staging_dirs_locked(spool_dir)?;
 
     // 2. Allocate staging directory inside `spool_dir` (same filesystem for atomic rename).
     let created_at_ms = now_ms();
@@ -423,7 +559,7 @@ pub fn capture_to_spool_with_extra(
     index.latest = Some(snapshot_id.clone());
 
     publish_spool_index(spool_dir, &index)?;
-    durable_publish(
+    publish_spool_file_unique(
         spool_dir,
         SPOOL_LATEST_NAME,
         format!("{snapshot_id}\n").as_bytes(),
@@ -481,6 +617,11 @@ pub fn capture_to_spool_with_extra(
 ///
 /// Returns [`KataError::Storage`] on I/O failure or malformed index schema.
 pub fn read_spool_index(spool_dir: &Path) -> KataResult<SpoolIndex> {
+    let _lock = if spool_dir.is_dir() {
+        Some(lock_spool_shared(spool_dir)?)
+    } else {
+        None
+    };
     load_or_reconcile_spool_index(spool_dir)
 }
 
@@ -491,6 +632,11 @@ pub fn read_spool_index(spool_dir: &Path) -> KataResult<SpoolIndex> {
 /// Returns [`KataError::Storage`] / [`KataError::Validation`] if `LATEST` is
 /// unreadable or carries an invalid snapshot ID.
 pub fn read_spool_latest(spool_dir: &Path) -> KataResult<Option<String>> {
+    let _lock = if spool_dir.is_dir() {
+        Some(lock_spool_shared(spool_dir)?)
+    } else {
+        None
+    };
     let path = spool_dir.join(SPOOL_LATEST_NAME);
     if path.symlink_metadata().is_err() {
         return Ok(None);
@@ -516,11 +662,15 @@ pub fn read_spool_latest(spool_dir: &Path) -> KataResult<Option<String>> {
 ///
 /// As [`read_spool_index`].
 pub fn list_committed_snapshots(spool_dir: &Path) -> KataResult<Vec<SpoolSnapshotEntry>> {
-    Ok(load_or_reconcile_spool_index(spool_dir)?.snapshots)
+    Ok(read_spool_index(spool_dir)?.snapshots)
 }
 
 /// Durably record `shipped_at_ms` on `snapshot_id` in `<spool_dir>/spool-index.json`
 /// so off-host shippers skip already-shipped snapshots idempotently.
+///
+/// Acquires the exclusive `.spool.lock` around the index read-modify-write so
+/// concurrent `capture_to_spool` runs never lose `shipped_at_ms` updates or
+/// corrupt `spool-index.json`.
 ///
 /// # Errors
 ///
@@ -532,6 +682,13 @@ pub fn mark_snapshot_shipped(
     shipped_at_ms: u64,
 ) -> KataResult<()> {
     validate_snapshot_id(snapshot_id)?;
+    if !spool_dir.is_dir() {
+        return Err(KataError::Validation(format!(
+            "backup spool: snapshot `{snapshot_id}` not found in {}",
+            spool_dir.display()
+        )));
+    }
+    let _spool_lock = lock_spool_exclusive(spool_dir)?;
     let mut index = load_or_reconcile_spool_index(spool_dir)?;
     let Some(entry) = index
         .snapshots
@@ -550,7 +707,72 @@ pub fn mark_snapshot_shipped(
 fn publish_spool_index(spool_dir: &Path, index: &SpoolIndex) -> KataResult<()> {
     let bytes = serde_json::to_vec_pretty(index)
         .map_err(|err| KataError::Serialization(format!("backup spool: encode index: {err}")))?;
-    durable_publish(spool_dir, SPOOL_INDEX_NAME, &bytes, "spool index")
+    publish_spool_file_unique(spool_dir, SPOOL_INDEX_NAME, &bytes, "spool index")
+}
+
+/// Atomically publish `name` inside `spool_dir` through a unique per-write temp
+/// file (`.<name>.<pid>.<ulid>.tmp` opened `O_CREAT | O_EXCL | O_NOFOLLOW`),
+/// `sync_all`, `rename`, and `fsync_dir`.
+fn publish_spool_file_unique(
+    spool_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    label: &str,
+) -> KataResult<()> {
+    let target = spool_dir.join(name);
+    if let Ok(meta) = target.symlink_metadata()
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(KataError::Storage(format!(
+            "backup spool: refuse to publish {label} over non-regular target {}",
+            target.display()
+        )));
+    }
+
+    let tmp_name = format!(".{name}.{}.{}.tmp", std::process::id(), Ulid::new());
+    let tmp_path = spool_dir.join(&tmp_name);
+    let write_res: KataResult<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|err| {
+            KataError::Storage(format!(
+                "backup spool: create temp {label} {} failed: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(bytes).map_err(|err| {
+            KataError::Storage(format!(
+                "backup spool: write temp {label} {} failed: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|err| {
+            KataError::Storage(format!(
+                "backup spool: sync temp {label} {} failed: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(KataError::Storage(format!(
+            "backup spool: publish {label} {} -> {} failed: {err}",
+            tmp_path.display(),
+            target.display()
+        )));
+    }
+    fsync_dir(spool_dir)
 }
 
 fn load_or_reconcile_spool_index(spool_dir: &Path) -> KataResult<SpoolIndex> {

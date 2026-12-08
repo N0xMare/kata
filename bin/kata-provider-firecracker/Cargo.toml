@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 hex.workspace = true
 kata-firecracker-protocol.workspace = true
-rustix = { workspace = true, features = ["fs", "time"] }
+rustix = { workspace = true, features = ["fs", "process", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -28,8 +28,9 @@ use std::path::{Component, Path, PathBuf};
 use chrono::Utc;
 use kata_content_contract::{ContentError, HEADER_AMZ_CONTENT_SHA256};
 use kata_core::store::backup::{
-    BackupManifest, MANIFEST_NAME, TREES_SUBDIR, list_committed_snapshots, mark_snapshot_shipped,
-    preflight_restore_artifact, read_manifest, restore_data_dir, validate_snapshot_id,
+    BackupManifest, MANIFEST_NAME, TREES_SUBDIR, list_committed_snapshots, lock_spool_shared,
+    mark_snapshot_shipped, preflight_restore_artifact, read_manifest, restore_data_dir,
+    validate_snapshot_id,
 };
 use reqwest::header;
 use serde::{Deserialize, Serialize};
@@ -379,6 +380,12 @@ impl R2BackupShipper {
     /// Ship all unshipped committed snapshots from `spool_dir` idempotently,
     /// marking each shipped in `<spool_dir>/spool-index.json`, and optionally
     /// pruning superseded remote snapshots beyond `retain_remote`.
+    ///
+    /// Holds the shared advisory `.spool.lock` while reading `spool-index.json`
+    /// and uploading each snapshot directory (preventing concurrent retention
+    /// pruning from deleting a snapshot mid-upload), then releases the shared
+    /// lock before calling `mark_snapshot_shipped` (which acquires the exclusive
+    /// lock briefly to update `spool-index.json`).
     pub async fn ship_spool(
         &self,
         spool_dir: &Path,
@@ -391,28 +398,96 @@ impl R2BackupShipper {
                 "retain_remote must be >= 1".to_owned(),
             ));
         }
-        let committed = list_committed_snapshots(spool_dir)
-            .map_err(|err| ContentError::InvalidRequest(format!("read spool index: {err}")))?;
+        if !spool_dir.is_dir() {
+            let pruned_remote = match retain_remote {
+                Some(keep) => self.prune_remote_snapshots(keep).await?,
+                None => Vec::new(),
+            };
+            return Ok(ShipSpoolReport {
+                shipped: Vec::new(),
+                skipped_already_shipped: Vec::new(),
+                pruned_remote,
+            });
+        }
+
+        // Acquire shared lock on blocking pool to read committed snapshot roster.
+        let initial_dir = spool_dir.to_path_buf();
+        let (initial_shared_lock, committed) = tokio::task::spawn_blocking(move || {
+            let lock = lock_spool_shared(&initial_dir)?;
+            let committed = list_committed_snapshots(&initial_dir)?;
+            Ok::<_, kata_types::KataError>((lock, committed))
+        })
+        .await
+        .map_err(|err| ContentError::BackendUnavailable(format!("spool lock join failed: {err}")))?
+        .map_err(|err| ContentError::InvalidRequest(format!("read spool index: {err}")))?;
 
         let mut shipped = Vec::new();
         let mut skipped_already_shipped = Vec::new();
+        let mut pending_ids = Vec::new();
         for entry in committed {
             if entry.shipped_at_ms.is_some() {
                 skipped_already_shipped.push(entry.snapshot_id);
+            } else {
+                pending_ids.push(entry.snapshot_id);
+            }
+        }
+
+        let mut active_shared_lock = Some(initial_shared_lock);
+        for snapshot_id in pending_ids {
+            let shared_lock = if let Some(lock) = active_shared_lock.take() {
+                lock
+            } else {
+                let dir = spool_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || lock_spool_shared(&dir))
+                    .await
+                    .map_err(|err| {
+                        ContentError::BackendUnavailable(format!(
+                            "spool shared lock join failed: {err}"
+                        ))
+                    })?
+                    .map_err(|err| {
+                        ContentError::BackendUnavailable(format!(
+                            "acquire shared spool lock on {}: {err}",
+                            spool_dir.display()
+                        ))
+                    })?
+            };
+
+            let snap_dir = spool_dir.join(&snapshot_id);
+            if !snap_dir.is_dir() {
+                // Concurrently pruned between iterations before upload started.
+                drop(shared_lock);
                 continue;
             }
-            let snap_dir = spool_dir.join(&entry.snapshot_id);
-            let report = self.ship_snapshot(&snap_dir, &entry.snapshot_id).await?;
+            let report = self.ship_snapshot(&snap_dir, &snapshot_id).await?;
+            // Release shared lock BEFORE `mark_snapshot_shipped` acquires exclusive lock.
+            drop(shared_lock);
+
             let now_ms = crate::unix_now_secs().saturating_mul(1_000);
-            mark_snapshot_shipped(spool_dir, &entry.snapshot_id, now_ms).map_err(|err| {
+            let dir_for_mark = spool_dir.to_path_buf();
+            let id_for_mark = snapshot_id.clone();
+            let mark_res = tokio::task::spawn_blocking(move || {
+                mark_snapshot_shipped(&dir_for_mark, &id_for_mark, now_ms)
+            })
+            .await
+            .map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "mark snapshot {} shipped in {}: {err}",
-                    entry.snapshot_id,
-                    spool_dir.display()
+                    "mark_snapshot_shipped join failed: {err}"
                 ))
             })?;
+            if let Err(err) = mark_res {
+                // If retention pruned the already-uploaded snapshot right after
+                // we dropped the shared lock, the snapshot is already durable in R2.
+                if snap_dir.exists() {
+                    return Err(ContentError::BackendUnavailable(format!(
+                        "mark snapshot {snapshot_id} shipped in {}: {err}",
+                        spool_dir.display()
+                    )));
+                }
+            }
             shipped.push(report);
         }
+        drop(active_shared_lock);
 
         let pruned_remote = match retain_remote {
             Some(keep) => self.prune_remote_snapshots(keep).await?,
@@ -1357,6 +1432,8 @@ mod tests {
         upload_order: Mutex<Vec<String>>,
         delete_order: Mutex<Vec<String>>,
         tamper_key_on_get: Mutex<Option<String>>,
+        put_delay_ms: std::sync::atomic::AtomicU64,
+        first_put_started: tokio::sync::Notify,
     }
 
     async fn spawn_mock_r2() -> (String, Arc<MockR2State>, tokio::task::JoinHandle<()>) {
@@ -1458,6 +1535,11 @@ mod tests {
 
         match method {
             Method::PUT => {
+                state.first_put_started.notify_waiters();
+                let delay = state.put_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
                 let actual_sha = sha256_hex(&body);
                 if verified.signed_payload_sha256.as_deref() != Some(actual_sha.as_str()) {
                     return (StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch").into_response();
@@ -1699,5 +1781,76 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("SUPER_SECRET_AK"));
         assert!(!dbg.contains("SUPER_SECRET_SK"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r2_ship_spool_holds_shared_lock_blocking_concurrent_retention_prune_during_upload() {
+        let (endpoint, state, server) = spawn_mock_r2().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let spool_dir = tmp.path().join("spool");
+        seed_test_data_dir(&data_dir, "concurrent-prune-lock");
+
+        let spool_cfg = SnapshotSpoolConfig {
+            spool_dir: spool_dir.clone(),
+            interval_secs: 60,
+            retention_count: 1,
+            tier: SnapshotSpoolTier::Full,
+        };
+        let cap1 = capture_to_spool(&data_dir, None, &spool_cfg).unwrap();
+
+        // Slow each mock PUT slightly so a concurrent `capture_to_spool` with
+        // `retention_count = 1` collides mid-upload and must wait on `.spool.lock`.
+        state
+            .put_delay_ms
+            .store(40, std::sync::atomic::Ordering::SeqCst);
+
+        let shipper = R2BackupShipper::new(R2BackupConfig {
+            endpoint,
+            bucket: TEST_BUCKET.to_owned(),
+            prefix: "lock-proof".to_owned(),
+            region: "auto".to_owned(),
+            access_key_id: TEST_AK.to_owned(),
+            secret_access_key: TEST_SK.to_owned(),
+            presign_ttl_secs: 300,
+        })
+        .unwrap();
+
+        let notify_state = Arc::clone(&state);
+        let d_capture = data_dir.clone();
+        let cfg_capture = spool_cfg.clone();
+        let cap1_dir = cap1.snapshot_dir.clone();
+        let prune_task = tokio::spawn(async move {
+            notify_state.first_put_started.notified().await;
+            let cap2 = tokio::task::spawn_blocking(move || {
+                capture_to_spool(&d_capture, None, &cfg_capture).unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(
+                !cap1_dir.exists(),
+                "cap1 should be pruned after upload lock drops"
+            );
+            cap2
+        });
+
+        let ship_report = shipper.ship_spool(&spool_dir, None).await.unwrap();
+        assert_eq!(ship_report.shipped.len(), 1);
+        assert_eq!(ship_report.shipped[0].snapshot_id, cap1.snapshot_id);
+
+        let cap2 = prune_task.await.unwrap();
+        assert_ne!(cap2.snapshot_id, cap1.snapshot_id);
+        assert!(cap2.snapshot_dir.is_dir());
+
+        // Verify cap1 uploaded cleanly to R2 and restores intact!
+        let restored = tmp.path().join("restored-from-r2");
+        let (dl, _) = shipper
+            .download_and_verify_from_r2(&cap1.snapshot_id, &restored, None)
+            .await
+            .unwrap();
+        assert_eq!(dl.snapshot_id, cap1.snapshot_id);
+        assert!(restored.join("operational.db").is_file());
+
+        server.abort();
     }
 }

@@ -356,7 +356,7 @@ fn execute_assignment(
     })?;
     if let Some(jcfg) = jailer_cfg {
         let _ = fs::set_permissions(&ctrl_sock_path, fs::Permissions::from_mode(0o660));
-        jailer::try_chown_for_jail(&ctrl_sock_path, jcfg.uid, jcfg.gid);
+        jailer::try_chown_group_for_jail(&ctrl_sock_path, jcfg.gid);
     }
 
     // Optional toolhost FIFO bridge listener (port 5001).
@@ -399,7 +399,7 @@ fn execute_assignment(
             })?;
             if let Some(jcfg) = jailer_cfg {
                 let _ = fs::set_permissions(&th_sock_path, fs::Permissions::from_mode(0o660));
-                jailer::try_chown_for_jail(&th_sock_path, jcfg.uid, jcfg.gid);
+                jailer::try_chown_group_for_jail(&th_sock_path, jcfg.gid);
             }
             (
                 Some(spawn_toolhost_bridge(th_listener, in_fifo, fifo_out_file)),
@@ -423,7 +423,7 @@ fn execute_assignment(
         })?;
         if let Some(jcfg) = jailer_cfg {
             let _ = fs::set_permissions(&eg_sock_path, fs::Permissions::from_mode(0o660));
-            jailer::try_chown_for_jail(&eg_sock_path, jcfg.uid, jcfg.gid);
+            jailer::try_chown_group_for_jail(&eg_sock_path, jcfg.gid);
         }
         let allowed: BTreeSet<String> = plan
             .egress_allow
@@ -475,9 +475,10 @@ fn execute_assignment(
         .map_err(|e| Refusal::new("serial_log_io", format!("clone serial.log: {e}")))?;
     let _ = File::create(&vm_log_path);
     if let Some(jcfg) = jailer_cfg {
-        let _ = fs::set_permissions(&vm_json_path, fs::Permissions::from_mode(0o444));
+        let _ = fs::set_permissions(&vm_json_path, fs::Permissions::from_mode(0o440));
+        jailer::try_chown_group_for_jail(&vm_json_path, jcfg.gid);
         let _ = fs::set_permissions(&vm_log_path, fs::Permissions::from_mode(0o660));
-        jailer::try_chown_for_jail(&vm_log_path, jcfg.uid, jcfg.gid);
+        jailer::try_chown_group_for_jail(&vm_log_path, jcfg.gid);
     }
 
     let child = if let (Some(jcfg), Some(jail)) = (jailer_cfg, prepared_jail.as_ref()) {
@@ -563,6 +564,13 @@ fn execute_assignment(
             &jail.host_api_sock,
             Duration::from_secs(10),
             &cancel_flag,
+            || {
+                vmm_handle
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+                    .map(|status| format!("exit status {status}"))
+            },
         )
         .map_err(|e| {
             kill_vmm(&vmm_handle);

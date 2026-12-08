@@ -136,6 +136,8 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
         "KATA_FIRECRACKER_JAILER_UID=",
         "KATA_FIRECRACKER_JAILER_GID=",
         "KATA_FIRECRACKER_JAILER_CHROOT_BASE=",
+        "CAP_CHOWN",
+        "CAP_SYS_CHROOT",
         "firecrackerPackage",
         "firecrackerKernelPackage",
         "environmentFile =",

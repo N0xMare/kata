@@ -374,18 +374,22 @@ in
         WorkingDirectory = cfg.stateDir;
 
         # When Firecracker `jailer` hardening is enabled (--mode system), grant ONLY the
-        # minimal capabilities `jailer` needs to chroot, mknod `/dev/kvm`, and drop to uid/gid.
+        # minimal capabilities `jailer` needs to chroot, mknod `/dev/kvm`, fchown, and drop to uid/gid.
         AmbientCapabilities = lib.mkIf cfg.firecracker.jailer.enable [
-          "CAP_SYS_ADMIN"
-          "CAP_SETUID"
-          "CAP_SETGID"
+          "CAP_CHOWN"
           "CAP_MKNOD"
+          "CAP_SETGID"
+          "CAP_SETUID"
+          "CAP_SYS_ADMIN"
+          "CAP_SYS_CHROOT"
         ];
         CapabilityBoundingSet = lib.mkIf cfg.firecracker.jailer.enable [
-          "CAP_SYS_ADMIN"
-          "CAP_SETUID"
-          "CAP_SETGID"
+          "CAP_CHOWN"
           "CAP_MKNOD"
+          "CAP_SETGID"
+          "CAP_SETUID"
+          "CAP_SYS_ADMIN"
+          "CAP_SYS_CHROOT"
         ];
 
         # ADR 0003 §4 + ADR 0005 §5: system-slice cgroup v2 delegation and double-fault backstops.
