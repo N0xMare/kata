@@ -38,9 +38,8 @@ use crate::firecracker_runtime::{
     FirecrackerProviderHandle, certify_firecracker, firecracker_executor_term,
 };
 use crate::firecracker_snapshot::{
-    PinnedWarmSnapshot, WarmSnapshotConfig, WarmSnapshotKeyInputs, WarmSnapshotStore,
-    capture_warm_snapshot_for_plan, local_env_erofs_cache_path, runtime_rootfs_erofs_cache_path,
-    sha256_file as snapshot_sha256_file,
+    PinnedWarmSnapshot, WarmSnapshotConfig, WarmSnapshotStore, capture_warm_snapshot_for_plan,
+    derive_plan_snapshot_lookup,
 };
 use crate::interactive_capsule::{
     ATTEMPT_IO_DIRECTORY, InteractiveLaunchRefusal, InteractivePlacement, InteractiveTeardown,
@@ -616,49 +615,10 @@ impl FirecrackerStageDriver {
             }
         };
 
-        let cache_dir = Path::new(&plan.env_cache_dir);
-        let toolhost_sha = plan
-            .toolhost_path
-            .as_deref()
-            .and_then(|p| snapshot_sha256_file(Path::new(p)).ok());
-        let rootfs_path = runtime_rootfs_erofs_cache_path(
-            cache_dir,
-            &self.basis.guest_init_sha256,
-            toolhost_sha.as_deref(),
-        );
-        let (env_path, env_sha) = if let (Some(p), Some(sha)) = (
-            plan.env_erofs_path.as_deref(),
-            plan.env_erofs_sha256.as_deref(),
-        ) {
-            (PathBuf::from(p), Some(sha.to_owned()))
-        } else {
-            let p = local_env_erofs_cache_path(
-                cache_dir,
-                &plan.environment_id,
-                &plan.closure_store_paths,
-            );
-            let sha = snapshot_sha256_file(&p).ok();
-            (p, sha)
-        };
-
-        if rootfs_path.is_file()
-            && env_path.is_file()
-            && let (Ok(rootfs_sha), Some(env_sha)) = (snapshot_sha256_file(&rootfs_path), env_sha)
+        if let Some((inputs, rootfs_path, env_path)) =
+            derive_plan_snapshot_lookup(&self.basis, &executor_term, plan)
         {
-            let inputs = WarmSnapshotKeyInputs::from_basis_and_env(
-                &executor_term,
-                &self.basis,
-                &plan.environment_id,
-                env_sha,
-                rootfs_sha,
-                plan.vcpu_count,
-                plan.mem_size_mib,
-                plan.sh_path.clone(),
-                plan.busybox_path.clone(),
-                plan.env_path.clone(),
-                plan.ssl_cert_file.clone(),
-            );
-            match store.acquire_verified(&inputs) {
+            match store.acquire_verified_for_drives(&inputs, &rootfs_path, &env_path) {
                 Ok(Some(pinned)) => return Some(pinned),
                 Ok(None) => {}
                 Err(refusal) => {
@@ -666,6 +626,7 @@ impl FirecrackerStageDriver {
                         %refusal,
                         "firecracker warm snapshot refused fail-closed; falling back to cold boot"
                     );
+                    return None;
                 }
             }
         }
@@ -829,6 +790,60 @@ impl FirecrackerStageDriver {
             snapshot: None,
             mode,
         }
+    }
+}
+
+/// Spawn `kata-provider-firecracker` and await `Accepted`. If `plan.snapshot`
+/// is `Some` (warm restore) and the provider refuses before `Accepted` (e.g.
+/// `snapshot_load_failed`, `snapshot_vsock_connect_failed`, or
+/// `guest_configure_failed`), drop the pin, invalidate the broken key in
+/// `warm_snapshots` so it can never poison subsequent stages, and fall back
+/// cleanly to a fresh cold boot.
+#[allow(clippy::too_many_arguments)]
+fn launch_provider_with_snapshot_fallback(
+    provider_bin: &Path,
+    basis: FirecrackerMeasuredBasis,
+    jailer: Option<&FirecrackerJailerConfig>,
+    warm_snapshots: Option<&WarmSnapshotStore>,
+    mut snapshot_pin: Option<PinnedWarmSnapshot>,
+    assignment_id: &str,
+    plan: FirecrackerVmPlan,
+    capture: VmCaptureSpec,
+    lease_ns: Option<u64>,
+) -> KataResult<(FirecrackerProviderHandle, u32, Option<PinnedWarmSnapshot>)> {
+    let mut handle =
+        FirecrackerProviderHandle::spawn_with_jailer(provider_bin, basis.clone(), jailer)?;
+    let first =
+        handle.assign_and_wait_accepted(assignment_id, plan.clone(), capture.clone(), lease_ns);
+    match first {
+        Ok(vmm_pid) => Ok((handle, vmm_pid, snapshot_pin)),
+        Err(err) if plan.snapshot.is_some() => {
+            tracing::warn!(
+                %err,
+                "firecracker warm snapshot restore failed before Accepted; invalidating key and \
+                 falling back to cold boot"
+            );
+            drop(handle);
+            if let Some(pin) = snapshot_pin.take() {
+                let bad_key = pin.key();
+                drop(pin);
+                if let Some(store) = warm_snapshots {
+                    let _ = store.invalidate(&bad_key);
+                }
+            }
+            let mut cold_plan = plan;
+            cold_plan.snapshot = None;
+            let mut cold_handle =
+                FirecrackerProviderHandle::spawn_with_jailer(provider_bin, basis, jailer)?;
+            let vmm_pid = cold_handle.assign_and_wait_accepted(
+                assignment_id,
+                cold_plan,
+                capture,
+                lease_ns,
+            )?;
+            Ok((cold_handle, vmm_pid, None))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1134,45 +1149,21 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
         let jailer = self.jailer.clone();
+        let warm_snapshots = self.warm_snapshots.clone();
         let assign_id_clone = assignment_id.clone();
 
         let launched_join = tokio::task::spawn_blocking(move || {
-            let mut handle = FirecrackerProviderHandle::spawn_with_jailer(
+            launch_provider_with_snapshot_fallback(
                 &provider_bin,
-                basis.clone(),
+                basis,
                 jailer.as_ref(),
-            )?;
-            let first = handle.assign_and_wait_accepted(
+                warm_snapshots.as_ref(),
+                snapshot_pin,
                 &assign_id_clone,
-                plan.clone(),
-                capture.clone(),
+                plan,
+                capture,
                 lease_ns,
-            );
-            match first {
-                Ok(vmm_pid) => Ok::<_, KataError>((handle, vmm_pid)),
-                Err(err) if plan.snapshot.is_some() => {
-                    tracing::warn!(
-                        %err,
-                        "firecracker warm snapshot restore failed at provider; falling back to cold boot"
-                    );
-                    drop(handle);
-                    let mut cold_plan = plan;
-                    cold_plan.snapshot = None;
-                    let mut cold_handle = FirecrackerProviderHandle::spawn_with_jailer(
-                        &provider_bin,
-                        basis,
-                        jailer.as_ref(),
-                    )?;
-                    let vmm_pid = cold_handle.assign_and_wait_accepted(
-                        &assign_id_clone,
-                        cold_plan,
-                        capture,
-                        lease_ns,
-                    )?;
-                    Ok((cold_handle, vmm_pid))
-                }
-                Err(err) => Err(err),
-            }
+            )
         })
         .await;
         let launched = match launched_join {
@@ -1188,8 +1179,8 @@ impl CapsuleDriver for FirecrackerStageDriver {
             }
         };
 
-        let (handle, vmm_pid) = match launched {
-            Ok(pair) => pair,
+        let (handle, vmm_pid, _snapshot_pin) = match launched {
+            Ok(triple) => triple,
             Err(err) => {
                 if let Some(ref dir) = vm_cgroup {
                     let _ = fs::remove_dir(dir);
@@ -1199,9 +1190,6 @@ impl CapsuleDriver for FirecrackerStageDriver {
             }
         };
 
-        // Keep `snapshot_pin` alive across the entire VM lifecycle so LRU eviction
-        // cannot delete `mem.bin` while this clone is running.
-        let _snapshot_pin = snapshot_pin;
         let provider_pid = handle.provider_pid();
         let _lease_pump = LeasePumpGuard(lease_rx.map(|rx| {
             spawn_lease_pump(
@@ -1503,45 +1491,21 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
         let jailer = self.jailer.clone();
+        let warm_snapshots = self.warm_snapshots.clone();
         let assign_id_clone = assignment_id.clone();
 
         let launched_join = tokio::task::spawn_blocking(move || {
-            let mut handle = FirecrackerProviderHandle::spawn_with_jailer(
+            launch_provider_with_snapshot_fallback(
                 &provider_bin,
-                basis.clone(),
+                basis,
                 jailer.as_ref(),
-            )?;
-            let first = handle.assign_and_wait_accepted(
+                warm_snapshots.as_ref(),
+                snapshot_pin,
                 &assign_id_clone,
-                plan.clone(),
-                capture.clone(),
+                plan,
+                capture,
                 lease_ns,
-            );
-            match first {
-                Ok(vmm_pid) => Ok::<_, KataError>((handle, vmm_pid)),
-                Err(err) if plan.snapshot.is_some() => {
-                    tracing::warn!(
-                        %err,
-                        "firecracker warm snapshot interactive restore failed; falling back to cold boot"
-                    );
-                    drop(handle);
-                    let mut cold_plan = plan;
-                    cold_plan.snapshot = None;
-                    let mut cold_handle = FirecrackerProviderHandle::spawn_with_jailer(
-                        &provider_bin,
-                        basis,
-                        jailer.as_ref(),
-                    )?;
-                    let vmm_pid = cold_handle.assign_and_wait_accepted(
-                        &assign_id_clone,
-                        cold_plan,
-                        capture,
-                        lease_ns,
-                    )?;
-                    Ok((cold_handle, vmm_pid))
-                }
-                Err(err) => Err(err),
-            }
+            )
         })
         .await;
         let launched = match launched_join {
@@ -1557,8 +1521,8 @@ impl CapsuleDriver for FirecrackerStageDriver {
             }
         };
 
-        let (handle, vmm_pid) = match launched {
-            Ok(pair) => pair,
+        let (handle, vmm_pid, snapshot_pin) = match launched {
+            Ok(triple) => triple,
             Err(err) => {
                 if let Some(ref dir) = vm_cgroup {
                     let _ = fs::remove_dir(dir);

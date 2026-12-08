@@ -90,111 +90,121 @@ mod linux_vm_init {
         let first_frame = read_frame::<_, HostVsockFrame>(&mut reader)
             .map_err(|e| format!("read initial host control frame: {e}"))?;
 
-        let (work_tmpfs_mib, egress_enabled, ssl_cert_file, entropy_seed_hex, from_snapshot) =
-            match first_frame {
-                HostVsockFrame::Configure {
-                    work_tmpfs_mib,
+        let (
+            work_tmpfs_mib,
+            egress_enabled,
+            ssl_cert_file,
+            entropy_seed_hex,
+            host_realtime_unix_ns,
+            from_snapshot,
+        ) = match first_frame {
+            HostVsockFrame::Configure {
+                work_tmpfs_mib,
+                egress_enabled,
+                mount_nix_store_vdb,
+                sh_path,
+                busybox_path,
+                env_path,
+                ssl_cert_file,
+                entropy_seed_hex,
+                host_realtime_unix_ns,
+            } => {
+                if mount_nix_store_vdb {
+                    mount_nix_store_erofs()?;
+                }
+                install_guest_bin_shims(
+                    sh_path.as_deref(),
+                    busybox_path.as_deref(),
+                    env_path.as_deref(),
+                )?;
+                bring_loopback_up()?;
+                (
+                    work_tmpfs_mib.max(16),
                     egress_enabled,
-                    mount_nix_store_vdb,
-                    sh_path,
-                    busybox_path,
-                    env_path,
                     ssl_cert_file,
                     entropy_seed_hex,
-                } => {
-                    if mount_nix_store_vdb {
-                        mount_nix_store_erofs()?;
-                    }
-                    install_guest_bin_shims(
-                        sh_path.as_deref(),
-                        busybox_path.as_deref(),
-                        env_path.as_deref(),
-                    )?;
-                    bring_loopback_up()?;
-                    (
-                        work_tmpfs_mib.max(16),
+                    host_realtime_unix_ns,
+                    false,
+                )
+            }
+            HostVsockFrame::PrepareSnapshot {
+                mount_nix_store_vdb,
+                sh_path,
+                busybox_path,
+                env_path,
+                ssl_cert_file: snap_ssl_cert_file,
+            } => {
+                if mount_nix_store_vdb {
+                    mount_nix_store_erofs()?;
+                }
+                install_guest_bin_shims(
+                    sh_path.as_deref(),
+                    busybox_path.as_deref(),
+                    env_path.as_deref(),
+                )?;
+                bring_loopback_up()?;
+
+                // Bind the post-restore control listener BEFORE acknowledging
+                // `SnapshotReady` so every clone restored from this snapshot is
+                // already parked inside kernel `accept()` with zero polling delay.
+                let listener = bind_vsock_control_listener()?;
+                send_guest(&writer, &GuestVsockFrame::SnapshotReady)?;
+
+                // Close the capture control connection so the capture host sees
+                // deterministic EOF before pausing the VM and dumping `vmstate.bin`.
+                drop(reader);
+                drop(writer);
+
+                // --- SNAPSHOT PAUSE & CAPTURE OCCURS HERE ---
+                // Every clone resumes cleanly here and accepts its own fresh
+                // per-attempt host control stream via `vsock_override`.
+                let restored_stream = accept_post_restore_control(listener)?;
+                reader = restored_stream
+                    .try_clone()
+                    .map_err(|e| format!("clone restored control vsock stream: {e}"))?;
+                writer = Arc::new(Mutex::new(restored_stream));
+
+                match read_frame::<_, HostVsockFrame>(&mut reader)
+                    .map_err(|e| format!("read post-restore Configure: {e}"))?
+                {
+                    HostVsockFrame::Configure {
+                        work_tmpfs_mib,
                         egress_enabled,
                         ssl_cert_file,
                         entropy_seed_hex,
-                        false,
-                    )
-                }
-                HostVsockFrame::PrepareSnapshot {
-                    mount_nix_store_vdb,
-                    sh_path,
-                    busybox_path,
-                    env_path,
-                    ssl_cert_file: snap_ssl_cert_file,
-                } => {
-                    if mount_nix_store_vdb {
-                        mount_nix_store_erofs()?;
-                    }
-                    install_guest_bin_shims(
-                        sh_path.as_deref(),
-                        busybox_path.as_deref(),
-                        env_path.as_deref(),
-                    )?;
-                    bring_loopback_up()?;
-
-                    // Bind the post-restore control listener BEFORE acknowledging
-                    // `SnapshotReady` so every clone restored from this snapshot is
-                    // already parked inside kernel `accept()` with zero polling delay.
-                    let listener = bind_vsock_control_listener()?;
-                    send_guest(&writer, &GuestVsockFrame::SnapshotReady)?;
-
-                    // Close the capture control connection so the capture host sees
-                    // deterministic EOF before pausing the VM and dumping `vmstate.bin`.
-                    drop(reader);
-                    drop(writer);
-
-                    // --- SNAPSHOT PAUSE & CAPTURE OCCURS HERE ---
-                    // Every clone resumes cleanly here and accepts its own fresh
-                    // per-attempt host control stream via `vsock_override`.
-                    let restored_stream = accept_post_restore_control(listener)?;
-                    reader = restored_stream
-                        .try_clone()
-                        .map_err(|e| format!("clone restored control vsock stream: {e}"))?;
-                    writer = Arc::new(Mutex::new(restored_stream));
-
-                    match read_frame::<_, HostVsockFrame>(&mut reader)
-                        .map_err(|e| format!("read post-restore Configure: {e}"))?
-                    {
-                        HostVsockFrame::Configure {
-                            work_tmpfs_mib,
-                            egress_enabled,
-                            ssl_cert_file,
-                            entropy_seed_hex,
-                            ..
-                        } => (
-                            work_tmpfs_mib.max(16),
-                            egress_enabled,
-                            ssl_cert_file.or(snap_ssl_cert_file),
-                            entropy_seed_hex,
-                            true,
-                        ),
-                        other => {
-                            let msg = format!("expected post-restore Configure, got {other:?}");
-                            let _ = send_guest(
-                                &writer,
-                                &GuestVsockFrame::Error {
-                                    message: msg.clone(),
-                                },
-                            );
-                            return Err(msg);
-                        }
+                        host_realtime_unix_ns,
+                        ..
+                    } => (
+                        work_tmpfs_mib.max(16),
+                        egress_enabled,
+                        ssl_cert_file.or(snap_ssl_cert_file),
+                        entropy_seed_hex,
+                        host_realtime_unix_ns,
+                        true,
+                    ),
+                    other => {
+                        let msg = format!("expected post-restore Configure, got {other:?}");
+                        let _ = send_guest(
+                            &writer,
+                            &GuestVsockFrame::Error {
+                                message: msg.clone(),
+                            },
+                        );
+                        return Err(msg);
                     }
                 }
-                other => {
-                    let msg = format!("expected Configure or PrepareSnapshot frame, got {other:?}");
-                    let _ = send_guest(
-                        &writer,
-                        &GuestVsockFrame::Error {
-                            message: msg.clone(),
-                        },
-                    );
-                    return Err(msg);
-                }
-            };
+            }
+            other => {
+                let msg = format!("expected Configure or PrepareSnapshot frame, got {other:?}");
+                let _ = send_guest(
+                    &writer,
+                    &GuestVsockFrame::Error {
+                        message: msg.clone(),
+                    },
+                );
+                return Err(msg);
+            }
+        };
 
         if from_snapshot {
             let Some(ref seed_hex) = entropy_seed_hex else {
@@ -216,8 +226,27 @@ mod linux_vm_init {
                 );
                 return Err(err);
             }
-        } else if let Some(ref seed_hex) = entropy_seed_hex {
-            let _ = reseed_guest_entropy(seed_hex);
+
+            let Some(unix_ns) = host_realtime_unix_ns else {
+                let msg =
+                    "post-snapshot Configure missing required host_realtime_unix_ns".to_owned();
+                let _ = send_guest(
+                    &writer,
+                    &GuestVsockFrame::Error {
+                        message: msg.clone(),
+                    },
+                );
+                return Err(msg);
+            };
+            if let Err(err) = sync_guest_realtime_clock(unix_ns) {
+                let _ = send_guest(
+                    &writer,
+                    &GuestVsockFrame::Error {
+                        message: err.clone(),
+                    },
+                );
+                return Err(err);
+            }
         }
 
         mount_work_tmpfs(work_tmpfs_mib)?;
@@ -460,7 +489,7 @@ mod linux_vm_init {
             .map_err(|e| format!("flush /dev/urandom seed write: {e}"))?;
         // SAFETY: `RNDRESEEDCRNG` (`_IO('R', 0x07)` = `0x5207`) is a Linux
         // no-argument ioctl on `/dev/urandom` that reads or writes zero
-        // userspace memory and invokes `crng_reseed(false)` in
+        // userspace memory and invokes `crng_reseed(NULL)` in
         // `drivers/char/random.c` under PID 1's `CAP_SYS_ADMIN`.
         #[allow(unsafe_code)]
         unsafe {
@@ -469,6 +498,23 @@ mod linux_vm_init {
         }
         .map_err(|e| format!("ioctl(/dev/urandom, RNDRESEEDCRNG) failed: {e}"))?;
         Ok(())
+    }
+
+    /// Step guest `CLOCK_REALTIME` from snapshot capture time to the current
+    /// host wall-clock time via safe `rustix::time::clock_settime` under PID 1's
+    /// `CAP_SYS_TIME` so `date`, TLS certificate validation, `/work` file
+    /// mtimes, and agent commit timestamps match a freshly cold-booted microVM.
+    fn sync_guest_realtime_clock(unix_ns: u64) -> Result<(), String> {
+        let secs = i64::try_from(unix_ns / 1_000_000_000)
+            .map_err(|_| format!("host_realtime_unix_ns {unix_ns} seconds overflow i64"))?;
+        let nsecs = i64::try_from(unix_ns % 1_000_000_000)
+            .map_err(|_| format!("host_realtime_unix_ns {unix_ns} subsec overflow i64"))?;
+        let ts = rustix::time::Timespec {
+            tv_sec: secs,
+            tv_nsec: nsecs,
+        };
+        rustix::time::clock_settime(rustix::time::ClockId::Realtime, ts)
+            .map_err(|e| format!("clock_settime(CLOCK_REALTIME, {secs}.{nsecs:09}) failed: {e}"))
     }
 
     fn connect_vsock_with_retry(port: u32, timeout: Duration) -> Result<VsockStream, String> {

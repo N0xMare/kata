@@ -307,11 +307,13 @@ impl ErofsEnvManifest {
 ///   rootfs + read-only `/nix/store` EROFS + shims + loopback UP, ZERO `/work`
 ///   or stage state), pause via Firecracker's HTTP API, dump `vmstate.bin` and
 ///   `mem.bin` into `output_dir`, and exit cleanly.
-/// - `Restore`: launch Firecracker with `--api-sock`, re-verify `vmstate.bin`
-///   and `mem.bin` SHA-256 + read-only permissions fail-closed, invoke
+/// - `Restore`: launch Firecracker with `--api-sock`, re-verify `vmstate.bin`,
+///   `mem.bin`, `rootfs_erofs_path`, and `env_erofs_path` digests fail-closed
+///   (plus read-only permissions on snapshot backing files), invoke
 ///   `PUT /snapshot/load` with `MAP_PRIVATE` read-only `mem.bin` and fresh
 ///   per-attempt `vsock_override`, deliver a fresh per-attempt 32-byte host
-///   CSPRNG entropy seed over the fresh vsock channel, and execute the stage.
+///   CSPRNG entropy seed and current host `CLOCK_REALTIME` over the fresh vsock
+///   channel, emit `Accepted` once configured, and execute the stage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -330,9 +332,76 @@ pub enum VmSnapshotPlan {
         mem_path: String,
         /// Expected SHA-256 hex digest of `mem.bin` (re-verified fail-closed).
         mem_sha256: String,
+        /// Absolute path to the pinned `/dev/vda` runtime `rootfs.erofs` opened by Firecracker.
+        rootfs_erofs_path: String,
+        /// Expected SHA-256 hex digest of `rootfs_erofs_path` (re-verified fail-closed).
+        rootfs_erofs_sha256: String,
+        /// Absolute path to the pinned `/dev/vdb` `/nix/store` `env.erofs` opened by Firecracker.
+        env_erofs_path: String,
+        /// Expected SHA-256 hex digest of `env_erofs_path` (re-verified fail-closed).
+        env_erofs_sha256: String,
         /// Deterministic `WarmSnapshotKey` hex digest recorded for auditability.
         snapshot_key: String,
     },
+}
+
+/// Canonical guest `/bin` and `SSL_CERT_FILE` shim paths derived identically by
+/// `kata-provider-firecracker` (at EROFS preparation / warm-snapshot capture)
+/// and `kata-worker` (at warm-snapshot key derivation / lookup) so driver
+/// lookup keys always equal committed manifest keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedGuestShims {
+    pub sh_path: Option<String>,
+    pub busybox_path: Option<String>,
+    pub env_path: Option<String>,
+    pub ssl_cert_file: Option<String>,
+}
+
+/// Resolve canonical guest shim paths from `plan`.
+///
+/// - When `plan.env_erofs_path` is `None` (local closure), discovers missing
+///   `bin/busybox`, `bin/sh`, `bin/env`, and `etc/ssl/certs/ca-bundle.crt` by
+///   probing `plan.closure_store_paths` in order.
+/// - In both prebuilt-EROFS and local-closure modes, defaults missing
+///   `sh_path` and `env_path` to `busybox_path`.
+#[must_use]
+pub fn resolve_canonical_guest_shims(plan: &FirecrackerVmPlan) -> ResolvedGuestShims {
+    let mut busybox_path = plan.busybox_path.clone();
+    let mut sh_path = plan.sh_path.clone();
+    let mut env_path = plan.env_path.clone();
+    let mut ssl_cert_file = plan.ssl_cert_file.clone();
+
+    if plan.env_erofs_path.is_none() {
+        for sp in &plan.closure_store_paths {
+            let src = std::path::Path::new(sp);
+            if busybox_path.is_none() && src.join("bin/busybox").is_file() {
+                busybox_path = Some(format!("{sp}/bin/busybox"));
+            }
+            if sh_path.is_none() && src.join("bin/sh").is_file() {
+                sh_path = Some(format!("{sp}/bin/sh"));
+            }
+            if env_path.is_none() && src.join("bin/env").is_file() {
+                env_path = Some(format!("{sp}/bin/env"));
+            }
+            if ssl_cert_file.is_none() && src.join("etc/ssl/certs/ca-bundle.crt").is_file() {
+                ssl_cert_file = Some(format!("{sp}/etc/ssl/certs/ca-bundle.crt"));
+            }
+        }
+    }
+
+    if sh_path.is_none() {
+        sh_path.clone_from(&busybox_path);
+    }
+    if env_path.is_none() {
+        env_path.clone_from(&busybox_path);
+    }
+
+    ResolvedGuestShims {
+        sh_path,
+        busybox_path,
+        env_path,
+        ssl_cert_file,
+    }
 }
 
 /// Full Firecracker microVM execution plan handed from `kata-worker` to
@@ -494,6 +563,12 @@ pub enum HostVsockFrame {
         /// restored from the same warm snapshot gets an independent guest CRNG.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entropy_seed_hex: Option<String>,
+        /// Current host `CLOCK_REALTIME` in nanoseconds since UNIX epoch.
+        /// Mandatory after warm snapshot restore so guest wall time (`date`, TLS
+        /// certificate checks, file mtimes) is stepped via `clock_settime` from
+        /// capture time to current host wall time before `Configured`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_realtime_unix_ns: Option<u64>,
     },
     /// Prepare a clean pre-assignment idle guest for warm snapshot capture
     /// (ADR 0006 §7): mount read-only `/nix/store`, install `/bin` & `/usr/bin`
@@ -699,7 +774,7 @@ mod tests {
 
     #[test]
     fn snapshot_protocol_frames_round_trip_and_preserve_v2_compatibility() {
-        // Legacy Configure without `entropy_seed_hex` still decodes cleanly.
+        // Legacy Configure without `entropy_seed_hex` / `host_realtime_unix_ns` still decodes cleanly.
         let legacy_cfg = br#"{"kind":"configure","frame":{"work_tmpfs_mib":32,"egress_enabled":false,"mount_nix_store_vdb":true}}"#;
         let decoded_cfg: HostVsockFrame = serde_json::from_slice(legacy_cfg).expect("legacy cfg");
         assert!(matches!(
@@ -709,9 +784,27 @@ mod tests {
                 egress_enabled: false,
                 mount_nix_store_vdb: true,
                 entropy_seed_hex: None,
+                host_realtime_unix_ns: None,
                 ..
             }
         ));
+
+        // Post-restore Configure carrying entropy seed and host realtime clock round-trips cleanly.
+        let post_restore_cfg = HostVsockFrame::Configure {
+            work_tmpfs_mib: 64,
+            egress_enabled: false,
+            mount_nix_store_vdb: false,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
+            entropy_seed_hex: Some("ab".repeat(32)),
+            host_realtime_unix_ns: Some(1_760_000_000_123_456_789),
+        };
+        let cfg_enc = encode_frame(&post_restore_cfg).expect("encode post-restore Configure");
+        let cfg_back: HostVsockFrame =
+            read_frame(&mut std::io::Cursor::new(cfg_enc)).expect("decode post-restore Configure");
+        assert_eq!(cfg_back, post_restore_cfg);
 
         // PrepareSnapshot and SnapshotReady round-trip cleanly.
         let prep = HostVsockFrame::PrepareSnapshot {
@@ -737,6 +830,10 @@ mod tests {
             vmstate_sha256: "a".repeat(64),
             mem_path: "/var/lib/kata/fc-snapshots/k/mem.bin".into(),
             mem_sha256: "b".repeat(64),
+            rootfs_erofs_path: "/var/lib/kata/cache/runtime-aaa.erofs".into(),
+            rootfs_erofs_sha256: "d".repeat(64),
+            env_erofs_path: "/var/lib/kata/cache/env-bbb.erofs".into(),
+            env_erofs_sha256: "e".repeat(64),
             snapshot_key: "c".repeat(64),
         };
         let json = serde_json::to_string(&restore).expect("serialize restore");
@@ -758,5 +855,93 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn resolve_canonical_guest_shims_matches_prebuilt_and_local_closure() {
+        let base_plan = FirecrackerVmPlan {
+            vm_id: "fc-shim-test".into(),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            work_tmpfs_mib: 32,
+            environment_id: "env".into(),
+            closure_store_paths: Vec::new(),
+            env_erofs_path: Some("/tmp/env.erofs".into()),
+            env_erofs_sha256: Some("a".repeat(64)),
+            sh_path: None,
+            busybox_path: Some("/nix/store/bb/bin/busybox".into()),
+            env_path: None,
+            ssl_cert_file: Some("/nix/store/ca/etc/ssl/certs/ca-bundle.crt".into()),
+            path_prepend: Vec::new(),
+            guest_init_path: "/tmp/init".into(),
+            toolhost_path: None,
+            env_cache_dir: "/tmp/cache".into(),
+            work_dir: "/tmp/work".into(),
+            out_dir: None,
+            work_max_bytes: 1024,
+            work_max_entries: 64,
+            state_root: "/tmp/state".into(),
+            cgroup_parent: None,
+            boot_args: "console=ttyS0".into(),
+            egress_allow: Vec::new(),
+            measured_basis: sample_basis(),
+            snapshot: None,
+            mode: VmStageMode::Shell {
+                argv: vec!["/bin/sh".into()],
+                env: Vec::new(),
+                cwd: "/work".into(),
+            },
+        };
+
+        // Prebuilt EROFS mode: missing sh_path & env_path default to busybox_path.
+        let prebuilt = resolve_canonical_guest_shims(&base_plan);
+        assert_eq!(
+            prebuilt,
+            ResolvedGuestShims {
+                sh_path: Some("/nix/store/bb/bin/busybox".into()),
+                busybox_path: Some("/nix/store/bb/bin/busybox".into()),
+                env_path: Some("/nix/store/bb/bin/busybox".into()),
+                ssl_cert_file: Some("/nix/store/ca/etc/ssl/certs/ca-bundle.crt".into()),
+            }
+        );
+
+        // Local closure mode: discovers shims from closure paths when all plan shims are None.
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("kata-fc-shims-test-{}-{uniq}", std::process::id()));
+        let closure_bb = tmp.join("bb");
+        let closure_ca = tmp.join("ca");
+        std::fs::create_dir_all(closure_bb.join("bin")).unwrap();
+        std::fs::create_dir_all(closure_ca.join("etc/ssl/certs")).unwrap();
+        std::fs::write(closure_bb.join("bin/busybox"), b"bb").unwrap();
+        std::fs::write(closure_ca.join("etc/ssl/certs/ca-bundle.crt"), b"ca").unwrap();
+
+        let mut local_plan = base_plan;
+        local_plan.env_erofs_path = None;
+        local_plan.env_erofs_sha256 = None;
+        local_plan.busybox_path = None;
+        local_plan.ssl_cert_file = None;
+        local_plan.closure_store_paths = vec![
+            closure_bb.to_string_lossy().into_owned(),
+            closure_ca.to_string_lossy().into_owned(),
+        ];
+
+        let local = resolve_canonical_guest_shims(&local_plan);
+        let bb_str = format!("{}/bin/busybox", closure_bb.display());
+        let ca_str = format!("{}/etc/ssl/certs/ca-bundle.crt", closure_ca.display());
+        assert_eq!(
+            local,
+            ResolvedGuestShims {
+                sh_path: Some(bb_str.clone()),
+                busybox_path: Some(bb_str.clone()),
+                env_path: Some(bb_str),
+                ssl_cert_file: Some(ca_str),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

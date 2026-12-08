@@ -248,6 +248,9 @@ mode; `jailer` mode stays on cold boot fail-closed):
   - Pinned `firecracker` binary SHA-256
   - Guest `vcpu_count`, `mem_size_mib`, host `ARCH`, `cpu_template`, `kvm_api_version`
   - Guest shim paths (`sh_path`, `busybox_path`, `env_path`, `ssl_cert_file`)
+    resolved identically by `resolve_canonical_guest_shims` on both driver
+    lookup and provider capture/commit so local-closure and prebuilt-EROFS
+    lookup keys always match committed manifest keys.
   Moving ANY axis by 1 bit misses the store and never aliases a stale snapshot.
 - **Atomic on-disk store & pinned LRU (`<worker_state>/fc-snapshots/<key_hex>/`):**
   - Root and entry directories are owner-only (`0700`); captures stage into
@@ -271,12 +274,20 @@ mode; `jailer` mode stays on cold boot fail-closed):
     (`snapshot_type: "Full"`) over Firecracker's local HTTP/1.1 API socket, then
     terminates the capture VMM.
 - **Per-clone isolated restore phase (`VmSnapshotPlan::Restore`):**
-  - **Fail-closed pre-flight:** Both `WarmSnapshotStore::acquire_verified` and
-    `kata-provider-firecracker` verify non-symlink regular files, strictly
-    read-only permissions (`(mode & 0o222) == 0`), exact sizes, exact SHA-256
-    of `vmstate.bin` and `mem.bin`, and exact `WarmSnapshotKeyInputs` match.
-    Any mismatch refuses fail-closed, quarantines unpinned corrupt entries, and
-    falls back cleanly to a cold boot.
+  - **Fail-closed pre-flight & drive verification:** Both
+    `WarmSnapshotStore::acquire_verified_for_drives` and
+    `kata-provider-firecracker` verify non-symlink regular snapshot backing
+    files, strictly read-only permissions (`(mode & 0o222) == 0`), exact sizes,
+    exact SHA-256 of `vmstate.bin`, `mem.bin`, AND the exact `/dev/vda`
+    `rootfs.erofs` and `/dev/vdb` `env.erofs` drive paths & SHA-256 digests
+    that Firecracker will open, plus exact `WarmSnapshotKeyInputs` match.
+  - **Pre-`Accepted` restore & cold-boot fallback:** The provider emits
+    `VmProviderFrame::Accepted` ONLY after `PUT /snapshot/load`, the
+    post-restore vsock handshake, guest CRNG reseeding, guest `CLOCK_REALTIME`
+    sync, and `GuestVsockFrame::Configured` have all succeeded. Any failure
+    returns `VmProviderFrame::Refused` before `Accepted`; `FirecrackerStageDriver`
+    drops the pin, invalidates and purges the broken snapshot key from disk so
+    it cannot poison later stages, and falls back cleanly to a cold boot.
   - **Private CoW RAM & fresh per-attempt vsock:** Provider launches Firecracker
     with `--api-sock <attempt_api_sock>` (built-in seccomp v2 active) and sends
     `PUT /snapshot/load` using `mem_backend: { backend_type: "File", backend_path }`
@@ -284,16 +295,23 @@ mode; `jailer` mode stays on cold boot fail-closed):
     concurrent clones NEVER observe each other's RAM or `/tmp` mutations and
     never modify `mem.bin` on disk), `vsock_override: { uds_path }` (giving each
     clone its own private control/toolhost/egress Unix socket paths), and
-    `resume_vm: true`.
-  - **Cryptographic per-clone entropy isolation:** Provider dials host→guest
-    `CONNECT 5000\n` on the clone's private vsock UDS, generates a fresh 32-byte
-    host CSPRNG seed from `/dev/urandom`, and sends `HostVsockFrame::Configure`
-    with `entropy_seed_hex`. Guest PID 1 drains 512 bytes from `/dev/hwrng`
+    `resume_vm: true`. Note that `snapshot_load_us` measures the Firecracker
+    `PUT /snapshot/load` + resume RPC, `vmm_ready_us` measures VMM spawn through
+    `GuestVsockFrame::Configured`, and pre-spawn SHA-256 verification runs
+    before `restore_start`.
+  - **Cryptographic per-clone entropy & wall-clock sync:** Provider dials
+    host→guest `CONNECT 5000\n` on the clone's private vsock UDS, generates a
+    fresh 32-byte host CSPRNG seed from `/dev/urandom`, reads current host
+    `CLOCK_REALTIME` (`host_realtime_unix_ns`), and sends
+    `HostVsockFrame::Configure`. Guest PID 1 drains 512 bytes from `/dev/hwrng`
     (flushing Linux's 64-byte pre-snapshot `virtio-rng` buffer cache), writes
     host seed + fresh `hwrng` bytes into `/dev/urandom`, invokes
     `ioctl(/dev/urandom, RNDRESEEDCRNG)` (`0x5207`) to force an immediate
-    kernel ChaCha20 CRNG reseed (refusing fail-closed if reseeding fails), and
-    mounts a fresh per-attempt `/work` `tmpfs`.
+    kernel ChaCha20 CRNG reseed, steps guest `CLOCK_REALTIME` via safe
+    `clock_settime(CLOCK_REALTIME)` (so `date`, TLS certificate validity, file
+    mtimes, and commit timestamps match a cold-booted microVM), refuses
+    fail-closed if either reseeding or clock sync fails, and mounts a fresh
+    per-attempt `/work` `tmpfs`.
 
 ## Acceptance criteria
 
@@ -323,7 +341,10 @@ mode; `jailer` mode stays on cold boot fail-closed):
      sub-15 ms KVM restore (`PUT /snapshot/load` + configured guest vsock,
      >50x faster than cold boot), zero cross-clone RAM/`/tmp`/`/work`/`/out`
      leakage, byte-unchanged read-only `mem.bin`, distinct per-clone
-     `/dev/urandom` & `/dev/hwrng` entropy, and fail-closed refusal on mutated
-     `ExecutorTerm` or 1-byte `vmstate.bin` tampering.
+     `/dev/urandom` & `/dev/hwrng` entropy, synchronized guest `CLOCK_REALTIME`
+     after a capture-to-restore delay, driver lookup key == committed key for
+     local-closure environments, fail-closed refusal on mutated `ExecutorTerm`
+     or 1-byte `vmstate.bin` / `env.erofs` tampering, and key invalidation +
+     clean cold-boot fallback on poisoned `PUT /snapshot/load` failure.
 - Protected properties and live cells are recorded in
   `docs/architecture/protected-properties.{md,toml}` and verified in L1 gates.

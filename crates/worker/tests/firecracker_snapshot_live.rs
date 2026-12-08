@@ -24,28 +24,51 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kata_firecracker_protocol::{FirecrackerVmPlan, VmCaptureSpec, VmSnapshotPlan, VmStageMode};
+use kata_firecracker_protocol::{
+    FirecrackerMeasuredBasis, FirecrackerVmPlan, PinnedArtifact, VmCaptureSpec, VmSnapshotPlan,
+    VmStageMode, resolve_canonical_guest_shims,
+};
+use kata_types::error::KataResult;
+use kata_types::execution_contract::{
+    ArtifactId, ArtifactPrivacy, Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess,
+    EnvironmentId, GuestAccess, GuestMapping, GuestPath, OccurrenceId, PlatformRef,
+    PreparedActionId,
+};
 use kata_types::firecracker_pin::FirecrackerPin;
+use kata_types::nix_environment::{
+    ClosureEntry, IntegrityPolicy, NarVerification, NixEnvironmentManifest, Provenance,
+    RetentionClass, RetentionIntent, StorePath,
+};
+use kata_types::primitives::{ContentHash, ObjectId};
+use kata_types::sandbox::NetPolicy;
+use kata_types::tree_artifact::TreeManifest;
+use kata_worker::firecracker_driver::{FirecrackerBinaries, FirecrackerStageDriver};
 use kata_worker::firecracker_runtime::{
     FirecrackerProviderHandle, certify_firecracker, firecracker_executor_term,
 };
 use kata_worker::firecracker_snapshot::{
-    WarmSnapshotConfig, WarmSnapshotKey, WarmSnapshotKeyInputs, WarmSnapshotRefusal,
-    WarmSnapshotStore, capture_warm_snapshot_for_plan, sha256_file,
+    WarmSnapshotConfig, WarmSnapshotKey, WarmSnapshotKeyInputs, WarmSnapshotManifest,
+    WarmSnapshotRefusal, WarmSnapshotStore, capture_warm_snapshot_for_plan,
+    derive_plan_snapshot_lookup, local_env_erofs_cache_path, runtime_rootfs_erofs_cache_path,
+    sha256_file,
 };
+use kata_worker::materialize::{BlobSource, StorePathProbe, TreeResolver};
+use kata_worker::oci_driver::{CapsuleDriver, OciStageRequest};
 
 const BUSYBOX_CLOSURE: &str =
     "/nix/store/qddzvnv6b0805nkvbqddbswddcfhx814-busybox-static-x86_64-unknown-linux-musl-1.37.0";
+const BUSYBOX_NAR_HASH: &str = "sha256-d7JNm1d4Wo1oSA2pvoRLt1vqyAhSlIsjE0GckcLiSeA=";
+const BUSYBOX_NAR_SIZE: u64 = 1_495_056;
 
-fn sample_inputs(tag: &str) -> WarmSnapshotKeyInputs {
+fn sample_inputs_with_drives(tag: &str, rootfs_sha: &str, env_sha: &str) -> WarmSnapshotKeyInputs {
     WarmSnapshotKeyInputs {
         executor_term_digest: format!("{tag:0>64}"),
         environment_id: format!("env-{tag}"),
-        env_erofs_sha256: "1".repeat(64),
+        env_erofs_sha256: env_sha.to_owned(),
         kernel_sha256: "2".repeat(64),
-        rootfs_erofs_sha256: "3".repeat(64),
+        rootfs_erofs_sha256: rootfs_sha.to_owned(),
         guest_init_sha256: "4".repeat(64),
         boot_args_sha256: "5".repeat(64),
         firecracker_sha256: "6".repeat(64),
@@ -61,12 +84,18 @@ fn sample_inputs(tag: &str) -> WarmSnapshotKeyInputs {
     }
 }
 
-fn create_fake_backing_drives(dir: &Path) -> (PathBuf, PathBuf) {
+fn sample_inputs(tag: &str) -> WarmSnapshotKeyInputs {
+    sample_inputs_with_drives(tag, &"3".repeat(64), &"1".repeat(64))
+}
+
+fn create_fake_backing_drives(dir: &Path) -> (PathBuf, String, PathBuf, String) {
     let rootfs = dir.join("runtime.erofs");
     let env_img = dir.join("env.erofs");
     fs::write(&rootfs, b"fake-runtime-erofs").unwrap();
     fs::write(&env_img, b"fake-env-erofs").unwrap();
-    (rootfs, env_img)
+    let rootfs_sha = sha256_file(&rootfs).unwrap();
+    let env_sha = sha256_file(&env_img).unwrap();
+    (rootfs, rootfs_sha, env_img, env_sha)
 }
 
 fn commit_synthetic_snapshot(
@@ -196,7 +225,7 @@ fn warm_snapshot_key_is_deterministic_and_sensitive_to_every_input_axis() {
 #[test]
 fn warm_snapshot_store_atomic_commit_permissions_and_tamper_refusal() {
     let dir = tempfile::tempdir().unwrap();
-    let (rootfs, env_img) = create_fake_backing_drives(dir.path());
+    let (rootfs, rootfs_sha, env_img, env_sha) = create_fake_backing_drives(dir.path());
     let store_root = dir.path().join("fc-snapshots");
     let store = WarmSnapshotStore::open(store_root.clone(), WarmSnapshotConfig::default())
         .expect("open store");
@@ -204,7 +233,7 @@ fn warm_snapshot_store_atomic_commit_permissions_and_tamper_refusal() {
     // Root directory must be 0700 (owner-only).
     assert_eq!(fs::metadata(&store_root).unwrap().mode() & 0o777, 0o700);
 
-    let inputs = sample_inputs("1");
+    let inputs = sample_inputs_with_drives("1", &rootfs_sha, &env_sha);
     let pinned = commit_synthetic_snapshot(
         &store,
         inputs.clone(),
@@ -391,12 +420,367 @@ fn warm_snapshot_store_atomic_commit_permissions_and_tamper_refusal() {
         matches!(refusal, WarmSnapshotRefusal::KeyHashMismatch { .. }),
         "unexpected refusal: {refusal:?}"
     );
+
+    // 7. Tamper 1 byte in backing `env.erofs` -> DigestMismatch on env.erofs!
+    let pinned = commit_synthetic_snapshot(
+        &store,
+        inputs.clone(),
+        &rootfs,
+        &env_img,
+        b"vmstate-golden-v7",
+        b"mem-golden-v7",
+    );
+    drop(pinned);
+    let orig_env_bytes = fs::read(&env_img).unwrap();
+    let mut bad_env = orig_env_bytes.clone();
+    bad_env[0] ^= 0x55;
+    fs::write(&env_img, &bad_env).unwrap();
+    let refusal = store
+        .acquire_verified(&inputs)
+        .expect_err("tampered env.erofs MUST refuse fail-closed");
+    assert!(
+        matches!(
+            refusal,
+            WarmSnapshotRefusal::DigestMismatch {
+                artifact: "env.erofs",
+                ..
+            }
+        ),
+        "unexpected refusal: {refusal:?}"
+    );
+    fs::write(&env_img, &orig_env_bytes).unwrap();
+
+    // 8. Tamper 1 byte in backing `rootfs.erofs` -> DigestMismatch on rootfs.erofs!
+    let pinned = commit_synthetic_snapshot(
+        &store,
+        inputs.clone(),
+        &rootfs,
+        &env_img,
+        b"vmstate-golden-v8",
+        b"mem-golden-v8",
+    );
+    drop(pinned);
+    let orig_rootfs_bytes = fs::read(&rootfs).unwrap();
+    let mut bad_rootfs = orig_rootfs_bytes.clone();
+    bad_rootfs[0] ^= 0xAA;
+    fs::write(&rootfs, &bad_rootfs).unwrap();
+    let refusal = store
+        .acquire_verified(&inputs)
+        .expect_err("tampered rootfs.erofs MUST refuse fail-closed");
+    assert!(
+        matches!(
+            refusal,
+            WarmSnapshotRefusal::DigestMismatch {
+                artifact: "rootfs.erofs",
+                ..
+            }
+        ),
+        "unexpected refusal: {refusal:?}"
+    );
+    fs::write(&rootfs, &orig_rootfs_bytes).unwrap();
+
+    // 9. Expected drive path mismatch in `acquire_verified_for_drives` -> DrivePathMismatch!
+    let pinned = commit_synthetic_snapshot(
+        &store,
+        inputs.clone(),
+        &rootfs,
+        &env_img,
+        b"vmstate-golden-v9",
+        b"mem-golden-v9",
+    );
+    drop(pinned);
+    let other_env_path = dir.path().join("other-env.erofs");
+    fs::write(&other_env_path, &orig_env_bytes).unwrap();
+    let refusal = store
+        .acquire_verified_for_drives(&inputs, &rootfs, &other_env_path)
+        .expect_err("mismatched expected env.erofs path MUST refuse fail-closed");
+    assert!(
+        matches!(
+            refusal,
+            WarmSnapshotRefusal::DrivePathMismatch {
+                artifact: "env.erofs",
+                ..
+            }
+        ),
+        "unexpected refusal: {refusal:?}"
+    );
+}
+
+#[test]
+fn warm_snapshot_driver_lookup_key_matches_committed_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("erofs-cache");
+    let snap_root = dir.path().join("fc-snapshots");
+    let closure_bb = dir.path().join("closure-busybox");
+    let closure_ca = dir.path().join("closure-cacert");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(closure_bb.join("bin")).unwrap();
+    fs::create_dir_all(closure_ca.join("etc/ssl/certs")).unwrap();
+    fs::write(closure_bb.join("bin/busybox"), b"busybox-bin").unwrap();
+    fs::write(closure_ca.join("etc/ssl/certs/ca-bundle.crt"), b"ca-cert").unwrap();
+
+    let basis = FirecrackerMeasuredBasis {
+        firecracker: PinnedArtifact {
+            store_path: "/nix/store/aaa-fc/bin/firecracker".into(),
+            sha256: "6".repeat(64),
+        },
+        mkfs_erofs: PinnedArtifact {
+            store_path: "/nix/store/bbb-erofs/bin/mkfs.erofs".into(),
+            sha256: "7".repeat(64),
+        },
+        kernel: PinnedArtifact {
+            store_path: "/nix/store/ccc-vmlinux/vmlinux".into(),
+            sha256: "2".repeat(64),
+        },
+        guest_init_sha256: "4".repeat(64),
+        boot_args_sha256: "5".repeat(64),
+        cpu_template: None,
+        kvm_api_version: 12,
+    };
+    let executor_term = firecracker_executor_term(&basis).expect("executor term");
+    let store = WarmSnapshotStore::open(snap_root, WarmSnapshotConfig::default()).unwrap();
+
+    // Stage cached runtime rootfs.erofs at exact provider cache path.
+    let rootfs_path = runtime_rootfs_erofs_cache_path(&cache_dir, &basis.guest_init_sha256, None);
+    fs::write(&rootfs_path, b"deterministic-runtime-erofs").unwrap();
+    let rootfs_sha = sha256_file(&rootfs_path).unwrap();
+
+    // Case A: Local-closure plan where plan.{sh,busybox,env,ssl_cert}_path are ALL None.
+    let closure_paths = vec![
+        closure_bb.to_string_lossy().into_owned(),
+        closure_ca.to_string_lossy().into_owned(),
+    ];
+    let local_env_path = local_env_erofs_cache_path(&cache_dir, "local-env-id", &closure_paths);
+    fs::write(&local_env_path, b"deterministic-local-env-erofs").unwrap();
+    let local_env_sha = sha256_file(&local_env_path).unwrap();
+
+    let local_plan = FirecrackerVmPlan {
+        vm_id: "fc-local".into(),
+        vcpu_count: 1,
+        mem_size_mib: 128,
+        work_tmpfs_mib: 32,
+        environment_id: "local-env-id".into(),
+        closure_store_paths: closure_paths,
+        env_erofs_path: None,
+        env_erofs_sha256: None,
+        sh_path: None,
+        busybox_path: None,
+        env_path: None,
+        ssl_cert_file: None,
+        path_prepend: vec![],
+        guest_init_path: "/tmp/init".into(),
+        toolhost_path: None,
+        env_cache_dir: cache_dir.to_string_lossy().into_owned(),
+        work_dir: "/tmp/work".into(),
+        out_dir: None,
+        work_max_bytes: 1024,
+        work_max_entries: 64,
+        state_root: "/tmp/state".into(),
+        cgroup_parent: None,
+        boot_args: "console=ttyS0".into(),
+        egress_allow: vec![],
+        measured_basis: basis.clone(),
+        snapshot: None,
+        mode: VmStageMode::Shell {
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            cwd: "/work".into(),
+        },
+    };
+
+    // Provider capture commits with `resolve_canonical_guest_shims(&local_plan)`.
+    let provider_shims = resolve_canonical_guest_shims(&local_plan);
+    assert!(provider_shims.sh_path.is_some());
+    assert!(provider_shims.busybox_path.is_some());
+    assert!(provider_shims.env_path.is_some());
+    assert!(provider_shims.ssl_cert_file.is_some());
+    let committed_inputs = WarmSnapshotKeyInputs::from_basis_and_env(
+        &executor_term,
+        &basis,
+        &local_plan.environment_id,
+        local_env_sha,
+        rootfs_sha.clone(),
+        local_plan.vcpu_count,
+        local_plan.mem_size_mib,
+        provider_shims.sh_path,
+        provider_shims.busybox_path,
+        provider_shims.env_path,
+        provider_shims.ssl_cert_file,
+    );
+    let committed = commit_synthetic_snapshot(
+        &store,
+        committed_inputs,
+        &rootfs_path,
+        &local_env_path,
+        b"local-vmstate",
+        b"local-mem",
+    );
+    let committed_key = committed.key();
+    drop(committed);
+
+    // Driver lookup derives the exact same key and hits the store!
+    let (lookup_inputs, lookup_rootfs, lookup_env) =
+        derive_plan_snapshot_lookup(&basis, &executor_term, &local_plan)
+            .expect("driver lookup inputs for local closure");
+    assert_eq!(lookup_rootfs, rootfs_path);
+    assert_eq!(lookup_env, local_env_path);
+    assert_eq!(
+        lookup_inputs.derive_key(),
+        committed_key,
+        "driver lookup key MUST equal committed key for local-closure env"
+    );
+    let hit = store
+        .acquire_verified_for_drives(&lookup_inputs, &lookup_rootfs, &lookup_env)
+        .expect("verified hit")
+        .expect("local-closure snapshot hit");
+    assert_eq!(hit.key(), committed_key);
+    drop(hit);
+
+    // Case B: Prebuilt env.erofs with only `busybox_path` set (`sh_path` & `env_path` None).
+    let prebuilt_env_path = dir.path().join("prebuilt-env.erofs");
+    fs::write(&prebuilt_env_path, b"deterministic-prebuilt-erofs").unwrap();
+    let prebuilt_env_sha = sha256_file(&prebuilt_env_path).unwrap();
+
+    let mut prebuilt_plan = local_plan;
+    prebuilt_plan.environment_id = "prebuilt-env-id".into();
+    prebuilt_plan.closure_store_paths.clear();
+    prebuilt_plan.env_erofs_path = Some(prebuilt_env_path.to_string_lossy().into_owned());
+    prebuilt_plan.env_erofs_sha256 = Some(prebuilt_env_sha.clone());
+    prebuilt_plan.busybox_path = Some("/nix/store/bb/bin/busybox".into());
+    prebuilt_plan.sh_path = None;
+    prebuilt_plan.env_path = None;
+
+    let pb_shims = resolve_canonical_guest_shims(&prebuilt_plan);
+    assert_eq!(
+        pb_shims.sh_path.as_deref(),
+        Some("/nix/store/bb/bin/busybox")
+    );
+    assert_eq!(
+        pb_shims.env_path.as_deref(),
+        Some("/nix/store/bb/bin/busybox")
+    );
+    let pb_inputs = WarmSnapshotKeyInputs::from_basis_and_env(
+        &executor_term,
+        &basis,
+        &prebuilt_plan.environment_id,
+        prebuilt_env_sha,
+        rootfs_sha,
+        prebuilt_plan.vcpu_count,
+        prebuilt_plan.mem_size_mib,
+        pb_shims.sh_path,
+        pb_shims.busybox_path,
+        pb_shims.env_path,
+        pb_shims.ssl_cert_file,
+    );
+    let pb_committed = commit_synthetic_snapshot(
+        &store,
+        pb_inputs,
+        &rootfs_path,
+        &prebuilt_env_path,
+        b"pb-vmstate",
+        b"pb-mem",
+    );
+    let pb_key = pb_committed.key();
+    drop(pb_committed);
+
+    let (pb_lookup, pb_rootfs, pb_env) =
+        derive_plan_snapshot_lookup(&basis, &executor_term, &prebuilt_plan)
+            .expect("driver lookup inputs for prebuilt env");
+    assert_eq!(pb_lookup.derive_key(), pb_key);
+    assert!(
+        store
+            .acquire_verified_for_drives(&pb_lookup, &pb_rootfs, &pb_env)
+            .expect("verified prebuilt hit")
+            .is_some()
+    );
+}
+
+#[test]
+fn warm_snapshot_commit_staged_pinned_existing_no_pin_leak_and_skips_pending_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rootfs, rootfs_sha, env_img, env_sha) = create_fake_backing_drives(dir.path());
+    let store_root = dir.path().join("fc-snapshots");
+    let store = WarmSnapshotStore::open(store_root.clone(), WarmSnapshotConfig::default())
+        .expect("open store");
+    let inputs = sample_inputs_with_drives("p", &rootfs_sha, &env_sha);
+    let key = inputs.derive_key();
+    let entry_dir = store_root.join(key.as_hex());
+
+    // Case A: Healthy pinned existing entry -> commit_staged verifies it and bumps pin cleanly.
+    let pin1 = commit_synthetic_snapshot(&store, inputs.clone(), &rootfs, &env_img, b"v1", b"m1");
+    assert_eq!(store.stats().pinned_count, 1);
+    let staged_dup = store.prepare_staging_dir(&key).unwrap();
+    fs::write(staged_dup.path().join("vmstate.bin"), b"v-dup").unwrap();
+    fs::write(staged_dup.path().join("mem.bin"), b"m-dup").unwrap();
+    let pin2 = store
+        .commit_staged(staged_dup, inputs.clone(), &rootfs, &env_img)
+        .expect("healthy pinned duplicate commit succeeds");
+    assert_eq!(store.stats().pinned_count, 2);
+    drop(pin2);
+    assert_eq!(store.stats().pinned_count, 1);
+
+    // Case B: Corrupt manifest on pinned existing entry -> commit_staged returns Err with ZERO pin leak!
+    fs::write(entry_dir.join("manifest.json"), b"{not valid json").unwrap();
+    let staged_bad = store.prepare_staging_dir(&key).unwrap();
+    fs::write(staged_bad.path().join("vmstate.bin"), b"v-fresh").unwrap();
+    fs::write(staged_bad.path().join("mem.bin"), b"m-fresh").unwrap();
+    let err = store
+        .commit_staged(staged_bad, inputs.clone(), &rootfs, &env_img)
+        .expect_err("corrupt pinned existing entry MUST fail commit_staged");
+    assert!(
+        err.to_string().contains("failed verification"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        store.stats().pinned_count,
+        1,
+        "failed commit_staged MUST NOT leak active_pins"
+    );
+    assert!(
+        entry_dir.exists(),
+        "actively pinned entry dir must not be deleted while pin1 is still held"
+    );
+
+    // Case C: Existing pinned entry now marked pending_delete -> commit_staged refuses cleanly
+    // without returning the doomed entry or leaking a pin; once pin1 drops, entry is deleted
+    // and fresh commit succeeds!
+    let staged_pending = store.prepare_staging_dir(&key).unwrap();
+    fs::write(staged_pending.path().join("vmstate.bin"), b"v-fresh-2").unwrap();
+    fs::write(staged_pending.path().join("mem.bin"), b"m-fresh-2").unwrap();
+    let err2 = store
+        .commit_staged(staged_pending, inputs.clone(), &rootfs, &env_img)
+        .expect_err("pending_delete pinned entry MUST refuse commit_staged");
+    assert!(
+        err2.to_string().contains("pending deletion"),
+        "unexpected error: {err2}"
+    );
+    assert_eq!(store.stats().pinned_count, 1);
+
+    drop(pin1);
+    assert_eq!(store.stats().pinned_count, 0);
+    assert!(
+        !entry_dir.exists(),
+        "dropping last pin must delete pending_delete entry"
+    );
+
+    let pin_new = commit_synthetic_snapshot(
+        &store,
+        inputs.clone(),
+        &rootfs,
+        &env_img,
+        b"v-new",
+        b"m-new",
+    );
+    assert_eq!(store.stats().pinned_count, 1);
+    assert!(entry_dir.exists());
+    drop(pin_new);
+    assert_eq!(store.stats().pinned_count, 0);
 }
 
 #[test]
 fn warm_snapshot_store_lru_eviction_respects_active_in_use_pins() {
     let dir = tempfile::tempdir().unwrap();
-    let (rootfs, env_img) = create_fake_backing_drives(dir.path());
+    let (rootfs, rootfs_sha, env_img, env_sha) = create_fake_backing_drives(dir.path());
     let store_root = dir.path().join("fc-snapshots");
 
     // Seed an abandoned staging dir to confirm `open()` sweeps it cleanly.
@@ -416,10 +800,10 @@ fn warm_snapshot_store_lru_eviction_respects_active_in_use_pins() {
         "abandoned staging dirs must be swept on open"
     );
 
-    let i1 = sample_inputs("1");
-    let i2 = sample_inputs("2");
-    let i3 = sample_inputs("3");
-    let i4 = sample_inputs("4");
+    let i1 = sample_inputs_with_drives("1", &rootfs_sha, &env_sha);
+    let i2 = sample_inputs_with_drives("2", &rootfs_sha, &env_sha);
+    let i3 = sample_inputs_with_drives("3", &rootfs_sha, &env_sha);
+    let i4 = sample_inputs_with_drives("4", &rootfs_sha, &env_sha);
     let k1 = i1.derive_key();
     let k2 = i2.derive_key();
     let k3 = i3.derive_key();
@@ -584,6 +968,126 @@ fn build_pinned_busybox_erofs(mkfs_erofs: &str, out_dir: &Path) -> (PathBuf, Str
     (erofs_path, digest)
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time after UNIX_EPOCH")
+        .as_secs()
+}
+
+fn hash_byte(byte: u8) -> ContentHash {
+    ContentHash::new([byte; 32])
+}
+
+fn live_busybox_environment() -> NixEnvironmentManifest {
+    NixEnvironmentManifest::new(
+        "fc-snap-busybox",
+        PlatformRef::new("x86_64-linux", hash_byte(11)),
+        Provenance::StorePaths {
+            nixpkgs_attribute: "nixpkgs#pkgsStatic.busybox".into(),
+        },
+        vec![StorePath::new(BUSYBOX_CLOSURE).expect("busybox store path")],
+        vec![ClosureEntry {
+            store_path: StorePath::new(BUSYBOX_CLOSURE).expect("busybox store path"),
+            nar_hash: BUSYBOX_NAR_HASH.into(),
+            nar_size: BUSYBOX_NAR_SIZE,
+            references: vec![],
+            ca: None,
+        }],
+        vec![GuestPath::new(format!("{BUSYBOX_CLOSURE}/bin")).expect("busybox bin path")],
+        IntegrityPolicy {
+            verify: NarVerification::NarHashAndSignatures,
+            sigs_needed: 1,
+            required_signers: vec!["cache.nixos.org-1".into()],
+            allow_unsigned_content_addressed: false,
+            verify_contents_at_declare: false,
+        },
+        ArtifactPrivacy::Public,
+        RetentionIntent {
+            class: RetentionClass::Cache,
+        },
+        "nix-store --realise",
+    )
+    .expect("live busybox environment")
+}
+
+fn live_shell_capsule(script: &str) -> Capsule {
+    let mapping = |path: &str, art: u8| GuestMapping {
+        artifact: ArtifactId(hash_byte(art)),
+        guest_path: GuestPath::new(path.to_owned()).expect("guest path"),
+        access: GuestAccess::ReadWrite,
+    };
+    Capsule::new(
+        OccurrenceId(hash_byte(0x71)),
+        PreparedActionId(hash_byte(0x72)),
+        EnvironmentId(hash_byte(0x73)),
+        PlatformRef::new("x86_64-linux", hash_byte(11)).id(),
+        vec![
+            mapping("/work", 20),
+            mapping("/out", 21),
+            mapping("/tmp", 22),
+        ],
+        CapsuleProcess::Command {
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        },
+        CapsuleNetwork::Offline,
+        None,
+        CapsuleBudgets {
+            wall_time_ms: 30_000,
+            output_bytes: 256 * 1024,
+            memory_bytes: 128 * 1024 * 1024,
+            process_count: 32,
+            result_bytes: 1024 * 1024,
+            result_entries: 64,
+            work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+            work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+        },
+        None,
+    )
+    .expect("live shell capsule")
+}
+
+struct EmptyTrees;
+
+impl TreeResolver for EmptyTrees {
+    fn tree_manifest(&self, _artifact: ArtifactId) -> KataResult<TreeManifest> {
+        TreeManifest::new(vec![])
+    }
+
+    fn tree_reference(
+        &self,
+        artifact: ArtifactId,
+    ) -> KataResult<kata_types::execution_contract::ArtifactRef> {
+        panic!("no reference expected ({artifact:?})")
+    }
+}
+
+struct BytesForbidden;
+
+impl BlobSource for BytesForbidden {
+    fn read_verified(
+        &self,
+        object: ObjectId,
+        _expected: u64,
+        _maximum: u64,
+    ) -> KataResult<Vec<u8>> {
+        panic!("no blob reads expected ({object:?})")
+    }
+}
+
+struct RealStore;
+
+impl StorePathProbe for RealStore {
+    fn inspect(
+        &self,
+        path: &StorePath,
+    ) -> KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(Path::new(path.as_str())
+            .is_dir()
+            .then_some(kata_worker::materialize::StorePathKind::Directory))
+    }
+}
+
 fn us_to_ms(us: u64) -> f64 {
     std::time::Duration::from_micros(us).as_secs_f64() * 1000.0
 }
@@ -667,7 +1171,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             measured_basis: basis.clone(),
             snapshot,
             mode: VmStageMode::Shell {
-                argv: vec!["/bin/sh".into(), "-c".into(), script.to_owned()],
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
                 env: Vec::new(),
                 cwd: "/work".into(),
             },
@@ -749,6 +1253,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
 
     let key_inputs = pinned_cap.manifest().inputs.clone();
     let snap_key = pinned_cap.key();
+    let rootfs_erofs_path = PathBuf::from(&pinned_cap.manifest().rootfs_erofs_path);
     let mem_path = pinned_cap.mem_path().to_path_buf();
     let vmstate_path = pinned_cap.vmstate_path().to_path_buf();
     let manifest_path = pinned_cap.manifest_path().to_path_buf();
@@ -771,15 +1276,25 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     );
     drop(pinned_cap);
 
+    // Sleep 3s after snapshot capture so guest CLOCK_REALTIME would visibly lag
+    // host wall time unless `kata-vm-init` steps it via `clock_settime` on restore.
+    let capture_epoch = now_unix_secs();
+    thread::sleep(Duration::from_secs(3));
+    let pre_restore_epoch = now_unix_secs();
+    assert!(
+        pre_restore_epoch >= capture_epoch + 2,
+        "host wall clock must advance across pre-restore sleep"
+    );
+
     // -----------------------------------------------------------------------
-    // 3. CONCURRENT Clone A & Clone B restore + strict isolation proof
+    // 3. CONCURRENT Clone A & Clone B restore + strict isolation & clock proof
     // -----------------------------------------------------------------------
     let pin_a = store
-        .acquire_verified(&key_inputs)
+        .acquire_verified_for_drives(&key_inputs, &rootfs_erofs_path, &env_erofs_path)
         .expect("verify clone A")
         .expect("hit clone A");
     let pin_b = store
-        .acquire_verified(&key_inputs)
+        .acquire_verified_for_drives(&key_inputs, &rootfs_erofs_path, &env_erofs_path)
         .expect("verify clone B")
         .expect("hit clone B");
     assert_eq!(
@@ -798,6 +1313,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
         echo 'CLONE_A_PRIVATE_RAM_SECRET' > /tmp/secret-a; \
         echo 'from-clone-a' > /work/from_a.txt; \
         echo 'out-clone-a' > /out/result_a.txt; \
+        printf 'GUEST_EPOCH=%s\\n' \"$(date +%s)\"; \
         printf 'OWNER=%s\\n' \"$(cat /work/owner.txt)\"; \
         printf 'URANDOM=%s\\n' \"$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"; \
         if [ -r /dev/hwrng ]; then \
@@ -811,6 +1327,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
         echo 'CLONE_B_PRIVATE_RAM_SECRET' > /tmp/secret-b; \
         echo 'from-clone-b' > /work/from_b.txt; \
         echo 'out-clone-b' > /out/result_b.txt; \
+        printf 'GUEST_EPOCH=%s\\n' \"$(date +%s)\"; \
         printf 'OWNER=%s\\n' \"$(cat /work/owner.txt)\"; \
         printf 'URANDOM=%s\\n' \"$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\"; \
         if [ -r /dev/hwrng ]; then \
@@ -886,6 +1403,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
 
     let (first_outcome, first_wall_ms) = first_thread.join().expect("join clone A");
     let (second_outcome, second_wall_ms) = second_thread.join().expect("join clone B");
+    let post_restore_epoch = now_unix_secs();
     drop(pin_a);
     drop(pin_b);
     assert_eq!(store.stats().pinned_count, 0);
@@ -906,6 +1424,31 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     );
     assert!(first_outcome.restored_from_snapshot);
     assert!(second_outcome.restored_from_snapshot);
+
+    // Assert guest CLOCK_REALTIME was stepped to current host wall time (not stuck at capture time)!
+    let first_epoch: u64 = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("GUEST_EPOCH="))
+        .expect("GUEST_EPOCH in clone A")
+        .parse()
+        .expect("parse clone A epoch");
+    let second_epoch: u64 = second_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("GUEST_EPOCH="))
+        .expect("GUEST_EPOCH in clone B")
+        .parse()
+        .expect("parse clone B epoch");
+    for (label, guest_epoch) in [("clone_a", first_epoch), ("clone_b", second_epoch)] {
+        assert!(
+            guest_epoch > capture_epoch,
+            "{label} guest CLOCK_REALTIME ({guest_epoch}) stayed at capture epoch ({capture_epoch})"
+        );
+        assert!(
+            guest_epoch >= pre_restore_epoch.saturating_sub(2)
+                && guest_epoch <= post_restore_epoch + 2,
+            "{label} guest CLOCK_REALTIME ({guest_epoch}) out of host window [{pre_restore_epoch}, {post_restore_epoch}]"
+        );
+    }
 
     // Assert zero cross-clone RAM / `/tmp` / `/work` / `/out` leakage!
     assert!(
@@ -1049,6 +1592,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
          clone_b_load_ms={second_load_ms:.2} clone_b_vmm_ready_ms={second_ready_ms:.2} clone_b_wall_ms={second_wall_ms:.2} \
          clone_c_load_ms={seq_load_ms:.2} clone_c_vmm_ready_ms={seq_ready_ms:.2} clone_c_wall_ms={seq_wall_ms:.2} \
          vmm_ready_speedup={speedup:.1}x \
+         capture_epoch={capture_epoch} clone_a_epoch={first_epoch} clone_b_epoch={second_epoch} \
          urandom_a={first_urandom} urandom_b={second_urandom}",
         &snap_key.as_hex()[..16],
     );
@@ -1063,7 +1607,8 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     );
 
     // -----------------------------------------------------------------------
-    // 5. Fail-closed refusal proofs (mutated ExecutorTerm + 1-byte vmstate flip)
+    // 5. Fail-closed refusal proofs (mutated ExecutorTerm, tampered vmstate,
+    //    and tampered env.erofs backing drive)
     // -----------------------------------------------------------------------
     let mut mutated_term_inputs = key_inputs.clone();
     mutated_term_inputs.executor_term_digest = "0".repeat(64);
@@ -1097,10 +1642,14 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             vmstate_sha256: seq_pin.manifest().vmstate_sha256.clone(),
             mem_path: mem_path.to_string_lossy().into_owned(),
             mem_sha256: seq_pin.manifest().mem_sha256.clone(),
+            rootfs_erofs_path: seq_pin.manifest().rootfs_erofs_path.clone(),
+            rootfs_erofs_sha256: seq_pin.manifest().inputs.rootfs_erofs_sha256.clone(),
+            env_erofs_path: seq_pin.manifest().env_erofs_path.clone(),
+            env_erofs_sha256: seq_pin.manifest().inputs.env_erofs_sha256.clone(),
             snapshot_key: snap_key.as_hex(),
         }),
     );
-    let mut tamper_handle = FirecrackerProviderHandle::spawn(&provider, basis).unwrap();
+    let mut tamper_handle = FirecrackerProviderHandle::spawn(&provider, basis.clone()).unwrap();
     let tamper_err = tamper_handle
         .assign_and_wait_accepted(
             "assign-tamper-snap",
@@ -1115,6 +1664,48 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
     assert!(
         tamper_err.to_string().contains("snapshot_digest_mismatch"),
         "unexpected provider tamper refusal: {tamper_err}"
+    );
+
+    // Direct provider fail-closed refusal when 1 byte of the backing `env.erofs` is flipped.
+    let bad_env_erofs = tamper_dir.join("tampered-env.erofs");
+    let mut env_bytes = fs::read(&env_erofs_path).unwrap();
+    env_bytes[0] ^= 0x01;
+    fs::write(&bad_env_erofs, &env_bytes).unwrap();
+    let bad_env_dirs = AttemptDirs::create(dir.path(), "tamper-env");
+    let mut bad_env_plan = make_base_plan(
+        "fc-tamper-env",
+        &bad_env_dirs.work,
+        &bad_env_dirs.out,
+        &bad_env_dirs.state,
+        "true",
+        Some(VmSnapshotPlan::Restore {
+            vmstate_path: vmstate_path.to_string_lossy().into_owned(),
+            vmstate_sha256: seq_pin.manifest().vmstate_sha256.clone(),
+            mem_path: mem_path.to_string_lossy().into_owned(),
+            mem_sha256: seq_pin.manifest().mem_sha256.clone(),
+            rootfs_erofs_path: seq_pin.manifest().rootfs_erofs_path.clone(),
+            rootfs_erofs_sha256: seq_pin.manifest().inputs.rootfs_erofs_sha256.clone(),
+            env_erofs_path: bad_env_erofs.to_string_lossy().into_owned(),
+            env_erofs_sha256: seq_pin.manifest().inputs.env_erofs_sha256.clone(),
+            snapshot_key: snap_key.as_hex(),
+        }),
+    );
+    bad_env_plan.env_erofs_path = Some(bad_env_erofs.to_string_lossy().into_owned());
+    let mut bad_env_handle = FirecrackerProviderHandle::spawn(&provider, basis.clone()).unwrap();
+    let bad_env_err = bad_env_handle
+        .assign_and_wait_accepted(
+            "assign-tamper-env",
+            bad_env_plan,
+            VmCaptureSpec {
+                spool_dir: bad_env_dirs.spool.to_string_lossy().into_owned(),
+                limit_bytes: 65536,
+            },
+            None,
+        )
+        .expect_err("1-byte flipped env.erofs MUST be refused fail-closed on warm restore");
+    assert!(
+        bad_env_err.to_string().contains("pinned_artifact_mismatch"),
+        "unexpected provider env.erofs tamper refusal: {bad_env_err}"
     );
     drop(seq_pin);
 
@@ -1136,5 +1727,165 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             }
         ),
         "unexpected store refusal: {store_refusal:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. End-to-end `FirecrackerStageDriver::drive_capsule` proofs:
+    //    6A: Local-closure env (all shims None in plan) captures on Stage 1 and
+    //        hits the EXACT SAME committed key on Stage 2 without re-capturing.
+    //    6B: A poisoned snapshot that fails Firecracker `PUT /snapshot/load`
+    //        refuses BEFORE `Accepted`, invalidates & removes the key from disk,
+    //        and falls back cleanly to a green cold boot.
+    // -----------------------------------------------------------------------
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let env_manifest = live_busybox_environment();
+    let driver_bins = FirecrackerBinaries::resolve(Some(provider), Some(init_bin), None)
+        .expect("resolve firecracker binaries");
+
+    // 6A: Local-closure driver capture_on_miss -> warm hit on Stage 2.
+    let drv_state = dir.path().join("driver-local-closure");
+    let drv_driver = FirecrackerStageDriver::certify_and_new(drv_state, driver_bins.clone())
+        .expect("certify FirecrackerStageDriver")
+        .with_default_warm_snapshots(WarmSnapshotConfig {
+            max_entries: 4,
+            max_total_bytes: 2 * 1024 * 1024 * 1024,
+            capture_on_miss: true,
+        })
+        .expect("attach warm snapshots");
+    let drv_store = drv_driver
+        .warm_snapshots()
+        .expect("warm snapshots attached")
+        .clone();
+
+    let cap1 = live_shell_capsule("printf 'DRV_STAGE=1 KERNEL=%s\\n' \"$(uname -r)\"");
+    let cap2 = live_shell_capsule("printf 'DRV_STAGE=2 KERNEL=%s\\n' \"$(uname -r)\"");
+
+    let run_driver_stage = |driver: &FirecrackerStageDriver, tag: &str, cap: &Capsule| {
+        let req = OciStageRequest {
+            capsule: cap,
+            environment: &env_manifest,
+            network: NetPolicy::Offline,
+            trees: &EmptyTrees,
+            source: &BytesForbidden,
+            probe: &RealStore,
+            execution_id: ulid::Ulid::new(),
+            intake: None,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        rt.block_on(driver.drive_capsule(
+            tag,
+            &req,
+            Instant::now() + Duration::from_secs(30),
+            cancel_rx,
+        ))
+        .expect("drive_capsule succeeded")
+    };
+
+    let out1 = run_driver_stage(&drv_driver, "drv-local-1", &cap1);
+    assert_eq!(out1.exit_code, Some(0));
+    let out1_stdout =
+        fs::read_to_string(out1.attempt_root.path().join("capture").join("stdout")).unwrap();
+    assert!(
+        out1_stdout.contains("DRV_STAGE=1 KERNEL=6.18.53"),
+        "{out1_stdout:?}"
+    );
+    assert_eq!(
+        drv_store.stats().entry_count,
+        1,
+        "Stage 1 must commit exactly 1 warm snapshot"
+    );
+
+    // Read committed manifest timestamp before Stage 2 (external observer!).
+    let committed_entry_dir = fs::read_dir(drv_store.root_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("manifest.json").is_file())
+        .expect("committed snapshot entry dir");
+    let manifest_before: WarmSnapshotManifest =
+        serde_json::from_slice(&fs::read(committed_entry_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest_before.inputs.sh_path.is_some(),
+        "local-closure capture must record canonical discovered sh_path"
+    );
+
+    let out2 = run_driver_stage(&drv_driver, "drv-local-2", &cap2);
+    assert_eq!(out2.exit_code, Some(0));
+    let out2_stdout =
+        fs::read_to_string(out2.attempt_root.path().join("capture").join("stdout")).unwrap();
+    assert!(
+        out2_stdout.contains("DRV_STAGE=2 KERNEL=6.18.53"),
+        "{out2_stdout:?}"
+    );
+    let manifest_after: WarmSnapshotManifest =
+        serde_json::from_slice(&fs::read(committed_entry_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        manifest_before.created_at_unix_ms, manifest_after.created_at_unix_ms,
+        "Stage 2 MUST hit the Stage 1 warm snapshot key without re-capturing!"
+    );
+    assert_eq!(drv_store.stats().entry_count, 1);
+    assert_eq!(drv_store.stats().eviction_count, 0);
+
+    // 6B: Poisoned snapshot (valid SHA-256 over garbage vmstate.bin so store +
+    // provider pre-flight pass, then Firecracker `PUT /snapshot/load` refuses
+    // BEFORE `Accepted`) -> driver invalidates & deletes key and cold-boots cleanly!
+    let poison_state = dir.path().join("driver-poison-fallback");
+    let poison_store = WarmSnapshotStore::open(
+        poison_state.join("fc-snapshots"),
+        WarmSnapshotConfig {
+            max_entries: 4,
+            max_total_bytes: 2 * 1024 * 1024 * 1024,
+            capture_on_miss: false,
+        },
+    )
+    .expect("open poison store");
+    // Reuse the already-built EROFS cache from 6A so `derive_plan_snapshot_lookup` hits!
+    let shared_erofs_cache = dir
+        .path()
+        .join("driver-local-closure/firecracker-erofs-cache");
+    let poison_pin = commit_synthetic_snapshot(
+        &poison_store,
+        manifest_before.inputs.clone(),
+        Path::new(&manifest_before.rootfs_erofs_path),
+        Path::new(&manifest_before.env_erofs_path),
+        b"NOT_A_VALID_FIRECRACKER_VMSTATE_HEADER",
+        b"NOT_A_VALID_FIRECRACKER_MEM_FILE",
+    );
+    let poison_key = poison_pin.key();
+    let poison_entry_dir = poison_store.root_dir().join(poison_key.as_hex());
+    drop(poison_pin);
+    assert!(poison_store.contains_key(&poison_key));
+    assert!(poison_entry_dir.is_dir());
+
+    let poison_driver = FirecrackerStageDriver::certify_and_new(poison_state, driver_bins)
+        .expect("certify poison fallback driver")
+        .with_erofs_cache_dir(shared_erofs_cache)
+        .with_warm_snapshots(poison_store.clone());
+
+    let cap3 = live_shell_capsule("printf 'FALLBACK_COLD_OK=%s\\n' \"$(uname -r)\"");
+    let out3 = run_driver_stage(&poison_driver, "drv-poison-fallback", &cap3);
+    assert_eq!(
+        out3.exit_code,
+        Some(0),
+        "driver MUST fall back cleanly to cold boot when PUT /snapshot/load fails"
+    );
+    let out3_stdout =
+        fs::read_to_string(out3.attempt_root.path().join("capture").join("stdout")).unwrap();
+    assert!(
+        out3_stdout.contains("FALLBACK_COLD_OK=6.18.53"),
+        "{out3_stdout:?}"
+    );
+    assert!(
+        !poison_store.contains_key(&poison_key),
+        "failed warm snapshot key MUST be invalidated in store"
+    );
+    assert!(
+        !poison_entry_dir.exists(),
+        "failed warm snapshot directory MUST be removed from disk so it never poisons later stages"
     );
 }
