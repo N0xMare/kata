@@ -432,3 +432,17 @@ describe("SSE chunk parsing and cockpit state transitions", () => {
     assert.equal(mergeTimelineEvents(durable, live, "tools", "plan").length, 0);
   });
 });
+
+describe("first-load browser hygiene", () => {
+  it("declares an inline SVG favicon in index.html so browsers never 404 on /favicon.ico", () => {
+    const webRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+    const html = readFileSync(join(webRoot, "index.html"), "utf8");
+    assert.match(html, /<link\b[^>]*rel=["']icon["'][^>]*href=["']data:image\/svg\+xml,/);
+  });
+
+  it("defers auto-connect on a fresh browser until savedApiUrl is present in localStorage", () => {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const mainTs = readFileSync(join(srcDir, "main.ts"), "utf8");
+    assert.match(mainTs, /if\s*\(\s*savedApiUrl\s*\)\s*\{\s*reconnect\(\);/);
+  });
+});

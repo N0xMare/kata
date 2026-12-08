@@ -57,8 +57,11 @@ interface AppModel {
   busyAction: boolean;
 }
 
+const savedApiUrl = localStorage.getItem(STORAGE_URL_KEY);
+const queryApiUrl = new URLSearchParams(window.location.search).get("api")?.trim() || null;
+
 const model: AppModel = {
-  apiUrl: localStorage.getItem(STORAGE_URL_KEY) || "http://127.0.0.1:8400",
+  apiUrl: queryApiUrl || savedApiUrl || "http://127.0.0.1:8400",
   token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
   sseState: "disconnected",
   sseExecId: null,
@@ -90,6 +93,7 @@ let refreshTimer: number | null = null;
 let sseRefreshDebounce: number | null = null;
 let toastTimer: number | null = null;
 let executionLoadSeq = 0;
+let hasConnected = false;
 
 interface ShellRefs {
   brandDot: HTMLSpanElement;
@@ -342,6 +346,7 @@ function selectStage(stageId: string): void {
 }
 
 function reconnect(): void {
+  hasConnected = true;
   localStorage.setItem(STORAGE_URL_KEY, model.apiUrl);
   localStorage.setItem(STORAGE_TOKEN_KEY, model.token);
   client = new KataApiClient({ apiUrl: model.apiUrl, token: model.token });
@@ -1445,10 +1450,15 @@ function renderAll(): void {
 
 shell = mountShell();
 renderAll();
-reconnect();
+// Only auto-connect on load when an operator has already saved a connection in
+// localStorage; a fresh browser waits for Connect instead of firing cross-origin
+// requests to a guessed localhost port before credentials are entered.
+if (savedApiUrl) {
+  reconnect();
+}
 
 refreshTimer = window.setInterval(() => {
-  if (document.visibilityState === "visible") {
+  if (hasConnected && document.visibilityState === "visible") {
     void refreshCluster();
   }
 }, 4000);
