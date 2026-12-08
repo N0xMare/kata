@@ -84,6 +84,8 @@ pub struct RemoteNodeConnectConfig {
     pub firecracker_env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
     /// Optional NVMe directory override caching Firecracker runtime & env EROFS images.
     pub firecracker_cache_dir: Option<PathBuf>,
+    /// Optional Firecracker `jailer` confinement for `--mode system` KVM nodes (ADR 0006 §1).
+    pub firecracker_jailer: Option<kata_types::config::FirecrackerJailerConfig>,
     /// Optional Cloudflare Access Service Token headers attached when dialing
     /// a Model Gateway behind Cloudflare Access Service Auth.
     pub gateway_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
@@ -1018,6 +1020,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                         cfg.logins_dir,
                         cfg.firecracker_env_erofs,
                         cfg.firecracker_cache_dir,
+                        cfg.firecracker_jailer,
                     )?
                 }
                 RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
@@ -1034,6 +1037,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                         cfg.logins_dir,
                         cfg.firecracker_env_erofs,
                         cfg.firecracker_cache_dir,
+                        cfg.firecracker_jailer,
                     )?
                 }
             }

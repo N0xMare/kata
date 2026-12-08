@@ -4045,8 +4045,10 @@ dependencies = [
  "hex",
  "kata-firecracker-protocol",
  "rustix",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

@@ -29,6 +29,7 @@ use kata_firecracker_protocol::{
     write_frame,
 };
 use kata_toolhost_protocol::{TOOLHOST_PROTOCOL_VERSION, TOOLHOST_SOURCE_DIGEST};
+use kata_types::config::FirecrackerJailerConfig;
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution_platform::ExecutorTerm;
 use kata_types::firecracker_pin::FirecrackerPin;
@@ -233,10 +234,30 @@ impl FirecrackerProviderHandle {
     /// Spawn `kata-provider-firecracker --measured-basis <json>`, read its
     /// opening `Hello`, and enforce strict byte-equal certificate admission.
     pub fn spawn(provider_bin: &Path, basis: FirecrackerMeasuredBasis) -> KataResult<Self> {
+        Self::spawn_with_jailer(provider_bin, basis, None)
+    }
+
+    /// Spawn `kata-provider-firecracker --measured-basis <json>` with an
+    /// optional [`FirecrackerJailerConfig`] (`--jailer-config <json>`, `--mode system`),
+    /// validating jailer config & host privileges fail-closed before launching.
+    pub fn spawn_with_jailer(
+        provider_bin: &Path,
+        basis: FirecrackerMeasuredBasis,
+        jailer: Option<&FirecrackerJailerConfig>,
+    ) -> KataResult<Self> {
+        let mut cmd = Command::new(provider_bin);
         let basis_json = serde_json::to_string(&basis)
             .map_err(|e| KataError::Internal(format!("serialize FirecrackerMeasuredBasis: {e}")))?;
-        let mut child = Command::new(provider_bin)
-            .args(["--measured-basis", &basis_json])
+        cmd.args(["--measured-basis", &basis_json]);
+        if let Some(jcfg) = jailer {
+            jcfg.validate()?;
+            jcfg.validate_current_process_privileges()?;
+            let jailer_json = serde_json::to_string(jcfg).map_err(|e| {
+                KataError::Internal(format!("serialize FirecrackerJailerConfig: {e}"))
+            })?;
+            cmd.args(["--jailer-config", &jailer_json]);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -564,5 +585,47 @@ mod tests {
             writer.send_lease_until(99_999).is_err(),
             "writing after stdin close must error"
         );
+    }
+
+    #[test]
+    fn spawn_with_jailer_refuses_invalid_config_before_spawning_provider() {
+        let mut bad_cfg = FirecrackerJailerConfig {
+            jailer_bin: std::path::PathBuf::from("/usr/bin/jailer"),
+            uid: 0,
+            gid: 10001,
+            chroot_base_dir: std::path::PathBuf::from("/srv/jailer"),
+            netns: None,
+            new_pid_ns: true,
+            cgroup_version: Some("2".to_owned()),
+        };
+        let err = FirecrackerProviderHandle::spawn_with_jailer(
+            Path::new("/nonexistent/kata-provider-firecracker"),
+            sample_basis(),
+            Some(&bad_cfg),
+        )
+        .err()
+        .expect("uid=0 must be refused before spawn")
+        .to_string();
+        assert!(err.contains("jailer_uid_root_refused"), "{err}");
+
+        bad_cfg.uid = 10001;
+        // On unprivileged test host (euid != 0 and no CAP_SYS_ADMIN), must refuse with --mode system diagnostic.
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && !status.contains("Uid:\t0\t")
+        {
+            let err = FirecrackerProviderHandle::spawn_with_jailer(
+                Path::new("/nonexistent/kata-provider-firecracker"),
+                sample_basis(),
+                Some(&bad_cfg),
+            )
+            .err()
+            .expect("unprivileged user mode must refuse jailer")
+            .to_string();
+            assert!(
+                err.contains("firecracker_jailer_requires_system_mode")
+                    && err.contains("--mode system"),
+                "{err}"
+            );
+        }
     }
 }

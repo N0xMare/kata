@@ -2732,3 +2732,208 @@ pub fn load_worker_config(path: &Path) -> KataResult<WorkerNodeConfig> {
     }
     Ok(cfg)
 }
+
+/// Optional Firecracker `jailer` confinement for `--mode system` KVM nodes
+/// (ADR 0006 §1).
+///
+/// Wraps each Firecracker microVM inside a per-VM chroot
+/// (`<chroot_base_dir>/<exec_basename>/<vm_id>/root/`), drops privileges to a
+/// non-zero `(uid, gid)`, and optionally isolates the VMM in a new PID
+/// namespace (`--new-pid-ns`) and/or network namespace (`--netns`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirecrackerJailerConfig {
+    /// Absolute path to the Firecracker `jailer` binary.
+    pub jailer_bin: PathBuf,
+    /// Non-zero unprivileged UID `jailer` switches to before execing `firecracker`.
+    pub uid: u32,
+    /// Non-zero unprivileged GID `jailer` switches to before execing `firecracker`.
+    pub gid: u32,
+    /// Absolute base directory hosting per-VM chroot directories.
+    pub chroot_base_dir: PathBuf,
+    /// Optional absolute path to a Linux network namespace file (`--netns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns: Option<PathBuf>,
+    /// Launch each jailed Firecracker VMM inside a new PID namespace (`--new-pid-ns`).
+    #[serde(default = "default_firecracker_jailer_new_pid_ns")]
+    pub new_pid_ns: bool,
+    /// Optional cgroup version passed to `jailer --cgroup-version` (`"1"` or `"2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_version: Option<String>,
+}
+
+const fn default_firecracker_jailer_new_pid_ns() -> bool {
+    true
+}
+
+impl NormalizePaths for FirecrackerJailerConfig {
+    fn normalize_paths(&mut self) {
+        self.jailer_bin = expand_tilde(&self.jailer_bin);
+        self.chroot_base_dir = expand_tilde(&self.chroot_base_dir);
+        if let Some(ref mut netns) = self.netns {
+            *netns = expand_tilde(netns);
+        }
+    }
+}
+
+impl FirecrackerJailerConfig {
+    /// Validate every field of [`FirecrackerJailerConfig`] fail-closed:
+    /// refuses `uid == 0`, `gid == 0`, non-absolute paths, `..` traversal
+    /// components, and unsupported cgroup versions.
+    pub fn validate(&self) -> KataResult<()> {
+        if self.uid == 0 {
+            return Err(KataError::Validation(
+                "jailer_uid_root_refused: Firecracker jailer uid must be non-zero (uid=0 refused)"
+                    .to_owned(),
+            ));
+        }
+        if self.gid == 0 {
+            return Err(KataError::Validation(
+                "jailer_gid_root_refused: Firecracker jailer gid must be non-zero (gid=0 refused)"
+                    .to_owned(),
+            ));
+        }
+        validate_abs_clean_jailer_path("jailer_bin", &self.jailer_bin)?;
+        validate_abs_clean_jailer_path("chroot_base_dir", &self.chroot_base_dir)?;
+        if let Some(ref netns) = self.netns {
+            validate_abs_clean_jailer_path("netns", netns)?;
+        }
+        if let Some(ref ver) = self.cgroup_version
+            && ver != "1"
+            && ver != "2"
+        {
+            return Err(KataError::Validation(format!(
+                "jailer_cgroup_version_invalid: expected \"1\" or \"2\", got `{ver}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Fail-closed check ensuring the current process holds root or
+    /// `CAP_SYS_ADMIN` required by Firecracker `jailer` (`--mode system`).
+    pub fn validate_current_process_privileges(&self) -> KataResult<()> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|err| {
+            KataError::Validation(format!(
+                "firecracker_jailer_requires_system_mode: cannot inspect /proc/self/status: {err}"
+            ))
+        })?;
+        let (euid, has_cap_sys_admin) = parse_proc_status_jailer_privs(&status).ok_or_else(|| {
+            KataError::Validation(
+                "firecracker_jailer_requires_system_mode: cannot parse Uid/CapEff from /proc/self/status"
+                    .to_owned(),
+            )
+        })?;
+        Self::validate_privileges(euid, has_cap_sys_admin)
+    }
+
+    /// Pure privilege validator testable without root: requires `effective_uid == 0`
+    /// or `CAP_SYS_ADMIN`.
+    pub fn validate_privileges(effective_uid: u32, has_cap_sys_admin: bool) -> KataResult<()> {
+        if effective_uid == 0 || has_cap_sys_admin {
+            return Ok(());
+        }
+        Err(KataError::Validation(format!(
+            "firecracker_jailer_requires_system_mode: Firecracker jailer requires root or \
+             CAP_SYS_ADMIN (current euid={effective_uid}, CAP_SYS_ADMIN=false); deploy under \
+             `--mode system` (or NixOS `services.kata.node.firecracker.jailer.enable = true`), \
+             or omit `--firecracker-jailer-*` for unprivileged `--mode user` execution"
+        )))
+    }
+}
+
+fn validate_abs_clean_jailer_path(label: &str, path: &Path) -> KataResult<()> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(KataError::Validation(format!(
+            "jailer_{label}_invalid: `{}` must be an absolute path",
+            path.display()
+        )));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(KataError::Validation(format!(
+            "jailer_{label}_invalid: `{}` must not contain `..`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_proc_status_jailer_privs(status: &str) -> Option<(u32, bool)> {
+    const CAP_SYS_ADMIN_BIT: u32 = 21;
+    let mut euid = None;
+    let mut cap_eff = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next()?;
+            euid = cols.next()?.parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            cap_eff = u64::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    Some((euid?, (cap_eff? & (1u64 << CAP_SYS_ADMIN_BIT)) != 0))
+}
+
+#[cfg(test)]
+mod firecracker_jailer_config_tests {
+    use super::*;
+
+    #[test]
+    fn jailer_config_validates_and_refuses_root_relative_and_user_mode() {
+        let mut cfg = FirecrackerJailerConfig {
+            jailer_bin: PathBuf::from("/usr/bin/jailer"),
+            uid: 10001,
+            gid: 10001,
+            chroot_base_dir: PathBuf::from("/srv/jailer"),
+            netns: None,
+            new_pid_ns: true,
+            cgroup_version: Some("2".to_owned()),
+        };
+        cfg.validate().unwrap();
+
+        cfg.uid = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("jailer_uid_root_refused")
+        );
+        cfg.uid = 10001;
+
+        cfg.gid = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("jailer_gid_root_refused")
+        );
+        cfg.gid = 10001;
+
+        cfg.jailer_bin = PathBuf::from("relative/jailer");
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("jailer_jailer_bin_invalid")
+        );
+        cfg.jailer_bin = PathBuf::from("/usr/bin/jailer");
+
+        cfg.chroot_base_dir = PathBuf::from("/srv/../etc");
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("jailer_chroot_base_dir_invalid")
+        );
+        cfg.chroot_base_dir = PathBuf::from("/srv/jailer");
+
+        let priv_err = FirecrackerJailerConfig::validate_privileges(1000, false)
+            .unwrap_err()
+            .to_string();
+        assert!(priv_err.contains("--mode system"), "{priv_err}");
+        FirecrackerJailerConfig::validate_privileges(0, false).unwrap();
+        FirecrackerJailerConfig::validate_privileges(1000, true).unwrap();
+    }
+}

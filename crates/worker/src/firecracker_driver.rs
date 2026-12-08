@@ -26,6 +26,7 @@ use kata_firecracker_protocol::{
     ErofsEnvManifest, FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
 };
 use kata_types::cache::CasAddress;
+use kata_types::config::FirecrackerJailerConfig;
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution_contract::{CapsuleNetwork, CapsuleProcess};
 use kata_types::firecracker_pin::FirecrackerPin;
@@ -475,6 +476,7 @@ pub struct FirecrackerStageDriver {
     erofs_cache_dir_override: Option<PathBuf>,
     boot_args: String,
     env_erofs: Option<FirecrackerEnvErofs>,
+    jailer: Option<FirecrackerJailerConfig>,
     /// The node's live `CLOCK_BOOTTIME` lease deadlines (ADR 0003 §4), bound once a
     /// remote node session's welcome is verified; unbound on a co-located worker.
     lease_deadlines: Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>>,
@@ -496,6 +498,7 @@ impl FirecrackerStageDriver {
             erofs_cache_dir_override: None,
             boot_args,
             env_erofs: None,
+            jailer: None,
             lease_deadlines: Arc::default(),
         })
     }
@@ -548,6 +551,21 @@ impl FirecrackerStageDriver {
         self
     }
 
+    /// Enable optional Firecracker `jailer` confinement (`--mode system` KVM nodes,
+    /// ADR 0006 §1), validating the configuration and host privileges fail-closed.
+    pub fn with_jailer(mut self, jailer: FirecrackerJailerConfig) -> KataResult<Self> {
+        jailer.validate()?;
+        jailer.validate_current_process_privileges()?;
+        self.jailer = Some(jailer);
+        Ok(self)
+    }
+
+    /// Optional Firecracker `jailer` configuration active on this driver.
+    #[must_use]
+    pub const fn jailer(&self) -> Option<&FirecrackerJailerConfig> {
+        self.jailer.as_ref()
+    }
+
     #[must_use]
     pub const fn measured_basis(&self) -> &FirecrackerMeasuredBasis {
         &self.basis
@@ -565,8 +583,12 @@ impl FirecrackerStageDriver {
     }
 
     fn describe(&self) -> String {
+        let jailer_desc = match &self.jailer {
+            Some(j) => format!(", jailer=uid:{}/gid:{}", j.uid, j.gid),
+            None => String::new(),
+        };
         format!(
-            "Firecracker microVM (vmm={}, kernel={}, kvm_api={}, init={}..)",
+            "Firecracker microVM (vmm={}, kernel={}, kvm_api={}, init={}..{jailer_desc})",
             self.basis.firecracker.store_path,
             self.basis.kernel.store_path,
             self.basis.kvm_api_version,
@@ -965,10 +987,15 @@ impl CapsuleDriver for FirecrackerStageDriver {
 
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
+        let jailer = self.jailer.clone();
         let assign_id_clone = assignment_id.clone();
 
         let launched_join = tokio::task::spawn_blocking(move || {
-            let mut handle = FirecrackerProviderHandle::spawn(&provider_bin, basis)?;
+            let mut handle = FirecrackerProviderHandle::spawn_with_jailer(
+                &provider_bin,
+                basis,
+                jailer.as_ref(),
+            )?;
             let vmm_pid =
                 handle.assign_and_wait_accepted(&assign_id_clone, plan, capture, lease_ns)?;
             Ok::<_, KataError>((handle, vmm_pid))
@@ -1282,10 +1309,15 @@ impl CapsuleDriver for FirecrackerStageDriver {
         };
         let provider_bin = self.binaries.provider_bin.clone();
         let basis = self.basis.clone();
+        let jailer = self.jailer.clone();
         let assign_id_clone = assignment_id.clone();
 
         let launched_join = tokio::task::spawn_blocking(move || {
-            let mut handle = FirecrackerProviderHandle::spawn(&provider_bin, basis)?;
+            let mut handle = FirecrackerProviderHandle::spawn_with_jailer(
+                &provider_bin,
+                basis,
+                jailer.as_ref(),
+            )?;
             let vmm_pid =
                 handle.assign_and_wait_accepted(&assign_id_clone, plan, capture, lease_ns)?;
             Ok::<_, KataError>((handle, vmm_pid))

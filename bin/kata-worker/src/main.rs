@@ -250,6 +250,27 @@ struct ConnectArgs {
     /// Optional NVMe directory override caching Firecracker runtime & environment EROFS images.
     #[arg(long, env = "KATA_FIRECRACKER_CACHE_DIR")]
     firecracker_cache_dir: Option<PathBuf>,
+    /// Optional absolute path to the Firecracker `jailer` binary (`--mode system` KVM nodes only).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_BIN")]
+    firecracker_jailer_bin: Option<PathBuf>,
+    /// Unprivileged UID `jailer` drops to before execing `firecracker` (non-zero; required with `--firecracker-jailer-bin`).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_UID")]
+    firecracker_jailer_uid: Option<u32>,
+    /// Unprivileged GID `jailer` drops to before execing `firecracker` (non-zero; required with `--firecracker-jailer-bin`).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_GID")]
+    firecracker_jailer_gid: Option<u32>,
+    /// Absolute chroot base directory hosting per-VM Firecracker jails (required with `--firecracker-jailer-bin`).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_CHROOT_BASE")]
+    firecracker_jailer_chroot_base: Option<PathBuf>,
+    /// Optional absolute network namespace path passed to `jailer --netns`.
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_NETNS")]
+    firecracker_jailer_netns: Option<PathBuf>,
+    /// Whether to pass `--new-pid-ns` to Firecracker `jailer` (default `true`).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_NEW_PID_NS", default_value_t = true, action = clap::ArgAction::Set)]
+    firecracker_jailer_new_pid_ns: bool,
+    /// Optional cgroup version passed to `jailer --cgroup-version` (`1` or `2`).
+    #[arg(long, env = "KATA_FIRECRACKER_JAILER_CGROUP_VERSION")]
+    firecracker_jailer_cgroup_version: Option<String>,
     /// Optional Cloudflare R2 S3 endpoint (`https://<account_id>.r2.cloudflarestorage.com`)
     /// for fetching Firecracker `env.erofs` images by SHA-256 into the local NVMe cache.
     #[arg(long, env = "R2_ENDPOINT")]
@@ -428,6 +449,13 @@ fn main() -> Result<()> {
                 firecracker_env_manifest,
                 firecracker_env_erofs,
                 firecracker_cache_dir,
+                firecracker_jailer_bin,
+                firecracker_jailer_uid,
+                firecracker_jailer_gid,
+                firecracker_jailer_chroot_base,
+                firecracker_jailer_netns,
+                firecracker_jailer_new_pid_ns,
+                firecracker_jailer_cgroup_version,
                 r2_endpoint,
                 r2_bucket,
                 r2_region,
@@ -488,6 +516,16 @@ fn main() -> Result<()> {
                     (Some(bins), env_erofs)
                 }
             };
+            let firecracker_jailer = resolve_firecracker_jailer_config(
+                isolation_class,
+                firecracker_jailer_bin,
+                firecracker_jailer_uid,
+                firecracker_jailer_gid,
+                firecracker_jailer_chroot_base,
+                firecracker_jailer_netns,
+                firecracker_jailer_new_pid_ns,
+                firecracker_jailer_cgroup_version,
+            )?;
             let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
                 control_url,
                 control_public_key,
@@ -502,6 +540,7 @@ fn main() -> Result<()> {
                 firecracker_binaries,
                 firecracker_env_erofs,
                 firecracker_cache_dir,
+                firecracker_jailer,
                 gateway_cf_access,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
@@ -1327,6 +1366,64 @@ fn run_env_cmd(cmd: EnvCmd) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_firecracker_jailer_config(
+    isolation_class: kata_types::sandbox::IsolationClass,
+    jailer_bin: Option<PathBuf>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    chroot_base_dir: Option<PathBuf>,
+    netns: Option<PathBuf>,
+    new_pid_ns: bool,
+    cgroup_version: Option<String>,
+) -> Result<Option<kata_types::config::FirecrackerJailerConfig>> {
+    let any_set = jailer_bin.is_some()
+        || uid.is_some()
+        || gid.is_some()
+        || chroot_base_dir.is_some()
+        || netns.is_some()
+        || cgroup_version.is_some();
+    if !any_set {
+        return Ok(None);
+    }
+    if isolation_class != kata_types::sandbox::IsolationClass::MicroVm {
+        anyhow::bail!(
+            "firecracker_jailer_requires_microvm: --firecracker-jailer-* flags require --isolation microvm"
+        );
+    }
+    let jailer_bin = jailer_bin.ok_or_else(|| {
+        anyhow::anyhow!(
+            "firecracker_jailer_incomplete: --firecracker-jailer-bin is required when enabling Firecracker jailer"
+        )
+    })?;
+    let uid = uid.ok_or_else(|| {
+        anyhow::anyhow!(
+            "firecracker_jailer_incomplete: --firecracker-jailer-uid is required when enabling Firecracker jailer"
+        )
+    })?;
+    let gid = gid.ok_or_else(|| {
+        anyhow::anyhow!(
+            "firecracker_jailer_incomplete: --firecracker-jailer-gid is required when enabling Firecracker jailer"
+        )
+    })?;
+    let chroot_base_dir = chroot_base_dir.ok_or_else(|| {
+        anyhow::anyhow!(
+            "firecracker_jailer_incomplete: --firecracker-jailer-chroot-base is required when enabling Firecracker jailer"
+        )
+    })?;
+    let cfg = kata_types::config::FirecrackerJailerConfig {
+        jailer_bin,
+        uid,
+        gid,
+        chroot_base_dir,
+        netns,
+        new_pid_ns,
+        cgroup_version,
+    };
+    cfg.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(Some(cfg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,6 +1618,86 @@ mod tests {
         ])
         .expect("connect with firecracker EROFS flags must parse");
         assert!(matches!(parsed.command, Command::Connect(_)));
+    }
+
+    #[test]
+    fn connect_cli_parses_and_validates_firecracker_jailer_flags() {
+        let parsed = Cli::try_parse_from([
+            "kata-worker",
+            "connect",
+            "--control-url",
+            "wss://127.0.0.1:8440",
+            "--control-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--state-dir",
+            "/tmp/kata-node-state",
+            "--content-plane-url",
+            "http://127.0.0.1:8450",
+            "--isolation",
+            "microvm",
+            "--firecracker-jailer-bin",
+            "/usr/bin/jailer",
+            "--firecracker-jailer-uid",
+            "10001",
+            "--firecracker-jailer-gid",
+            "10001",
+            "--firecracker-jailer-chroot-base",
+            "/srv/jailer",
+            "--firecracker-jailer-new-pid-ns",
+            "true",
+            "--firecracker-jailer-cgroup-version",
+            "2",
+        ])
+        .expect("connect with firecracker jailer flags must parse");
+        let Command::Connect(args) = parsed.command else {
+            panic!("expected Connect");
+        };
+        let cfg = resolve_firecracker_jailer_config(
+            kata_types::sandbox::IsolationClass::MicroVm,
+            args.firecracker_jailer_bin,
+            args.firecracker_jailer_uid,
+            args.firecracker_jailer_gid,
+            args.firecracker_jailer_chroot_base,
+            args.firecracker_jailer_netns,
+            args.firecracker_jailer_new_pid_ns,
+            args.firecracker_jailer_cgroup_version,
+        )
+        .expect("valid jailer config")
+        .expect("jailer enabled");
+        assert_eq!(cfg.uid, 10001);
+        assert_eq!(cfg.gid, 10001);
+        assert!(cfg.new_pid_ns);
+        assert_eq!(cfg.cgroup_version.as_deref(), Some("2"));
+
+        // Refuses jailer under OCI isolation class.
+        let err = resolve_firecracker_jailer_config(
+            kata_types::sandbox::IsolationClass::Oci,
+            Some(PathBuf::from("/usr/bin/jailer")),
+            Some(10001),
+            Some(10001),
+            Some(PathBuf::from("/srv/jailer")),
+            None,
+            true,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("firecracker_jailer_requires_microvm"), "{err}");
+
+        // Refuses incomplete jailer flags.
+        let err = resolve_firecracker_jailer_config(
+            kata_types::sandbox::IsolationClass::MicroVm,
+            Some(PathBuf::from("/usr/bin/jailer")),
+            Some(10001),
+            None,
+            Some(PathBuf::from("/srv/jailer")),
+            None,
+            true,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("firecracker_jailer_incomplete"), "{err}");
     }
 
     #[test]

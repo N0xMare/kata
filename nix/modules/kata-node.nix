@@ -156,6 +156,60 @@ in
       description = "Optional NVMe directory override caching Firecracker runtime & environment EROFS images (useful on mixed-use hosts to isolate disk I/O onto a secondary SSD).";
     };
 
+    firecracker = {
+      jailer = {
+        enable = lib.mkEnableOption "Firecracker jailer chroot + UID/GID drop + PID-namespace hardening (--mode system KVM nodes only; disabled by default)";
+
+        jailerBin = lib.mkOption {
+          type = lib.types.str;
+          default = "${cfg.firecrackerPackage}/bin/jailer";
+          defaultText = lib.literalExpression ''"\${config.services.kata.node.firecrackerPackage}/bin/jailer"'';
+          description = "Absolute path to the Firecracker `jailer` binary.";
+        };
+
+        uid = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 65534;
+          description = "Non-zero unprivileged UID `jailer` switches to before execing `firecracker` (uid=0 is refused fail-closed).";
+        };
+
+        gid = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 65534;
+          description = "Non-zero unprivileged GID `jailer` switches to before execing `firecracker` (gid=0 is refused fail-closed).";
+        };
+
+        chrootBaseDir = lib.mkOption {
+          type = lib.types.str;
+          default = "/srv/jailer";
+          description = "Absolute chroot base directory hosting per-VM Firecracker jails (`<chrootBaseDir>/<exec_basename>/<vm_id>/root/`).";
+        };
+
+        netns = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional absolute path to a Linux network namespace file passed to `jailer --netns`.";
+        };
+
+        newPidNs = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Launch each jailed Firecracker VMM inside a dedicated PID namespace (`--new-pid-ns`).";
+        };
+
+        cgroupVersion = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.enum [
+              "1"
+              "2"
+            ]
+          );
+          default = "2";
+          description = "Optional cgroup version passed to `jailer --cgroup-version` (`\"1\"` or `\"2\"`).";
+        };
+      };
+    };
+
     cpuWeight = lib.mkOption {
       type = lib.types.ints.between 1 10000;
       default = 50;
@@ -218,6 +272,21 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.firecracker.jailer.enable || cfg.isolationClass == "microvm";
+        message = "services.kata.node.firecracker.jailer.enable requires services.kata.node.isolationClass = \"microvm\".";
+      }
+      {
+        assertion = !cfg.firecracker.jailer.enable || (cfg.firecracker.jailer.uid > 0 && cfg.firecracker.jailer.gid > 0);
+        message = "services.kata.node.firecracker.jailer.{uid,gid} must both be non-zero (root refused fail-closed).";
+      }
+    ];
+
+    systemd.tmpfiles.rules = lib.optionals cfg.firecracker.jailer.enable [
+      "d ${cfg.firecracker.jailer.chrootBaseDir} 0750 ${cfg.user} ${cfg.group} -"
+    ];
+
     users.groups.${cfg.group} = { };
 
     users.users.${cfg.user} = {
@@ -304,6 +373,21 @@ in
         StateDirectoryMode = "0700";
         WorkingDirectory = cfg.stateDir;
 
+        # When Firecracker `jailer` hardening is enabled (--mode system), grant ONLY the
+        # minimal capabilities `jailer` needs to chroot, mknod `/dev/kvm`, and drop to uid/gid.
+        AmbientCapabilities = lib.mkIf cfg.firecracker.jailer.enable [
+          "CAP_SYS_ADMIN"
+          "CAP_SETUID"
+          "CAP_SETGID"
+          "CAP_MKNOD"
+        ];
+        CapabilityBoundingSet = lib.mkIf cfg.firecracker.jailer.enable [
+          "CAP_SYS_ADMIN"
+          "CAP_SETUID"
+          "CAP_SETGID"
+          "CAP_MKNOD"
+        ];
+
         # ADR 0003 §4 + ADR 0005 §5: system-slice cgroup v2 delegation and double-fault backstops.
         Delegate = "cpu io memory pids";
         CPUAccounting = true;
@@ -355,6 +439,21 @@ in
           ++ lib.optionals (cfg.firecrackerCacheDir != null) [
             "KATA_FIRECRACKER_CACHE_DIR=${cfg.firecrackerCacheDir}"
           ]
+          ++ lib.optionals cfg.firecracker.jailer.enable (
+            [
+              "KATA_FIRECRACKER_JAILER_BIN=${cfg.firecracker.jailer.jailerBin}"
+              "KATA_FIRECRACKER_JAILER_UID=${toString cfg.firecracker.jailer.uid}"
+              "KATA_FIRECRACKER_JAILER_GID=${toString cfg.firecracker.jailer.gid}"
+              "KATA_FIRECRACKER_JAILER_CHROOT_BASE=${cfg.firecracker.jailer.chrootBaseDir}"
+              "KATA_FIRECRACKER_JAILER_NEW_PID_NS=${lib.boolToString cfg.firecracker.jailer.newPidNs}"
+            ]
+            ++ lib.optionals (cfg.firecracker.jailer.netns != null) [
+              "KATA_FIRECRACKER_JAILER_NETNS=${cfg.firecracker.jailer.netns}"
+            ]
+            ++ lib.optionals (cfg.firecracker.jailer.cgroupVersion != null) [
+              "KATA_FIRECRACKER_JAILER_CGROUP_VERSION=${cfg.firecracker.jailer.cgroupVersion}"
+            ]
+          )
           ++ lib.optional (
             cfg.gatewayCfAccessClientId != null
           ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"

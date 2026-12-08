@@ -53,12 +53,42 @@ single-shot `--no-api --config-file <vm.json>` mode.
 - **No HTTP API socket on v1 hot path:** Ephemeral per-attempt runs need no
   hotplug or pause/resume API. Eliminating the local HTTP API socket removes
   readiness polling, HTTP client glue, and multi-call boot sequencing.
-- **Unprivileged first, Jailer optional:** Direct unprivileged Firecracker
-  (running in group `kvm`, inside kata's delegated sweep cgroup with built-in
-  seccomp v2) works identically under `--mode user` (workstation dogfooding,
-  zero root) and `--mode system`. Firecracker's `jailer` (per-VM chroot + UID
-  drop) may be layered later as a `--mode system` hardening option without
-  changing the protocol or guest contract.
+- **Unprivileged first, optional `jailer` hardening for `--mode system`:**
+  - **Default (`--mode user` and unjailed `--mode system`):** Direct unprivileged
+    Firecracker (`--no-api --config-file <vm.json>`, running in group `kvm`,
+    inside kata's delegated sweep cgroup with built-in seccomp v2) works with
+    zero root or capabilities.
+  - **Optional `jailer` confinement (`--mode system` KVM nodes):** Operators
+    may opt in via `kata-worker connect --firecracker-jailer-bin <path>
+    --firecracker-jailer-uid <uid> --firecracker-jailer-gid <gid>
+    --firecracker-jailer-chroot-base <dir>` (or NixOS
+    `services.kata.node.firecracker.jailer.enable = true`, default disabled).
+    - **Fail-closed validation:** `FirecrackerJailerConfig` refuses `uid == 0`,
+      `gid == 0`, relative or `..`-containing paths (`jailer_bin`,
+      `chroot_base_dir`, `netns`), invalid `vm_id` characters, unsupported
+      cgroup versions, and enabling `jailer` under `--mode user` (without root
+      or `CAP_SYS_ADMIN`).
+    - **Chroot, UID/GID drop, and PID-namespace boundary:** Before execing the
+      VMM, `kata-provider-firecracker` prepares
+      `<chroot_base_dir>/<exec_basename>/<vm_id>/root/`, hard-links the
+      read-only `vmlinux`, runtime `rootfs`, and `env.erofs` images into
+      `root/` (falling back to read-only copy only across mount or
+      `fs.protected_hardlinks` boundaries), creates `run/` and `scratch/`,
+      binds the host vsock listeners inside `<chroot_root>/run/vsock.sock_*`,
+      translates `vm.json` paths to chroot-relative coordinates (`/vmlinux`,
+      `/rootfs.erofs`, `/env.erofs`, `/run/vsock.sock`), and launches `jailer`
+      with `--id`, `--exec-file`, `--uid`, `--gid`, `--chroot-base-dir`,
+      optional `--netns`, `--new-pid-ns` (default on), optional
+      `--cgroup-version`, `--`, `--api-sock /run/firecracker.sock`,
+      `--config-file /run/vm.json`, `--log-path /run/firecracker.log`,
+      `--level Warning` (built-in seccomp v2 stays enabled; `--no-seccomp` is
+      never passed).
+    - **Host API socket & deterministic teardown:** The host connects to
+      `<chroot_root>/run/firecracker.sock` to verify the jailed VMM came up
+      inside its chroot, runs the identical `virtio-vsock` guest protocol over
+      `<chroot_root>/run/vsock.sock_*`, reaps the VMM on exit/cancel, and
+      deterministically deletes `<chroot_base_dir>/<exec_basename>/<vm_id>`
+      via an RAII chroot guard.
 - **Double-fault cgroup teardown:** `firecracker` runs inside kata's owned
   `cgroup_parent` sweep subtree. A `SIGKILL` on `kata-provider-firecracker`
   still allows `ProviderSupervisor` to reap the VMM process, vCPU threads, and
@@ -198,8 +228,13 @@ Therefore `certify_firecracker`:
 
 - Host-free tests pin `config/firecracker-pin.toml` parsing/refusals,
   `ProtocolVersion(11)` / `CertificateVersion(5)` framing & certificate
-  mismatch refusals, executor-term separation (`youki` vs `firecracker`), and
-  zero-fallback routing when `isolation = "microvm"` has no Firecracker node.
+  mismatch refusals, executor-term separation (`youki` vs `firecracker`),
+  zero-fallback routing when `isolation = "microvm"` has no Firecracker node,
+  and Firecracker `jailer` hardening (fail-closed refusal of `uid=0`/`gid=0`,
+  relative/`..` paths, and `--mode user` without root/`CAP_SYS_ADMIN`;
+  deterministic `jailer` argv and chroot-relative path translation; hard-link
+  staging with `EXDEV` copy fallback; host API socket probe; and deterministic
+  per-VM chroot cleanup on teardown).
 - Live `/dev/kvm` tests prove:
   1. Shell stage execution + `/work` create/modify/delete round-trip over
      `vsock` into CAS `TreeDelta`.

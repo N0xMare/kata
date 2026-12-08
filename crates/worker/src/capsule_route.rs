@@ -346,6 +346,7 @@ impl CapsuleRoute {
         logins_dir: crate::owner_home::KataLoginsDir,
         env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
         erofs_cache_dir: Option<PathBuf>,
+        jailer: Option<kata_types::config::FirecrackerJailerConfig>,
     ) -> KataResult<std::sync::Arc<Self>> {
         let credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
@@ -378,6 +379,9 @@ impl CapsuleRoute {
         if let Some(cache_dir) = erofs_cache_dir {
             driver = driver.with_erofs_cache_dir(cache_dir);
         }
+        if let Some(jcfg) = jailer {
+            driver = driver.with_jailer(jcfg)?;
+        }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),
             backing: Backing::Firecracker(Box::new(FirecrackerBacking {
@@ -403,6 +407,7 @@ impl CapsuleRoute {
         logins_dir: crate::owner_home::KataLoginsDir,
         env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
         erofs_cache_dir: Option<PathBuf>,
+        jailer: Option<kata_types::config::FirecrackerJailerConfig>,
     ) -> KataResult<std::sync::Arc<Self>> {
         let credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
@@ -416,6 +421,9 @@ impl CapsuleRoute {
         }
         if let Some(cache_dir) = erofs_cache_dir {
             driver = driver.with_erofs_cache_dir(cache_dir);
+        }
+        if let Some(jcfg) = jailer {
+            driver = driver.with_jailer(jcfg)?;
         }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),

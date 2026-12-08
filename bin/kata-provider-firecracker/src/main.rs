@@ -34,12 +34,14 @@ use kata_firecracker_protocol::{
 };
 use sha2::{Digest as _, Sha256};
 
+mod jailer;
+
 const PROVIDER_NAME: &str = "firecracker";
 const O_NOFOLLOW: i32 = 0x20000;
 
 fn main() -> ExitCode {
-    let basis = match parse_measured_basis_argv() {
-        Ok(b) => b,
+    let (basis, jailer_cfg) = match parse_provider_argv() {
+        Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("kata-provider-firecracker: {msg}");
             return ExitCode::from(2);
@@ -97,6 +99,7 @@ fn main() -> ExitCode {
     match execute_assignment(
         &assignment_id,
         &basis,
+        jailer_cfg.as_ref(),
         &plan,
         &capture,
         lease_until_boottime_ns,
@@ -135,18 +138,34 @@ fn send_provider_frame(frame: &VmProviderFrame) -> Result<(), String> {
     write_frame(&mut stdout, frame).map_err(|e| format!("write provider frame: {e}"))
 }
 
-fn parse_measured_basis_argv() -> Result<FirecrackerMeasuredBasis, String> {
+fn parse_provider_argv() -> Result<(FirecrackerMeasuredBasis, Option<jailer::JailerConfig>), String>
+{
     let mut args = std::env::args().skip(1);
+    let mut basis: Option<FirecrackerMeasuredBasis> = None;
+    let mut jailer_cfg: Option<jailer::JailerConfig> = None;
     while let Some(arg) = args.next() {
         if arg == "--measured-basis" {
             let json = args
                 .next()
                 .ok_or_else(|| "--measured-basis requires a JSON argument".to_owned())?;
-            return serde_json::from_str::<FirecrackerMeasuredBasis>(&json)
-                .map_err(|e| format!("parse --measured-basis JSON: {e}"));
+            basis = Some(
+                serde_json::from_str::<FirecrackerMeasuredBasis>(&json)
+                    .map_err(|e| format!("parse --measured-basis JSON: {e}"))?,
+            );
+        } else if arg == "--jailer-config" {
+            let json = args
+                .next()
+                .ok_or_else(|| "--jailer-config requires a JSON argument".to_owned())?;
+            let parsed = serde_json::from_str::<jailer::JailerConfig>(&json)
+                .map_err(|e| format!("parse --jailer-config JSON: {e}"))?;
+            jailer::validate_jailer_config(&parsed)
+                .map_err(|(code, reason)| format!("{code}: {reason}"))?;
+            jailer_cfg = Some(parsed);
         }
     }
-    Err("missing required `--measured-basis <json>` argument".to_owned())
+    let basis =
+        basis.ok_or_else(|| "missing required `--measured-basis <json>` argument".to_owned())?;
+    Ok((basis, jailer_cfg))
 }
 
 fn validate_abs_clean(label: &str, raw: &str) -> Result<PathBuf, Refusal> {
@@ -208,6 +227,7 @@ fn current_boottime_ns() -> u64 {
 fn execute_assignment(
     assignment_id: &str,
     basis: &FirecrackerMeasuredBasis,
+    jailer_cfg: Option<&jailer::JailerConfig>,
     plan: &FirecrackerVmPlan,
     capture: &VmCaptureSpec,
     initial_lease_ns: Option<u64>,
@@ -294,11 +314,37 @@ fn execute_assignment(
         ensure_runtime_rootfs_erofs(plan, basis, &env_cache_dir, &guest_init_path)?;
     let (env_erofs_path, env_shims) = ensure_env_store_erofs(plan, basis, &env_cache_dir)?;
 
+    // Optional Firecracker `jailer` confinement (`--mode system`, ADR 0006 §1).
+    // Fail-closed BEFORE preparing any chroot or spawning the VMM.
+    let prepared_jail = if let Some(jcfg) = jailer_cfg {
+        jailer::validate_jailer_config(jcfg).map_err(|(c, r)| Refusal::new(c, r))?;
+        jailer::validate_jailer_vm_id(&plan.vm_id).map_err(|(c, r)| Refusal::new(c, r))?;
+        jailer::validate_current_process_jailer_privileges()
+            .map_err(|(c, r)| Refusal::new(c, r))?;
+        Some(
+            jailer::prepare_jailer_chroot(
+                jcfg,
+                Path::new(&basis.firecracker.store_path),
+                &plan.vm_id,
+                Path::new(&basis.kernel.store_path),
+                &rootfs_erofs_path,
+                &env_erofs_path,
+            )
+            .map_err(|(c, r)| Refusal::new(c, r))?,
+        )
+    } else {
+        None
+    };
+
     // Bind Firecracker's host-side AF_UNIX vsock listeners BEFORE launching VMM.
-    // Linux `sockaddr_un.sun_path` is capped at 108 bytes (`SUN_LEN`). When
-    // `<state_root>/v.sock_5002` would approach that ceiling, place the vsock
-    // sockets inside an owner-only (`0700`) short directory cleaned up on exit.
-    let (vsock_base, _vsock_dir_guard) = prepare_vsock_base(&state_root)?;
+    // Under `jailer`, bind inside `<chroot_root>/run/vsock.sock_*` so the jailed
+    // VMM reaches `/run/vsock.sock` without leaving its chroot.
+    // Outside `jailer`, Linux `sockaddr_un.sun_path` is capped at 108 bytes (`SUN_LEN`).
+    let (vsock_base, _vsock_dir_guard) = if let Some(ref jail) = prepared_jail {
+        (jail.host_vsock_base.clone(), VsockDirGuard(None))
+    } else {
+        prepare_vsock_base(&state_root)?
+    };
     let ctrl_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_CONTROL));
     let _ = fs::remove_file(&vsock_base);
     let _ = fs::remove_file(&ctrl_sock_path);
@@ -308,6 +354,10 @@ fn execute_assignment(
             format!("bind control vsock `{}`: {e}", ctrl_sock_path.display()),
         )
     })?;
+    if let Some(jcfg) = jailer_cfg {
+        let _ = fs::set_permissions(&ctrl_sock_path, fs::Permissions::from_mode(0o660));
+        jailer::try_chown_for_jail(&ctrl_sock_path, jcfg.uid, jcfg.gid);
+    }
 
     // Optional toolhost FIFO bridge listener (port 5001).
     // Open `stdout_fifo` (and non-blocking `stderr_fifo`) BEFORE sending `Accepted`
@@ -347,6 +397,10 @@ fn execute_assignment(
                     format!("bind toolhost vsock `{}`: {e}", th_sock_path.display()),
                 )
             })?;
+            if let Some(jcfg) = jailer_cfg {
+                let _ = fs::set_permissions(&th_sock_path, fs::Permissions::from_mode(0o660));
+                jailer::try_chown_for_jail(&th_sock_path, jcfg.uid, jcfg.gid);
+            }
             (
                 Some(spawn_toolhost_bridge(th_listener, in_fifo, fifo_out_file)),
                 fifo_err_file,
@@ -367,6 +421,10 @@ fn execute_assignment(
                 format!("bind egress vsock `{}`: {e}", eg_sock_path.display()),
             )
         })?;
+        if let Some(jcfg) = jailer_cfg {
+            let _ = fs::set_permissions(&eg_sock_path, fs::Permissions::from_mode(0o660));
+            jailer::try_chown_for_jail(&eg_sock_path, jcfg.uid, jcfg.gid);
+        }
         let allowed: BTreeSet<String> = plan
             .egress_allow
             .iter()
@@ -376,16 +434,33 @@ fn execute_assignment(
         spawn_l7_egress_proxy(eg_listener, allowed, Arc::clone(&egress_stop));
     }
 
-    // Write single-shot Firecracker `--no-api --config-file <vm.json>` (ZERO virtio-net!).
-    let vm_json_path = state_root.join("vm.json");
-    let vm_log_path = state_root.join("firecracker.log");
-    let vm_cfg = build_firecracker_vm_json(
-        plan,
-        basis,
-        &rootfs_erofs_path,
-        &env_erofs_path,
-        &vsock_base,
-    );
+    // Write Firecracker VM JSON (ZERO virtio-net!). When jailed, translate every
+    // image/vsock path into chroot-relative coordinates (`/vmlinux`, `/rootfs.erofs`,
+    // `/env.erofs`, `/run/vsock.sock`) inside `<chroot_root>/run/vm.json`.
+    let (vm_json_path, vm_log_path, vm_cfg) = if let Some(ref jail) = prepared_jail {
+        let cfg = build_firecracker_vm_json_from_paths(
+            plan,
+            basis,
+            &jail.chroot_paths.kernel_image,
+            &jail.chroot_paths.rootfs,
+            &jail.chroot_paths.env_erofs,
+            &jail.chroot_paths.vsock_uds,
+        );
+        (jail.host_vm_json.clone(), jail.host_vm_log.clone(), cfg)
+    } else {
+        let cfg = build_firecracker_vm_json(
+            plan,
+            basis,
+            &rootfs_erofs_path,
+            &env_erofs_path,
+            &vsock_base,
+        );
+        (
+            state_root.join("vm.json"),
+            state_root.join("firecracker.log"),
+            cfg,
+        )
+    };
     fs::write(&vm_json_path, vm_cfg)
         .map_err(|e| Refusal::new("vm_config_io", format!("write vm.json: {e}")))?;
 
@@ -399,24 +474,54 @@ fn execute_assignment(
         .try_clone()
         .map_err(|e| Refusal::new("serial_log_io", format!("clone serial.log: {e}")))?;
     let _ = File::create(&vm_log_path);
+    if let Some(jcfg) = jailer_cfg {
+        let _ = fs::set_permissions(&vm_json_path, fs::Permissions::from_mode(0o444));
+        let _ = fs::set_permissions(&vm_log_path, fs::Permissions::from_mode(0o660));
+        jailer::try_chown_for_jail(&vm_log_path, jcfg.uid, jcfg.gid);
+    }
 
-    let child = Command::new(&basis.firecracker.store_path)
-        .args([
-            "--no-api",
-            "--id",
+    let child = if let (Some(jcfg), Some(jail)) = (jailer_cfg, prepared_jail.as_ref()) {
+        let jailer_argv = jailer::build_jailer_argv(
+            jcfg,
+            Path::new(&basis.firecracker.store_path),
             &plan.vm_id,
-            "--config-file",
-            vm_json_path.to_str().unwrap_or_default(),
-            "--log-path",
-            vm_log_path.to_str().unwrap_or_default(),
-            "--level",
-            "Warning",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(serial_log))
-        .stderr(Stdio::from(serial_err))
-        .spawn()
-        .map_err(|e| Refusal::new("vmm_spawn_failed", format!("spawn firecracker: {e}")))?;
+            &jail.chroot_paths,
+        )
+        .map_err(|(c, r)| Refusal::new(c, r))?;
+        Command::new(&jcfg.jailer_bin)
+            .args(&jailer_argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(serial_log))
+            .stderr(Stdio::from(serial_err))
+            .spawn()
+            .map_err(|e| {
+                Refusal::new(
+                    "vmm_spawn_failed",
+                    format!(
+                        "spawn firecracker jailer `{}`: {e}",
+                        jcfg.jailer_bin.display()
+                    ),
+                )
+            })?
+    } else {
+        Command::new(&basis.firecracker.store_path)
+            .args([
+                "--no-api",
+                "--id",
+                &plan.vm_id,
+                "--config-file",
+                vm_json_path.to_str().unwrap_or_default(),
+                "--log-path",
+                vm_log_path.to_str().unwrap_or_default(),
+                "--level",
+                "Warning",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(serial_log))
+            .stderr(Stdio::from(serial_err))
+            .spawn()
+            .map_err(|e| Refusal::new("vmm_spawn_failed", format!("spawn firecracker: {e}")))?
+    };
 
     let vmm_pid = child.id();
     let vmm_handle = Arc::new(Mutex::new(Some(child)));
@@ -448,6 +553,21 @@ fn execute_assignment(
             Arc::clone(&cancel_flag),
             Arc::clone(&vmm_handle),
         );
+    }
+
+    // Under `jailer`, connect to `<chroot_root>/run/firecracker.sock` from the
+    // host to confirm the jailed Firecracker API socket came up cleanly inside
+    // its chroot before awaiting guest PID 1 Ready on vsock.
+    if let Some(ref jail) = prepared_jail {
+        let _api_stream = jailer::connect_jailed_api_socket(
+            &jail.host_api_sock,
+            Duration::from_secs(10),
+            &cancel_flag,
+        )
+        .map_err(|e| {
+            kill_vmm(&vmm_handle);
+            Refusal::new("jailer_api_sock_failed", e)
+        })?;
     }
 
     // Accept guest PID 1 control connection on `<vsock_base>_5000`.
@@ -680,6 +800,9 @@ fn execute_assignment(
     }
 
     wait_or_kill_vmm(&vmm_handle, Duration::from_secs(5));
+    if let Some(jail) = prepared_jail {
+        let _ = jail.guard.cleanup_now();
+    }
 
     Ok(VmProviderFrame::Completed {
         assignment_id: assignment_id.to_owned(),
@@ -728,6 +851,24 @@ fn build_firecracker_vm_json(
     env_erofs_path: &Path,
     vsock_base: &Path,
 ) -> String {
+    build_firecracker_vm_json_from_paths(
+        plan,
+        basis,
+        &basis.kernel.store_path,
+        &rootfs_erofs_path.to_string_lossy(),
+        &env_erofs_path.to_string_lossy(),
+        &vsock_base.to_string_lossy(),
+    )
+}
+
+fn build_firecracker_vm_json_from_paths(
+    plan: &FirecrackerVmPlan,
+    basis: &FirecrackerMeasuredBasis,
+    kernel_image_path: &str,
+    rootfs_path: &str,
+    env_erofs_path: &str,
+    vsock_uds_path: &str,
+) -> String {
     let mut machine = serde_json::json!({
         "vcpu_count": plan.vcpu_count,
         "mem_size_mib": plan.mem_size_mib,
@@ -741,19 +882,19 @@ fn build_firecracker_vm_json(
     //   - `/dev/vdb` ("nixstore"): read-only Nix closure EROFS mounted at `/nix/store`
     let cfg = serde_json::json!({
         "boot-source": {
-            "kernel_image_path": basis.kernel.store_path,
+            "kernel_image_path": kernel_image_path,
             "boot_args": plan.boot_args,
         },
         "drives": [
             {
                 "drive_id": "rootfs",
-                "path_on_host": rootfs_erofs_path.to_string_lossy(),
+                "path_on_host": rootfs_path,
                 "is_root_device": true,
                 "is_read_only": true,
             },
             {
                 "drive_id": "nixstore",
-                "path_on_host": env_erofs_path.to_string_lossy(),
+                "path_on_host": env_erofs_path,
                 "is_root_device": false,
                 "is_read_only": true,
             }
@@ -761,7 +902,7 @@ fn build_firecracker_vm_json(
         "machine-config": machine,
         "vsock": {
             "guest_cid": FIRECRACKER_GUEST_CID,
-            "uds_path": vsock_base.to_string_lossy(),
+            "uds_path": vsock_uds_path,
         }
     });
     serde_json::to_string_pretty(&cfg).expect("serialize firecracker vm.json")
