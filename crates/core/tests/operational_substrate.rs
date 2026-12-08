@@ -2459,7 +2459,7 @@ fn operational_schema_declares_the_hot_path_indexes() {
     // so an explicit one would be a second copy of an index SQLite maintains anyway.
     //
     // `idx_attempts_worker_started` is proven USED by the start-deadline guard's own two
-    // statements in `repo.rs`'s `start_overdue_plan_tests`.
+    // statements in `operational::repo::start_overdue_plan_tests`.
     //
     // `idx_attempts_wait_due` is PARTIAL over `wait_deadline_ms IS NOT NULL`: the main
     // claim writes the deadline and the resolution clears it, so the index holds exactly

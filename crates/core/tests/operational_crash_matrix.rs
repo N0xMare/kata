@@ -2255,7 +2255,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::record_attempt_stalled",
+        scope: "operational/repo/transitions.rs::OperationalDb::record_attempt_stalled",
         standing: Standing::NoCell(
             "Record-only attempt_stalled observation plus finalized delivery payload; no lifecycle or attempt-row mutation, the append/sequence/watermark transaction shape already covered by the record-only input cells",
         ),
@@ -2295,11 +2295,11 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     },
     // -- the repository transactions ------------------------------------------
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::submit_execution",
+        scope: "operational/repo/executions.rs::OperationalDb::submit_execution",
         standing: Standing::Cell(Group::SubmitExecution),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::mark_running",
+        scope: "operational/repo/executions.rs::OperationalDb::mark_running",
         standing: Standing::NoCell(
             "SUBMISSION group, second step: one transition plus the `execution_lifecycle` UPDATE \
              it authorizes — the two-write shape `Group::FinishTerminalization` crashes at, \
@@ -2308,7 +2308,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::begin_terminalization_with_cleanup",
+        scope: "operational/repo/executions.rs::OperationalDb::begin_terminalization_with_cleanup",
         standing: Standing::NoCell(
             "EVIDENCE/terminal group, LATCH half: transition plus the `execution_lifecycle` \
              UPDATE and cleanup-obligation INSERT. `Group::FinishTerminalization` cells the \
@@ -2319,7 +2319,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::complete_execution_cleanup",
+        scope: "operational/repo/executions.rs::OperationalDb::complete_execution_cleanup",
         standing: Standing::NoCell(
             "single-statement: one conditional `UPDATE execution_cleanup_obligations` from \
              pending to completed, with no companion write; terminal publication is a separate \
@@ -2327,18 +2327,18 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::defer_execution_cleanup",
+        scope: "operational/repo/executions.rs::OperationalDb::defer_execution_cleanup",
         standing: Standing::NoCell(
             "single-statement: one conditional `UPDATE execution_cleanup_obligations` retaining \
              bounded failure evidence and the next retry instant, with no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::finish_terminalization",
+        scope: "operational/repo/executions.rs::OperationalDb::finish_terminalization",
         standing: Standing::Cell(Group::FinishTerminalization),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::debug_put_raw_program",
+        scope: "operational/repo/executions.rs::OperationalDb::debug_put_raw_program",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))] #[doc(hidden)]` fixture door — it \
              does not exist in a production build, so it is not a boundary the crash proof is \
@@ -2346,14 +2346,14 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::debug_delete_execution",
+        scope: "operational/repo/executions.rs::OperationalDb::debug_delete_execution",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))] #[doc(hidden)]` fixture door; absent \
              from a production build",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::debug_claim_attempts_in_one_txn",
+        scope: "operational/repo/attempts.rs::OperationalDb::debug_claim_attempts_in_one_txn",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))] #[doc(hidden)]` fixture door that \
              batches the claim transaction's own in-transaction writer; absent from a production \
@@ -2361,35 +2361,35 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::install_schedule",
+        scope: "operational/repo/schedules.rs::OperationalDb::install_schedule",
         standing: Standing::Cell(Group::InstallSchedule),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::rebind_schedule",
+        scope: "operational/repo/schedules.rs::OperationalDb::rebind_schedule",
         standing: Standing::NoCell(
             "single-statement: one `UPDATE schedules`, no companion write, so all-or-nothing is \
              the chokepoint's own property",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::remove_schedule",
+        scope: "operational/repo/schedules.rs::OperationalDb::remove_schedule",
         standing: Standing::NoCell(
             "single-statement: one `DELETE FROM schedules`, no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::skip_schedule_to",
+        scope: "operational/repo/schedules.rs::OperationalDb::skip_schedule_to",
         standing: Standing::NoCell(
             "single-statement: a guard read, then one monotone cursor UPDATE \
              (`advance_cursor_monotonically`), no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::fire_schedule",
+        scope: "operational/repo/schedules.rs::OperationalDb::fire_schedule",
         standing: Standing::Cell(Group::FireSchedule),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::refuse_schedule_fire",
+        scope: "operational/repo/schedules.rs::OperationalDb::refuse_schedule_fire",
         standing: Standing::NoCell(
             "the shape the `fire_schedule` cell crashes at, minus its submit: the same \
              `claim_due_firing` firing-row INSERT and monotone cursor UPDATE (a refusal in place \
@@ -2397,14 +2397,14 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::debug_force_schedule_cursor_ms",
+        scope: "operational/repo/schedules.rs::OperationalDb::debug_force_schedule_cursor_ms",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))]` fixture door; absent from a \
              production build",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::debug_forge_schedule_pin",
+        scope: "operational/repo/schedules.rs::OperationalDb::debug_forge_schedule_pin",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))]` fixture door; absent from a \
              production build",
@@ -2413,18 +2413,18 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     WriterTxn {
         // `claim_attempt` and `claim_attempt_parked_for_approval` are both
         // `claim_attempt_parking`, the one transaction, with and without a park reason.
-        scope: "operational/repo.rs::OperationalDb::claim_attempt_parking",
+        scope: "operational/repo/attempts.rs::OperationalDb::claim_attempt_parking",
         standing: Standing::Cell(Group::ClaimAttempt),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::advance_attempt_generation",
+        scope: "operational/repo/attempts.rs::OperationalDb::advance_attempt_generation",
         standing: Standing::NoCell(
             "`#[cfg(any(test, feature = \"test-support\"))]` fixture door; absent from a \
              production build",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::record_main_side_transition_inner",
+        scope: "operational/repo/transitions.rs::OperationalDb::record_main_side_transition_inner",
         standing: Standing::NoCell(
             "ATTEMPT group: transition plus one `UPDATE attempts`, the same companion-write shape \
              `Group::DispatchClaimedAttempt` crashes at; the `_if_live` door adds only a READ of \
@@ -2432,33 +2432,33 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::admit_undispatched_stage_with",
+        scope: "operational/repo/undispatched.rs::OperationalDb::admit_undispatched_stage_with",
         standing: Standing::NoCell(
             "single-statement: an idempotency probe, then one `record_transition` with \
              `TransitionEffect::RecordOnly` and no row write at all",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::record_undispatched_stage_transition",
+        scope: "operational/repo/undispatched.rs::OperationalDb::record_undispatched_stage_transition",
         standing: Standing::NoCell(
             "single-statement: one `record_transition`, `RecordOnly`, no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::record_attempt_append",
+        scope: "operational/repo/transitions.rs::OperationalDb::record_attempt_append",
         standing: Standing::NoCell(
             "single-statement: one `record_transition`, `RecordOnly`, no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::record_attempt_safe_point",
+        scope: "operational/repo/transitions.rs::OperationalDb::record_attempt_safe_point",
         standing: Standing::NoCell(
             "single-statement: one clamped `UPDATE attempts SET last_checkpoint = MAX(..)` plus a \
              read-back of what the clamp settled on; no companion write",
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::dispatch_claimed_attempt_inner",
+        scope: "operational/repo/dispatch.rs::OperationalDb::dispatch_claimed_attempt_inner",
         standing: Standing::Cell(Group::DispatchClaimedAttempt),
     },
     WriterTxn {
@@ -2470,7 +2470,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         standing: Standing::Cell(Group::RecordStageMetadata),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::dispatch_attempt",
+        scope: "operational/repo/attempts.rs::OperationalDb::dispatch_attempt",
         standing: Standing::Cell(Group::DispatchAttempt),
     },
     // A `#[cfg(any(test, feature = "test-support"))]` fixture door, not a
@@ -2478,7 +2478,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     // `accept_incoming_event_in_tx`, which production reaches only inside
     // `accept_worker_completion_with`'s transaction (row above).
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::accept_incoming_event",
+        scope: "operational/repo/events.rs::OperationalDb::accept_incoming_event",
         standing: Standing::Cell(Group::AcceptIncomingEvent),
     },
     WriterTxn {
@@ -2486,7 +2486,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         standing: Standing::Cell(Group::DecideCapsuleApproval),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::dynamic_child",
+        scope: "operational/repo/executions.rs::OperationalDb::dynamic_child",
         standing: Standing::Cell(Group::DynamicChild),
     },
     WriterTxn {
@@ -2581,7 +2581,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
     },
     // -- the durable stage-boundary pause/resume writers ----------------------
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::pause_execution",
+        scope: "operational/repo/executions.rs::OperationalDb::pause_execution",
         standing: Standing::NoCell(
             "Single-statement INSERT OR IGNORE into `execution_pauses` after reading \
              `execution_lifecycle` — no companion write a crash can split; SQLite \
@@ -2589,7 +2589,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/repo.rs::OperationalDb::resume_execution",
+        scope: "operational/repo/executions.rs::OperationalDb::resume_execution",
         standing: Standing::NoCell(
             "Single-statement DELETE from `execution_pauses` after reading \
              `execution_lifecycle` — no companion write a crash can split; SQLite \
