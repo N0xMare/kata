@@ -7,6 +7,20 @@
 #
 # Override `api_url` and `config` via env vars for non-default
 # deployments — e.g. `KATA_API_URL=http://127.0.0.1:18402 just api-health`.
+#
+# ONE FILE, ON PURPOSE: no `import`/`mod`. Just's own JSON dump would resolve an
+# import, but several checks also read THIS file's raw text, and each would then
+# silently stop seeing the recipes moved out of it — a refusal narrower than its
+# claim: `justfile_text` (bin/kata-eval/tests/common/justfile.rs) fills `source`
+# from this path alone, and `the_justfile_runs_cargo_test_only_for_doctests` and
+# `the_repository_defines_no_cargo_alias` (gate_exclusion) scan that `source`;
+# scripts/test-smoke-ownership.py slices `footprint-check` and `product-cli-smoke`
+# out of it; docs/dev/verification.md routes the path `justfile` and nothing else.
+# A split owes all four first: `source` read as this file plus every import, each
+# raw scan pointed at it, the routing row widened, and a counterfactual showing a
+# refused form in an imported file is still refused. The seams then are the
+# sections outside the L0/L1 graph — the L2 nightly, the gold loop, the factory
+# evidence packets, the observability runbook.
 
 # Load operator-local `.env` (if present) before any recipe runs, so
 # secrets and runtime overrides land in the environment of every
