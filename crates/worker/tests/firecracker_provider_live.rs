@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../agent-nanocode/tests/fixtures/mock_provider.rs"]
+#[allow(dead_code)]
+mod mock_provider;
+
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -956,4 +960,397 @@ fn firecracker_tampered_env_erofs_is_refused_fail_closed_live() {
         msg.contains("artifact_digest_mismatch") || msg.contains("env_erofs"),
         "unexpected refusal message: {msg}"
     );
+}
+
+#[test]
+#[ignore = "live KVM Firecracker microVM proof"]
+fn firecracker_s4_in_capsule_harness_and_code_mode_live() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    use async_trait::async_trait;
+    use kata_agent::adapter::session::CancelToken;
+    use kata_agent::adapter::{
+        AgentAdapter, AttemptScope, InteractiveProcess, SessionSeed, Signal, TurnOutcome,
+    };
+    use kata_login_store::WorkerAuth;
+    use kata_types::agent::{AdapterKind, HarnessCredential, Prompt};
+    use kata_types::error::{KataError, KataResult};
+    use kata_types::execution_contract::{
+        ArtifactId, CapsuleBudgets, CapsuleId, GuestAccess, GuestMapping, GuestPath,
+    };
+    use kata_types::primitives::ContentHash;
+    use kata_types::redaction::LiftedSecrets;
+    use kata_worker::harness_adapter::CapsuleHarnessAdapter;
+    use kata_worker::harness_relay::TestEndpoint;
+    use mock_provider::{MockProvider, code_reply, exec_command_reply, message_reply, usage};
+    use serde_json::json;
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+    use tokio::net::unix::pipe;
+
+    struct VsockFifoProcess {
+        handle: Arc<tokio::sync::Mutex<Option<FirecrackerProviderHandle>>>,
+        assignment_id: String,
+        vmm_pid: u32,
+        stdin: Option<pipe::Sender>,
+        stdout: Option<pipe::Receiver>,
+        stderr: Option<pipe::Receiver>,
+        exit: Option<ExitStatus>,
+    }
+
+    #[async_trait]
+    impl InteractiveProcess for VsockFifoProcess {
+        fn take_stdin(&mut self) -> Option<Box<dyn AsyncWrite + Send + Unpin>> {
+            self.stdin
+                .take()
+                .map(|s| Box::new(s) as Box<dyn AsyncWrite + Send + Unpin>)
+        }
+
+        fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+            self.stdout
+                .take()
+                .map(|r| Box::new(r) as Box<dyn AsyncRead + Send + Unpin>)
+        }
+
+        fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+            self.stderr
+                .take()
+                .map(|r| Box::new(r) as Box<dyn AsyncRead + Send + Unpin>)
+        }
+
+        async fn signal(&mut self, signal: Signal) -> KataResult<()> {
+            let sig = match signal {
+                Signal::Interrupt => rustix::process::Signal::INT,
+                Signal::Terminate => rustix::process::Signal::TERM,
+                Signal::Kill => rustix::process::Signal::KILL,
+            };
+            if let Some(pid) = rustix::process::Pid::from_raw(self.vmm_pid.cast_signed()) {
+                let _ = rustix::process::kill_process(pid, sig);
+            }
+            Ok(())
+        }
+
+        async fn wait(&mut self) -> KataResult<ExitStatus> {
+            if let Some(status) = self.exit {
+                return Ok(status);
+            }
+            let maybe_handle = self.handle.lock().await.take();
+            let Some(handle) = maybe_handle else {
+                let status = ExitStatus::from_raw(0);
+                self.exit = Some(status);
+                return Ok(status);
+            };
+            let assign_id = self.assignment_id.clone();
+            let vmm_pid = self.vmm_pid;
+            let outcome =
+                tokio::task::spawn_blocking(move || handle.wait_completed(&assign_id, vmm_pid))
+                    .await
+                    .map_err(|e| KataError::Internal(format!("join firecracker wait: {e}")))??;
+            assert_eq!(
+                outcome.exit_code,
+                Some(0),
+                "Firecracker microVM must exit cleanly with code 0: {outcome:?}"
+            );
+            let raw = if let Some(sig) = outcome.signal {
+                sig & 0x7f
+            } else {
+                (outcome.exit_code.unwrap_or(1) & 0xff) << 8
+            };
+            let status = ExitStatus::from_raw(raw);
+            self.exit = Some(status);
+            Ok(status)
+        }
+    }
+
+    assert!(Path::new(BUSYBOX_CLOSURE).is_dir());
+    let init_bin = static_musl_bin("kata-vm-init");
+    let toolhost_bin = static_musl_bin("kata-toolhost");
+    let harness_bin = static_musl_bin("kata-harness");
+    let basis = certify_firecracker(&init_bin, None).expect("certify_firecracker");
+    let pin = FirecrackerPin::embedded();
+
+    let dir = tempfile::tempdir().unwrap();
+    let work_dir = dir.path().join("work");
+    let spool_dir = dir.path().join("spool");
+    let fifo_dir = dir.path().join("fifos");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&spool_dir).unwrap();
+    fs::create_dir_all(&fifo_dir).unwrap();
+
+    let stdin_fifo = fifo_dir.join("stdin.fifo");
+    let stdout_fifo = fifo_dir.join("stdout.fifo");
+    let stderr_fifo = fifo_dir.join("stderr.fifo");
+    mkfifo(&stdin_fifo);
+    mkfifo(&stdout_fifo);
+    mkfifo(&stderr_fifo);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime for firecracker S4 proof");
+
+    rt.block_on(async {
+        let stdin = pipe::OpenOptions::new()
+            .read_write(true)
+            .open_sender(&stdin_fifo)
+            .expect("open stdin fifo sender");
+        let stdout = pipe::OpenOptions::new()
+            .open_receiver(&stdout_fifo)
+            .expect("open stdout fifo receiver");
+        let mut stderr_rx = pipe::OpenOptions::new()
+            .open_receiver(&stderr_fifo)
+            .expect("open stderr fifo receiver");
+        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_sink = Arc::clone(&stderr_buf);
+        let stderr_task = tokio::spawn(async move {
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = stderr_rx.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                stderr_sink.lock().unwrap().extend_from_slice(&tmp[..n]);
+            }
+        });
+
+        let plan = FirecrackerVmPlan {
+            vm_id: "fc-s4-harness-live".into(),
+            vcpu_count: 1,
+            mem_size_mib: 512,
+            work_tmpfs_mib: 64,
+            environment_id: "busybox-s4-harness-live".into(),
+            closure_store_paths: vec![BUSYBOX_CLOSURE.to_owned()],
+            env_erofs_path: None,
+            env_erofs_sha256: None,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
+            path_prepend: vec![format!("{BUSYBOX_CLOSURE}/bin")],
+            guest_init_path: init_bin.to_string_lossy().into_owned(),
+            toolhost_path: Some(toolhost_bin.to_string_lossy().into_owned()),
+            harness_path: Some(harness_bin.to_string_lossy().into_owned()),
+            env_cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+            work_dir: work_dir.to_string_lossy().into_owned(),
+            out_dir: None,
+            work_max_bytes: 16 * 1024 * 1024,
+            work_max_entries: 1024,
+            state_root: dir.path().join("state").to_string_lossy().into_owned(),
+            cgroup_parent: None,
+            boot_args: pin.kernel().boot_args().to_owned(),
+            egress_allow: Vec::new(),
+            measured_basis: basis.clone(),
+            snapshot: None,
+            mode: VmStageMode::AgentToolhost {
+                env: Vec::new(),
+                cwd: "/work".into(),
+                stdin_fifo: stdin_fifo.to_string_lossy().into_owned(),
+                stdout_fifo: stdout_fifo.to_string_lossy().into_owned(),
+                stderr_fifo: stderr_fifo.to_string_lossy().into_owned(),
+            },
+        };
+
+        let mut handle = FirecrackerProviderHandle::spawn(&provider_bin(), basis).unwrap();
+        let vmm_pid = handle
+            .assign_and_wait_accepted(
+                "assign-fc-s4-1",
+                plan,
+                VmCaptureSpec {
+                    spool_dir: spool_dir.to_string_lossy().into_owned(),
+                    limit_bytes: 65536,
+                },
+                None,
+            )
+            .expect("assign Firecracker S4 microVM");
+
+        let probe_script = r#"set -u
+nics="$(ls /sys/class/net | tr '\n' ',' | sed 's/,$//')"
+hw_nics=0
+for d in /sys/class/net/*/device; do
+    if [ -e "$d" ]; then
+        hw_nics=$((hw_nics + 1))
+    fi
+done
+hpid=""
+for p in /proc/[0-9]*; do
+    if [ -r "$p/comm" ] && [ "$(cat "$p/comm" 2>/dev/null)" = "kata-harness" ]; then
+        hpid="${p#/proc/}"
+        break
+    fi
+done
+if [ -z "$hpid" ]; then
+    echo "HARNESS_PID=MISSING" > /work/fc-s4-probe.txt
+    exit 1
+fi
+mem_err="$(dd if="/proc/$hpid/mem" bs=1 count=1 2>&1 >/dev/null || true)"
+case "$mem_err" in
+    *"Permission denied"*|*"Operation not permitted"*) mem_res="EACCES" ;;
+    *) mem_res="UNEXPECTED:$mem_err" ;;
+esac
+h_cap="$(awk '/^CapEff:/ { print $2 }' "/proc/$hpid/status")"
+s_cap="$(awk '/^CapEff:/ { print $2 }' /proc/self/status)"
+kernel="$(uname -r)"
+printf 'FC_S4_KVM_PROOF_OK\n' > /work/fc-s4-proof.txt
+cat > /work/fc-s4-probe.txt <<EOF
+NICS=$nics
+HW_NICS=$hw_nics
+HARNESS_PID=$hpid
+MEM_OPEN=$mem_res
+HARNESS_CAP_EFF=$h_cap
+SELF_CAP_EFF=$s_cap
+KERNEL=$kernel
+EOF
+cat /work/fc-s4-probe.txt
+"#;
+
+        let mock = MockProvider::start(vec![
+            exec_command_reply(
+                "fc1",
+                &json!({ "cmd": probe_script, "yield_time_ms": 15_000 }),
+                usage(10, 0, 10),
+            ),
+            code_reply(
+                "fc2",
+                "const sum = Array.from({ length: 50 }, (_, i) => i + 1).reduce((a, b) => a + b, 0);\n\
+                 text('FC_CM_SUM=' + sum);",
+                usage(10, 0, 10),
+            ),
+            message_reply("fc3", "fc_s4_complete", usage(5, 0, 5)),
+        ])
+        .await;
+
+        let scope = AttemptScope::new(
+            ulid::Ulid::new(),
+            SessionSeed::new(ContentHash::new([0x5a; 32])),
+            vec![GuestMapping {
+                artifact: ArtifactId(ContentHash::new([1; 32])),
+                guest_path: GuestPath::new("/work".to_owned()).unwrap(),
+                access: GuestAccess::ReadWrite,
+            }],
+            CapsuleBudgets {
+                wall_time_ms: 90_000,
+                output_bytes: 1 << 20,
+                memory_bytes: 512 << 20,
+                process_count: 64,
+                result_bytes: 4 << 20,
+                result_entries: 128,
+                work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+            },
+            CapsuleId(ContentHash::new([0x77; 32])),
+            LiftedSecrets::none(),
+        );
+
+        let proc = Box::new(VsockFifoProcess {
+            handle: Arc::new(tokio::sync::Mutex::new(Some(handle))),
+            assignment_id: "assign-fc-s4-1".to_owned(),
+            vmm_pid,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: None,
+            exit: None,
+        });
+
+        let mut session = CapsuleHarnessAdapter::openai()
+            .with_endpoint(TestEndpoint {
+                url: mock.url.clone(),
+                websocket_url: None,
+            })
+            .open(scope, proc)
+            .expect("open CapsuleHarnessAdapter over Firecracker vsock FIFOs");
+
+        let prompt = Prompt {
+            text: "probe Firecracker guest hardening and run Code Mode".to_owned(),
+            provider: None,
+            model_hint: Some("gpt-6-luna".into()),
+            effort_hint: None,
+            output_schema: None,
+            credential: Some(HarnessCredential::new(WorkerAuth::api_key(
+                AdapterKind::NanocodeOpenai,
+                "sk-fc-s4-mock".to_owned(),
+            ))),
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            session.prompt(&prompt, &CancelToken::new()),
+        )
+        .await
+        .expect("Firecracker S4 turn finished within 60s");
+        let stderr_text = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+        let TurnOutcome::Completed { response, .. } = &outcome else {
+            panic!("expected Completed inside Firecracker microVM, got {outcome:?}\nstderr:\n{stderr_text}");
+        };
+        assert_eq!(response, "fc_s4_complete");
+
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "expected 3 model calls (shell probe, Code Mode JS, final)"
+        );
+        let req3 = requests[2].to_string();
+        assert!(
+            req3.contains("FC_CM_SUM=1275"),
+            "Code Mode JS inside KVM guest must return FC_CM_SUM=1275: {req3}"
+        );
+
+        let close_report = session.close().await;
+        assert!(
+            close_report.teardown().is_confirmed(),
+            "Firecracker VMM must exit cleanly on Shutdown: {close_report:?}"
+        );
+        let _ = stderr_task.await;
+
+        // Independently verify synced /work files on host disk after clean VMM exit.
+        assert_eq!(
+            fs::read_to_string(work_dir.join("fc-s4-proof.txt")).expect("read fc-s4-proof.txt"),
+            "FC_S4_KVM_PROOF_OK\n"
+        );
+        let probe =
+            fs::read_to_string(work_dir.join("fc-s4-probe.txt")).expect("read fc-s4-probe.txt");
+        let mut fields = std::collections::BTreeMap::new();
+        for line in probe.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                fields.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        let nics_raw = fields.get("NICS").map_or("", String::as_str);
+        let nic_list: Vec<&str> = nics_raw.split(',').filter(|s| !s.is_empty()).collect();
+        assert!(
+            nic_list.contains(&"lo")
+                && nic_list.iter().all(|iface| *iface == "lo" || *iface == "sit0"),
+            "Firecracker microVM must have ZERO eth0/virtio NIC (only lo/sit0):\n{probe}"
+        );
+        assert_eq!(
+            fields.get("HW_NICS").map(String::as_str),
+            Some("0"),
+            "Firecracker microVM must have ZERO hardware/virtio /sys/class/net/*/device NICs:\n{probe}"
+        );
+        assert_eq!(
+            fields.get("MEM_OPEN").map(String::as_str),
+            Some("EACCES"),
+            "/proc/<harness_pid>/mem must fail EACCES inside KVM guest:\n{probe}"
+        );
+        assert_eq!(
+            fields.get("HARNESS_CAP_EFF").map(String::as_str),
+            Some("0000000000000000"),
+            "kata-harness CapEff must be 0 inside KVM guest:\n{probe}"
+        );
+        assert_eq!(
+            fields.get("SELF_CAP_EFF").map(String::as_str),
+            Some("0000000000000000"),
+            "tool shell CapEff must be 0 inside KVM guest:\n{probe}"
+        );
+        assert!(
+            fields
+                .get("KERNEL")
+                .is_some_and(|k| k.contains("6.18.53")),
+            "expected pinned Firecracker guest kernel 6.18.53:\n{probe}"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{vmm_pid}")).exists(),
+            "Firecracker VMM pid {vmm_pid} must be reaped after clean exit"
+        );
+    });
 }

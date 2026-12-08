@@ -2367,3 +2367,151 @@ async fn relay_caps_concurrent_pending_http_streams_and_strips_content_length_on
     );
     assert!(session.close().await.teardown().is_confirmed());
 }
+
+// ---------------------------------------------------------------------------
+// 15. Session ID must be deterministic UUIDv7 (required by nanocode codex)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capsule_harness_session_id_is_deterministic_uuid_v7() {
+    let (process, _) = mock_harness::start(|mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { session_id, .. }) =
+            peer.handshake_and_recv_run_turn().await
+        else {
+            return;
+        };
+        let bytes = session_id.as_bytes();
+        assert_eq!(bytes.len(), 36, "UUID string length: {session_id}");
+        assert_eq!(
+            bytes[14] as char, '7',
+            "nanocode codex requires UUIDv7 (version nibble '7' at index 14), got {session_id}"
+        );
+        assert!(
+            matches!(bytes[19] as char, '8' | '9' | 'a' | 'b'),
+            "RFC 4122 variant nibble expected at index 19, got {session_id}"
+        );
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Completed {
+                    response: session_id,
+                    usage: None,
+                    model: Some("gpt-6-luna".into()),
+                    response_exceeded: false,
+                    stop_reason: Some("completed".into()),
+                },
+                acknowledged_cancel: false,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+
+    let mut session = CapsuleHarnessAdapter::openai()
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    let reported = session.session_id().as_str().to_owned();
+    assert_eq!(
+        reported.as_bytes()[14] as char,
+        '7',
+        "session_id() must be UUIDv7, got {reported}"
+    );
+    let outcome = session
+        .prompt(
+            &make_prompt(
+                "gpt-6-luna",
+                WorkerAuth::api_key(AdapterKind::NanocodeOpenai, "sk-test-v7".to_owned()),
+            ),
+            &CancelToken::new(),
+        )
+        .await;
+    let TurnOutcome::Completed { response, .. } = outcome else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert_eq!(response, reported);
+    assert!(session.close().await.teardown().is_confirmed());
+}
+
+// ---------------------------------------------------------------------------
+// 16. Unconfirmed cancel grace expiry drops toolhost stdin before prompt returns
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_cancel_drops_toolhost_stdin_before_close() {
+    let server = MiniHttpServer::start(vec![ScriptedHttpResponse::status_json(
+        200,
+        r#"{"id":"resp_1","status":"completed"}"#,
+    )])
+    .await;
+    let stdin_eof = Arc::new(tokio::sync::Notify::new());
+    let stdin_eof_peer = Arc::clone(&stdin_eof);
+
+    // Peer completes handshake, issues one model request, then stops answering
+    // (simulating a SIGSTOPped toolhost) and waits to observe stdin EOF.
+    let (process, _) = mock_harness::start(move |mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        let _ = peer
+            .http_request(
+                1,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                vec![("content-type".into(), "application/json".into())],
+                br#"{"model":"gpt-6-luna"}"#,
+            )
+            .await;
+        // Consume frames until the worker drops stdin (EOF) — never answer Cancel.
+        while peer.recv_harness().await.is_some() {}
+        stdin_eof_peer.notify_one();
+    });
+
+    let mut session = CapsuleHarnessAdapter::openai()
+        .with_endpoint(TestEndpoint {
+            url: server.url.clone(),
+            websocket_url: None,
+        })
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let trigger = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_trigger.cancel();
+    };
+    let prompt = make_prompt(
+        "gpt-6-luna",
+        WorkerAuth::api_key(AdapterKind::NanocodeOpenai, "sk-test-stop".to_owned()),
+    );
+    let (outcome, ()) = tokio::join!(session.prompt(&prompt, &cancel), trigger);
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Ambiguous {
+                issued: MayHaveIssued::ModelTokens,
+                ..
+            }
+        ),
+        "expected Ambiguous after cancel grace expiry post-issuance, got {outcome:?}"
+    );
+    let turn_end: Vec<String> = session
+        .take_evidence()
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvidenceEvent::TurnEnd { step, outcome } => Some(format!("{step}:{outcome}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_end, ["kill_all:unconfirmed"]);
+
+    // Stdin MUST ALREADY be dropped before `close()` is called so a resumed
+    // toolhost observes EOF and sweeps its own capsule immediately.
+    tokio::time::timeout(Duration::from_secs(1), stdin_eof.notified())
+        .await
+        .expect("toolhost stdin must be dropped before close() after unconfirmed cancel");
+
+    assert!(session.close().await.teardown().is_confirmed());
+}

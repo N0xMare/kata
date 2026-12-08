@@ -400,8 +400,8 @@ const ADAPTER_SOURCES: &[(&str, &str)] = &[
 /// The embedded nanocode harness's adapter, in `kata-agent-nanocode`: read as
 /// SOURCE by path at run time, never built — kata-agent's tests do not compile
 /// nanocode — and held to the same bans, because the ban is on the adapter
-/// wherever it lives. Every file under that crate's `src/` is scanned except
-/// [`NANOCODE_HOST_SIDE`], which the pin below names.
+/// wherever it lives. Every `.rs` file under that crate's `src/` is scanned —
+/// host-side login storage lives in `kata-login-store`, outside this crate.
 const NANOCODE_SOURCES: &[&str] = &[
     "lib.rs",
     "harness_runner.rs",
@@ -414,12 +414,6 @@ const NANOCODE_SOURCES: &[&str] = &[
     "adapter/platform.rs",
     "adapter/wire.rs",
 ];
-
-/// The one host-side module the nanocode crate may carry, outside the scan by
-/// name: `credential.rs` loads kata's own login file into nanocode's auth on
-/// the HOST, before any capsule exists. It does not exist yet; the pin below
-/// fails the moment any OTHER file appears unscanned.
-const NANOCODE_HOST_SIDE: &str = "credential.rs";
 
 /// The file of the nanocode adapter that names `std::path::Path`: nanocode's
 /// host traits are `Path`-typed, so the seam cannot avoid the type. It is held
@@ -668,13 +662,13 @@ fn the_ban_scanner_refuses_each_stated_form_and_nothing_wider() {
     assert!(wrong.is_empty(), "the scanner:\n{}", wrong.join("\n"));
 }
 
-/// **The nanocode scan covers every file but the one host-side module.** Every
-/// `.rs` file under `kata-agent-nanocode/src/` is either in
-/// [`NANOCODE_SOURCES`] or is [`NANOCODE_HOST_SIDE`], read off the filesystem:
-/// a new adapter file that is not added to the scan fails here instead of
-/// escaping it, and so does a second host-side module.
+/// **The nanocode scan covers every file under `src/`.** Every `.rs` file under
+/// `kata-agent-nanocode/src/` must appear in [`NANOCODE_SOURCES`], read off the
+/// filesystem: a new module that is not added to the scan fails here instead of
+/// escaping it, and zero host-side modules are exempted (`kata-login-store`
+/// holds host-side credential code).
 #[test]
-fn every_nanocode_source_but_the_host_side_one_is_scanned() {
+fn every_nanocode_source_is_scanned() {
     fn walk(dir: &std::path::Path, root: &std::path::Path, into: &mut Vec<String>) {
         let entries = std::fs::read_dir(dir)
             .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()));
@@ -694,12 +688,12 @@ fn every_nanocode_source_but_the_host_side_one_is_scanned() {
     found.sort();
     let unscanned: Vec<&String> = found
         .iter()
-        .filter(|file| !NANOCODE_SOURCES.contains(&file.as_str()) && *file != NANOCODE_HOST_SIDE)
+        .filter(|file| !NANOCODE_SOURCES.contains(&file.as_str()))
         .collect();
     assert!(
         unscanned.is_empty(),
-        "agent-nanocode/src files outside the adapter scan: {unscanned:?}; only \
-         `{NANOCODE_HOST_SIDE}` may be"
+        "agent-nanocode/src files outside the adapter scan: {unscanned:?}; every file in \
+         kata-agent-nanocode/src must be scanned"
     );
     for listed in NANOCODE_SOURCES {
         assert!(

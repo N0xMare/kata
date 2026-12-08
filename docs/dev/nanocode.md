@@ -916,7 +916,7 @@ The recipe does not finish the bump. After it:
     (`REFRESH_EARLY_MILLIS` in nanocode's
     `crates/backends/codex/client/src/auth/subscription.rs`, `REFRESH_EARLY_SECONDS`
     in `auth/chatgpt.rs`). kata keeps no copy of it
-    (`kata_agent_nanocode::credential::load_chatgpt`), but the operator guide's
+    (`kata_login_store`), but the operator guide's
     `kata_login` paragraph states it; a bump that moves it re-words that sentence.
   - the ChatGPT browser login's callback ports, `localhost:1455` then `1457` at
     `8ec3b215` (unchanged since `2ac77424`) (`CALLBACK_PORTS` in `auth/chatgpt.rs`), and its five-minute wait for
@@ -938,14 +938,15 @@ The recipe does not finish the bump. After it:
   re-measured, never weakened.
 - Re-check, at the new rev, the private `ChatGptSubscription` state fields kata
   reads out of nanocode's store, `credential.{refresh_token, account_id,
-  expires_at}`: `kata_agent_nanocode::credential::login_state` reads all three for
+  expires_at}`: `kata_login_store::login_state` reads all three for
   the offline status `kata login status` and `kata doctor` report, and
   `FileStore::stored_refresh_token`, the refresh's supersede check, reads
   `credential.refresh_token`. A rename fails closed: the status reads signed out,
   and the supersede check never matches the presented token, so every refresh is
   answered `kata_refresh_superseded` and none reaches the issuer (a token past its
   expiry then refuses the turn). `the_offline_status_reads_the_state_nanocode_wrote`
-  (`crates/agent-nanocode/src/credential.rs`) reds on a rename; run it at the new
+  (`kata_login_store::tests::chatgpt_envelope_round_trips_stringified_and_object_state`
+  in `crates/login-store/src/tests.rs`) reds on a rename; run it at the new
   rev.
 - Re-read how nanocode encodes a Messages body before its HTTP layer: at `8ec3b215`
   its transport gzips a body of 4 KiB or more bound for `api.anthropic.com` at level

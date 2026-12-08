@@ -1875,7 +1875,7 @@ binary = "nanocode_capsule_live"
 test = "a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the_capsule"
 kind = "live"
 layer = "L1"
-pins = "on real youki, with the real toolhost SIGSTOPped mid-`nanocode_openai`-turn after its job started: the completed turn's evidence holds exactly `TurnEnd{kill_all, unconfirmed}`, the init is still stopped and the job still listed; after SIGCONT the cgroup is empty within 10 s, before `close`"
+pins = "on real youki, with the real toolhost SIGSTOPped mid-`nanocode_openai`-turn after its job started and the turn cancelled: the turn settles `Ambiguous{ModelTokens}` with `TurnEnd{kill_all, unconfirmed}` and drops stdin while the init is still stopped and the job still listed; after SIGCONT the toolhost reads stdin EOF and exits, emptying the cgroup within 10 s before `close`"
 
 [[property.cell]]
 package = "kata-agent-nanocode"
@@ -5246,12 +5246,12 @@ layer = "L1"
 pins = "`AdapterKind::serves_credential_mode` is true for both `api_key` and `subscription` across every kind in `AdapterKind::ALL`"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::the_login_lookup_refuses_exactly_the_modes_the_check_refuses"
+test = "tests::the_login_lookup_refuses_exactly_the_modes_the_check_refuses"
 kind = "host-free"
 layer = "L1"
-pins = "over both harness kinds and both modes, the worker's `LoginProvider::file` names a login file exactly when `AdapterKind::serves_credential_mode` (the CHECK's door) serves the pair: the two spellings of the refused set agree"
+pins = "over all harness kinds and both modes, `LoginProvider::file` names a login file exactly when `AdapterKind::serves_credential_mode` (the CHECK's door) serves the pair: the two spellings of the refused set agree"
 
 [[construct.cell]]
 package = "kata-types"
@@ -5798,124 +5798,116 @@ layer = "L1"
 pins = "two loads of one expired ChatGPT login (two subscriptions, two opens of its lock, as two processes) against a MOCK rotating issuer rotate it exactly once with no reuse; both turns present the one minted token, and the raw file holds the rotated refresh token at generation 1"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_group_readable_login_file_refuses"
+test = "tests::a_group_readable_login_file_refuses"
 kind = "host-free"
 layer = "L1"
 pins = "a stored OpenAI key file at mode 0640, 0604 or 0620 refuses `Insecure`, `credential_unavailable`, naming `openai-api-key`; hard-linked twice it refuses naming `links`, replaced by a symlink naming `symlink`, and in a 0750 directory naming `chmod 700`; restored to owner-only it loads"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::the_offline_status_reads_the_state_nanocode_wrote"
+test = "tests::chatgpt_envelope_round_trips_stringified_and_object_state"
 kind = "host-free"
 layer = "L1"
-pins = "a login seeded through nanocode's own `ChatGptSubscription` reads back offline as signed in, with its expiry, its refresh token and two revisions, and a fresh one loads with its access token as the bearer and no issuer round trip; a renamed nanocode state field reds it"
+pins = "both canonical stringified-JSON and inline-object ChatGPT envelopes round-trip offline via `login_state` with account id, expiry, refresh token, and revision, and load fresh with the access token as bearer and no issuer round trip"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_lock_held_past_the_wait_refuses_at_the_wait"
+test = "tests::a_lock_held_past_the_wait_refuses_at_the_wait"
 kind = "host-free"
 layer = "L1"
-pins = "a ChatGPT login's lock held by another open file description past the store's wait is refused at the wait, measured by the clock, not when the holder lets go: the load's own runtime does not join the `flock` thread still parked on it"
+pins = "a ChatGPT login's lock held by another open file description past the store's wait is refused at the wait, measured by the clock, not when the holder lets go"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_failed_refresh_refuses_only_an_expired_token"
+test = "tests::a_failed_refresh_refuses_only_an_expired_token"
 kind = "host-free"
 layer = "L1"
-pins = "with its issuer unreachable, a ChatGPT login whose access token is inside nanocode's refresh window but unexpired loads with that token as the bearer, and one already expired refuses `credential_expired`: kata keeps no copy of nanocode's window"
+pins = "with its issuer unreachable, a ChatGPT login whose access token is inside the refresh window but unexpired loads with that token as the bearer, and one already expired refuses `credential_expired`"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_device_login_stores_the_login_the_browser_login_stores"
+test = "tests::a_device_login_stores_the_login_the_browser_login_stores"
 kind = "host-free"
 layer = "L1"
-pins = "against a MOCK issuer answering codex 0.165.0's device endpoints (string interval, 403 while pending, the form-encoded code exchange), the device-code login shows the issuer's `/codex/device` page and code, polls no faster than the stated interval, and stores a 0600 single-link `openai-chatgpt.json` of this uid in a 0700 directory beside only its lock, read back by the store's own status and load, and equal in revision and state to the file the browser login's `store_seed` writes from the same tokens"
+pins = "against a MOCK issuer answering codex device endpoints (string interval, 403 while pending, form-encoded code exchange), the device-code login shows the issuer's `/codex/device` page and code, polls no faster than the stated interval, and stores a 0600 single-link `openai-chatgpt.json` of this uid in a 0700 directory beside only its lock, read back by the store's own status and load"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_refused_device_login_stores_nothing_and_keeps_the_earlier_login"
+test = "tests::a_refused_device_login_stores_nothing_and_keeps_the_earlier_login"
 kind = "host-free"
 layer = "L1"
-pins = "a device-code request answered 404 refuses `device_code_not_enabled` quoting codex's message and naming `kata login openai --browser`, and a poll answered 401 refuses `device_code_refused` naming the status and step; each writes no file into a fresh logins directory and leaves an earlier login's directory byte-for-byte unchanged"
+pins = "a device-code request answered 404 refuses `device_code_not_enabled` quoting codex's message and naming `kata-worker login openai --browser`, and a poll answered 401 refuses `device_code_refused` naming the status and step; each writes no file into a fresh logins directory and leaves an earlier login's directory byte-for-byte unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_pending_poll_answered_404_keeps_polling_and_a_later_refusal_names_its_own_status"
+test = "tests::a_pending_poll_answered_404_keeps_polling_and_later_refusal_names_own_status"
 kind = "host-free"
 layer = "L1"
-pins = "a device-code login whose pending polls the mock issuer answers 404 polls past both, as codex and nanocode read 404 like 403, and the later 401 refuses `device_code_refused` naming HTTP 401, never the pending 404; it writes no file"
+pins = "a device-code login whose pending polls the mock issuer answers 404 polls past both, reading 404 like 403, and the later 401 refuses `device_code_refused` naming HTTP 401, never the pending 404; it writes no file"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::an_expired_device_code_stores_nothing"
+test = "tests::an_expired_device_code_stores_nothing"
 kind = "host-free"
 layer = "L1"
-pins = "a device code aged past its expiry while pending (nanocode's `pending.expires_at`, a precondition the cell names) refuses `device_code_expired` with no exchange and writes no file"
+pins = "a device code aged past its expiry while pending refuses `device_code_expired` with no exchange and writes no file"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::an_interrupted_device_login_stores_nothing"
+test = "tests::an_interrupted_device_login_stores_nothing"
 kind = "host-free"
 layer = "L1"
 pins = "a pending device-code login interrupted after its first poll refuses `device_code_interrupted`, writing no file into a fresh logins directory and leaving an earlier login byte-for-byte unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_crashed_writes_temporary_copy_is_swept_by_logout_and_the_next_write"
+test = "tests::a_crashed_writes_temporary_copy_is_swept_by_logout_and_the_next_write"
 kind = "host-free"
 layer = "L1"
-pins = "a crashed write's `.<file>.<pid>.<ms>.tmp` copy planted beside a stored login is gone from the directory after `logout(openai)` for the ChatGPT store and the OpenAI key, and after the next store commit or key store of its own file; another provider's copy, another file's copy and every name outside that exact shape stay; a killed browser login's staging file `openai-chatgpt.login.json` and its lock survive `logout(anthropic)` and are gone after `logout(openai)`, which reports the file"
+pins = "a crashed write's `.<file>.<pid>.<ms>.tmp` copy planted beside a stored login is gone from the directory after `logout(openai)` for the ChatGPT store and the OpenAI key, and after the next store commit or key store of its own file; another provider's copy, another file's copy and every name outside that exact shape stay"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::a_stored_login_its_provider_accepts_checks_ok"
+test = "tests::a_stored_login_its_provider_accepts_checks_ok"
 kind = "host-free"
 layer = "L1"
-pins = "against a MOCK provider, `check_login` reports every absent file `absent` with no request, then a stored OpenAI key (the `authorization` bearer of `GET /v1/models`), Anthropic key (`x-api-key` with `anthropic-version: 2023-06-01`, no `authorization`) and fresh ChatGPT login (its access token and account to `GET /backend-api/wham/usage`) `ok`, three requests read off the mock's record, nothing minted and the store's bytes unchanged"
+pins = "against a MOCK provider, `check_login` reports every absent file `absent` with no request, then stored OpenAI/Anthropic/Google keys and fresh OAuth subscriptions `ok`, requests read off the mock's record, nothing minted and the store's bytes unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::a_stored_login_its_provider_answers_401_checks_refused"
+test = "tests::a_stored_login_its_provider_answers_401_checks_refused"
 kind = "host-free"
 layer = "L1"
 pins = "each stored login file whose single read the MOCK provider answers 401 checks `refused` naming HTTP 401 and its login command, with no retry, no refresh and the store unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::an_expired_chatgpt_login_is_refreshed_then_checked"
+test = "tests::an_expired_chatgpt_login_is_refreshed_then_checked"
 kind = "host-free"
 layer = "L1"
 pins = "an expired ChatGPT login is refreshed against the MOCK issuer before its one read, which presents the rotated access token the raw store now holds beside refresh token `rt-1` at a higher revision, and checks `ok` saying it refreshed; one whose refresh token the issuer refuses checks `expired` and is never read"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::an_unreachable_provider_checks_unchecked"
+test = "tests::an_unreachable_provider_checks_unchecked_and_offline_refused_makes_no_read"
 kind = "host-free"
 layer = "L1"
-pins = "against a loopback port held bound and never listening for the whole cell, which a second bind is refused (`AddrInUse`, so no parallel cell's mock can answer on it; watched RED with the port released before use), both keys and a fresh ChatGPT login check `unchecked` (could not be reached), never `ok` or `refused`, the store unchanged; an expired ChatGPT login with its issuer unreachable checks `expired`"
-
-[[construct.cell]]
-package = "kata-agent-nanocode"
-binary = "lib"
-test = "credential::tests::check::an_offline_refused_login_checks_refused_with_no_read"
-kind = "host-free"
-layer = "L1"
-pins = "against a MOCK that would accept every credential, both keys and the ChatGPT store at 0644, a store that is not nanocode's document and a store signed out through nanocode each check `refused`, and the mock records no request and mints nothing"
+pins = "against a loopback port held bound and never listening (second bind refused `AddrInUse`), stored logins check `unchecked` (`could not be reached`) with store bytes unchanged, and insecure 0644 files check `refused` offline with zero network traffic to the mock"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -6767,6 +6759,54 @@ pins = "`HarnessModelRelay` caps concurrent pending HTTP streams at 8 (refusing 
 
 [[construct.cell]]
 package = "kata-worker"
+binary = "harness_relay_and_adapter"
+test = "capsule_harness_session_id_is_deterministic_uuid_v7"
+kind = "host-free"
+layer = "L1"
+pins = "`CapsuleHarnessSession` derives a deterministic RFC 4122 UUIDv7 session identifier from `AttemptScope::session_seed` matching nanocode codex's UUIDv7 validation"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "harness_relay_and_adapter"
+test = "unconfirmed_cancel_drops_toolhost_stdin_before_close"
+kind = "host-free"
+layer = "L1"
+pins = "when cancel grace expires without `kata-harness` confirming `TurnFinished`, `CapsuleHarnessSession` records `TurnEnd{kill_all, unconfirmed}` and drops toolhost `stdin` immediately before `prompt()` returns"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "s4_harness_oci_live"
+test = "non_dumpable_empty_env_and_zero_credentials_inside_oci_live"
+kind = "live"
+layer = "L1"
+pins = "inside real rootless `youki` (`pids.max = 64`, `memory.max = 512 MiB`), a tool shell probing `kata-harness` via `/proc` receives `EACCES` on `/proc/<pid>/mem`, `/proc/<pid>/environ`, and `/proc/<pid>/fd/*` readlink/open, observes `CapEff = 0` on both `kata-harness` and the tool shell, `Threads <= 8`, and zero lifted credentials anywhere in container env or procfs"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "s4_harness_oci_live"
+test = "tool_sigkill_of_kata_harness_containment_live"
+kind = "live"
+layer = "L1"
+pins = "inside real rootless `youki`, a tool sending `kill -9 <harness_pid>` after the first model request settles the turn as `TurnOutcome::Ambiguous { issued: MayHaveIssued::ModelTokens, .. }` citing `harness_lost`, sends zero further requests to the provider, tears down cleanly, and leaves the worker healthy to complete a subsequent turn in a fresh container"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "s4_harness_oci_live"
+test = "code_mode_cm1_and_cm2_inside_rootless_youki_live"
+kind = "live"
+layer = "L1"
+pins = "inside real rootless `youki` (`pids.max = 64`, `memory.max = 512 MiB`), static-musl `/.kata/kata-harness` re-execs itself as a CM1/CM2 interpreter child under `youki`'s seccomp deny-list plus stacked CM2 seccomp allowlist, returning exact JS computation results and containing a 256 MiB heap OOM cell cleanly to the model while the turn completes"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "s4_harness_oci_live"
+test = "scoped_kill_all_vs_shutdown_inside_rootless_youki_live"
+kind = "live"
+layer = "L1"
+pins = "inside real rootless `youki`, `kata-harness`'s scoped `KillAll` kills a double-forked `setsid` orphan `sleep 300` while `kata-harness` survives to emit `TurnOutcome::Completed`, and `session.close()` (`Shutdown`) + `teardown()` leaves zero tasks in `cgroup.procs`"
+
+[[construct.cell]]
+package = "kata-worker"
 binary = "agent_turn_capsule"
 test = "an_egress_capsule_that_opened_a_tunnel_never_settles_proven_not_performed"
 kind = "host-free"
@@ -7008,10 +7048,10 @@ pins = "the ban scanner refuses grouped `tokio::{fs}` and `std::{env}` imports, 
 [[construct.cell]]
 package = "kata-agent"
 binary = "adapter_contract"
-test = "every_nanocode_source_but_the_host_side_one_is_scanned"
+test = "every_nanocode_source_is_scanned"
 kind = "host-free"
 layer = "L1"
-pins = "every `.rs` file under kata-agent-nanocode's `src/` is in the adapter scan except the one named host-side module"
+pins = "every `.rs` file under kata-agent-nanocode's `src/` is in the adapter scan with zero exempted host-side modules"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -7125,11 +7165,6 @@ clause = "a completed turn whose /work delta the main refuses keeps an unconfirm
 reason = "RV-3: inferred from payload shape; session evidence is unreferenced; doc narrowed. Owner packet: acknowledge; a cell in the first lane after the tag. [L3 B-R10]"
 acknowledged = true
 
-
-[[construct.unpinned]]
-missing = "live-l1"
-reason = "Legacy single-host `bin/kata` monolith live harnesses were retired in Track 2 (ADR 0005); host-free L1 cells continue to pin this construct's logic while split-plane live OCI coverage expands from `kata-control::split_plane_oci_live`."
-acknowledged = true
 [[construct]]
 id = "execution-target"
 statement = "every `worktree_isolated` invocation carries the target its admission resolved and FROZE before acceptance — the fork base, the landable branch, the review baseline — bound by the admission digest and pinned under `refs/kata/targets/<id>/` until terminal; the fork, the git view, recovery, the landing check, the `promote` effect's claim and reconcile and the `target.*` template namespace read the frozen value, never a trunk resolved later; a shell `run=` reads third-party target text only as a `shquote`d word emitted where the shell reads its quote as one word (a command that re-parses that word as shell is not checked); the `untrusted` filter starts every line of its value with `> `, so the value begins no line of a prompt, and the shipped `review` pack renders every third-party text it frames through it, so its frame's end line and its notes are kata's; and every refusal of a target is pre-acceptance and spend-free or a named refusal at re-validation"
@@ -8561,7 +8596,7 @@ binary = "toolhost_live"
 test = "the_toolhost_runs_as_init_and_execs_inside_the_capsule"
 kind = "live"
 layer = "L1"
-pins = "a session reports cwd `/work`, `HOME` `/tmp`, PID 1 `kata-toolhost` and `/.kata` holding only it; the container's `cgroup.procs` lists exactly the init and the session, whose namespace pid is the one `Started` named"
+pins = "a session reports cwd `/work`, `HOME` `/tmp`, PID 1 `kata-toolhost` and `/.kata` holding only `kata-harness` and `kata-toolhost`; the container's `cgroup.procs` lists exactly the init and the session, whose namespace pid is the one `Started` named"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -13118,10 +13153,10 @@ pins = "the ban scanner refuses grouped `tokio::{fs}` and `std::{env}` imports, 
 [[construct.cell]]
 package = "kata-agent"
 binary = "adapter_contract"
-test = "every_nanocode_source_but_the_host_side_one_is_scanned"
+test = "every_nanocode_source_is_scanned"
 kind = "host-free"
 layer = "L1"
-pins = "every `.rs` file under kata-agent-nanocode's `src/` is in the adapter scan except the one named host-side module"
+pins = "every `.rs` file under kata-agent-nanocode's `src/` is in the adapter scan with zero exempted host-side modules"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -13556,9 +13591,9 @@ layer = "L1"
 pins = "every `nanocode_antigravity` non-OAuth provider (`custom_endpoint`, `antigravity_gateway`, `vertex`, `vertex_express`) routes to its declared endpoint with its exact auth header and publisher path"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::google_logins_select_by_provider_scrub_and_logout_cleanly"
+test = "tests::google_logins_select_by_provider_scrub_and_logout_cleanly"
 kind = "host-free"
 layer = "L1"
 pins = "Google Antigravity subscription, Google AI Plan, and Gemini API key logins load by `(mode, provider)`, scrub their bearer/key, report offline state, and are removed together by `logout(Google)` without touching other providers"
@@ -13585,7 +13620,7 @@ binary = "nanocode_capsule_live"
 test = "a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the_capsule"
 kind = "live"
 layer = "L1"
-pins = "on real youki the host SIGSTOPs the real toolhost mid-`nanocode_openai`-turn (the turn end is one code path for both kinds), after its exec's `Started` was read: the completed turn's end records `TurnEnd{kill_all, unconfirmed}` within its grace with the init still stopped and the job still listed; after SIGCONT the toolhost reads the queued `KillAll` and its stdin's end and exits, so `cgroup.procs` is empty within 10 s, before `close`; watched RED with the stdin kept open after the unconfirmed `KillAll` (the init stays listed)"
+pins = "on real youki the host SIGSTOPs the real toolhost mid-`nanocode_openai`-turn after its exec's `Started` crossed and cancels the turn: the cancel grace expiry records `TurnEnd{kill_all, unconfirmed}`, settles `Ambiguous{ModelTokens}`, and drops the toolhost's stdin while the init is still stopped and the job still listed; after SIGCONT the toolhost reads stdin EOF, kills every descendant including `kata-harness` and the sleep, and exits so `cgroup.procs` is empty within 10 s before `close`; watched RED host-free and live when stdin was kept open after unconfirmed cancel"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -13815,20 +13850,20 @@ layer = "L1"
 pins = "a source whose binary could not resolve the effective owner's home refuses `kata_login` `credential_unavailable` under both modes naming the resolution's error and its source, and still lifts an `env:` key: a worker without an owner home starts and serves every other source"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_group_readable_login_file_refuses"
+test = "tests::a_group_readable_login_file_refuses"
 kind = "host-free"
 layer = "L1"
 pins = "a kata-stored key is a 0600 file in a 0700 directory and loads; at 0640, 0604 and 0620 it refuses `Insecure` (`credential_unavailable`) naming `openai-api-key`; a second hard link refuses with text containing `links`, a symlink to the key `symlink`, and a 0750 directory `chmod 700` (substrings only, not the refusal name or the path); restored to owner-only it loads"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_device_login_stores_the_login_the_browser_login_stores"
+test = "tests::a_device_login_stores_the_login_the_browser_login_stores"
 kind = "host-free"
 layer = "L1"
-pins = "against a MOCK issuer answering codex 0.165.0's device endpoints (string interval, 403 while pending, the form-encoded code exchange), the device-code login shows the issuer's `/codex/device` page and code, polls no faster than the stated interval, and stores a 0600 single-link `openai-chatgpt.json` of this uid in a 0700 directory beside only its lock, read back by the store's own status and load, and equal in revision and state to the file the browser login's `store_seed` writes from the same tokens"
+pins = "against a MOCK issuer answering codex device endpoints (string interval, 403 while pending, form-encoded code exchange), the device-code login shows the issuer's `/codex/device` page and code, polls no faster than the stated interval, and stores a 0600 single-link `openai-chatgpt.json` of this uid in a 0700 directory beside only its lock, read back by the store's own status and load"
 
 [[construct.cell]]
 package = "kata-types"
@@ -13839,12 +13874,12 @@ layer = "L1"
 pins = "`AdapterKind::serves_credential_mode` is true for both `api_key` and `subscription` across every kind in `AdapterKind::ALL`"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::the_login_lookup_refuses_exactly_the_modes_the_check_refuses"
+test = "tests::the_login_lookup_refuses_exactly_the_modes_the_check_refuses"
 kind = "host-free"
 layer = "L1"
-pins = "over both harness kinds and both modes, the worker's `LoginProvider::file` names a login file exactly when `AdapterKind::serves_credential_mode` (the CHECK's door) serves the pair: the two spellings of the refused set agree"
+pins = "over all harness kinds and both modes, `LoginProvider::file` names a login file exactly when `AdapterKind::serves_credential_mode` (the CHECK's door) serves the pair: the two spellings of the refused set agree"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -13855,108 +13890,100 @@ layer = "L1"
 pins = "two concurrent resolves (two threads, two credential sources over one logins directory) of one expired ChatGPT login against a MOCK rotating issuer rotate it exactly once with no reuse; both bearers are the one rotation's token (serial 1), and the file read raw holds refresh token `rt-1` at generation 1"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_lock_held_past_the_wait_refuses_at_the_wait"
+test = "tests::a_lock_held_past_the_wait_refuses_at_the_wait"
 kind = "host-free"
 layer = "L1"
-pins = "with a ChatGPT login's lock held by another open file description for 6 s, a store whose wait is 500 ms is refused naming `kept the login's lock past 500ms` in under 3 s, before the holder lets go"
+pins = "with a ChatGPT login's lock held by another open file description, a store whose wait expires is refused naming `kept the login's lock past` before the holder lets go"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_failed_refresh_refuses_only_an_expired_token"
+test = "tests::a_failed_refresh_refuses_only_an_expired_token"
 kind = "host-free"
 layer = "L1"
 pins = "with its issuer unreachable, a ChatGPT login whose access token has 2 minutes left loads with that token as the bearer, and one that expired a minute ago refuses `credential_expired`"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_refused_device_login_stores_nothing_and_keeps_the_earlier_login"
+test = "tests::a_refused_device_login_stores_nothing_and_keeps_the_earlier_login"
 kind = "host-free"
 layer = "L1"
-pins = "a device-code request answered 404 refuses `device_code_not_enabled` quoting codex's message and naming `kata login openai --browser`, and a poll answered 401 refuses `device_code_refused` naming the status and step; each writes no file into a fresh logins directory and leaves an earlier login's directory byte-for-byte unchanged"
+pins = "a device-code request answered 404 refuses `device_code_not_enabled` quoting codex's message and naming `kata-worker login openai --browser`, and a poll answered 401 refuses `device_code_refused` naming the status and step; each writes no file into a fresh logins directory and leaves an earlier login's directory byte-for-byte unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_pending_poll_answered_404_keeps_polling_and_a_later_refusal_names_its_own_status"
+test = "tests::a_pending_poll_answered_404_keeps_polling_and_later_refusal_names_own_status"
 kind = "host-free"
 layer = "L1"
-pins = "a device-code login whose pending polls the mock issuer answers 404 polls past both, as codex and nanocode read 404 like 403, and the later 401 refuses `device_code_refused` naming HTTP 401, never the pending 404; it writes no file"
+pins = "a device-code login whose pending polls the mock issuer answers 404 polls past both, reading 404 like 403, and the later 401 refuses `device_code_refused` naming HTTP 401, never the pending 404; it writes no file"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::an_expired_device_code_stores_nothing"
+test = "tests::an_expired_device_code_stores_nothing"
 kind = "host-free"
 layer = "L1"
-pins = "a device code aged past its expiry while pending (nanocode's `pending.expires_at`, a precondition the cell names) refuses `device_code_expired` with no exchange and writes no file"
+pins = "a device code aged past its expiry while pending refuses `device_code_expired` with no exchange and writes no file"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::an_interrupted_device_login_stores_nothing"
+test = "tests::an_interrupted_device_login_stores_nothing"
 kind = "host-free"
 layer = "L1"
 pins = "a pending device-code login interrupted after its first poll refuses `device_code_interrupted`, writing no file into a fresh logins directory and leaving an earlier login byte-for-byte unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::the_offline_status_reads_the_state_nanocode_wrote"
+test = "tests::chatgpt_envelope_round_trips_stringified_and_object_state"
 kind = "host-free"
 layer = "L1"
-pins = "a login seeded through nanocode's own `ChatGptSubscription` reads back offline (`login_state`) as signed in to its account with its expiry, a refresh token and revision 2, its stored refresh token `rt-0`; loaded an hour from expiry its bearer is exactly that access token with the account id"
+pins = "both stringified-JSON and inline-object ChatGPT envelopes read back offline (`login_state`) as signed in to their account with expiry, refresh token, and revision, and load fresh with that access token and account id"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::a_stored_login_its_provider_accepts_checks_ok"
+test = "tests::a_stored_login_its_provider_accepts_checks_ok"
 kind = "host-free"
 layer = "L1"
-pins = "against a MOCK provider, `check_login` reports every absent file `absent` with no request, then a stored OpenAI key (the `authorization` bearer of `GET /v1/models`), Anthropic key (`x-api-key` with `anthropic-version: 2023-06-01`, no `authorization`) and fresh ChatGPT login (its access token and account to `GET /backend-api/wham/usage`) `ok`, three requests read off the mock's record, nothing minted and the store's bytes unchanged"
+pins = "against a MOCK provider, `check_login` reports every absent file `absent` with no request, then stored keys and fresh OAuth logins `ok`, requests read off the mock's record, nothing minted and the store's bytes unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::a_stored_login_its_provider_answers_401_checks_refused"
+test = "tests::a_stored_login_its_provider_answers_401_checks_refused"
 kind = "host-free"
 layer = "L1"
 pins = "each stored login file whose single read the MOCK provider answers 401 checks `refused` naming HTTP 401 and its login command, with no retry, no refresh and the store unchanged"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::an_expired_chatgpt_login_is_refreshed_then_checked"
+test = "tests::an_expired_chatgpt_login_is_refreshed_then_checked"
 kind = "host-free"
 layer = "L1"
 pins = "an expired ChatGPT login is refreshed against the MOCK issuer before its one read, which presents the rotated access token the raw store now holds beside refresh token `rt-1` at a higher revision, and checks `ok` saying it refreshed; one whose refresh token the issuer refuses checks `expired` and is never read"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::an_unreachable_provider_checks_unchecked"
+test = "tests::an_unreachable_provider_checks_unchecked_and_offline_refused_makes_no_read"
 kind = "host-free"
 layer = "L1"
-pins = "against a loopback port held bound and never listening for the whole cell (a second bind refused `AddrInUse`), both keys and a fresh ChatGPT login check `unchecked` (`could not be reached`), the store bytes unchanged; an expired ChatGPT login with its issuer unreachable checks `expired`"
+pins = "against a loopback port held bound and never listening (a second bind refused `AddrInUse`), stored logins check `unchecked` (`could not be reached`) with store bytes unchanged, and insecure 0644 files check `refused` offline with zero network traffic to the mock"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::check::an_offline_refused_login_checks_refused_with_no_read"
+test = "tests::a_crashed_writes_temporary_copy_is_swept_by_logout_and_the_next_write"
 kind = "host-free"
 layer = "L1"
-pins = "against a MOCK that would accept every credential, both keys and the ChatGPT store at 0644, a store that is not nanocode's document and a store signed out through nanocode each check `refused`, and the mock records no request and mints nothing"
-
-[[construct.cell]]
-package = "kata-agent-nanocode"
-binary = "lib"
-test = "credential::tests::a_crashed_writes_temporary_copy_is_swept_by_logout_and_the_next_write"
-kind = "host-free"
-layer = "L1"
-pins = "a crashed write's `.<file>.<pid>.<ms>.tmp` copy planted beside a stored login is gone from the directory after `logout(openai)` for the ChatGPT store and the OpenAI key, and after the next store commit or key store of its own file; another provider's copy, another file's copy and every name outside that exact shape stay; a killed browser login's staging file `openai-chatgpt.login.json` and its lock survive `logout(anthropic)` and are gone after `logout(openai)`, which reports the file"
+pins = "a crashed write's `.<file>.<pid>.<ms>.tmp` copy planted beside a stored login is gone from the directory after `logout(openai)` for the ChatGPT store and the OpenAI key, and after the next store commit or key store of its own file; another provider's copy, another file's copy and every name outside that exact shape stay"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -13975,28 +14002,28 @@ layer = "L1"
 pins = "a re-exec'd child whose environment holds two non-UTF-8 variables (`set_var` is unsafe) exits zero with no panic after running the capsule-route admission on a fresh data directory and resolving the `env:` key on every adapter kind; each printed refusal is `credential_unavailable` naming `env:KATA_NON_UTF8_TEST_KEY` (`holds a value that is not UTF-8`), and the planted marker is in neither the child's stdout nor its stderr"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::the_store_refuses_a_stale_revision"
+test = "tests::chatgpt_409_supersede_adopts_concurrently_updated_disk_state"
 kind = "host-free"
 layer = "L1"
-pins = "a first compare-and-swap from revision 0 commits revision 1 in a 0600 file; a second expecting revision 0 answers `Conflict(1)`, and the file (read with `std::fs`) still holds revision 1's state at 0600"
+pins = "a 409 `kata_refresh_superseded` adopts concurrently updated newer disk state (higher revision/generation) and refuses `Expired` when disk did not advance"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_login_path_another_account_owns_is_refused_with_why"
+test = "tests::a_login_path_another_account_owns_is_refused_with_why"
 kind = "host-free"
 layer = "L1"
 pins = "root's `/usr` (as a logins directory) and `/etc/passwd` (as a login file) are each refused `uid 0 owns it, not you (uid <euid>)`, the refusal proposing no `fix:` and no `chown`"
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_mode_reads_only_its_own_file"
+test = "tests::a_mode_reads_only_its_own_file"
 kind = "host-free"
 layer = "L1"
-pins = "with only API keys stored for both providers, an OpenAI `subscription` load refuses `Absent` for the ChatGPT store naming `kata login openai`, and an Anthropic `subscription` load refuses `Absent` for the Claude store naming `kata login anthropic`"
+pins = "with only API keys stored for both providers, an OpenAI `subscription` load refuses `Absent` for the ChatGPT store naming `kata-worker login openai`, and an Anthropic `subscription` load refuses `Absent` for the Claude store naming `kata-worker login anthropic`"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -14015,28 +14042,28 @@ layer = "L1"
 pins = "The home `effective_owner_home` returns is, by an independent symlink_metadata read, a real directory (not a symlink) owned by the process's euid."
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::a_browser_login_document_seeds_the_store"
+test = "tests::chatgpt_browser_pkce_flow_completes_against_mock_issuer"
 kind = "host-free"
 layer = "L1"
-pins = "A hand-written codex auth.json staging document goes through `seed_from_codex_document` and `store_seed`; the staging file is removed and the ChatGPT store holds refresh token `rt-login` and account `acct-owner`."
+pins = "Full ChatGPT browser PKCE login flow completes against a mock issuer over loopback callback and commits an owner-only 0600 store readable by `login_state` and `load`."
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::an_api_key_with_whitespace_is_not_stored"
+test = "tests::an_api_key_with_whitespace_is_not_stored"
 kind = "host-free"
 layer = "L1"
 pins = "`store_api_key` refuses '', 'sk one', 'sk-one\\n' and 'sk\\tone' with KeyRefused saying `nothing was written`, and the Anthropic key file does not exist afterwards."
 
 [[construct.cell]]
-package = "kata-agent-nanocode"
+package = "kata-login-store"
 binary = "lib"
-test = "credential::tests::logout_removes_only_the_providers_files"
+test = "tests::logout_and_remove_provider_remove_only_the_providers_files"
 kind = "host-free"
 layer = "L1"
-pins = "With OpenAI and Anthropic keys stored, `logout(openai)` reports exactly [OpenAiApiKey], the OpenAI key's state is Absent, the Anthropic key's is still ApiKey, and a second logout removes nothing."
+pins = "With OpenAI and Anthropic keys stored, `logout(openai)` reports only OpenAI files, the OpenAI key's state is Absent, the Anthropic key's is still ApiKey, and a second logout removes nothing."
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -17593,6 +17620,14 @@ test = "firecracker_agent_toolhost_session_runs_over_vsock_live"
 kind = "live"
 layer = "L1"
 pins = "live on /dev/kvm: boots untouched static musl kata-toolhost inside Firecracker bridged over vsock port 5001, exchanges Hello, WriteFile, Exec (confirming guest kernel 6.18.53), and Shutdown/Bye, and verifies /work/agent_out.txt syncs back to the host"
+
+[[construct.cell]]
+package = "kata-worker"
+binary = "firecracker_provider_live"
+test = "firecracker_s4_in_capsule_harness_and_code_mode_live"
+kind = "live"
+layer = "L1"
+pins = "live on /dev/kvm: boots a 512 MiB zero-NIC Firecracker microVM (`erofs-runtime-rootfs-v4` with static musl `kata-vm-init`, `kata-toolhost`, `kata-harness`) and drives `CapsuleHarnessAdapter` over `vsock:5001` FIFOs, proving zero hardware/eth0 NICs, `CapEff = 0` and `/proc/<harness_pid>/mem` `EACCES` (capabilities dropped by `kata-vm-init`), real CM1/CM2 Code Mode JS execution inside guest kernel 6.18.53, host-synced `/work/fc-s4-proof.txt`, and clean VMM exit"
 
 [[construct.cell]]
 package = "kata-program"

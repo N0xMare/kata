@@ -19,10 +19,15 @@
 //!    and trigger `reboot(LINUX_REBOOT_CMD_RESTART)` so Firecracker exits `0`.
 
 // The workspace `deny(unsafe_code)` applies rather than `#![forbid(unsafe_code)]`
-// solely for the single Linux `RNDRESEEDCRNG` (`_IO('R', 0x07)`) no-argument
-// ioctl on `/dev/urandom` in `reseed_guest_entropy`, which forces an immediate
-// kernel ChaCha20 CRNG reseed after warm snapshot restore (ADR 0006 §7). No
-// other `unsafe` block exists in this binary.
+// solely for two audited Linux operations:
+// 1. The `RNDRESEEDCRNG` (`_IO('R', 0x07)`) no-argument ioctl on `/dev/urandom`
+//    in `reseed_guest_entropy`, forcing an immediate kernel ChaCha20 CRNG reseed
+//    after warm snapshot restore (ADR 0006 §7).
+// 2. `CommandExt::pre_exec` in `install_stage_cap_drop`, dropping every Linux
+//    capability (bounding, ambient, securebits, effective, permitted, inheritable)
+//    and setting `PR_SET_NO_NEW_PRIVS` via raw async-signal-safe syscalls before
+//    execing stage/toolhost children so `PR_SET_DUMPABLE=0` cannot be bypassed
+//    by `CAP_SYS_PTRACE` inside the guest. No other `unsafe` block exists.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -44,7 +49,7 @@ mod linux_vm_init {
     use std::io::{self, Read, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-    use std::os::unix::process::ExitStatusExt as _;
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +64,11 @@ mod linux_vm_init {
     use rustix::mount::{MountFlags, mount};
     use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
     use rustix::system::{RebootCommand, reboot};
+    use rustix::thread::{
+        CapabilitiesSecureBits, CapabilitySet, CapabilitySets, clear_ambient_capability_set,
+        remove_capability_from_bounding_set, set_capabilities, set_capabilities_secure_bits,
+        set_no_new_privs,
+    };
     use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStream};
 
     const GUEST_EGRESS_LISTEN: &str = "127.0.0.1:18080";
@@ -851,6 +861,7 @@ mod linux_vm_init {
             cmd.env("https_proxy", &proxy_url);
             cmd.env("NO_PROXY", "127.0.0.1,localhost");
         }
+        install_stage_cap_drop(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -959,6 +970,7 @@ mod linux_vm_init {
             cmd.env("https_proxy", &proxy_url);
             cmd.env("NO_PROXY", "127.0.0.1,localhost");
         }
+        install_stage_cap_drop(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -1001,6 +1013,46 @@ mod linux_vm_init {
         drop(t_in);
 
         Ok((status.code(), status.signal(), false))
+    }
+
+    /// Drop every Linux capability (bounding, securebits, ambient, effective,
+    /// permitted, inheritable) and arm `PR_SET_NO_NEW_PRIVS` in the forked stage
+    /// child before `execve` while keeping PID 1's own capabilities intact for
+    /// teardown/reboot. Uses only raw async-signal-safe `prctl`/`capset` syscalls.
+    #[allow(unsafe_code)]
+    fn install_stage_cap_drop(cmd: &mut Command) {
+        unsafe {
+            cmd.pre_exec(|| {
+                for bit in 0..64_u32 {
+                    let cap = CapabilitySet::from_bits_retain(1_u64 << bit);
+                    // Bounding-set bits past the running kernel's `CAP_LAST_CAP`
+                    // return `EINVAL`; every valid bit must be dropped.
+                    match remove_capability_from_bounding_set(cap) {
+                        Ok(()) => {}
+                        Err(rustix::io::Errno::INVAL) => break,
+                        Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+                    }
+                }
+                set_capabilities_secure_bits(
+                    CapabilitiesSecureBits::NO_ROOT | CapabilitiesSecureBits::NO_ROOT_LOCKED,
+                )
+                .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+                clear_ambient_capability_set()
+                    .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+                set_capabilities(
+                    None,
+                    CapabilitySets {
+                        effective: CapabilitySet::empty(),
+                        permitted: CapabilitySet::empty(),
+                        inheritable: CapabilitySet::empty(),
+                    },
+                )
+                .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+                set_no_new_privs(true)
+                    .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+                Ok(())
+            });
+        }
     }
 
     fn kill_and_reap_all_descendants() {

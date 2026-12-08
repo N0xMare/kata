@@ -336,7 +336,7 @@ fn the_toolhost_runs_as_init_and_execs_inside_the_capsule() {
             .await;
             let report = launched.toolhost.output_until(1, "ready").await;
             assert_eq!(
-                report, "/work\n/tmp\nkata-toolhost\n.\n..\nkata-toolhost\nready\n",
+                report, "/work\n/tmp\nkata-toolhost\n.\n..\nkata-harness\nkata-toolhost\nready\n",
                 "the session's own report"
             );
             let init = launched.init_pid();

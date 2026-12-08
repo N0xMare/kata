@@ -526,14 +526,12 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for ADR 0003 Stage S4 Wave B (in-capsule `kata-harness`):
-        // `agent_harness` (host-embedded `kata-agent-nanocode` + `code-mode-host`) was
-        // replaced by `harness` = `kata_harness_protocol::harness_term_value()`
-        // (`kata-harness/<HARNESS_PROTOCOL_VERSION>/<HARNESS_SOURCE_DIGEST>`), detaching
-        // `kata-worker` from nanocode/QuickJS.
+        // Re-pinned for ADR 0003 Stage S4 Wave C: removed obsolete
+        // `crates/agent-nanocode/src/credential.rs` (migrated to `kata-login-store`)
+        // and combined `bin/kata-harness` into `HARNESS_SOURCE_DIGEST`.
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "f3c53119b4f0dd7b89c60f04fbe1dd650c0824e477e57d73f6ace6265f4eea26",
+            "893aa7c28c038e81eb434e431fb6fd2f9fd51c63bfe4aa4189d2eb854c21f80e",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, harness) — \
              every capsule reuse key on every node misses once"

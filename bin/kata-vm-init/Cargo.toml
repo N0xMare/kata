@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 kata-firecracker-protocol.workspace = true
-rustix = { workspace = true, features = ["fs", "mount", "net", "process", "system", "time"] }
+rustix = { workspace = true, features = ["fs", "mount", "net", "process", "system", "thread", "time"] }
 vsock.workspace = true
 
 [lints]

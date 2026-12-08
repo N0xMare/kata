@@ -1,20 +1,23 @@
 //! kata's embedding of the nanocode agent harness (`github.com/nanocodexyz/nanocode`).
 //!
-//! nanocode's agent loop runs in the worker, and every tool call it makes goes
+//! nanocode's agent loop runs inside the attempt's rootless capsule via
+//! `bin/kata-harness` (`harness_runner`), and every tool call it makes goes
 //! through nanocode's host seam (`ShellExecutor`, `ForegroundExecutor` and
-//! `FileHost` in `nanocode-process-contracts`), which kata implements over the stage
-//! capsule. kata uses only the direct backend crates (`nanocode-backend-codex`,
-//! `nanocode-backend-claude`, `nanocode-backend-antigravity`), never the `nanocode`
-//! facade or its `Runtime`: kata, not nanocode, is the authority on durability.
+//! `FileHost` in `nanocode-process-contracts`), which kata implements locally
+//! over `kata-toolhost`. kata uses only the direct backend crates
+//! (`nanocode-backend-codex`, `nanocode-backend-claude`,
+//! `nanocode-backend-antigravity`), never the `nanocode` facade or its
+//! `Runtime`: kata, not nanocode, is the authority on durability.
 //!
-//! [`adapter`] is kata's `AgentAdapter` for the harness kinds. [`credential`] is
-//! kata's own login for them: the one host-side module (the owner-only login
-//! files, their load before the container, and the ChatGPT refresh). This crate
-//! also names what that seam is pinned by: `tests/nanocode_seam.rs` reads each pin back
-//! out of nanocode and out of `Cargo.lock`, so a bump of the pinned rev that moves
-//! one goes red there. It also names the resource limits kata gives nanocode's
-//! Code Mode interpreter (`CODE_MODE_LIMITS`), which runs in an interpreter
-//! process of its own, a confined child of the process hosting the worker
+//! [`adapter`] is kata's credential-free `AgentAdapter` and in-capsule relay
+//! transport for the harness kinds, and [`harness_runner`] drives a single turn
+//! over the socketpair handed to `kata-harness` (host-side login files and
+//! OAuth refresh live in `kata-login-store`, outside the capsule). This crate
+//! also names what that seam is pinned by: `tests/nanocode_seam.rs` reads each
+//! pin back out of nanocode and out of `Cargo.lock`, so a bump of the pinned
+//! rev that moves one goes red there. It also names the resource limits kata
+//! gives nanocode's Code Mode interpreter (`CODE_MODE_LIMITS`), which runs in
+//! an interpreter process of its own, a confined child of `kata-harness`
 //! (`kata_code_mode_host`).
 
 use std::time::Duration;
@@ -22,7 +25,6 @@ use std::time::Duration;
 use kata_code_mode_host::CodeModeLimits;
 
 pub mod adapter;
-pub mod credential;
 pub mod harness_runner;
 
 pub use adapter::{

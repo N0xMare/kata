@@ -382,8 +382,8 @@ impl ResolvedAgentCredential {
 /// and is deliberately not folded into the adapter's own refusals because the
 /// load is the WORKER's act.
 ///
-/// kata's own ChatGPT login is refreshed here when it is inside nanocode's
-/// refresh window (`kata_agent_nanocode::credential`).
+/// kata's own ChatGPT login is refreshed here when it is inside the
+/// refresh window (`kata_login_store`).
 ///
 /// # Errors
 /// [`KataError::Validation`] — `credential_undeclared`,
@@ -506,7 +506,7 @@ fn env_api_key<'a>(
 /// ([`AgentCredentialSource::with_logins_dir`]) and from nowhere else — never
 /// another tool's login file. A ChatGPT login inside
 /// nanocode's refresh window is refreshed here, before the container, under the
-/// store's `flock` (`kata_agent_nanocode::credential`); one still expired after
+/// store's `flock` (`kata_login_store`); one still expired after
 /// that refresh refuses `credential_expired`. Every other failure — no logins
 /// directory named, one the binary could not resolve, the file absent, a
 /// directory or file that is not

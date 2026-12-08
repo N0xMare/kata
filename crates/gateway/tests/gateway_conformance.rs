@@ -2055,3 +2055,169 @@ async fn cf_access_headers_pass_edge_gate_refuse_redirects_and_never_leak_upstre
     gw_handle.abort();
     upstream_handle.abort();
 }
+
+/// Regression test for live SSE mark settlement: when upstream delivers
+/// `response.completed` (with usage) and the downstream client immediately
+/// closes the HTTP response stream upon seeing the terminal event — before
+/// upstream sends TCP/H2 EOF — `kata-gateway` MUST settle the mark as
+/// `Completed` with the observed usage instead of poisoning the slice/scope
+/// with `Unknown { reason: "downstream_disconnected" }`.
+#[tokio::test]
+async fn sse_downstream_disconnect_after_terminal_event_settles_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+
+    let upstream_app = Router::new().route(
+        "/v1/responses",
+        post(|| async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(Bytes::from(
+                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                         event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_done\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":30}}}\n\n",
+                    )))
+                    .await;
+                // Keep upstream open briefly after terminal event so downstream
+                // disconnects before upstream sends EOF (exact real-world H2 race).
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )],
+                axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            )
+        }),
+    );
+    let (upstream_url, upstream_handle) = spawn_router(upstream_app).await;
+
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let mut upstreams = HashMap::new();
+    upstreams.insert(
+        ModelProtocol::OpenAiResponses,
+        UpstreamProvider::bearer(&upstream_url, UPSTREAM_OPENAI_KEY),
+    );
+    let gw_state = Arc::new(
+        GatewayServerState::new(
+            Arc::clone(&journal),
+            GatewayServerConfig {
+                control_bearer_token: CONTROL_TOKEN.to_owned(),
+                upstreams,
+                max_auth_skew_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    );
+    let (gw_url, gw_handle) = spawn_router(gateway_router(gw_state)).await;
+
+    let ctrl = GatewayControlClient::new(&gw_url, CONTROL_TOKEN).unwrap();
+    let sk = SigningKey::from_seed([55u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-sse-close".to_owned(),
+        attempt_id: "att-sse-close".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-sse-close".to_owned(),
+        node_public_key_hex: pub_hex,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::OpenAiResponses,
+        login_mode: LoginMode::ApiKey,
+        allowed_models: vec!["gpt-6-luna".to_owned()],
+        deadline_unix_ms: unix_now_ms() + 60_000,
+        scopes: Vec::new(),
+        grant_tokens: Some(10_000),
+        grant_cost_micros: None,
+        model_rates: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+
+    // Send a raw signed streaming POST and drop the response immediately after
+    // receiving `response.completed` (mirroring nanocode codex).
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "gpt-6-luna",
+        "stream": true
+    }))
+    .unwrap();
+    let now_ms = unix_now_ms();
+    let body_sha = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(&body))
+    };
+    let preimage = kata_gateway_contract::node_request_signing_bytes(
+        "POST",
+        "/v1/responses",
+        "sl-sse-close",
+        "att-sse-close",
+        1,
+        now_ms,
+        &body_sha,
+    );
+    let sig_hex = hex::encode(sk.sign(&preimage).to_bytes());
+    let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
+    let client = reqwest::Client::new();
+    let req = client
+        .post(format!("{gw_url}/v1/responses"))
+        .header("content-type", "application/json")
+        .header(kata_gateway_contract::HEADER_NODE_PUBKEY, pubkey_hex)
+        .header(kata_gateway_contract::HEADER_NODE_SIG, sig_hex)
+        .header(
+            kata_gateway_contract::HEADER_NODE_TIMESTAMP,
+            now_ms.to_string(),
+        )
+        .header(kata_gateway_contract::HEADER_SLICE_ID, "sl-sse-close")
+        .header(kata_gateway_contract::HEADER_ATTEMPT_ID, "att-sse-close")
+        .header(kata_gateway_contract::HEADER_NODE_INCARNATION, "1");
+    let mut resp = req.body(body).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut saw_completed = false;
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        if String::from_utf8_lossy(&chunk).contains("response.completed") {
+            saw_completed = true;
+            break;
+        }
+    }
+    assert!(saw_completed, "client must observe response.completed");
+    // Drop the response stream immediately before upstream EOF.
+    drop(resp);
+
+    // Independently poll gateway.db via a second read-only connection until the
+    // mark closes (bounded to 3s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut settled = None;
+    while std::time::Instant::now() < deadline {
+        let ro = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let row: (String, i64, i64, i64) = ro
+            .query_row(
+                "SELECT terminal_kind, input_tokens, output_tokens, is_unknown FROM marks WHERE slice_id = 'sl-sse-close'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        if row.0 != "open" {
+            settled = Some(row);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (terminal_kind, input_tokens, output_tokens, is_unknown) =
+        settled.expect("mark must settle promptly after downstream disconnect");
+    assert_eq!(
+        terminal_kind, "completed",
+        "disconnect after response.completed must settle as completed, not unknown"
+    );
+    assert_eq!(is_unknown, 0);
+    assert_eq!(input_tokens, 120);
+    assert_eq!(output_tokens, 30);
+
+    gw_handle.abort();
+    upstream_handle.abort();
+}

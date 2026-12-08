@@ -1695,10 +1695,7 @@ async fn proxy_model_request(
                         break;
                     }
                     () = tx.closed() => {
-                        let terminal = MarkTerminal::Unknown {
-                            reason: "downstream_disconnected".to_owned(),
-                            delivered: observer.delivered(),
-                        };
+                        let terminal = settle_sse_disconnect(&mut observer, is_cost_bounded);
                         let _ = pump_state.journal.close_mark(
                             mark.gateway_generation,
                             mark.mark_seq,
@@ -1712,10 +1709,8 @@ async fn proxy_model_request(
                             Ok(Some(chunk)) => {
                                 observer.feed(&chunk);
                                 if tx.send(Ok(chunk)).await.is_err() {
-                                    let terminal = MarkTerminal::Unknown {
-                                        reason: "downstream_disconnected".to_owned(),
-                                        delivered: observer.delivered(),
-                                    };
+                                    let terminal =
+                                        settle_sse_disconnect(&mut observer, is_cost_bounded);
                                     let _ = pump_state.journal.close_mark(
                                         mark.gateway_generation,
                                         mark.mark_seq,
@@ -1728,23 +1723,7 @@ async fn proxy_model_request(
                             Ok(None) => {
                                 observer.finish();
                                 if observer.is_cleanly_completed() {
-                                    let usage = observer.usage();
-                                    let terminal = if usage.total_tokens() == 0 {
-                                        MarkTerminal::Unknown {
-                                            reason: "upstream_usage_missing".to_owned(),
-                                            delivered: true,
-                                        }
-                                    } else if is_cost_bounded && usage.cost_micros.is_none() {
-                                        MarkTerminal::Unknown {
-                                            reason: "upstream_cost_missing".to_owned(),
-                                            delivered: true,
-                                        }
-                                    } else {
-                                        MarkTerminal::Completed {
-                                            usage,
-                                            delivered: true,
-                                        }
-                                    };
+                                    let terminal = settle_sse_completed(&observer, is_cost_bounded);
                                     let _ = pump_state.journal.close_mark(
                                         mark.gateway_generation,
                                         mark.mark_seq,
@@ -2049,6 +2028,45 @@ async fn proxy_model_request(
         resp_bytes,
     )
         .into_response()
+}
+
+/// Settle a cleanly completed SSE stream observer into `MarkTerminal::Completed`
+/// (or fail-closed `Unknown` if usage/cost is missing on a bounded scope).
+fn settle_sse_completed(observer: &SseStreamObserver, is_cost_bounded: bool) -> MarkTerminal {
+    let usage = observer.usage();
+    if usage.total_tokens() == 0 {
+        MarkTerminal::Unknown {
+            reason: "upstream_usage_missing".to_owned(),
+            delivered: true,
+        }
+    } else if is_cost_bounded && usage.cost_micros.is_none() {
+        MarkTerminal::Unknown {
+            reason: "upstream_cost_missing".to_owned(),
+            delivered: true,
+        }
+    } else {
+        MarkTerminal::Completed {
+            usage,
+            delivered: true,
+        }
+    }
+}
+
+/// Settle an SSE mark when the downstream HTTP response stream closes: if the
+/// upstream terminal event + usage were already delivered (clients commonly
+/// close the response stream immediately upon observing `response.completed` /
+/// `message_stop` before upstream TCP/H2 EOF arrives), record `Completed`
+/// instead of poisoning the slice/scope with `downstream_disconnected`.
+fn settle_sse_disconnect(observer: &mut SseStreamObserver, is_cost_bounded: bool) -> MarkTerminal {
+    observer.finish();
+    if observer.is_cleanly_completed() {
+        settle_sse_completed(observer, is_cost_bounded)
+    } else {
+        MarkTerminal::Unknown {
+            reason: "downstream_disconnected".to_owned(),
+            delivered: observer.delivered(),
+        }
+    }
 }
 
 /// Extract wire-measured usage across OpenAI Responses, Anthropic Messages, and

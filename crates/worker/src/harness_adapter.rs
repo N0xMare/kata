@@ -194,14 +194,15 @@ impl AgentAdapter for CapsuleHarnessAdapter {
     }
 }
 
-/// Deterministic UUID-shaped session identifier derived strictly from
-/// `AttemptScope::session_seed` (matching `NanocodeSession`).
+/// Deterministic UUIDv7 session identifier derived strictly from
+/// `AttemptScope::session_seed` (matching `NanocodeSession` — nanocode codex
+/// validates UUID version 7).
 fn session_uuid(scope: &AttemptScope) -> String {
     let digest = scope.session_seed().hash();
     let bytes = digest.as_bytes();
     let mut b = [0_u8; 16];
     b.copy_from_slice(&bytes[..16]);
-    b[6] = (b[6] & 0x0f) | 0x40;
+    b[6] = (b[6] & 0x0f) | 0x70;
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -742,6 +743,11 @@ impl CapsuleHarnessSession {
                 }
                 () = wait_cancel_expiry, if cancel_sent => {
                     relay.close_gate();
+                    // Drop the toolhost's stdin before `prompt()` returns so a
+                    // stopped/wedged toolhost sees EOF the moment it resumes and
+                    // sweeps the capsule on its own instead of staying open until
+                    // `close()`.
+                    self.wire_broken = true;
                     self.evidence_events.push(SessionEvidenceEvent::TurnEnd {
                         step: SmolStr::new_static("kill_all"),
                         outcome: SmolStr::new_static("unconfirmed"),

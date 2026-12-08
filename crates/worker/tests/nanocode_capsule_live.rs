@@ -200,11 +200,16 @@ impl Live {
         cgroup_of(&self.container)
     }
 
-    /// One turn of `prompt`, bounded.
-    async fn turn(&mut self, prompt: &Prompt) -> TurnOutcome {
-        tokio::time::timeout(TURN_BOUND, self.session.prompt(prompt, &CancelToken::new()))
+    /// One turn of `prompt`, bounded, with an explicit cancel token.
+    async fn turn_with_cancel(&mut self, prompt: &Prompt, cancel: &CancelToken) -> TurnOutcome {
+        tokio::time::timeout(TURN_BOUND, self.session.prompt(prompt, cancel))
             .await
             .unwrap_or_else(|_| panic!("the turn did not end within {TURN_BOUND:?}"))
+    }
+
+    /// One turn of `prompt`, bounded.
+    async fn turn(&mut self, prompt: &Prompt) -> TurnOutcome {
+        self.turn_with_cancel(prompt, &CancelToken::new()).await
     }
 
     /// `close` the session (`Shutdown`, the wait, `SIGKILL` past it) and tear the
@@ -624,22 +629,23 @@ fn a_toolhost_killed_mid_antigravity_turn_latches_and_the_model_is_asked_nothing
 
 /// **A stopped toolhost leaves the turn end's `KillAll` unconfirmed: the turn records
 /// it, drops the toolhost's stdin, and once the toolhost runs again it ends the
-/// capsule on its own.** A `nanocode_openai` turn, as the completed turn's cell above.
-/// The model's first tool call leaves `sleep 600` running past
-/// its yield; once the mock holds the second request (that call's result, so its
-/// `Started` was read), the host `SIGSTOP`s the init, and the turn's second cell waits
-/// 3 s on a timer, touching no tool. The turn completes on the third request. Its end
-/// sends `KillAll`, which the stopped toolhost cannot answer within the 5 s grace:
-/// `prompt` returns `Completed` with `TurnEnd{kill_all: unconfirmed}` in the session's
-/// evidence, the init is still stopped and the sleep still listed (nothing killed it).
-/// The host then `SIGCONT`s the init: it reads the `KillAll` and then its stdin's end
-/// and exits, so the cgroup lists nothing within 10 s, before `close`, with no signal
-/// from the worker.
+/// capsule on its own.** A `nanocode_openai` turn whose first tool call leaves
+/// `sleep 600` running past its yield; once `sleep 600` is live in `cgroup.procs`
+/// and the mock has received the second model request (proving `Started` crossed),
+/// the host `SIGSTOP`s the init (`kata-toolhost`) and cancels the turn. Because
+/// `kata-harness` runs inside the capsule multiplexed through `kata-toolhost`, the
+/// stopped init cannot forward `Cancel` or `TurnFinished` within the cancel grace:
+/// `prompt` settles `Ambiguous{ModelTokens}` with `TurnEnd{kill_all: unconfirmed}`
+/// in the session's evidence and drops the toolhost's stdin (`wire_broken`), while
+/// the init is still stopped and the sleep still listed (nothing killed it). The
+/// host then `SIGCONT`s the init: it reads its stdin's end (EOF), kills every
+/// descendant (`kata-harness` and `sleep 600`), and exits on its own, so the cgroup
+/// lists nothing within 10 s, before `close`, with no signal from the worker.
 ///
-/// **Would red if:** the turn's end kept the toolhost's stdin open after the
-/// unconfirmed `KillAll` (watched: once continued the toolhost kills the sleep and
-/// stays, the init still listed), or it waited on the stopped toolhost (the turn does
-/// not end within its bound), or recorded nothing.
+/// **Would red if:** the turn kept the toolhost's stdin open after the unconfirmed
+/// cancel grace expiry (watched: once continued the toolhost stays alive in the
+/// cgroup instead of exiting on stdin EOF), or it waited indefinitely on the stopped
+/// toolhost, or recorded no `TurnEnd{kill_all: unconfirmed}`.
 #[test]
 #[ignore = "HOST-DEPENDENT (pinned youki, its INSTALLED AppArmor profile, a delegated user \
             scope, the fixture closure realised) AND instrument-dependent (`cargo build -p \
@@ -669,6 +675,8 @@ fn a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the
             let init = live.init_pid().await;
             let cgroup = live.cgroup();
             let prompt = prompt(kind, "start the job, wait, then answer done");
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
             let stop = async {
                 mock.wait_for_requests(2).await;
                 signal(init, Signal::SIGSTOP);
@@ -679,11 +687,18 @@ fn a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the
                     |state| *state == Some('T'),
                 )
                 .await;
+                cancel_trigger.cancel();
             };
-            let (outcome, ()) = tokio::join!(live.turn(&prompt), stop);
+            let (outcome, ()) = tokio::join!(live.turn_with_cancel(&prompt, &cancel), stop);
             assert!(
-                matches!(outcome, TurnOutcome::Completed { .. }),
-                "{outcome:?}"
+                matches!(
+                    outcome,
+                    TurnOutcome::Ambiguous {
+                        issued: MayHaveIssued::ModelTokens,
+                        ..
+                    }
+                ),
+                "a cancelled turn whose toolhost is SIGSTOPped post-issuance must settle Ambiguous: {outcome:?}"
             );
             let turn_end: Vec<String> = live
                 .session
@@ -711,8 +726,8 @@ fn a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the
             .await;
             assert_eq!(
                 mock.requests().len(),
-                3,
-                "the job, the timer cell, the answer"
+                2,
+                "zero further model requests after cancel closed the host relay gate"
             );
             live.finish().await;
         },
