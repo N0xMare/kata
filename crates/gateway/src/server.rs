@@ -317,6 +317,46 @@ impl Drop for ActiveSliceGuard {
     }
 }
 
+/// Drop guard that closes an opened mark as [`MarkTerminal::NotForwarded`] if
+/// the HTTP handler future is dropped (e.g. client disconnect while awaiting an
+/// async OAuth token refresh) before a single upstream byte is dispatched.
+struct PreForwardMarkGuard {
+    journal: Arc<GatewayJournal>,
+    gateway_generation: u64,
+    mark_seq: u64,
+    armed: bool,
+}
+
+impl PreForwardMarkGuard {
+    fn new(journal: Arc<GatewayJournal>, gateway_generation: u64, mark_seq: u64) -> Self {
+        Self {
+            journal,
+            gateway_generation,
+            mark_seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreForwardMarkGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.journal.close_mark(
+                self.gateway_generation,
+                self.mark_seq,
+                &MarkTerminal::NotForwarded {
+                    reason: "client disconnected before upstream dispatch".to_owned(),
+                },
+                unix_now_ms(),
+            );
+        }
+    }
+}
+
 /// Build the full Model Gateway `axum::Router`.
 pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
     Router::new()
@@ -1150,6 +1190,24 @@ fn prepare_antigravity_oauth_body(
         });
     };
     if obj.get("request").is_some_and(serde_json::Value::is_object) {
+        if let Some(existing_model) = obj.get("model")
+            && !existing_model.is_null()
+            && existing_model.as_str() != Some(model)
+        {
+            return Err(GatewayContractError::Refused {
+                code: GatewayRefusalCode::InvalidRequest,
+                message: format!(
+                    "GoogleAntigravity body `model` ({existing_model}) conflicts with admitted model {model:?}"
+                ),
+                should_retry: false,
+            });
+        }
+        // Always stamp the admitted model onto the forwarded envelope so a caller
+        // cannot smuggle an unpermitted or unpriced model inside `{"request": {...}}`.
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(model.to_owned()),
+        );
         if let Some(proj) = project.filter(|p| !p.is_empty()) {
             let needs_proj = obj
                 .get("project")
@@ -1228,23 +1286,49 @@ async fn proxy_model_request(
         String::new()
     };
 
+    let parsed_body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    if protocol == ModelProtocol::GoogleAntigravity
+        && !parsed_body
+            .as_ref()
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            GatewayRefusalCode::InvalidRequest,
+            "GoogleAntigravity request body must be a JSON object".to_owned(),
+            false,
+        );
+    }
+
     let model_from_header = if protocol == ModelProtocol::GoogleAntigravity {
         headers
             .get(HEADER_MODEL)
             .and_then(|v| v.to_str().ok())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     } else {
         None
     };
+    let body_model_value = parsed_body.as_ref().and_then(|v| v.get("model"));
+    if let Some(hdr_model) = model_from_header.as_deref()
+        && let Some(body_val) = body_model_value
+        && !body_val.is_null()
+        && body_val.as_str() != Some(hdr_model)
+    {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            GatewayRefusalCode::InvalidRequest,
+            format!(
+                "request body `model` ({body_val}) conflicts with `{HEADER_MODEL}` header ({hdr_model:?})"
+            ),
+            false,
+        );
+    }
     let Some(model) = model_from_header.or_else(|| {
-        serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
+        body_model_value
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
             .filter(|m| !m.is_empty())
     }) else {
         return json_error_response(
@@ -1353,21 +1437,48 @@ async fn proxy_model_request(
             Err(err) => return contract_error_to_response(&err),
         };
         let mark = admitted.mark;
+        // Close this mark as `NotForwarded` if the client disconnects (future dropped)
+        // while `prepare_upstream_call` is awaiting an async OAuth refresh before a
+        // single upstream byte is dispatched.
+        let mut pre_forward_guard = PreForwardMarkGuard::new(
+            Arc::clone(&state.journal),
+            mark.gateway_generation,
+            mark.mark_seq,
+        );
 
-        let prepared = match prepare_upstream_call(
-            &state,
-            protocol,
-            admitted.login_mode,
-            &model,
-            &antigravity_action,
-            &headers,
-            &body,
-            refreshed_token.take(),
-        )
-        .await
-        {
+        let prepared = match tokio::select! {
+            biased;
+            true = wait_until_revoked(&mut revoke_rx) => {
+                pre_forward_guard.disarm();
+                let _ = state.journal.close_mark(
+                    mark.gateway_generation,
+                    mark.mark_seq,
+                    &MarkTerminal::NotForwarded {
+                        reason: "slice_revoked_before_dispatch".to_owned(),
+                    },
+                    unix_now_ms(),
+                );
+                return json_error_response(
+                    StatusCode::FORBIDDEN,
+                    GatewayRefusalCode::AttemptFenced,
+                    "slice revoked before upstream dispatch".to_owned(),
+                    false,
+                );
+            }
+            res = prepare_upstream_call(
+                &state,
+                protocol,
+                admitted.login_mode,
+                &model,
+                &antigravity_action,
+                &headers,
+                &body,
+                refreshed_token.take(),
+            ) => res,
+        } {
             Ok(p) => p,
             Err(err) => {
+                pre_forward_guard.disarm();
                 // Zero bytes sent upstream -> close as `NotForwarded` (never poisons bounded scopes).
                 let _ = state.journal.close_mark(
                     mark.gateway_generation,
@@ -1401,6 +1512,9 @@ async fn proxy_model_request(
         }
 
         // 6. Send upstream while respecting slice revocation and deadline.
+        //    Disarm `pre_forward_guard` strictly before dispatching any upstream
+        //    bytes so a post-dispatch cancel never wrongly reports `NotForwarded`.
+        pre_forward_guard.disarm();
         let remaining_ms = admitted.deadline_unix_ms.saturating_sub(unix_now_ms());
         let send_fut = req_builder.body(prepared.body).send();
         let upstream_resp = tokio::select! {

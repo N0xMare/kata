@@ -502,51 +502,87 @@ pub(crate) struct ResponsesHttpLayer {
 /// before giving up (bounds degenerate tiny-chunk configurations).
 const MAX_SLICE_REFILL_ATTEMPTS: usize = 8;
 
+/// Hard upper bound on a decoded Model Gateway request body (32 MiB) so a
+/// high-ratio compressed payload (`gzip`, `deflate`, or `zstd`) can never cause
+/// unbounded memory allocation in `decode_gateway_request_body`.
+const MAX_GATEWAY_DECODED_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Decompress any request content-encoding used by nanocode backends (`gzip`
 /// from Anthropic Messages, `zstd` from ChatGPT Responses HTTPS, or `deflate`)
 /// into raw UTF-8 JSON bytes before computing the Model Gateway SHA-256 body
-/// digest and Ed25519 signature.
+/// digest and Ed25519 signature, enforcing [`MAX_GATEWAY_DECODED_BODY_BYTES`].
 async fn decode_gateway_request_body(request: &layer::Request) -> Result<(bool, Vec<u8>), String> {
-    use nanocode_sync::StreamExt as _;
+    decode_gateway_request_body_capped(request, MAX_GATEWAY_DECODED_BODY_BYTES).await
+}
 
+async fn decode_gateway_request_body_capped(
+    request: &layer::Request,
+    max_bytes: usize,
+) -> Result<(bool, Vec<u8>), String> {
     let raw = request.body.as_bytes().ok_or_else(|| {
         "kata_gateway_body_unreadable: streaming request body was not materialized".to_owned()
     })?;
     let Some(coding_hdr) = request.headers.get(nanocode_http::header::CONTENT_ENCODING) else {
+        if raw.len() > max_bytes {
+            return Err(format!(
+                "kata_gateway_body_unreadable: request body exceeds maximum {max_bytes} bytes"
+            ));
+        }
         return Ok((false, raw.as_ref().to_vec()));
     };
     let coding = coding_hdr.to_str().map_or("", str::trim);
     if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+        if raw.len() > max_bytes {
+            return Err(format!(
+                "kata_gateway_body_unreadable: request body exceeds maximum {max_bytes} bytes"
+            ));
+        }
         return Ok((false, raw.as_ref().to_vec()));
     }
-    if coding.eq_ignore_ascii_case("gzip") {
-        let decoded = nanocode_http::decode_body(nanocode_http::FlateCoding::Gzip, raw.as_ref())
-            .map_err(|err| format!("kata_gateway_body_unreadable: invalid gzip body: {err}"))?;
-        return Ok((true, decoded));
-    }
-    if coding.eq_ignore_ascii_case("deflate") {
-        let decoded = nanocode_http::decode_body(nanocode_http::FlateCoding::Deflate, raw.as_ref())
-            .map_err(|err| format!("kata_gateway_body_unreadable: invalid deflate body: {err}"))?;
-        return Ok((true, decoded));
-    }
-    if coding.eq_ignore_ascii_case("zstd") {
-        let bytes = raw.as_ref().to_vec();
-        let stream = nanocode_http::zstd_stream(nanocode_sync::stream::once(async move {
-            Ok::<Vec<u8>, std::io::Error>(bytes)
-        }));
-        let mut stream = Box::pin(stream);
-        let mut out = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|err| format!("kata_gateway_body_unreadable: invalid zstd body: {err}"))?;
-            out.extend_from_slice(&chunk);
+    let normalized_coding = if coding.eq_ignore_ascii_case("gzip") {
+        "gzip"
+    } else if coding.eq_ignore_ascii_case("deflate") {
+        "deflate"
+    } else if coding.eq_ignore_ascii_case("zstd") {
+        "zstd"
+    } else {
+        return Err(format!(
+            "kata_gateway_body_unreadable: unsupported request content-encoding `{}`",
+            String::from_utf8_lossy(coding_hdr.as_bytes())
+        ));
+    };
+
+    // Stream-decode incrementally (`flate::stream` yields 4 KiB chunks;
+    // `zstd_stream` yields at most one decoded block) and abort immediately
+    // before appending if the decompressed output would exceed `max_bytes`.
+    let mut synthetic_headers = nanocode_http::types::HeaderMap::new();
+    synthetic_headers.insert(
+        nanocode_http::header::CONTENT_ENCODING,
+        nanocode_http::header::HeaderValue::from_static(normalized_coding),
+    );
+    let raw_bytes = raw.clone();
+    let synthetic_url = nanocode_http::Url::parse(&request.url).unwrap_or_else(|_| {
+        nanocode_http::Url::parse("http://localhost/").expect("static fallback url")
+    });
+    let synthetic = nanocode_http::Response::from_stream(
+        nanocode_http::StatusCode::OK,
+        synthetic_headers,
+        synthetic_url,
+        nanocode_sync::stream::once(async move { Ok(raw_bytes) }),
+    );
+    let mut decoded_resp = nanocode_http::decode_response(synthetic);
+    let mut out = Vec::new();
+    while let Some(chunk) = decoded_resp.chunk().await.map_err(|err| {
+        format!("kata_gateway_body_unreadable: invalid {normalized_coding} body: {err}")
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "kata_gateway_body_unreadable: decoded {normalized_coding} body exceeds maximum {max_bytes} bytes"
+            ));
         }
-        return Ok((true, out));
+        out.extend_from_slice(&chunk);
     }
-    Err(format!(
-        "kata_gateway_body_unreadable: unsupported request content-encoding `{}`",
-        String::from_utf8_lossy(coding_hdr.as_bytes())
-    ))
+    Ok((true, out))
 }
 
 /// Send a Model Gateway request with Ed25519 signing, automatic
@@ -2880,5 +2916,102 @@ mod tests {
             cut_wire.take_inflight_no_retry_on_cut(),
             "EOF flush must detect sentinel lacking trailing newline"
         );
+    }
+
+    #[tokio::test]
+    async fn decode_gateway_request_body_caps_gzip_deflate_and_zstd_zip_bombs() {
+        let mk_req = |encoding: Option<&'static str>, body: Vec<u8>| {
+            let mut headers = nanocode_http::header::HeaderMap::new();
+            if let Some(enc) = encoding {
+                headers.insert(
+                    nanocode_http::header::CONTENT_ENCODING,
+                    nanocode_http::header::HeaderValue::from_static(enc),
+                );
+            }
+            layer::Request {
+                method: nanocode_http::Method::POST,
+                url: "http://127.0.0.1:9/v1/responses".to_owned(),
+                headers,
+                body: body.into(),
+            }
+        };
+
+        // Build a valid zlib (`deflate`) payload from `nanocode_http::gzip` (which wraps raw
+        // deflate with a 10-byte gzip header and 8-byte trailer). For N zero bytes, Adler-32
+        // is `((N % 65521) << 16) | 1`.
+        let zlib_of_zeros = |n: usize| -> Vec<u8> {
+            let gz = nanocode_http::gzip(&vec![0u8; n], 6).expect("gzip zeros");
+            let raw_deflate = &gz[10..gz.len() - 8];
+            let s2 = u32::try_from(n % 65_521).unwrap();
+            let adler32 = (s2 << 16) | 1;
+            let mut out = Vec::with_capacity(2 + raw_deflate.len() + 4);
+            out.extend_from_slice(&[0x78, 0x9c]);
+            out.extend_from_slice(raw_deflate);
+            out.extend_from_slice(&adler32.to_be_bytes());
+            out
+        };
+
+        // Build a 10-byte RFC 8878 RLE zstd frame expanding to `n` copies of `byte`
+        // (FHD=0x00, Window_Descriptor=0x38 => 128 KiB window, single last RLE block).
+        let zstd_rle = |n: u32, byte: u8| -> Vec<u8> {
+            let hdr = (n << 3) | (1 << 1) | 1; // last=1, block_type=RLE(1), size=n
+            let le = hdr.to_le_bytes();
+            vec![
+                0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38, le[0], le[1], le[2], byte,
+            ]
+        };
+
+        // 1. Valid small payloads under the 4096-byte cap succeed across all codecs.
+        let small_gz = nanocode_http::gzip(br#"{"model":"claude-sonnet-4-6"}"#, 6).unwrap();
+        let (encoded, dec) =
+            decode_gateway_request_body_capped(&mk_req(Some("gzip"), small_gz), 4096)
+                .await
+                .expect("small gzip");
+        assert!(encoded);
+        assert_eq!(dec, br#"{"model":"claude-sonnet-4-6"}"#);
+
+        let small_zlib = zlib_of_zeros(256);
+        let (encoded, dec) =
+            decode_gateway_request_body_capped(&mk_req(Some("deflate"), small_zlib), 4096)
+                .await
+                .expect("small deflate");
+        assert!(encoded);
+        assert_eq!(dec, vec![0u8; 256]);
+
+        let small_zstd = zstd_rle(128, b'A');
+        let (encoded, dec) =
+            decode_gateway_request_body_capped(&mk_req(Some("zstd"), small_zstd), 4096)
+                .await
+                .expect("small zstd");
+        assert!(encoded);
+        assert_eq!(dec, vec![b'A'; 128]);
+
+        // 2. High-ratio compressed payloads exceeding the 4096-byte cap MUST fail cleanly!
+        let bomb_gz = nanocode_http::gzip(&vec![0u8; 65_536], 6).unwrap();
+        assert!(bomb_gz.len() < 512, "gzip bomb should be high-ratio");
+        let err = decode_gateway_request_body_capped(&mk_req(Some("gzip"), bomb_gz), 4096)
+            .await
+            .expect_err("gzip bomb must be rejected");
+        assert!(err.contains("exceeds maximum 4096 bytes"), "{err}");
+
+        let bomb_zlib = zlib_of_zeros(65_536);
+        assert!(bomb_zlib.len() < 512, "deflate bomb should be high-ratio");
+        let err = decode_gateway_request_body_capped(&mk_req(Some("deflate"), bomb_zlib), 4096)
+            .await
+            .expect_err("deflate bomb must be rejected");
+        assert!(err.contains("exceeds maximum 4096 bytes"), "{err}");
+
+        let bomb_zstd = zstd_rle(65_536, b'A');
+        assert_eq!(bomb_zstd.len(), 10, "zstd RLE bomb is 10 bytes -> 64 KiB");
+        let err = decode_gateway_request_body_capped(&mk_req(Some("zstd"), bomb_zstd), 4096)
+            .await
+            .expect_err("zstd bomb must be rejected");
+        assert!(err.contains("exceeds maximum 4096 bytes"), "{err}");
+
+        // 3. Uncompressed body exceeding cap is also refused.
+        let err = decode_gateway_request_body_capped(&mk_req(None, vec![b'x'; 5000]), 4096)
+            .await
+            .expect_err("oversized raw body must be rejected");
+        assert!(err.contains("exceeds maximum 4096 bytes"), "{err}");
     }
 }

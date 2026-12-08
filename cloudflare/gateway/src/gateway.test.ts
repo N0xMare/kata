@@ -1674,6 +1674,7 @@ test("Cloudflare GatewayDO S3 parity: single-flight OAuth refresh coalescing, Cl
     .at(-1)!;
   assert.equal(agOAuthCall.headers.get("authorization"), "Bearer google-access-fresh");
   assert.equal(JSON.parse(agOAuthCall.body).project, "proj-antigravity-9");
+  assert.equal(JSON.parse(agOAuthCall.body).model, "gemini-2.5-pro");
   assert.deepEqual(engine.listMarks("sl-ag-oauth")[0].terminal, {
     kind: "completed",
     usage: {
@@ -1685,4 +1686,85 @@ test("Cloudflare GatewayDO S3 parity: single-flight OAuth refresh coalescing, Cl
     },
     delivered: true,
   });
+
+  // 7. Model allowlist & pricing bypass regression: mismatched body `model` vs
+  //    `x-kata-model` inside pre-wrapped `{"request": {...}}` MUST fail 400
+  //    BEFORE opening any mark or sending upstream.
+  const callsBeforeConflict = seenUpstreamCalls.length;
+  const conflictResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/antigravity",
+      sliceId: "sl-ag-oauth",
+      attemptId: "att-ag-oauth",
+      nodeIncarnation: 1,
+      loginMode: "google_oauth",
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        [HEADER_MODEL]: "gemini-2.5-pro",
+        [HEADER_UPSTREAM_ACTION]: "generateContent",
+      },
+      body: { model: "gemini-2.5-ultra-unpermitted", request: { contents: [] } },
+    }),
+  );
+  assert.equal(conflictResp.status, 400);
+  assert.equal(seenUpstreamCalls.length, callsBeforeConflict);
+  assert.equal(engine.listMarks("sl-ag-oauth").length, 1);
+
+  // Pre-wrapped `{"request": {...}}` without `model` MUST have the admitted
+  // `x-kata-model` stamped onto `parsed.model`.
+  const prewrappedResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/antigravity",
+      sliceId: "sl-ag-oauth",
+      attemptId: "att-ag-oauth",
+      nodeIncarnation: 1,
+      loginMode: "google_oauth",
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        [HEADER_MODEL]: "gemini-2.5-pro",
+        [HEADER_UPSTREAM_ACTION]: "generateContent",
+      },
+      body: { request: { contents: [{ role: "user", parts: [{ text: "wrapped" }] }] } },
+    }),
+  );
+  assert.equal(prewrappedResp.status, 200);
+  const prewrappedUpstream = seenUpstreamCalls
+    .filter((c) => c.url.includes("mock-antigravity.test"))
+    .at(-1)!;
+  assert.equal(JSON.parse(prewrappedUpstream.body).model, "gemini-2.5-pro");
+  assert.equal(JSON.parse(prewrappedUpstream.body).project, "proj-antigravity-9");
+
+  // 8. Control plane fail-closed check: missing/blank `KATA_GATEWAY_CONTROL_TOKEN`
+  //    MUST fail closed with 503 and NEVER accept `"Bearer undefined"` or `"Bearer "`.
+  const noTokenHandler = createGatewayFetchHandler(
+    engine,
+    { ...env, KATA_GATEWAY_CONTROL_TOKEN: "" },
+    mockFetch,
+    () => clockMs,
+    execCtx,
+  );
+  const missingTokenHandler = createGatewayFetchHandler(
+    engine,
+    { ...env, KATA_GATEWAY_CONTROL_TOKEN: undefined as unknown as string },
+    mockFetch,
+    () => clockMs,
+    execCtx,
+  );
+  for (const h of [noTokenHandler, missingTokenHandler]) {
+    for (const auth of ["Bearer undefined", "Bearer ", ""]) {
+      const resp = await h(
+        new Request("https://gw.example.test/control/v1/oauth/credentials", {
+          method: "GET",
+          headers: auth ? { authorization: auth } : {},
+        }),
+      );
+      assert.equal(resp.status, 503);
+    }
+  }
 });

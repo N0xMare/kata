@@ -1694,10 +1694,11 @@ fn lock_path_for(path: &Path) -> PathBuf {
 
 fn truncate_err(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.len() <= 200 {
+    if trimmed.chars().count() <= 200 {
         trimmed.to_owned()
     } else {
-        format!("{}...", &trimmed[..200])
+        let prefix: String = trimmed.chars().take(200).collect();
+        format!("{prefix}...")
     }
 }
 
@@ -2366,5 +2367,21 @@ pub fn merge_claude_oauth_beta_header(existing: Option<&str>) -> String {
                 format!("{raw},{CLAUDE_OAUTH_BETA}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_err_handles_multibyte_utf8_boundaries() {
+        let accented = "é".repeat(150); // 300 bytes, 150 chars
+        assert_eq!(truncate_err(&accented), accented);
+
+        let emojis = "🚀".repeat(250); // 1000 bytes, 250 chars
+        let truncated = truncate_err(&emojis);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 203);
     }
 }

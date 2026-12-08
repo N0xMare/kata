@@ -1164,4 +1164,212 @@ async fn google_antigravity_gateway_proxy_api_key_and_oauth_metering_and_allowli
         read_marks_readonly_sqlite(&db_path, "sl-ag-oauth"),
         vec![("completed".to_owned(), 25, 8)]
     );
+
+    // Model allowlist & pricing bypass regression: `x-kata-model: gemini-2.5-pro`
+    // paired with a conflicting body `"model": "gemini-2.5-ultra-unpermitted"`
+    // inside a pre-wrapped `{"request": {...}}` envelope MUST be refused 400
+    // BEFORE opening any mark or contacting upstream!
+    *seen_ag_auth.lock() = (String::new(), serde_json::Value::Null);
+    let conflict_err = node
+        .post_model_request(
+            ModelProtocol::GoogleAntigravity,
+            "sl-ag-oauth",
+            "att-ag-oauth",
+            1,
+            Some(LoginMode::GoogleOAuth),
+            &[
+                (HEADER_MODEL, "gemini-2.5-pro"),
+                (HEADER_UPSTREAM_ACTION, "generateContent"),
+            ],
+            br#"{"model":"gemini-2.5-ultra-unpermitted","request":{"contents":[]}}"#.to_vec(),
+        )
+        .await
+        .expect_err("conflicting body model vs x-kata-model must be refused");
+    assert!(
+        conflict_err.to_string().contains("conflicts"),
+        "{conflict_err}"
+    );
+    assert_eq!(
+        seen_ag_auth.lock().0,
+        "",
+        "conflicting model must never reach upstream"
+    );
+    assert_eq!(
+        read_marks_readonly_sqlite(&db_path, "sl-ag-oauth").len(),
+        1,
+        "conflicting model must open ZERO marks"
+    );
+
+    // Pre-wrapped `{"request": {...}}` omitting `model` MUST have the admitted
+    // `x-kata-model` stamped onto `parsed["model"]` before reaching upstream!
+    let prewrapped_resp = node
+        .post_model_request(
+            ModelProtocol::GoogleAntigravity,
+            "sl-ag-oauth",
+            "att-ag-oauth",
+            1,
+            Some(LoginMode::GoogleOAuth),
+            &[
+                (HEADER_MODEL, "gemini-2.5-pro"),
+                (HEADER_UPSTREAM_ACTION, "generateContent"),
+            ],
+            br#"{"request":{"contents":[{"role":"user","parts":[{"text":"wrapped"}]}]}}"#.to_vec(),
+        )
+        .await
+        .expect("prewrapped antigravity google oauth");
+    assert_eq!(prewrapped_resp.status_code, 200);
+    let (_, wrapped_json) = seen_ag_auth.lock().clone();
+    assert_eq!(wrapped_json["model"], "gemini-2.5-pro");
+    assert_eq!(wrapped_json["project"], "proj-ag-123");
+}
+
+/// Verify that if a downstream HTTP client disconnects while the gateway is
+/// awaiting an async OAuth token refresh (zero upstream bytes dispatched),
+/// `PreForwardMarkGuard` closes the opened mark as `NotForwarded` rather than
+/// leaking an orphaned `Open` mark that would poison bounded scopes.
+#[tokio::test]
+async fn client_disconnect_during_slow_oauth_refresh_closes_mark_not_forwarded() {
+    use std::time::Duration;
+
+    use axum::Json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("gw.db");
+    let login_dir = tmp.path().join("logins");
+    ensure_owner_only_dir(&login_dir).unwrap();
+    let refresh_entered = Arc::new(tokio::sync::Notify::new());
+    let refresh_entered_srv = Arc::clone(&refresh_entered);
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
+
+    let mock_router = Router::new()
+        .route(
+            "/v1/oauth/token",
+            post(move || {
+                let notify = Arc::clone(&refresh_entered_srv);
+                async move {
+                    notify.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Json(serde_json::json!({
+                        "access_token": "never-needed",
+                        "refresh_token": "never-needed-r",
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move || {
+                let hits = Arc::clone(&upstream_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "id": "msg_unexpected",
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }))
+                }
+            }),
+        );
+    let mock_base = spawn_router(mock_router).await;
+
+    let issuer = OAuthIssuerConfig {
+        claude_token_url: format!("{mock_base}/v1/oauth/token"),
+        ..OAuthIssuerConfig::default()
+    };
+    let oauth_store = Arc::new(GatewayOAuthStore::new(&login_dir, issuer).unwrap());
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let state = Arc::new(
+        GatewayServerState::new(
+            journal,
+            GatewayServerConfig {
+                control_bearer_token: "ctrl-disconnect".to_owned(),
+                max_auth_skew_ms: kata_gateway::MAX_AUTH_SKEW_MS,
+                upstreams: HashMap::new(),
+            },
+        )
+        .unwrap()
+        .with_oauth_store(oauth_store)
+        .with_anthropic_base_url(&mock_base),
+    );
+    let gw_base = spawn_router(gateway_router(state)).await;
+
+    let ctrl = GatewayControlClient::new(&gw_base, "ctrl-disconnect").unwrap();
+    ctrl.upsert_oauth_credential(&OAuthCredentialUpsertRequest {
+        provider: OAuthProvider::Claude.as_str().to_owned(),
+        access_token: "claude-expired-tok".to_owned(),
+        refresh_token: "claude-refresh-slow".to_owned(),
+        expires_at_unix_ms: Some(1_000), // already expired -> forces refresh
+        account_id: Some("acct-1".to_owned()),
+        organization_id: Some("org-1".to_owned()),
+        scopes: vec!["user:inference".to_owned()],
+        fedramp: false,
+        project: None,
+    })
+    .await
+    .unwrap();
+
+    let node_sk = SigningKey::from_seed([44u8; 32]);
+    let node_pub = hex::encode(node_sk.verifying_key().to_bytes());
+    let now_ms = unix_now_ms();
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-drop-refresh".to_owned(),
+        attempt_id: "att-drop-refresh".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-drop".to_owned(),
+        node_public_key_hex: node_pub,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::AnthropicMessages,
+        login_mode: LoginMode::ClaudeOAuth,
+        allowed_models: vec!["claude-sonnet-4-6".to_owned()],
+        model_rates: BTreeMap::new(),
+        deadline_unix_ms: now_ms + 30_000,
+        scopes: Vec::new(),
+        grant_tokens: Some(1_000),
+        grant_cost_micros: None,
+    })
+    .await
+    .unwrap();
+
+    let node = GatewayNodeClient::new(&gw_base, node_sk).unwrap();
+    let req_task = tokio::spawn(async move {
+        let _ = node
+            .post_model_request(
+                ModelProtocol::AnthropicMessages,
+                "sl-drop-refresh",
+                "att-drop-refresh",
+                1,
+                Some(LoginMode::ClaudeOAuth),
+                &[],
+                br#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[]}"#.to_vec(),
+            )
+            .await;
+    });
+
+    // Wait until the gateway has opened Mark 1 and entered the slow OAuth refresh.
+    tokio::time::timeout(Duration::from_secs(5), refresh_entered.notified())
+        .await
+        .expect("gateway entered slow OAuth refresh");
+    // Abort the client task, closing the TCP socket immediately.
+    req_task.abort();
+    let _ = req_task.await;
+
+    // Poll briefly for Axum to observe the closed socket and drop the handler future.
+    let mut terminal = None;
+    for _ in 0..40 {
+        let marks = ctrl.list_marks(Some("sl-drop-refresh")).await.unwrap();
+        if let Some(m) = marks.first()
+            && !matches!(m.terminal, MarkTerminal::Open)
+        {
+            terminal = Some(m.terminal.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        matches!(terminal, Some(MarkTerminal::NotForwarded { .. })),
+        "disconnected client during OAuth refresh must settle mark as NotForwarded, got {terminal:?}"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 }

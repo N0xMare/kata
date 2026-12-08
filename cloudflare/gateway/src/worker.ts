@@ -360,7 +360,20 @@ function prepareAntigravityOAuthBody(
       "GoogleAntigravity request body must be a JSON object",
     );
   }
-  if (parsed.request && typeof parsed.request === "object") {
+  if (parsed.request && typeof parsed.request === "object" && !Array.isArray(parsed.request)) {
+    if (
+      parsed.model !== undefined &&
+      parsed.model !== null &&
+      (typeof parsed.model !== "string" || parsed.model !== model)
+    ) {
+      throw new GatewayRefusalError(
+        "invalid_request",
+        `GoogleAntigravity body model conflicts with admitted model ${model}`,
+      );
+    }
+    // Always stamp the admitted model onto the forwarded envelope so a caller
+    // cannot smuggle an unpermitted or unpriced model inside `{"request": {...}}`.
+    parsed.model = model;
     if (project && (!parsed.project || typeof parsed.project !== "string")) {
       parsed.project = project;
     }
@@ -551,8 +564,20 @@ export function createGatewayFetchHandler(
 
       // ── Control plane routes (/control/v1/*) ─────────────────────────────
       if (path.startsWith("/control/v1/")) {
+        const controlToken =
+          typeof env.KATA_GATEWAY_CONTROL_TOKEN === "string"
+            ? env.KATA_GATEWAY_CONTROL_TOKEN.trim()
+            : "";
+        if (!controlToken) {
+          return jsonError(
+            503,
+            "invalid_request",
+            "gateway control bearer token is not configured",
+            false,
+          );
+        }
         const auth = request.headers.get("authorization") ?? "";
-        const expected = `Bearer ${env.KATA_GATEWAY_CONTROL_TOKEN}`;
+        const expected = `Bearer ${controlToken}`;
         if (!constantTimeEqual(auth, expected)) {
           return jsonError(401, "invalid_signature", "invalid control bearer token", false);
         }
@@ -702,20 +727,42 @@ export function createGatewayFetchHandler(
         }
       }
 
-      let model =
+      let parsedBody: Record<string, unknown> | null = null;
+      try {
+        const rawParsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as unknown;
+        if (rawParsed && typeof rawParsed === "object" && !Array.isArray(rawParsed)) {
+          parsedBody = rawParsed as Record<string, unknown>;
+        }
+      } catch {
+        // handled below
+      }
+      if (protocol === "google_antigravity" && parsedBody === null) {
+        return jsonError(
+          400,
+          "invalid_request",
+          "GoogleAntigravity request body must be a JSON object",
+        );
+      }
+
+      const headerModel =
         protocol === "google_antigravity"
           ? (request.headers.get(HEADER_MODEL)?.trim() ?? "")
           : "";
-      if (!model) {
-        try {
-          const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as { model?: unknown };
-          if (typeof parsed.model === "string") {
-            model = parsed.model;
-          }
-        } catch {
-          // handled below
-        }
+      const bodyModelVal = parsedBody ? parsedBody.model : undefined;
+      if (
+        headerModel &&
+        bodyModelVal !== undefined &&
+        bodyModelVal !== null &&
+        (typeof bodyModelVal !== "string" || bodyModelVal !== headerModel)
+      ) {
+        return jsonError(
+          400,
+          "invalid_request",
+          `request body \`model\` conflicts with \`${HEADER_MODEL}\` header`,
+        );
       }
+      const model =
+        headerModel || (typeof bodyModelVal === "string" ? bodyModelVal : "");
       if (!model) {
         return jsonError(400, "invalid_request", "request JSON must declare non-empty `model`");
       }

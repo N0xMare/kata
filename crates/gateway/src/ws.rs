@@ -181,7 +181,12 @@ pub(crate) async fn handle_proxy_responses_ws(
         }
     }
 
-    // 3. Verify slice authorization before dialing upstream.
+    // 3. Register active slice cancellation handle BEFORE verifying slice state so
+    //    a concurrent `SliceRevoke` arriving between check and registration cannot
+    //    slip past and leave an idle upgraded WS connection alive.
+    let (mut revoke_rx, active_guard) = state.register_active_slice(&auth.slice_id);
+
+    // 4. Verify slice authorization before dialing upstream.
     let slice = match state.journal().verify_slice_for_ws(
         &auth.slice_id,
         &auth.attempt_id,
@@ -193,10 +198,6 @@ pub(crate) async fn handle_proxy_responses_ws(
         Ok(s) => s,
         Err(err) => return contract_error_to_response(&err),
     };
-
-    // 4. Register active slice cancellation handle BEFORE connecting upstream so
-    //    a concurrent `SliceRevoke` never slips past registration.
-    let (mut revoke_rx, active_guard) = state.register_active_slice(&slice.slice_id);
 
     // 5. Connect upstream WebSocket with gateway-injected credentials.
     let upstream_ws = match connect_upstream_ws(&state, &slice, &headers, &mut revoke_rx).await {
