@@ -111,7 +111,9 @@ struct CreateExecutionBody {
     target: Option<String>,
 }
 
-async fn create_execution(
+/// Also the admission seam of [`crate::webhooks`]: a trigger admits through this
+/// handler itself, so it takes the same confined compile and checked submit.
+pub(crate) async fn create_execution(
     State(state): State<AppState>,
     Json(raw_body): Json<serde_json::Value>,
 ) -> impl IntoResponse {

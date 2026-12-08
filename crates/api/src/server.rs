@@ -220,7 +220,12 @@ impl ApiServer {
 
         // Public routes served outside the auth middleware:
         // `/api/v1/health` so monitoring scrapes don't need a token.
-        let mut public_routes = Router::new().route("/api/v1/health", get(health_handler));
+        // `/api/v1/webhooks/github`, whose authentication is the delivery's
+        // HMAC-SHA256 signature (a GitHub hook cannot hold a bearer token); it
+        // fails closed `503` when no webhook secret is configured.
+        let mut public_routes = Router::new()
+            .route("/api/v1/health", get(health_handler))
+            .nest("/api/v1", rest::webhooks::ingress_router());
 
         // Protected routes: REST. Whether the bearer-token middleware is
         // applied depends on `config.auth`.

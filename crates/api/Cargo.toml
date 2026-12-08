@@ -43,6 +43,13 @@ metrics.workspace = true
 futures.workspace = true
 ulid.workspace = true
 thiserror.workspace = true
+# Webhook ingress: HMAC-SHA256 signature verification and the payload digest.
+sha2.workspace = true
+# `webhooks.db`, the webhook delivery ledger and trigger registry.
+rusqlite.workspace = true
+# The GitHub reporter's REST client, and the crypto provider it installs.
+reqwest.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
 kata-vcs = { path = "../vcs" }

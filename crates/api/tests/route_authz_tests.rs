@@ -15,7 +15,12 @@
 //! * (f) a forged / corrupt signature is rejected (401);
 //! * (g) a deleted route answers the router's generic 404;
 //! * (h) on a NON-loopback bind the attachment handshake (`/api/v1/system/status`),
-//!   public on loopback, fails closed to `Admin`.
+//!   public on loopback, fails closed to `Admin`;
+//! * (i) `POST /api/v1/webhooks/github` never takes a bearer token on any bind —
+//!   its authentication is the delivery's HMAC signature — and refuses `503`
+//!   when no webhook secret is configured;
+//! * (j) `GET /api/v1/triggers` is `Operate`; registering / removing a trigger is
+//!   `Admin`.
 //!
 //! "Accepted" means the request passed authentication + authorization: it is not
 //! `401`/`403`. On a stateless test node the handler beyond the gate typically
@@ -450,6 +455,78 @@ async fn deleted_routes_answer_the_routers_generic_not_found() {
             got, post_to_an_execution,
             "POST /api/v1/executions/signal-with-start must answer what a POST to any \
              execution id answers"
+        );
+    }
+}
+
+/// `POST /api/v1/webhooks/github` is mounted OUTSIDE the bearer middleware on
+/// loopback and remote binds alike — a GitHub hook cannot hold a kata token, and
+/// the delivery's HMAC-SHA256 signature is its authentication. With no webhook
+/// secret configured it refuses `503` (fail closed), never `401` from a token
+/// check it does not take.
+///
+/// **Would red if:** the ingress were nested in `rest_router` (it would 401
+/// every real delivery), or an unconfigured ingress let a request through.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn webhook_ingress_is_signature_authenticated_and_fails_closed() {
+    let hex_key = hex::encode(home_key().verifying_key().to_bytes());
+    let remote = ApiConfig {
+        bind: "0.0.0.0:0".into(),
+        auth: ApiAuthConfig::SignedToken {
+            verifying_key_env: None,
+            verifying_key_file: Some(verifying_key_file(&hex_key)),
+        },
+    };
+    for cfg in [signed_config(), remote, disabled_config()] {
+        for bearer in [None, Some(forged_bearer())] {
+            let got = status(
+                &cfg,
+                Method::POST,
+                "/api/v1/webhooks/github",
+                bearer.as_deref(),
+            )
+            .await;
+            assert_eq!(
+                got,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "an unconfigured ingress fails closed on {}",
+                cfg.bind
+            );
+        }
+    }
+}
+
+/// The trigger routes: listing is `Operate`, registering and removing is
+/// `Admin` (a trigger admits workflows on an outside party's say-so).
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn trigger_routes_list_at_operate_and_mutate_at_admin() {
+    let cfg = signed_config();
+    let operate = bearer(ApiScope::Operate);
+    let approve = bearer(ApiScope::Approve);
+    let admin = bearer(ApiScope::Admin);
+    let got = status(&cfg, Method::GET, "/api/v1/triggers", Some(&operate)).await;
+    assert_ne!(got, StatusCode::UNAUTHORIZED);
+    assert_ne!(got, StatusCode::FORBIDDEN, "GET /triggers is Operate");
+    for (method, uri) in [
+        (Method::POST, "/api/v1/triggers"),
+        (Method::DELETE, "/api/v1/triggers/nightly"),
+    ] {
+        for token in [&operate, &approve] {
+            assert_eq!(
+                status(&cfg, method.clone(), uri, Some(token)).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must 403 below Admin"
+            );
+        }
+        let got = status(&cfg, method.clone(), uri, Some(&admin)).await;
+        assert_ne!(got, StatusCode::UNAUTHORIZED);
+        assert_ne!(got, StatusCode::FORBIDDEN, "{method} {uri} accepts Admin");
+        assert_eq!(
+            status(&cfg, method.clone(), uri, None).await,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} needs a token"
         );
     }
 }

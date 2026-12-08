@@ -17,3 +17,4 @@ pub mod rest;
 pub mod server;
 pub mod state;
 pub mod version;
+pub mod webhooks;

@@ -207,7 +207,8 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/version"
             | "/api/v1/deployment/facts"
             | "/api/v1/workers"
-            | "/api/v1/workspace",
+            | "/api/v1/workspace"
+            | "/api/v1/triggers",
         )
         | (
             &Method::POST,
@@ -233,6 +234,17 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             | "/api/v1/executions/{id}/factory/apply"
             | "/api/v1/executions/{id}/factory/finalize",
         ) => ApiScope::Approve,
+
+        // --- ADMIN: trigger registration ----------------------------------
+        // A trigger admits workflows on an outside party's say-so (a GitHub
+        // delivery, a cron slot) with no further token, so registering or
+        // removing one is Admin. Named explicitly, though the fail-closed arm
+        // below would answer the same. `POST /api/v1/webhooks/github` never
+        // reaches this middleware: it is mounted public and authenticated by its
+        // HMAC-SHA256 signature (`crate::webhooks::github::verify_signature`).
+        (&Method::POST, "/api/v1/triggers") | (&Method::DELETE, "/api/v1/triggers/{id}") => {
+            ApiScope::Admin
+        }
 
         // --- Unified operation route: scope is per-operation --------------
         (&Method::POST, "/api/v1/ops/{operation}") => ops_required_scope(uri_path),
@@ -427,6 +439,26 @@ mod tests {
         );
         assert_eq!(
             required_scope(&Method::POST, None, "/api/v1/never-classified"),
+            ApiScope::Admin
+        );
+    }
+
+    #[test]
+    fn trigger_routes_read_at_operate_and_mutate_at_admin() {
+        assert_eq!(
+            required_scope(&Method::GET, Some("/api/v1/triggers"), "/api/v1/triggers"),
+            ApiScope::Operate
+        );
+        assert_eq!(
+            required_scope(&Method::POST, Some("/api/v1/triggers"), "/api/v1/triggers"),
+            ApiScope::Admin
+        );
+        assert_eq!(
+            required_scope(
+                &Method::DELETE,
+                Some("/api/v1/triggers/{id}"),
+                "/api/v1/triggers/nightly"
+            ),
             ApiScope::Admin
         );
     }

@@ -13,6 +13,7 @@ pub mod ops;
 pub(crate) mod page;
 pub mod system;
 pub mod version;
+pub mod webhooks;
 pub mod workers;
 pub mod workflows;
 pub mod workspace;
@@ -158,6 +159,7 @@ pub fn rest_router() -> Router<AppState> {
         .merge(events::router())
         .merge(memory::router())
         .merge(version::router())
+        .merge(webhooks::router())
         .merge(workers::router())
         .merge(workspace::router())
 }

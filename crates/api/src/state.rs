@@ -42,6 +42,9 @@ pub struct AppState {
     /// Node identity and API-process start time surfaced by
     /// `GET /api/v1/system/status`.
     pub runtime: Arc<RuntimeStatus>,
+    /// Signed-webhook and cron trigger subsystem. `None` when not configured:
+    /// `POST /api/v1/webhooks/github` and the trigger routes then answer `503`.
+    pub webhooks: Option<Arc<crate::webhooks::WebhookService>>,
 }
 
 /// Runtime identity for the API process.
@@ -174,6 +177,7 @@ impl AppState {
             deployment_facts: None,
             eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
+            webhooks: None,
         }
     }
 
@@ -192,6 +196,7 @@ impl AppState {
             deployment_facts: None,
             eval_child_program: None,
             runtime: Arc::new(RuntimeStatus::unknown()),
+            webhooks: None,
         }
     }
 
@@ -227,6 +232,13 @@ impl AppState {
     #[must_use]
     pub fn with_eval_child_program(mut self, program: kata_eval_child::EvalChildProgram) -> Self {
         self.eval_child_program = Some(program);
+        self
+    }
+
+    /// Attach the signed-webhook and cron trigger subsystem.
+    #[must_use]
+    pub fn with_webhooks(mut self, webhooks: Arc<crate::webhooks::WebhookService>) -> Self {
+        self.webhooks = Some(webhooks);
         self
     }
 
