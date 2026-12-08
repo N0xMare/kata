@@ -313,6 +313,21 @@ mode; `jailer` mode stays on cold boot fail-closed):
     fail-closed if either reseeding or clock sync fails, and mounts a fresh
     per-attempt `/work` `tmpfs`.
 
+- **Operator CLI & NixOS opt-in (`kata-worker connect`, disabled by default):**
+  - `--firecracker-warm-snapshots` (`KATA_FIRECRACKER_WARM_SNAPSHOTS=1`): enables
+    `WarmSnapshotStore` with `capture_on_miss = true` on `--isolation microvm`
+    nodes (refused fail-closed under `--isolation oci` or when combined with
+    `--firecracker-jailer-*`).
+  - `--firecracker-snapshot-dir <path>` (`KATA_FIRECRACKER_SNAPSHOT_DIR`):
+    optional directory override storing `<key_hex>/` warm snapshots (defaults to
+    `<state_dir>/fc-snapshots`; requires `--firecracker-warm-snapshots`).
+  - `--firecracker-snapshot-max-entries <N>`
+    (`KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES`): optional bounded-LRU entry cap
+    (default `8`, must be `>= 1`; requires `--firecracker-warm-snapshots`).
+  - On NixOS, configure declaratively via
+    `services.kata.node.firecracker.warmSnapshots.{enable,dir,maxEntries}` in
+    `nix/modules/kata-node.nix` (disabled by default).
+
 ## Acceptance criteria
 
 - Host-free tests pin `config/firecracker-pin.toml` parsing/refusals,

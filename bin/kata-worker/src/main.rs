@@ -292,6 +292,43 @@ struct ConnectArgs {
     /// client secret (`CF-Access-Client-Secret`). Execution nodes never take inline secrets.
     #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
     gateway_cf_access_client_secret_file: Option<PathBuf>,
+    /// Optional Model Gateway base URL (`http://...`, `https://...`, `ws://...`, or `wss://...`).
+    /// Enforces strict zero-credential Model Gateway posture on this node: refuses to read
+    /// any local provider API key or login file from disk or env, and refuses slices targeting
+    /// any other gateway URL.
+    #[arg(long, env = "KATA_GATEWAY_URL")]
+    gateway_url: Option<String>,
+    /// Enable digest-pinned Firecracker microVM warm snapshots for sub-15 ms KVM clone restores
+    /// (`--isolation microvm` direct unprivileged mode only; ADR 0006 §7).
+    #[arg(
+        long,
+        env = "KATA_FIRECRACKER_WARM_SNAPSHOTS",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    firecracker_warm_snapshots: bool,
+    /// Optional directory override storing Firecracker warm snapshots
+    /// (defaults to `<state_dir>/fc-snapshots`; requires `--firecracker-warm-snapshots`).
+    #[arg(long, env = "KATA_FIRECRACKER_SNAPSHOT_DIR")]
+    firecracker_snapshot_dir: Option<PathBuf>,
+    /// Optional maximum warm snapshot entries retained in the bounded LRU store
+    /// (default 8; requires `--firecracker-warm-snapshots`, must be >= 1).
+    #[arg(long, env = "KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES")]
+    firecracker_snapshot_max_entries: Option<usize>,
+    /// Optional local NVMe directory backing the scoped hermetic capsule build-cache proxy
+    /// (`--isolation oci` only; mutually exclusive with `--build-cache-r2`; ADR 0007).
+    #[arg(long, env = "KATA_BUILD_CACHE_DIR")]
+    build_cache_dir: Option<PathBuf>,
+    /// Back the scoped hermetic capsule build-cache proxy with Cloudflare R2 using
+    /// `--r2-endpoint`/`--r2-bucket` and `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`
+    /// (`--isolation oci` only; mutually exclusive with `--build-cache-dir`; ADR 0007).
+    #[arg(
+        long,
+        env = "KATA_BUILD_CACHE_R2",
+        default_value_t = false,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    build_cache_r2: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -462,7 +499,17 @@ fn main() -> Result<()> {
                 node_cache_bytes,
                 gateway_cf_access_client_id,
                 gateway_cf_access_client_secret_file,
+                gateway_url,
+                firecracker_warm_snapshots,
+                firecracker_snapshot_dir,
+                firecracker_snapshot_max_entries,
+                build_cache_dir,
+                build_cache_r2,
             } = *args;
+            let gateway_url = gateway_url
+                .as_deref()
+                .map(kata_worker::remote_node::validate_gateway_url)
+                .transpose()?;
             let gateway_cf_access = kata_worker::remote_node::CfAccessAuth::resolve_optional(
                 gateway_cf_access_client_id.as_deref(),
                 gateway_cf_access_client_secret_file.as_deref(),
@@ -491,6 +538,32 @@ fn main() -> Result<()> {
                 ),
             };
             let isolation_class: kata_types::sandbox::IsolationClass = isolation.into();
+            let firecracker_jailer = resolve_firecracker_jailer_config(
+                isolation_class,
+                firecracker_jailer_bin,
+                firecracker_jailer_uid,
+                firecracker_jailer_gid,
+                firecracker_jailer_chroot_base,
+                firecracker_jailer_netns,
+                firecracker_jailer_new_pid_ns,
+                firecracker_jailer_cgroup_version,
+            )?;
+            let firecracker_warm_snapshots = resolve_firecracker_warm_snapshots_config(
+                isolation_class,
+                firecracker_jailer.is_some(),
+                &state_dir,
+                firecracker_warm_snapshots,
+                firecracker_snapshot_dir,
+                firecracker_snapshot_max_entries,
+            )?;
+            let build_cache_store = resolve_build_cache_store(
+                isolation_class,
+                build_cache_dir,
+                build_cache_r2,
+                r2_endpoint.as_deref(),
+                r2_bucket.as_deref(),
+                &r2_region,
+            )?;
             let (firecracker_binaries, firecracker_env_erofs) = match isolation_class {
                 kata_types::sandbox::IsolationClass::Oci => (None, None),
                 kata_types::sandbox::IsolationClass::MicroVm => {
@@ -516,16 +589,6 @@ fn main() -> Result<()> {
                     (Some(bins), env_erofs)
                 }
             };
-            let firecracker_jailer = resolve_firecracker_jailer_config(
-                isolation_class,
-                firecracker_jailer_bin,
-                firecracker_jailer_uid,
-                firecracker_jailer_gid,
-                firecracker_jailer_chroot_base,
-                firecracker_jailer_netns,
-                firecracker_jailer_new_pid_ns,
-                firecracker_jailer_cgroup_version,
-            )?;
             let cfg = kata_worker::remote_node::RemoteNodeConnectConfig {
                 control_url,
                 control_public_key,
@@ -541,6 +604,9 @@ fn main() -> Result<()> {
                 firecracker_env_erofs,
                 firecracker_cache_dir,
                 firecracker_jailer,
+                firecracker_warm_snapshots,
+                build_cache_store,
+                gateway_url,
                 gateway_cf_access,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
@@ -1424,6 +1490,128 @@ fn resolve_firecracker_jailer_config(
     Ok(Some(cfg))
 }
 
+fn resolve_firecracker_warm_snapshots_config(
+    isolation_class: kata_types::sandbox::IsolationClass,
+    jailer_enabled: bool,
+    state_dir: &Path,
+    enabled: bool,
+    snapshot_dir: Option<PathBuf>,
+    max_entries: Option<usize>,
+) -> Result<Option<kata_worker::capsule_route::FirecrackerWarmSnapshotsOptions>> {
+    if !enabled {
+        if snapshot_dir.is_some() {
+            bail!(
+                "firecracker_warm_snapshots_incomplete: --firecracker-snapshot-dir requires \
+                 --firecracker-warm-snapshots"
+            );
+        }
+        if max_entries.is_some() {
+            bail!(
+                "firecracker_warm_snapshots_incomplete: --firecracker-snapshot-max-entries \
+                 requires --firecracker-warm-snapshots"
+            );
+        }
+        return Ok(None);
+    }
+    if isolation_class != kata_types::sandbox::IsolationClass::MicroVm {
+        bail!(
+            "firecracker_warm_snapshots_requires_microvm: --firecracker-warm-snapshots requires \
+             --isolation microvm"
+        );
+    }
+    if jailer_enabled {
+        bail!(
+            "firecracker_warm_snapshots_incompatible_with_jailer: --firecracker-warm-snapshots \
+             is not supported with --firecracker-jailer-* (ADR 0006 §7)"
+        );
+    }
+    let resolved_max =
+        max_entries.unwrap_or(kata_worker::firecracker_snapshot::DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES);
+    if resolved_max == 0 {
+        bail!(
+            "firecracker_warm_snapshots_invalid: --firecracker-snapshot-max-entries must be >= 1"
+        );
+    }
+    let resolved_dir = match snapshot_dir {
+        Some(dir) => {
+            if dir.as_os_str().is_empty() {
+                bail!(
+                    "firecracker_warm_snapshots_invalid: --firecracker-snapshot-dir must not be \
+                     empty"
+                );
+            }
+            dir
+        }
+        None => state_dir.join("fc-snapshots"),
+    };
+    Ok(Some(
+        kata_worker::capsule_route::FirecrackerWarmSnapshotsOptions {
+            snapshot_dir: Some(resolved_dir),
+            config: kata_worker::firecracker_snapshot::WarmSnapshotConfig {
+                max_entries: resolved_max,
+                max_total_bytes:
+                    kata_worker::firecracker_snapshot::DEFAULT_WARM_SNAPSHOT_MAX_TOTAL_BYTES,
+                capture_on_miss: true,
+            },
+        },
+    ))
+}
+
+fn resolve_build_cache_store(
+    isolation_class: kata_types::sandbox::IsolationClass,
+    build_cache_dir: Option<PathBuf>,
+    build_cache_r2: bool,
+    r2_endpoint: Option<&str>,
+    r2_bucket: Option<&str>,
+    r2_region: &str,
+) -> Result<Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>> {
+    if build_cache_dir.is_some() && build_cache_r2 {
+        bail!(
+            "build_cache_config_ambiguous: specify either --build-cache-dir or --build-cache-r2, \
+             not both"
+        );
+    }
+    if build_cache_dir.is_none() && !build_cache_r2 {
+        return Ok(None);
+    }
+    if isolation_class != kata_types::sandbox::IsolationClass::Oci {
+        bail!(
+            "build_cache_requires_oci: --build-cache-dir / --build-cache-r2 require --isolation \
+             oci (ADR 0007)"
+        );
+    }
+    if let Some(dir) = build_cache_dir {
+        if dir.as_os_str().is_empty() {
+            bail!("build_cache_invalid: --build-cache-dir must not be empty");
+        }
+        let store =
+            kata_content_plane::build_cache::LocalBuildCacheStore::new(&dir).map_err(|err| {
+                anyhow::anyhow!("init local build-cache store {}: {err}", dir.display())
+            })?;
+        return Ok(Some(std::sync::Arc::new(store)));
+    }
+    let endpoint = r2_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "build_cache_r2_incomplete: --build-cache-r2 requires --r2-endpoint (R2_ENDPOINT)"
+            )
+        })?;
+    let bucket = r2_bucket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "build_cache_r2_incomplete: --build-cache-r2 requires --r2-bucket (R2_BUCKET)"
+            )
+        })?;
+    let r2_cfg = load_r2_config_from_env(endpoint, bucket, r2_region)?;
+    let store = kata_content_plane::build_cache::R2BuildCacheStore::new(r2_cfg)
+        .map_err(|err| anyhow::anyhow!("init R2 build-cache store: {err}"))?;
+    Ok(Some(std::sync::Arc::new(store)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1774,5 +1962,202 @@ mod tests {
         })
         .expect_err("tampered env.erofs must be refused");
         assert!(err.to_string().contains("erofs_digest_mismatch"), "{err}");
+    }
+
+    #[test]
+    fn connect_cli_parses_and_validates_gateway_warm_snapshots_and_build_cache_flags() {
+        let base_connect = [
+            "kata-worker",
+            "connect",
+            "--control-url",
+            "wss://127.0.0.1:8440",
+            "--control-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--state-dir",
+            "/tmp/kata-node-state",
+            "--content-plane-url",
+            "http://127.0.0.1:8450",
+        ];
+
+        // 1. Firecracker warm snapshots + gateway-url parse cleanly.
+        let parsed = Cli::try_parse_from(base_connect.into_iter().chain([
+            "--isolation",
+            "microvm",
+            "--gateway-url",
+            "https://gw.example.test",
+            "--firecracker-warm-snapshots",
+            "--firecracker-snapshot-dir",
+            "/mnt/nvme/fc-snaps",
+            "--firecracker-snapshot-max-entries",
+            "4",
+        ]))
+        .expect("parse microvm connect with warm snapshots and gateway-url");
+        let Command::Connect(args) = parsed.command else {
+            panic!("expected Connect");
+        };
+        assert_eq!(args.gateway_url.as_deref(), Some("https://gw.example.test"));
+        assert!(args.firecracker_warm_snapshots);
+        assert_eq!(
+            args.firecracker_snapshot_dir,
+            Some(PathBuf::from("/mnt/nvme/fc-snaps"))
+        );
+        assert_eq!(args.firecracker_snapshot_max_entries, Some(4));
+
+        let ws_cfg = resolve_firecracker_warm_snapshots_config(
+            kata_types::sandbox::IsolationClass::MicroVm,
+            false,
+            Path::new("/tmp/state"),
+            true,
+            None,
+            None,
+        )
+        .expect("default warm snapshots valid")
+        .expect("Some(options)");
+        assert_eq!(
+            ws_cfg.snapshot_dir,
+            Some(PathBuf::from("/tmp/state/fc-snapshots"))
+        );
+        assert_eq!(
+            ws_cfg.config.max_entries,
+            kata_worker::firecracker_snapshot::DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES
+        );
+        assert!(ws_cfg.config.capture_on_miss);
+
+        // Fail-closed warm snapshot refusals.
+        assert!(
+            resolve_firecracker_warm_snapshots_config(
+                kata_types::sandbox::IsolationClass::Oci,
+                false,
+                Path::new("/tmp/state"),
+                true,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_warm_snapshots_requires_microvm")
+        );
+        assert!(
+            resolve_firecracker_warm_snapshots_config(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                true,
+                Path::new("/tmp/state"),
+                true,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_warm_snapshots_incompatible_with_jailer")
+        );
+        assert!(
+            resolve_firecracker_warm_snapshots_config(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                false,
+                Path::new("/tmp/state"),
+                false,
+                Some(PathBuf::from("/tmp/snaps")),
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_warm_snapshots_incomplete")
+        );
+        assert!(
+            resolve_firecracker_warm_snapshots_config(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                false,
+                Path::new("/tmp/state"),
+                true,
+                None,
+                Some(0),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("firecracker_warm_snapshots_invalid")
+        );
+
+        // 2. Build-cache proxy local & R2 flags parse and validate fail-closed.
+        let tmp = tempfile::tempdir().unwrap();
+        let bc_dir = tmp.path().join("bc");
+        let parsed_oci = Cli::try_parse_from(base_connect.into_iter().chain([
+            "--isolation",
+            "oci",
+            "--build-cache-dir",
+            bc_dir.to_str().unwrap(),
+        ]))
+        .expect("parse oci connect with --build-cache-dir");
+        let Command::Connect(oci_args) = parsed_oci.command else {
+            panic!("expected Connect");
+        };
+        let store = resolve_build_cache_store(
+            kata_types::sandbox::IsolationClass::Oci,
+            oci_args.build_cache_dir,
+            oci_args.build_cache_r2,
+            None,
+            None,
+            "auto",
+        )
+        .expect("valid local build cache")
+        .expect("Some(store)");
+        assert_eq!(
+            store.backend_name(),
+            kata_content_plane::build_cache::LOCAL_BUILD_CACHE_BACKEND
+        );
+
+        // Ambiguous local + R2 refused.
+        assert!(
+            resolve_build_cache_store(
+                kata_types::sandbox::IsolationClass::Oci,
+                Some(bc_dir.clone()),
+                true,
+                Some("https://acct.r2.cloudflarestorage.com"),
+                Some("bucket"),
+                "auto",
+            )
+            .map(|_| ())
+            .expect_err("ambiguous build cache must refuse")
+            .to_string()
+            .contains("build_cache_config_ambiguous")
+        );
+        // Build cache under microvm refused.
+        assert!(
+            resolve_build_cache_store(
+                kata_types::sandbox::IsolationClass::MicroVm,
+                Some(bc_dir),
+                false,
+                None,
+                None,
+                "auto",
+            )
+            .map(|_| ())
+            .expect_err("build cache under microvm must refuse")
+            .to_string()
+            .contains("build_cache_requires_oci")
+        );
+        // R2 build cache without endpoint/bucket refused.
+        assert!(
+            resolve_build_cache_store(
+                kata_types::sandbox::IsolationClass::Oci,
+                None,
+                true,
+                None,
+                Some("bucket"),
+                "auto",
+            )
+            .map(|_| ())
+            .expect_err("incomplete r2 build cache must refuse")
+            .to_string()
+            .contains("build_cache_r2_incomplete")
+        );
+        // Invalid gateway URL refused.
+        assert!(kata_worker::remote_node::validate_gateway_url("ftp://bad.example").is_err());
+        assert!(
+            kata_worker::remote_node::validate_gateway_url("https://user:pw@gw.example").is_err()
+        );
+        assert_eq!(
+            kata_worker::remote_node::validate_gateway_url("https://gw.example/").unwrap(),
+            "https://gw.example"
+        );
     }
 }

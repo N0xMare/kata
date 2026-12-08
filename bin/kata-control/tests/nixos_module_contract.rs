@@ -136,6 +136,14 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
         "KATA_FIRECRACKER_JAILER_UID=",
         "KATA_FIRECRACKER_JAILER_GID=",
         "KATA_FIRECRACKER_JAILER_CHROOT_BASE=",
+        "KATA_FIRECRACKER_WARM_SNAPSHOTS=1",
+        "KATA_FIRECRACKER_SNAPSHOT_DIR=",
+        "KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES=",
+        "KATA_BUILD_CACHE_DIR=",
+        "KATA_BUILD_CACHE_R2=1",
+        "KATA_GATEWAY_URL=",
+        "warmSnapshots =",
+        "buildCache =",
         "CAP_CHOWN",
         "CAP_SYS_CHROOT",
         "firecrackerPackage",
@@ -155,4 +163,35 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
         !node_nix.contains("KATA_CONTENT_PLANE_TOKEN=${cfg."),
         "nix/modules/kata-node.nix must not interpolate secrets into /nix/store unit files; use environmentFile"
     );
+    assert!(
+        !node_nix.contains("R2_SECRET_ACCESS_KEY=${cfg."),
+        "nix/modules/kata-node.nix must not interpolate R2 secrets into /nix/store unit files; use environmentFile"
+    );
+}
+
+#[test]
+fn kata_control_nixos_module_wires_webhooks_without_inlining_secrets() {
+    let root = workspace_root();
+    let control_nix = std::fs::read_to_string(root.join("nix/modules/kata-control.nix"))
+        .expect("read kata-control.nix");
+
+    for required in [
+        "webhooks = {",
+        "KATA_WEBHOOK_SECRET_FILE=",
+        "KATA_WEBHOOK_STATE_DIR=",
+        "KATA_GITHUB_TOKEN_FILE=",
+        "KATA_GITHUB_API_BASE=",
+        "KATA_WEBHOOK_SWEEP_INTERVAL_SECS=",
+    ] {
+        assert!(
+            control_nix.contains(required),
+            "nix/modules/kata-control.nix is missing webhook wiring directive: `{required}`"
+        );
+    }
+    for forbidden in ["KATA_WEBHOOK_SECRET=${cfg.", "KATA_GITHUB_TOKEN=${cfg."] {
+        assert!(
+            !control_nix.contains(forbidden),
+            "nix/modules/kata-control.nix must pass secret file paths, never inline `{forbidden}` into /nix/store"
+        );
+    }
 }

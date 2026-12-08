@@ -54,7 +54,7 @@ pub enum RemoteNodePlanesMode {
 pub use kata_gateway_contract::CfAccessAuth;
 
 /// Configuration for `kata-worker connect` dialing `kata-control` outbound.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteNodeConnectConfig {
     /// Outbound WebSocket URL of `kata-control` (`ws://...` or `wss://...`).
     pub control_url: String,
@@ -86,9 +86,67 @@ pub struct RemoteNodeConnectConfig {
     pub firecracker_cache_dir: Option<PathBuf>,
     /// Optional Firecracker `jailer` confinement for `--mode system` KVM nodes (ADR 0006 §1).
     pub firecracker_jailer: Option<kata_types::config::FirecrackerJailerConfig>,
+    /// Optional digest-pinned Firecracker warm snapshot store configuration (ADR 0006 §7).
+    pub firecracker_warm_snapshots: Option<crate::capsule_route::FirecrackerWarmSnapshotsOptions>,
+    /// Optional Content-Plane build-cache store (`LocalBuildCacheStore` or `R2BuildCacheStore`)
+    /// wired into `OciStageDriver::with_build_cache_store` (ADR 0007).
+    pub build_cache_store: Option<Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+    /// Optional strict Model Gateway URL (`--gateway-url` / `KATA_GATEWAY_URL`).
+    /// Enforces zero-credential gateway mode on this node's [`AgentCredentialSource`].
+    pub gateway_url: Option<String>,
     /// Optional Cloudflare Access Service Token headers attached when dialing
     /// a Model Gateway behind Cloudflare Access Service Auth.
     pub gateway_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
+}
+
+impl std::fmt::Debug for RemoteNodeConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteNodeConnectConfig")
+            .field("control_url", &self.control_url)
+            .field("state_dir", &self.state_dir)
+            .field("release", &self.release)
+            .field("planes", &self.planes)
+            .field("slots", &self.slots)
+            .field("isolation_class", &self.isolation_class)
+            .field(
+                "firecracker_warm_snapshots",
+                &self.firecracker_warm_snapshots,
+            )
+            .field(
+                "build_cache_backend",
+                &self.build_cache_store.as_ref().map(|s| s.backend_name()),
+            )
+            .field("gateway_url", &self.gateway_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validate a Model Gateway base URL (`http://`, `https://`, `ws://`, or `wss://`)
+/// with a non-empty host and no userinfo, query, fragment, or control characters.
+pub fn validate_gateway_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--gateway-url (KATA_GATEWAY_URL) must not be empty");
+    }
+    if trimmed.contains(['\r', '\n']) {
+        anyhow::bail!("--gateway-url (KATA_GATEWAY_URL) must not contain CR/LF");
+    }
+    let parsed = reqwest::Url::parse(trimmed).with_context(|| {
+        format!("--gateway-url (KATA_GATEWAY_URL) {trimmed:?} is not a valid URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        anyhow::bail!(
+            "--gateway-url (KATA_GATEWAY_URL) {trimmed:?} must be an http(s) or ws(s) URL with a \
+             host and no userinfo, query, or fragment"
+        );
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
 /// Generate a fresh Ed25519 node signing key in memory without touching disk.
@@ -965,6 +1023,7 @@ impl WorkerSideTransport for ResumableNodeTransport {
 
 /// Blocking entry point for `kata-worker connect`.
 pub fn run_remote_node_daemon(cfg: RemoteNodeConnectConfig) -> Result<()> {
+    let _ = tracing_subscriber::fmt::try_init();
     let rt = tokio::runtime::Runtime::new().context("failed to build tokio runtime")?;
     rt.block_on(remote_node_loop(cfg))
 }
@@ -975,6 +1034,11 @@ pub fn run_remote_node_daemon(cfg: RemoteNodeConnectConfig) -> Result<()> {
 /// `LeaseLapsed` via teardown + cgroup sweep + incremented `Hello`.
 #[allow(clippy::too_many_lines)]
 pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
+    let gateway_url = cfg
+        .gateway_url
+        .as_deref()
+        .map(validate_gateway_url)
+        .transpose()?;
     kata_types::node_profile::mark_node_installed();
     crate::sandbox_posture::log_containment_posture_once();
 
@@ -995,7 +1059,12 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let capsule_route = match cfg.isolation_class {
         kata_types::sandbox::IsolationClass::Oci => match &cfg.planes {
             RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
-                CapsuleRoute::admit_for(main_data_dir, cfg.logins_dir)?
+                CapsuleRoute::admit_for_with_options(
+                    main_data_dir,
+                    cfg.logins_dir,
+                    gateway_url.as_deref(),
+                    cfg.build_cache_store.clone(),
+                )?
             }
             RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
                 let cache_dir = cfg.state_dir.join("content-cache");
@@ -1004,7 +1073,13 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                     bearer_token.clone(),
                     &cache_dir,
                 )?);
-                CapsuleRoute::admit_remote(&cfg.state_dir, remote_planes, cfg.logins_dir)?
+                CapsuleRoute::admit_remote(
+                    &cfg.state_dir,
+                    remote_planes,
+                    cfg.logins_dir,
+                    gateway_url.as_deref(),
+                    cfg.build_cache_store.clone(),
+                )?
             }
         },
         kata_types::sandbox::IsolationClass::MicroVm => {
@@ -1012,15 +1087,20 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 Some(b) => b,
                 None => crate::firecracker_driver::FirecrackerBinaries::resolve(None, None, None)?,
             };
+            let fc_opts = crate::capsule_route::FirecrackerRouteOptions {
+                env_erofs: cfg.firecracker_env_erofs,
+                erofs_cache_dir: cfg.firecracker_cache_dir,
+                jailer: cfg.firecracker_jailer,
+                warm_snapshots: cfg.firecracker_warm_snapshots,
+                gateway_url: gateway_url.clone(),
+            };
             match &cfg.planes {
                 RemoteNodePlanesMode::LocalDataDir(main_data_dir) => {
                     CapsuleRoute::admit_firecracker_local(
                         main_data_dir,
                         binaries,
                         cfg.logins_dir,
-                        cfg.firecracker_env_erofs,
-                        cfg.firecracker_cache_dir,
-                        cfg.firecracker_jailer,
+                        fc_opts,
                     )?
                 }
                 RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
@@ -1035,9 +1115,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                         remote_planes,
                         binaries,
                         cfg.logins_dir,
-                        cfg.firecracker_env_erofs,
-                        cfg.firecracker_cache_dir,
-                        cfg.firecracker_jailer,
+                        fc_opts,
                     )?
                 }
             }
@@ -1046,6 +1124,11 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     info!(
         route = %capsule_route.describe(),
         isolation = cfg.isolation_class.as_str(),
+        gateway_url = gateway_url.as_deref().unwrap_or("unpinned"),
+        build_cache = cfg
+            .build_cache_store
+            .as_ref()
+            .map_or("disabled", |s| s.backend_name()),
         "containment prerequisite certified; dialing kata-control outbound"
     );
 

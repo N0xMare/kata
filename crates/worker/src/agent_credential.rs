@@ -173,9 +173,18 @@ impl AgentCredentialSource {
     /// zero-credential posture (ADR 0003 §5 S3): this node will REFUSE to read
     /// or load any local provider API key or login file from disk or env, even
     /// if `~/.config/kata/logins/` exists.
+    ///
+    /// Replaces any ambient `KATA_GATEWAY_URL` captured at construction so an
+    /// explicit CLI `--gateway-url` flag cleanly overrides the environment.
     #[must_use]
-    pub fn with_gateway_url(self, gateway_url: impl Into<String>) -> Self {
-        self.enforce_gateway_url(gateway_url);
+    pub fn with_gateway_url(mut self, gateway_url: impl Into<String>) -> Self {
+        let trimmed = gateway_url.into().trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() {
+            let lock = OnceLock::new();
+            let _ = lock.set(trimmed);
+            self.strict_gateway_url = Arc::new(lock);
+            self.gateway_mode_latched.store(true, Ordering::Release);
+        }
         self
     }
 
@@ -1475,5 +1484,41 @@ mod tests {
                 .unwrap(),
             decoy_mtime_before
         );
+    }
+
+    #[test]
+    fn with_gateway_url_overrides_ambient_env_in_strict_zero_credential_mode() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            ENV_GATEWAY_URL.to_owned(),
+            "https://env-gateway.example/".to_owned(),
+        );
+        env.insert(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "sk-ant-must-not-use".to_owned(),
+        );
+        let source =
+            AgentCredentialSource::for_test(env).with_gateway_url("https://cli-gateway.example/");
+        assert!(source.is_zero_credential_gateway_enforced());
+        assert_eq!(
+            source.strict_gateway_url(),
+            Some("https://cli-gateway.example")
+        );
+
+        let err = resolve_agent_credential(
+            &turn(
+                AdapterKind::NanocodeAnthropic,
+                CredentialMode::ApiKey,
+                CredentialSource::EnvVar {
+                    var: SmolStr::new("ANTHROPIC_API_KEY"),
+                },
+            ),
+            &source,
+        )
+        .err()
+        .expect("strict zero-credential gateway mode must refuse local env API keys")
+        .to_string();
+        assert!(err.contains("zero_credential_gateway_node"), "{err}");
+        assert!(err.contains("https://cli-gateway.example"), "{err}");
     }
 }

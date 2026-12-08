@@ -105,6 +105,27 @@ pub fn declared_oci_provider() -> KataResult<OciProviderInstallation> {
     Ok(installation)
 }
 
+/// Optional Firecracker warm snapshot store configuration passed at route
+/// admission (ADR 0006 §7).
+#[derive(Clone, Debug)]
+pub struct FirecrackerWarmSnapshotsOptions {
+    /// Optional explicit snapshot root directory. When `None`, uses
+    /// `FirecrackerStageDriver::with_default_warm_snapshots` (`<worker_state>/fc-snapshots`).
+    pub snapshot_dir: Option<PathBuf>,
+    /// Bounded LRU + `capture_on_miss` configuration.
+    pub config: crate::firecracker_snapshot::WarmSnapshotConfig,
+}
+
+/// Optional features wired onto an admitted Firecracker microVM [`CapsuleRoute`].
+#[derive(Clone, Debug, Default)]
+pub struct FirecrackerRouteOptions {
+    pub env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
+    pub erofs_cache_dir: Option<PathBuf>,
+    pub jailer: Option<kata_types::config::FirecrackerJailerConfig>,
+    pub warm_snapshots: Option<FirecrackerWarmSnapshotsOptions>,
+    pub gateway_url: Option<String>,
+}
+
 /// The facts a worker needs to run a capsule, admitted once.
 pub struct CapsuleRoute {
     backing: Backing,
@@ -214,7 +235,14 @@ impl CapsuleRoute {
     /// [`OCI_ROUTE_UNCERTIFIED`] (carrying the host's own refusal). Each leaves the
     /// caller with NO route, which its own refusal then names — there is no arm here
     /// that returns a weaker route.
-    fn admit(data_dir: &Path, logins_dir: crate::owner_home::KataLoginsDir) -> KataResult<Self> {
+    fn admit(
+        data_dir: &Path,
+        logins_dir: crate::owner_home::KataLoginsDir,
+        gateway_url: Option<&str>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> KataResult<Self> {
         if let crate::owner_home::KataLoginsDir::Unresolved(error) = &logins_dir {
             tracing::warn!(
                 %error,
@@ -222,8 +250,11 @@ impl CapsuleRoute {
                  `credential.source = \"kata_login\"` turn refuses credential_unavailable"
             );
         }
-        let credentials =
+        let mut credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        if let Some(url) = gateway_url {
+            credentials = credentials.with_gateway_url(url);
+        }
         let installation = declared_oci_provider()?;
 
         let planes = LocalPlaneIndex::open(data_dir).map_err(|error| {
@@ -272,14 +303,15 @@ impl CapsuleRoute {
                  container is gone"
             );
         }
+        let mut driver =
+            OciStageDriver::new(OciRoute::new(certification), worker_state, installation);
+        if let Some(cache_store) = build_cache_store {
+            driver = driver.with_build_cache_store(cache_store);
+        }
         Ok(Self {
             intake: std::sync::OnceLock::new(),
             backing: Backing::Oci(Box::new(OciBacking {
-                driver: OciStageDriver::new(
-                    OciRoute::new(certification),
-                    worker_state,
-                    installation,
-                ),
+                driver,
                 planes: PlaneBacking::Local {
                     planes: Box::new(planes),
                     store,
@@ -298,9 +330,16 @@ impl CapsuleRoute {
         state_dir: &Path,
         remote_planes: std::sync::Arc<crate::remote_planes::RemotePlaneBackend>,
         logins_dir: crate::owner_home::KataLoginsDir,
+        gateway_url: Option<&str>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
     ) -> KataResult<std::sync::Arc<Self>> {
-        let credentials =
+        let mut credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        if let Some(url) = gateway_url {
+            credentials = credentials.with_gateway_url(url);
+        }
         let installation = declared_oci_provider()?;
         let certification = crate::oci_runtime::certified_oci_route()
             .map_err(|refusal| {
@@ -321,14 +360,15 @@ impl CapsuleRoute {
                 "capsule route (remote): swept stale attempt roots"
             );
         }
+        let mut driver =
+            OciStageDriver::new(OciRoute::new(certification), worker_state, installation);
+        if let Some(cache_store) = build_cache_store {
+            driver = driver.with_build_cache_store(cache_store);
+        }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),
             backing: Backing::Oci(Box::new(OciBacking {
-                driver: OciStageDriver::new(
-                    OciRoute::new(certification),
-                    worker_state,
-                    installation,
-                ),
+                driver,
                 planes: PlaneBacking::Remote(remote_planes),
                 adapters: crate::adapter_registry::production(),
                 credentials,
@@ -344,12 +384,13 @@ impl CapsuleRoute {
         data_dir: &Path,
         binaries: crate::firecracker_driver::FirecrackerBinaries,
         logins_dir: crate::owner_home::KataLoginsDir,
-        env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
-        erofs_cache_dir: Option<PathBuf>,
-        jailer: Option<kata_types::config::FirecrackerJailerConfig>,
+        options: FirecrackerRouteOptions,
     ) -> KataResult<std::sync::Arc<Self>> {
-        let credentials =
+        let mut credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        if let Some(url) = options.gateway_url {
+            credentials = credentials.with_gateway_url(url);
+        }
         let planes = LocalPlaneIndex::open(data_dir).map_err(|error| {
             refused(&format!(
                 "{CAPSULE_PLANES_UNREADABLE}: {error}. A capsule names its environment and \
@@ -373,14 +414,24 @@ impl CapsuleRoute {
             worker_state,
             binaries,
         )?;
-        if let Some(env_img) = env_erofs {
+        if let Some(env_img) = options.env_erofs {
             driver = driver.with_env_erofs(env_img);
         }
-        if let Some(cache_dir) = erofs_cache_dir {
+        if let Some(cache_dir) = options.erofs_cache_dir {
             driver = driver.with_erofs_cache_dir(cache_dir);
         }
-        if let Some(jcfg) = jailer {
+        if let Some(jcfg) = options.jailer {
             driver = driver.with_jailer(jcfg)?;
+        }
+        if let Some(ws) = options.warm_snapshots {
+            driver = match ws.snapshot_dir {
+                Some(dir) => {
+                    let store =
+                        crate::firecracker_snapshot::WarmSnapshotStore::open(dir, ws.config)?;
+                    driver.with_warm_snapshots(store)
+                }
+                None => driver.with_default_warm_snapshots(ws.config)?,
+            };
         }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),
@@ -405,25 +456,36 @@ impl CapsuleRoute {
         remote_planes: std::sync::Arc<crate::remote_planes::RemotePlaneBackend>,
         binaries: crate::firecracker_driver::FirecrackerBinaries,
         logins_dir: crate::owner_home::KataLoginsDir,
-        env_erofs: Option<crate::firecracker_driver::FirecrackerEnvErofs>,
-        erofs_cache_dir: Option<PathBuf>,
-        jailer: Option<kata_types::config::FirecrackerJailerConfig>,
+        options: FirecrackerRouteOptions,
     ) -> KataResult<std::sync::Arc<Self>> {
-        let credentials =
+        let mut credentials =
             crate::agent_credential::AgentCredentialSource::ambient().with_logins_dir(logins_dir);
+        if let Some(url) = options.gateway_url {
+            credentials = credentials.with_gateway_url(url);
+        }
         let worker_state = capsule_worker_state(state_dir);
         let mut driver = crate::firecracker_driver::FirecrackerStageDriver::certify_and_new(
             worker_state,
             binaries,
         )?;
-        if let Some(env_img) = env_erofs {
+        if let Some(env_img) = options.env_erofs {
             driver = driver.with_env_erofs(env_img);
         }
-        if let Some(cache_dir) = erofs_cache_dir {
+        if let Some(cache_dir) = options.erofs_cache_dir {
             driver = driver.with_erofs_cache_dir(cache_dir);
         }
-        if let Some(jcfg) = jailer {
+        if let Some(jcfg) = options.jailer {
             driver = driver.with_jailer(jcfg)?;
+        }
+        if let Some(ws) = options.warm_snapshots {
+            driver = match ws.snapshot_dir {
+                Some(dir) => {
+                    let store =
+                        crate::firecracker_snapshot::WarmSnapshotStore::open(dir, ws.config)?;
+                    driver.with_warm_snapshots(store)
+                }
+                None => driver.with_default_warm_snapshots(ws.config)?,
+            };
         }
         Ok(std::sync::Arc::new(Self {
             intake: std::sync::OnceLock::new(),
@@ -470,7 +532,20 @@ impl CapsuleRoute {
         data_dir: &Path,
         logins_dir: crate::owner_home::KataLoginsDir,
     ) -> KataResult<std::sync::Arc<Self>> {
-        Self::admit(data_dir, logins_dir).map(std::sync::Arc::new)
+        Self::admit(data_dir, logins_dir, None, None).map(std::sync::Arc::new)
+    }
+
+    /// ADMIT a local-planes OCI capsule route with optional strict Model Gateway
+    /// URL pinning and optional scoped Content-Plane build-cache store (ADR 0007).
+    pub fn admit_for_with_options(
+        data_dir: &Path,
+        logins_dir: crate::owner_home::KataLoginsDir,
+        gateway_url: Option<&str>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> KataResult<std::sync::Arc<Self>> {
+        Self::admit(data_dir, logins_dir, gateway_url, build_cache_store).map(std::sync::Arc::new)
     }
 
     /// ADMIT the route for the STANDALONE worker daemon, which boots no node and so has
@@ -509,6 +584,17 @@ impl CapsuleRoute {
         Self {
             backing: Backing::StandIn(stand_in),
             intake: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Pin a Model Gateway URL onto an admitted route's credential source,
+    /// enforcing strict zero-credential Model Gateway posture (ADR 0003 §5 S3).
+    pub fn enforce_gateway_url(&self, gateway_url: impl Into<String>) {
+        match &self.backing {
+            Backing::Oci(oci) => oci.credentials.enforce_gateway_url(gateway_url),
+            Backing::Firecracker(fc) => fc.credentials.enforce_gateway_url(gateway_url),
+            #[cfg(any(test, feature = "test-support"))]
+            Backing::StandIn(_) => {}
         }
     }
 

@@ -142,6 +142,21 @@ beside `egress_handoff` and `oci_bundle`:
     closed if a capsule attempts to combine `CapsuleNetwork::Egress` with
     `build_cache: Some(_)` (which would require two `hand-listener` hooks).
 
+- **Operator CLI & NixOS opt-in (`kata-worker connect`, disabled by default):**
+  - `--build-cache-dir <path>` (`KATA_BUILD_CACHE_DIR`): attaches a
+    `LocalBuildCacheStore` to `OciStageDriver::with_build_cache_store` on
+    `--isolation oci` nodes.
+  - `--build-cache-r2` (`KATA_BUILD_CACHE_R2=1`): attaches an
+    `R2BuildCacheStore` reusing `--r2-endpoint` (`R2_ENDPOINT`), `--r2-bucket`
+    (`R2_BUCKET`), `--r2-region` (`R2_REGION`), and
+    `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`.
+  - Both flags are mutually exclusive and fail closed under `--isolation microvm`
+    or when R2 configuration/credentials are incomplete.
+  - On NixOS, configure declaratively via
+    `services.kata.node.buildCache.{enable,backend,dir,r2.{endpoint,bucket,region}}`
+    in `nix/modules/kata-node.nix` (disabled by default; R2 keys are supplied
+    strictly via `services.kata.node.environmentFile`).
+
 ## Verification
 
 Pinned by unit and integration tests across `kata-types`, `kata-content-plane`,

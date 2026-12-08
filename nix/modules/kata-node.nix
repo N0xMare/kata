@@ -117,6 +117,12 @@ in
       description = "Absolute host path to an owner-only systemd EnvironmentFile holding `KATA_CONTENT_PLANE_TOKEN` (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
+    gatewayUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Model Gateway base URL (`http://...`, `https://...`, `ws://...`, or `wss://...`) pinning this node to strict zero-credential Model Gateway mode (ADR 0003 §5 S3).";
+    };
+
     gatewayCfAccessClientId = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -208,6 +214,62 @@ in
           description = "Optional cgroup version passed to `jailer --cgroup-version` (`\"1\"` or `\"2\"`).";
         };
       };
+
+      warmSnapshots = {
+        enable = lib.mkEnableOption "digest-pinned Firecracker microVM warm snapshots for sub-15 ms KVM clone restores (ADR 0006 §7; disabled by default)";
+
+        dir = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional directory override storing warm snapshots (defaults to `<stateDir>/data/fc-snapshots`).";
+        };
+
+        maxEntries = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 8;
+          description = "Maximum warm snapshot entries retained in the bounded LRU store.";
+        };
+      };
+    };
+
+    buildCache = {
+      enable = lib.mkEnableOption "scoped hermetic capsule build-cache proxy (ADR 0007; disabled by default)";
+
+      backend = lib.mkOption {
+        type = lib.types.enum [
+          "local"
+          "r2"
+        ];
+        default = "local";
+        description = "Build-cache backing store: `local` (NVMe directory) or `r2` (Cloudflare R2 via SigV4).";
+      };
+
+      dir = lib.mkOption {
+        type = lib.types.str;
+        default = "${cfg.stateDir}/build-cache";
+        defaultText = lib.literalExpression ''"\${config.services.kata.node.stateDir}/build-cache"'';
+        description = "Local build-cache storage directory when `buildCache.backend = \"local\"`.";
+      };
+
+      r2 = {
+        endpoint = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Cloudflare R2 S3-compatible endpoint (`https://<account>.r2.cloudflarestorage.com`) when `buildCache.backend = \"r2\"`.";
+        };
+
+        bucket = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Cloudflare R2 bucket name when `buildCache.backend = \"r2\"`.";
+        };
+
+        region = lib.mkOption {
+          type = lib.types.str;
+          default = "auto";
+          description = "Cloudflare R2 signing region (`auto`).";
+        };
+      };
     };
 
     cpuWeight = lib.mkOption {
@@ -280,6 +342,28 @@ in
       {
         assertion = !cfg.firecracker.jailer.enable || (cfg.firecracker.jailer.uid > 0 && cfg.firecracker.jailer.gid > 0);
         message = "services.kata.node.firecracker.jailer.{uid,gid} must both be non-zero (root refused fail-closed).";
+      }
+      {
+        assertion = !cfg.firecracker.warmSnapshots.enable || cfg.isolationClass == "microvm";
+        message = "services.kata.node.firecracker.warmSnapshots.enable requires services.kata.node.isolationClass = \"microvm\".";
+      }
+      {
+        assertion = !(cfg.firecracker.warmSnapshots.enable && cfg.firecracker.jailer.enable);
+        message = "services.kata.node.firecracker.warmSnapshots.enable cannot be combined with services.kata.node.firecracker.jailer.enable (ADR 0006 §7).";
+      }
+      {
+        assertion = !cfg.buildCache.enable || cfg.isolationClass == "oci";
+        message = "services.kata.node.buildCache.enable currently requires services.kata.node.isolationClass = \"oci\" (ADR 0007).";
+      }
+      {
+        assertion =
+          !(cfg.buildCache.enable && cfg.buildCache.backend == "r2")
+          || (
+            cfg.buildCache.r2.endpoint != null
+            && cfg.buildCache.r2.bucket != null
+            && cfg.environmentFile != null
+          );
+        message = "services.kata.node.buildCache.r2.{endpoint,bucket} and services.kata.node.environmentFile (supplying R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) must be set when buildCache.backend = \"r2\".";
       }
     ];
 
@@ -458,6 +542,25 @@ in
               "KATA_FIRECRACKER_JAILER_CGROUP_VERSION=${cfg.firecracker.jailer.cgroupVersion}"
             ]
           )
+          ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
+          ++ lib.optionals cfg.firecracker.warmSnapshots.enable (
+            [
+              "KATA_FIRECRACKER_WARM_SNAPSHOTS=1"
+              "KATA_FIRECRACKER_SNAPSHOT_MAX_ENTRIES=${toString cfg.firecracker.warmSnapshots.maxEntries}"
+            ]
+            ++ lib.optional (
+              cfg.firecracker.warmSnapshots.dir != null
+            ) "KATA_FIRECRACKER_SNAPSHOT_DIR=${cfg.firecracker.warmSnapshots.dir}"
+          )
+          ++ lib.optionals (cfg.buildCache.enable && cfg.buildCache.backend == "local") [
+            "KATA_BUILD_CACHE_DIR=${cfg.buildCache.dir}"
+          ]
+          ++ lib.optionals (cfg.buildCache.enable && cfg.buildCache.backend == "r2") [
+            "KATA_BUILD_CACHE_R2=1"
+            "R2_ENDPOINT=${cfg.buildCache.r2.endpoint}"
+            "R2_BUCKET=${cfg.buildCache.r2.bucket}"
+            "R2_REGION=${cfg.buildCache.r2.region}"
+          ]
           ++ lib.optional (
             cfg.gatewayCfAccessClientId != null
           ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID=${cfg.gatewayCfAccessClientId}"

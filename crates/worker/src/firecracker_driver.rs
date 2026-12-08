@@ -596,13 +596,14 @@ impl FirecrackerStageDriver {
     }
 
     /// Resolve a verified [`PinnedWarmSnapshot`] for `plan` (or capture one when
-    /// `capture_on_miss` is enabled), failing closed back to `None` (cold boot)
-    /// on any mismatch, corruption, or unsupported mode (such as `jailer`).
+    /// `capture_on_miss` is enabled), returning `(pinned, captured_fresh)` or
+    /// falling back fail-closed to `None` (cold boot) on any mismatch,
+    /// corruption, or unsupported mode (such as `jailer`).
     fn resolve_warm_snapshot_for_plan(
         &self,
         plan: &FirecrackerVmPlan,
         capture_spool_dir: &Path,
-    ) -> Option<PinnedWarmSnapshot> {
+    ) -> Option<(PinnedWarmSnapshot, bool)> {
         if self.jailer.is_some() {
             return None;
         }
@@ -619,7 +620,7 @@ impl FirecrackerStageDriver {
             derive_plan_snapshot_lookup(&self.basis, &executor_term, plan)
         {
             match store.acquire_verified_for_drives(&inputs, &rootfs_path, &env_path) {
-                Ok(Some(pinned)) => return Some(pinned),
+                Ok(Some(pinned)) => return Some((pinned, false)),
                 Ok(None) => {}
                 Err(refusal) => {
                     tracing::warn!(
@@ -642,7 +643,7 @@ impl FirecrackerStageDriver {
                 cap_plan,
                 capture_spool_dir,
             ) {
-                Ok((pinned, _)) => return Some(pinned),
+                Ok((pinned, _)) => return Some((pinned, true)),
                 Err(err) => {
                     tracing::warn!(
                         %err,
@@ -1100,19 +1101,24 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 cwd: "/work".to_owned(),
             },
         );
-        let snapshot_pin = if self.warm_snapshots.is_some() {
+        let (snapshot_pin, snapshot_captured) = if self.warm_snapshots.is_some() {
             let driver_clone = self.clone();
             let plan_clone = plan.clone();
             let cap_spool = state_root.join("snap-capture-spool");
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 driver_clone.resolve_warm_snapshot_for_plan(&plan_clone, &cap_spool)
             })
             .await
             .ok()
             .flatten()
+            {
+                Some((pin, captured)) => (Some(pin), captured),
+                None => (None, false),
+            }
         } else {
-            None
+            (None, false)
         };
+        let snapshot_key_hex = snapshot_pin.as_ref().map(|p| p.key().as_hex());
         if let Some(ref pinned) = snapshot_pin {
             plan.snapshot = Some(pinned.to_restore_plan());
         }
@@ -1220,6 +1226,25 @@ impl CapsuleDriver for FirecrackerStageDriver {
                         )));
                     }
                 };
+                tracing::info!(
+                    attempt_tag,
+                    restored_from_snapshot = outcome.restored_from_snapshot,
+                    snapshot_captured,
+                    snapshot_key = snapshot_key_hex.as_deref().unwrap_or("none"),
+                    snapshot_load_us = outcome.snapshot_load_us,
+                    vmm_ready_us = outcome.vmm_ready_us,
+                    exit_code = outcome.exit_code,
+                    "firecracker stage completed"
+                );
+                if self.warm_snapshots.is_some() {
+                    eprintln!(
+                        "KATA_FIRECRACKER_STAGE attempt={attempt_tag} key={} snapshot_captured={snapshot_captured} restored_from_snapshot={} snapshot_load_us={} vmm_ready_us={}",
+                        snapshot_key_hex.as_deref().unwrap_or("none"),
+                        outcome.restored_from_snapshot,
+                        outcome.snapshot_load_us.unwrap_or(0),
+                        outcome.vmm_ready_us.unwrap_or(0),
+                    );
+                }
                 let teardown = sweep_and_remove_vm_cgroup(vm_cgroup.as_deref(), vmm_pid);
                 if !teardown.is_confirmed() {
                     attempt_root.retain_ambiguous(attempt_tag, &format!("{teardown:?}"));
@@ -1454,6 +1479,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
             .await
             .ok()
             .flatten()
+            .map(|(pin, _)| pin)
         } else {
             None
         };
