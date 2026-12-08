@@ -1798,6 +1798,7 @@ const NIGHTLY_PROOFS: &[&str] = &[
 ];
 
 /// How a moved cell is selected in L2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NightlyRoute {
     /// Subtracted from its L1 step with `not test(=NAME)` and selected by an L2 step with
     /// `test(=NAME)`, inside this nextest binary.
@@ -1805,19 +1806,67 @@ enum NightlyRoute {
     /// Owned whole by this L2 recipe (the checkpoint trio's exact `kind(lib)` route, the
     /// measurement profile), which no L1 tier reaches.
     Recipe(&'static str),
+    /// Executable multi-host qualification harness (repo-relative path) driving real peer
+    /// machines outside single-host nextest. Permitted only for
+    /// [`TopologyRequirement::TwoMachine`] cells (ADR 0003 Stage R).
+    QualificationScript(&'static str),
 }
 
-/// One cell the push tier gave to L2.
+/// Which L1 lane executes a nightly cell's required twin(s) (ADR 0003 item 6 / Stage R).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NightlyTwinKind {
+    /// Host-free default-suite test (`just test`: not `#[ignore]`d, zero capability-skip
+    /// markers, not excluded by `[profile.default] default-filter`). Required for every
+    /// single-host timer- or load-bound L2 cell.
+    HostFreeDefaultSuite,
+    /// Single-host containment twin executed by L1 `gate-containment` (which fails rather
+    /// than skips under `KATA_SANDBOX_REQUIRE_LIVE=1`). Permitted only for two-machine /
+    /// multi-host L2 cells.
+    ContainmentSingleHost,
+}
+
+/// Disposition when a multi-host cell's remote peer machine does not answer (ADR 0003 item 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreachableRemoteDisposition {
+    /// Unreachable peer produces a named `SKIP[<cell>]:` rather than a push-blocking red
+    /// while the cell's L1 twins continue running.
+    NamedSkip,
+    /// Turns an unreachable peer into a red push-blocker; refused by ADR 0003 item 6.
+    FailRed,
+}
+
+/// Typed topology contract justifying why a cell rides L2 instead of L1 (ADR 0003 Stage R).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopologyRequirement {
+    /// Single-host timer- or load-bound cell; twins must be host-free default-suite tests.
+    SingleHost,
+    /// Two-machine / multi-host cell requiring at least one real remote peer host.
+    TwoMachine {
+        /// Non-empty `KATA_*` environment variable naming the remote host precondition
+        /// (e.g. `"KATA_QUAL_KVM_HOST"`).
+        remote_host_env: &'static str,
+        /// Whether the remote peer host must provide hardware virtualization (`/dev/kvm`).
+        requires_kvm: bool,
+        /// Required unreachable-peer disposition (ADR 0003 item 6 requires `NamedSkip`).
+        unreachable: UnreachableRemoteDisposition,
+        /// Which L1 lane owns the cell's required single-host twin(s).
+        twin_kind: NightlyTwinKind,
+    },
+}
+
+/// One cell owned by L2 (single-host timer/load bound or ADR 0003 Stage R multi-host).
 struct NightlyCell {
-    /// Repo-relative source file declaring the cell.
+    /// Repo-relative source file or qualification script declaring the cell.
     source: &'static str,
     route: NightlyRoute,
-    /// The test fn name.
+    /// The test fn name (or multi-host qualification cell identifier).
     test: &'static str,
-    /// What its wall time is bound by, measured from green push-tier logs.
+    /// Typed topology requirement and twin/unreachable-host contract.
+    topology: TopologyRequirement,
+    /// What its wall time or multi-host precondition is bound by.
     bound_by: &'static str,
-    /// Host-free twins, `(repo-relative file, test fn)`: default-suite tests that pin the
-    /// same logic on every commit.
+    /// L1 twins, `(repo-relative file, test fn)`: single-host tests that pin the same
+    /// logic on every commit/push.
     twins: &'static [(&'static str, &'static str)],
 }
 
@@ -1826,6 +1875,7 @@ const NIGHTLY_CELLS: &[NightlyCell] = &[
         source: "crates/workflow/tests/oci_stage_live.rs",
         route: NightlyRoute::Binary("oci_stage_live"),
         test: "a_capsule_past_its_wall_clock_is_stopped_by_its_provider_budget_live",
+        topology: TopologyRequirement::SingleHost,
         bound_by: "36 s: `timeout_ms = 5000` plus the 30 s PROVIDER_FRAME_MARGIN before the \
                    provider kills a `sleep 60` guest",
         twins: &[
@@ -1847,12 +1897,99 @@ const NIGHTLY_CELLS: &[NightlyCell] = &[
         source: "crates/core/tests/operational_write_measurement.rs",
         route: NightlyRoute::Recipe("test-measurement"),
         test: "persistent_current_writer_reports_serialized_transaction_latency_and_throughput",
+        topology: TopologyRequirement::SingleHost,
         bound_by: "11-30 s: 6,400 FULL-sync commits; the spread across three green runs is \
                    disk load",
         twins: &[(
             "crates/core/tests/operational_write_measurement.rs",
             "persistent_current_writer_lifecycle_is_verified_by_raw_sql_after_reopen",
         )],
+    },
+];
+
+/// ADR 0003 Stage R two-machine / multi-host qualification cells driven across real peer
+/// hosts by `scripts/qualify-multihost.sh`. Each cell declares its remote-host env
+/// precondition, KVM requirement, named-SKIP unreachable disposition, and real L1 twin(s)
+/// verified against the repository and justfile below.
+const MULTI_HOST_NIGHTLY_CELLS: &[NightlyCell] = &[
+    NightlyCell {
+        source: "scripts/qualify-multihost.sh",
+        route: NightlyRoute::QualificationScript("scripts/qualify-multihost.sh"),
+        test: "multihost_join_onboarding",
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_OCI_HOST",
+            requires_kvm: false,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::HostFreeDefaultSuite,
+        },
+        bound_by: "real remote peer over Tailscale/SSH executing `kata-worker join <token>`",
+        twins: &[
+            (
+                "bin/kata-control/tests/node_join_e2e.rs",
+                "kata_control_node_join_token_enrolls_and_handshakes_against_live_server",
+            ),
+            (
+                "bin/kata-worker/tests/join_e2e.rs",
+                "kata_worker_join_cli_refuses_bad_tokens_enrolls_live_and_completes_handshake",
+            ),
+        ],
+    },
+    NightlyCell {
+        source: "scripts/qualify-multihost.sh",
+        route: NightlyRoute::QualificationScript("scripts/qualify-multihost.sh"),
+        test: "multihost_three_node_r2_fanout",
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_OCI_HOST",
+            requires_kvm: false,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        bound_by: "three-host parallel `shell_capture_stage` fan-out across zero-shared-FS \
+                   Cloudflare R2 CAS",
+        twins: &[(
+            "bin/kata-control/tests/split_plane_oci_live.rs",
+            "split_plane_rootless_oci_workflow_executes_mutates_workspace_and_promotes_to_git",
+        )],
+    },
+    NightlyCell {
+        source: "scripts/qualify-multihost.sh",
+        route: NightlyRoute::QualificationScript("scripts/qualify-multihost.sh"),
+        test: "multihost_heterogeneous_kvm_placement",
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        bound_by: "remote `/dev/kvm` Firecracker host (`KATA_QUAL_KVM_HOST`) paired with an \
+                   OCI-only peer to prove zero weaker fallback",
+        twins: &[(
+            "bin/kata-control/tests/split_plane_oci_live.rs",
+            "split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git_live",
+        )],
+    },
+    NightlyCell {
+        source: "scripts/qualify-multihost.sh",
+        route: NightlyRoute::QualificationScript("scripts/qualify-multihost.sh"),
+        test: "multihost_control_restart_resume",
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_OCI_HOST",
+            requires_kvm: false,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        bound_by: "live `kata-control` SIGKILL and restart mid-stage with remote peer \
+                   `Hello::Resume` over Tailscale",
+        twins: &[
+            (
+                "bin/kata-control/tests/split_plane_fault_live.rs",
+                "control_sigkill_under_lease_ttl_resumes_live_oci_container_to_completion",
+            ),
+            (
+                "bin/kata-control/tests/split_plane_fault_live.rs",
+                "control_sigkill_mid_stage_recovers_durably_on_restart",
+            ),
+        ],
     },
 ];
 
@@ -2044,93 +2181,26 @@ fn the_nightly_cells_leave_the_push_tier_for_exactly_the_nightly_tier() {
         .and_then(|rest| rest.split("'''").next())
         .expect("[profile.default] has a default-filter");
     let push_reachable = reachable_recipes(&justfile, "gate-push");
+    let containment_filters = lane_test_filters(&justfile, "gate-containment");
+    let root = repo_root();
 
     for cell in NIGHTLY_CELLS {
-        let source = std::fs::read_to_string(repo_root().join(cell.source))
-            .unwrap_or_else(|e| panic!("{}: {e}", cell.source));
-        assert!(
-            source.contains(&format!("fn {}(", cell.test)),
-            "`{}` is not a test in {}",
-            cell.test,
-            cell.source
+        let violations = validate_nightly_cell_contract(
+            cell,
+            &root,
+            &justfile,
+            &binaries,
+            default_filter,
+            &containment_filters,
+            &push_reachable,
+            &nextest,
         );
-        assert!(!cell.bound_by.is_empty() && !cell.twins.is_empty());
-        match cell.route {
-            NightlyRoute::Binary(binary) => {
-                assert_eq!(
-                    binaries.get(binary).map(|path| path.to_str().unwrap()),
-                    Some(cell.source),
-                    "`{}`'s binary `{binary}` is not {}",
-                    cell.test,
-                    cell.source
-                );
-                assert!(
-                    ignored_test_names(&source)
-                        .iter()
-                        .any(|name| name == cell.test),
-                    "`{}` is selected by `--run-ignored`; it must be `#[ignore]`d",
-                    cell.test
-                );
-            }
-            NightlyRoute::Recipe(recipe) => {
-                assert!(
-                    !push_reachable.contains_key(recipe),
-                    "`{}`'s L2 recipe `{recipe}` is reachable from the push tier",
-                    cell.test
-                );
-                let selector = format!(
-                    "{}\n{}",
-                    body_with_calls(&justfile, recipe).unwrap_or_default(),
-                    if recipe == "test-measurement" {
-                        nextest
-                            .split("[profile.measurement]")
-                            .nth(1)
-                            .unwrap_or_default()
-                    } else {
-                        ""
-                    }
-                );
-                assert!(
-                    selector.contains(cell.test),
-                    "the L2 recipe `{recipe}` does not select `{}`",
-                    cell.test
-                );
-            }
-        }
-        for (file, twin) in cell.twins {
-            let twin_source = std::fs::read_to_string(repo_root().join(file))
-                .unwrap_or_else(|e| panic!("`{}`'s twin file {file}: {e}", cell.test));
-            assert!(
-                twin_source.contains(&format!("fn {twin}(")),
-                "`{}` names the twin `{twin}`, which is not a test in {file}",
-                cell.test
-            );
-            assert!(
-                !ignored_test_names(&twin_source)
-                    .iter()
-                    .any(|name| name == twin),
-                "`{}`'s twin `{twin}` is `#[ignore]`d, so no commit runs it",
-                cell.test
-            );
-            let markers: Vec<&str> = LIVE_CAPABILITY_MARKERS
-                .iter()
-                .map(|(marker, _)| *marker)
-                .filter(|marker| twin_source.contains(marker))
-                .collect();
-            assert!(
-                markers.is_empty(),
-                "`{}`'s twin file {file} carries capability-skip markers {markers:?}: a twin \
-                 that can skip is not host-free",
-                cell.test
-            );
-            let stem = Path::new(file).file_stem().and_then(OsStr::to_str).unwrap();
-            assert!(
-                !default_filter_excludes(default_filter, stem, twin),
-                "`{}`'s twin `{twin}` is excluded from the default suite by \
-                 `[profile.default] default-filter`",
-                cell.test
-            );
-        }
+        assert!(
+            violations.is_empty(),
+            "NIGHTLY_CELLS row `{}` violated its L2 contract:\n{}",
+            cell.test,
+            violations.join("\n")
+        );
     }
 
     // The counterfactuals: a subtraction nothing selects, and a selection nothing
@@ -2151,6 +2221,567 @@ fn the_nightly_cells_leave_the_push_tier_for_exactly_the_nightly_tier() {
         BTreeSet::from(["twice_live".to_string()])
     );
     assert!(exact_names_reachable(&doubled, "l2", true).is_empty());
+}
+
+fn is_valid_kata_env_var(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("KATA_") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Pure validator enforcing the typed L2 cell contract (single-host timer/load bounds and
+/// ADR 0003 Stage R two-machine cells). Returns every refusal by name; an empty vector
+/// means the cell satisfies its topology, route, precondition, disposition, and L1 twin
+/// obligations.
+#[allow(clippy::too_many_arguments)]
+fn validate_nightly_cell_contract(
+    cell: &NightlyCell,
+    root: &Path,
+    justfile: &Justfile,
+    binaries: &BTreeMap<String, PathBuf>,
+    default_filter: &str,
+    containment_filters: &BTreeMap<String, Vec<LaneSelection>>,
+    push_reachable: &BTreeMap<String, String>,
+    nextest: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if cell.bound_by.trim().is_empty() {
+        violations.push(format!("`{}` has an empty `bound_by` rationale", cell.test));
+    }
+    if cell.twins.is_empty() {
+        violations.push(format!("`{}` declares no L1 twin(s)", cell.test));
+    }
+
+    let source_path = root.join(cell.source);
+    let source = match std::fs::read_to_string(&source_path) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            violations.push(format!(
+                "`{}` source `{}` cannot be read: {err}",
+                cell.test, cell.source
+            ));
+            None
+        }
+    };
+
+    let expected_twin_kind = match cell.topology {
+        TopologyRequirement::SingleHost => {
+            if matches!(cell.route, NightlyRoute::QualificationScript(_)) {
+                violations.push(format!(
+                    "`{}` declares `TopologyRequirement::SingleHost` with \
+                     `NightlyRoute::QualificationScript`: qualification scripts are only \
+                     valid for `TopologyRequirement::TwoMachine` cells",
+                    cell.test
+                ));
+            }
+            NightlyTwinKind::HostFreeDefaultSuite
+        }
+        TopologyRequirement::TwoMachine {
+            remote_host_env,
+            requires_kvm,
+            unreachable,
+            twin_kind,
+        } => {
+            if !is_valid_kata_env_var(remote_host_env) {
+                violations.push(format!(
+                    "`{}` declares invalid `remote_host_env` `{remote_host_env}`: \
+                     must be a non-empty `KATA_*` uppercase ASCII env var",
+                    cell.test
+                ));
+            }
+            if unreachable != UnreachableRemoteDisposition::NamedSkip {
+                violations.push(format!(
+                    "`{}` sets `unreachable = {unreachable:?}`, violating ADR 0003 item 6: \
+                     an unreachable second machine must make its tier a named SKIP, not a \
+                     push-blocking red",
+                    cell.test
+                ));
+            }
+            if let Some(text) = &source {
+                if !remote_host_env.is_empty() && !text.contains(remote_host_env) {
+                    violations.push(format!(
+                        "`{}` declares `remote_host_env = \"{remote_host_env}\"`, but `{}` \
+                         never references `{remote_host_env}`",
+                        cell.test, cell.source
+                    ));
+                }
+                if requires_kvm && !text.contains("/dev/kvm") && !text.contains("microvm") {
+                    violations.push(format!(
+                        "`{}` sets `requires_kvm = true`, but `{}` never checks `/dev/kvm` \
+                         or `microvm`",
+                        cell.test, cell.source
+                    ));
+                }
+            }
+            twin_kind
+        }
+    };
+
+    match cell.route {
+        NightlyRoute::Binary(binary) => {
+            if let Some(text) = &source {
+                if !text.contains(&format!("fn {}(", cell.test)) {
+                    violations.push(format!("`{}` is not a test in {}", cell.test, cell.source));
+                }
+                if !ignored_test_names(text)
+                    .iter()
+                    .any(|name| name == cell.test)
+                {
+                    violations.push(format!(
+                        "`{}` is selected by `--run-ignored`; it must be `#[ignore]`d",
+                        cell.test
+                    ));
+                }
+            }
+            if binaries.get(binary).and_then(|path| path.to_str()) != Some(cell.source) {
+                violations.push(format!(
+                    "`{}`'s binary `{binary}` is not {}",
+                    cell.test, cell.source
+                ));
+            }
+        }
+        NightlyRoute::Recipe(recipe) => {
+            if let Some(text) = &source
+                && !text.contains(&format!("fn {}(", cell.test))
+            {
+                violations.push(format!("`{}` is not a test in {}", cell.test, cell.source));
+            }
+            if push_reachable.contains_key(recipe) {
+                violations.push(format!(
+                    "`{}`'s L2 recipe `{recipe}` is reachable from the push tier",
+                    cell.test
+                ));
+            }
+            let selector = format!(
+                "{}\n{}",
+                body_with_calls(justfile, recipe).unwrap_or_default(),
+                if recipe == "test-measurement" {
+                    nextest
+                        .split("[profile.measurement]")
+                        .nth(1)
+                        .unwrap_or_default()
+                } else {
+                    ""
+                }
+            );
+            if !selector.contains(cell.test) {
+                violations.push(format!(
+                    "the L2 recipe `{recipe}` does not select `{}`",
+                    cell.test
+                ));
+            }
+        }
+        NightlyRoute::QualificationScript(script) => {
+            if script != cell.source {
+                violations.push(format!(
+                    "`{}` qualification script `{script}` disagrees with source `{}`",
+                    cell.test, cell.source
+                ));
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(&source_path) {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    violations.push(format!(
+                        "`{}` qualification script `{script}` is not executable",
+                        cell.test
+                    ));
+                }
+            }
+            if let Some(text) = &source {
+                if !text.contains(cell.test) {
+                    violations.push(format!(
+                        "`{}` qualification script `{script}` does not declare cell `{}`",
+                        cell.test, cell.test
+                    ));
+                }
+                if !text.contains("SKIP[") {
+                    violations.push(format!(
+                        "`{}` qualification script `{script}` does not emit `SKIP[...]` \
+                         named-SKIP diagnostics on unreachable remote hosts",
+                        cell.test
+                    ));
+                }
+            }
+        }
+    }
+
+    for (file, twin) in cell.twins {
+        let twin_source = match std::fs::read_to_string(root.join(file)) {
+            Ok(text) => text,
+            Err(err) => {
+                violations.push(format!("`{}`'s twin file {file}: {err}", cell.test));
+                continue;
+            }
+        };
+        if !twin_source.contains(&format!("fn {twin}(")) {
+            violations.push(format!(
+                "`{}` names the twin `{twin}`, which is not a test in {file}",
+                cell.test
+            ));
+            continue;
+        }
+        let stem = Path::new(file)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        match expected_twin_kind {
+            NightlyTwinKind::HostFreeDefaultSuite => {
+                if ignored_test_names(&twin_source)
+                    .iter()
+                    .any(|name| name == twin)
+                {
+                    violations.push(format!(
+                        "`{}`'s twin `{twin}` is `#[ignore]`d, so no commit runs it",
+                        cell.test
+                    ));
+                }
+                let markers: Vec<&str> = LIVE_CAPABILITY_MARKERS
+                    .iter()
+                    .map(|(marker, _)| *marker)
+                    .filter(|marker| twin_source.contains(marker))
+                    .collect();
+                if !markers.is_empty() {
+                    violations.push(format!(
+                        "`{}`'s twin file {file} carries capability-skip markers {markers:?}: \
+                         a twin that can skip is not host-free",
+                        cell.test
+                    ));
+                }
+                if default_filter_excludes(default_filter, stem, twin) {
+                    violations.push(format!(
+                        "`{}`'s twin `{twin}` is excluded from the default suite by \
+                         `[profile.default] default-filter`",
+                        cell.test
+                    ));
+                }
+            }
+            NightlyTwinKind::ContainmentSingleHost => {
+                let selected_by_containment = containment_filters
+                    .get(stem)
+                    .is_some_and(|selections| selections.iter().any(|sel| sel.selects(twin)));
+                if !selected_by_containment {
+                    violations.push(format!(
+                        "`{}`'s single-host containment twin `{stem}::{twin}` is not selected \
+                         by L1 `gate-containment`",
+                        cell.test
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+/// Every ADR 0003 Stage R multi-host qualification cell declares its typed two-machine
+/// topology contract, remote-host precondition env var, named-SKIP unreachable-host
+/// disposition, executable qualification harness, and real L1 twin(s) verified against
+/// the repository and justfile.
+#[test]
+fn every_multi_host_nightly_cell_declares_typed_topology_and_real_l1_twins() {
+    assert!(
+        !MULTI_HOST_NIGHTLY_CELLS.is_empty(),
+        "NON-VACUITY: MULTI_HOST_NIGHTLY_CELLS must not be empty"
+    );
+    assert!(
+        MULTI_HOST_NIGHTLY_CELLS.iter().any(|cell| matches!(
+            cell.topology,
+            TopologyRequirement::TwoMachine {
+                requires_kvm: true,
+                ..
+            }
+        )),
+        "NON-VACUITY: expected at least one KVM-requiring multi-host cell"
+    );
+    assert!(
+        MULTI_HOST_NIGHTLY_CELLS.iter().any(|cell| matches!(
+            cell.topology,
+            TopologyRequirement::TwoMachine {
+                requires_kvm: false,
+                ..
+            }
+        )),
+        "NON-VACUITY: expected at least one OCI-only multi-host cell"
+    );
+
+    let justfile = justfile_text();
+    let binaries = workspace_test_binaries();
+    let nextest =
+        std::fs::read_to_string(repo_root().join(".config/nextest.toml")).expect("nextest config");
+    let default_filter = nextest
+        .split("default-filter = '''")
+        .nth(1)
+        .and_then(|rest| rest.split("'''").next())
+        .expect("[profile.default] has a default-filter");
+    let push_reachable = reachable_recipes(&justfile, "gate-push");
+    let containment_filters = lane_test_filters(&justfile, "gate-containment");
+    let root = repo_root();
+
+    for cell in MULTI_HOST_NIGHTLY_CELLS {
+        assert!(
+            matches!(cell.topology, TopologyRequirement::TwoMachine { .. }),
+            "MULTI_HOST_NIGHTLY_CELLS row `{}` must use `TopologyRequirement::TwoMachine`",
+            cell.test
+        );
+        let violations = validate_nightly_cell_contract(
+            cell,
+            &root,
+            &justfile,
+            &binaries,
+            default_filter,
+            &containment_filters,
+            &push_reachable,
+            &nextest,
+        );
+        assert!(
+            violations.is_empty(),
+            "MULTI_HOST_NIGHTLY_CELLS row `{}` violated its ADR 0003 Stage R contract:\n{}",
+            cell.test,
+            violations.join("\n")
+        );
+    }
+}
+
+/// COUNTERFACTUALS for [`validate_nightly_cell_contract`]: every missing or weakened
+/// two-machine field — invalid remote-host env, `FailRed` unreachable disposition, empty
+/// twins, unrun or subtracted containment twin, ignored default-suite twin, missing
+/// qualification script, or single-host cell claiming a qualification script — is refused
+/// by name.
+#[test]
+fn two_machine_nightly_cell_validator_refuses_every_missing_or_weakened_contract() {
+    let justfile = justfile_text();
+    let binaries = workspace_test_binaries();
+    let nextest =
+        std::fs::read_to_string(repo_root().join(".config/nextest.toml")).expect("nextest config");
+    let default_filter = nextest
+        .split("default-filter = '''")
+        .nth(1)
+        .and_then(|rest| rest.split("'''").next())
+        .expect("[profile.default] has a default-filter");
+    let push_reachable = reachable_recipes(&justfile, "gate-push");
+    let containment_filters = lane_test_filters(&justfile, "gate-containment");
+    let root = repo_root();
+
+    let bad_env = NightlyCell {
+        source: "scripts/qualify-multihost.sh",
+        route: NightlyRoute::QualificationScript("scripts/qualify-multihost.sh"),
+        test: "multihost_heterogeneous_kvm_placement",
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "REMOTE_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        bound_by: "remote KVM peer",
+        twins: &[(
+            "bin/kata-control/tests/split_plane_oci_live.rs",
+            "split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git_live",
+        )],
+    };
+    let bad_env_v = validate_nightly_cell_contract(
+        &bad_env,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        bad_env_v
+            .iter()
+            .any(|v| v.contains("invalid `remote_host_env`")),
+        "expected invalid remote_host_env refusal, got: {bad_env_v:?}"
+    );
+
+    let fail_red = NightlyCell {
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::FailRed,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        ..bad_env
+    };
+    let fail_red_v = validate_nightly_cell_contract(
+        &fail_red,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        fail_red_v.iter().any(|v| v.contains("ADR 0003 item 6")),
+        "expected ADR 0003 item 6 FailRed refusal, got: {fail_red_v:?}"
+    );
+
+    let empty_twins = NightlyCell {
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        twins: &[],
+        ..bad_env
+    };
+    let empty_twins_v = validate_nightly_cell_contract(
+        &empty_twins,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        empty_twins_v.iter().any(|v| v.contains("no L1 twin")),
+        "expected empty twins refusal, got: {empty_twins_v:?}"
+    );
+
+    // Subtracted containment twin must be refused even when its binary is listed.
+    let subtracted_just = parse_justfile_source(
+        "gate-containment:\n    cargo nextest run --workspace --run-ignored only -E \
+         'binary(split_plane_oci_live) & not test(=split_plane_starlark_microvm_isolation_routes_to_firecracker_and_lands_in_git_live)'\n",
+    );
+    let subtracted_filters = lane_test_filters(&subtracted_just, "gate-containment");
+    let valid_kvm = NightlyCell {
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        ..bad_env
+    };
+    let subtracted_v = validate_nightly_cell_contract(
+        &valid_kvm,
+        &root,
+        &subtracted_just,
+        &binaries,
+        default_filter,
+        &subtracted_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        subtracted_v
+            .iter()
+            .any(|v| v.contains("not selected by L1 `gate-containment`")),
+        "expected unrun/subtracted containment twin refusal, got: {subtracted_v:?}"
+    );
+
+    // Claiming an `#[ignore]`d containment live test as a host-free default-suite twin must refuse.
+    let ignored_as_default = NightlyCell {
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::HostFreeDefaultSuite,
+        },
+        ..bad_env
+    };
+    let ignored_v = validate_nightly_cell_contract(
+        &ignored_as_default,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        ignored_v.iter().any(|v| v.contains("`#[ignore]`d")),
+        "expected ignored default-suite twin refusal, got: {ignored_v:?}"
+    );
+
+    // Single-host cell cannot hide behind a qualification script route.
+    let single_host_script = NightlyCell {
+        topology: TopologyRequirement::SingleHost,
+        ..bad_env
+    };
+    let single_host_v = validate_nightly_cell_contract(
+        &single_host_script,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        single_host_v
+            .iter()
+            .any(|v| v.contains("only valid for `TopologyRequirement::TwoMachine`")),
+        "expected SingleHost QualificationScript refusal, got: {single_host_v:?}"
+    );
+
+    // Unreferenced remote_host_env and missing qualification script both refuse.
+    let missing_script = NightlyCell {
+        source: "scripts/does-not-exist-qual.sh",
+        route: NightlyRoute::QualificationScript("scripts/does-not-exist-qual.sh"),
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_KVM_HOST",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        ..bad_env
+    };
+    let missing_script_v = validate_nightly_cell_contract(
+        &missing_script,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        missing_script_v
+            .iter()
+            .any(|v| v.contains("cannot be read")),
+        "expected missing script refusal, got: {missing_script_v:?}"
+    );
+
+    let unreferenced_env = NightlyCell {
+        topology: TopologyRequirement::TwoMachine {
+            remote_host_env: "KATA_QUAL_NONEXISTENT_ENV",
+            requires_kvm: true,
+            unreachable: UnreachableRemoteDisposition::NamedSkip,
+            twin_kind: NightlyTwinKind::ContainmentSingleHost,
+        },
+        ..bad_env
+    };
+    let unreferenced_v = validate_nightly_cell_contract(
+        &unreferenced_env,
+        &root,
+        &justfile,
+        &binaries,
+        default_filter,
+        &containment_filters,
+        &push_reachable,
+        &nextest,
+    );
+    assert!(
+        unreferenced_v
+            .iter()
+            .any(|v| v.contains("never references `KATA_QUAL_NONEXISTENT_ENV`")),
+        "expected unreferenced remote_host_env refusal, got: {unreferenced_v:?}"
+    );
 }
 
 /// Each L2 live step runs `#[ignore]`d cells, so it must pass `--run-ignored`.
