@@ -1590,8 +1590,8 @@ mod tests {
     fn seed_test_data_dir(data_dir: &Path, marker: &str) {
         fs::create_dir_all(data_dir).unwrap();
         let db_path = data_dir.join("operational.db");
-        let _op = kata_core::OperationalDb::open(&db_path).unwrap();
-        drop(_op);
+        let op = kata_core::OperationalDb::open(&db_path).unwrap();
+        drop(op);
         let conn = Connection::open(&db_path).unwrap();
         conn.execute(
             "INSERT INTO programs (execution_id, program_hash, schema_version, program_json, created_at_ms) \
