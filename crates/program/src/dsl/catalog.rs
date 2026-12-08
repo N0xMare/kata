@@ -31,6 +31,7 @@ use kata_types::cache::CachePolicy;
 use kata_types::execution_class::{
     DECLARABLE_CONTAINMENT, DECLARABLE_DETERMINISM, DECLARABLE_NETWORK,
 };
+use kata_types::execution_contract::ShellCaptureMode;
 use kata_types::review_loop::OnMaxAction;
 use kata_types::sandbox::NetPolicy;
 use kata_types::workflow::{
@@ -342,6 +343,13 @@ fn enum_domains() -> Vec<DslEnumDomain> {
         DslEnumDomain {
             name: "cache_policy".to_owned(),
             values: CachePolicy::variants()
+                .iter()
+                .map(|v| v.as_tag().to_owned())
+                .collect(),
+        },
+        DslEnumDomain {
+            name: "capture".to_owned(),
+            values: ShellCaptureMode::variants()
                 .iter()
                 .map(|v| v.as_tag().to_owned())
                 .collect(),
@@ -1220,6 +1228,19 @@ mod tests {
             .iter()
             .map(ShellExitPolicy::as_tag)
             .collect();
+        let capture: Vec<&str> = ShellCaptureMode::variants()
+            .iter()
+            .map(ShellCaptureMode::as_tag)
+            .collect();
+
+        assert_eq!(
+            by_name["capture"]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            capture,
+            "capture domain must reflect ShellCaptureMode::variants()"
+        );
 
         assert_eq!(
             by_name["cache_policy"]
@@ -1305,6 +1326,13 @@ mod tests {
             let decoded: ShellExitPolicy =
                 serde_json::from_value(serde_json::json!(tag)).expect("tag decodes");
             assert_eq!(decoded, *policy, "exit_policy {tag:?} must round-trip");
+        }
+        for mode in ShellCaptureMode::variants() {
+            let tag = mode.as_tag();
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(tag));
+            let decoded: ShellCaptureMode =
+                serde_json::from_value(serde_json::json!(tag)).expect("tag decodes");
+            assert_eq!(decoded, *mode, "capture {tag:?} must round-trip");
         }
     }
 

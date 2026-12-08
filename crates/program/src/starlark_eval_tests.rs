@@ -1847,3 +1847,139 @@ fn the_offline_smoke_and_review_packs_author_no_node_egress() {
         host.join("\n")
     );
 }
+
+#[test]
+fn stage_capture_kwarg_lowers_and_refuses_non_shell_and_unknown_modes() {
+    use kata_types::execution_contract::{
+        DEFAULT_SHELL_CAPTURE_TAIL_BYTES, ShellCaptureMode, ShellCaptureSpec,
+    };
+
+    let program = crate::execution_program::compile_starlark_execution_program(
+        r#"
+raw = stage(id = "raw", agent = "shell", run = "echo hi")
+raw_explicit = stage(id = "raw_explicit", agent = "shell", run = "echo hi", capture = "raw")
+structured = stage(id = "structured", agent = "shell", run = "echo hi", capture = "structured")
+verdict = stage(id = "verdict", agent = "shell", run = "echo hi", capture = "structured_verdict", exit_policy = "content")
+workflow("capture-test", root = [raw, raw_explicit, structured, verdict])
+"#,
+        "capture-test.star",
+        &[],
+    )
+    .expect("valid capture modes compile");
+
+    let stage = |name: &str| {
+        program
+            .stages
+            .get(&kata_types::workflow::StageId(smol_str::SmolStr::new(name)))
+            .expect("stage exists")
+    };
+    assert_eq!(stage("raw").policies.shell_capture, None);
+    assert_eq!(stage("raw_explicit").policies.shell_capture, None);
+    assert_eq!(
+        stage("structured").policies.shell_capture,
+        Some(ShellCaptureSpec {
+            mode: ShellCaptureMode::Structured,
+            tail_bytes: DEFAULT_SHELL_CAPTURE_TAIL_BYTES,
+        })
+    );
+    assert_eq!(
+        stage("verdict").policies.shell_capture,
+        Some(ShellCaptureSpec {
+            mode: ShellCaptureMode::StructuredVerdict,
+            tail_bytes: DEFAULT_SHELL_CAPTURE_TAIL_BYTES,
+        })
+    );
+
+    // Non-shell stages must refuse capture="structured".
+    let agent_err = crate::execution_program::compile_starlark_execution_program(
+        r#"
+a = stage(id = "a", agent = "default", prompt = "hi", capture = "structured")
+workflow("bad-agent-capture", root = [a])
+"#,
+        "bad-agent-capture.star",
+        &[],
+    )
+    .expect_err("agent stage cannot declare structured shell capture");
+    assert!(
+        agent_err.to_string().contains("deterministic shell stages"),
+        "{agent_err}"
+    );
+
+    // Unknown capture spelling must be refused cleanly.
+    let bad_mode_err = crate::execution_program::compile_starlark_execution_program(
+        r#"
+s = stage(id = "s", agent = "shell", run = "true", capture = "bogus")
+workflow("bad-capture-mode", root = [s])
+"#,
+        "bad-capture-mode.star",
+        &[],
+    )
+    .expect_err("unknown capture spelling must be refused");
+    assert!(
+        bad_mode_err.to_string().contains("structured_verdict"),
+        "{bad_mode_err}"
+    );
+}
+
+#[test]
+fn canonical_std_verify_packs_use_native_structured_capture() {
+    use kata_types::execution_contract::ShellCaptureMode;
+    use kata_types::workflow::ShellExitPolicy;
+
+    let repo_root = repo_root();
+    let stdlib_root = repo_root.join("workflows").join("std");
+    for (file, stage_name, expected_mode, expected_exit_policy) in [
+        (
+            "implement.star",
+            "verify",
+            ShellCaptureMode::StructuredVerdict,
+            ShellExitPolicy::Content,
+        ),
+        (
+            "debug-fix.star",
+            "verify",
+            ShellCaptureMode::StructuredVerdict,
+            ShellExitPolicy::Content,
+        ),
+        (
+            "ci-gate.star",
+            "verify",
+            ShellCaptureMode::Structured,
+            ShellExitPolicy::ZeroSuccess,
+        ),
+        (
+            "sweep.star",
+            "build",
+            ShellCaptureMode::Structured,
+            ShellExitPolicy::ZeroSuccess,
+        ),
+    ] {
+        let source = std::fs::read_to_string(stdlib_root.join(file)).expect("read pack");
+        assert!(
+            !source.contains("tr -c") && !source.contains("mktemp"),
+            "{file} must not retain brittle shell JSON-escaping hacks"
+        );
+        let checked = evaluate_starlark_with_loader_checked(
+            &source,
+            file,
+            std::slice::from_ref(&stdlib_root),
+        )
+        .unwrap_or_else(|e| panic!("{file} must compile: {e}"));
+        let stage = checked
+            .definition()
+            .stages
+            .get(&kata_types::workflow::StageId(smol_str::SmolStr::new(
+                stage_name,
+            )))
+            .expect("stage exists");
+        assert_eq!(
+            stage.shell_capture.map(|s| s.mode),
+            Some(expected_mode),
+            "{file}:{stage_name} capture mode"
+        );
+        assert_eq!(
+            stage.exit_policy, expected_exit_policy,
+            "{file}:{stage_name} exit policy"
+        );
+    }
+}

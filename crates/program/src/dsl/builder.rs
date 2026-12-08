@@ -232,6 +232,8 @@ pub(crate) struct StageFlatFields {
     /// serialization → byte-identical packs. This field is set from
     /// `ShellExitPolicy::default()` and follows it rather than naming a variant.
     pub(crate) exit_policy: kata_types::workflow::ShellExitPolicy,
+    /// Optional native structured shell-stage capture decoded from `stage(capture=..)`.
+    pub(crate) shell_capture: Option<kata_types::execution_contract::ShellCaptureSpec>,
 }
 
 impl StageFlatFields {
@@ -282,6 +284,7 @@ impl StageFlatFields {
             // no-op; the default `ZeroSuccess` exit policy is omitted from
             // serialization, so it keeps the stage byte-identical.
             exit_policy: kata_types::workflow::ShellExitPolicy::default(),
+            shell_capture: None,
         }
     }
 

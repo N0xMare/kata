@@ -102,7 +102,21 @@ def _declared_reads(reads):
         fail("reads is required: use a list of repo-relative globs or \"whole-tree\"")
     return reads
 
-def shell_json_stage(id, run, outputs = None, produces = None, reads = None, depends_on = None, timeout_ms = 0):
+def shell_json_stage(
+    id,
+    run,
+    outputs = None,
+    produces = None,
+    reads = None,
+    depends_on = None,
+    timeout_ms = 0,
+    capture = "",
+    exit_policy = "",
+    allow_nonzero_exit = False,
+):
+    if allow_nonzero_exit and exit_policy and exit_policy != "content":
+        fail("allow_nonzero_exit = True conflicts with exit_policy = " + repr(exit_policy))
+    resolved_exit_policy = "content" if allow_nonzero_exit else exit_policy
     kwargs = {
         "id": id,
         "agent": "shell",
@@ -112,11 +126,38 @@ def shell_json_stage(id, run, outputs = None, produces = None, reads = None, dep
         "timeout_ms": timeout_ms,
         "progress_visibility": "summary",
     }
+    if capture:
+        kwargs["capture"] = capture
+    if resolved_exit_policy:
+        kwargs["exit_policy"] = resolved_exit_policy
     if outputs != None:
         kwargs["outputs"] = outputs
     if produces != None:
         kwargs["produces"] = produces
     return stage(**kwargs)
+
+def shell_capture_stage(
+    id,
+    run,
+    outputs = None,
+    produces = None,
+    reads = None,
+    depends_on = None,
+    timeout_ms = 0,
+    allow_nonzero_exit = False,
+    verdict = False,
+):
+    return shell_json_stage(
+        id = id,
+        run = run,
+        outputs = outputs,
+        produces = produces,
+        reads = reads,
+        depends_on = depends_on,
+        timeout_ms = timeout_ms,
+        capture = "structured_verdict" if verdict else "structured",
+        allow_nonzero_exit = allow_nonzero_exit,
+    )
 
 def workspace_write_stage(id, run, outputs, reads = None, produces_files = None, depends_on = None, timeout_ms = 0):
     read_closure = _declared_reads(reads)

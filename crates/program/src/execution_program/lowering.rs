@@ -115,6 +115,7 @@ pub(super) fn lower_checked_parts_to_execution_program(
                 // keeps it out of `contract_hash` — and a declared `Content` opt-out folds into the
                 // checked stage identity.
                 exit_policy: stage.exit_policy,
+                shell_capture: stage.shell_capture,
             };
             let invocation_envelope = ExecutionInvocationEnvelope {
                 topology_kind: envelope.topology_kind.clone(),

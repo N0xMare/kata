@@ -8,7 +8,7 @@ use crate::execution_platform::ExecutorTerm;
 use crate::primitives::FixedBytes;
 use crate::{KataError, KataResult};
 
-use super::action::refuse_unrunnable_argv;
+use super::action::{ShellCaptureSpec, hash_shell_capture, refuse_unrunnable_argv};
 use super::{
     CapsuleBudgets, CapsuleGitView, CapsuleId, CapsuleNetwork, CapsuleProcess, CapsuleReuseKey,
     CapsuleWorkView, EXECUTION_CONTRACT_SCHEMA_VERSION, EnvironmentId, GuestMapping, OccurrenceId,
@@ -162,6 +162,13 @@ pub struct Capsule {
     git_view: Option<CapsuleGitView>,
     work_view: Option<CapsuleWorkView>,
     budgets: CapsuleBudgets,
+    /// Optional native structured shell-stage capture specification.
+    ///
+    /// `None` for legacy raw stdout capture and for every `Agent` capsule;
+    /// skipped from serialization and identity hashing when `None` so existing
+    /// contracts and goldens remain 100% byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell_capture: Option<ShellCaptureSpec>,
 }
 
 impl Capsule {
@@ -211,13 +218,75 @@ impl Capsule {
         action: PreparedActionId,
         environment: EnvironmentId,
         platform: PlatformId,
+        inputs: Vec<GuestMapping>,
+        process: CapsuleProcess,
+        network: CapsuleNetwork,
+        git_view: Option<CapsuleGitView>,
+        budgets: CapsuleBudgets,
+        work_view: Option<CapsuleWorkView>,
+    ) -> KataResult<Self> {
+        Self::new_inner(
+            occurrence,
+            action,
+            environment,
+            platform,
+            inputs,
+            process,
+            network,
+            git_view,
+            budgets,
+            work_view,
+            None,
+        )
+    }
+
+    /// Attach a validated native structured shell capture specification to a
+    /// `Command` capsule, recomputing its content-addressed [`CapsuleId`].
+    ///
+    /// # Errors
+    ///
+    /// Refuses `shell_capture_requires_command` if this capsule runs an `Agent`
+    /// turn, and whatever [`ShellCaptureSpec::validate`] refuses.
+    pub fn with_shell_capture(self, spec: ShellCaptureSpec) -> KataResult<Self> {
+        Self::new_inner(
+            self.occurrence,
+            self.action,
+            self.environment,
+            self.platform,
+            self.inputs,
+            self.process,
+            self.network,
+            self.git_view,
+            self.budgets,
+            self.work_view,
+            Some(spec),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        occurrence: OccurrenceId,
+        action: PreparedActionId,
+        environment: EnvironmentId,
+        platform: PlatformId,
         mut inputs: Vec<GuestMapping>,
         process: CapsuleProcess,
         network: CapsuleNetwork,
         git_view: Option<CapsuleGitView>,
         budgets: CapsuleBudgets,
         mut work_view: Option<CapsuleWorkView>,
+        shell_capture: Option<ShellCaptureSpec>,
     ) -> KataResult<Self> {
+        if let Some(spec) = &shell_capture {
+            spec.validate()?;
+            if !matches!(process, CapsuleProcess::Command { .. }) {
+                return Err(KataError::Validation(
+                    "shell_capture_requires_command: structured shell capture is admitted only on \
+                     a `Command` capsule, never on an `Agent` turn"
+                        .to_owned(),
+                ));
+            }
+        }
         if let CapsuleProcess::Command { argv } = &process {
             refuse_unrunnable_argv(argv)?;
         }
@@ -363,6 +432,7 @@ impl Capsule {
             "work_delta_entries",
             &budgets.work_delta_entries.to_le_bytes(),
         );
+        hash_shell_capture(&mut hasher, shell_capture.as_ref());
         Ok(Self {
             schema_version: EXECUTION_CONTRACT_SCHEMA_VERSION,
             id: CapsuleId(FixedBytes(*hasher.finalize().as_bytes())),
@@ -376,6 +446,7 @@ impl Capsule {
             git_view,
             work_view,
             budgets,
+            shell_capture,
         })
     }
 
@@ -467,6 +538,12 @@ impl Capsule {
         self.budgets
     }
 
+    /// Optional native structured shell-stage capture specification.
+    #[must_use]
+    pub const fn shell_capture(&self) -> Option<&ShellCaptureSpec> {
+        self.shell_capture.as_ref()
+    }
+
     /// EVERY field of this capsule, handed out by ONE exhaustive destructure.
     ///
     /// The accessors above are projections each caller chooses; this is the whole
@@ -492,6 +569,7 @@ impl Capsule {
             git_view,
             work_view,
             budgets,
+            shell_capture,
         } = self;
         CapsuleFields {
             schema_version: *schema_version,
@@ -506,6 +584,7 @@ impl Capsule {
             git_view: git_view.as_ref(),
             work_view: work_view.as_ref(),
             budgets: *budgets,
+            shell_capture: shell_capture.as_ref(),
         }
     }
 
@@ -581,6 +660,7 @@ impl Capsule {
             git_view,
             work_view,
             budgets,
+            shell_capture,
         } = self.fields();
         let CapsuleBudgets {
             wall_time_ms,
@@ -622,6 +702,7 @@ impl Capsule {
             "work_delta_entries",
             &work_delta_entries.to_le_bytes(),
         );
+        hash_shell_capture(hasher, shell_capture);
     }
 }
 
@@ -653,6 +734,8 @@ pub struct CapsuleFields<'a> {
     pub work_view: Option<&'a CapsuleWorkView>,
     /// Its bounds.
     pub budgets: CapsuleBudgets,
+    /// Optional native structured shell capture specification.
+    pub shell_capture: Option<&'a ShellCaptureSpec>,
 }
 
 /// Raw mirror of [`Capsule`]; see [`ArtifactRefRaw`].
@@ -673,6 +756,8 @@ struct CapsuleRaw {
     git_view: Option<CapsuleGitView>,
     work_view: Option<CapsuleWorkView>,
     budgets: CapsuleBudgets,
+    #[serde(default)]
+    shell_capture: Option<ShellCaptureSpec>,
 }
 
 impl<'de> Deserialize<'de> for Capsule {
@@ -681,7 +766,7 @@ impl<'de> Deserialize<'de> for Capsule {
         D: Deserializer<'de>,
     {
         let raw = CapsuleRaw::deserialize(deserializer)?;
-        let recomputed = Self::new(
+        let recomputed = Self::new_inner(
             raw.occurrence,
             raw.action,
             raw.environment,
@@ -692,6 +777,7 @@ impl<'de> Deserialize<'de> for Capsule {
             raw.git_view,
             raw.budgets,
             raw.work_view,
+            raw.shell_capture,
         )
         .map_err(serde::de::Error::custom)?;
         if recomputed.id != raw.id {

@@ -86,6 +86,7 @@ pub(crate) const STAGE_KWARGS: &[&str] = &[
     "approval_reason",
     "body",
     "cache_policy",
+    "capture",
     "consumes",
     "cost_budget",
     "depends_on",

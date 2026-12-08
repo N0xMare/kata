@@ -953,6 +953,12 @@ pub struct ExecutionStagePolicies {
     /// execution's durable checked program, never off the capsule.
     #[serde(default, skip_serializing_if = "ShellExitPolicy::is_zero_success")]
     pub exit_policy: ShellExitPolicy,
+    /// Optional native structured shell-stage capture specification lowered from
+    /// `StageDefinition::shell_capture`. Omitted from serialization when `None`
+    /// so stages without structured capture stay byte-identical; when `Some`,
+    /// folds into `contract_hash` and `CapsuleId` / `CapsuleReuseKey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_capture: Option<kata_types::execution_contract::ShellCaptureSpec>,
 }
 
 /// The bounded child-invocation envelope for a stage.

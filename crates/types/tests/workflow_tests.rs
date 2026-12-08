@@ -96,6 +96,7 @@ fn workflow_definition_roundtrip() {
             reads: Vec::new(),
             produces_files: Vec::new(),
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+            shell_capture: None,
         },
     );
     json_roundtrip(WorkflowDefinition {
@@ -409,6 +410,7 @@ fn empty_branch_routes_does_not_change_normalized_hash() {
                 reads: Vec::new(),
                 produces_files: Vec::new(),
                 exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+                shell_capture: None,
             },
         );
         WorkflowDefinition {
@@ -479,6 +481,7 @@ fn stage_definition_default_exit_policy_is_skip_serialized() {
         reads: Vec::new(),
         produces_files: Vec::new(),
         exit_policy: policy,
+        shell_capture: None,
     };
 
     // The property is that THE DEFAULT is skip-serialized and the OTHER

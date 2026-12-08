@@ -7,7 +7,7 @@
 # Usage:
 #   kata run debug-fix --param bug="Panic on empty input" --param test_cmd="cargo test parse_empty"
 
-load("kata/std.star", "agent_stage", "json_only", "shell_json_stage")
+load("kata/std.star", "agent_stage", "json_only", "shell_capture_stage")
 
 reproduce = agent_stage(
     id = "reproduce",
@@ -44,27 +44,21 @@ fix = agent_stage(
     },
 )
 
-verify = shell_json_stage(
+verify = shell_capture_stage(
     id = "verify",
     reads = "whole-tree",
     depends_on = [fix],
-    run = """
-cmd={{ params.test_cmd | shquote }}
-log_file="$(mktemp)"
-rc=0
-sh -lc "$cmd" >"$log_file" 2>&1 || rc=$?
-tail_text="$(tail -c 4096 "$log_file" | LC_ALL=C tr -c '\\040-\\176' ' ' | tr '\\\\"' '  ')"
-rm -f "$log_file"
-if [ "$rc" -eq 0 ]; then
-  printf '{"verdict":"passed","exit_code":0,"feedback":"%s"}\n' "$tail_text"
-else
-  printf '{"verdict":"failed","exit_code":%d,"feedback":"%s"}\n' "$rc" "$tail_text"
-fi
-""",
+    run = "sh -lc {{ params.test_cmd | shquote }}",
+    allow_nonzero_exit = True,
+    verdict = True,
     produces = contract("debug_verify_verdict", {
         "verdict": field(enum("passed", "failed", "blocked")),
+        "passed": field("bool"),
         "exit_code": field("integer"),
         "feedback": field("string"),
+        "stdout_tail": field("string"),
+        "stderr_tail": field("string"),
+        "output_tail": field("string"),
     }),
     timeout_ms = 600000,
 )

@@ -2290,6 +2290,7 @@ pub fn compile_agent_run_execution_program(
             // The API agent-run path carries no shell exit policy;
             // `Content` (default) keeps the synthetic stage byte-identical.
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+            shell_capture: None,
         },
     );
 

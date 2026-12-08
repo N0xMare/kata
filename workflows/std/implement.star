@@ -9,7 +9,7 @@
 # Usage:
 #   kata run implement --param task="Add healthcheck endpoint" --param verify_cmd="pytest -q"
 
-load("kata/std.star", "agent_stage", "effect_stage", "json_only", "shell_json_stage")
+load("kata/std.star", "agent_stage", "effect_stage", "json_only", "shell_capture_stage")
 
 impl = agent_stage(
     id = "implement",
@@ -29,27 +29,21 @@ impl = agent_stage(
     },
 )
 
-verify = shell_json_stage(
+verify = shell_capture_stage(
     id = "verify",
     reads = "whole-tree",
     depends_on = [impl],
-    run = """
-cmd={{ params.verify_cmd | shquote }}
-log_file="$(mktemp)"
-rc=0
-sh -lc "$cmd" >"$log_file" 2>&1 || rc=$?
-tail_text="$(tail -c 4096 "$log_file" | LC_ALL=C tr -c '\\040-\\176' ' ' | tr '\\\\"' '  ')"
-rm -f "$log_file"
-if [ "$rc" -eq 0 ]; then
-  printf '{"verdict":"passed","exit_code":0,"feedback":"%s"}\n' "$tail_text"
-else
-  printf '{"verdict":"failed","exit_code":%d,"feedback":"%s"}\n' "$rc" "$tail_text"
-fi
-""",
+    run = "sh -lc {{ params.verify_cmd | shquote }}",
+    allow_nonzero_exit = True,
+    verdict = True,
     produces = contract("verify_verdict", {
         "verdict": field(enum("passed", "failed", "blocked")),
+        "passed": field("bool"),
         "exit_code": field("integer"),
         "feedback": field("string"),
+        "stdout_tail": field("string"),
+        "stderr_tail": field("string"),
+        "output_tail": field("string"),
     }),
     timeout_ms = 600000,
 )

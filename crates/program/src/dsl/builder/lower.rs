@@ -298,6 +298,7 @@ fn lower_workflow(
             // `ZeroSuccess` for every stage that omits it (the default never
             // serializes).
             exit_policy: flat.exit_policy,
+            shell_capture: flat.shell_capture,
         };
 
         stages.insert(stage_id, definition);

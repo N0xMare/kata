@@ -373,3 +373,188 @@ fn unrunnable_argv_element<S: AsRef<str>>(argv: &[S]) -> Option<String> {
             )
         })
 }
+
+/// Environment variable exposed to a structured-capture shell stage naming
+/// [`SHELL_OUTPUT_JSON_GUEST_PATH`].
+pub const KATA_OUTPUT_JSON_ENV: &str = "KATA_OUTPUT_JSON";
+
+/// Guest path exposed via `$KATA_OUTPUT_JSON` inside the capsule's writable `/out` bind.
+pub const SHELL_OUTPUT_JSON_GUEST_PATH: &str = "/out/.kata-output.json";
+
+/// Filename relative to `/out` matching [`SHELL_OUTPUT_JSON_GUEST_PATH`].
+pub const SHELL_OUTPUT_JSON_REL_PATH: &str = ".kata-output.json";
+
+/// Default maximum UTF-8-lossy tail length (in bytes) captured for `stdout_tail`,
+/// `stderr_tail`, and `output_tail` in structured shell capture.
+pub const DEFAULT_SHELL_CAPTURE_TAIL_BYTES: u32 = 4096;
+
+/// Hard upper bound on [`ShellCaptureSpec::tail_bytes`] (64 KiB) so structured
+/// metadata remains comfortably inside the capsule's `output_bytes` ceiling.
+pub const MAX_SHELL_CAPTURE_TAIL_BYTES: u32 = 65_536;
+
+/// How a shell stage's stdout/stderr and optional `$KATA_OUTPUT_JSON` file are
+/// turned into the stage's structured JSON output envelope.
+///
+/// `Raw` (the default) preserves raw stdout verbatim. `Structured` and
+/// `StructuredVerdict` enable native Rust-side structured capture on the worker:
+/// `$KATA_OUTPUT_JSON` (`/out/.kata-output.json`) is exposed to the command, and
+/// if the command writes valid JSON there, that JSON is captured directly
+/// (bypassing noisy stdout logs). Otherwise the worker synthesizes a strictly
+/// JSON-encoded metadata object (`exit_code`, `passed`, bounded UTF-8-lossy
+/// `stdout_tail`, `stderr_tail`, `output_tail` — plus `verdict` and `feedback`
+/// for `StructuredVerdict`) in Rust, eliminating brittle shell `tr`/`sed`/`printf`
+/// escaping hacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellCaptureMode {
+    /// Default verbatim stdout capture.
+    #[default]
+    Raw,
+    /// Native structured shell capture emitting
+    /// `{exit_code, passed, stdout_tail, stderr_tail, output_tail}` (or the
+    /// validated JSON written to `$KATA_OUTPUT_JSON`).
+    Structured,
+    /// Native structured shell capture for verification/review gates, emitting
+    /// `{verdict, passed, exit_code, feedback, stdout_tail, stderr_tail, output_tail}`
+    /// (or the validated JSON written to `$KATA_OUTPUT_JSON`).
+    StructuredVerdict,
+}
+
+impl ShellCaptureMode {
+    /// The closed set of capture modes, in a stable order — the single source of
+    /// truth for the DSL catalog's `capture` domain and the load-time decoder.
+    #[must_use]
+    pub const fn variants() -> &'static [Self] {
+        &[Self::Raw, Self::Structured, Self::StructuredVerdict]
+    }
+
+    /// The canonical `snake_case` wire spelling — the same token serde emits.
+    #[must_use]
+    pub const fn as_tag(&self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Structured => "structured",
+            Self::StructuredVerdict => "structured_verdict",
+        }
+    }
+
+    /// `true` when raw (default, non-structured) capture is selected.
+    #[must_use]
+    pub const fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw)
+    }
+
+    /// `true` when synthesized metadata includes `verdict` (`"passed"` | `"failed"`)
+    /// and `feedback`.
+    #[must_use]
+    pub const fn includes_verdict(&self) -> bool {
+        matches!(self, Self::StructuredVerdict)
+    }
+}
+
+const fn default_shell_capture_tail_bytes() -> u32 {
+    DEFAULT_SHELL_CAPTURE_TAIL_BYTES
+}
+
+/// Validated native structured shell-stage capture specification carried on a
+/// checked stage and its [`Capsule`](super::Capsule).
+///
+/// Always carried as `Option<ShellCaptureSpec>` with
+/// `#[serde(default, skip_serializing_if = "Option::is_none")]`: `None` means
+/// legacy raw stdout capture and leaves every existing serialized contract and
+/// golden hash byte-identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellCaptureSpec {
+    /// Active structured capture mode (`Structured` or `StructuredVerdict`;
+    /// `Raw` is refused here because raw mode is represented by `None`).
+    pub mode: ShellCaptureMode,
+    /// Bounded UTF-8-lossy tail length (in bytes) per captured stream.
+    #[serde(default = "default_shell_capture_tail_bytes")]
+    pub tail_bytes: u32,
+}
+
+impl ShellCaptureSpec {
+    /// Construct a validated [`ShellCaptureMode::Structured`] specification.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `tail_bytes == 0` or `tail_bytes > MAX_SHELL_CAPTURE_TAIL_BYTES`.
+    pub fn structured(tail_bytes: u32) -> KataResult<Self> {
+        let spec = Self {
+            mode: ShellCaptureMode::Structured,
+            tail_bytes,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Construct a validated [`ShellCaptureMode::StructuredVerdict`] specification.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `tail_bytes == 0` or `tail_bytes > MAX_SHELL_CAPTURE_TAIL_BYTES`.
+    pub fn structured_verdict(tail_bytes: u32) -> KataResult<Self> {
+        let spec = Self {
+            mode: ShellCaptureMode::StructuredVerdict,
+            tail_bytes,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Build the canonical `Option<Self>` for a decoded [`ShellCaptureMode`] using
+    /// [`DEFAULT_SHELL_CAPTURE_TAIL_BYTES`]. Returns `None` for [`ShellCaptureMode::Raw`].
+    #[must_use]
+    pub const fn from_mode(mode: ShellCaptureMode) -> Option<Self> {
+        match mode {
+            ShellCaptureMode::Raw => None,
+            ShellCaptureMode::Structured | ShellCaptureMode::StructuredVerdict => Some(Self {
+                mode,
+                tail_bytes: DEFAULT_SHELL_CAPTURE_TAIL_BYTES,
+            }),
+        }
+    }
+
+    /// Validate invariants fail-closed.
+    ///
+    /// # Failure — the refused set, stated exactly
+    ///
+    /// 1. `mode == ShellCaptureMode::Raw` (`shell_capture_raw_disallowed`): raw capture
+    ///    is spelled `None`, so `Some(Raw)` would be a second representation of the
+    ///    default that rotates hashes without changing semantics.
+    /// 2. `tail_bytes == 0` or `tail_bytes > MAX_SHELL_CAPTURE_TAIL_BYTES`
+    ///    (`shell_capture_tail_bytes_out_of_range`).
+    pub fn validate(&self) -> KataResult<()> {
+        if self.mode.is_raw() {
+            return Err(KataError::Validation(
+                "shell_capture_raw_disallowed: `ShellCaptureSpec` must select `structured` or \
+                 `structured_verdict`; raw capture is spelled `None` so default capsules stay \
+                 byte-identical"
+                    .to_owned(),
+            ));
+        }
+        if self.tail_bytes == 0 || self.tail_bytes > MAX_SHELL_CAPTURE_TAIL_BYTES {
+            return Err(KataError::Validation(format!(
+                "shell_capture_tail_bytes_out_of_range: tail_bytes {} must be in 1..={MAX_SHELL_CAPTURE_TAIL_BYTES}",
+                self.tail_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fold an optional [`ShellCaptureSpec`] into a capsule or reuse-key hash.
+///
+/// Folded ONLY when `Some`, so capsules without structured shell capture hash
+/// byte-identically to contracts predating this optional field.
+pub(super) fn hash_shell_capture(hasher: &mut blake3::Hasher, capture: Option<&ShellCaptureSpec>) {
+    if let Some(spec) = capture {
+        hash_field(hasher, "shell_capture_mode", spec.mode.as_tag().as_bytes());
+        hash_field(
+            hasher,
+            "shell_capture_tail_bytes",
+            &spec.tail_bytes.to_le_bytes(),
+        );
+    }
+}

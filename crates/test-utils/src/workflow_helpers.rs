@@ -74,6 +74,7 @@ pub fn simple_two_stage_workflow() -> WorkflowDefinition {
         reads: Vec::new(),
         produces_files: Vec::new(),
         exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+        shell_capture: None,
     };
 
     let review = StageDefinition {
@@ -114,6 +115,7 @@ pub fn simple_two_stage_workflow() -> WorkflowDefinition {
         reads: Vec::new(),
         produces_files: Vec::new(),
         exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+        shell_capture: None,
     };
 
     let mut stages = BTreeMap::new();

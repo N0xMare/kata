@@ -39,7 +39,11 @@ mod operation;
 mod tests;
 mod view;
 
-pub use action::{ArtifactPrivacy, ArtifactRef, EnvironmentRef, PlatformRef, PreparedAction};
+pub use action::{
+    ArtifactPrivacy, ArtifactRef, DEFAULT_SHELL_CAPTURE_TAIL_BYTES, EnvironmentRef,
+    KATA_OUTPUT_JSON_ENV, MAX_SHELL_CAPTURE_TAIL_BYTES, PlatformRef, PreparedAction,
+    SHELL_OUTPUT_JSON_GUEST_PATH, SHELL_OUTPUT_JSON_REL_PATH, ShellCaptureMode, ShellCaptureSpec,
+};
 pub use agent::{
     AgentTurnSpec, CREDENTIAL_ENV_RESERVED, CREDENTIAL_MODE_UNSUPPORTED, CapsuleProcess,
     CredentialSource, EGRESS_PLUMBING_ENV, KataEnvChannel, TurnCredentialRef, USER_MANAGER_ENV,

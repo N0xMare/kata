@@ -911,6 +911,14 @@ impl CapsuleDriver for FirecrackerStageDriver {
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
+        let shell_env = if request.capsule.shell_capture().is_some() {
+            vec![(
+                kata_types::execution_contract::KATA_OUTPUT_JSON_ENV.to_owned(),
+                kata_types::execution_contract::SHELL_OUTPUT_JSON_GUEST_PATH.to_owned(),
+            )]
+        } else {
+            Vec::new()
+        };
         let plan = self.build_plan(
             attempt_tag,
             request,
@@ -921,7 +929,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
             resolved_env.as_ref(),
             VmStageMode::Shell {
                 argv,
-                env: Vec::new(),
+                env: shell_env,
                 cwd: "/work".to_owned(),
             },
         );

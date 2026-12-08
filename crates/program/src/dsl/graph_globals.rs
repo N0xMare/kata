@@ -27,9 +27,9 @@ use super::decode::{
     decode_contract_arg, decode_cost_budget, decode_exit_policy, decode_gate_verdict,
     decode_loop_body, decode_opt_count, decode_optional_u32, decode_outputs,
     decode_param_constants, decode_params, decode_progress_visibility, decode_role,
-    decode_sandbox_arg, decode_sandbox_profiles, decode_single_stage, decode_stage_ref,
-    decode_usd_amount, decode_workflow_extensions, decode_workspace_effect, insert_opt_str,
-    insert_str_array, insert_str_array_opt, value_to_json, workspace_effect_prompt,
+    decode_sandbox_arg, decode_sandbox_profiles, decode_shell_capture, decode_single_stage,
+    decode_stage_ref, decode_usd_amount, decode_workflow_extensions, decode_workspace_effect,
+    insert_opt_str, insert_str_array, insert_str_array_opt, value_to_json, workspace_effect_prompt,
 };
 use super::diagnostics;
 use super::values::{
@@ -174,6 +174,11 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
         // root `exit_code`).
         // Empty (unset) → the default, `"zero_success"`.
         #[starlark(require = named, default = "")] exit_policy: &str,
+        // Native structured shell-stage capture mode: `"raw"` (default, verbatim stdout),
+        // `"structured"` (`$KATA_OUTPUT_JSON` or Rust-encoded `{exit_code, passed, stdout_tail,
+        // stderr_tail, output_tail}`), or `"structured_verdict"` (adds `verdict` + `feedback`
+        // for verification gates). Only valid on deterministic shell stages.
+        #[starlark(require = named, default = "")] capture: &str,
         #[starlark(require = named)] topology: Option<Value<'v>>,
         #[starlark(require = named)] sandbox: Option<Value<'v>>,
         #[starlark(require = named, default = "")] op: &str,
@@ -363,6 +368,16 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
             Some(ref dict) => super::decode::decode_execution_requirements(dict)?,
             None => kata_types::execution_class::StageClassDeclaration::default(),
         };
+        let shell_capture = decode_shell_capture(capture)?;
+        if shell_capture.is_some()
+            && (agent != kata_types::agent::BackendType::Shell.label() || !agent_panel.is_empty())
+        {
+            return Err(starlark::Error::new_other(anyhow::anyhow!(
+                "stage() capture={capture:?} is only valid on deterministic shell stages \
+                 (agent=\"shell\" or run=); got agent={agent:?}"
+            )));
+        }
+
         let flat = builder::StageFlatFields {
             declared_class,
             model_hint: (!model_hint.is_empty()).then(|| model_hint.to_owned()),
@@ -384,6 +399,7 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
             cost_budget: decode_cost_budget(cost_budget, "stage()")?,
             progress_visibility: decode_progress_visibility(progress_visibility)?,
             exit_policy: decode_exit_policy(exit_policy)?,
+            shell_capture,
             topology: match topology {
                 Some(value) => {
                     let Some(topology) = Topology::from_value(value) else {

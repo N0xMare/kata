@@ -1196,6 +1196,13 @@ pub struct StageDefinition {
     /// serializes; a non-default policy folds into the stage's checked identity.
     #[serde(default, skip_serializing_if = "ShellExitPolicy::is_zero_success")]
     pub exit_policy: ShellExitPolicy,
+    /// Optional native structured shell-stage capture specification (`stage(capture=..)`).
+    ///
+    /// `None` (raw stdout capture, the default) is omitted from serialization so
+    /// stages that do not opt into structured capture remain byte-identical on the
+    /// wire and in every hash (`normalized_hash`, `contract_hash`, `program_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_capture: Option<crate::execution_contract::ShellCaptureSpec>,
 }
 
 /// Default retry budget for schema-validation auto-retry.

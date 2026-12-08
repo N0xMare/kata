@@ -2086,3 +2086,118 @@ fn the_credential_sources_parse_spell_and_persist_as_themselves() {
     assert_eq!(env.as_declared(), "env:OPENAI_API_KEY");
     assert_eq!(CredentialSource::from_declared("codex_login"), None);
 }
+
+#[test]
+fn shell_capture_spec_is_skip_serialized_when_absent_and_folds_identity_when_present() {
+    let base = Capsule::new(
+        OccurrenceId(hash(1)),
+        PreparedActionId(hash(2)),
+        EnvironmentId(hash(3)),
+        PlatformId(hash(4)),
+        vec![mapping(5, "/work")],
+        CapsuleProcess::Command {
+            argv: vec![SmolStr::new("sh"), SmolStr::new("-c"), SmolStr::new("true")],
+        },
+        CapsuleNetwork::Offline,
+        None,
+        budgets(),
+        None,
+    )
+    .expect("base command capsule constructs");
+
+    let base_json = serde_json::to_value(&base).expect("serialize base");
+    assert!(
+        base_json.get("shell_capture").is_none(),
+        "default command capsule omits shell_capture so existing goldens stay byte-identical"
+    );
+
+    let structured = base
+        .clone()
+        .with_shell_capture(ShellCaptureSpec::structured(4096).expect("valid spec"))
+        .expect("structured capture attaches to command capsule");
+    let verdict = base
+        .clone()
+        .with_shell_capture(ShellCaptureSpec::structured_verdict(4096).expect("valid spec"))
+        .expect("structured_verdict capture attaches to command capsule");
+    let smaller_tail = base
+        .clone()
+        .with_shell_capture(ShellCaptureSpec::structured(1024).expect("valid spec"))
+        .expect("custom tail_bytes attaches");
+
+    assert_ne!(base.id(), structured.id());
+    assert_ne!(structured.id(), verdict.id());
+    assert_ne!(structured.id(), smaller_tail.id());
+    assert!(!base.has_reuse_inputs_of(&structured));
+    assert!(!structured.has_reuse_inputs_of(&verdict));
+    assert!(!structured.has_reuse_inputs_of(&smaller_tail));
+
+    // JSON roundtrip recomputes and accepts the id.
+    let encoded = serde_json::to_string(&verdict).expect("encode verdict capsule");
+    let decoded: Capsule = serde_json::from_str(&encoded).expect("decode verdict capsule");
+    assert_eq!(decoded, verdict);
+    assert_eq!(
+        decoded.shell_capture(),
+        Some(&ShellCaptureSpec {
+            mode: ShellCaptureMode::StructuredVerdict,
+            tail_bytes: 4096,
+        })
+    );
+}
+
+#[test]
+fn shell_capture_refuses_raw_spec_invalid_tail_and_agent_capsules() {
+    let raw_err = ShellCaptureSpec {
+        mode: ShellCaptureMode::Raw,
+        tail_bytes: DEFAULT_SHELL_CAPTURE_TAIL_BYTES,
+    }
+    .validate()
+    .expect_err("Raw is refused inside ShellCaptureSpec");
+    assert!(raw_err.to_string().contains("shell_capture_raw_disallowed"));
+
+    let zero_err = ShellCaptureSpec::structured(0).expect_err("0 tail_bytes refused");
+    assert!(
+        zero_err
+            .to_string()
+            .contains("shell_capture_tail_bytes_out_of_range")
+    );
+
+    let huge_err = ShellCaptureSpec::structured(MAX_SHELL_CAPTURE_TAIL_BYTES + 1)
+        .expect_err("over-ceiling tail_bytes refused");
+    assert!(
+        huge_err
+            .to_string()
+            .contains("shell_capture_tail_bytes_out_of_range")
+    );
+
+    let agent_capsule = Capsule::new(
+        OccurrenceId(hash(1)),
+        PreparedActionId(hash(2)),
+        EnvironmentId(hash(3)),
+        PlatformId(hash(4)),
+        vec![mapping(5, "/work")],
+        CapsuleProcess::Agent(AgentTurnSpec {
+            adapter: AdapterKind::NanocodeOpenai,
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            output_schema: None,
+            prompt: ArtifactId(hash(7)),
+            credential: None,
+            env: std::collections::BTreeMap::new(),
+        }),
+        CapsuleNetwork::Offline,
+        None,
+        budgets(),
+        None,
+    )
+    .expect("agent capsule constructs");
+
+    let agent_err = agent_capsule
+        .with_shell_capture(ShellCaptureSpec::structured(4096).unwrap())
+        .expect_err("shell_capture on Agent must be refused");
+    assert!(
+        agent_err
+            .to_string()
+            .contains("shell_capture_requires_command")
+    );
+}

@@ -338,10 +338,15 @@ async fn execute_resolved_capsule(
             ),
             None => None,
         };
-        let captures = publish_captures(
+        let captures = publish_command_captures(
             &output.attempt_root,
+            &out,
             output.stdout_bytes,
             output.stderr_bytes,
+            output.exit_code,
+            output.capture_exceeded,
+            capsule.shell_capture(),
+            capsule.budgets().output_bytes,
             execution.sink,
         )
         .map_err(KataError::from)?;
@@ -615,4 +620,87 @@ pub(super) fn publish_captures(
     let stdout_ref = publish_one(kata_provider_protocol::capture::SPOOL_STDOUT, stdout_bytes)?;
     let stderr_ref = publish_one(kata_provider_protocol::capture::SPOOL_STDERR, stderr_bytes)?;
     Ok((stdout_ref, stderr_ref))
+}
+
+/// Publish a `Command` capsule's capture spools, applying native structured
+/// shell capture ([`crate::shell_capture::capture_structured_shell_output`])
+/// when the capsule declares a [`ShellCaptureSpec`] and capture was not truncated.
+#[allow(clippy::too_many_arguments)]
+fn publish_command_captures(
+    attempt_root: &std::path::Path,
+    out_dir: &std::path::Path,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    exit_code: Option<i32>,
+    capture_exceeded: bool,
+    shell_capture: Option<&kata_types::execution_contract::ShellCaptureSpec>,
+    output_bytes_budget: u64,
+    sink: &dyn BlobSink,
+) -> Result<
+    (
+        kata_types::execution_contract::ArtifactRef,
+        kata_types::execution_contract::ArtifactRef,
+    ),
+    crate::result_publication::ResultPublicationRefusal,
+> {
+    let Some(capture_spec) = shell_capture.filter(|_| !capture_exceeded) else {
+        return publish_captures(attempt_root, stdout_bytes, stderr_bytes, sink);
+    };
+
+    use kata_types::error::KataError;
+    use kata_types::execution_contract::ArtifactRef;
+    let spool_dir = attempt_root.join(crate::oci_driver::ATTEMPT_SPOOL_DIRECTORY);
+    let read_verified = |name: &str, reported: u64| {
+        let path = spool_dir.join(name);
+        let bytes = std::fs::read(&path).map_err(|error| {
+            crate::result_publication::ResultPublicationRefusal::PublicationFailed(
+                KataError::Storage(format!("capture spool {}: {error}", path.display())),
+            )
+        })?;
+        if bytes.len() as u64 != reported {
+            return Err(
+                crate::result_publication::ResultPublicationRefusal::PublicationFailed(
+                    KataError::Storage(format!(
+                        "capture spool {} holds {} bytes and the provider reported \
+                         {reported}: the report and the spool disagree, so the record is \
+                         not the provider's word taken on trust",
+                        path.display(),
+                        bytes.len(),
+                    )),
+                ),
+            );
+        }
+        Ok(bytes)
+    };
+
+    let raw_stdout = read_verified(kata_provider_protocol::capture::SPOOL_STDOUT, stdout_bytes)?;
+    let raw_stderr = read_verified(kata_provider_protocol::capture::SPOOL_STDERR, stderr_bytes)?;
+    let max_json_bytes = output_bytes_budget.saturating_sub(stderr_bytes);
+    let structured_stdout = crate::shell_capture::capture_structured_shell_output(
+        out_dir,
+        &raw_stdout,
+        &raw_stderr,
+        exit_code,
+        capture_spec,
+        max_json_bytes,
+    )?;
+
+    let stdout_receipt = sink
+        .publish(&structured_stdout)
+        .map_err(crate::result_publication::ResultPublicationRefusal::PublicationFailed)?;
+    let stderr_receipt = sink
+        .publish(&raw_stderr)
+        .map_err(crate::result_publication::ResultPublicationRefusal::PublicationFailed)?;
+    Ok((
+        ArtifactRef::new(
+            stdout_receipt.object_id(),
+            stdout_receipt.size(),
+            CAPTURE_PRIVACY,
+        ),
+        ArtifactRef::new(
+            stderr_receipt.object_id(),
+            stderr_receipt.size(),
+            CAPTURE_PRIVACY,
+        ),
+    ))
 }

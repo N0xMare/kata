@@ -610,6 +610,7 @@ pub fn spec_for_as(
         // field is never silently unread.
         work_view: _,
         budgets,
+        shell_capture,
     } = capsule.fields();
 
     // EXHAUSTIVE DESTRUCTURE 2/3 — the bounds.
@@ -657,7 +658,18 @@ pub fn spec_for_as(
         kata_types::execution_contract::CapsuleProcess::Agent(_)
     );
     let (argv, declared_env) = match process {
-        kata_types::execution_contract::CapsuleProcess::Command { argv } => (argv, Vec::new()),
+        kata_types::execution_contract::CapsuleProcess::Command { argv } => {
+            let env = if shell_capture.is_some() {
+                vec![format!(
+                    "{}={}",
+                    kata_types::execution_contract::KATA_OUTPUT_JSON_ENV,
+                    kata_types::execution_contract::SHELL_OUTPUT_JSON_GUEST_PATH,
+                )]
+            } else {
+                Vec::new()
+            };
+            (argv, env)
+        }
         // An `Agent` turn launches `kata-toolhost`, the one init an agent
         // capsule has: kata fixes `process.args` (the turn's own argv is empty
         // by `Capsule::new`) and renders its `HOME` ahead of the node's

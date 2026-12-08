@@ -1057,6 +1057,13 @@
           "kind": "named_only"
         },
         {
+          "name": "capture",
+          "type": "str",
+          "required": false,
+          "default": "\"\"",
+          "kind": "named_only"
+        },
+        {
           "name": "topology",
           "type": "typing.Any",
           "required": false,
@@ -1618,6 +1625,14 @@
         "disabled",
         "model_reuse",
         "content_cache"
+      ]
+    },
+    {
+      "name": "capture",
+      "values": [
+        "raw",
+        "structured",
+        "structured_verdict"
       ]
     },
     {

@@ -649,7 +649,7 @@ pub fn assemble_capsule(
             }
             CapsuleWorkView { include }
         });
-    let capsule = Capsule::new(
+    let mut capsule = Capsule::new(
         occurrence,
         action.id(),
         environment,
@@ -686,6 +686,9 @@ pub fn assemble_capsule(
         },
         work_view,
     )?;
+    if let Some(shell_capture) = stage.policies.shell_capture {
+        capsule = capsule.with_shell_capture(shell_capture)?;
+    }
     Ok((action, capsule))
 }
 

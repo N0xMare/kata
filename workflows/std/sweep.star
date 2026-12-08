@@ -6,31 +6,20 @@
 # Usage:
 #   kata run sweep --param build_cmd="cargo check" --param test_cmd="cargo nextest run" --param lint_cmd="cargo clippy"
 
-load("kata/std.star", "shell_json_stage")
+load("kata/std.star", "shell_capture_stage", "shell_json_stage")
 
 def _lane(id, param_name):
-    return shell_json_stage(
+    return shell_capture_stage(
         id = id,
         reads = "whole-tree",
-        run = """
-cmd={{ params.""" + param_name + """ | shquote }}
-log_file="$(mktemp)"
-rc=0
-sh -lc "$cmd" >"$log_file" 2>&1 || rc=$?
-tail_text="$(tail -c 2048 "$log_file" | tr '\n' ' ' | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')"
-rm -f "$log_file"
-if [ "$rc" -eq 0 ]; then
-  printf '{"ok":true,"exit_code":0,"summary":"%s"}\n' "$tail_text"
-else
-  printf '{"ok":false,"exit_code":%d,"summary":"%s"}\n' "$rc" "$tail_text"
-  exit "$rc"
-fi
-""",
-        outputs = {
-            "ok": "bool",
-            "exit_code": "int",
-            "summary": "string",
-        },
+        run = "sh -lc {{ params." + param_name + " | shquote }}",
+        produces = contract("sweep_lane_result", {
+            "passed": field("bool"),
+            "exit_code": field("integer"),
+            "stdout_tail": field("string"),
+            "stderr_tail": field("string"),
+            "output_tail": field("string"),
+        }),
         timeout_ms = 600000,
     )
 

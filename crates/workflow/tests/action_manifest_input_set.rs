@@ -90,6 +90,7 @@ fn compile_single_stage(
                 reads,
                 produces_files,
                 exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+                shell_capture: None,
             },
         )]),
         edges: vec![],

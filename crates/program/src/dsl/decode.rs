@@ -297,6 +297,28 @@ pub(super) fn decode_exit_policy(
     })
 }
 
+/// Decode the `capture=` string kwarg into an optional
+/// [`kata_types::execution_contract::ShellCaptureSpec`].
+///
+/// Accepts `""` or `"raw"` (`None`, the byte-identical default), `"structured"`,
+/// or `"structured_verdict"`.
+pub(super) fn decode_shell_capture(
+    spelling: &str,
+) -> starlark::Result<Option<kata_types::execution_contract::ShellCaptureSpec>> {
+    use kata_types::execution_contract::{ShellCaptureMode, ShellCaptureSpec};
+    if spelling.is_empty() {
+        return Ok(None);
+    }
+    let mode: ShellCaptureMode = serde_json::from_value(JsonValue::String(spelling.to_owned()))
+        .map_err(|_| {
+            starlark::Error::new_other(anyhow::anyhow!(
+                "stage() capture= must be one of \"raw\", \"structured\", \"structured_verdict\"; \
+                 got {spelling:?}"
+            ))
+        })?;
+    Ok(ShellCaptureSpec::from_mode(mode))
+}
+
 /// Decode the flat `outputs={name: \"type-label\"}` dict into
 /// a `Vec<(name, ty)>` sorted by name.
 ///

@@ -496,6 +496,10 @@ workflow("policies-field-coverage", root = s)
             // counts the serialized surface and fails the moment a field goes
             // invisible to serde.
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
+            shell_capture: Some(
+                kata_types::execution_contract::ShellCaptureSpec::structured(4096)
+                    .expect("valid capture spec"),
+            ),
         }
     }
 
@@ -533,6 +537,10 @@ workflow("policies-field-coverage", root = s)
             // against the mutation list, and the per-field `assert_ne!` below
             // compares `Some("content")` against `None`.
             exit_policy: kata_types::workflow::ShellExitPolicy::ZeroSuccess,
+            shell_capture: Some(
+                kata_types::execution_contract::ShellCaptureSpec::structured_verdict(2048)
+                    .expect("valid capture spec"),
+            ),
         }
     }
 
@@ -564,6 +572,7 @@ workflow("policies-field-coverage", root = s)
             cost_budget,
             progress_visibility,
             exit_policy,
+            shell_capture,
         } = policies_b();
         let with = |mutate: &dyn Fn(&mut ExecutionStagePolicies)| {
             let mut policies = policies_a();
@@ -631,6 +640,7 @@ workflow("policies-field-coverage", root = s)
                 with(&|p| p.progress_visibility = progress_visibility),
             ),
             ("exit_policy", with(&|p| p.exit_policy = exit_policy)),
+            ("shell_capture", with(&|p| p.shell_capture = shell_capture)),
         ]
     }
 

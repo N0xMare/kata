@@ -130,6 +130,8 @@ pub mod result_publication;
 /// round trip rather than inferred from a directory existing.
 pub mod sandbox_bounds;
 pub mod sandbox_posture;
+/// Native structured shell-stage output capture (`$KATA_OUTPUT_JSON` + lossless Rust JSON metadata).
+pub mod shell_capture;
 mod start_deadline;
 /// The WORKSPACE half of the capsule plane's mutation record:
 /// a post-run `/work` becomes a content-addressed [`kata_types::tree_delta::TreeDelta`]
