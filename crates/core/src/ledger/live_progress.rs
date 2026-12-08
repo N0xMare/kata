@@ -315,6 +315,11 @@ mod tests {
                             10_000 + thread * 1_000 + n,
                             "new",
                         ));
+                        // `DashMap::len()` sums shard counts one shard at a time without
+                        // a global lock, so an unlocked reader can observe both an evicted
+                        // key in an earlier shard and its replacement in a later shard
+                        // (`cap + 1`) even though true cardinality never exceeds the cap.
+                        let _admission = ledger.live_progress_admission.lock();
                         assert!(ledger.live_progress.len() <= MAX_TRACKED_PROGRESS_ATTEMPTS);
                     }
                 });
