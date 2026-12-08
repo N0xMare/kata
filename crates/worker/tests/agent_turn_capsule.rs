@@ -1344,13 +1344,17 @@ async fn a_limit_hit_past_the_visible_budget_is_in_the_published_evidence_on_the
 }
 
 /// A cell that fills the heap with small objects until djs stops it: a heap
-/// hit, which no script can catch.
-const SMALL_OBJECT_FLOOD: &str =
-    "const objects = [];\nfor (;;) objects.push({ i: objects.length });";
+/// hit, which no script can catch. As in `code_mode_output_through_adapter`,
+/// it asks to yield only after 300 s so host CPU load during a parallel full
+/// suite cannot trigger nanocode's default 10 s yield (`Script running`) before
+/// the 256 MiB heap limit ends the cell.
+const SMALL_OBJECT_FLOOD: &str = "// @exec: {\"yield_time_ms\": 300000}\n\
+     const objects = [];\nfor (;;) objects.push({ i: objects.length });";
 
 /// A cell that allocates 128 MiB of filled typed arrays, half of kata's heap
-/// limit, and says so.
-const HALF_THE_HEAP: &str = "const chunks = [];\n\
+/// limit, and says so; like [`SMALL_OBJECT_FLOOD`], it yields only at its end.
+const HALF_THE_HEAP: &str = "// @exec: {\"yield_time_ms\": 300000}\n\
+     const chunks = [];\n\
      for (let i = 0; i < 128; i++) chunks.push(new Uint8Array(1 << 20).fill(1));\n\
      text(`allocated ${chunks.length} MiB`);";
 
