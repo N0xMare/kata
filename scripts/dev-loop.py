@@ -121,6 +121,19 @@ LANE_PREREQUISITES: dict[str, tuple[str, ...]] = {
     "kata-agent-nanocode": ("build-toolhost",),
 }
 
+# Build-script hash edges invisible to `cargo metadata`: `kata-harness-protocol`'s
+# `build.rs` hashes `kata-code-mode-host`, `kata-agent-nanocode`, and `kata-harness`
+# into `HARNESS_SOURCE_DIGEST`, which `kata-worker` pins in its executor term even
+# though `kata-worker` links zero nanocode or Code Mode crates (ADR 0003 S4).
+# Listing these edges here ensures a change to any hashed harness source still
+# routes to `kata-harness-protocol` and `kata-worker`'s term pin without re-adding
+# a forbidden Cargo dependency.
+BUILD_SCRIPT_DEPENDENTS: dict[str, tuple[str, ...]] = {
+    "kata-code-mode-host": ("kata-harness-protocol", "kata-worker"),
+    "kata-agent-nanocode": ("kata-harness-protocol", "kata-worker"),
+    "kata-harness": ("kata-harness-protocol", "kata-worker"),
+}
+
 # Every crate-lane recipe this router can emit, for the A1/A6 name and arity checks.
 # These names live in CODE rather than in a table row, so the table audit would not
 # have covered them — and an unrunnable recipe name in the router is the same class
@@ -371,10 +384,19 @@ def derive_crate_route(seeds: dict[str, str], graph: crate_graph.WorkspaceGraph)
     """
     route = CrateRoute(changed=sorted(seeds))
     pulled = crate_graph.direct_dependents(set(seeds), graph.dependents)
+    known_crates = set(graph.dependencies)
+    extra_dependents: dict[str, list[str]] = {}
+    for seed in seeds:
+        for dep in BUILD_SCRIPT_DEPENDENTS.get(seed, ()):
+            if dep in known_crates and dep not in seeds:
+                pulled.add(dep)
+                extra_dependents.setdefault(dep, []).append(seed)
     for name in sorted(pulled):
-        route.pulled_in[name] = sorted(
+        reasons = {
             seed for seed in seeds if name in graph.dependents.get(seed, set())
-        )
+        }
+        reasons.update(extra_dependents.get(name, ()))
+        route.pulled_in[name] = sorted(reasons)
     route.ordered = crate_graph.dependency_order(set(seeds) | pulled, graph.dependencies)
     if len(route.ordered) > CRATE_FAN_OUT_CAP:
         route.over_cap = True

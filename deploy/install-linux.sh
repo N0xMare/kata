@@ -55,7 +55,7 @@ Options:
   --repo NAME=PATH              Mount a jj/git repository in kata-effects (repeatable)
   --isolation oci|microvm       Worker isolation class (default: oci, rootless pinned youki)
   --bin-dir PATH                Directory holding built kata* binaries (default: auto-detect target/{release,debug})
-  --musl-bin-dir PATH           Directory holding static musl kata-toolhost / kata-vm-init
+  --musl-bin-dir PATH           Directory holding static musl kata-toolhost / kata-harness / kata-vm-init
                                 (default: target/x86_64-unknown-linux-musl/<profile of --bin-dir>)
   --install-bin-dir PATH        Destination directory for binaries (~/.local/bin or /usr/local/bin)
   --config-dir PATH             Destination config directory (~/.config/kata or /etc/kata)
@@ -353,11 +353,12 @@ run_self_test() {
   local musl_bin="${tmp_root}/musl-bin"
   mkdir -p "$mock_bin" "$musl_bin"
   local b
-  for b in kata kata-control kata-worker kata-effects kata-gateway kata-toolhost \
+  for b in kata kata-control kata-worker kata-effects kata-gateway kata-toolhost kata-harness \
     kata-provider-youki kata-oci-hook kata-provider-firecracker kata-vm-init; do
     write_mock_bin "${mock_bin}/${b}" "glibc-${b}"
   done
   write_mock_bin "${musl_bin}/kata-toolhost" "musl-kata-toolhost"
+  write_mock_bin "${musl_bin}/kata-harness" "musl-kata-harness"
   write_mock_bin "${musl_bin}/kata-vm-init" "musl-kata-vm-init"
   cp "${mock_bin}/kata-control" "${tmp_root}/kata-control.orig"
 
@@ -384,7 +385,7 @@ run_self_test() {
   local f
   for f in \
     "${u_bin}/kata" "${u_bin}/kata-control" "${u_bin}/kata-worker" "${u_bin}/kata-effects" \
-    "${u_bin}/kata-gateway" "${u_bin}/kata-toolhost" \
+    "${u_bin}/kata-gateway" "${u_bin}/kata-toolhost" "${u_bin}/kata-harness" \
     "${u_cfg}/kata.toml" "${u_cfg}/control.env" "${u_cfg}/worker.env" "${u_cfg}/effects.env" \
     "${u_cfg}/gateway.env" "${u_state}/control/identity/control.ed25519.pub" \
     "${u_state}/control/identity/IDENTITY_FORMAT" "${u_state}/worker/provider.env" \
@@ -432,10 +433,13 @@ run_self_test() {
     st_expect_line "${u_cfg}/${f}" "^PATH=${u_bin}:.*/nix/var/nix/profiles/default/bin:.*/usr/bin"
   done
 
-  # Static musl toolhost preferred over the BIN_DIR one, in the bin dir and the provider entry.
+  # Static musl toolhost and harness preferred over the BIN_DIR ones, in the bin dir and the provider entry.
   grep -q 'musl-kata-toolhost' "${u_bin}/kata-toolhost" || st_fail "kata-toolhost was not taken from --musl-bin-dir"
   grep -q 'musl-kata-toolhost' "${u_state}/worker/providers/mock-entry/toolhost/kata-toolhost" \
     || st_fail "provider entry lacks the musl toolhost/kata-toolhost"
+  grep -q 'musl-kata-harness' "${u_bin}/kata-harness" || st_fail "kata-harness was not taken from --musl-bin-dir"
+  grep -q 'musl-kata-harness' "${u_state}/worker/providers/mock-entry/toolhost/kata-harness" \
+    || st_fail "provider entry lacks the musl toolhost/kata-harness"
   st_expect_line "${u_state}/worker/provider.env" '^KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=mock-provider-address$'
   st_expect_line "${u_cfg}/worker.env" '^KATA_EXTERNAL_EXECUTION_PROVIDER=youki$'
 
@@ -522,7 +526,9 @@ run_self_test() {
   st_expect_line "${s_cfg}/worker.env" '^KATA_ISOLATION_CLASS=microvm$'
   st_refuse_line "${s_cfg}/worker.env" '^KATA_EXTERNAL_EXECUTION_PROVIDER=youki$'
   st_expect_line "${s_cfg}/worker.env" "^KATA_FIRECRACKER_INIT_BIN=${s_bin}/kata-vm-init$"
+  st_expect_line "${s_cfg}/worker.env" "^KATA_FIRECRACKER_HARNESS_BIN=${s_bin}/kata-harness$"
   grep -q 'musl-kata-vm-init' "${s_bin}/kata-vm-init" || st_fail "kata-vm-init was not taken from --musl-bin-dir"
+  grep -q 'musl-kata-harness' "${s_bin}/kata-harness" || st_fail "kata-harness was not taken from --musl-bin-dir"
   [[ -x "${s_bin}/kata-provider-firecracker" ]] || st_fail "microvm worker missing kata-provider-firecracker"
   st_expect_line "${s_units}/kata-worker.service" "^ExecStart=${s_bin}/kata-worker connect$"
   st_expect_line "${s_units}/kata-worker.service" "^EnvironmentFile=-${s_cfg}/worker.env$"
@@ -720,11 +726,16 @@ done
 
 # Static musl binaries that run inside capsules / microVM guests.
 TOOLHOST_SRC=""
+HARNESS_SRC=""
 VM_INIT_SRC=""
 if has_role worker; then
   if TOOLHOST_SRC="$(resolve_static_bin kata-toolhost)"; then
     install_bin "$TOOLHOST_SRC" "${INSTALL_BIN_DIR}/kata-toolhost"
     INSTALLED_BINS+=("kata-toolhost")
+  fi
+  if HARNESS_SRC="$(resolve_static_bin kata-harness)"; then
+    install_bin "$HARNESS_SRC" "${INSTALL_BIN_DIR}/kata-harness"
+    INSTALLED_BINS+=("kata-harness")
   fi
   if [[ "$ISOLATION" == "microvm" ]] && VM_INIT_SRC="$(resolve_static_bin kata-vm-init)"; then
     install_bin "$VM_INIT_SRC" "${INSTALL_BIN_DIR}/kata-vm-init"
@@ -939,12 +950,15 @@ EOF
     if bin_installed kata-toolhost; then
       WORKER_ENV+=$'\n'"KATA_FIRECRACKER_TOOLHOST_BIN=${INSTALL_BIN_DIR}/kata-toolhost"
     fi
+    if bin_installed kata-harness; then
+      WORKER_ENV+=$'\n'"KATA_FIRECRACKER_HARNESS_BIN=${INSTALL_BIN_DIR}/kata-harness"
+    fi
   fi
   write_env "${CONFIG_DIR}/worker.env" 1 "$WORKER_ENV" \
     PATH KATA_STATE_DIR KATA_NODE_IDENTITY_DIR KATA_CONTROL_URL KATA_CONTROL_PUBKEY KATA_NODE_SLOTS \
     KATA_CONTENT_PLANE_URL KATA_CONTENT_PLANE_TOKEN KATA_EXTERNAL_PROVIDER_STORE \
     KATA_EXTERNAL_EXECUTION_PROVIDER KATA_ISOLATION_CLASS KATA_FIRECRACKER_PROVIDER_BIN \
-    KATA_FIRECRACKER_INIT_BIN KATA_FIRECRACKER_TOOLHOST_BIN
+    KATA_FIRECRACKER_INIT_BIN KATA_FIRECRACKER_TOOLHOST_BIN KATA_FIRECRACKER_HARNESS_BIN
 
   # Provision the rootless youki provider into the node's by-hash store and
   # route the worker to its content address through provider.env (0600).
@@ -955,9 +969,14 @@ EOF
       else
         stage="$(mktemp -d "${WORKER_STATE_DIR}/.provider-stage-XXXXXX")"
         cp -L "${BIN_DIR}/kata-provider-youki" "${BIN_DIR}/kata-oci-hook" "$stage/"
-        if [[ -n "$TOOLHOST_SRC" ]]; then
+        if [[ -n "$TOOLHOST_SRC" || -n "$HARNESS_SRC" ]]; then
           mkdir -p "$stage/toolhost"
-          cp -L "$TOOLHOST_SRC" "$stage/toolhost/kata-toolhost"
+          if [[ -n "$TOOLHOST_SRC" ]]; then
+            cp -L "$TOOLHOST_SRC" "$stage/toolhost/kata-toolhost"
+          fi
+          if [[ -n "$HARNESS_SRC" ]]; then
+            cp -L "$HARNESS_SRC" "$stage/toolhost/kata-harness"
+          fi
         fi
         chmod -R u+rwX,go-w "$stage"
         if ! provider_out="$(KATA_EXTERNAL_PROVIDER_STORE="${WORKER_STATE_DIR}/providers" \

@@ -541,7 +541,8 @@ fn warm_snapshot_driver_lookup_key_matches_committed_key() {
     let store = WarmSnapshotStore::open(snap_root, WarmSnapshotConfig::default()).unwrap();
 
     // Stage cached runtime rootfs.erofs at exact provider cache path.
-    let rootfs_path = runtime_rootfs_erofs_cache_path(&cache_dir, &basis.guest_init_sha256, None);
+    let rootfs_path =
+        runtime_rootfs_erofs_cache_path(&cache_dir, &basis.guest_init_sha256, None, None);
     fs::write(&rootfs_path, b"deterministic-runtime-erofs").unwrap();
     let rootfs_sha = sha256_file(&rootfs_path).unwrap();
 
@@ -570,6 +571,7 @@ fn warm_snapshot_driver_lookup_key_matches_committed_key() {
         path_prepend: vec![],
         guest_init_path: "/tmp/init".into(),
         toolhost_path: None,
+        harness_path: None,
         env_cache_dir: cache_dir.to_string_lossy().into_owned(),
         work_dir: "/tmp/work".into(),
         out_dir: None,
@@ -1162,6 +1164,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
             path_prepend: path_prepend.clone(),
             guest_init_path: init_bin.to_string_lossy().into_owned(),
             toolhost_path: None,
+            harness_path: None,
             env_cache_dir: env_cache.to_string_lossy().into_owned(),
             work_dir: work_dir.to_string_lossy().into_owned(),
             out_dir: Some(out_dir.to_string_lossy().into_owned()),
@@ -1745,7 +1748,7 @@ fn firecracker_warm_snapshot_benchmark_concurrent_clone_isolation_and_tamper_ref
         .build()
         .expect("tokio runtime");
     let env_manifest = live_busybox_environment();
-    let driver_bins = FirecrackerBinaries::resolve(Some(provider), Some(init_bin), None)
+    let driver_bins = FirecrackerBinaries::resolve(Some(provider), Some(init_bin), None, None)
         .expect("resolve firecracker binaries");
 
     // 6A: Local-closure driver capture_on_miss -> warm hit on Stage 2.

@@ -18,8 +18,8 @@
 //! | `youki_binary_sha256` | the pinned youki's sha256, as `config/youki-pin.toml` states it | [`crate::oci_runtime::certified_oci_route`] refuses a binary whose bytes do not hash to it, and [`crate::oci_runtime::verify_pinned_youki_unchanged`] re-checks it before every launch — so it IS the content hash of every runtime that starts a capsule container. Never the pinned path or the version string: a rebuild with new bytes under one version moves it |
 //! | `oci_bundle_template_command` | the `config.json` [`crate::oci_bundle::spec_for_as`] renders for a fixed OFFLINE COMMAND reference capsule | every byte the renderer contributes on its own — namespaces, capabilities, masked and read-only paths, the `/proc` and `/dev` mounts, rlimits, the id mapping's shape, mount options — moves it; the per-capsule fields are held fixed by the reference |
 //! | `oci_bundle_template_toolhost` | the `config.json` rendered for a fixed AGENT reference capsule — every agent capsule's init is `kata-toolhost` — with an egress allowlist, a git view and a declared env | the arms the command reference does not take — the `createContainer` egress hooks and proxy env, the `/git-history` and `/git` binds, the agent's env layout, the read-only `/.kata` bind and its mount point, the fixed `process.args`, the rendered `HOME` — move it |
-//! | `tool_host` | `kata-toolhost/<TOOLHOST_PROTOCOL_VERSION>/<TOOLHOST_SOURCE_DIGEST>`, `kata_toolhost_protocol`'s two constants | the program a nanocode capsule's every tool call runs through: a protocol change or any byte of the in-tree source the toolhost compiles in (the toolhost, its wire and the frame codec the wire re-exports from `kata-provider-protocol`; `crates/toolhost-protocol/build.rs` names the roots) moves it |
-//! | `agent_harness` | the JSON of `kata_agent_nanocode::harness_identity`: the pinned nanocode rev, the digest of the Code Mode engine as kata runs it — the vendored engine, kata's patch to it and kata's interpreter host (`kata_agent_nanocode::CODE_MODE_ENGINE_DIGEST`) —, the digest of the interpreter's syscall filter as compiled (`kata_code_mode_host::syscall_filter_digest`), the Code Mode limits, and each backend's host tool definitions (rendered over an inert host) and the instructions kata gives it | the embedded harness a nanocode turn runs in the worker: a nanocode bump (which carries every text nanocode renders on its own), any byte of the vendored engine, of its patch or of the interpreter host's manifest or source (`crates/agent-nanocode/build.rs` names the roots), a change to the interpreter's syscall filter (from its list, kata's seccomp compiler or `libc`'s numbers), a limit change, or a change to a model-facing tool definition or to kata's own instructions moves it |
+//! | `tool_host` | `kata-toolhost/<TOOLHOST_PROTOCOL_VERSION>/<TOOLHOST_SOURCE_DIGEST>`, `kata_toolhost_protocol`'s two constants | the program a capsule's every tool call runs through: a protocol change or any byte of the in-tree source the toolhost compiles in (`crates/toolhost-protocol/build.rs` names the roots) moves it |
+//! | `harness` | `kata-harness/<HARNESS_PROTOCOL_VERSION>/<HARNESS_SOURCE_DIGEST>`, `kata_harness_protocol`'s two constants | the in-capsule `kata-harness` binary that runs every agent turn and Code Mode cell inside the container/microVM (ADR 0003 Stage S4): a harness protocol change or any byte of `kata-harness`, `kata-agent-nanocode`, `kata-code-mode-host`, `vendor/nanocode-code-mode-engine`, or the pinned nanocode rev moves it |
 //!
 //! # What the term does NOT cover, stated
 //!
@@ -71,6 +71,7 @@
 //!   profile text, cgroup delegation: host facts, measured by the certification and
 //!   refused there, never keyed.
 
+use kata_harness_protocol::harness_term_value;
 use kata_toolhost_protocol::{TOOLHOST_PROTOCOL_VERSION, TOOLHOST_SOURCE_DIGEST};
 use kata_types::{
     KataError, KataResult,
@@ -89,8 +90,8 @@ const COMMAND_TEMPLATE_PROPERTY: &str = "oci_bundle_template_command";
 const TOOLHOST_TEMPLATE_PROPERTY: &str = "oci_bundle_template_toolhost";
 /// The tool host's protocol number and source digest.
 const TOOL_HOST_PROPERTY: &str = "tool_host";
-/// The embedded harness's identity (`kata_agent_nanocode::harness_identity`).
-const AGENT_HARNESS_PROPERTY: &str = "agent_harness";
+/// The in-capsule `kata-harness` protocol number and source digest (ADR 0003 S4).
+const HARNESS_PROPERTY: &str = "harness";
 
 /// This build's executor term — see the module docs.
 ///
@@ -116,7 +117,7 @@ struct Facts<'a> {
     command_template: &'a str,
     toolhost_template: &'a str,
     tool_host: &'a str,
-    agent_harness: &'a str,
+    harness: &'a str,
 }
 
 /// The `tool_host` property's bytes for a protocol number and a source digest.
@@ -124,15 +125,10 @@ fn tool_host(protocol: u32, source_digest: &str) -> String {
     format!("kata-toolhost/{protocol}/{source_digest}")
 }
 
-/// The `agent_harness` property's bytes: the harness's identity as JSON.
-fn agent_harness() -> KataResult<String> {
-    kata_agent_nanocode::harness_identity()
-        .and_then(|identity| serde_json::to_string(&identity).map_err(|error| error.to_string()))
-        .map_err(|error| {
-            KataError::Validation(format!(
-                "the executor term cannot fold the embedded harness: {error}"
-            ))
-        })
+/// The `harness` property's bytes for a protocol number and a source digest.
+#[cfg(test)]
+fn harness_property_value(protocol: u32, source_digest: &str) -> String {
+    format!("kata-harness/{protocol}/{source_digest}")
 }
 
 /// This build's six properties, named — what [`node_executor_term`] folds.
@@ -153,7 +149,7 @@ fn node_properties() -> KataResult<[(&'static str, Vec<u8>); 6]> {
         command_template: &crate::oci_bundle::reference_command_config()?,
         toolhost_template: &crate::oci_bundle::reference_toolhost_config()?,
         tool_host: &tool_host(TOOLHOST_PROTOCOL_VERSION, TOOLHOST_SOURCE_DIGEST),
-        agent_harness: &agent_harness()?,
+        harness: &harness_term_value(),
     })
 }
 
@@ -178,10 +174,7 @@ fn properties(facts: &Facts<'_>) -> KataResult<[(&'static str, Vec<u8>); 6]> {
             facts.toolhost_template.as_bytes().to_vec(),
         ),
         (TOOL_HOST_PROPERTY, facts.tool_host.as_bytes().to_vec()),
-        (
-            AGENT_HARNESS_PROPERTY,
-            facts.agent_harness.as_bytes().to_vec(),
-        ),
+        (HARNESS_PROPERTY, facts.harness.as_bytes().to_vec()),
     ])
 }
 
@@ -249,7 +242,7 @@ mod tests {
         command: String,
         toolhost: String,
         tool_host: String,
-        agent_harness: String,
+        harness: String,
     }
 
     impl Shipped {
@@ -259,7 +252,7 @@ mod tests {
                 command: crate::oci_bundle::reference_command_config().unwrap(),
                 toolhost: crate::oci_bundle::reference_toolhost_config().unwrap(),
                 tool_host: tool_host(TOOLHOST_PROTOCOL_VERSION, TOOLHOST_SOURCE_DIGEST),
-                agent_harness: agent_harness().unwrap(),
+                harness: harness_term_value(),
             }
         }
 
@@ -270,7 +263,7 @@ mod tests {
                 command_template: &self.command,
                 toolhost_template: &self.toolhost,
                 tool_host: &self.tool_host,
-                agent_harness: &self.agent_harness,
+                harness: &self.harness,
             }
         }
     }
@@ -389,104 +382,39 @@ mod tests {
         assert_ne!(keys[0], keys[1]);
     }
 
-    /// **THE EMBEDDED HARNESS IS IN THE TERM.** The shipped `agent_harness` bytes
-    /// name the pinned nanocode rev, the Code Mode engine's digest, the
-    /// interpreter's syscall filter digest and kata's Code Mode limits, and carry
-    /// each backend's host tool definitions as nanocode renders them (codex's
-    /// named exactly `HOST_SET_CODEX`, claude's `HOST_SET_CLAUDE`). Each of these
-    /// moved on its own (another rev, another engine digest, another filter
-    /// digest, another memory limit, another tool description, another capsule
-    /// statement) derives another term, so one capsule answers a different reuse
-    /// key.
+    /// **THE IN-CAPSULE HARNESS IS IN THE TERM.** The shipped `harness`
+    /// property is `kata-harness/<HARNESS_PROTOCOL_VERSION>/<HARNESS_SOURCE_DIGEST>`
+    /// (`kata_harness_protocol::harness_term_value()`). Moving either the
+    /// harness protocol number or its source digest derives another term, so
+    /// one capsule answers a different reuse key.
     ///
-    /// **Would red if:** `agent_harness` left the term, or the shipped identity
-    /// lost the rev, a digest, the memory limit or a host tool definition. The
-    /// edits below CREATE a key that is absent, so this cell cannot see a fact
-    /// that left the identity; `kata-agent-nanocode`'s
-    /// `the_harness_identity_carries_every_fact_at_its_shipped_value` pins that,
-    /// and the pinned term literal catches any change of its bytes.
+    /// **Would red if:** `harness` left the term, or stopped folding the
+    /// protocol number or source digest.
     #[test]
     fn the_agent_harness_moves_the_term() {
+        use kata_harness_protocol::{HARNESS_PROTOCOL_VERSION, HARNESS_SOURCE_DIGEST};
+
         let shipped = Shipped::new();
-        let identity: serde_json::Value = serde_json::from_str(&shipped.agent_harness).unwrap();
         assert_eq!(
-            identity["nanocode_rev"],
-            serde_json::json!(kata_agent_nanocode::NANOCODE_REV)
+            shipped.harness,
+            format!("kata-harness/{HARNESS_PROTOCOL_VERSION}/{HARNESS_SOURCE_DIGEST}")
         );
-        assert_eq!(
-            identity["code_mode_engine_digest"],
-            serde_json::json!(kata_agent_nanocode::CODE_MODE_ENGINE_DIGEST)
-        );
-        assert_eq!(
-            identity["code_mode_syscall_filter_digest"],
-            serde_json::json!(kata_code_mode_host::syscall_filter_digest().unwrap())
-        );
-        assert_eq!(
-            identity["code_mode_limits"]["memory_bytes"],
-            serde_json::json!(kata_agent_nanocode::CODE_MODE_LIMITS.memory_bytes)
-        );
-        for (backend, pinned) in [
-            ("codex", &kata_agent_nanocode::HOST_SET_CODEX[..]),
-            ("claude", &kata_agent_nanocode::HOST_SET_CLAUDE[..]),
-        ] {
-            let mut names: Vec<&str> = identity[backend]["tool_definitions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|definition| definition["name"].as_str().unwrap())
-                .collect();
-            names.sort_unstable();
-            let mut pinned = pinned.to_vec();
-            pinned.sort_unstable();
-            assert_eq!(names, pinned, "{backend}'s tool definitions");
-        }
         let before = capsule().reuse_key(&term(&shipped.facts()));
-        let moved = |edit: &dyn Fn(&mut serde_json::Value)| {
-            let mut identity = identity.clone();
-            edit(&mut identity);
-            let bytes = serde_json::to_string(&identity).unwrap();
-            assert_ne!(
-                bytes, shipped.agent_harness,
-                "the counterfactual moves a fact"
-            );
-            capsule().reuse_key(&term(&Facts {
-                agent_harness: &bytes,
-                ..shipped.facts()
-            }))
-        };
-        let keys = [
-            moved(&|identity| identity["nanocode_rev"] = serde_json::json!("0".repeat(40))),
-            moved(&|identity| {
-                identity["code_mode_engine_digest"] = serde_json::json!("0".repeat(64));
-            }),
-            moved(&|identity| {
-                identity["code_mode_syscall_filter_digest"] = serde_json::json!("0".repeat(64));
-            }),
-            moved(&|identity| {
-                identity["code_mode_limits"]["memory_bytes"] = serde_json::json!(1_u64 << 20);
-            }),
-            moved(&|identity| {
-                identity["codex"]["tool_definitions"][0]["description"] =
-                    serde_json::json!("another description");
-            }),
-            moved(&|identity| {
-                identity["codex"]["instructions"]["capsule_statement"] =
-                    serde_json::json!("another statement");
-            }),
-        ];
-        for (which, key) in [
-            "rev",
-            "engine digest",
-            "filter digest",
-            "limit",
-            "tool definition",
-            "instructions",
-        ]
-        .iter()
-        .zip(&keys)
-        {
-            assert_ne!(*key, before, "another {which}");
-        }
+        let other_source = harness_property_value(HARNESS_PROTOCOL_VERSION, &"0".repeat(64));
+        let other_protocol =
+            harness_property_value(HARNESS_PROTOCOL_VERSION + 1, HARNESS_SOURCE_DIGEST);
+        let keys: Vec<_> = [&other_source, &other_protocol]
+            .into_iter()
+            .map(|moved| {
+                capsule().reuse_key(&term(&Facts {
+                    harness: moved,
+                    ..shipped.facts()
+                }))
+            })
+            .collect();
+        assert_ne!(keys[0], before, "another harness source digest");
+        assert_ne!(keys[1], before, "another harness protocol");
+        assert_ne!(keys[0], keys[1]);
     }
 
     /// **THE TOOLHOST REFERENCE TAKES EVERY ARM THE COMMAND REFERENCE DOES NOT** —
@@ -579,7 +507,7 @@ mod tests {
                 COMMAND_TEMPLATE_PROPERTY,
                 TOOLHOST_TEMPLATE_PROPERTY,
                 TOOL_HOST_PROPERTY,
-                AGENT_HARNESS_PROPERTY,
+                HARNESS_PROPERTY,
             ]
         );
         // The version as a TOKEN: not inside a longer dotted number, so the toolhost
@@ -598,17 +526,16 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for ADR 0003 Stage S4 Wave A (toolhost protocol v3):
-        // `tool_host` moved (`TOOLHOST_PROTOCOL_VERSION` 2 -> 3 and `TOOLHOST_SOURCE_DIGEST`
-        // across `crates/toolhost-protocol/src`, `bin/kata-toolhost/Cargo.toml`, and
-        // `bin/kata-toolhost/src` for `StartHarness`, `Harness` relay, local socketpair
-        // routing, non-blocking control/outbound decoupling, and `(pid, starttime)`
-        // subtree-excluded harness `KillAll`).
+        // Re-pinned for ADR 0003 Stage S4 Wave B (in-capsule `kata-harness`):
+        // `agent_harness` (host-embedded `kata-agent-nanocode` + `code-mode-host`) was
+        // replaced by `harness` = `kata_harness_protocol::harness_term_value()`
+        // (`kata-harness/<HARNESS_PROTOCOL_VERSION>/<HARNESS_SOURCE_DIGEST>`), detaching
+        // `kata-worker` from nanocode/QuickJS.
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "98a605538b037ab9a0826dbf2c5d70311709b3dd91f3d26117c08df175194762",
+            "f3c53119b4f0dd7b89c60f04fbe1dd650c0824e477e57d73f6ace6265f4eea26",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
-             (fence, youki, command or toolhost template, tool host, agent harness) — \
+             (fence, youki, command or toolhost template, tool host, harness) — \
              every capsule reuse key on every node misses once"
         );
     }

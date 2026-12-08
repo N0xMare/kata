@@ -1291,10 +1291,15 @@ pub fn derive_plan_snapshot_lookup(
         Some(path) => Some(sha256_file(Path::new(path)).ok()?),
         None => None,
     };
+    let harness_sha = match plan.harness_path.as_deref() {
+        Some(path) => Some(sha256_file(Path::new(path)).ok()?),
+        None => None,
+    };
     let rootfs_path = runtime_rootfs_erofs_cache_path(
         cache_dir,
         &basis.guest_init_sha256,
         toolhost_sha.as_deref(),
+        harness_sha.as_deref(),
     );
     if !rootfs_path.is_file() {
         return None;
@@ -1344,13 +1349,18 @@ pub fn runtime_rootfs_erofs_cache_path(
     cache_dir: &Path,
     guest_init_sha256: &str,
     toolhost_sha256: Option<&str>,
+    harness_sha256: Option<&str>,
 ) -> PathBuf {
     let mut key_hasher = Sha256::new();
-    key_hasher.update(b"erofs-runtime-rootfs-v3\0");
+    key_hasher.update(b"erofs-runtime-rootfs-v4\0");
     key_hasher.update(guest_init_sha256.as_bytes());
     key_hasher.update(b"\0");
     if let Some(th_sha) = toolhost_sha256 {
         key_hasher.update(th_sha.as_bytes());
+    }
+    key_hasher.update(b"\0");
+    if let Some(h_sha) = harness_sha256 {
+        key_hasher.update(h_sha.as_bytes());
     }
     key_hasher.update(b"\0");
     let cache_key = hex::encode(key_hasher.finalize());

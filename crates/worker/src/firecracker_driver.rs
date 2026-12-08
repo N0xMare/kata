@@ -55,23 +55,28 @@ pub const ENV_FIRECRACKER_PROVIDER_BIN: &str = "KATA_FIRECRACKER_PROVIDER_BIN";
 pub const ENV_FIRECRACKER_INIT_BIN: &str = "KATA_FIRECRACKER_INIT_BIN";
 /// Environment variable overriding the static musl `kata-toolhost` binary path.
 pub const ENV_FIRECRACKER_TOOLHOST_BIN: &str = "KATA_FIRECRACKER_TOOLHOST_BIN";
+/// Environment variable overriding the static musl `kata-harness` binary path (ADR 0003 S4).
+pub const ENV_FIRECRACKER_HARNESS_BIN: &str = "KATA_FIRECRACKER_HARNESS_BIN";
 
-/// Resolved host paths to the three binaries a Firecracker worker invokes.
+/// Resolved host paths to the binaries a Firecracker worker invokes.
 #[derive(Clone, Debug)]
 pub struct FirecrackerBinaries {
     pub provider_bin: PathBuf,
     pub guest_init_bin: PathBuf,
     pub toolhost_bin: Option<PathBuf>,
+    pub harness_bin: Option<PathBuf>,
 }
 
 impl FirecrackerBinaries {
     /// Resolve `kata-provider-firecracker`, static musl `kata-vm-init`, and optional
-    /// static musl `kata-toolhost` from explicit overrides, environment variables, or
-    /// sibling/target paths. Refuses fail-closed if provider or guest init is missing.
+    /// static musl `kata-toolhost` + `kata-harness` from explicit overrides,
+    /// environment variables, or sibling/target paths. Refuses fail-closed if
+    /// provider or guest init is missing.
     pub fn resolve(
         provider_override: Option<PathBuf>,
         init_override: Option<PathBuf>,
         toolhost_override: Option<PathBuf>,
+        harness_override: Option<PathBuf>,
     ) -> KataResult<Self> {
         let provider_bin = resolve_required_bin(
             "kata-provider-firecracker",
@@ -91,10 +96,24 @@ impl FirecrackerBinaries {
             ENV_FIRECRACKER_TOOLHOST_BIN,
             true,
         );
+        let harness_bin = resolve_optional_bin(
+            "kata-harness",
+            harness_override,
+            ENV_FIRECRACKER_HARNESS_BIN,
+            true,
+        )
+        .or_else(|| {
+            toolhost_bin
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("kata-harness"))
+                .filter(|cand| cand.is_file())
+        });
         Ok(Self {
             provider_bin,
             guest_init_bin,
             toolhost_bin,
+            harness_bin,
         })
     }
 }
@@ -761,6 +780,14 @@ impl FirecrackerStageDriver {
                 .map(|p| p.to_string_lossy().into_owned()),
             VmStageMode::Shell { .. } => None,
         };
+        let harness_path = match &mode {
+            VmStageMode::AgentToolhost { .. } => self
+                .binaries
+                .harness_bin
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            VmStageMode::Shell { .. } => None,
+        };
 
         FirecrackerVmPlan {
             vm_id: sanitize_vm_id(attempt_tag),
@@ -778,6 +805,7 @@ impl FirecrackerStageDriver {
             path_prepend,
             guest_init_path: self.binaries.guest_init_bin.to_string_lossy().into_owned(),
             toolhost_path,
+            harness_path,
             env_cache_dir: self.erofs_cache_dir().to_string_lossy().into_owned(),
             work_dir: work_dir.to_string_lossy().into_owned(),
             out_dir: Some(out_dir.to_string_lossy().into_owned()),
@@ -1394,6 +1422,15 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 ))),
             ));
         }
+        if self.binaries.harness_bin.is_none() {
+            owned_root.remove(attempt_tag, "provider_unresolved");
+            return Err(InteractiveLaunchRefusal::Placement(
+                OciDriveRefusal::ProviderUnresolved(KataError::Validation(format!(
+                    "firecracker_harness_missing: Agent turns inside Firecracker require static \
+                     musl `kata-harness` (set `{ENV_FIRECRACKER_HARNESS_BIN}`)"
+                ))),
+            ));
+        }
 
         let roots = match crate::materialize::materialize(
             request.capsule,
@@ -1990,6 +2027,7 @@ mod tests {
                 provider_bin: dir.path().join("nonexistent-provider"),
                 guest_init_bin: dir.path().join("nonexistent-init"),
                 toolhost_bin: Some(dir.path().join("nonexistent-toolhost")),
+                harness_bin: Some(dir.path().join("nonexistent-harness")),
             },
             worker_state: worker_state.clone(),
             erofs_cache_dir_override: None,

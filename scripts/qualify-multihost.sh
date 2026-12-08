@@ -90,7 +90,7 @@ Options:
   --self-test             Run hermetic CI self-tests (zero SSH, zero network, zero spend)
   --run-id <id>           Override ephemeral run identifier (default: qual-<utc>-<pid>)
   --bin-dir <dir>         Directory containing compiled kata release binaries
-  --musl-bin-dir <dir>    Directory containing static musl kata-vm-init and kata-toolhost
+  --musl-bin-dir <dir>    Directory containing static musl kata-vm-init, kata-toolhost, and kata-harness
   --env-file <path>       Path to .env file holding R2/Cloudflare env vars
   --strict-remote         Fail non-zero instead of named SKIP when a remote host is unreachable
   --skip-models           Skip criteria 5 & 6 (live model turns) for zero-spend infra runs
@@ -221,7 +221,7 @@ resolve_bin_dirs() {
             "${REPO_ROOT}/target/x86_64-unknown-linux-musl/debug" \
             "${main_root}/target/x86_64-unknown-linux-musl/release" \
             "${main_root}/.worktrees/gate-snapshot/target/x86_64-unknown-linux-musl/debug"; do
-            if [[ -x "${cand}/kata-vm-init" && -x "${cand}/kata-toolhost" ]]; then
+            if [[ -x "${cand}/kata-vm-init" && -x "${cand}/kata-toolhost" && -x "${cand}/kata-harness" ]]; then
                 MUSL_BIN_DIR="$cand"
                 break
             fi
@@ -593,6 +593,7 @@ stage_remote_binaries() {
     fi
     scp -q "${SSH_OPTS[@]}" "${files[@]}" "${host}:${REMOTE_ROOT}/bin/"
     scp -q "${SSH_OPTS[@]}" "${MUSL_BIN_DIR}/kata-toolhost" "${host}:${REMOTE_ROOT}/bin/kata-toolhost"
+    scp -q "${SSH_OPTS[@]}" "${MUSL_BIN_DIR}/kata-harness" "${host}:${REMOTE_ROOT}/bin/kata-harness"
     if [[ "$include_kvm" == "1" ]]; then
         scp -q "${SSH_OPTS[@]}" "${MUSL_BIN_DIR}/kata-vm-init" "${host}:${REMOTE_ROOT}/bin/kata-vm-init"
     fi
@@ -601,7 +602,8 @@ stage_remote_binaries() {
 cp '${REMOTE_ROOT}/bin/kata-provider-youki' '${REMOTE_ROOT}/provider-src/' && \
 cp '${REMOTE_ROOT}/bin/kata-oci-hook' '${REMOTE_ROOT}/provider-src/' && \
 cp '${REMOTE_ROOT}/bin/kata-toolhost' '${REMOTE_ROOT}/provider-src/toolhost/kata-toolhost' && \
-chmod 0755 '${REMOTE_ROOT}/provider-src/toolhost/kata-toolhost'"
+cp '${REMOTE_ROOT}/bin/kata-harness' '${REMOTE_ROOT}/provider-src/toolhost/kata-harness' && \
+chmod 0755 '${REMOTE_ROOT}/provider-src/toolhost/kata-toolhost' '${REMOTE_ROOT}/provider-src/toolhost/kata-harness'"
     ssh_run "$host" "$prep_cmd"
 }
 
@@ -610,7 +612,8 @@ provision_local_provider() {
     cp "${BIN_DIR}/kata-provider-youki" "${WORK_ROOT}/provider-src/"
     cp "${BIN_DIR}/kata-oci-hook" "${WORK_ROOT}/provider-src/"
     cp "${MUSL_BIN_DIR}/kata-toolhost" "${WORK_ROOT}/provider-src/toolhost/kata-toolhost"
-    chmod 0755 "${WORK_ROOT}/provider-src/toolhost/kata-toolhost"
+    cp "${MUSL_BIN_DIR}/kata-harness" "${WORK_ROOT}/provider-src/toolhost/kata-harness"
+    chmod 0755 "${WORK_ROOT}/provider-src/toolhost/kata-toolhost" "${WORK_ROOT}/provider-src/toolhost/kata-harness"
     local out
     out="$(KATA_EXTERNAL_PROVIDER_STORE="${WORK_ROOT}/provider-store" \
         "${BIN_DIR}/kata-worker" sandbox install-external-provider --name youki "${WORK_ROOT}/provider-src")"
@@ -761,8 +764,8 @@ EOF
 run_live() {
     resolve_bin_dirs
     [[ -n "$BIN_DIR" && -x "${BIN_DIR}/kata-control" ]] || die "release binaries not found; pass --bin-dir"
-    [[ -n "$MUSL_BIN_DIR" && -x "${MUSL_BIN_DIR}/kata-vm-init" && -x "${MUSL_BIN_DIR}/kata-toolhost" ]] \
-        || die "static musl kata-vm-init/kata-toolhost not found; pass --musl-bin-dir"
+    [[ -n "$MUSL_BIN_DIR" && -x "${MUSL_BIN_DIR}/kata-vm-init" && -x "${MUSL_BIN_DIR}/kata-toolhost" && -x "${MUSL_BIN_DIR}/kata-harness" ]] \
+        || die "static musl kata-vm-init/kata-toolhost/kata-harness not found; pass --musl-bin-dir"
     [[ -n "$ENV_FILE" && -f "$ENV_FILE" ]] || die ".env file not found; pass --env-file"
 
     load_env_file_silently "$ENV_FILE"
@@ -1118,7 +1121,7 @@ EOF
 
     start_remote_worker "$KATA_QUAL_KVM_HOST" "node-tars3-kvm" "microvm" \
         "" \
-        "--firecracker-provider-bin '${REMOTE_ROOT}/bin/kata-provider-firecracker' --firecracker-init-bin '${REMOTE_ROOT}/bin/kata-vm-init' --firecracker-toolhost-bin '${REMOTE_ROOT}/bin/kata-toolhost'" \
+        "--firecracker-provider-bin '${REMOTE_ROOT}/bin/kata-provider-firecracker' --firecracker-init-bin '${REMOTE_ROOT}/bin/kata-vm-init' --firecracker-toolhost-bin '${REMOTE_ROOT}/bin/kata-toolhost' --firecracker-harness-bin '${REMOTE_ROOT}/bin/kata-harness'" \
         "worker-tars3-kvm"
     local kvm_deadline=$((SECONDS + 25))
     while (( SECONDS < kvm_deadline )); do

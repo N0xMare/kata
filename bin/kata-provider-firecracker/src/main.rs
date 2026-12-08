@@ -1610,11 +1610,12 @@ fn build_firecracker_vm_json_from_paths(
 
 /// Build and cache the minimal runtime-only `/dev/vda` EROFS rootfs image.
 ///
-/// Contains ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost`,
-/// `/etc/{passwd,group,hosts}`, and empty mountpoints (`/proc`, `/sys`, `/dev`,
-/// `/dev/pts`, `/tmp`, `/work`, `/out`, `/bin`, `/usr/bin`, `/nix/store`).
-/// Keyed strictly by `guest_init_sha256` and `toolhost_sha256` so every Nix
-/// environment shares the exact same ~3 MiB runtime rootfs.
+/// Contains ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost` and
+/// `/.kata/kata-harness` (ADR 0003 S4), `/etc/{passwd,group,hosts}`, and empty
+/// mountpoints (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`, `/work`, `/out`,
+/// `/bin`, `/usr/bin`, `/nix/store`). Keyed strictly by `guest_init_sha256`,
+/// `toolhost_sha256`, and `harness_sha256` (`erofs-runtime-rootfs-v4`) so every
+/// Nix environment shares the exact same compact runtime rootfs.
 fn ensure_runtime_rootfs_erofs(
     plan: &FirecrackerVmPlan,
     basis: &FirecrackerMeasuredBasis,
@@ -1622,12 +1623,17 @@ fn ensure_runtime_rootfs_erofs(
     guest_init_path: &Path,
 ) -> Result<PathBuf, Refusal> {
     let mut key_hasher = Sha256::new();
-    key_hasher.update(b"erofs-runtime-rootfs-v3\0");
+    key_hasher.update(b"erofs-runtime-rootfs-v4\0");
     key_hasher.update(basis.guest_init_sha256.as_bytes());
     key_hasher.update(b"\0");
     if let Some(ref th) = plan.toolhost_path {
         let th_sha = sha256_file(Path::new(th))?;
         key_hasher.update(th_sha.as_bytes());
+    }
+    key_hasher.update(b"\0");
+    if let Some(ref h) = plan.harness_path {
+        let h_sha = sha256_file(Path::new(h))?;
+        key_hasher.update(h_sha.as_bytes());
     }
     key_hasher.update(b"\0");
     let cache_key = hex::encode(key_hasher.finalize());
@@ -1673,6 +1679,15 @@ fn ensure_runtime_rootfs_erofs(
             .map_err(|e| Refusal::new("erofs_stage_io", format!("copy kata-toolhost: {e}")))?;
         fs::set_permissions(&dst_th, fs::Permissions::from_mode(0o755))
             .map_err(|e| Refusal::new("erofs_stage_io", format!("chmod kata-toolhost: {e}")))?;
+    }
+
+    // Optional static musl `/.kata/kata-harness` (ADR 0003 S4).
+    if let Some(ref h) = plan.harness_path {
+        let dst_h = stage_dir.join(".kata/kata-harness");
+        fs::copy(h, &dst_h)
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("copy kata-harness: {e}")))?;
+        fs::set_permissions(&dst_h, fs::Permissions::from_mode(0o755))
+            .map_err(|e| Refusal::new("erofs_stage_io", format!("chmod kata-harness: {e}")))?;
     }
 
     // Minimal `/etc/passwd`, `/etc/group`, `/etc/hosts` for guest tools.

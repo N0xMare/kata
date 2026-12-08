@@ -126,18 +126,21 @@
       ];
 
       # The static musl guest binaries — `toolhost/kata-toolhost` (capsule init
-      # inside rootless OCI and microVM agent turns) and `kata-vm-init` (guest
-      # PID 1 inside Firecracker KVM microVMs): both run inside guest rootfs
-      # environments with no dynamic loader, so they are built STATIC together
-      # (`cargo build --release --locked --target x86_64-unknown-linux-musl -p
-      # kata-toolhost -p kata-vm-init`), with the pinned toolchain and
-      # pkgsStatic's musl C compiler as the target's linker.
+      # inside rootless OCI and microVM agent turns), `toolhost/kata-harness`
+      # (in-capsule agent harness + Code Mode host, ADR 0003 S4), and
+      # `kata-vm-init` (guest PID 1 inside Firecracker KVM microVMs): all three
+      # run inside guest rootfs environments with no dynamic loader, so they are
+      # built STATIC together (`cargo build --release --locked --target
+      # x86_64-unknown-linux-musl -p kata-toolhost -p kata-vm-init -p
+      # kata-harness`), with the pinned toolchain and pkgsStatic's musl C
+      # compiler as the target's linker + cc-rs compiler (`blake3`, `ring`).
       # Build scripts stay on the build platform's compiler: under
       # `pkgsStatic.makeRustPlatform` every `build-script-build` died of SIGSEGV
-      # (measured), so only the target's linker is pkgsStatic's. Built over the
-      # same source as `kataPkg`, so the source digest `kata-toolhost` states in
-      # its Hello is the one `kata-worker` compiled in.
+      # (measured), so only the target's linker/cc-rs is pkgsStatic's. Built over
+      # the same source as `kataPkg`, so the source digests `kata-toolhost` and
+      # `kata-harness` state in their Hellos are the ones `kata-worker` compiled in.
       providerToolhost = "toolhost/kata-toolhost";
+      providerHarness = "toolhost/kata-harness";
       microvmInit = "kata-vm-init";
       toolhostTarget = "x86_64-unknown-linux-musl";
       kataGuestBins =
@@ -152,17 +155,23 @@
             cargoDeps = kataCargoVendor;
             postUnpack = nanocodeVendorUnpack;
             strictDeps = true;
-            nativeBuildInputs = [ muslCc ];
+            nativeBuildInputs = [
+              muslCc
+              muslCcForCcRs
+            ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+            CC_x86_64_unknown_linux_musl = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+            AR_x86_64_unknown_linux_musl = "${muslCc}/bin/${muslCc.targetPrefix}ar";
             buildPhase = ''
               runHook preBuild
               cargo build --release --locked --offline --target ${toolhostTarget} \
-                -p kata-toolhost -p kata-vm-init
+                -p kata-toolhost -p kata-vm-init -p kata-harness
               runHook postBuild
             '';
             installPhase = ''
               runHook preInstall
               install -Dm755 target/${toolhostTarget}/release/kata-toolhost $out/bin/kata-toolhost
+              install -Dm755 target/${toolhostTarget}/release/kata-harness $out/bin/kata-harness
               install -Dm755 target/${toolhostTarget}/release/kata-vm-init $out/bin/kata-vm-init
               runHook postInstall
             '';
@@ -191,6 +200,8 @@
         done
         install -Dm755 ${kataGuestBins}/bin/kata-toolhost $out/share/kata/provider-source/${providerToolhost}
         ln -s ../share/kata/provider-source/${providerToolhost} $out/bin/kata-toolhost
+        install -Dm755 ${kataGuestBins}/bin/kata-harness $out/share/kata/provider-source/${providerHarness}
+        ln -s ../share/kata/provider-source/${providerHarness} $out/bin/kata-harness
         install -Dm755 ${kataGuestBins}/bin/kata-vm-init $out/share/kata/microvm/${microvmInit}
         ln -s ../share/kata/microvm/${microvmInit} $out/bin/${microvmInit}
         install -Dm644 ${kataShare}/share/kata/provider-members.toml $out/share/kata/provider-members.toml
@@ -482,7 +493,7 @@
             kata = self.packages.${system}.kata;
           in
           pkgs.runCommand "packaged-layout-check" { } ''
-            for m in ${lib.concatStringsSep " " (providerSourceBins ++ [ providerToolhost ])}; do
+            for m in ${lib.concatStringsSep " " (providerSourceBins ++ [ providerToolhost providerHarness ])}; do
               member=${kata}/share/kata/provider-source/$m
               if [ ! -f "$member" ] || [ -L "$member" ]; then
                 echo "packaged-layout: $member is absent or not a regular file" >&2
@@ -493,10 +504,11 @@
                 exit 1
               fi
             done
-            # The capsule and microVM guest inits run where no dynamic loader
-            # is: no PT_INTERP and no NEEDED entry.
+            # The capsule init, in-capsule harness, and microVM guest init run where
+            # no dynamic loader is: no PT_INTERP and no NEEDED entry.
             for bin_rel in \
               share/kata/provider-source/${providerToolhost} \
+              share/kata/provider-source/${providerHarness} \
               share/kata/microvm/${microvmInit}; do
               guest_bin=${kata}/$bin_rel
               if [ ! -f "$guest_bin" ] || [ -L "$guest_bin" ]; then
@@ -517,7 +529,7 @@
               fi
             done
             # `kata-worker` resolves sibling Firecracker binaries (`bin/`).
-            for sibling in kata-provider-firecracker kata-vm-init kata-toolhost; do
+            for sibling in kata-provider-firecracker kata-vm-init kata-toolhost kata-harness; do
               if [ ! -x "${kata}/bin/$sibling" ]; then
                 echo "packaged-layout: ${kata}/bin/$sibling is missing or not executable" >&2
                 exit 1

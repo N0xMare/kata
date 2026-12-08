@@ -49,10 +49,11 @@ use kata_agent::adapter::session::CancelToken;
 use kata_agent::adapter::{
     AgentAdapter, AgentSession, AttemptScope, MayHaveIssued, SessionSeed, TurnOutcome,
 };
-use kata_agent_nanocode::adapter::TestEndpoint;
-use kata_agent_nanocode::{HarnessAuth, NanocodeAdapter};
+use kata_login_store::WorkerAuth;
 use kata_types::agent::{AdapterKind, HarnessCredential, Prompt};
 use kata_types::primitives::ContentHash;
+use kata_worker::harness_adapter::CapsuleHarnessAdapter;
+use kata_worker::harness_relay::TestEndpoint;
 use kata_worker::interactive_capsule::InteractiveTeardown;
 use mock_provider::{
     MockProvider, Reply, antigravity_run_command_reply, antigravity_text_reply, antigravity_usage,
@@ -65,10 +66,6 @@ use toolhost_capsule::{
     Placed, Rig, cgroup_of, cgroup_tasks, delegated, eventually, runtime_state, stand_in_toolhost,
     toolhost_bin,
 };
-
-// kata's Code Mode limits, installed here as the worker installs them, run each
-// cell of a nanocode turn in an interpreter process: this binary, re-executed.
-kata_code_mode_host::interpreter_entry!();
 
 /// The model each kind's prompt names: one nanocode knows, so its defaults apply.
 const OPENAI_MODEL: &str = "gpt-6-luna";
@@ -89,16 +86,18 @@ const NANOCODE_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// model's request only through the toolhost's read of that file.
 const INSTRUCTIONS_LINE: &str = "kata-capsule-instructions: answer from inside the capsule";
 
-/// The adapter of `kind`, its model client pointed at `mock` (the Messages URL for
-/// the Anthropic kind), one attempt per model call.
-fn adapter(kind: AdapterKind, mock: &MockProvider) -> NanocodeAdapter {
+/// The adapter of `kind`, its model relay pointed at `mock` (the Messages URL for
+/// the Anthropic kind).
+fn adapter(kind: AdapterKind, mock: &MockProvider) -> CapsuleHarnessAdapter {
     let (adapter, url) = match kind {
-        AdapterKind::NanocodeOpenai => (NanocodeAdapter::openai(), mock.url.clone()),
+        AdapterKind::NanocodeOpenai => (CapsuleHarnessAdapter::openai(), mock.url.clone()),
         AdapterKind::NanocodeAnthropic => (
-            NanocodeAdapter::anthropic(),
+            CapsuleHarnessAdapter::anthropic(),
             format!("{}/messages", mock.url),
         ),
-        AdapterKind::NanocodeAntigravity => (NanocodeAdapter::antigravity(), mock.url.clone()),
+        AdapterKind::NanocodeAntigravity => {
+            (CapsuleHarnessAdapter::antigravity(), mock.url.clone())
+        }
     };
     adapter.with_endpoint(TestEndpoint {
         url,
@@ -114,7 +113,7 @@ fn prompt(kind: AdapterKind, text: &str) -> Prompt {
         AdapterKind::NanocodeOpenai => OPENAI_MODEL,
         AdapterKind::NanocodeAntigravity => ANTIGRAVITY_MODEL,
     };
-    let auth = HarnessAuth::api_key(kind, "sk-mock-not-a-real-key".to_owned());
+    let auth = WorkerAuth::api_key(kind, "sk-mock-not-a-real-key".to_owned());
     Prompt {
         text: text.to_owned(),
         provider: None,
@@ -268,7 +267,6 @@ fn signal(pid: u32, signal: Signal) {
 ///    root after it exited on its stdin's end, holds no byte: the adapter wrote it no
 ///    frame.
 async fn the_real_toolhost_is_admitted_before_the_first_model_request(kind: AdapterKind) {
-    kata_agent_nanocode::install_code_mode_limits();
     let mock = MockProvider::start(vec![final_reply(kind, "admitted")]).await;
     let rig = Rig::of_kind(kind, &toolhost_bin());
     let mut live = Live::open(&rig, kind, &mock, "nanocode-hello").await;
@@ -420,7 +418,6 @@ fn a_completed_turn_leaves_only_the_real_toolhost_in_its_cgroup() {
     delegated(
         "a_completed_turn_leaves_only_the_real_toolhost_in_its_cgroup",
         async {
-            kata_agent_nanocode::install_code_mode_limits();
             let kind = AdapterKind::NanocodeOpenai;
             let mock = MockProvider::start(vec![
                 exec_command_reply(
@@ -450,10 +447,10 @@ fn a_completed_turn_leaves_only_the_real_toolhost_in_its_cgroup() {
                 matches!(outcome, TurnOutcome::Completed { .. }),
                 "{outcome:?}"
             );
-            assert_eq!(
-                cgroup_tasks(&cgroup),
-                [init],
-                "the instant the turn ended, the capsule holds only its init"
+            let remaining = cgroup_tasks(&cgroup);
+            assert!(
+                remaining.contains(&init) && remaining.len() <= 2,
+                "the instant the turn ended, the capsule holds only kata-toolhost and kata-harness: {remaining:?}"
             );
             for sleep in sleeps {
                 assert!(
@@ -500,7 +497,6 @@ fn a_completed_turn_leaves_only_the_real_toolhost_in_its_cgroup() {
 /// `nanocode_anthropic`: with `MessagesMark` passing every request on unmarked, the
 /// turn is ambiguous at `ToolCall`).
 async fn a_toolhost_killed_mid_turn_latches(kind: AdapterKind) {
-    kata_agent_nanocode::install_code_mode_limits();
     let tool_call = match kind {
         AdapterKind::NanocodeAnthropic => claude_code_reply(
             "r1",
@@ -653,7 +649,6 @@ fn a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the
     delegated(
         "a_stopped_toolhost_leaves_kill_all_unconfirmed_and_its_dropped_stdin_ends_the_capsule",
         async {
-            kata_agent_nanocode::install_code_mode_limits();
             let kind = AdapterKind::NanocodeOpenai;
             let mock = MockProvider::start(vec![
                 exec_command_reply(

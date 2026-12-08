@@ -240,6 +240,9 @@ struct ConnectArgs {
     /// Optional path to static musl `kata-toolhost` (for `--isolation microvm` agent turns).
     #[arg(long, env = "KATA_FIRECRACKER_TOOLHOST_BIN")]
     firecracker_toolhost_bin: Option<PathBuf>,
+    /// Optional path to static musl `kata-harness` (for `--isolation microvm` agent turns, ADR 0003 S4).
+    #[arg(long, env = "KATA_FIRECRACKER_HARNESS_BIN")]
+    firecracker_harness_bin: Option<PathBuf>,
     /// Optional path to a `nix/mk-erofs-env.nix` `manifest.json` (or build output dir)
     /// providing a prebuilt or R2-cached read-only `/nix/store` EROFS image (`/dev/vdb`).
     #[arg(long, env = "KATA_FIRECRACKER_ENV_MANIFEST")]
@@ -405,7 +408,7 @@ enum SandboxCmd {
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
-        /// Source directory containing `kata-provider-<name>` (and `kata-oci-hook`, `toolhost/kata-toolhost`).
+        /// Source directory containing `kata-provider-<name>` (and `kata-oci-hook`, `toolhost/{kata-toolhost,kata-harness}`).
         source: PathBuf,
     },
 }
@@ -437,9 +440,6 @@ enum ExecutionProviderCmd {
 }
 
 fn main() -> Result<()> {
-    // Before anything reads the environment or opens a file: this daemon's Code
-    // Mode interpreter process is this executable, re-executed.
-    kata_code_mode_host::run_if_interpreter();
     // Load operator-local `.env` if present (in cwd or ancestors). No-op
     // when absent. Populates std::env before clap parses
     // `#[arg(env = ...)]` defaults and before any config file resolves
@@ -483,6 +483,7 @@ fn main() -> Result<()> {
                 firecracker_provider_bin,
                 firecracker_init_bin,
                 firecracker_toolhost_bin,
+                firecracker_harness_bin,
                 firecracker_env_manifest,
                 firecracker_env_erofs,
                 firecracker_cache_dir,
@@ -577,6 +578,7 @@ fn main() -> Result<()> {
                         firecracker_provider_bin,
                         firecracker_init_bin,
                         firecracker_toolhost_bin,
+                        firecracker_harness_bin,
                     )?;
                     let env_erofs = match firecracker_env_manifest {
                         Some(manifest_or_dir) => Some(resolve_connect_env_erofs(
@@ -871,6 +873,7 @@ fn run_certify_firecracker(format: OutputFormat, init_override: Option<PathBuf>)
     let resolved_init = kata_worker::firecracker_driver::FirecrackerBinaries::resolve(
         None,
         init_override.clone(),
+        None,
         None,
     )
     .map(|b| b.guest_init_bin)

@@ -10,7 +10,7 @@
 //!   static musl `kata-vm-init` guest PID 1 binary is SHA-256 verified before
 //!   constructing [`FirecrackerMeasuredBasis`].
 //! - **Executor-term isolation**: [`firecracker_executor_term`] folds every
-//!   field of [`FirecrackerMeasuredBasis`] plus `tool_host` and `agent_harness`,
+//!   field of [`FirecrackerMeasuredBasis`] plus `tool_host` and `harness`,
 //!   so a Firecracker microVM attempt can never alias a `youki` OCI cache key
 //!   nor alias two different kernels, guest inits, or boot-arg sets.
 
@@ -144,8 +144,8 @@ pub fn probe_kvm_device(kvm_path: &Path) -> KataResult<()> {
 }
 
 /// Derive the Firecracker microVM [`ExecutorTerm`] folding every field of
-/// [`FirecrackerMeasuredBasis`] plus `tool_host` and `agent_harness`
-/// (ADR 0006 §2).
+/// [`FirecrackerMeasuredBasis`] plus `tool_host` and `harness`
+/// (ADR 0006 §2, ADR 0003 Stage S4).
 ///
 /// Provably distinct from [`crate::executor_term::node_executor_term`] (rootless
 /// OCI `youki`) so microVM and OCI capsule reuse keys never alias.
@@ -156,19 +156,13 @@ pub fn firecracker_executor_term(basis: &FirecrackerMeasuredBasis) -> KataResult
         ))
     })?;
     let tool_host = format!("kata-toolhost/{TOOLHOST_PROTOCOL_VERSION}/{TOOLHOST_SOURCE_DIGEST}");
-    let harness = kata_agent_nanocode::harness_identity()
-        .and_then(|id| serde_json::to_string(&id).map_err(|e| e.to_string()))
-        .map_err(|e| {
-            KataError::Validation(format!(
-                "firecracker executor term cannot fold embedded harness: {e}"
-            ))
-        })?;
+    let harness = kata_harness_protocol::harness_term_value();
 
     ExecutorTerm::derive(&[
         ("isolation_class", b"microvm"),
         ("firecracker_measured_basis", &basis_json),
         ("tool_host", tool_host.as_bytes()),
-        ("agent_harness", harness.as_bytes()),
+        ("harness", harness.as_bytes()),
     ])
 }
 

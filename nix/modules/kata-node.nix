@@ -516,6 +516,7 @@ in
             "KATA_FIRECRACKER_PROVIDER_BIN=${cfg.package}/bin/kata-provider-firecracker"
             "KATA_FIRECRACKER_INIT_BIN=${cfg.package}/share/kata/microvm/kata-vm-init"
             "KATA_FIRECRACKER_TOOLHOST_BIN=${cfg.package}/share/kata/provider-source/toolhost/kata-toolhost"
+            "KATA_FIRECRACKER_HARNESS_BIN=${cfg.package}/share/kata/provider-source/toolhost/kata-harness"
           ]
           ++ lib.optionals (cfg.mainDataDir != null) [ "KATA_MAIN_DATA_DIR=${cfg.mainDataDir}" ]
           ++ lib.optionals (cfg.contentPlaneUrl != null) [

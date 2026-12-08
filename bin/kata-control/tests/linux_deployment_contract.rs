@@ -27,13 +27,14 @@ fn bash_path() -> PathBuf {
         .expect("bash on PATH")
 }
 
-const MOCK_BINS: [&str; 6] = [
+const MOCK_BINS: [&str; 7] = [
     "kata",
     "kata-control",
     "kata-worker",
     "kata-effects",
     "kata-gateway",
     "kata-toolhost",
+    "kata-harness",
 ];
 
 /// Writes mock kata binaries (`kata-control keygen` mints a fixed keypair) into

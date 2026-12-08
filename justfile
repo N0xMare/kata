@@ -144,12 +144,15 @@ oci-live-smoke: _workspace-bins
     # `every_live_step_runs_each_binary_in_the_mode_its_cells_need` (gate_exclusion)
     # refuses any other combination.
     # `toolhost_live` and `nanocode_capsule_live` provision the STATIC `kata-toolhost`
-    # as the provider entry's `toolhost/kata-toolhost`: a nanocode agent capsule's
-    # init, so its rootfs (the closure plus mappings) has no dynamic loader for it to
-    # need. Their rig (`tests/common/toolhost_capsule.rs`) reads the musl DEBUG build
-    # from this same target directory. `nanocode_capsule_live` drives it with the real
-    # nanocode adapter against a mock provider on the loopback: no model budget.
+    # and `kata-harness` (ADR 0003 S4) as the provider entry's `toolhost/` directory:
+    # a nanocode agent capsule's init and in-capsule harness, so its rootfs (the
+    # closure plus mappings) has no dynamic loader for them to need. Their rig
+    # (`tests/common/toolhost_capsule.rs`) reads the musl DEBUG builds from this
+    # same target directory. `nanocode_capsule_live` drives them through the
+    # worker's `CapsuleHarnessAdapter` + `HarnessModelRelay` against a mock
+    # provider on the loopback: no model budget.
     cargo build -p kata-toolhost --target x86_64-unknown-linux-musl || exit $?
+    CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc AR_x86_64_unknown_linux_musl=ar cargo build -p kata-harness --target x86_64-unknown-linux-musl || exit $?
     cargo build -p kata-vm-init --target x86_64-unknown-linux-musl || exit $?
 
     echo "== 1/8 — kata-worker's OCI live binaries, then the kata-floor seccomp corpus =="
@@ -387,8 +390,11 @@ install:
     # without this file's exported `CARGO_INCREMENTAL`, which would make it a
     # second release build of the same tree.
     env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL cargo build --release --locked
-    env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL cargo build --release --locked \
-        --target x86_64-unknown-linux-musl -p kata-toolhost
+    env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL \
+        CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc \
+        AR_x86_64_unknown_linux_musl=ar \
+        cargo build --release --locked \
+        --target x86_64-unknown-linux-musl -p kata-toolhost -p kata-harness
     mkdir -p "$bindir"
     # The README's `chmod go-w ~/.local ~/.local/state`: the main refuses to publish
     # its address under ~/.local/state/kata while a directory of the user's on that
@@ -574,6 +580,7 @@ live-nanocode: _workspace-bins
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build -p kata-toolhost --target x86_64-unknown-linux-musl
+    CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc AR_x86_64_unknown_linux_musl=ar cargo build -p kata-harness --target x86_64-unknown-linux-musl
     # The workspace test build: the `kata` and `kata-worker` it spawns are the ones
     # `_workspace-bins` built, under one feature set.
     cargo nextest run --workspace -P live-smoke --test-threads=1 --run-ignored all \
@@ -600,6 +607,7 @@ e3-crash-matrix: _workspace-bins
     cargo build -p kata-provider-youki --bin kata-provider-youki || exit $?
     cargo build -p kata-oci-hook --bin kata-oci-hook || exit $?
     cargo build -p kata-toolhost --target x86_64-unknown-linux-musl || exit $?
+    CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc AR_x86_64_unknown_linux_musl=ar cargo build -p kata-harness --target x86_64-unknown-linux-musl || exit $?
     cargo build -p kata-vm-init --target x86_64-unknown-linux-musl || exit $?
     cargo nextest run -p kata -P live-smoke --test-threads=1 --run-ignored all \
         --success-output final -E 'binary(e3_crash_matrix_live)'

@@ -7,9 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# Also `kata-agent-nanocode/test-support`: the production registry's mock-model
-# door (`adapter_registry::harness`) points a nanocode adapter elsewhere.
-test-support = ["kata-agent-nanocode/test-support"]
+# Also `kata-login-store/test-support`: enables test-only OAuth issuers and
+# `CapsuleHarnessAdapter::with_endpoint` / `KATA_TEST_NANOCODE_*_URL` relay overrides.
+test-support = ["kata-login-store/test-support"]
 
 [dependencies]
 tempfile.workspace = true
@@ -22,12 +22,11 @@ kata-gateway-contract.workspace = true
 kata-node-session.workspace = true
 kata-transport = { path = "../transport" }
 kata-agent = { path = "../agent" }
-# The embedded nanocode harness: the production registry (`adapter_registry`)
-# installs its Code Mode limits once at worker start and registers its adapter
-# for both kinds; the credential lift builds its in-process carrier
-# (`HarnessAuth`); only a crate above both kata-agent and kata-agent-nanocode can
-# name every adapter.
-kata-agent-nanocode.workspace = true
+# Pure-Rust login store and worker auth carriers (ADR 0003 Stage S4): zero
+# nanocode, djs, or Code Mode dependencies in kata-worker.
+kata-login-store.workspace = true
+# Worker <-> in-capsule kata-harness wire contract (ADR 0003 Stage S4).
+kata-harness-protocol.workspace = true
 # The worker opens its effect membrane's `IdempotencyStore` (kata-core): the
 # membrane identity its enrolled domain binds to, and the recovery hold a
 # capture takes. Cycle-free: kata-core depends only on types/crypto/transport,
@@ -70,8 +69,15 @@ blake3.workspace = true
 sha2.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
+rustls-platform-verifier = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite.workspace = true
+futures.workspace = true
+# Capped gzip/deflate decoding of relayed Model Gateway request bodies
+# (ADR 0003 §5). Already in Cargo.lock through `gix`.
+zlib-rs = "0.6.3"
 nix.workspace = true
 # `materialize.rs` writes every file through
 # `openat`-relative operations from a directory descriptor it proved once, with
@@ -124,10 +130,6 @@ kata-worker = { path = ".", features = ["test-support"] }
 # `InProcessTransport`, the channel test double `worker_loop`'s own slot cells drive
 # the loop over.
 kata-transport = { path = "../transport", features = ["test-support"] }
-# A test binary whose nanocode turns run Code Mode cells re-executes itself as
-# their interpreter process (`kata_code_mode_host::interpreter_entry!`), and the
-# executor term's harness cell reads the interpreter's filter digest.
-kata-code-mode-host.workspace = true
 # kata-core's `test-support` feature, DEV-only: the tests seed state through its
 # gated accessors (`OperationalDb::dispatch_attempt`, `OccurrenceBinding::for_test`,
 # `work_tree::publish_scratch_tree_head`). The production closure carries kata-core
@@ -148,16 +150,6 @@ async-trait.workspace = true
 kata-vcs = { path = "../vcs", features = ["test-support"] }
 # The same cell drives that producer through the provider trait and its key.
 kata-effects-contract.workspace = true
-# `adapter_registry`'s cell reads the installed Code Mode limits back out of the
-# engine's own setter.
-nanocode-code-mode-engine.workspace = true
-# `agent_turn_capsule`'s and `nanocode_capsule_live`'s nanocode cells: the adapter
-# pointed at the mock provider (`test-support`'s `with_endpoint`), and the mock's
-# WebSocket half (`crates/agent-nanocode/tests/fixtures/mock_provider.rs`, shared by
-# `#[path]`), at the version nanocode's codex client already locks.
-kata-agent-nanocode = { workspace = true, features = ["test-support"] }
-tokio-tungstenite.workspace = true
-futures.workspace = true
 axum.workspace = true
 # `build_cache_oci_live` compiles a real Starlark workflow through kata-program
 # and assembles its capsules through kata-workflow before driving real rootless

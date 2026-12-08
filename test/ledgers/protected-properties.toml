@@ -1911,11 +1911,11 @@ pins = "a turn dropped while its Code Mode cell sorts drains evidence with no tu
 
 [[property.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "no_nanocode_cell_outlives_the_shutdown_a_native_step_included"
+binary = "harness_relay_and_adapter"
+test = "cancel_immediately_closes_host_relay_gate_aborts_in_flight_and_forwards_cancel"
 kind = "host-free"
 layer = "L1"
-pins = "through the worker, a failed nanocode turn whose cell spins and one whose cell sorts each leave no interpreter process burning a tick over the following second, the test process itself charged under 50 ticks over that second, and a `worker_reason` (read off the stored failure transition) naming no `code_mode_workers_live`"
+pins = "when `CancelToken` fires while a relayed model HTTP request is in flight through `CapsuleHarnessAdapter`, the host relay gate closes immediately, aborts the in-flight upstream request (`HttpError { interrupted: true }`), forwards `WorkerToHarness::Cancel`, refuses any subsequent harness request unsent without touching upstream, and closes cleanly with confirmed teardown"
 
 [[property.cell]]
 package = "kata-code-mode-host"
@@ -1998,12 +1998,12 @@ layer = "L1"
 pins = "claude `TaskStop` landing after a background `Bash`'s `Exec` was sent and before its `Started` was read still kills exactly that session before the turn ends, on the double's log"
 
 [[property.cell]]
-package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_nanocode_background_bash_leaves_no_task_file_on_the_worker"
+package = "kata-worker-bin"
+binary = "dependency_closure_guard"
+test = "kata_worker_dependency_closure_contains_no_nanocode_code_mode_djs_or_quickjs_crates"
 kind = "host-free"
 layer = "L1"
-pins = "through the worker, an Anthropic turn's background `Bash` stopped by `TaskStop` completes and leaves nothing new or rewritten under the worker's `temp_dir()/nanocode` and no `nanocode-shell-<pid>-` root in `temp_dir()` (read off the filesystem); the model's second request reads TaskStop's success and a background `Bash` answer naming no file under that spool"
+pins = "`cargo tree --offline -p kata-worker-bin --edges normal` and `cargo metadata` prove `kata-worker` links zero `kata-agent-nanocode`, `kata-code-mode-host`, `nanocode-code-mode-engine`, `nanocode-backend-*`, `djs`, or `rquickjs` crates, so no in-worker nanocode shell/task spool or JS interpreter can exist on the worker host (ADR 0003 S4)"
 
 [[property.cell]]
 package = "kata-agent-nanocode"
@@ -3665,7 +3665,7 @@ binary = "lib"
 test = "executor_term::tests::the_agent_harness_moves_the_term"
 kind = "host-free"
 layer = "L1"
-pins = "the shipped `agent_harness` identity names the pinned nanocode rev, `CODE_MODE_ENGINE_DIGEST`, the interpreter's syscall filter digest and the Code Mode memory limit, and its codex and claude tool definitions are named exactly `HOST_SET_CODEX` and `HOST_SET_CLAUDE`; another rev, engine digest, filter digest, memory limit, codex tool description or capsule statement each gives the capsule another `reuse_key`"
+pins = "the shipped `harness` identity (`kata_harness_protocol::harness_term_value()`) names `HARNESS_PROTOCOL_VERSION` and `HARNESS_SOURCE_DIGEST`; changing that value moves the capsule's `reuse_key`"
 
 [[construct.unpinned]]
 missing = "clause"
@@ -6039,19 +6039,19 @@ pins = "a model-written flood of `bind` calls (which ended QuickJS's process by 
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_turn_whose_cells_end_their_interpreter_completes_and_records_each_end"
+binary = "harness_relay_and_adapter"
+test = "capsule_auth_and_gateway_headers_are_stripped_and_host_injects_real_auth"
 kind = "host-free"
 layer = "L1"
-pins = "on each nanocode kind, a turn through the whole capsule composition under kata's limits, cells [waiter, wait, text, waiter, wait, text], each waiter's interpreter killed from outside by SIGKILL (the OOM killer's stand-in): the worker reports a completed capsule, each wait's result is `Script error:\nCode Mode's interpreter process ended by SIGKILL`, each later text cell's text reaches the model, the session evidence read back off the rig's CAS by the report's ref names two `CodeModeInterpreterEnded{SIGKILL}`, and no interpreter is left"
+pins = "across all three `AdapterKind`s, `HarnessModelRelay` drops every capsule auth, gateway, CF Access, and hop-by-hop header fail-closed, injects the host's real credential header upstream, and never writes any credential byte or upstream URL into the capsule wire"
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_worker_turn_whose_cells_end_their_interpreter_ends_no_other_process"
+binary = "harness_relay_and_adapter"
+test = "host_watermark_override_prevents_compromised_harness_from_forging_refusal_or_cancel"
 kind = "host-free"
 layer = "L1"
-pins = "a child of the test binary runs the turn above alone and the kernel reports it exited 0 with that cell passed (would red if an interpreter's death ended the hosting process, or the cells ran in it: exit 101)"
+pins = "once the host relay sends a model request, a compromised `kata-harness` reporting `WireTurnOutcome::Refused` or unconfirmed `Cancelled` is upgraded fail-closed to `TurnOutcome::Ambiguous { issued: MayHaveIssued::ModelTokens, .. }` citing `host_watermark_override`"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -6432,18 +6432,18 @@ pins = "an interpreter that asks for a stored value after its cell's `Done` is k
 [[construct.cell]]
 package = "kata-worker-bin"
 binary = "pidfile_tests"
-test = "code_mode_interpreter::kata_worker_runs_a_cell_as_a_code_mode_interpreter"
+test = "code_mode_interpreter::kata_worker_does_not_act_as_a_code_mode_interpreter"
 kind = "host-free"
 layer = "L1"
-pins = "the shipped `kata-worker`, started with `INTERPRETER_ARGS`, an empty environment and a socket on descriptor 0, answers `Ready`, runs a cell (its `Load` of a stored value answered by hand, its notification of that value and `Done`, frames written and read by hand), answers `Ready` again, is not dumpable, and exits 0 when the socket closes (red with `main` not dispatching first)"
+pins = "the shipped `kata-worker`, started with the Code Mode interpreter sentinel (`__kata-code-mode-interpreter`), refuses to act as a Code Mode interpreter (exits non-zero without emitting `Ready`), proving CM1/CM2 interpreter execution moved out of `kata-worker` into in-capsule `kata-harness` (ADR 0003 S4)"
 
 [[construct.cell]]
-package = "kata-worker"
-binary = "lib"
-test = "adapter_registry::tests::the_production_registry_installs_the_code_mode_limits"
+package = "kata-worker-bin"
+binary = "dependency_closure_guard"
+test = "kata_worker_dependency_closure_contains_no_nanocode_code_mode_djs_or_quickjs_crates"
 kind = "host-free"
 layer = "L1"
-pins = "building the worker's production adapter registry leaves exactly `CODE_MODE_LIMITS` installed: the engine's own setter then refuses other limits and names kata's"
+pins = "`cargo tree --offline -p kata-worker-bin --edges normal` and `cargo metadata` prove `kata-worker` links zero `kata-agent-nanocode`, `kata-code-mode-host`, `nanocode-code-mode-engine`, `nanocode-backend-*`, `djs`, or `rquickjs` crates (ADR 0003 S4)"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -6679,35 +6679,35 @@ pins = "MEASURED RESIDUAL on the Responses kind: a cell writing a 60,000-byte te
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_limit_hit_past_the_visible_budget_reaches_the_model_and_the_published_evidence_on_the_responses_kind"
+binary = "harness_relay_and_adapter"
+test = "gateway_mode_signs_ed25519_injects_cf_access_handles_429_refill_and_proactive_low_water"
 kind = "host-free"
 layer = "L1"
-pins = "a `nanocode_openai` turn through the whole capsule composition (registry with the nanocode adapter, toolhost double, mock provider) whose one cell writes a 60,000-byte text then allocates past kata's heap limit: the next request's result for the cell is its header and one text middle-truncated to 10,000 tokens ending `Script error:\nScript stopped: the cell ran out of memory.`, and kata's memory report follows as an output of its own; the session evidence the worker published, read back off the rig's CAS by the report's ref and decoded as the wire type, names one `CodeModeLimit{memory}`"
+pins = "in Model Gateway mode, `HarnessModelRelay` signs every POST with independently verified Ed25519 node headers, injects CF Access headers, retries once on `429 SliceGrantExhausted` after `SliceRefill`, triggers proactive async refill on `x-kata-slice-low-water: true`, scrubs the CF Access secret from responses, and never leaks secrets or gateway URLs into the capsule"
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_limit_hit_past_the_visible_budget_is_in_the_published_evidence_on_the_messages_kind"
+binary = "harness_relay_and_adapter"
+test = "gateway_mode_inflates_valid_gzip_and_refuses_zip_bomb_before_signing"
 kind = "host-free"
 layer = "L1"
-pins = "the same turn as `nanocode_anthropic`: the next request's `tool_result` ends `[<n> more text blocks omitted]` with the out-of-memory error and kata's report dropped (MEASURED RESIDUAL); the session evidence the worker published, read back off the CAS by its ref, names one `CodeModeLimit{memory}`"
+pins = "in Model Gateway mode, `HarnessModelRelay` refuses a 33 MiB gzip zip bomb unsent before reaching upstream and inflates valid gzip bodies before computing the Ed25519 body signature"
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_turn_whose_cells_hit_the_heap_completes_and_its_later_cells_run"
+binary = "harness_relay_and_adapter"
+test = "direct_oauth_refreshes_on_401_and_scrubs_rotated_token_from_every_surface"
 kind = "host-free"
 layer = "L1"
-pins = "on each nanocode kind, a turn through the whole capsule composition under kata's Code Mode limits whose cells flood the heap, allocate 128 MiB, write a text, flood the heap again and allocate 128 MiB again: the worker reports a completed capsule, the model's last request carries every cell's result (each flood's `Script failed` with `Script stopped: the cell ran out of memory.` and kata's memory report beside it, each other cell's `Script completed` with its text), and the session evidence the worker published, read back off the rig's CAS by the report's ref, names two `CodeModeLimit{memory}`"
+pins = "in direct ChatGPT OAuth mode, `HarnessModelRelay` reacts to HTTP 401 by rotating the host login once via `kata-login-store` and scrubs both the original and newly rotated bearer token from split stream observations, final response, and session evidence"
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_worker_turn_whose_cells_hit_the_heap_ends_no_process"
+binary = "harness_relay_and_adapter"
+test = "pre_watermark_handshake_refusals_cover_all_five_failure_arms"
 kind = "host-free"
 layer = "L1"
-pins = "a child of the test binary runs `a_turn_whose_cells_hit_the_heap_completes_and_its_later_cells_run` alone and the kernel reports it exited 0 with that cell passed (red at base: exit status 101)"
+pins = "all five pre-watermark Toolhost v3 / Harness v1 handshake failure arms (`toolhost_absent`, `toolhost_mismatch`, `harness_spawn_failed`, `harness_absent`, `harness_mismatch`) settle as `TurnOutcome::Refused` with a clean host watermark and zero upstream model requests"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -8145,7 +8145,7 @@ binary = "lib"
 test = "provider_store::tests::the_toolhost_dir_refuses_a_symlink_an_extra_file_and_a_missing_file"
 kind = "host-free"
 layer = "L1"
-pins = "`ResolvedProvider::toolhost_dir` admits a real `toolhost/` directory holding exactly one regular `kata-toolhost` its owner may execute (0755 and 0500), and refuses `toolhost_unavailable`, naming the defect, each of: a symlinked or file `toolhost`, a missing one, an unlistable one, an unsearchable one, an extra file, an empty directory, a symlinked program, a directory program, mode 644 and mode 611"
+pins = "`ResolvedProvider::toolhost_dir` admits a real `toolhost/` directory holding exactly the two regular owner-executable files `[\"kata-harness\", \"kata-toolhost\"]` (0755 and 0500), and refuses `toolhost_unavailable`, naming the defect, each of: a symlinked or file `toolhost`, a missing one, an unlistable one, an unsearchable one, an extra file, an empty directory, a missing `kata-harness`, a symlinked program, a directory program, mode 644 and mode 611"
 
 [[construct.cell]]
 package = "kata-worker"
@@ -12977,7 +12977,7 @@ host_dependent = true
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "nanocode's loop in the worker, every tool call a tool-host frame, refusing before any model call what it cannot serve"
+quote = "`kata-harness` runs nanocode's loop inside the capsule while `CapsuleHarnessAdapter` + `HarnessModelRelay` drive it from the worker, refusing before any model call what it cannot serve"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -14112,20 +14112,28 @@ acknowledged = true
 
 [[construct]]
 id = "code-mode"
-statement = "The worker installs kata's Code Mode limits ONCE, when it builds its adapter registry, with the interpreter-process backend; Every cell runs in an interpreter PROCESS, a child of the process hosting the worker (never the main), that process's own executable re-executed; NO cell runs in the hosting process; An interpreter that cannot start fails its cell, naming why (no in-process fallback); one that ends before `Ready` fails naming the missing entry"
+statement = "`kata-harness` installs kata's Code Mode limits ONCE inside the capsule with the interpreter-process backend (`kata-worker` refuses interpreter mode and links zero Code Mode crates); Every cell runs in an interpreter PROCESS, a child of `kata-harness` (never `kata-worker` or `kata-control`), that process's own executable re-executed; NO cell runs in the hosting process; An interpreter that cannot start fails its cell, naming why (no in-process fallback); one that ends before `Ready` fails naming the missing entry"
 host_dependent = true
 
 [[construct.citation]]
 at = "docs/spec/protected-properties.md#shipped-constructs"
-quote = "each cell in a confined interpreter process, a child of the worker, under kata's fixed `CODE_MODE_LIMITS`"
+quote = "each cell in a confined interpreter process, a child of `kata-harness` inside the capsule, under kata's fixed `CODE_MODE_LIMITS`"
 
 [[construct.cell]]
-package = "kata-worker"
-binary = "lib"
-test = "adapter_registry::tests::the_production_registry_installs_the_code_mode_limits"
+package = "kata-worker-bin"
+binary = "pidfile_tests"
+test = "code_mode_interpreter::kata_worker_does_not_act_as_a_code_mode_interpreter"
 kind = "host-free"
 layer = "L1"
-pins = "building the worker's production adapter registry leaves exactly `CODE_MODE_LIMITS` installed: the engine's own setter then refuses other limits and names kata's"
+pins = "the shipped `kata-worker`, started with the Code Mode interpreter sentinel, refuses interpreter mode, proving Code Mode interpreters never execute in `kata-worker` (ADR 0003 S4)"
+
+[[construct.cell]]
+package = "kata-worker-bin"
+binary = "dependency_closure_guard"
+test = "kata_worker_dependency_closure_contains_no_nanocode_code_mode_djs_or_quickjs_crates"
+kind = "host-free"
+layer = "L1"
+pins = "`kata-worker` links zero `kata-agent-nanocode`, `kata-code-mode-host`, `nanocode-code-mode-engine`, `djs`, or `rquickjs` crates in `cargo tree` and `cargo metadata` (ADR 0003 S4)"
 
 [[construct.cell]]
 package = "kata-code-mode-host"
@@ -14305,11 +14313,11 @@ pins = "a spinning cell the model terminates is reported `Script terminated`, it
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_limit_hit_past_the_visible_budget_reaches_the_model_and_the_published_evidence_on_the_responses_kind"
+binary = "harness_relay_and_adapter"
+test = "host_scrubs_split_stream_observations_and_keeps_run_turn_credential_and_url_free"
 kind = "host-free"
 layer = "L1"
-pins = "a `nanocode_openai` turn through the whole capsule composition (registry with the nanocode adapter, toolhost double, mock provider) whose one cell writes a 60,000-byte text then allocates past kata's heap limit: the next request's result for the cell is its header and one text middle-truncated to 10,000 tokens ending `Script error:\nScript stopped: the cell ran out of memory.`, and kata's memory report follows as an output of its own; the session evidence the worker published, read back off the rig's CAS by the report's ref and decoded as the wire type, names one `CodeModeLimit{memory}`"
+pins = "observations flowing from in-capsule `kata-harness` use static `WireObservationKind::as_static_str()` tags, scrub lifted secrets even when split across consecutive stream chunks via `RollingScrub`, and `WorkerToHarness::RunTurn` carries zero credentials and zero upstream URLs"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"
@@ -14385,19 +14393,19 @@ pins = "behind kata's interpreter process under a 4 MiB heap, the operations tha
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_turn_whose_cells_end_their_interpreter_completes_and_records_each_end"
+binary = "harness_relay_and_adapter"
+test = "relay_refuses_protocol_mismatch_and_path_injection_fail_closed_before_watermark"
 kind = "host-free"
 layer = "L1"
-pins = "on each nanocode kind, a turn through the whole capsule composition under kata's limits, cells [waiter, wait, text, waiter, wait, text], each waiter's interpreter killed from outside by SIGKILL (the OOM killer's stand-in): the worker reports a completed capsule, each wait's result is `Script error:\nCode Mode's interpreter process ended by SIGKILL`, each later text cell's text reaches the model, the session evidence read back off the rig's CAS by the report's ref names two `CodeModeInterpreterEnded{SIGKILL}`, and no interpreter is left"
+pins = "mismatched `RelayedProtocol`, absolute-URL scheme injection, authority/path traversal (`//`, `..`, `@`), and header CRLF injection are refused unsent and non-retryable before crossing the host watermark, leaving zero upstream requests"
 
 [[construct.cell]]
 package = "kata-worker"
-binary = "agent_turn_capsule"
-test = "a_worker_turn_whose_cells_end_their_interpreter_ends_no_other_process"
+binary = "harness_relay_and_adapter"
+test = "mid_turn_harness_exit_and_toolhost_eof_classify_pre_vs_post_issuance"
 kind = "host-free"
 layer = "L1"
-pins = "a child of the test binary runs the turn above alone and the kernel reports it exited 0 with that cell passed (would red if an interpreter's death ended the hosting process, or the cells ran in it: exit 101)"
+pins = "unexpected mid-turn `ToolhostFrame::HarnessExited` (`harness_lost`) and abrupt toolhost EOF (`toolhost_lost`) settle `Refused` pre-issuance and `Ambiguous { issued: MayHaveIssued::ModelTokens, .. }` once the host relay issued a model request"
 
 [[construct.cell]]
 package = "kata-code-mode-host"

@@ -236,9 +236,10 @@ impl ResolvedProvider {
     }
 
     /// The entry's `toolhost/` DIRECTORY, which a nanocode agent capsule binds
-    /// read-only at `/.kata` as the directory its init comes from, once it is
-    /// proven to hold exactly one regular file, `kata-toolhost`, that its owner
-    /// may execute.
+    /// read-only at `/.kata` as the directory its init (`kata-toolhost`) and
+    /// in-capsule harness (`kata-harness`, ADR 0003 S4) come from, once it is
+    /// proven to hold exactly two regular files — `kata-harness` and
+    /// `kata-toolhost` — that its owner may execute.
     ///
     /// A directory and not a member file because the bind is a directory bind:
     /// the provider creates directory mount points only, and binding this
@@ -252,13 +253,14 @@ impl ResolvedProvider {
     /// `toolhost` absent; `toolhost` not a real directory (judged by
     /// `symlink_metadata`, so a symlink is refused rather than followed: a link
     /// would bind bytes the entry's address never covered); `toolhost` that
-    /// cannot be listed; a listing that is anything but exactly the one name
-    /// `kata-toolhost` (an extra file would be visible to every agent capsule,
-    /// and an empty directory is a launch that cannot exec); `kata-toolhost`
-    /// whose metadata cannot be read; `kata-toolhost` not a regular file (a
-    /// symlink or a directory); and `kata-toolhost` without its OWNER execute
-    /// bit (the container's init runs as the entry's owner, so a group or other
-    /// bit alone would still not let it exec).
+    /// cannot be listed; a listing that is anything but exactly the sorted pair
+    /// `["kata-harness", "kata-toolhost"]` (an extra file would be visible to
+    /// every agent capsule, a missing binary is a launch that cannot exec its
+    /// init or harness, and an empty directory has neither); either member
+    /// whose metadata cannot be read; either member not a regular file (a
+    /// symlink or a directory); and either member without its OWNER execute bit
+    /// (the container's init and harness run as the entry's owner, so a group
+    /// or other bit alone would still not let them exec).
     ///
     /// # Errors
     /// [`KataError::Validation`] naming which refused and the recourse.
@@ -266,15 +268,15 @@ impl ResolvedProvider {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = self.entry.join(TOOLHOST_DIRECTORY);
-        let program = dir.join(TOOLHOST_PROGRAM);
         let refuse = |why: String| {
             KataError::Validation(format!(
                 "sandbox: toolhost_unavailable: the provider entry `{entry}` cannot supply a \
-                 nanocode agent capsule's tool host: {why}. The tool host is the capsule's \
-                 init, bound read-only at `/.kata` from the entry's `{TOOLHOST_DIRECTORY}/` \
-                 directory, which must hold exactly one regular file `{TOOLHOST_PROGRAM}` its \
-                 owner may execute. Re-provision the provider from a source directory holding \
-                 `{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` (`kata-worker sandbox \
+                 nanocode agent capsule's tool host and harness: {why}. The tool host and \
+                 harness are bound read-only at `/.kata` from the entry's `{TOOLHOST_DIRECTORY}/` \
+                 directory, which must hold exactly the two regular files `{HARNESS_PROGRAM}` \
+                 and `{TOOLHOST_PROGRAM}` its owner may execute. Re-provision the provider from \
+                 a source directory holding `{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` and \
+                 `{TOOLHOST_DIRECTORY}/{HARNESS_PROGRAM}` (`kata-worker sandbox \
                  install-external-provider`) and export the address it prints.",
                 entry = self.entry.display(),
             ))
@@ -293,7 +295,7 @@ impl ResolvedProvider {
                 )));
             }
         }
-        let names = std::fs::read_dir(&dir)
+        let mut names = std::fs::read_dir(&dir)
             .and_then(|entries| {
                 entries
                     .map(|entry| entry.map(|entry| entry.file_name()))
@@ -302,41 +304,50 @@ impl ResolvedProvider {
             .map_err(|error| {
                 refuse(format!("`{TOOLHOST_DIRECTORY}` cannot be listed ({error})"))
             })?;
-        if names != [std::ffi::OsStr::new(TOOLHOST_PROGRAM)] {
-            let mut names = names;
-            names.sort();
+        names.sort();
+        let expected = [
+            std::ffi::OsStr::new(HARNESS_PROGRAM),
+            std::ffi::OsStr::new(TOOLHOST_PROGRAM),
+        ];
+        if names != expected {
             return Err(refuse(format!(
-                "`{TOOLHOST_DIRECTORY}/` holds {names:?}, not exactly [{TOOLHOST_PROGRAM:?}]; \
-                 every file in it is visible to the guest"
+                "`{TOOLHOST_DIRECTORY}/` holds {names:?}, not exactly \
+                 [{HARNESS_PROGRAM:?}, {TOOLHOST_PROGRAM:?}]; every file in it is visible to the \
+                 guest"
             )));
         }
-        let meta = program.symlink_metadata().map_err(|error| {
-            refuse(format!(
-                "`{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` cannot be read ({error})"
-            ))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(refuse(format!(
-                "`{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` is not a regular file (a symlink is \
-                 refused, never followed)"
-            )));
-        }
-        if meta.permissions().mode() & 0o100 == 0 {
-            return Err(refuse(format!(
-                "`{TOOLHOST_DIRECTORY}/{TOOLHOST_PROGRAM}` has no owner execute bit (mode \
-                 {:o}), so the capsule's init could not exec it",
-                meta.permissions().mode() & 0o7777
-            )));
+        for member in [HARNESS_PROGRAM, TOOLHOST_PROGRAM] {
+            let path = dir.join(member);
+            let meta = path.symlink_metadata().map_err(|error| {
+                refuse(format!(
+                    "`{TOOLHOST_DIRECTORY}/{member}` cannot be read ({error})"
+                ))
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(refuse(format!(
+                    "`{TOOLHOST_DIRECTORY}/{member}` is not a regular file (a symlink is \
+                     refused, never followed)"
+                )));
+            }
+            if meta.permissions().mode() & 0o100 == 0 {
+                return Err(refuse(format!(
+                    "`{TOOLHOST_DIRECTORY}/{member}` has no owner execute bit (mode {:o}), so the \
+                     capsule could not exec it",
+                    meta.permissions().mode() & 0o7777
+                )));
+            }
         }
         Ok(dir)
     }
 }
 
 /// The provider entry's subdirectory holding a nanocode agent capsule's tool
-/// host; see [`ResolvedProvider::toolhost_dir`].
+/// host and in-capsule harness; see [`ResolvedProvider::toolhost_dir`].
 pub const TOOLHOST_DIRECTORY: &str = "toolhost";
-/// The one file [`TOOLHOST_DIRECTORY`] holds.
+/// The capsule init executable [`TOOLHOST_DIRECTORY`] holds.
 pub const TOOLHOST_PROGRAM: &str = "kata-toolhost";
+/// The in-capsule agent harness executable [`TOOLHOST_DIRECTORY`] holds (ADR 0003 S4).
+pub const HARNESS_PROGRAM: &str = "kata-harness";
 
 /// A by-hash provisioning store for external providers, rooted at an
 /// operator-chosen directory.
@@ -1395,23 +1406,26 @@ impl Drop for UnsealOnDrop {
 mod tests {
     use super::copy_declared_member;
 
-    /// **The toolhost directory answers only as exactly one regular file its
-    /// owner may execute.** A well-formed `toolhost/kata-toolhost` resolves, and
-    /// every arm of the stated refused set refuses `toolhost_unavailable`, naming
-    /// what it found: a symlinked `toolhost`, a `toolhost` that is a file, a
-    /// missing `toolhost`, one that cannot be listed, an extra file beside the
-    /// program, an empty directory, a program whose metadata cannot be read, a
-    /// symlinked program, a program that is a directory, and a program without
-    /// its owner execute bit (no bit at all, and group and other bits alone).
+    /// **The toolhost directory answers only as exactly the two regular files
+    /// `kata-harness` and `kata-toolhost` its owner may execute.** A well-formed
+    /// `toolhost/{kata-harness,kata-toolhost}` resolves, and every arm of the
+    /// stated refused set refuses `toolhost_unavailable`, naming what it found:
+    /// a symlinked `toolhost`, a `toolhost` that is a file, a missing `toolhost`,
+    /// one that cannot be listed, a missing `kata-harness`, a missing
+    /// `kata-toolhost`, an extra file beside the pair, an empty directory, a
+    /// member whose metadata cannot be read, a symlinked member (either one), a
+    /// member that is a directory (either one), and a member without its owner
+    /// execute bit (no bit at all, and group and other bits alone).
     ///
     /// **Would red if:** `toolhost_dir` followed a symlink (`is_dir`/`is_file`
-    /// instead of `symlink_metadata`), accepted a directory holding a second
-    /// file the guest would see, or answered a program the init could not exec.
+    /// instead of `symlink_metadata`), accepted a directory missing either binary
+    /// or holding an extra file the guest would see, or answered a program the
+    /// capsule could not exec.
     #[test]
     fn the_toolhost_dir_refuses_a_symlink_an_extra_file_and_a_missing_file() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        use super::{ResolvedProvider, TOOLHOST_DIRECTORY, TOOLHOST_PROGRAM};
+        use super::{HARNESS_PROGRAM, ResolvedProvider, TOOLHOST_DIRECTORY, TOOLHOST_PROGRAM};
         use crate::execution_route::ExternalProviderAddress;
 
         let resolved = |entry: &std::path::Path| ResolvedProvider {
@@ -1424,11 +1438,15 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode");
         };
         let root = tempfile::tempdir().expect("tempdir");
-        let program = |dir: &std::path::Path, mode: u32| {
+        let write_bin = |dir: &std::path::Path, name: &str, mode: u32| {
             std::fs::create_dir_all(dir).expect("toolhost dir");
-            let path = dir.join(TOOLHOST_PROGRAM);
+            let path = dir.join(name);
             std::fs::write(&path, b"\x7fELF").expect("program");
             set_mode(&path, mode);
+        };
+        let programs = |dir: &std::path::Path, mode: u32| {
+            write_bin(dir, TOOLHOST_PROGRAM, mode);
+            write_bin(dir, HARNESS_PROGRAM, mode);
         };
         let entry = |name: &str| {
             let entry = root.path().join(name);
@@ -1436,10 +1454,10 @@ mod tests {
             entry
         };
         let elsewhere = entry("elsewhere");
-        program(&elsewhere, 0o755);
+        programs(&elsewhere, 0o755);
 
         let well_formed = entry("well-formed");
-        program(&well_formed.join(TOOLHOST_DIRECTORY), 0o755);
+        programs(&well_formed.join(TOOLHOST_DIRECTORY), 0o755);
         assert_eq!(
             resolved(&well_formed)
                 .toolhost_dir()
@@ -1447,7 +1465,7 @@ mod tests {
             well_formed.join(TOOLHOST_DIRECTORY)
         );
         let owner_only = entry("owner-only");
-        program(&owner_only.join(TOOLHOST_DIRECTORY), 0o500);
+        programs(&owner_only.join(TOOLHOST_DIRECTORY), 0o500);
         assert!(resolved(&owner_only).toolhost_dir().is_ok());
 
         let linked_dir = entry("linked-dir");
@@ -1456,30 +1474,91 @@ mod tests {
         std::fs::write(file_not_dir.join(TOOLHOST_DIRECTORY), b"x").unwrap();
         let missing_dir = entry("missing-dir");
         let unlistable = entry("unlistable");
-        program(&unlistable.join(TOOLHOST_DIRECTORY), 0o755);
+        programs(&unlistable.join(TOOLHOST_DIRECTORY), 0o755);
+        let missing_harness = entry("missing-harness");
+        write_bin(
+            &missing_harness.join(TOOLHOST_DIRECTORY),
+            TOOLHOST_PROGRAM,
+            0o755,
+        );
+        let missing_toolhost = entry("missing-toolhost");
+        write_bin(
+            &missing_toolhost.join(TOOLHOST_DIRECTORY),
+            HARNESS_PROGRAM,
+            0o755,
+        );
         let extra = entry("extra-file");
-        program(&extra.join(TOOLHOST_DIRECTORY), 0o755);
+        programs(&extra.join(TOOLHOST_DIRECTORY), 0o755);
         std::fs::write(extra.join(TOOLHOST_DIRECTORY).join("ip"), b"ip").unwrap();
         let empty = entry("empty");
         std::fs::create_dir_all(empty.join(TOOLHOST_DIRECTORY)).unwrap();
         let unsearchable = entry("unsearchable");
-        program(&unsearchable.join(TOOLHOST_DIRECTORY), 0o755);
-        let linked_program = entry("linked-program");
-        std::fs::create_dir_all(linked_program.join(TOOLHOST_DIRECTORY)).unwrap();
+        programs(&unsearchable.join(TOOLHOST_DIRECTORY), 0o755);
+        let linked_toolhost = entry("linked-toolhost");
+        write_bin(
+            &linked_toolhost.join(TOOLHOST_DIRECTORY),
+            HARNESS_PROGRAM,
+            0o755,
+        );
         std::os::unix::fs::symlink(
             elsewhere.join(TOOLHOST_PROGRAM),
-            linked_program
+            linked_toolhost
                 .join(TOOLHOST_DIRECTORY)
                 .join(TOOLHOST_PROGRAM),
         )
         .unwrap();
-        let program_dir = entry("program-dir");
-        std::fs::create_dir_all(program_dir.join(TOOLHOST_DIRECTORY).join(TOOLHOST_PROGRAM))
-            .unwrap();
+        let linked_harness = entry("linked-harness");
+        write_bin(
+            &linked_harness.join(TOOLHOST_DIRECTORY),
+            TOOLHOST_PROGRAM,
+            0o755,
+        );
+        std::os::unix::fs::symlink(
+            elsewhere.join(HARNESS_PROGRAM),
+            linked_harness
+                .join(TOOLHOST_DIRECTORY)
+                .join(HARNESS_PROGRAM),
+        )
+        .unwrap();
+        let toolhost_is_dir = entry("toolhost-is-dir");
+        write_bin(
+            &toolhost_is_dir.join(TOOLHOST_DIRECTORY),
+            HARNESS_PROGRAM,
+            0o755,
+        );
+        std::fs::create_dir_all(
+            toolhost_is_dir
+                .join(TOOLHOST_DIRECTORY)
+                .join(TOOLHOST_PROGRAM),
+        )
+        .unwrap();
+        let harness_is_dir = entry("harness-is-dir");
+        write_bin(
+            &harness_is_dir.join(TOOLHOST_DIRECTORY),
+            TOOLHOST_PROGRAM,
+            0o755,
+        );
+        std::fs::create_dir_all(
+            harness_is_dir
+                .join(TOOLHOST_DIRECTORY)
+                .join(HARNESS_PROGRAM),
+        )
+        .unwrap();
         let not_executable = entry("not-executable");
-        program(&not_executable.join(TOOLHOST_DIRECTORY), 0o644);
+        programs(&not_executable.join(TOOLHOST_DIRECTORY), 0o644);
+        let harness_not_executable = entry("harness-not-executable");
+        write_bin(
+            &harness_not_executable.join(TOOLHOST_DIRECTORY),
+            TOOLHOST_PROGRAM,
+            0o755,
+        );
+        write_bin(
+            &harness_not_executable.join(TOOLHOST_DIRECTORY),
+            HARNESS_PROGRAM,
+            0o644,
+        );
         let others_only = entry("others-only");
-        program(&others_only.join(TOOLHOST_DIRECTORY), 0o611);
+        programs(&others_only.join(TOOLHOST_DIRECTORY), 0o611);
 
         // Listing needs read on the directory; reading a child's metadata needs
         // search. Restored below, before the tempdir is removed.
@@ -1499,21 +1578,50 @@ mod tests {
             ),
             ("a missing directory", &missing_dir, "is absent"),
             ("an unlistable directory", &unlistable, "cannot be listed"),
-            ("an extra file", &extra, "[\"ip\", \"kata-toolhost\"]"),
+            (
+                "missing kata-harness",
+                &missing_harness,
+                "[\"kata-toolhost\"]",
+            ),
+            (
+                "missing kata-toolhost",
+                &missing_toolhost,
+                "[\"kata-harness\"]",
+            ),
+            (
+                "an extra file",
+                &extra,
+                "[\"ip\", \"kata-harness\", \"kata-toolhost\"]",
+            ),
             ("an empty directory", &empty, "holds []"),
             ("an unsearchable directory", &unsearchable, "cannot be read"),
             (
-                "a symlinked program",
-                &linked_program,
+                "a symlinked kata-toolhost",
+                &linked_toolhost,
                 "is not a regular file",
             ),
             (
-                "a program that is a directory",
-                &program_dir,
+                "a symlinked kata-harness",
+                &linked_harness,
                 "is not a regular file",
             ),
-            ("a program with no execute bit", &not_executable, "mode 644"),
-            ("a program others may execute", &others_only, "mode 611"),
+            (
+                "a kata-toolhost that is a directory",
+                &toolhost_is_dir,
+                "is not a regular file",
+            ),
+            (
+                "a kata-harness that is a directory",
+                &harness_is_dir,
+                "is not a regular file",
+            ),
+            ("programs with no execute bit", &not_executable, "mode 644"),
+            (
+                "kata-harness with no execute bit",
+                &harness_not_executable,
+                "mode 644",
+            ),
+            ("programs others may execute", &others_only, "mode 611"),
         ];
         let refusals: Vec<(&str, String)> = cases
             .iter()

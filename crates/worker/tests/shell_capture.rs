@@ -31,8 +31,6 @@ use kata_worker::oci_driver::{CapsuleDriver, OciDriveRefusal, OciStageOutput, Oc
 use kata_worker::plane_index::{EnvironmentClaim, EnvironmentIndex, ObjectClaim};
 use kata_worker::result_publication::CasBlobSink;
 
-kata_code_mode_host::interpreter_entry!();
-
 const PRESENT_STORE: &str = "/nix/store/0000000000000000000000000000000a-bash-5.2";
 
 struct FixedProbe;

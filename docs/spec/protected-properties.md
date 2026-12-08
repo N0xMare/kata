@@ -203,10 +203,10 @@ checker refuses a row without an entry and an entry without a row.
 | Agent capsule network | `net` on an agent stage's profile + the node's `egress_allow` | the capsule's network by the shell stage's rule: `egress_allow` under `host`, `Offline` under `offline`; named on every face as a `CapsuleNetworkPosture`, per panel member at check | `agent-capsule-network` |
 | Scratch `/work` | `sandbox_profile(workspace = "scratch")` | the canonical empty tree mapped `ReadWriteScratch`; the delta recorded `scratch_delta_*` as evidence, never applied | `scratch-workspace` |
 | Memory snapshot | `memory_snapshot()` | `MainOperation::MemorySnapshot`, main-resolved | `memory-snapshot` |
-| Agent turn | `stage(agent = "<label>")` + the node's `[agents.<label>] adapter`/`credential` | `CapsuleProcess::Agent` — the embedded nanocode harness runs the turn in the worker, every tool call in the capsule's tool host | `agent-turn` |
+| Agent turn | `stage(agent = "<label>")` + the node's `[agents.<label>] adapter`/`credential` | `CapsuleProcess::Agent` — `kata-harness` runs the embedded nanocode loop inside the capsule via `kata-toolhost` v3 while `kata-worker`'s pure-Rust `HarnessModelRelay` holds credentials and relays model traffic | `agent-turn` |
 | Execution target | `kata run --target` (REST/MCP `target`); `trunk` when omitted, or `pr:<N>` | an `ExecutionTarget` resolved and pinned BEFORE acceptance, frozen in the invocation (envelope schema 3) and bound by the admission digest; the fork, the git view, recovery, the landing check, the `promote` effect's claim and reconcile and the `target.*` template namespace read it | `execution-target` |
 | Agent `/work` git view | implicit with an agent stage — no authored form | the `execution_git_views` row → `Capsule.git_view` → the worker's `/git-history` + `/git` mounts and the `/work/.git` gitfile | `git-view` |
-| Tool host | implicit with an agent stage of a nanocode kind (`adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"`) — no authored form; the kind fixes the launch, so an agent block has no `argv` or `egress_extra` to declare (the config load refuses either as an unknown field), and `kata config check`, CHECK and assembly refuse an `env.HOME` (`capsule_agent_env_channel_owned`) | the capsule's init is `kata-toolhost`, bound read-only at `/.kata` from the provider entry's `toolhost/`; every tool call a toolhost frame over the worker-owned FIFOs, run as its child inside the capsule | `tool-host` |
+| Tool host | implicit with an agent stage of a nanocode kind (`adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"`) — no authored form; the kind fixes the launch, so an agent block has no `argv` or `egress_extra` to declare (the config load refuses either as an unknown field), and `kata config check`, CHECK and assembly refuse an `env.HOME` (`capsule_agent_env_channel_owned`) | the capsule's init is `kata-toolhost`, bound read-only at `/.kata` from the provider entry's 2-file `toolhost/` (`kata-toolhost` + `kata-harness`); `kata-toolhost` v3 spawns `/.kata/kata-harness` over a `CLOEXEC` socketpair and runs every tool call as its child inside the capsule | `tool-host` |
 | Review loop | `loop(body = …, gate = …)` | `ExpandBounded` — one `#op/` main attempt driving member capsules at `expand.child(iteration).child(member)` | `expansion` |
 | Stage progress | `progress_visibility = "off"\|"summary"\|"full"` | `WorkerMessage::CapsuleProgress` — agent adapters' scrubbed session events or the command spool's bounded stdout/stderr tail, rate/byte/queue-bounded with drops counted, projected through the attempt row onto the shared `progress` event | `capsule-progress` |
 | Static topology | a stage's declared `topology(...)` role list | one `ExpandBounded` at the stage's own coordinate — member 0 the root attempt, each declared child a capsule at `path.child(m)` stage-named `<base>#child-<role>` — and the stage settles with the authored fan-in and review quorum; every member maps its OWN `/work` branch of the stage's head (forked at one point, like a `parallel()` branch) and the settle merges the branches in its resolving transaction, a contested path failing the stage `work_fanin_conflict` | `static-topology` |
@@ -239,9 +239,9 @@ checker refuses a row without an entry and an entry without a row.
 | Capsule containment | no authored form: every capsule | one rendered `config.json`: a rootless user namespace, no capabilities, the stage seccomp deny-list, an empty network namespace and a leaf cgroup | `capsule-containment` |
 | Operator park | `kata run park <exec> [--ref <label>]`; REST `POST /api/v1/executions/{id}/park` | the standing candidate published at `parked/<label>` and the workspace torn down; an occupied ref refused `parked_ref_occupied` | `operator-park` |
 | Forge reconcile | `kata run forge-reconcile <exec>`; operation `forge_reconcile` | the open forge intent's observer asked at once, counted like any other ask | `forge-reconcile` |
-| Nanocode adapter | `[agents.<label>] adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"` (with optional `provider = { kind = ... }` for gateways/custom/Vertex endpoints) | nanocode's loop in the worker, every tool call a tool-host frame, refusing before any model call what it cannot serve | `nanocode-adapter` |
+| Nanocode adapter | `[agents.<label>] adapter = "nanocode_openai"`, `"nanocode_anthropic"`, or `"nanocode_antigravity"` (with optional `provider = { kind = ... }` for gateways/custom/Vertex endpoints) | `kata-harness` runs nanocode's loop inside the capsule while `CapsuleHarnessAdapter` + `HarnessModelRelay` drive it from the worker, refusing before any model call what it cannot serve | `nanocode-adapter` |
 | Harness credential | `[agents.<label>] credential`; `kata login` (`openai`, `anthropic`, `google`), `kata logout` | `kata_login` or `env:<VAR>` resolved into the harness's in-process carrier, never the capsule; kata's own login stored owner-only | `harness-credential` |
-| Code Mode | implicit with every nanocode agent stage: the model's `exec`/`wait` cells | each cell in a confined interpreter process, a child of the worker, under kata's fixed `CODE_MODE_LIMITS` | `code-mode` |
+| Code Mode | implicit with every nanocode agent stage: the model's `exec`/`wait` cells | each cell in a confined interpreter process, a child of `kata-harness` inside the capsule, under kata's fixed `CODE_MODE_LIMITS` | `code-mode` |
 | Bounds walk-away | `workflow(bounds = [...], cost_budget = ...)`; a stage's `cost_budget`; a metering halt | one durable walk-away row, after which no stage starts and no later terminal releases its dependents | `bounds-walk-away` |
 | Discharge stop | operation `discharge_stop`; `kata run discharge-stop` | an attributed, durable, non-overwritable operator assertion that clears the parking latch and nothing else | `discharge-stop` |
 | Backup and restore | `kata backup [--recoverable]`; `kata restore` | manifest versions 2 and 7 only, every member verified before any activation, never a partial target | `backup-restore` |
@@ -392,11 +392,10 @@ its id and occurrence — prepared action, environment, platform, mappings (so t
 The executor term (`kata_types::execution_platform::ExecutorTerm`) is derived at boot
 from the rendered seccomp rules, the pinned youki's content hash, the bundle templates
 rendered for a fixed command, agent and toolhost reference capsule, the tool host's
-protocol and source digest, and the embedded harness's identity (its pinned nanocode
-rev, the digest of the Code Mode engine as kata runs it — the vendored engine, kata's
-patch to it and kata's interpreter host —, the digest of the interpreter's syscall
-filter as compiled, Code Mode limits, host tool definitions and the instructions kata
-gives it), so a kata upgrade that changes any of them misses every earlier result. It is one node-wide
+protocol and source digest, and the in-capsule harness identity (`harness`, carrying
+`HARNESS_PROTOCOL_VERSION` and `HARNESS_SOURCE_DIGEST` from `kata-harness-protocol`,
+which hashes `bin/kata-harness`, `kata-agent-nanocode`, `kata-code-mode-host`, the
+vendored Code Mode engine, and its seccomp filter), so a kata upgrade that changes any of them misses every earlier result. It is one node-wide
 term: a change to a property only one kind of capsule uses misses every capsule once.
 It is a key parameter,
 never a capsule field: no capsule id, occurrence or platform moves with it, and a
@@ -841,17 +840,26 @@ presentation and mints a further attempt.
 
 Assembly's agent arm mints `CapsuleProcess::Agent` over the submit-published Private
 prompt blob, with the stage's authored model. The worker resolves the prompt before
-launch, resolves the node's declared credential (`kata_login` or `env:<VAR>`) into an
-in-process carrier the harness holds — never the capsule — starts the capsule with
-`kata-toolhost` as its init, drives the turn under the capsule's armed wall-clock
-deadline, confines every tool call to `/work` and `/out`, prompts once and settles the
-turn. A refusal before the provider accepts is PROVEN NOT PERFORMED; past acceptance the
+launch, resolves the node's declared credential (`kata_login` or `env:<VAR>`, or
+credential-free `GatewayAuthConfig` when a Model Gateway is configured) into a pure-Rust
+host carrier (`kata_login_store::WorkerAuth`) held exclusively by `HarnessModelRelay` —
+never sent into the capsule — starts the capsule with `kata-toolhost` v3 as its init
+(which spawns `/.kata/kata-harness` over a `CLOEXEC` non-dumpable socketpair), drives the
+turn over `kata-harness-protocol` v1 under the capsule's armed wall-clock deadline,
+confines every tool call to `/work` and `/out`, prompts once and settles the turn.
+`kata-worker` links zero `kata-agent-nanocode`, `kata-code-mode-host`,
+`nanocode-code-mode-engine`, or `djs` crates (`bin/kata-worker/tests/dependency_closure_guard.rs`),
+and `HarnessModelRelay` strips every capsule auth/gateway/hop header, derives canonical
+upstream URLs solely from the worker's assignment, and latches the host-side
+`IssuanceWatermark` before byte 1 of any upstream model request so even a compromised
+`kata-harness` can never forge a pre-issuance `Refused`. A refusal before the provider accepts is PROVEN NOT PERFORMED; past acceptance the
 container is killed and contained first, and the outcome is PROVEN NOT PERFORMED only on
 a confirmed empty cgroup, PROVEN AMBIGUOUS otherwise. A completion publishes the
 response as a Private blob, `/out`, the `/work` delta and the session's evidence record.
 kata reads no other tool's login; its own login (`kata_login`, below) is the one kata
-refreshes: nanocode, in the worker's process, rotates its refresh token
-(`kata_agent_nanocode::credential::load`). An `env:` key is also in the worker's own
+refreshes: in local direct mode `kata-login-store` rotates its refresh token on the host
+under a file lock (`kata_login_store::load_for_provider`), and in gateway mode
+`kata-gateway` / `GatewayDO` holds and refreshes it. An `env:` key is also in the worker's own
 process environment, where the operator exported it, and in none of the processes that
 run the capsule: `kata-provider-youki` and every `youki` the worker or the provider runs
 start with an empty environment, except the certification's throwaway `youki run` at the
@@ -950,11 +958,12 @@ records however many events precede them. A turn the worker abandons past its st
 grace has its turn end run by `close`, after the evidence is drained: `close` reports
 the count with its `TurnEnd`, and the worker names a nonzero one in the refusal's
 reason.
-The worker installs kata's Code Mode limits once, when it builds its adapter registry,
+`kata-harness` installs kata's Code Mode limits once at startup inside the capsule,
 and with them the engine's worker backend that runs every cell in an interpreter
-PROCESS (one per cell, as nanocode spawns a host per cell): a confined child of the
-process hosting the worker (a `kata-worker`, never the main: the node `kata serve`
-supervises, or a daemon), that process's own executable re-executed, holding
+PROCESS (one per cell, as nanocode spawns a host per cell): a confined child of
+`kata-harness` inside the capsule (never `kata-worker` and never `kata-control`;
+`kata-worker` refuses the interpreter sentinel and links zero Code Mode crates),
+`kata-harness`'s own executable re-executed, holding
 descriptors 0 to 2 and an environment of an empty `TZ` alone, with a parent-death
 SIGKILL, an address-space limit, no core file, not dumpable, first in line for the
 OOM killer, and last a seccomp allow-list of the system calls it was measured to make,
@@ -1174,8 +1183,8 @@ A nanocode agent capsule's init is `kata-toolhost`, a static executable: a rootl
 runtime cannot exec a second process into a running container, so every tool process the
 model runs is the toolhost's child. The kind fixes the launch — the agent turn encodes no
 argv and the bundle execs `/.kata/kata-toolhost` — and the bundle binds the provider entry's `toolhost/` directory
-read-only at `/.kata`, which `toolhost_dir` admits only as exactly one regular file its
-owner may execute. `/.kata` is no `GuestPath` root, so no capsule mapping can name it;
+read-only at `/.kata`, which `toolhost_dir` admits only as the exact two regular files
+(`kata-harness` and `kata-toolhost`) their owner may execute. `/.kata` is no `GuestPath` root, so no capsule mapping can name it;
 the bundle renders `HOME=/tmp` and no credential. The toolhost states its protocol version
 and source digest in a `Hello` before anything else, a self-report that catches a
 mismatched build and not a dishonest one; `Hello::check` classifies a mismatch

@@ -131,10 +131,11 @@ Therefore `certify_firecracker`:
 
 - **Split-drive read-only EROFS layout (`FIRECRACKER_PROTOCOL_VERSION = 2`):**
   - **Drive 0 (`/dev/vda`, `rootfs`):** Tiny (~3 MiB) read-only runtime EROFS
-    containing ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost`,
-    `/etc/{passwd,group,hosts}`, and empty mountpoints (`/proc`, `/sys`, `/dev`,
-    `/dev/pts`, `/tmp`, `/work`, `/out`, `/bin`, `/usr/bin`, `/nix/store`).
-    Keyed strictly by `(guest_init_sha256, toolhost_sha256)` so every Nix
+    containing ONLY `/.kata/kata-vm-init`, optional `/.kata/kata-toolhost` and
+    `/.kata/kata-harness`, `/etc/{passwd,group,hosts}`, and empty mountpoints
+    (`/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`, `/work`, `/out`, `/bin`,
+    `/usr/bin`, `/nix/store`). Keyed strictly by `erofs-runtime-rootfs-v4` over
+    `(guest_init_sha256, toolhost_sha256, harness_sha256)` so every Nix
     environment shares one runtime rootfs.
   - **Drive 1 (`/dev/vdb`, `nixstore`):** Read-only LZ4HC-compressed EROFS
     image mounted by `kata-vm-init` at `/nix/store` (`MS_RDONLY | MS_NOATIME`),
@@ -159,12 +160,14 @@ Therefore `certify_firecracker`:
     `/bin/sh`, `/bin/busybox`, and `/usr/bin/env` (so `#!/usr/bin/env python3`
     / `node` / `bash` shebangs work out of the box), and exports default
     `SSL_CERT_FILE` / `NIX_SSL_CERT_FILE` when the closure carries a CA bundle.
-- **Untouched `kata-toolhost` inside agent microVMs:** Guest PID 1 is a small,
-  dedicated static musl binary (`bin/kata-vm-init`). For shell stages it executes
-  the stage directly; for agent turns it spawns the exact same static musl
-  `/.kata/kata-toolhost` with stdin/stdout pipes bridged byte-for-byte over
-  `virtio-vsock`, leaving `kata-toolhost` and `youki`'s `TOOLHOST_SOURCE_DIGEST`
-  completely untouched.
+- **Untouched `kata-toolhost` + in-capsule `kata-harness` inside agent microVMs:**
+  Guest PID 1 is a small, dedicated static musl binary (`bin/kata-vm-init`). For
+  shell stages it executes the stage directly; for agent turns it spawns the
+  exact same static musl `/.kata/kata-toolhost` with stdin/stdout pipes bridged
+  byte-for-byte over `virtio-vsock`, which in turn spawns `/.kata/kata-harness`
+  over a `CLOEXEC` socketpair (ADR 0003 Stage S4), leaving `kata-toolhost` and
+  `youki`'s `TOOLHOST_SOURCE_DIGEST` / `HARNESS_SOURCE_DIGEST` identical across
+  both isolation backends.
 - **Zero host-side ext4 parsing for `/work`:** The host never mounts or runs
   `e2fsprogs`/`debugfs` over guest-controlled filesystem images (avoiding both
   root mount requirements and C filesystem parser attack surface on untrusted
@@ -241,10 +244,12 @@ mode; `jailer` mode stays on cold boot fail-closed):
 - **Strict `WarmSnapshotKey` derivation:** A domain-separated BLAKE3 digest
   (`"kata.firecracker.warm-snapshot-key.v1\0"`) with length-prefixed labeled
   fields over ALL execution-relevant inputs:
-  - Firecracker `ExecutorTerm` digest
+  - Firecracker `ExecutorTerm` digest (including the ADR 0003 S4 `harness` term)
   - `EnvironmentId` and pinned `/dev/vdb` `env.erofs` SHA-256
   - Pinned `vmlinux` SHA-256 and canonical `boot_args` SHA-256
-  - Pinned `/dev/vda` runtime `rootfs.erofs` SHA-256 and `kata-vm-init` SHA-256
+  - Pinned `/dev/vda` runtime `rootfs.erofs` SHA-256 (`erofs-runtime-rootfs-v4`,
+    incorporating `kata-vm-init`, optional `kata-toolhost`, and optional `kata-harness`)
+    and `kata-vm-init` SHA-256
   - Pinned `firecracker` binary SHA-256
   - Guest `vcpu_count`, `mem_size_mib`, host `ARCH`, `cpu_template`, `kvm_api_version`
   - Guest shim paths (`sh_path`, `busybox_path`, `env_path`, `ssl_cert_file`)

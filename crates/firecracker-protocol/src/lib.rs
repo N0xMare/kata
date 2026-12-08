@@ -446,6 +446,10 @@ pub struct FirecrackerVmPlan {
     pub guest_init_path: String,
     /// Optional absolute path to the static musl `kata-toolhost` binary on the host.
     pub toolhost_path: Option<String>,
+    /// Optional absolute path to the static musl `kata-harness` binary on the host
+    /// (staged as `/.kata/kata-harness` alongside `/.kata/kata-toolhost`, ADR 0003 S4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_path: Option<String>,
     /// Host directory caching deterministic runtime rootfs and `<environment_id>.erofs` images.
     pub env_cache_dir: String,
     /// Attempt-local host `/work` directory (materialized before launch, updated on clean exit).
@@ -875,6 +879,7 @@ mod tests {
             path_prepend: Vec::new(),
             guest_init_path: "/tmp/init".into(),
             toolhost_path: None,
+            harness_path: None,
             env_cache_dir: "/tmp/cache".into(),
             work_dir: "/tmp/work".into(),
             out_dir: None,
@@ -906,6 +911,17 @@ mod tests {
         );
 
         // Local closure mode: discovers shims from closure paths when all plan shims are None.
+        let mut harness_plan = base_plan.clone();
+        harness_plan.harness_path = Some("/tmp/kata-harness".into());
+        let harness_json = serde_json::to_string(&harness_plan).expect("serialize harness plan");
+        assert!(harness_json.contains("\"harness_path\":\"/tmp/kata-harness\""));
+        let harness_back: FirecrackerVmPlan =
+            serde_json::from_str(&harness_json).expect("deserialize harness plan");
+        assert_eq!(
+            harness_back.harness_path.as_deref(),
+            Some("/tmp/kata-harness")
+        );
+
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

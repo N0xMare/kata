@@ -3047,18 +3047,16 @@ fn binary_source(root: &Path) -> std::io::Result<String> {
 /// (`kata_code_mode_host::interpreter_entry!`); one without it fails each cell,
 /// "could not start", once a nanocode turn runs there. Refused: a workspace test
 /// root whose [`binary_source`] code (lines not starting with `//`) calls
-/// `kata_agent_nanocode::install_code_mode_limits()` or builds
-/// `kata_worker::adapter_registry::production` (which calls it) and does not
-/// invoke `interpreter_entry!()`. Not seen, stated: a crate's own unit tests
-/// (`src/`), a module two or more test targets compile (`tests/common/`), and a
-/// binary that reaches the installer only through another crate's code (a worker
-/// a rig runs in-process builds the production registry in
-/// `kata_worker::capsule_route`).
+/// `kata_agent_nanocode::install_code_mode_limits()` and does not invoke
+/// `interpreter_entry!()` (after ADR 0003 S4, `kata-worker` and
+/// `adapter_registry::production` no longer link or install Code Mode —
+/// in-capsule `kata-harness` owns the Code Mode interpreter). Not seen, stated:
+/// a crate's own unit tests (`src/`), a module two or more test targets compile
+/// (`tests/common/`), and a binary that reaches the installer only through
+/// another crate's code.
 ///
-/// **Would red if:** such a binary lacked the entry (watched: the three worker
-/// and workflow roots that build the production registry, before they carried
-/// it; and a folded suite calling the installer from a module kept outside
-/// `tests/<stem>/`).
+/// **Would red if:** such a binary lacked the entry (or a folded suite calling
+/// `install_code_mode_limits()` from a module kept outside `tests/<stem>/`).
 #[test]
 fn every_test_binary_that_installs_kata_code_mode_invokes_the_interpreter_entry() {
     let roots = workspace_test_roots();
@@ -3067,7 +3065,7 @@ fn every_test_binary_that_installs_kata_code_mode_invokes_the_interpreter_entry(
         "the workspace's test roots: {}",
         roots.len()
     );
-    // This file quotes all three spellings as data.
+    // This file quotes the marker as data.
     let guard = this_guard_file();
     let missing: Vec<String> = roots
         .iter()
@@ -3080,8 +3078,7 @@ fn every_test_binary_that_installs_kata_code_mode_invokes_the_interpreter_entry(
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let installs = code.contains("install_code_mode_limits()")
-                || code.contains("adapter_registry::production");
+            let installs = code.contains("install_code_mode_limits()");
             installs && !code.contains("interpreter_entry!()")
         })
         .map(|root| root.display().to_string())
@@ -6757,6 +6754,82 @@ fn the_oci_live_smoke_builds_the_static_toolhost_its_live_cells_read() {
         assert!(
             built < selected,
             "`oci-live-smoke` builds the static toolhost (line {built}) only after the \
+             selection that runs `{reader}` (line {selected}). Body:\n{body}"
+        );
+    }
+}
+
+/// Companion to [`the_oci_live_smoke_builds_the_static_toolhost_its_live_cells_read`]:
+/// `oci-live-smoke` also builds the static musl `kata-harness` (`HARNESS_TARGET` in
+/// `crates/worker/tests/common/toolhost_capsule.rs`) BEFORE running the rig's live
+/// binaries (`toolhost_live`, `nanocode_capsule_live`), so the 2-file `toolhost/`
+/// directory (`kata-toolhost` + `kata-harness`, ADR 0003 S4) never reads a stale or
+/// missing in-capsule harness binary.
+#[test]
+fn the_oci_live_smoke_builds_the_static_harness_its_live_cells_read() {
+    const RIG: &str = "crates/worker/tests/common/toolhost_capsule.rs";
+    let rig_path = repo_root().join(RIG);
+    let rig = std::fs::read_to_string(&rig_path)
+        .unwrap_or_else(|error| panic!("{} reads: {error}", rig_path.display()));
+    let target = rig
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("pub const HARNESS_TARGET: &str = \"")?
+                .strip_suffix("\";")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{} no longer declares `pub const HARNESS_TARGET: &str = \"<triple>/<profile>/\
+                 kata-harness\";`, which this guard derives the build from",
+                rig_path.display()
+            )
+        });
+    let [triple, profile, program] = target.split('/').collect::<Vec<_>>()[..] else {
+        panic!("HARNESS_TARGET is not <triple>/<profile>/<program>: {target}");
+    };
+    assert_eq!(program, "kata-harness", "HARNESS_TARGET: {target}");
+    let profile_flag = match profile {
+        "debug" => "",
+        "release" => " --release",
+        other => panic!("HARNESS_TARGET names the profile {other:?}, not debug or release"),
+    };
+    let command = format!(
+        "CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc AR_x86_64_unknown_linux_musl=ar cargo build -p kata-harness --target {triple}{profile_flag} || exit $?"
+    );
+
+    let readers: Vec<String> = workspace_test_binaries()
+        .into_iter()
+        .filter(|(_, path)| module_files(path).contains(Path::new(RIG)))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        readers.contains(&"nanocode_capsule_live".to_owned()),
+        "no test binary includes {RIG} named nanocode_capsule_live: {readers:?}"
+    );
+
+    let justfile = justfile_text();
+    let body = body_with_calls(&justfile, "oci-live-smoke").expect("`oci-live-smoke` exists");
+    let built = line_index(&body, &command).unwrap_or_else(|| {
+        panic!(
+            "`oci-live-smoke` runs {readers:?}, which read {target} under the target directory, \
+             but has no line `{command}`: the cells would read a stale build or none. \
+             Body:\n{body}"
+        )
+    });
+    for reader in &readers {
+        let selected = body
+            .lines()
+            .position(|line| line.contains(&format!("binary({reader})")))
+            .unwrap_or_else(|| {
+                panic!(
+                    "`{reader}` includes {RIG}, and `oci-live-smoke` does not select \
+                     binary({reader}). Body:\n{body}"
+                )
+            });
+        assert!(
+            built < selected,
+            "`oci-live-smoke` builds the static harness (line {built}) only after the \
              selection that runs `{reader}` (line {selected}). Body:\n{body}"
         );
     }

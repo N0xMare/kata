@@ -28,10 +28,9 @@
 //!   refresh.
 //!
 //! `kata_login` is the one credential kata holds itself — created only by an
-//! explicit `kata login`, stored owner-only under the effective owner's home
-//! (`kata_agent_nanocode::credential`), refreshed by kata, and never shared
-//! with or read from another tool. Without it the turn refuses and names the
-//! login command.
+//! explicit `kata-worker login`, stored owner-only under the effective owner's
+//! home (`kata_login_store`), refreshed by kata, and never shared with or read
+//! from another tool. Without it the turn refuses and names the login command.
 //!
 //! Hygiene: kata's own login files are written only by `kata login` and by its
 //! refresh, never by this load; no key substring ever lands in a durable row, a
@@ -67,7 +66,7 @@ pub struct RemoteGatewayContext {
     /// Per-attempt slice grants delivered by `kata-control` ahead of `Dispatch`.
     pub slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     /// Automatic `SliceRefill` requester backed by the active `kata-control` WS.
-    pub refill_requester: Option<Arc<dyn kata_agent_nanocode::SliceRefillRequester>>,
+    pub refill_requester: Option<Arc<dyn kata_login_store::SliceRefillRequester>>,
     /// Optional Cloudflare Access Service Token headers when the gateway runs
     /// behind a Cloudflare Access Service Auth policy.
     pub cf_access: Option<kata_gateway_contract::CfAccessAuth>,
@@ -89,15 +88,15 @@ impl std::fmt::Debug for RemoteGatewayContext {
 pub struct AgentCredentialSource {
     /// Raw bytes, as the kernel hands them: a variable need not be UTF-8.
     env: BTreeMap<OsString, OsString>,
-    /// kata's OWN logins directory (`kata_agent_nanocode::credential::logins_dir`
+    /// kata's OWN logins directory (`kata_login_store::logins_dir`
     /// under the effective owner's home), which the BINARY names
     /// ([`Self::with_logins_dir`]): this crate never resolves a home itself.
     /// `None`, or a resolution that failed, refuses every `kata_login` source
     /// `credential_unavailable`.
     logins_dir: Option<crate::owner_home::KataLoginsDir>,
-    /// The token issuer a ChatGPT login refreshes against: nanocode's own in
-    /// production; a loopback mock only through the `test-support` seam.
-    login_issuer: kata_agent_nanocode::credential::Issuer,
+    /// The token issuer a ChatGPT login refreshes against: production issuer by
+    /// default; a loopback mock only through the `test-support` seam.
+    login_issuer: kata_login_store::Issuer,
     /// Optional credential-free Model Gateway binding populated by
     /// `kata-worker connect` after mutual Ed25519 handshake with `kata-control`.
     remote_gateway: Arc<OnceLock<RemoteGatewayContext>>,
@@ -150,7 +149,7 @@ impl AgentCredentialSource {
         Self {
             env,
             logins_dir: None,
-            login_issuer: kata_agent_nanocode::credential::Issuer::default(),
+            login_issuer: kata_login_store::Issuer::default(),
             remote_gateway: Arc::new(OnceLock::new()),
             strict_gateway_url,
             gateway_mode_latched: Arc::new(AtomicBool::new(false)),
@@ -293,18 +292,17 @@ impl AgentCredentialSource {
                 .is_some_and(|v| {
                     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
                 });
-        let auth =
-            kata_agent_nanocode::HarnessAuth::gateway(kata_agent_nanocode::GatewayAuthConfig {
-                base_url: grant_url,
-                slice_id: grant.slice_id,
-                attempt_id: grant.attempt_id,
-                node_incarnation: ctx.node_incarnation.load(Ordering::Acquire),
-                login_mode,
-                node_signing_key: ctx.node_signing_key.clone(),
-                refill_requester: ctx.refill_requester.clone(),
-                cf_access: ctx.cf_access.clone(),
-                use_websocket,
-            });
+        let auth = kata_login_store::WorkerAuth::gateway(kata_login_store::GatewayAuthConfig {
+            base_url: grant_url,
+            slice_id: grant.slice_id,
+            attempt_id: grant.attempt_id,
+            node_incarnation: ctx.node_incarnation.load(Ordering::Acquire),
+            login_mode,
+            node_signing_key: ctx.node_signing_key.clone(),
+            refill_requester: ctx.refill_requester.clone(),
+            cf_access: ctx.cf_access.clone(),
+            use_websocket,
+        });
         Ok(Some(ResolvedAgentCredential {
             turn_credential: Some(kata_types::agent::HarnessCredential::new(auth)),
             lifted: Vec::new(),
@@ -328,7 +326,7 @@ impl AgentCredentialSource {
         Self {
             env: raw_env,
             logins_dir: None,
-            login_issuer: kata_agent_nanocode::credential::Issuer::default(),
+            login_issuer: kata_login_store::Issuer::default(),
             remote_gateway: Arc::new(OnceLock::new()),
             strict_gateway_url,
             gateway_mode_latched: Arc::new(AtomicBool::new(false)),
@@ -339,7 +337,7 @@ impl AgentCredentialSource {
     /// rotation cells' seam; no production path names an issuer.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn with_login_issuer(mut self, issuer: kata_agent_nanocode::credential::Issuer) -> Self {
+    pub fn with_login_issuer(mut self, issuer: kata_login_store::Issuer) -> Self {
         self.login_issuer = issuer;
         self
     }
@@ -420,7 +418,7 @@ pub fn resolve_agent_credential(
     match &reference.source {
         CredentialSource::EnvVar { var } => {
             let value = env_api_key(var, reference.mode, source)?;
-            if !kata_agent_nanocode::HarnessAuth::is_sendable_api_key(value) {
+            if !kata_login_store::WorkerAuth::is_sendable_api_key(value) {
                 return Err(KataError::Validation(format!(
                     "credential_unavailable: `credential.source = \"env:{var}\"` holds a value \
                      the embedded harness cannot send: it sends the key as an HTTP header value, \
@@ -430,7 +428,7 @@ pub fn resolve_agent_credential(
             }
             Ok(ResolvedAgentCredential {
                 turn_credential: Some(kata_types::agent::HarnessCredential::new(
-                    kata_agent_nanocode::HarnessAuth::api_key(turn.adapter, value.to_owned()),
+                    kata_login_store::WorkerAuth::api_key(turn.adapter, value.to_owned()),
                 )),
                 lifted: vec![value.to_owned()],
             })
@@ -542,7 +540,7 @@ fn resolve_kata_login(
             )));
         }
     };
-    let loaded = kata_agent_nanocode::credential::load_for_provider(
+    let loaded = kata_login_store::load_for_provider(
         logins_dir,
         adapter,
         mode,
@@ -767,17 +765,17 @@ mod tests {
                 panic!("{}: the in-process carrier", adapter.as_label());
             };
             let auth = harness
-                .downcast_ref::<kata_agent_nanocode::HarnessAuth>()
-                .expect("the carrier holds the adapter's HarnessAuth");
+                .downcast_ref::<kata_login_store::WorkerAuth>()
+                .expect("the carrier holds the adapter's WorkerAuth");
             match (adapter, auth) {
-                (AdapterKind::NanocodeOpenai, kata_agent_nanocode::HarnessAuth::OpenAi(_)) => {}
-                (
+                (AdapterKind::NanocodeOpenai, kata_login_store::WorkerAuth::OpenAiApiKey(key))
+                | (
                     AdapterKind::NanocodeAnthropic,
-                    kata_agent_nanocode::HarnessAuth::AnthropicApiKey(key),
+                    kata_login_store::WorkerAuth::AnthropicApiKey(key),
                 )
                 | (
                     AdapterKind::NanocodeAntigravity,
-                    kata_agent_nanocode::HarnessAuth::GoogleApiKey(key),
+                    kata_login_store::WorkerAuth::GoogleApiKey(key),
                 ) => assert_eq!(key, KEY),
                 (adapter, auth) => {
                     panic!("{}: the other provider's arm: {auth:?}", adapter.as_label())
@@ -914,18 +912,17 @@ mod tests {
         let Some(harness) = resolved.turn_credential.as_ref() else {
             panic!("the in-process carrier");
         };
-        let Some(kata_agent_nanocode::HarnessAuth::OpenAi(auth)) =
-            harness.downcast_ref::<kata_agent_nanocode::HarnessAuth>()
-        else {
-            panic!("the OpenAI arm");
-        };
+        let auth = harness
+            .downcast_ref::<kata_login_store::WorkerAuth>()
+            .expect("the WorkerAuth carrier");
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(auth.snapshot())
-            .expect("a snapshot")
-            .bearer()
+            .block_on(auth.resolve_http_auth())
+            .expect("resolved OpenAI HTTP auth")
+            .bearer_token()
+            .expect("OpenAI bearer token")
             .to_owned()
     }
 
@@ -946,12 +943,12 @@ mod tests {
         let home_dir = tempfile::tempdir().unwrap();
         let home = home_dir.path().to_path_buf();
         write_kata_login(
-            &kata_agent_nanocode::credential::logins_dir(&home),
+            &kata_login_store::logins_dir(&home),
             "openai-api-key",
             "sk-home-decoy\n",
         );
         let owner = tempfile::tempdir().unwrap();
-        let logins = kata_agent_nanocode::credential::logins_dir(owner.path());
+        let logins = kata_login_store::logins_dir(owner.path());
         write_kata_login(&logins, "openai-api-key", "sk-owner\n");
         let env = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-env-decoy".to_owned())]);
         let api_key = turn(
@@ -1430,10 +1427,10 @@ mod tests {
             .turn_credential
             .as_ref()
             .expect("harness credential");
-        let Some(kata_agent_nanocode::HarnessAuth::Gateway(gw_cfg)) =
-            harness.downcast_ref::<kata_agent_nanocode::HarnessAuth>()
+        let Some(kata_login_store::WorkerAuth::Gateway(gw_cfg)) =
+            harness.downcast_ref::<kata_login_store::WorkerAuth>()
         else {
-            panic!("expected HarnessAuth::Gateway");
+            panic!("expected WorkerAuth::Gateway");
         };
         let req_body = br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[]}"#;
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);

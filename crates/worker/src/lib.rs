@@ -70,6 +70,12 @@ pub mod firecracker_snapshot;
 /// materialized read-only, the writable scratch git dir configured off it, and
 /// the `/work/.git` gitfile — plus the bounded `scratch_commits` evidence read.
 pub mod git_view;
+/// In-capsule `kata-harness` adapter and session over Toolhost v3 + Harness v1
+/// (ADR 0003 Stage S4).
+pub mod harness_adapter;
+/// Pure-Rust host-side Model Relay serving in-capsule `kata-harness` HTTP and
+/// WebSocket requests with ADR 0003 §5 header stripping and host watermarks.
+pub mod harness_relay;
 pub mod health;
 /// The one production `kata_agent::adapter::InteractiveProcess`: an agent
 /// capsule's init (`kata-toolhost`) running in a rootless OCI container kata

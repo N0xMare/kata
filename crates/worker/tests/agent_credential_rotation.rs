@@ -44,19 +44,12 @@ fn openai_bearer(resolved: &ResolvedAgentCredential) -> String {
     let Some(harness) = resolved.turn_credential.as_ref() else {
         panic!("the in-process carrier");
     };
-    let Some(kata_agent_nanocode::HarnessAuth::OpenAi(auth)) =
-        harness.downcast_ref::<kata_agent_nanocode::HarnessAuth>()
+    let Some(kata_login_store::WorkerAuth::ChatGptOAuth { access_token, .. }) =
+        harness.downcast_ref::<kata_login_store::WorkerAuth>()
     else {
-        panic!("the OpenAI arm");
+        panic!("the ChatGptOAuth arm");
     };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(auth.snapshot())
-        .expect("a snapshot")
-        .bearer()
-        .to_owned()
+    access_token.clone()
 }
 
 /// **Two refreshes of one login file rotate it once.** Two credential
@@ -77,9 +70,9 @@ fn two_refreshes_of_one_file_rotate_once() {
     let issuer =
         mock_issuer::MockIssuer::start("acct-owner", "rt-0", std::time::Duration::from_millis(400));
     let owner = tempfile::tempdir().unwrap();
-    let logins = kata_agent_nanocode::credential::logins_dir(owner.path());
-    let local = kata_agent_nanocode::credential::Issuer::local_for_test(&issuer.url);
-    kata_agent_nanocode::credential::store_chatgpt_seed_for_test(
+    let logins = kata_login_store::logins_dir(owner.path());
+    let local = kata_login_store::Issuer::local_for_test(&issuer.url);
+    kata_login_store::store_chatgpt_seed_for_test(
         &logins,
         &mock_issuer::access_token("acct-owner", mock_issuer::now_secs() - 60, 0),
         "rt-0",

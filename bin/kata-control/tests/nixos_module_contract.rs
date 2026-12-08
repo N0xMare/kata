@@ -132,6 +132,7 @@ fn kata_node_nixos_module_uses_delegated_system_slice_sd_notify_and_provider_pro
         "KATA_FIRECRACKER_PROVIDER_BIN=",
         "KATA_FIRECRACKER_INIT_BIN=",
         "KATA_FIRECRACKER_TOOLHOST_BIN=",
+        "KATA_FIRECRACKER_HARNESS_BIN=",
         "KATA_FIRECRACKER_JAILER_BIN=",
         "KATA_FIRECRACKER_JAILER_UID=",
         "KATA_FIRECRACKER_JAILER_GID=",

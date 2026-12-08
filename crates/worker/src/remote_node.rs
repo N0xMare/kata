@@ -434,16 +434,16 @@ impl ResumableSliceRefiller {
 }
 
 #[async_trait::async_trait]
-impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
+impl kata_login_store::SliceRefillRequester for ResumableSliceRefiller {
     async fn request_refill(
         &self,
         slice_id: &str,
         attempt_id: &str,
-    ) -> kata_agent_nanocode::GatewayRefillOutcome {
+    ) -> kata_login_store::GatewayRefillOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if !self.alive.load(Ordering::Acquire) {
-                return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                return kata_login_store::GatewayRefillOutcome::Fenced {
                     reason: "remote node session terminated".to_owned(),
                 };
             }
@@ -455,7 +455,7 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
                 )
                 .await
                 else {
-                    return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                    return kata_login_store::GatewayRefillOutcome::Fenced {
                         reason: "timed out awaiting SliceRefillResult from kata-control".to_owned(),
                     };
                 };
@@ -464,7 +464,7 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
                         granted_tokens,
                         granted_cost_micros,
                     }) => {
-                        return kata_agent_nanocode::GatewayRefillOutcome::Refilled {
+                        return kata_login_store::GatewayRefillOutcome::Refilled {
                             added_tokens: granted_tokens.unwrap_or(0),
                             added_cost_micros: granted_cost_micros.unwrap_or(0),
                         };
@@ -472,19 +472,19 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
                     Ok(kata_node_session::SliceRefillOutcome::Denied { code, reason }) => {
                         return match code.as_str() {
                             "bound_exhausted" => {
-                                kata_agent_nanocode::GatewayRefillOutcome::Exhausted { reason }
+                                kata_login_store::GatewayRefillOutcome::Exhausted { reason }
                             }
                             "scope_frozen" => {
-                                kata_agent_nanocode::GatewayRefillOutcome::Frozen { reason }
+                                kata_login_store::GatewayRefillOutcome::Frozen { reason }
                             }
-                            _ => kata_agent_nanocode::GatewayRefillOutcome::Fenced { reason },
+                            _ => kata_login_store::GatewayRefillOutcome::Fenced { reason },
                         };
                     }
                     Err(err) => {
                         if !self.alive.load(Ordering::Acquire)
                             || tokio::time::Instant::now() >= deadline
                         {
-                            return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                            return kata_login_store::GatewayRefillOutcome::Fenced {
                                 reason: format!("slice refill transport failed: {err}"),
                             };
                         }
@@ -499,7 +499,7 @@ impl kata_agent_nanocode::SliceRefillRequester for ResumableSliceRefiller {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return kata_agent_nanocode::GatewayRefillOutcome::Fenced {
+                return kata_login_store::GatewayRefillOutcome::Fenced {
                     reason: "timed out waiting for resumed kata-control session during SliceRefill"
                         .to_owned(),
                 };
@@ -1085,7 +1085,9 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         kata_types::sandbox::IsolationClass::MicroVm => {
             let binaries = match cfg.firecracker_binaries {
                 Some(b) => b,
-                None => crate::firecracker_driver::FirecrackerBinaries::resolve(None, None, None)?,
+                None => {
+                    crate::firecracker_driver::FirecrackerBinaries::resolve(None, None, None, None)?
+                }
             };
             let fc_opts = crate::capsule_route::FirecrackerRouteOptions {
                 env_erofs: cfg.firecracker_env_erofs,
@@ -1162,7 +1164,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         node_incarnation: Arc::clone(&gateway_incarnation),
         slices: Arc::clone(&gateway_slices),
         refill_requester: Some(
-            Arc::clone(&slice_refiller) as Arc<dyn kata_agent_nanocode::SliceRefillRequester>
+            Arc::clone(&slice_refiller) as Arc<dyn kata_login_store::SliceRefillRequester>
         ),
         cf_access: cfg.gateway_cf_access.clone(),
     });

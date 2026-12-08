@@ -2,9 +2,8 @@
 
 - Status: Accepted (in progress) — refined by ADR 0005 (two-topology protocol seams,
   SHA-256 content plane, NixOS modules, Cloudflare Gateway) and ADR 0006 (microVM
-  execution nodes). Stages M0, V0, E1, A1–A4, S1–S3, C1 and X1 have landed; R has
-  partially landed with named residuals; S4 (`kata-harness` inside the capsule) remains
-  open ("Stages").
+  execution nodes). Stages M0, V0, E1, A1–A4, S1–S4, C1 and X1 have landed; R has
+  partially landed with named residuals ("Stages").
 - Date: 2026-11-03 (status audited at `5ad37eab3`)
 - Scope: the processes kata runs, what each holds and refuses, the links between them,
   how they are built and installed, and where kata records the intent of an effect it
@@ -161,11 +160,11 @@ command; decoding model-influenced bytes with C or without a cap).
 **The rule:** no kata process holds the authority together with any credential or with
 model-driven execution, and no process that holds a credential runs model-driven
 execution. Closed-set, size-capped, pure-Rust decoding is data handling, stated and not
-refused. Two transitional cases are named, each with the stage that ends it. *The node*
-loads kata's login beside the embedded loop until S3, runs that loop until S4, and runs at
-kata-control's uid until C1, so until then it can open what that uid owns. *kata-control*
-holds the jj repository and its uid's forge credentials until X1, and compiles submitted
-Starlark and renders templates in its own process until A3.
+refused. Both original transitional cases have ended as their stages landed: *the node*
+delegates credentials to the gateway (S3), runs the agent loop and Code Mode inside the
+capsule's `kata-harness` (S4), and runs under its own `kata-node` uid (C1); *kata-control*
+delegates jj/forge credentials to `kata-effects` (X1) and Starlark/template evaluation to
+`kata-eval-child` (A3).
 
 **Why separate processes on one server.** Each service is its own process, unit and uid,
 which buys five things one process cannot. *Crash domain:* a panic, abort or OOM kill ends
@@ -541,12 +540,23 @@ for names some agent declares, from the environment file its installation copied
 `kata-toolhost` stays the capsule's first process, static musl and pure Rust. For an
 embedded-harness capsule it spawns `/.kata/kata-harness` over a `CLOEXEC` socketpair, with
 an empty environment and non-dumpable; tool processes are its children, never hold its
-descriptor, and cannot trace it. The harness holds no credential; a tool process can kill
-it, ending only its own turn (stated). Protocol 3 adds an opaque `Harness(bytes)` relay.
-Code Mode is the harness's own child (CM1 moved whole, CM2 under the capsule's deny-list);
-one harness process is one turn, so no second vendored nanocode crate is needed. It counts
-against `memory.max` and `pids.max`; static musl, built only by Nix, its C set exact
-(`rquickjs-sys`, `ring`, `zstd-sys`); the term's `agent_harness` becomes `harness`.
+descriptor, and cannot trace it. The harness holds no credential and receives no upstream
+URL; a tool process can kill it, ending only its own turn (stated). Toolhost protocol 3
+adds `StartHarness` / `HarnessStarted` / `HarnessSpawnFailed` / `Harness(bytes)` /
+`HarnessExited`, carrying `kata-harness-protocol` v1 frames between `kata-harness` and the
+worker's pure-Rust `HarnessModelRelay` (which strips every capsule auth/gateway/hop header,
+derives canonical upstream URLs from the host assignment, marks the host-side
+`IssuanceWatermark` before byte 1, and signs gateway requests or injects local credentials
+on the host). Code Mode is `kata-harness`'s own confined child (`CM1` moved whole into
+`bin/kata-harness`, `CM2` under the capsule's deny-list), while `kata-worker` links zero
+`kata-agent-nanocode`, `kata-code-mode-host`, `nanocode-code-mode-engine`, or `djs` crates
+(guarded by `bin/kata-worker/tests/dependency_closure_guard.rs`); one harness process is
+one turn, so no second vendored nanocode crate is needed. It counts against `memory.max`
+and `pids.max`; static musl (`x86_64-unknown-linux-musl`), its C set exact (`blake3`,
+`ring` — pure-Rust `djs` and `zlib-rs` replace QuickJS and C compression); provider
+`toolhost/` directories admit the exact 2-file set `["kata-harness", "kata-toolhost"]`,
+Firecracker stages optional `/.kata/kata-harness` in `erofs-runtime-rootfs-v4`, and the
+executor term's `agent_harness` becomes `harness`.
 
 ### 7. Content and VCS
 
@@ -599,9 +609,9 @@ nodes. Identity directories carry keys, admission and kata's login across it.
 ### 10. Deployment
 
 **Build.** The Nix flake builds every binary and the static capsule members (shipping the five split-plane binaries `kata`, `kata-control`, `kata-gateway`,
-`kata-effects`, `kata-worker`, static-musl `kata-toolhost` and `kata-vm-init`, plus
-`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`;
-`kata-harness` remains open for S4), as per-role
+`kata-effects`, `kata-worker`, static-musl `kata-toolhost`, `kata-vm-init`, and
+`kata-harness`, plus
+`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`), as per-role
 packages: the CLI; the server (`kata-control`, `kata-gateway`, `kata-effects`); the node
 (`kata-node`, the provider and capsule members). No Terraform: the machines exist, and
 installing kata on them is configuration, not provisioning.
@@ -667,8 +677,8 @@ never excluded: the main has no wait queue to park an assignment in.
 
 ## Consequences
 
-Once S4, A3 and X1 have landed, no defect that model output reaches sits in a process
-holding the authority or any credential; until then, §1's two transitional cases hold.
+With S4, A3 and X1 landed, no defect that model output reaches sits in a process
+holding the authority or any credential.
 
 **What improves.** Issuance is durable per request before the first byte. Effect
 ambiguity shrinks to the requests that delivered output, spend ambiguity to the requests
@@ -809,7 +819,7 @@ not judge. Current stage status (at `v0.0.2`, including ADR 0005's protocol refi
 | X1 | **Landed** | `kata-effects-contract` (X1a), `kata-effects-rpc` (Ed25519-authenticated Unix/TCP RPC, protocol v2 multi-repo, per-RPC socket timeout), standalone `bin/kata-effects` daemon and `nix/modules/kata-effects.nix` (`User=kata-effects`, optional idle exit); `kata-control` links zero `kata-vcs`/`jj-lib`/`gix`/`gix-pack`. (`kata-eval-child` runs from `kata-control`, not `kata-effects`, and the unit is service-managed rather than `kata-effects.socket`.) |
 | A1–A4 | **Landed** | `kata-program` (A1); `DeploymentFacts`, `GET /api/v1/deployment/facts`, `kata check --against` (A2); `SourceBundle`-only server admission + seccomp-confined `kata-eval-child` for both Starlark compilation and runtime prompt/validate-feedback template rendering with `TEMPLATE_DEFAULT_FUEL` and legacy server-side `WorkflowLibrary::default_roots()` / `workflow_ref` / `workflow_starlark` removed (A3); thin client-only `bin/kata` guarded by `cargo tree` (A4). |
 | R | **Mostly landed** | **Landed:** NixOS flake modules (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}` with optional Firecracker `jailer` hardening), non-NixOS Linux installer (`deploy/install-linux.sh`), single-command Ed25519 `kata-control node join-token` / `kata-worker join <token>` onboarding, zero-shared-FS remote node execution, offline `kata-control backup`/`restore` with generation bump + gateway revocation mirror adoption (`--no-gateway-mirror`) + post-restore dispatch hold `W`, §10 continuous 5-minute snapshot spool (`kata-control serve --backup-spool-dir`, advisory `.spool.lock`, draining shutdown) + off-host R2 SigV4 shipping/restore (`kata-control backup ship-r2`, `kata-control restore --from-r2`), typed two-machine `NightlyCell` contract in `bin/kata-eval/tests/gate_exclusion.rs` (`MULTI_HOST_NIGHTLY_CELLS`) + reproducible 3-host qualification harness (`scripts/qualify-multihost.sh`), and live split-plane OCI + fault-injection + 3-host/R2/Cloudflare-GatewayDO/live-model proofs. **Open:** self-installing `kata-control install` and `system-manager` module. |
-| S4 | **Open** | Deferred post-v1 (ADR 0005 Layer 6B): in-capsule `kata-harness` and toolhost protocol 3 (`kata-toolhost` remains at protocol 2; `kata-agent-nanocode` + Code Mode run in `kata-worker`). |
+| S4 | **Landed** | In-capsule static-musl `bin/kata-harness` (running `kata-agent-nanocode` + `kata-code-mode-host` CM1/CM2 confined interpreter children inside the capsule with zero credentials and zero upstream URLs), `kata-toolhost` protocol 3 (`StartHarness` / `HarnessStarted` / `HarnessSpawnFailed` / `Harness` / `HarnessExited` over a `CLOEXEC` non-dumpable socketpair), `kata-harness-protocol` v1, pure-Rust `kata-login-store` + host-side `HarnessModelRelay` (fail-closed header stripping, canonical host upstream resolution, Gateway Ed25519 HTTP/WS signing + 429/low-water refill, local OAuth 401 refresh + secret scrubbing, host-side `IssuanceWatermark` override, immediate cancel gate) and `CapsuleHarnessAdapter` in `kata-worker`, zero-nanocode `kata-worker` enforced by `bin/kata-worker/tests/dependency_closure_guard.rs`, executor term `harness`, 2-file OCI `toolhost/` (`["kata-harness", "kata-toolhost"]`), and Firecracker `erofs-runtime-rootfs-v4` staging optional `/.kata/kata-harness`. |
 
 ## Future ADR: intermittent nodes
 

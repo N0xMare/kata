@@ -58,6 +58,8 @@ const BUSYBOX_NAR_SIZE: u64 = 1_495_056;
 
 /// Where the toolhost's static build lands, relative to the target directory.
 pub const TOOLHOST_TARGET: &str = "x86_64-unknown-linux-musl/debug/kata-toolhost";
+/// Where the in-capsule harness's static build lands, relative to the target directory (ADR 0003 S4).
+pub const HARNESS_TARGET: &str = "x86_64-unknown-linux-musl/debug/kata-harness";
 
 fn hash(byte: u8) -> ContentHash {
     ContentHash::new([byte; 32])
@@ -273,6 +275,38 @@ pub fn toolhost_bin() -> PathBuf {
         })
 }
 
+/// The static `kata-harness` this build produced (ADR 0003 S4). A stale one is caught
+/// by its own `HarnessHello` (the source digest), which `CapsuleHarnessAdapter` checks
+/// before any model request.
+pub fn harness_bin() -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join(HARNESS_TARGET))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the static `kata-harness` is not under the target directory ({HARNESS_TARGET}), \
+                 and it IS required for every agent capsule's `/.kata` bind. Run \
+                 `CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc cargo build -p kata-harness \
+                 --target x86_64-unknown-linux-musl` in the same command."
+            )
+        })
+}
+
+/// A stand-in executable for `toolhost/kata-harness`, written under `dir`: satisfies
+/// `ResolvedProvider::toolhost_dir()`'s 2-file check for `toolhost_live` tests that
+/// exercise `kata-toolhost` directly without spawning the real harness.
+pub fn stand_in_harness(dir: &Path) -> PathBuf {
+    let stand_in = dir.join("kata-harness");
+    std::fs::write(&stand_in, format!("#!{BUSYBOX}/bin/sh\nexit 0\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stand_in
+}
+
 /// The freshly built `kata-oci-hook` next to the test binary.
 fn hook_bin() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary has a path");
@@ -291,9 +325,9 @@ fn hook_bin() -> PathBuf {
     );
 }
 
-/// Provision the provider with `kata-oci-hook` and `toolhost` copied to
-/// `toolhost/kata-toolhost` beside it, into a by-hash store this rig owns.
-fn install_provider(root: &Path, toolhost: &Path) -> OciProviderInstallation {
+/// Provision the provider with `kata-oci-hook`, `toolhost/kata-toolhost`, and
+/// `toolhost/kata-harness` beside it, into a by-hash store this rig owns.
+fn install_provider(root: &Path, toolhost: &Path, harness: &Path) -> OciProviderInstallation {
     let source = root.join("provider-src");
     std::fs::create_dir_all(source.join("toolhost")).expect("the provider source directory");
     std::fs::copy(
@@ -304,6 +338,7 @@ fn install_provider(root: &Path, toolhost: &Path) -> OciProviderInstallation {
     std::fs::copy(hook_bin(), source.join("kata-oci-hook")).expect("the hook bytes copy");
     std::fs::copy(toolhost, source.join("toolhost/kata-toolhost"))
         .expect("the toolhost bytes copy");
+    std::fs::copy(harness, source.join("toolhost/kata-harness")).expect("the harness bytes copy");
     let store_root = root.join("provider-store");
     let provisioned = kata_worker::ProviderStore::new(&store_root)
         .provision(OCI_PROVIDER_NAME, &source)
@@ -441,20 +476,27 @@ pub struct Rig {
 }
 
 impl Rig {
-    /// A `nanocode_openai` capsule over this build's static toolhost.
+    /// A `nanocode_openai` capsule over this build's static toolhost and harness.
     pub fn new() -> Self {
-        Self::with_toolhost(&toolhost_bin())
+        Self::of_kind_with_harness(AdapterKind::NanocodeOpenai, &toolhost_bin(), &harness_bin())
     }
 
-    /// A `nanocode_openai` capsule over `toolhost`'s bytes as the entry's
-    /// `toolhost/kata-toolhost`.
+    /// A `nanocode_openai` capsule over `toolhost`'s bytes as `toolhost/kata-toolhost`
+    /// paired with a stand-in `toolhost/kata-harness` (for stand-in init refusal tests).
     pub fn with_toolhost(toolhost: &Path) -> Self {
-        Self::of_kind(AdapterKind::NanocodeOpenai, toolhost)
+        let scratch = tempfile::tempdir().expect("stand-in harness tempdir");
+        let harness = stand_in_harness(scratch.path());
+        Self::of_kind_with_harness(AdapterKind::NanocodeOpenai, toolhost, &harness)
     }
 
-    /// A capsule of the nanocode `kind` over `toolhost`'s bytes as the entry's
-    /// `toolhost/kata-toolhost`.
+    /// A capsule of the nanocode `kind` over `toolhost`'s bytes as `toolhost/kata-toolhost`
+    /// and this build's static `kata-harness` as `toolhost/kata-harness`.
     pub fn of_kind(kind: AdapterKind, toolhost: &Path) -> Self {
+        Self::of_kind_with_harness(kind, toolhost, &harness_bin())
+    }
+
+    /// A capsule of the nanocode `kind` over explicit `toolhost` and `harness` bytes.
+    pub fn of_kind_with_harness(kind: AdapterKind, toolhost: &Path, harness: &Path) -> Self {
         assert!(
             Path::new(BUSYBOX).join("bin/busybox").is_file(),
             "the closure's only store object is not realised at {BUSYBOX}. Realise it with \
@@ -472,7 +514,7 @@ impl Rig {
         let driver = OciStageDriver::new(
             OciRoute::new(certification),
             root.path().join("worker-state"),
-            install_provider(root.path(), toolhost),
+            install_provider(root.path(), toolhost, harness),
         );
         Self {
             driver,

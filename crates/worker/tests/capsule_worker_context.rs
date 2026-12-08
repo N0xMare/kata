@@ -47,10 +47,6 @@ use kata_worker::plane_index::{
 };
 use kata_worker::result_publication::{BlobSink, CasBlobSink};
 
-// The production registry installs kata's Code Mode limits, which run each
-// cell of a nanocode turn in an interpreter process: this binary, re-executed.
-kata_code_mode_host::interpreter_entry!();
-
 // ---------------------------------------------------------------------------
 // Rig
 // ---------------------------------------------------------------------------

@@ -142,7 +142,7 @@ pub fn effective_owner_home() -> Result<PathBuf, OwnerHomeError> {
 }
 
 /// kata's own logins directory under the effective owner's home
-/// (`kata_agent_nanocode::credential::logins_dir`).
+/// (`kata_login_store::logins_dir`).
 ///
 /// # Errors
 /// [`effective_owner_home`]'s.
@@ -151,9 +151,7 @@ pub fn kata_logins_dir() -> Result<PathBuf, OwnerHomeError> {
     if let Some(dir) = test_logins_dir() {
         return Ok(dir);
     }
-    Ok(kata_agent_nanocode::credential::logins_dir(
-        &effective_owner_home()?,
-    ))
+    Ok(kata_login_store::logins_dir(&effective_owner_home()?))
 }
 
 /// TEST SUPPORT — a `test-support` build (never a shipped one: only
