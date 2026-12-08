@@ -1951,3 +1951,172 @@ test("ChatGPT Codex SSE observer extracts input_tokens_details.cache_write_token
     cost_micros: 2560,
   });
 });
+
+test("Cloudflare Worker settles completed SSE mark when downstream cancels after terminal event, and keeps mid-stream/missing-usage disconnects fail-closed", async () => {
+  const { adapter } = makeNodeSqliteAdapter();
+  const nowMs = 1_700_000_000_000;
+  const engine = new GatewayDOEngine(adapter, null, 90_000, nowMs);
+  const node = await generateEd25519NodeKeypair();
+
+  engine.upsertOAuthCredential(
+    {
+      provider: "chatgpt",
+      access_token: "chatgpt-live-tok",
+      refresh_token: "chatgpt-rt",
+      expires_at_unix_ms: nowMs + 3_600_000,
+      account_id: "acct-codex-1",
+      scopes: [],
+      fedramp: false,
+    },
+    nowMs,
+  );
+
+  const grantSlice = (sliceId: string, grantCostMicros: number | null) => {
+    engine.grantSlice(
+      {
+        slice_id: sliceId,
+        attempt_id: `att-${sliceId}`,
+        lease_epoch: 1,
+        node_id: "node-cf-cancel",
+        node_public_key_hex: node.publicKeyHex,
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: "open_ai_responses",
+        login_mode: "chat_gpt_oauth",
+        allowed_models: ["gpt-6-luna"],
+        deadline_unix_ms: nowMs + 60_000,
+        scopes: [],
+        grant_tokens: 10_000,
+        grant_cost_micros: grantCostMicros,
+      },
+      nowMs,
+    );
+  };
+
+  let nextChunk = "";
+  let upstreamCanceled = false;
+  const mockFetch: FetchLike = async () => {
+    upstreamCanceled = false;
+    let sent = false;
+    // Upstream delivers the first SSE chunk and holds the connection open (no EOF)
+    // until canceled, mirroring clients that close right after `response.completed`.
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode(nextChunk));
+          return;
+        }
+        return new Promise<void>(() => {
+          // Intentionally unresolved until downstream cancels.
+        });
+      },
+      cancel() {
+        upstreamCanceled = true;
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const runDisconnectCase = async (
+    sliceId: string,
+    sseChunk: string,
+    grantCostMicros: number | null = null,
+  ) => {
+    grantSlice(sliceId, grantCostMicros);
+    nextChunk = sseChunk;
+    const pending: Promise<unknown>[] = [];
+    const execCtx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) };
+    const handler = createGatewayFetchHandler(
+      engine,
+      {
+        KATA_GATEWAY_CONTROL_TOKEN: "ctrl-tok",
+        CHATGPT_BACKEND_BASE_URL: "https://mock-chatgpt.test/backend-api/codex",
+      },
+      mockFetch,
+      () => nowMs,
+      execCtx,
+    );
+    const resp = await handler(
+      await signProxyRequest({
+        url: "https://gw.example.test",
+        path: "/v1/responses",
+        sliceId,
+        attemptId: `att-${sliceId}`,
+        nodeIncarnation: 1,
+        loginMode: "chat_gpt_oauth",
+        nowMs,
+        nodePublicKeyHex: node.publicKeyHex,
+        nodePrivateKey: node.privateKey,
+        body: { model: "gpt-6-luna", stream: true, input: "hi" },
+      }),
+    );
+    assert.equal(resp.status, 200);
+    assert.ok(resp.body);
+    const reader = resp.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    // Downstream closes immediately upon reading the first chunk, before upstream EOF.
+    await reader.cancel();
+    await Promise.all(pending);
+    assert.equal(upstreamCanceled, true);
+    const marks = engine.listMarks(sliceId);
+    assert.equal(marks.length, 1);
+    return marks[0].terminal;
+  };
+
+  // 1. Clean terminal event + usage before disconnect -> Completed (not downstream_disconnected).
+  const completedTerm = await runDisconnectCase(
+    "sl-cf-cancel-done",
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n' +
+      'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_done","status":"completed","usage":{"input_tokens":41,"output_tokens":13}}}\n\n',
+  );
+  assert.deepEqual(completedTerm, {
+    kind: "completed",
+    usage: {
+      input_tokens: 41,
+      output_tokens: 13,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      cost_micros: null,
+    },
+    delivered: true,
+  });
+
+  // 2. Mid-stream disconnect before terminal event -> Unknown{downstream_disconnected, delivered: true}.
+  const midTerm = await runDisconnectCase(
+    "sl-cf-cancel-mid",
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+  );
+  assert.deepEqual(midTerm, {
+    kind: "unknown",
+    reason: "downstream_disconnected",
+    delivered: true,
+  });
+
+  // 3. Terminal event with zero usage before disconnect -> fail-closed upstream_usage_missing.
+  const zeroUsageTerm = await runDisconnectCase(
+    "sl-cf-cancel-zero-usage",
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_zero","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}\n\n',
+  );
+  assert.deepEqual(zeroUsageTerm, {
+    kind: "unknown",
+    reason: "upstream_usage_missing",
+    delivered: true,
+  });
+
+  // 4. Terminal event on cost-bounded slice without pricing rate -> fail-closed upstream_cost_missing.
+  const missingCostTerm = await runDisconnectCase(
+    "sl-cf-cancel-missing-cost",
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_cost","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}\n\n',
+    10_000,
+  );
+  assert.deepEqual(missingCostTerm, {
+    kind: "unknown",
+    reason: "upstream_cost_missing",
+    delivered: true,
+  });
+});

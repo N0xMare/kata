@@ -1018,9 +1018,15 @@ mod linux_vm_init {
     /// Drop every Linux capability (bounding, securebits, ambient, effective,
     /// permitted, inheritable) and arm `PR_SET_NO_NEW_PRIVS` in the forked stage
     /// child before `execve` while keeping PID 1's own capabilities intact for
-    /// teardown/reboot. Uses only raw async-signal-safe `prctl`/`capset` syscalls.
-    #[allow(unsafe_code)]
+    /// teardown/reboot.
     fn install_stage_cap_drop(cmd: &mut Command) {
+        // SAFETY: `pre_exec` runs in the forked child before `execve`, where
+        // only async-signal-safe operations are permitted (the optional egress
+        // relay thread may be live in PID 1). This closure captures nothing,
+        // performs zero heap allocations and acquires zero locks, invoking only
+        // direct inline `rustix` Linux syscalls (`prctl`/`capset`) and
+        // returning unboxed `io::Error::from_raw_os_error` on failure.
+        #[allow(unsafe_code)]
         unsafe {
             cmd.pre_exec(|| {
                 for bit in 0..64_u32 {

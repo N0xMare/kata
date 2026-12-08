@@ -946,6 +946,7 @@ export function createGatewayFetchHandler(
         const observer = new SseStreamObserver(protocol, admitted.model_rate);
         const reader = upstreamResp.body?.getReader() ?? null;
         let settled = false;
+        let canceled = false;
         let resolveSettle!: () => void;
         const settlePromise = new Promise<void>((resolve) => {
           resolveSettle = resolve;
@@ -962,8 +963,35 @@ export function createGatewayFetchHandler(
           }
         };
 
+        const settleCompleted = (): MarkTerminal => {
+          const usage = observer.usage();
+          const totalTokens = usage.input_tokens + usage.output_tokens;
+          if (totalTokens === 0) {
+            return {
+              kind: "unknown",
+              reason: "upstream_usage_missing",
+              delivered: true,
+            };
+          }
+          if (admitted.is_cost_bounded && usage.cost_micros === null) {
+            return {
+              kind: "unknown",
+              reason: "upstream_cost_missing",
+              delivered: true,
+            };
+          }
+          return {
+            kind: "completed",
+            usage,
+            delivered: true,
+          };
+        };
+
         const readable = new ReadableStream<Uint8Array>({
           async pull(controller) {
+            if (canceled) {
+              return;
+            }
             if (!reader) {
               observer.finish();
               controller.enqueue(sseCutSentinel("upstream stream ended before terminal event"));
@@ -1007,6 +1035,10 @@ export function createGatewayFetchHandler(
                   }
                 })();
 
+                if (canceled) {
+                  return;
+                }
+
                 if (raceRes.timedOut) {
                   try {
                     await reader.cancel();
@@ -1036,27 +1068,7 @@ export function createGatewayFetchHandler(
 
                 observer.finish();
                 if (observer.isCleanlyCompleted()) {
-                  const usage = observer.usage();
-                  const totalTokens = usage.input_tokens + usage.output_tokens;
-                  if (totalTokens === 0) {
-                    await commitClose({
-                      kind: "unknown",
-                      reason: "upstream_usage_missing",
-                      delivered: true,
-                    });
-                  } else if (admitted.is_cost_bounded && usage.cost_micros === null) {
-                    await commitClose({
-                      kind: "unknown",
-                      reason: "upstream_cost_missing",
-                      delivered: true,
-                    });
-                  } else {
-                    await commitClose({
-                      kind: "completed",
-                      usage,
-                      delivered: true,
-                    });
-                  }
+                  await commitClose(settleCompleted());
                 } else {
                   const errMsg = observer.streamError();
                   let reason: string;
@@ -1079,6 +1091,9 @@ export function createGatewayFetchHandler(
                 return;
               }
             } catch (err) {
+              if (canceled) {
+                return;
+              }
               const reason = `upstream_stream_cut_post_head: ${String(err)}`;
               controller.enqueue(sseCutSentinel(reason));
               await commitClose({
@@ -1090,16 +1105,27 @@ export function createGatewayFetchHandler(
             }
           },
           async cancel() {
+            canceled = true;
             try {
               await reader?.cancel();
             } catch {
               // ignore reader cancel error
             }
-            await commitClose({
-              kind: "unknown",
-              reason: "downstream_disconnected",
-              delivered: observer.delivered(),
-            });
+            // Mirror crates/gateway/src/server.rs::settle_sse_disconnect: if
+            // the upstream terminal event + usage already arrived before the
+            // client closed the SSE stream (common right after
+            // `response.completed` / `message_stop`), settle Completed instead
+            // of poisoning the slice with `downstream_disconnected`.
+            observer.finish();
+            if (observer.isCleanlyCompleted()) {
+              await commitClose(settleCompleted());
+            } else {
+              await commitClose({
+                kind: "unknown",
+                reason: "downstream_disconnected",
+                delivered: observer.delivered(),
+              });
+            }
           },
         });
 
