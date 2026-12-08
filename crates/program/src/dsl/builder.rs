@@ -234,6 +234,8 @@ pub(crate) struct StageFlatFields {
     pub(crate) exit_policy: kata_types::workflow::ShellExitPolicy,
     /// Optional native structured shell-stage capture decoded from `stage(capture=..)`.
     pub(crate) shell_capture: Option<kata_types::execution_contract::ShellCaptureSpec>,
+    /// Optional scoped hermetic build-cache permit decoded from `stage(build_cache=..)`.
+    pub(crate) build_cache: Option<kata_types::execution_contract::BuildCachePolicy>,
 }
 
 impl StageFlatFields {
@@ -285,6 +287,7 @@ impl StageFlatFields {
             // serialization, so it keeps the stage byte-identical.
             exit_policy: kata_types::workflow::ShellExitPolicy::default(),
             shell_capture: None,
+            build_cache: None,
         }
     }
 

@@ -999,6 +999,7 @@ pub fn tiny_definition(name: &str) -> WorkflowDefinition {
             produces_files: Vec::new(),
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
             shell_capture: None,
+            build_cache: None,
         },
     );
     WorkflowDefinition {

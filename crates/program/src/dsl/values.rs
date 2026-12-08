@@ -391,3 +391,20 @@ starlark_simple_value!(ScheduleValue);
 
 #[starlark_value(type = "kata.schedule")]
 impl<'v> StarlarkValue<'v> for ScheduleValue {}
+
+/// A scoped hermetic build-cache permit (`build_cache(scope=.., mode=..)`).
+///
+/// Carries the validated [`kata_types::execution_contract::BuildCachePolicy`]
+/// lowered onto `StageDefinition::build_cache`, `ExecutionStagePolicies::build_cache`,
+/// and `Capsule::build_cache` (ADR 0007).
+#[derive(Clone, Debug, Display, ProvidesStaticType, NoSerialize, Allocative)]
+#[display("build_cache({}, {})", policy.scope(), policy.mode().as_tag())]
+pub(crate) struct BuildCacheValue {
+    #[allocative(skip)]
+    pub(crate) policy: kata_types::execution_contract::BuildCachePolicy,
+}
+
+starlark_simple_value!(BuildCacheValue);
+
+#[starlark_value(type = "kata.build_cache")]
+impl<'v> StarlarkValue<'v> for BuildCacheValue {}

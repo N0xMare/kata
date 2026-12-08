@@ -959,6 +959,13 @@ pub struct ExecutionStagePolicies {
     /// folds into `contract_hash` and `CapsuleId` / `CapsuleReuseKey`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_capture: Option<kata_types::execution_contract::ShellCaptureSpec>,
+    /// Optional scoped hermetic build-cache permit lowered from
+    /// `StageDefinition::build_cache` (ADR 0007). Omitted from serialization
+    /// when `None` so stages without a build cache stay byte-identical; when
+    /// `Some`, folds into `contract_hash`, `program_hash`, and
+    /// `CapsuleId` / `CapsuleReuseKey`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cache: Option<kata_types::execution_contract::BuildCachePolicy>,
 }
 
 /// The bounded child-invocation envelope for a stage.

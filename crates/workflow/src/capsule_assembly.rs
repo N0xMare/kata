@@ -689,6 +689,27 @@ pub fn assemble_capsule(
     if let Some(shell_capture) = stage.policies.shell_capture {
         capsule = capsule.with_shell_capture(shell_capture)?;
     }
+    if let Some(build_cache) = stage.policies.build_cache.clone() {
+        if !is_shell_class(stage) {
+            return Err(refused(&format!(
+                "build_cache_requires_shell: stage {} declares `build_cache`, which is only \
+                 supported on deterministic shell stages",
+                stage.stage_id.0
+            )));
+        }
+        if !matches!(
+            capsule.network(),
+            kata_types::execution_contract::CapsuleNetwork::Offline
+        ) {
+            return Err(refused(&format!(
+                "build_cache_egress_unsupported: stage {} declares `build_cache` alongside \
+                 non-offline network posture; scoped build_cache is supported on Offline \
+                 capsules only",
+                stage.stage_id.0
+            )));
+        }
+        capsule = capsule.with_build_cache(build_cache);
+    }
     Ok((action, capsule))
 }
 

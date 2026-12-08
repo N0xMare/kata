@@ -207,6 +207,7 @@ pub fn make_definition(stages: &[(&str, &[&str])]) -> WorkflowDefinition {
                 produces_files: Vec::new(),
                 exit_policy: kata_types::workflow::ShellExitPolicy::Content,
                 shell_capture: None,
+                build_cache: None,
             },
         );
     }
@@ -708,6 +709,7 @@ pub fn build_loop_workflow(max_iterations: u32, on_max: OnMaxAction) -> Workflow
         produces_files: Vec::new(),
         exit_policy: kata_types::workflow::ShellExitPolicy::Content,
         shell_capture: None,
+        build_cache: None,
         },
     );
 
@@ -764,6 +766,7 @@ pub fn build_loop_workflow(max_iterations: u32, on_max: OnMaxAction) -> Workflow
             produces_files: Vec::new(),
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
             shell_capture: None,
+            build_cache: None,
         },
     );
 

@@ -299,6 +299,7 @@ fn lower_workflow(
             // serializes).
             exit_policy: flat.exit_policy,
             shell_capture: flat.shell_capture,
+            build_cache: flat.build_cache.clone(),
         };
 
         stages.insert(stage_id, definition);

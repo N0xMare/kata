@@ -31,7 +31,7 @@ use kata_types::cache::CachePolicy;
 use kata_types::execution_class::{
     DECLARABLE_CONTAINMENT, DECLARABLE_DETERMINISM, DECLARABLE_NETWORK,
 };
-use kata_types::execution_contract::ShellCaptureMode;
+use kata_types::execution_contract::{BuildCacheMode, ShellCaptureMode};
 use kata_types::review_loop::OnMaxAction;
 use kata_types::sandbox::NetPolicy;
 use kata_types::workflow::{
@@ -340,6 +340,13 @@ pub fn dsl_symbol_json(name: &str) -> Option<serde_json::Value> {
 /// deterministic catalog.
 fn enum_domains() -> Vec<DslEnumDomain> {
     let mut domains = vec![
+        DslEnumDomain {
+            name: "build_cache_mode".to_owned(),
+            values: [BuildCacheMode::ReadOnly, BuildCacheMode::ReadWrite]
+                .iter()
+                .map(|m| m.as_tag().to_owned())
+                .collect(),
+        },
         DslEnumDomain {
             name: "cache_policy".to_owned(),
             values: CachePolicy::variants()
@@ -1047,6 +1054,11 @@ mod tests {
                 }),
             ),
             (
+                "build_cache_mode",
+                "mode",
+                Box::new(|v| call(format!("build_cache(\"proj\", mode = \"{v}\")"))),
+            ),
+            (
                 "cost_budget_mode",
                 "mode",
                 Box::new(|v| call(format!("cost_budget(\"{v}\", limit_usd = 1.0)"))),
@@ -1085,6 +1097,11 @@ mod tests {
                 "sandbox_profile_isolation",
                 "isolation",
                 Box::new(|v| lowered(format!("isolation = \"{v}\""))),
+            ),
+            (
+                "build_cache_mode",
+                "mode",
+                Box::new(|v| call(format!("build_cache(\"proj\", mode = \"{v}\")"))),
             ),
             (
                 "cost_budget_mode",
@@ -1326,6 +1343,13 @@ mod tests {
             let decoded: ShellExitPolicy =
                 serde_json::from_value(serde_json::json!(tag)).expect("tag decodes");
             assert_eq!(decoded, *policy, "exit_policy {tag:?} must round-trip");
+        }
+        for mode in [BuildCacheMode::ReadOnly, BuildCacheMode::ReadWrite] {
+            let tag = mode.as_tag();
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(tag));
+            let decoded: BuildCacheMode =
+                serde_json::from_value(serde_json::json!(tag)).expect("tag decodes");
+            assert_eq!(decoded, mode, "build_cache_mode {tag:?} must round-trip");
         }
         for mode in ShellCaptureMode::variants() {
             let tag = mode.as_tag();

@@ -374,4 +374,32 @@ fn completion_offers_keywords_types_and_closed_values() {
     // In a comment: nothing.
     let text = "# stage(";
     assert!(analyzer.completion(None, text, end_of(text)).is_empty());
+
+    // `build_cache(mode = "`: the golden's `build_cache_mode` enum domain, plus hover.
+    let bc_modes: Vec<String> = golden()["enum_domains"]
+        .as_array()
+        .expect("enum_domains")
+        .iter()
+        .find(|d| d["name"] == "build_cache_mode")
+        .expect("build_cache_mode domain")["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|v| v.as_str().expect("value").to_owned())
+        .collect();
+    let text = "b = build_cache(\"proj\", mode = \"";
+    let items = analyzer.completion(None, text, end_of(text));
+    assert_eq!(
+        labels(&items),
+        bc_modes.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let hover_doc = "b = build_cache(\"proj\", mode = \"read_write\")\n";
+    let hover = analyzer
+        .hover(None, hover_doc, pos_of(hover_doc, "build_cache", 0))
+        .expect("hover on build_cache");
+    assert!(
+        hover.contents.value.contains("read_only") && hover.contents.value.contains("read_write"),
+        "build_cache hover must document modes: {}",
+        hover.contents.value
+    );
 }

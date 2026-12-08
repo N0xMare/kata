@@ -23,19 +23,20 @@ use kata_types::source::SourceSpan;
 
 use super::builder;
 use super::decode::{
-    WorkflowExtensionArgs, decode_bounds, decode_branch_arm_targets, decode_cache_policy,
-    decode_contract_arg, decode_cost_budget, decode_exit_policy, decode_gate_verdict,
-    decode_loop_body, decode_opt_count, decode_optional_u32, decode_outputs,
-    decode_param_constants, decode_params, decode_progress_visibility, decode_role,
-    decode_sandbox_arg, decode_sandbox_profiles, decode_shell_capture, decode_single_stage,
-    decode_stage_ref, decode_usd_amount, decode_workflow_extensions, decode_workspace_effect,
-    insert_opt_str, insert_str_array, insert_str_array_opt, value_to_json, workspace_effect_prompt,
+    WorkflowExtensionArgs, decode_bounds, decode_branch_arm_targets, decode_build_cache_arg,
+    decode_build_cache_mode, decode_cache_policy, decode_contract_arg, decode_cost_budget,
+    decode_exit_policy, decode_gate_verdict, decode_loop_body, decode_opt_count,
+    decode_optional_u32, decode_outputs, decode_param_constants, decode_params,
+    decode_progress_visibility, decode_role, decode_sandbox_arg, decode_sandbox_profiles,
+    decode_shell_capture, decode_single_stage, decode_stage_ref, decode_usd_amount,
+    decode_workflow_extensions, decode_workspace_effect, insert_opt_str, insert_str_array,
+    insert_str_array_opt, value_to_json, workspace_effect_prompt,
 };
 use super::diagnostics;
 use super::values::{
-    BoundValue, ChannelValue, HumanRequestValue, MemorySelectorValue, MemoryWritebackValue,
-    ReviewQuorum, Role, SandboxProfileValue, ScheduleValue, StageRef, Topology,
-    ValidationCriterionValue, Workflow, WorkflowPatternValue,
+    BoundValue, BuildCacheValue, ChannelValue, HumanRequestValue, MemorySelectorValue,
+    MemoryWritebackValue, ReviewQuorum, Role, SandboxProfileValue, ScheduleValue, StageRef,
+    Topology, ValidationCriterionValue, Workflow, WorkflowPatternValue,
 };
 
 /// Register the native workflow-graph builtins (`stage` / `workflow`) on
@@ -96,11 +97,13 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
     ///
     /// # Structured constructors
     ///
-    /// Two are STAGE kwargs, declared on the signature below and fully lowered:
+    /// Three are STAGE kwargs, declared on the signature below and fully lowered:
     ///
     /// * `topology=` — a `topology(..)` value (per-stage execution shape).
     /// * `sandbox=` — a profile NAME registered in
     ///   `workflow(sandbox_profiles={..})`, or an inline `sandbox_profile(..)`.
+    /// * `build_cache=` — a `build_cache(..)` permit granting an offline shell
+    ///   stage access to a worker-owned scoped HTTP/1.1 build-cache proxy (ADR 0007).
     ///
     /// The remaining structured families are declared on `workflow()`, not
     /// here, because they are workflow-scoped: `memory_selector(..)` /
@@ -179,6 +182,9 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
         // stderr_tail, output_tail}`), or `"structured_verdict"` (adds `verdict` + `feedback`
         // for verification gates). Only valid on deterministic shell stages.
         #[starlark(require = named, default = "")] capture: &str,
+        // Scoped hermetic build-cache permit (`build_cache(scope=.., mode=..)`).
+        // Valid ONLY on offline deterministic shell stages (ADR 0007).
+        #[starlark(require = named)] build_cache: Option<Value<'v>>,
         #[starlark(require = named)] topology: Option<Value<'v>>,
         #[starlark(require = named)] sandbox: Option<Value<'v>>,
         #[starlark(require = named, default = "")] op: &str,
@@ -377,6 +383,15 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
                  (agent=\"shell\" or run=); got agent={agent:?}"
             )));
         }
+        let build_cache = decode_build_cache_arg(build_cache)?;
+        if build_cache.is_some()
+            && (agent != kata_types::agent::BackendType::Shell.label() || !agent_panel.is_empty())
+        {
+            return Err(starlark::Error::new_other(anyhow::anyhow!(
+                "build_cache_requires_shell: stage() build_cache= is only valid on deterministic \
+                 shell stages (agent=\"shell\" or run=); got agent={agent:?}"
+            )));
+        }
 
         let flat = builder::StageFlatFields {
             declared_class,
@@ -400,6 +415,7 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
             progress_visibility: decode_progress_visibility(progress_visibility)?,
             exit_policy: decode_exit_policy(exit_policy)?,
             shell_capture,
+            build_cache,
             topology: match topology {
                 Some(value) => {
                     let Some(topology) = Topology::from_value(value) else {
@@ -2329,6 +2345,73 @@ pub(crate) fn kata_graph_globals(builder: &mut GlobalsBuilder) {
         // anything consuming it.
         crate::dsl::builder::register_schedule(spec.clone());
         Ok(ScheduleValue { spec })
+    }
+
+    /// Declare a scoped hermetic build-cache permit for an offline shell stage (ADR 0007).
+    ///
+    /// `build_cache(scope = "my-proj", mode = "read_write",
+    ///              max_object_bytes = 67108864, max_write_bytes = 536870912)`
+    ///
+    /// Grants a deterministic offline shell capsule access to a worker-owned
+    /// scoped HTTP/1.1 compiler-cache proxy (`/cas`, `/ac`, `/webdav`, `/kv`)
+    /// delivered over the guest's loopback via `SCM_RIGHTS` with zero external
+    /// internet egress and zero host credentials inside the capsule.
+    ///
+    /// * `scope` — required validated namespace (`[a-z0-9][a-z0-9._-]{0,63}`, no `..`).
+    /// * `mode` — `"read_only"` (default, refuses mutations with `403`) or
+    ///   `"read_write"` (permits `PUT` / `MKCOL` within the byte budgets).
+    /// * `max_object_bytes` — optional single-object byte ceiling (default 64 MiB,
+    ///   hard max 256 MiB; must be `>= 1`).
+    /// * `max_write_bytes` — optional per-attempt cumulative `PUT` byte ceiling
+    ///   (default 0 for `"read_only"`, 512 MiB for `"read_write"`, hard max 4 GiB).
+    ///
+    /// Pass the returned value to `stage(..., build_cache = build_cache(..))` or
+    /// the stdlib shell helpers (`shell_json_stage`, `shell_capture_stage`,
+    /// `workspace_write_stage`). Valid only on offline deterministic shell stages.
+    fn build_cache<'v>(
+        scope: &str,
+        #[starlark(require = named, default = "read_only")] mode: &str,
+        #[starlark(require = named)] max_object_bytes: Option<i64>,
+        #[starlark(require = named)] max_write_bytes: Option<i64>,
+    ) -> starlark::Result<BuildCacheValue> {
+        use kata_types::execution_contract::{
+            BuildCacheMode, BuildCachePolicy, DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES,
+            DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES, HARD_MAX_BUILD_CACHE_OBJECT_BYTES,
+            HARD_MAX_BUILD_CACHE_WRITE_BYTES,
+        };
+        let mode = decode_build_cache_mode(mode)?;
+        let max_object_bytes = match max_object_bytes {
+            None => DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES,
+            Some(n) if n < 0 => {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "build_cache() max_object_bytes= must be within \
+                     1..={HARD_MAX_BUILD_CACHE_OBJECT_BYTES}; got {n}"
+                )));
+            }
+            Some(n) => n.cast_unsigned(),
+        };
+        let max_write_bytes = match max_write_bytes {
+            None => match mode {
+                BuildCacheMode::ReadOnly => 0,
+                BuildCacheMode::ReadWrite => DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES,
+            },
+            Some(n) if n < 0 => {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "build_cache() max_write_bytes= must be within \
+                     0..={HARD_MAX_BUILD_CACHE_WRITE_BYTES}; got {n}"
+                )));
+            }
+            Some(n) if mode == BuildCacheMode::ReadOnly && n > 0 => {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "build_cache() max_write_bytes= must be 0 or omitted when \
+                     mode=\"read_only\"; got {n}"
+                )));
+            }
+            Some(n) => n.cast_unsigned(),
+        };
+        let policy = BuildCachePolicy::new(scope, mode, max_object_bytes, max_write_bytes)
+            .map_err(|err| starlark::Error::new_other(anyhow::anyhow!("build_cache(): {err}")))?;
+        Ok(BuildCacheValue { policy })
     }
 }
 

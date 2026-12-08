@@ -1983,3 +1983,362 @@ fn canonical_std_verify_packs_use_native_structured_capture() {
         );
     }
 }
+
+#[test]
+fn stage_build_cache_lowers_hashes_and_refuses_invalid_combinations() {
+    use kata_types::execution_contract::{
+        BuildCacheMode, BuildCachePolicy, DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES,
+        DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES, HARD_MAX_BUILD_CACHE_OBJECT_BYTES,
+        HARD_MAX_BUILD_CACHE_WRITE_BYTES,
+    };
+
+    let program = crate::execution_program::compile_starlark_execution_program(
+        r#"
+plain = stage(id = "plain", agent = "shell", run = "echo hi")
+explicit_none = stage(id = "explicit_none", agent = "shell", run = "echo hi", build_cache = None)
+ro = stage(id = "ro", agent = "shell", run = "cargo check", build_cache = build_cache("my-proj"))
+rw = stage(
+    id = "rw",
+    agent = "shell",
+    run = "cargo build",
+    build_cache = build_cache(
+        scope = "my.proj_01",
+        mode = "read_write",
+        max_object_bytes = 8388608,
+        max_write_bytes = 67108864,
+    ),
+)
+workflow("build-cache-test", root = [plain, explicit_none, ro, rw])
+"#,
+        "build-cache-test.star",
+        &[],
+    )
+    .expect("valid build_cache stages compile");
+
+    let stage = |name: &str| {
+        program
+            .stages
+            .get(&kata_types::workflow::StageId(smol_str::SmolStr::new(name)))
+            .expect("stage exists")
+    };
+    assert_eq!(stage("plain").policies.build_cache, None);
+    assert_eq!(stage("explicit_none").policies.build_cache, None);
+    let plain_json = serde_json::to_value(&stage("plain").policies).expect("serialize policies");
+    assert!(
+        plain_json.get("build_cache").is_none(),
+        "omitted build_cache must not serialize into ExecutionStagePolicies"
+    );
+
+    assert_eq!(
+        stage("ro").policies.build_cache,
+        Some(
+            BuildCachePolicy::new(
+                "my-proj",
+                BuildCacheMode::ReadOnly,
+                DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES,
+                0,
+            )
+            .expect("valid ro policy")
+        )
+    );
+    assert_eq!(
+        stage("rw").policies.build_cache,
+        Some(
+            BuildCachePolicy::new(
+                "my.proj_01",
+                BuildCacheMode::ReadWrite,
+                8 * 1024 * 1024,
+                64 * 1024 * 1024,
+            )
+            .expect("valid rw policy")
+        )
+    );
+
+    // Zero hash churn when omitted vs build_cache = None on the same stage id.
+    let prog_omitted = crate::execution_program::compile_starlark_execution_program(
+        "s = stage(id = \"s\", agent = \"shell\", run = \"true\")\nworkflow(\"w\", root = [s])\n",
+        "w.star",
+        &[],
+    )
+    .expect("omitted compiles");
+    let prog_none = crate::execution_program::compile_starlark_execution_program(
+        "s = stage(id = \"s\", agent = \"shell\", run = \"true\", build_cache = None)\nworkflow(\"w\", root = [s])\n",
+        "w.star",
+        &[],
+    )
+    .expect("None compiles");
+    let stage_id = kata_types::workflow::StageId(smol_str::SmolStr::new("s"));
+    assert_eq!(
+        prog_omitted.stages[&stage_id].contract_hash, prog_none.stages[&stage_id].contract_hash,
+        "omitted and build_cache = None must produce identical stage contract_hash"
+    );
+    assert_eq!(
+        prog_omitted.source.normalized_definition_hash, prog_none.source.normalized_definition_hash,
+        "omitted and build_cache = None must produce identical normalized_definition_hash"
+    );
+
+    // Every policy axis moves both stage contract_hash and program_hash.
+    let prog_reader = crate::execution_program::compile_starlark_execution_program(
+        "s = stage(id = \"s\", agent = \"shell\", run = \"true\", build_cache = build_cache(\"proj\", mode = \"read_only\"))\nworkflow(\"w\", root = [s])\n",
+        "w.star",
+        &[],
+    )
+    .expect("ro compiles");
+    let prog_writer = crate::execution_program::compile_starlark_execution_program(
+        "s = stage(id = \"s\", agent = \"shell\", run = \"true\", build_cache = build_cache(\"proj\", mode = \"read_write\"))\nworkflow(\"w\", root = [s])\n",
+        "w.star",
+        &[],
+    )
+    .expect("rw compiles");
+    assert_eq!(
+        prog_writer.stages[&stage_id]
+            .policies
+            .build_cache
+            .as_ref()
+            .expect("rw policy")
+            .max_write_bytes(),
+        DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES
+    );
+    assert_ne!(
+        prog_omitted.stages[&stage_id].contract_hash,
+        prog_reader.stages[&stage_id].contract_hash
+    );
+    assert_ne!(
+        prog_reader.stages[&stage_id].contract_hash,
+        prog_writer.stages[&stage_id].contract_hash
+    );
+    assert_ne!(prog_reader.program_hash, prog_writer.program_hash);
+
+    // Refused: agent stage, fallback panel, workspace_effect stage.
+    for (label, pack, needle) in [
+        (
+            "agent stage",
+            r#"
+a = stage(id = "a", agent = "default", prompt = "hi", build_cache = build_cache("proj"))
+workflow("bad", root = [a])
+"#,
+            "build_cache_requires_shell",
+        ),
+        (
+            "agent fallback panel",
+            r#"
+a = stage(id = "a", agent = ["coder", "reviewer"], prompt = "hi", build_cache = build_cache("proj"))
+workflow("bad", root = [a])
+"#,
+            "build_cache_requires_shell",
+        ),
+        (
+            "workspace_effect stage",
+            r#"
+e = stage(id = "e", agent = "workspace_effect", op = "commit", build_cache = build_cache("proj"))
+workflow("bad", root = [e])
+"#,
+            "build_cache_requires_shell",
+        ),
+        (
+            "inline egress sandbox",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(net = "host"), build_cache = build_cache("proj"))
+workflow("bad", root = [s])
+"#,
+            "build_cache_egress_unsupported",
+        ),
+        (
+            "named egress sandbox",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = "net_egress", build_cache = build_cache("proj"))
+workflow("bad", root = [s], sandbox_profiles = {"net_egress": sandbox_profile(net = "host")})
+"#,
+            "build_cache_egress_unsupported",
+        ),
+        (
+            "host sandbox",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = "host", build_cache = build_cache("proj"))
+workflow("bad", root = [s])
+"#,
+            "build_cache_egress_unsupported",
+        ),
+        (
+            "scope traversal",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("a..b"))
+workflow("bad", root = [s])
+"#,
+            "build cache scope refused",
+        ),
+        (
+            "uppercase scope",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("MyProj"))
+workflow("bad", root = [s])
+"#,
+            "build cache scope refused",
+        ),
+        (
+            "empty scope",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache(""))
+workflow("bad", root = [s])
+"#,
+            "build cache scope refused",
+        ),
+        (
+            "invalid mode",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("proj", mode = "rw"))
+workflow("bad", root = [s])
+"#,
+            "mode=",
+        ),
+        (
+            "zero max_object_bytes",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("proj", max_object_bytes = 0))
+workflow("bad", root = [s])
+"#,
+            "max_object_bytes",
+        ),
+        (
+            "negative max_object_bytes",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("proj", max_object_bytes = -1))
+workflow("bad", root = [s])
+"#,
+            "max_object_bytes",
+        ),
+        (
+            "read_only with positive max_write_bytes",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("proj", mode = "read_only", max_write_bytes = 1024))
+workflow("bad", root = [s])
+"#,
+            "max_write_bytes",
+        ),
+        (
+            "non-build_cache value",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", build_cache = {"scope": "proj"})
+workflow("bad", root = [s])
+"#,
+            "build_cache(..) value",
+        ),
+    ] {
+        let err =
+            crate::execution_program::compile_starlark_execution_program(pack, "bad.star", &[])
+                .expect_err(&format!("{label}: must be refused"))
+                .to_string();
+        assert!(
+            err.contains(needle),
+            "{label}: expected error containing {needle:?}, got: {err}"
+        );
+    }
+
+    // Hard ceilings and negative max_write_bytes.
+    for (label, pack, needle) in [
+        (
+            "max_object_bytes over hard ceiling",
+            format!(
+                "s = stage(id = \"s\", agent = \"shell\", run = \"true\", \
+                 build_cache = build_cache(\"proj\", max_object_bytes = {}))\n\
+                 workflow(\"bad\", root = [s])\n",
+                HARD_MAX_BUILD_CACHE_OBJECT_BYTES + 1
+            ),
+            "max_object_bytes",
+        ),
+        (
+            "max_write_bytes over hard ceiling",
+            format!(
+                "s = stage(id = \"s\", agent = \"shell\", run = \"true\", \
+                 build_cache = build_cache(\"proj\", mode = \"read_write\", max_write_bytes = {}))\n\
+                 workflow(\"bad\", root = [s])\n",
+                HARD_MAX_BUILD_CACHE_WRITE_BYTES + 1
+            ),
+            "max_write_bytes",
+        ),
+        (
+            "negative max_write_bytes",
+            "s = stage(id = \"s\", agent = \"shell\", run = \"true\", \
+             build_cache = build_cache(\"proj\", mode = \"read_write\", max_write_bytes = -5))\n\
+             workflow(\"bad\", root = [s])\n"
+                .to_owned(),
+            "max_write_bytes",
+        ),
+    ] {
+        let err =
+            crate::execution_program::compile_starlark_execution_program(&pack, "bad.star", &[])
+                .expect_err(&format!("{label}: must be refused"))
+                .to_string();
+        assert!(
+            err.contains(needle),
+            "{label}: expected error containing {needle:?}, got: {err}"
+        );
+    }
+
+    // Stdlib pass-through: shell_json_stage, shell_capture_stage, workspace_write_stage.
+    let stdlib_root = repo_root().join("workflows").join("std");
+    let std_pack = r#"
+load("kata/std.star", "shell_json_stage", "shell_capture_stage", "workspace_write_stage")
+
+a = shell_json_stage(
+    id = "json_cached",
+    run = "echo '{}'",
+    reads = ["src/**"],
+    build_cache = build_cache("std-proj", mode = "read_only"),
+)
+b = shell_capture_stage(
+    id = "cap_cached",
+    run = "true",
+    reads = ["src/**"],
+    build_cache = build_cache("std-proj", mode = "read_write"),
+)
+c = workspace_write_stage(
+    id = "ws_cached",
+    run = "true",
+    outputs = {"ok": "bool"},
+    reads = ["src/**"],
+    produces_files = ["out/**"],
+    build_cache = build_cache("std-proj", mode = "read_write", max_object_bytes = 1048576),
+)
+workflow("std-build-cache", root = [a, b, c])
+"#;
+    let std_prog = crate::execution_program::compile_starlark_execution_program(
+        std_pack,
+        "std-build-cache.star",
+        std::slice::from_ref(&stdlib_root),
+    )
+    .expect("stdlib build_cache helpers compile");
+    let std_stage = |name: &str| {
+        std_prog
+            .stages
+            .get(&kata_types::workflow::StageId(smol_str::SmolStr::new(name)))
+            .expect("std stage exists")
+    };
+    assert_eq!(
+        std_stage("json_cached")
+            .policies
+            .build_cache
+            .as_ref()
+            .expect("json_cached build_cache")
+            .mode(),
+        BuildCacheMode::ReadOnly
+    );
+    assert_eq!(
+        std_stage("cap_cached")
+            .policies
+            .build_cache
+            .as_ref()
+            .expect("cap_cached build_cache")
+            .mode(),
+        BuildCacheMode::ReadWrite
+    );
+    assert_eq!(
+        std_stage("ws_cached")
+            .policies
+            .build_cache
+            .as_ref()
+            .expect("ws_cached build_cache")
+            .max_object_bytes(),
+        1024 * 1024
+    );
+}

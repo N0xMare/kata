@@ -116,6 +116,7 @@ pub(super) fn lower_checked_parts_to_execution_program(
                 // checked stage identity.
                 exit_policy: stage.exit_policy,
                 shell_capture: stage.shell_capture,
+                build_cache: stage.build_cache.clone(),
             };
             let invocation_envelope = ExecutionInvocationEnvelope {
                 topology_kind: envelope.topology_kind.clone(),

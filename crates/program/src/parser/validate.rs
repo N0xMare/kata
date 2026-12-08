@@ -242,6 +242,10 @@ pub(crate) fn validate(definition: &WorkflowDefinition) -> KataResult<()> {
     // named refs must resolve workflow-locally.
     validate_sandbox(definition)?;
 
+    // Validate per-stage build-cache permits against stage class and resolved
+    // sandbox network posture (ADR 0007): shell-only and offline-only.
+    validate_build_cache(definition)?;
+
     Ok(())
 }
 
@@ -911,6 +915,62 @@ fn validate_sandbox(def: &WorkflowDefinition) -> KataResult<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Validate per-stage `build_cache` permits (ADR 0007).
+///
+/// # Refused set
+///
+/// * Any stage carrying `build_cache: Some(_)` that is not a deterministic
+///   shell stage (`agent = "shell"` / `BackendType::Shell`, and not a
+///   `workspace_effect`, `subworkflow`, `durable_sleep`, or `memory_snapshot`
+///   stage).
+/// * Any stage carrying `build_cache: Some(_)` whose resolved sandbox network
+///   posture is not [`NetPolicy::Offline`] (whether via inline
+///   `sandbox_profile(net = "host")`, a named workflow profile with
+///   `net = "host"`, or `sandbox = "host"`).
+fn validate_build_cache(def: &WorkflowDefinition) -> KataResult<()> {
+    use kata_types::agent::BackendType;
+    use kata_types::workflow::AgentSelector;
+
+    for (stage_id, stage) in &def.stages {
+        if stage.build_cache.is_none() {
+            continue;
+        }
+        let is_shell_agent = match &stage.agent {
+            AgentSelector::Backend(BackendType::Shell) => true,
+            AgentSelector::Labelled(label) => label.as_str() == BackendType::Shell.label(),
+            AgentSelector::Backend(_) | AgentSelector::Any | AgentSelector::Panel(_) => false,
+        };
+        let is_non_shell_marker = stage.workspace_effect.is_some()
+            || stage.subworkflow.is_some()
+            || stage.durable_sleep.is_some()
+            || stage.memory_snapshot.is_some();
+        if !is_shell_agent || is_non_shell_marker {
+            return Err(KataError::Validation(format!(
+                "build_cache_requires_shell: stage \"{}\" declares `build_cache`, which is \
+                 only supported on deterministic shell stages (`agent = \"shell\"` or `run = ...`)",
+                stage_id.0
+            )));
+        }
+        let resolved_net = match stage.sandbox.as_ref() {
+            None => NetPolicy::Offline,
+            Some(SandboxRef::Inline(profile)) => profile.net.clone(),
+            Some(SandboxRef::Named(name)) => def
+                .sandbox_profiles
+                .get(name)
+                .map_or(NetPolicy::Offline, |profile| profile.net.clone()),
+        };
+        if !matches!(resolved_net, NetPolicy::Offline) {
+            return Err(KataError::Validation(format!(
+                "build_cache_egress_unsupported: stage \"{}\" declares `build_cache` alongside \
+                 `net = \"host\"` (egress); scoped build_cache is supported on `net = \"offline\"` \
+                 stages only because rootless OCI authorizes at most one guest `hand-listener` hook",
+                stage_id.0
+            )));
+        }
+    }
     Ok(())
 }
 

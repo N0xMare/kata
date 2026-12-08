@@ -142,6 +142,7 @@ fn placement_golden_program_with(
                 produces_files: vec![],
                 exit_policy: kata_types::workflow::ShellExitPolicy::Content,
                 shell_capture: None,
+                build_cache: None,
             },
         )]),
         edges: vec![],
@@ -277,6 +278,7 @@ fn stage(name: &str, prompt: &str) -> (StageId, StageDefinition) {
             produces_files: Vec::new(),
             exit_policy: kata_types::workflow::ShellExitPolicy::Content,
             shell_capture: None,
+            build_cache: None,
         },
     )
 }

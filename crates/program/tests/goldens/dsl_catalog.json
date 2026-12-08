@@ -62,6 +62,40 @@
       "returns": "kata.stage"
     },
     {
+      "name": "build_cache",
+      "family": "graph",
+      "summary": "Declare a scoped hermetic build-cache permit for an offline shell stage (ADR 0007).",
+      "details": "`build_cache(scope = \"my-proj\", mode = \"read_write\",\n             max_object_bytes = 67108864, max_write_bytes = 536870912)`\n\nGrants a deterministic offline shell capsule access to a worker-owned\nscoped HTTP/1.1 compiler-cache proxy (`/cas`, `/ac`, `/webdav`, `/kv`)\ndelivered over the guest's loopback via `SCM_RIGHTS` with zero external\ninternet egress and zero host credentials inside the capsule.\n\n* `scope` — required validated namespace (`[a-z0-9][a-z0-9._-]{0,63}`, no `..`).\n* `mode` — `\"read_only\"` (default, refuses mutations with `403`) or\n  `\"read_write\"` (permits `PUT` / `MKCOL` within the byte budgets).\n* `max_object_bytes` — optional single-object byte ceiling (default 64 MiB,\n  hard max 256 MiB; must be `>= 1`).\n* `max_write_bytes` — optional per-attempt cumulative `PUT` byte ceiling\n  (default 0 for `\"read_only\"`, 512 MiB for `\"read_write\"`, hard max 4 GiB).\n\nPass the returned value to `stage(..., build_cache = build_cache(..))` or\nthe stdlib shell helpers (`shell_json_stage`, `shell_capture_stage`,\n`workspace_write_stage`). Valid only on offline deterministic shell stages.",
+      "params": [
+        {
+          "name": "scope",
+          "type": "str",
+          "required": true,
+          "kind": "positional_or_named"
+        },
+        {
+          "name": "mode",
+          "type": "str",
+          "required": false,
+          "default": "\"read_only\"",
+          "kind": "named_only"
+        },
+        {
+          "name": "max_object_bytes",
+          "type": "int",
+          "required": false,
+          "kind": "named_only"
+        },
+        {
+          "name": "max_write_bytes",
+          "type": "int",
+          "required": false,
+          "kind": "named_only"
+        }
+      ],
+      "returns": "kata.build_cache"
+    },
+    {
       "name": "channel",
       "family": "graph",
       "summary": "Declare an external input channel.",
@@ -879,7 +913,7 @@
       "name": "stage",
       "family": "graph",
       "summary": "Register a linear workflow stage.",
-      "details": "`stage(prompt=\"Implement\", agent=\"worker\", depends_on=[prior],\n       produces=contract(\"Plan\", {..}), consumes=contract(\"Brief\", {..}))`\n\nThe stage's stable id is the explicit `id=` argument, or `stage_<N>`\nderived from declaration order when omitted. `agent` maps to the\n`AgentSelector` (empty → `Any`). `depends_on` is a list of `StageRef`s\n(or stage-id strings) declaring upstream dependencies in author order.\nReturns a `StageRef` for use in later `depends_on` and `workflow(root)`.\n\n`produces=` and `consumes=` each take a `contract(..)`\nvalue. The `produces` contract's generated schema is lowered onto the\nstage's checked `output_schema` (folding into the stage `contract_hash`),\nwhich the runner validates the agent's answer against; on an adapter\nwhose protocol carries one, the same schema is also sent to the model as\na strict structured-output schema (an aid; kata's validation decides).\nThe `consumes` contract is type-checked at load time:\n`workflow()` rejects any stage whose `consumes=` schema does not match the\n`produces=` schema of one of its `depends_on` upstreams.\n\n# Flat field surface\n\n`stage()` also accepts the FLAT (scalar / simple-value) field surface.\nEach is optional and takes the normalized-value default when omitted.\nEvery field\nroutes through the shared `parser::normalize_stage_*` helper, centralizing\nspelling, validation, and rejection:\n\n* `run=` — shell-command alias for `prompt`. Exactly one of `prompt=` /\n  `run=` must be given (both → a clear Starlark error), so the DSL never\n  silently chooses between two authored prompts.\n* `model_hint=` (empty → unset), `timeout_ms=` (`0` → unset, which the\n  frontend then resolves to the AUTHORING default\n  [`kata_types::workflow::DEFAULT_STAGE_TIMEOUT_MS`] — a declared\n  positive value wins outright, and the checked stage always carries a\n  wall-time bound), `allowed_tools=`, `required_capabilities=`.\n* `outputs={name: \"type-label\"}` — the flat declared-output surface,\n  lowered to `StageOutput` in stable name order. This is independent of\n  the typed `produces=` contract\n  on the same stage, which alone drives the checked `output_schema`.\n* `cache_policy=` (`\"disabled\"`/`\"model_reuse\"`/`\"content_cache\"`),\n  `validate_retries=` (default 2), `validate_feedback_template=`.\n* `approval=` / `approval_reason=`.\n* `cost_budget={mode, limit_usd}` — the per-stage budget in the shared\n  normalized JSON shape.\n* `progress_visibility=` (`\"off\"`/`\"summary\"`/`\"full\"`).\n\n# Structured constructors\n\nTwo are STAGE kwargs, declared on the signature below and fully lowered:\n\n* `topology=` — a `topology(..)` value (per-stage execution shape).\n* `sandbox=` — a profile NAME registered in\n  `workflow(sandbox_profiles={..})`, or an inline `sandbox_profile(..)`.\n\nThe remaining structured families are declared on `workflow()`, not\nhere, because they are workflow-scoped: `memory_selector(..)` /\n`memory_writeback(..)` (→ `workflow(memory_selectors=`,\n`memory_writebacks=`), `validation_criterion(..)`\n(→ `workflow(validation_criteria=`), `channel(..)`\n(→ `workflow(external_input_channels=`), and `human_request(..)`\n(→ `workflow(human_requests=`). Each of those names IS a registered\nbuiltin — it is the `stage(..)` call that does not take it. Passing one\nto `stage()` is an unknown-keyword diagnostic naming the nearest\naccepted `stage()` keyword.",
+      "details": "`stage(prompt=\"Implement\", agent=\"worker\", depends_on=[prior],\n       produces=contract(\"Plan\", {..}), consumes=contract(\"Brief\", {..}))`\n\nThe stage's stable id is the explicit `id=` argument, or `stage_<N>`\nderived from declaration order when omitted. `agent` maps to the\n`AgentSelector` (empty → `Any`). `depends_on` is a list of `StageRef`s\n(or stage-id strings) declaring upstream dependencies in author order.\nReturns a `StageRef` for use in later `depends_on` and `workflow(root)`.\n\n`produces=` and `consumes=` each take a `contract(..)`\nvalue. The `produces` contract's generated schema is lowered onto the\nstage's checked `output_schema` (folding into the stage `contract_hash`),\nwhich the runner validates the agent's answer against; on an adapter\nwhose protocol carries one, the same schema is also sent to the model as\na strict structured-output schema (an aid; kata's validation decides).\nThe `consumes` contract is type-checked at load time:\n`workflow()` rejects any stage whose `consumes=` schema does not match the\n`produces=` schema of one of its `depends_on` upstreams.\n\n# Flat field surface\n\n`stage()` also accepts the FLAT (scalar / simple-value) field surface.\nEach is optional and takes the normalized-value default when omitted.\nEvery field\nroutes through the shared `parser::normalize_stage_*` helper, centralizing\nspelling, validation, and rejection:\n\n* `run=` — shell-command alias for `prompt`. Exactly one of `prompt=` /\n  `run=` must be given (both → a clear Starlark error), so the DSL never\n  silently chooses between two authored prompts.\n* `model_hint=` (empty → unset), `timeout_ms=` (`0` → unset, which the\n  frontend then resolves to the AUTHORING default\n  [`kata_types::workflow::DEFAULT_STAGE_TIMEOUT_MS`] — a declared\n  positive value wins outright, and the checked stage always carries a\n  wall-time bound), `allowed_tools=`, `required_capabilities=`.\n* `outputs={name: \"type-label\"}` — the flat declared-output surface,\n  lowered to `StageOutput` in stable name order. This is independent of\n  the typed `produces=` contract\n  on the same stage, which alone drives the checked `output_schema`.\n* `cache_policy=` (`\"disabled\"`/`\"model_reuse\"`/`\"content_cache\"`),\n  `validate_retries=` (default 2), `validate_feedback_template=`.\n* `approval=` / `approval_reason=`.\n* `cost_budget={mode, limit_usd}` — the per-stage budget in the shared\n  normalized JSON shape.\n* `progress_visibility=` (`\"off\"`/`\"summary\"`/`\"full\"`).\n\n# Structured constructors\n\nThree are STAGE kwargs, declared on the signature below and fully lowered:\n\n* `topology=` — a `topology(..)` value (per-stage execution shape).\n* `sandbox=` — a profile NAME registered in\n  `workflow(sandbox_profiles={..})`, or an inline `sandbox_profile(..)`.\n* `build_cache=` — a `build_cache(..)` permit granting an offline shell\n  stage access to a worker-owned scoped HTTP/1.1 build-cache proxy (ADR 0007).\n\nThe remaining structured families are declared on `workflow()`, not\nhere, because they are workflow-scoped: `memory_selector(..)` /\n`memory_writeback(..)` (→ `workflow(memory_selectors=`,\n`memory_writebacks=`), `validation_criterion(..)`\n(→ `workflow(validation_criteria=`), `channel(..)`\n(→ `workflow(external_input_channels=`), and `human_request(..)`\n(→ `workflow(human_requests=`). Each of those names IS a registered\nbuiltin — it is the `stage(..)` call that does not take it. Passing one\nto `stage()` is an unknown-keyword diagnostic naming the nearest\naccepted `stage()` keyword.",
       "params": [
         {
           "name": "prompt",
@@ -1061,6 +1095,12 @@
           "type": "str",
           "required": false,
           "default": "\"\"",
+          "kind": "named_only"
+        },
+        {
+          "name": "build_cache",
+          "type": "typing.Any",
+          "required": false,
           "kind": "named_only"
         },
         {
@@ -1619,6 +1659,13 @@
     }
   },
   "enum_domains": [
+    {
+      "name": "build_cache_mode",
+      "values": [
+        "read_only",
+        "read_write"
+      ]
+    },
     {
       "name": "cache_policy",
       "values": [

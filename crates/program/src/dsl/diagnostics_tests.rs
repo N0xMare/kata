@@ -115,7 +115,7 @@ fn levenshtein_basic() {
 // Golden reports — the EXACT rendered diagnostics for each live stumble, pinned.
 // ---------------------------------------------------------------------------
 
-const STAGE_MENU: &str = "accepted stage() keywords: agent, allowed_tools, approval, approval_reason, body, cache_policy, capture, consumes, cost_budget, depends_on, execution_requirements, exit_policy, id, label, model_hint, op, output_bytes, outputs, produces, produces_files, progress_visibility, prompt, reads, required_capabilities, run, sandbox, timeout_ms, title, topology, validate_feedback_template, validate_retries, work_delta_bytes, work_delta_entries";
+const STAGE_MENU: &str = "accepted stage() keywords: agent, allowed_tools, approval, approval_reason, body, build_cache, cache_policy, capture, consumes, cost_budget, depends_on, execution_requirements, exit_policy, id, label, model_hint, op, output_bytes, outputs, produces, produces_files, progress_visibility, prompt, reads, required_capabilities, run, sandbox, timeout_ms, title, topology, validate_feedback_template, validate_retries, work_delta_bytes, work_delta_entries";
 const WORKFLOW_MENU: &str = "accepted workflow() keywords: bounds, cost_budget, description, external_input_channels, human_requests, max_concurrency, max_external_input_channels, max_human_requests, max_memory_selectors, max_memory_writebacks, memory_selectors, memory_writebacks, params, root, sandbox_profiles, tags, validation_criteria, version, workflow_pattern, worktree_isolated\n  (plus the workflow name as the first positional argument: workflow(\"name\", root=...))";
 
 #[test]

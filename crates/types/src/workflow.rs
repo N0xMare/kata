@@ -1203,6 +1203,15 @@ pub struct StageDefinition {
     /// wire and in every hash (`normalized_hash`, `contract_hash`, `program_hash`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_capture: Option<crate::execution_contract::ShellCaptureSpec>,
+    /// Optional scoped hermetic build-cache permit (`stage(build_cache=build_cache(..))`,
+    /// ADR 0007).
+    ///
+    /// `None` (no build-cache proxy attached, the default) is omitted from
+    /// serialization so stages without a build cache remain byte-identical on
+    /// the wire and in every hash (`normalized_hash`, `contract_hash`,
+    /// `program_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cache: Option<crate::execution_contract::BuildCachePolicy>,
 }
 
 /// Default retry budget for schema-validation auto-retry.

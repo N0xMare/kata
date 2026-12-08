@@ -500,6 +500,10 @@ workflow("policies-field-coverage", root = s)
                 kata_types::execution_contract::ShellCaptureSpec::structured(4096)
                     .expect("valid capture spec"),
             ),
+            build_cache: Some(
+                kata_types::execution_contract::BuildCachePolicy::read_only("proj-a")
+                    .expect("valid build cache policy"),
+            ),
         }
     }
 
@@ -541,6 +545,10 @@ workflow("policies-field-coverage", root = s)
                 kata_types::execution_contract::ShellCaptureSpec::structured_verdict(2048)
                     .expect("valid capture spec"),
             ),
+            build_cache: Some(
+                kata_types::execution_contract::BuildCachePolicy::read_write("proj-b")
+                    .expect("valid build cache policy"),
+            ),
         }
     }
 
@@ -573,6 +581,7 @@ workflow("policies-field-coverage", root = s)
             progress_visibility,
             exit_policy,
             shell_capture,
+            build_cache,
         } = policies_b();
         let with = |mutate: &dyn Fn(&mut ExecutionStagePolicies)| {
             let mut policies = policies_a();
@@ -641,6 +650,10 @@ workflow("policies-field-coverage", root = s)
             ),
             ("exit_policy", with(&|p| p.exit_policy = exit_policy)),
             ("shell_capture", with(&|p| p.shell_capture = shell_capture)),
+            (
+                "build_cache",
+                with(&|p| p.build_cache.clone_from(&build_cache)),
+            ),
         ]
     }
 

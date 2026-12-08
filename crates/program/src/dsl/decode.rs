@@ -17,9 +17,9 @@ use kata_types::params::WorkflowParamSpec;
 use super::builder::{self, WorkflowExtensionsJson};
 use super::schema::{DslType, Primitive, PrimitiveConstraints, param_type_schema};
 use super::values::{
-    BoundValue, ChannelValue, Contract, EnumType, Field, HumanRequestValue, ListType,
-    MemorySelectorValue, MemoryWritebackValue, PrimitiveType, Role, SandboxProfileValue, StageRef,
-    ValidationCriterionValue, VariantType, WorkflowPatternValue,
+    BoundValue, BuildCacheValue, ChannelValue, Contract, EnumType, Field, HumanRequestValue,
+    ListType, MemorySelectorValue, MemoryWritebackValue, PrimitiveType, Role, SandboxProfileValue,
+    StageRef, ValidationCriterionValue, VariantType, WorkflowPatternValue,
 };
 
 /// Decode a `ty` argument accepted by `field` / `list_of` / `variant` into a
@@ -317,6 +317,44 @@ pub(super) fn decode_shell_capture(
             ))
         })?;
     Ok(ShellCaptureSpec::from_mode(mode))
+}
+
+/// Decode the `mode=` string kwarg of `build_cache()` into
+/// [`kata_types::execution_contract::BuildCacheMode`].
+///
+/// Accepts strictly `"read_only"` or `"read_write"` via the serde tag — no
+/// case folding or whitespace trimming.
+pub(super) fn decode_build_cache_mode(
+    spelling: &str,
+) -> starlark::Result<kata_types::execution_contract::BuildCacheMode> {
+    serde_json::from_value(JsonValue::String(spelling.to_owned())).map_err(|_| {
+        starlark::Error::new_other(anyhow::anyhow!(
+            "build_cache() mode= must be one of \"read_only\", \"read_write\"; got {spelling:?}"
+        ))
+    })
+}
+
+/// Decode the optional `stage(build_cache=..)` kwarg into a validated
+/// [`kata_types::execution_contract::BuildCachePolicy`].
+///
+/// Accepts omitted, `None`, or a `build_cache(..)` value; rejects every other
+/// Starlark value cleanly.
+pub(super) fn decode_build_cache_arg(
+    value: Option<Value<'_>>,
+) -> starlark::Result<Option<kata_types::execution_contract::BuildCachePolicy>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let Some(policy) = BuildCacheValue::from_value(value) else {
+        return Err(starlark::Error::new_other(anyhow::anyhow!(
+            "stage() build_cache= must be a build_cache(..) value; got a {}",
+            value.get_type()
+        )));
+    };
+    Ok(Some(policy.policy.clone()))
 }
 
 /// Decode the flat `outputs={name: \"type-label\"}` dict into

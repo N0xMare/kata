@@ -113,6 +113,7 @@ def shell_json_stage(
     capture = "",
     exit_policy = "",
     allow_nonzero_exit = False,
+    build_cache = None,
 ):
     if allow_nonzero_exit and exit_policy and exit_policy != "content":
         fail("allow_nonzero_exit = True conflicts with exit_policy = " + repr(exit_policy))
@@ -134,6 +135,8 @@ def shell_json_stage(
         kwargs["outputs"] = outputs
     if produces != None:
         kwargs["produces"] = produces
+    if build_cache != None:
+        kwargs["build_cache"] = build_cache
     return stage(**kwargs)
 
 def shell_capture_stage(
@@ -146,6 +149,7 @@ def shell_capture_stage(
     timeout_ms = 0,
     allow_nonzero_exit = False,
     verdict = False,
+    build_cache = None,
 ):
     return shell_json_stage(
         id = id,
@@ -157,9 +161,19 @@ def shell_capture_stage(
         timeout_ms = timeout_ms,
         capture = "structured_verdict" if verdict else "structured",
         allow_nonzero_exit = allow_nonzero_exit,
+        build_cache = build_cache,
     )
 
-def workspace_write_stage(id, run, outputs, reads = None, produces_files = None, depends_on = None, timeout_ms = 0):
+def workspace_write_stage(
+    id,
+    run,
+    outputs,
+    reads = None,
+    produces_files = None,
+    depends_on = None,
+    timeout_ms = 0,
+    build_cache = None,
+):
     read_closure = _declared_reads(reads)
     if produces_files == None:
         produces_files = []
@@ -167,19 +181,22 @@ def workspace_write_stage(id, run, outputs, reads = None, produces_files = None,
         fail("produces_files must be a list of repo-relative globs")
     if bool(read_closure) != bool(produces_files):
         fail("reads and produces_files must both be non-empty lists, or both empty (reads may be \"whole-tree\")")
-    return stage(
-        id = id,
-        agent = "shell",
+    kwargs = {
+        "id": id,
+        "agent": "shell",
         # The materialized default is read-only, so the writable view is declared.
-        sandbox = sandbox_profile(workspace = "rw"),
-        run = "set -eu\n" + run,
-        outputs = outputs,
-        reads = read_closure,
-        produces_files = produces_files,
-        depends_on = depends_on or [],
-        timeout_ms = timeout_ms,
-        progress_visibility = "summary",
-    )
+        "sandbox": sandbox_profile(workspace = "rw"),
+        "run": "set -eu\n" + run,
+        "outputs": outputs,
+        "reads": read_closure,
+        "produces_files": produces_files,
+        "depends_on": depends_on or [],
+        "timeout_ms": timeout_ms,
+        "progress_visibility": "summary",
+    }
+    if build_cache != None:
+        kwargs["build_cache"] = build_cache
+    return stage(**kwargs)
 
 def effect_stage(id, op, depends_on = None, label = None, approval = False, approval_reason = "", title = None, body = None):
     if op not in ["commit", "park", "promote", "forge_export"]:

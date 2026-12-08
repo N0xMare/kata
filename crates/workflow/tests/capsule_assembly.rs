@@ -1904,3 +1904,67 @@ fn provider_routing_folds_into_capsule_id_controls_output_schema_and_refuses_mis
         "expected provider_config_invalid refusal: {refusal}"
     );
 }
+
+#[test]
+fn assemble_capsule_threads_starlark_build_cache_and_refuses_egress_or_agent() {
+    use kata_types::execution_contract::{BuildCacheMode, BuildCachePolicy};
+
+    let base_pack = "a = stage(id = \"a\", run = \"echo hi\", agent = \"shell\", timeout_ms = 30000)\n\
+                     workflow(\"bc\", root = [a])\n";
+    let writer_pack = "a = stage(id = \"a\", run = \"echo hi\", agent = \"shell\", timeout_ms = 30000, \
+                   build_cache = build_cache(scope = \"proj-x\", mode = \"read_write\", \
+                   max_object_bytes = 1048576, max_write_bytes = 4194304))\n\
+                   workflow(\"bc\", root = [a])\n";
+    let reader_pack = "a = stage(id = \"a\", run = \"echo hi\", agent = \"shell\", timeout_ms = 30000, \
+                   build_cache = build_cache(scope = \"proj-x\", mode = \"read_only\"))\n\
+                   workflow(\"bc\", root = [a])\n";
+
+    let base_prog =
+        compile_starlark_execution_program(base_pack, "bc.star", &[]).expect("base compiles");
+    let writer_prog =
+        compile_starlark_execution_program(writer_pack, "bc.star", &[]).expect("rw compiles");
+    let reader_prog =
+        compile_starlark_execution_program(reader_pack, "bc.star", &[]).expect("ro compiles");
+
+    let b = bindings();
+    let (_, base_cap) = assemble(&base_prog, &b).expect("base assembles");
+    let (_, writer_cap) = assemble(&writer_prog, &b).expect("rw assembles");
+    let (_, reader_cap) = assemble(&reader_prog, &b).expect("ro assembles");
+
+    assert_eq!(base_cap.build_cache(), None);
+    assert_eq!(
+        writer_cap.build_cache(),
+        Some(
+            &BuildCachePolicy::new(
+                "proj-x",
+                BuildCacheMode::ReadWrite,
+                1024 * 1024,
+                4 * 1024 * 1024
+            )
+            .expect("valid policy")
+        )
+    );
+    assert_eq!(
+        reader_cap.build_cache(),
+        Some(&BuildCachePolicy::read_only("proj-x").expect("valid ro policy"))
+    );
+    assert_ne!(base_cap.id(), writer_cap.id());
+    assert_ne!(writer_cap.id(), reader_cap.id());
+
+    // Defense-in-depth at assembly door: a hand-mutated directive with NetPolicy::Host
+    // must be refused when the stage carries build_cache.
+    let mut egress_bindings = bindings();
+    egress_bindings.directive.net = NetPolicy::Host;
+    kata_types::node_profile::install_node_egress_allow(
+        [kata_types::execution_contract::EgressAuthority::new("example.com", 443).unwrap()]
+            .into_iter()
+            .collect(),
+    );
+    let err = assemble(&writer_prog, &egress_bindings)
+        .expect_err("assemble_capsule must refuse build_cache + Egress")
+        .to_string();
+    assert!(
+        err.contains("build_cache_egress_unsupported"),
+        "unexpected refusal: {err}"
+    );
+}
