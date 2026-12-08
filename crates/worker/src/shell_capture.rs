@@ -75,24 +75,31 @@ pub fn capture_structured_shell_output(
 
 /// Inspect `<out_dir>/.kata-output.json` without following symlinks.
 ///
+/// On Unix, opens the file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+/// via `rustix::fs::open` and reads directly from the verified file descriptor
+/// (so neither a symlink race nor a guest-planted FIFO can redirect or block
+/// the worker).
+///
 /// Returns `Ok(None)` if the file does not exist or is empty (0 bytes),
 /// `Ok(Some(canonical_json_bytes))` if it contains valid JSON within
-/// `max_json_bytes`, and refuses malformed JSON, symlinks, or over-budget files.
+/// `max_json_bytes`, and refuses malformed JSON, symlinks, non-regular files,
+/// or over-budget files.
 fn read_explicit_output_json(
     out_dir: &Path,
     max_json_bytes: u64,
 ) -> Result<Option<Vec<u8>>, ResultPublicationRefusal> {
+    use std::io::Read as _;
+
     let path = out_dir.join(SHELL_OUTPUT_JSON_REL_PATH);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(ResultPublicationRefusal::Unreadable {
-                path,
-                error: err.to_string(),
-            });
-        }
+    let Some(file) = open_explicit_output_nofollow(&path)? else {
+        return Ok(None);
     };
+    let metadata = file
+        .metadata()
+        .map_err(|err| ResultPublicationRefusal::Unreadable {
+            path: path.clone(),
+            error: err.to_string(),
+        })?;
 
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
@@ -123,12 +130,15 @@ fn read_explicit_output_json(
         });
     }
 
-    let raw = std::fs::read(&path).map_err(|err| {
-        ResultPublicationRefusal::PublicationFailed(KataError::Storage(format!(
-            "read {SHELL_OUTPUT_JSON_GUEST_PATH} ({}): {err}",
-            path.display()
-        )))
-    })?;
+    let mut raw = Vec::with_capacity(usize::try_from(len.min(64 * 1024)).unwrap_or(64 * 1024));
+    file.take(max_json_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            ResultPublicationRefusal::PublicationFailed(KataError::Storage(format!(
+                "read {SHELL_OUTPUT_JSON_GUEST_PATH} ({}): {err}",
+                path.display()
+            )))
+        })?;
     if raw.len() as u64 != len {
         return Err(ResultPublicationRefusal::MemberChanged {
             path,
@@ -156,6 +166,62 @@ fn read_explicit_output_json(
         });
     }
     Ok(Some(encoded))
+}
+
+#[cfg(unix)]
+fn open_explicit_output_nofollow(
+    path: &Path,
+) -> Result<Option<std::fs::File>, ResultPublicationRefusal> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP) => Err(ResultPublicationRefusal::UnrepresentableEntry {
+            path: path.to_path_buf(),
+            kind: "symlink",
+        }),
+        Err(Errno::NXIO | Errno::OPNOTSUPP) => {
+            Err(ResultPublicationRefusal::UnrepresentableEntry {
+                path: path.to_path_buf(),
+                kind: "socket, fifo or device node",
+            })
+        }
+        Err(err) => Err(ResultPublicationRefusal::Unreadable {
+            path: path.to_path_buf(),
+            error: err.to_string(),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_explicit_output_nofollow(
+    path: &Path,
+) -> Result<Option<std::fs::File>, ResultPublicationRefusal> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ResultPublicationRefusal::Unreadable {
+                path: path.to_path_buf(),
+                error: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ResultPublicationRefusal::UnrepresentableEntry {
+            path: path.to_path_buf(),
+            kind: "symlink",
+        });
+    }
+    std::fs::File::open(path)
+        .map(Some)
+        .map_err(|err| ResultPublicationRefusal::Unreadable {
+            path: path.to_path_buf(),
+            error: err.to_string(),
+        })
 }
 
 fn synthesize_structured_metadata(
@@ -380,6 +446,27 @@ mod tests {
         let spec = ShellCaptureSpec::structured(4096).expect("valid spec");
         let err = capture_structured_shell_output(dir.path(), b"", b"", Some(0), &spec, 1 << 20)
             .expect_err("symlink at $KATA_OUTPUT_JSON must be refused");
+        assert_eq!(err.label(), "unrepresentable_entry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_and_fifo_kata_output_json_are_refused_without_blocking() {
+        let spec = ShellCaptureSpec::structured(4096).expect("valid spec");
+
+        let dir_case = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir_case.path().join(SHELL_OUTPUT_JSON_REL_PATH)).expect("mkdir");
+        let err =
+            capture_structured_shell_output(dir_case.path(), b"", b"", Some(0), &spec, 1 << 20)
+                .expect_err("directory at $KATA_OUTPUT_JSON must be refused");
+        assert_eq!(err.label(), "unrepresentable_entry");
+
+        let fifo_case = tempfile::tempdir().expect("tempdir");
+        let fifo_path = fifo_case.path().join(SHELL_OUTPUT_JSON_REL_PATH);
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        let err =
+            capture_structured_shell_output(fifo_case.path(), b"", b"", Some(0), &spec, 1 << 20)
+                .expect_err("fifo at $KATA_OUTPUT_JSON must be refused without blocking");
         assert_eq!(err.label(), "unrepresentable_entry");
     }
 

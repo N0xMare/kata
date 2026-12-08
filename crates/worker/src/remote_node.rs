@@ -89,48 +89,115 @@ pub struct RemoteNodeConnectConfig {
     pub gateway_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
 }
 
-/// Load an existing owner-only Ed25519 node signing key or generate a new one
-/// (writing `0600` seed hex and sibling `.pub` verifying key hex).
-pub fn load_or_create_node_key(key_path: &Path) -> Result<SigningKey> {
-    if let Some(parent) = key_path.parent() {
+/// Generate a fresh Ed25519 node signing key in memory without touching disk.
+#[must_use]
+pub fn generate_node_key() -> SigningKey {
+    let entropy = kata_crypto::generate_shared_secret();
+    let digest = kata_crypto::blake3_bytes(entropy.as_bytes());
+    let seed: [u8; 32] = digest
+        .as_bytes()
+        .try_into()
+        .expect("blake3 digest is 32 bytes");
+    SigningKey::from_seed(seed)
+}
+
+/// Read an existing Ed25519 node signing key from `key_path` without mutating disk.
+pub fn load_node_key(key_path: &Path) -> Result<SigningKey> {
+    let raw = std::fs::read_to_string(key_path)
+        .with_context(|| format!("read node key {}", key_path.display()))?;
+    let seed_bytes = hex::decode(raw.trim())
+        .with_context(|| format!("decode hex seed in {}", key_path.display()))?;
+    let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "node key {} must be 32 bytes (64 hex chars)",
+            key_path.display()
+        )
+    })?;
+    Ok(SigningKey::from_seed(seed))
+}
+
+/// Atomically persist an Ed25519 node signing key (`0600` from creation) and
+/// its sibling `.pub` verifying key (`0644`) via sibling temp file + `sync_all`
+/// + `rename`.
+pub fn write_node_key_atomic(key_path: &Path, signing_key: &SigningKey) -> Result<()> {
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create node key directory {}", parent.display()))?;
     }
-    let signing_key = if key_path.exists() {
-        let raw = std::fs::read_to_string(key_path)
-            .with_context(|| format!("read node key {}", key_path.display()))?;
-        let seed_bytes = hex::decode(raw.trim())
-            .with_context(|| format!("decode hex seed in {}", key_path.display()))?;
-        let seed: [u8; 32] = seed_bytes.try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "node key {} must be 32 bytes (64 hex chars)",
-                key_path.display()
-            )
-        })?;
-        SigningKey::from_seed(seed)
+    let key_hex = format!("{}\n", hex::encode(signing_key.to_bytes()));
+    write_file_atomic_with_mode(key_path, key_hex.as_bytes(), 0o600)
+        .with_context(|| format!("write node key {}", key_path.display()))?;
+
+    let pub_path = key_path.with_extension("pub");
+    let pub_hex = format!("{}\n", hex::encode(signing_key.verifying_key().to_bytes()));
+    write_file_atomic_with_mode(&pub_path, pub_hex.as_bytes(), 0o644)
+        .with_context(|| format!("write node pubkey {}", pub_path.display()))?;
+    Ok(())
+}
+
+/// Load an existing owner-only Ed25519 node signing key or generate a new one
+/// (atomically writing `0600` seed hex from creation and sibling `.pub`
+/// verifying key hex).
+pub fn load_or_create_node_key(key_path: &Path) -> Result<SigningKey> {
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create node key directory {}", parent.display()))?;
+    }
+    if key_path.exists() {
+        let signing_key = load_node_key(key_path)?;
+        let pub_path = key_path.with_extension("pub");
+        let pub_hex = format!("{}\n", hex::encode(signing_key.verifying_key().to_bytes()));
+        write_file_atomic_with_mode(&pub_path, pub_hex.as_bytes(), 0o644)
+            .with_context(|| format!("write node pubkey {}", pub_path.display()))?;
+        Ok(signing_key)
     } else {
-        let entropy = kata_crypto::generate_shared_secret();
-        let digest = kata_crypto::blake3_bytes(entropy.as_bytes());
-        let seed: [u8; 32] = digest
-            .as_bytes()
-            .try_into()
-            .expect("blake3 digest is 32 bytes");
-        let sk = SigningKey::from_seed(seed);
-        std::fs::write(key_path, format!("{}\n", hex::encode(sk.to_bytes())))
-            .with_context(|| format!("write node key {}", key_path.display()))?;
+        let signing_key = generate_node_key();
+        write_node_key_atomic(key_path, &signing_key)?;
+        Ok(signing_key)
+    }
+}
+
+fn write_file_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Ulid::new()));
+
+    let write_res: Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(mode);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("chmod 0600 {}", key_path.display()))?;
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
-        sk
-    };
-    let pub_path = key_path.with_extension("pub");
-    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
-    std::fs::write(&pub_path, format!("{pub_hex}\n"))
-        .with_context(|| format!("write node pubkey {}", pub_path.display()))?;
-    Ok(signing_key)
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("commit {}", path.display()));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
 }
 
 /// Parse an Ed25519 verifying key either from a 64-char hex string or a `.pub` file path.

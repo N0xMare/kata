@@ -54,8 +54,9 @@ async fn kata_worker_join_cli_refuses_bad_tokens_enrolls_live_and_completes_hand
     let srv = Arc::clone(&server);
     let server_task = tokio::spawn(async move {
         let mut sessions = Vec::new();
-        // Expect: (1) user-mode enroll ok, (2) replay refused, (3) Hello ok, (4) system-mode enroll ok.
-        for _ in 0..4 {
+        // Expect: (1) user-mode enroll ok, (2) fresh-dir replay refused,
+        // (3) existing-dir rejected enroll refused, (4) Hello ok, (5) system-mode enroll ok.
+        for _ in 0..5 {
             let stream = srv.accept_tcp().await.expect("accept tcp");
             if let Ok(IncomingNodeStream::Session(sess)) = srv.accept_or_enroll_stream(stream).await
             {
@@ -282,6 +283,81 @@ async fn kata_worker_join_cli_refuses_bad_tokens_enrolls_live_and_completes_hand
         String::from_utf8_lossy(&replay_out.stderr).contains("already consumed"),
         "stderr={}",
         String::from_utf8_lossy(&replay_out.stderr)
+    );
+    assert!(
+        !replay_dir.exists(),
+        "rejected/replayed enroll must not create --data-dir or partial key files"
+    );
+
+    // 5b. A failed/rejected enroll targeting an EXISTING --data-dir (even with a
+    //     different control pubkey in the token) MUST NOT overwrite control.ed25519.pub,
+    //     node.ed25519.key, node.toml, or node.env.
+    let orig_control_pub =
+        std::fs::read(node_data.join("identity/control.ed25519.pub")).expect("read control pub");
+    let orig_node_key =
+        std::fs::read(node_data.join("identity/node.ed25519.key")).expect("read node key");
+    let orig_node_toml = std::fs::read(&report.config_path).expect("read node.toml");
+    let orig_node_env = std::fs::read(&report.env_file_path).expect("read node.env");
+
+    let rogue_control_sk = SigningKey::from_seed([0x99; 32]);
+    let rogue_registry = NodeRegistry::open(dir.path().join("rogue.db")).expect("rogue registry");
+    let rogue_token = SignedJoinToken::mint_and_sign(
+        &rogue_registry,
+        &rogue_control_sk,
+        SignedJoinTokenParams {
+            node_name: "edge-gpu-1".to_owned(),
+            node_id: None,
+            slots: 4,
+            control_url: ws_url.clone(),
+            content_plane_url: None,
+            gateway_url: None,
+            gateway_key: None,
+            r2_endpoint: None,
+            r2_bucket: None,
+            ttl_secs: 600,
+        },
+        now,
+    )
+    .expect("mint rogue token");
+    let rogue_encoded = rogue_token.encode().expect("encode rogue token");
+    let bin_path = bin.to_owned();
+    let existing_dir = node_data.clone();
+    let rogue_out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_path)
+            .args([
+                "join",
+                &rogue_encoded,
+                "--data-dir",
+                existing_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run rejected join on existing dir")
+    })
+    .await
+    .expect("rogue join blocking task");
+    assert!(
+        !rogue_out.status.success(),
+        "enroll with unknown token against existing dir must fail"
+    );
+    assert_eq!(
+        std::fs::read(node_data.join("identity/control.ed25519.pub")).unwrap(),
+        orig_control_pub,
+        "failed enroll must not overwrite existing control.ed25519.pub"
+    );
+    assert_eq!(
+        std::fs::read(node_data.join("identity/node.ed25519.key")).unwrap(),
+        orig_node_key,
+        "failed enroll must not mutate existing node.ed25519.key"
+    );
+    assert_eq!(
+        std::fs::read(&report.config_path).unwrap(),
+        orig_node_toml,
+        "failed enroll must not mutate existing node.toml"
+    );
+    assert_eq!(
+        std::fs::read(&report.env_file_path).unwrap(),
+        orig_node_env,
+        "failed enroll must not mutate existing node.env"
     );
 
     // 6. Immediately connect using the written keypair + pinned control pubkey and verify Hello/Welcome!

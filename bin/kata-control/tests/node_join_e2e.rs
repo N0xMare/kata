@@ -229,3 +229,80 @@ async fn kata_control_node_join_token_enrolls_and_handshakes_against_live_server
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
+
+#[test]
+fn kata_control_node_join_token_out_writes_owner_only_0600_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let config_path = dir.path().join("kata.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[node]\nid = \"control-join-out-test\"\ndata_dir = {:?}\n\n\
+             [workers]\n\
+             dispatch_deadline_ms = 5000\n\
+             heartbeat_interval_ms = 2500\n\
+             heartbeat_grace_ms = 10000\n\
+             max_workers = 4\n\n\
+             [api]\nbind = \"127.0.0.1:0\"\n\
+             [api.auth]\ntype = \"disabled\"\n",
+            data_dir.display().to_string()
+        ),
+    )
+    .expect("write kata.toml");
+
+    let out_dir = dir.path().join("tokens");
+    let out_path = out_dir.join("worker-1.token");
+    let bin = env!("CARGO_BIN_EXE_kata-control");
+    let output = std::process::Command::new(bin)
+        .args([
+            "node",
+            "join-token",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--name",
+            "worker-out-1",
+            "--control-url",
+            "ws://127.0.0.1:9443",
+            "--slots",
+            "2",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run kata-control node join-token --out");
+    assert!(
+        output.status.success(),
+        "join-token --out failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout should be empty when --out is specified"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&out_path)
+            .expect("stat token file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "join-token --out file must have 0600 mode");
+    }
+
+    // No temp files left behind in out_dir.
+    let entries: Vec<_> = std::fs::read_dir(&out_dir)
+        .expect("read out_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["worker-1.token".to_owned()]);
+
+    let raw = std::fs::read_to_string(&out_path).expect("read written token");
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let (signed, _vk) =
+        SignedJoinToken::decode_and_verify(raw.trim(), now).expect("written token verifies");
+    assert_eq!(signed.payload.node_name, "worker-out-1");
+    assert_eq!(signed.payload.slots, 2);
+}

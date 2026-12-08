@@ -680,6 +680,58 @@ fn resolve_identity_dir_for_config(
     }
 }
 
+/// Write a secret-bearing file atomically with `0600` permissions from
+/// creation (sibling temp file created with `create_new` + `mode(0o600)`,
+/// `write_all`, `sync_all`, and atomic `rename`), avoiding any window where the
+/// secret is readable under the process umask.
+fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent directory {}", parent.display()))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", ulid::Ulid::new()));
+
+    let write_res: Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp secret file {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("commit secret file {}", path.display()));
+    }
+    Ok(())
+}
+
 fn open_node_registry_for_config(
     config_path: &Path,
     identity_dir_override: Option<&Path>,
@@ -770,17 +822,8 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
                 encoded
             };
             if let Some(out_path) = out {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&out_path, format!("{rendered}\n"))
+                write_secret_file_atomic(&out_path, format!("{rendered}\n").as_bytes())
                     .with_context(|| format!("write join token {}", out_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
-                        .with_context(|| format!("chmod 0600 {}", out_path.display()))?;
-                }
             } else {
                 println!("{rendered}");
             }
@@ -814,17 +857,8 @@ async fn run_node_command(action: NodeCommand) -> Result<()> {
                 .map_err(|err| anyhow::anyhow!("create join token: {err}"))?;
             let json = serde_json::to_string_pretty(&token).context("serialize JoinToken")?;
             if let Some(out_path) = out {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&out_path, format!("{json}\n"))
+                write_secret_file_atomic(&out_path, format!("{json}\n").as_bytes())
                     .with_context(|| format!("write join token {}", out_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
-                        .with_context(|| format!("chmod 0600 {}", out_path.display()))?;
-                }
             } else {
                 println!("{json}");
             }

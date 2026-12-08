@@ -198,10 +198,12 @@ pub fn run_join_cmd(args: JoinArgs) -> Result<()> {
 
 /// Core testable implementation of `kata-worker join`.
 ///
-/// Validates `raw_token` fail-closed at `now_unix` BEFORE creating any
-/// directory or keypair on disk, initializes owner-only `identity/` and `state/`
-/// directories, enrolls live against `kata-control`, and writes `0600` config
-/// and systemd unit files.
+/// Validates `raw_token` fail-closed at `now_unix`, resolves or generates the
+/// node Ed25519 keypair in memory, and completes live enrollment against
+/// `kata-control` BEFORE creating directories or mutating any files on disk.
+/// Only after `ControlJoinAccepted` verifies against the token's pinned control
+/// public key does it atomically commit owner-only `0700`/`0600` identity,
+/// config, env, and systemd unit files.
 pub async fn execute_join(
     raw_token: &str,
     data_dir: &Path,
@@ -226,31 +228,20 @@ pub async fn execute_join(
         None => payload.slots,
     };
 
-    // 3. Create owner-only (0700) node directories and initialize Ed25519 keypair (0600).
-    ensure_owner_only_dir(data_dir)?;
+    // 3. Load an existing node key read-only OR generate a fresh Ed25519 keypair
+    //    purely in memory. Do NOT create directories or touch control.ed25519.pub
+    //    until live enrollment succeeds.
     let state_dir = data_dir.join("state");
-    ensure_owner_only_dir(&state_dir)?;
     let identity_dir = data_dir.join("identity");
-    kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir)
-        .with_context(|| format!("verify node identity directory {}", identity_dir.display()))?;
-
     let node_key_file = identity_dir.join("node.ed25519.key");
-    let node_sk = kata_worker::remote_node::load_or_create_node_key(&node_key_file)
-        .with_context(|| format!("initialize node key {}", node_key_file.display()))?;
+    let (node_sk, generated_new_key) = if node_key_file.exists() {
+        let sk = kata_worker::remote_node::load_node_key(&node_key_file)
+            .with_context(|| format!("load existing node key {}", node_key_file.display()))?;
+        (sk, false)
+    } else {
+        (kata_worker::remote_node::generate_node_key(), true)
+    };
     let node_pubkey = hex::encode(node_sk.verifying_key().to_bytes());
-
-    let control_pubkey_file = identity_dir.join("control.ed25519.pub");
-    write_file_with_mode(
-        &control_pubkey_file,
-        format!("{}\n", payload.control_public_key_hex).as_bytes(),
-        0o644,
-    )
-    .with_context(|| {
-        format!(
-            "write pinned control pubkey {}",
-            control_pubkey_file.display()
-        )
-    })?;
 
     // 4. Perform live enrollment against kata-control and verify its signed ControlJoinAccepted
     //    frame against the token's pinned control Ed25519 verifying key + fresh nonce.
@@ -273,7 +264,31 @@ pub async fn execute_join(
     let granted_slots = accepted.payload.slots;
     let final_slots = effective_slots.min(granted_slots.max(1));
 
-    // 5. Write owner-only (0600) config, EnvironmentFile, and ready-to-run systemd unit.
+    // 5. Commit owner-only (0700) directories and atomic (0600/0644) identity,
+    //    config, EnvironmentFile, and systemd unit files ONLY after enroll succeeds.
+    ensure_owner_only_dir(data_dir)?;
+    ensure_owner_only_dir(&state_dir)?;
+    kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir)
+        .with_context(|| format!("verify node identity directory {}", identity_dir.display()))?;
+
+    if generated_new_key || !node_key_file.with_extension("pub").exists() {
+        kata_worker::remote_node::write_node_key_atomic(&node_key_file, &node_sk)
+            .with_context(|| format!("persist node key {}", node_key_file.display()))?;
+    }
+
+    let control_pubkey_file = identity_dir.join("control.ed25519.pub");
+    write_file_atomic(
+        &control_pubkey_file,
+        format!("{}\n", payload.control_public_key_hex).as_bytes(),
+        0o644,
+    )
+    .with_context(|| {
+        format!(
+            "write pinned control pubkey {}",
+            control_pubkey_file.display()
+        )
+    })?;
+
     let config = JoinedNodeConfig {
         version: 1,
         node_id: accepted.payload.node_id.clone(),
@@ -296,18 +311,18 @@ pub async fn execute_join(
 
     let config_path = data_dir.join("node.toml");
     let config_toml = toml::to_string_pretty(&config).context("serialize JoinedNodeConfig")?;
-    write_file_with_mode(&config_path, config_toml.as_bytes(), 0o600)
+    write_file_atomic(&config_path, config_toml.as_bytes(), 0o600)
         .with_context(|| format!("write node config {}", config_path.display()))?;
 
     let env_file_path = data_dir.join("node.env");
     let env_contents = render_env_file(&config);
-    write_file_with_mode(&env_file_path, env_contents.as_bytes(), 0o600)
+    write_file_atomic(&env_file_path, env_contents.as_bytes(), 0o600)
         .with_context(|| format!("write node env file {}", env_file_path.display()))?;
 
     let worker_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kata-worker"));
     let service_unit_path = data_dir.join("kata-worker.service");
     let service_contents = render_systemd_unit(&config, &env_file_path, &worker_bin);
-    write_file_with_mode(&service_unit_path, service_contents.as_bytes(), 0o644)
+    write_file_atomic(&service_unit_path, service_contents.as_bytes(), 0o644)
         .with_context(|| format!("write systemd unit {}", service_unit_path.display()))?;
 
     let connect_command = render_connect_command(&config);
@@ -377,7 +392,15 @@ fn resolve_data_dir(explicit: Option<PathBuf>, mode: JoinMode) -> Result<PathBuf
 }
 
 fn ensure_owner_only_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
         .with_context(|| format!("create directory {}", path.display()))?;
     #[cfg(unix)]
     {
@@ -388,28 +411,69 @@ fn ensure_owner_only_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_file_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = {
+        let mut opened = None;
+        for _ in 0..32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(mode);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    opened = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("create temp file {}", candidate.display()));
+                }
+            }
+        }
+        opened.ok_or_else(|| {
+            anyhow::anyhow!("failed to allocate unique temp file for {}", path.display())
+        })?
+    };
+
+    let write_res: Result<()> = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("commit {}", path.display()));
     }
     #[cfg(not(unix))]
-    {
-        let _ = mode;
-        std::fs::write(path, bytes)?;
-        Ok(())
-    }
+    let _ = mode;
+    Ok(())
 }
 
 fn render_env_file(cfg: &JoinedNodeConfig) -> String {
