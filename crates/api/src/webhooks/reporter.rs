@@ -20,8 +20,9 @@
 //!
 //! The stated residual: GitHub's listing is eventually consistent, so a `POST`
 //! that succeeded an instant before a second report's listing could be missed
-//! by it. Reports for one execution are issued serially by one sweeper, which
-//! keeps that window to a crash-and-restart inside GitHub's indexing delay.
+//! by it. Reconciliation is serialised process-wide (`WebhookService`'s report
+//! lock, with the report row read inside it), which keeps that window to a
+//! crash-and-restart inside GitHub's indexing delay.
 
 use std::time::Duration;
 
@@ -250,9 +251,19 @@ impl GitHubReporter {
         if config.token.trim().is_empty() {
             return Err(ReportError::Invalid("github token is empty".to_owned()));
         }
-        if !(config.api_base.starts_with("https://") || config.api_base.starts_with("http://")) {
+        let base = reqwest::Url::parse(&config.api_base).map_err(|e| {
+            ReportError::Invalid(format!("github api base {:?}: {e}", config.api_base))
+        })?;
+        if !matches!(base.scheme(), "https" | "http")
+            || !base.has_host()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
             return Err(ReportError::Invalid(format!(
-                "github api base {:?} is not an http(s) URL",
+                "github api base {:?} must be an http(s) URL with a host and no userinfo, \
+                 query or fragment",
                 config.api_base
             )));
         }
@@ -267,7 +278,10 @@ impl GitHubReporter {
             // is the process default either way.
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
+        // No redirects: the token is sent to the configured base and nowhere a
+        // response points it.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("kata/", env!("CARGO_PKG_VERSION")))
@@ -311,7 +325,7 @@ impl GitHubReporter {
             .map_err(|e| ReportError::Transport(format!("{what}: read body: {e}")))?;
         if !status.is_success() {
             let mut body = String::from_utf8_lossy(&bytes).into_owned();
-            body.truncate(512);
+            super::truncate_on_char_boundary(&mut body, 512);
             return Err(ReportError::Status {
                 what,
                 status: status.as_u16(),
@@ -451,11 +465,13 @@ impl GitHubReporter {
             .await?;
             return Ok(UpsertOutcome::Updated(id));
         }
-        let total = listing
-            .get("total_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if total > runs.len() as u64 {
+        // A listing that may have more pages proves no absence: one that says
+        // so, or one that does not say and came back full.
+        let at_bound = match listing.get("total_count").and_then(Value::as_u64) {
+            Some(total) => total > runs.len() as u64,
+            None => runs.len() >= PER_PAGE,
+        };
+        if at_bound {
             return Err(ReportError::ListingAtBound);
         }
         let created = self
@@ -539,6 +555,18 @@ mod tests {
         assert!(GitHubReporter::new(config("", "https://api.github.com", "kata")).is_err());
         assert!(GitHubReporter::new(config("t", "file:///etc", "kata")).is_err());
         assert!(GitHubReporter::new(config("t", "https://api.github.com", "a&b")).is_err());
+        for base in [
+            "https://user:pw@api.github.com",
+            "https://api.github.com/?x=1",
+            "https://api.github.com/#f",
+            "not a url",
+        ] {
+            assert!(
+                GitHubReporter::new(config("t", base, "kata")).is_err(),
+                "{base}"
+            );
+        }
+        assert!(GitHubReporter::new(config("t", "https://ghe.example/api/v3/", "kata")).is_ok());
         let debug = format!("{:?}", config("ghs_secret", "https://x", "kata"));
         assert!(!debug.contains("ghs_secret"));
     }

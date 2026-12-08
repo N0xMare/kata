@@ -26,9 +26,9 @@
 //! # Durable schema
 //!
 //! `PRAGMA user_version` is [`SCHEMA_VERSION`]. A file at any other version is
-//! refused, naming the recourse: point the webhook state path at a new, empty
-//! directory. The file is opened `SQLITE_OPEN_NOFOLLOW` inside a directory
-//! that must not itself be a symlink, created owner-only.
+//! refused untouched, naming the recourse: point the webhook state path at a
+//! new, empty directory. The directory (`0700`) and file (`0600`) must be
+//! owner-only and not symlinks; [`WebhookStore::open`] states every refusal.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -203,71 +203,55 @@ const DELIVERY_COLUMNS: &str = "delivery_id, trigger_id, event, payload_sha256, 
 impl WebhookStore {
     /// Open (creating when absent) `<state_dir>/webhooks.db`.
     ///
+    /// Every refusal below is decided BEFORE the first pragma or write, so a
+    /// refused file is left byte-for-byte as found, with no WAL sidecar spawned:
+    ///
+    /// * `state_dir` must be a real directory (not a symlink) owned by this
+    ///   process's effective uid with no group or other access (`0700`); it is
+    ///   created that way when absent.
+    /// * `webhooks.db` must be a regular file (not a symlink) owned by the same
+    ///   uid with no group or other access (`0600`); it is created `0600` when
+    ///   absent, and SQLite gives its `-wal` / `-shm` the same mode.
+    /// * An existing non-empty file must be a SQLite database whose header
+    ///   `user_version` is [`SCHEMA_VERSION`]; a header at any other version
+    ///   (including `0`: this store stamps its version in the very transaction
+    ///   that first writes the file) is refused. The stamp is read again on the
+    ///   open connection, which also sees one held in an uncheckpointed WAL.
+    ///
     /// # Errors
     ///
-    /// Refuses a `state_dir` or db path that is a symlink, a schema version other
-    /// than [`SCHEMA_VERSION`], and any SQLite failure.
+    /// [`WebhookError::Config`] for each refusal above (naming the recourse), and
+    /// any SQLite failure.
     pub fn open(state_dir: &Path) -> Result<Self, WebhookError> {
-        match std::fs::symlink_metadata(state_dir) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(WebhookError::Config(format!(
-                    "webhook state path {} is not a real directory (a symlink or a file)",
-                    state_dir.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                create_owner_only_dir(state_dir)?;
-            }
-            Err(error) => {
-                return Err(WebhookError::Config(format!(
-                    "webhook state path {}: {error}",
-                    state_dir.display()
-                )));
-            }
-        }
+        prepare_state_dir(state_dir)?;
         let path = state_dir.join(DB_FILE);
+        let fresh = prepare_db_file(&path)? || refuse_foreign_header(&path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(&path, flags)
             .map_err(|error| WebhookError::Config(format!("open {}: {error}", path.display())))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(storage("busy_timeout"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(storage("journal_mode"))?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(storage("synchronous"))?;
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage("user_version"))?;
         match version {
-            0 => {
-                let tables: i64 = conn
-                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
-                    .map_err(storage("inspect schema"))?;
-                if tables != 0 {
-                    return Err(WebhookError::Config(format!(
-                        "{} has tables but no webhook schema version; point the webhook \
-                         state path at a new, empty directory",
-                        path.display()
-                    )));
-                }
+            0 if fresh => {
+                // In rollback-journal mode, so the version is stamped in the same
+                // transaction that first writes the file; WAL is switched on after.
                 conn.execute_batch(&format!(
                     "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))
                 .map_err(storage("create schema"))?;
             }
             SCHEMA_VERSION => {}
-            other => {
-                return Err(WebhookError::Config(format!(
-                    "{} is webhook schema version {other}; this build reads version \
-                     {SCHEMA_VERSION}. Point the webhook state path at a new, empty directory",
-                    path.display()
-                )));
-            }
+            other => return Err(foreign_version(&path, other)),
         }
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(storage("journal_mode"))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(storage("synchronous"))?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -320,7 +304,9 @@ impl WebhookStore {
         let received = now_ms();
         let mut claimed = Vec::new();
         for trigger_id in trigger_ids {
-            if existing.iter().any(|row| &row.trigger_id == trigger_id) {
+            if existing.iter().any(|row| &row.trigger_id == trigger_id)
+                || claimed.iter().any(|id| id == trigger_id)
+            {
                 continue;
             }
             tx.execute(
@@ -558,6 +544,19 @@ impl WebhookStore {
             .collect()
     }
 
+    /// The open report of `execution_id` — `None` when it is untracked or
+    /// already reported terminal.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
+    pub fn open_report(&self, execution_id: &str) -> Result<Option<ReportRow>, WebhookError> {
+        Ok(self
+            .open_reports()?
+            .into_iter()
+            .find(|row| row.execution_id == execution_id))
+    }
+
     /// Record that `execution_id`'s reports now show `reported`.
     ///
     /// # Errors
@@ -580,25 +579,251 @@ impl WebhookStore {
     }
 }
 
-fn create_owner_only_dir(dir: &Path) -> Result<(), WebhookError> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+const RECOURSE: &str = "point the webhook state path at a new, empty directory";
+
+fn foreign_version(path: &Path, version: i64) -> WebhookError {
+    WebhookError::Config(format!(
+        "{} is webhook schema version {version}; this build reads version {SCHEMA_VERSION}. \
+         Refusing it untouched: {RECOURSE}",
+        path.display()
+    ))
+}
+
+/// Refuse `meta` unless it is owned by this process's effective uid with no
+/// group or other permission bits.
+fn require_owner_only(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    want: &str,
+) -> Result<(), WebhookError> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = rustix::process::geteuid().as_raw();
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != euid || mode & 0o077 != 0 {
+        return Err(WebhookError::Config(format!(
+            "{} must be owned by uid {euid} with mode {want} (no group or other access); it is \
+             uid {} mode {mode:04o}",
+            path.display(),
+            meta.uid()
+        )));
     }
-    builder.create(dir).map_err(|error| {
-        WebhookError::Config(format!(
-            "create webhook state directory {}: {error}",
-            dir.display()
-        ))
-    })
+    Ok(())
+}
+
+/// Create `state_dir` `0700` when absent; otherwise require a real, owner-only
+/// directory.
+fn prepare_state_dir(state_dir: &Path) -> Result<(), WebhookError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let meta = match std::fs::symlink_metadata(state_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(state_dir)
+                .map_err(|error| {
+                    WebhookError::Config(format!(
+                        "create webhook state directory {}: {error}",
+                        state_dir.display()
+                    ))
+                })?;
+            std::fs::symlink_metadata(state_dir).map_err(|error| {
+                WebhookError::Config(format!(
+                    "webhook state path {}: {error}",
+                    state_dir.display()
+                ))
+            })?
+        }
+        Err(error) => {
+            return Err(WebhookError::Config(format!(
+                "webhook state path {}: {error}",
+                state_dir.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(WebhookError::Config(format!(
+            "webhook state path {} is not a real directory (a symlink or a file)",
+            state_dir.display()
+        )));
+    }
+    require_owner_only(state_dir, &meta, "0700")
+}
+
+/// Create `webhooks.db` `0600` when absent (returning `true`); otherwise require
+/// a regular, owner-only file (returning `false`).
+fn prepare_db_file(path: &Path) -> Result<bool, WebhookError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(WebhookError::Config(format!(
+                    "{} is not a regular file (a symlink, directory or device)",
+                    path.display()
+                )));
+            }
+            require_owner_only(path, &meta, "0600")?;
+            for sidecar in ["-wal", "-shm", "-journal"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(sidecar);
+                let sidecar_path = Path::new(&name);
+                match std::fs::symlink_metadata(sidecar_path) {
+                    Ok(sidecar_meta) => {
+                        if !sidecar_meta.file_type().is_file() {
+                            return Err(WebhookError::Config(format!(
+                                "{} is not a regular file (a symlink, directory or device)",
+                                sidecar_path.display()
+                            )));
+                        }
+                        require_owner_only(sidecar_path, &sidecar_meta, "0600")?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(WebhookError::Config(format!(
+                            "{}: {error}",
+                            sidecar_path.display()
+                        )));
+                    }
+                }
+            }
+            Ok(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for sidecar in ["-wal", "-shm", "-journal"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(sidecar);
+                if std::fs::symlink_metadata(&name).is_ok() {
+                    return Err(WebhookError::Config(format!(
+                        "{} is absent but its {sidecar} sidecar is present; {RECOURSE}",
+                        path.display()
+                    )));
+                }
+            }
+            // `create_new` is O_CREAT|O_EXCL: it never follows a symlink.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|error| {
+                    WebhookError::Config(format!("create {}: {error}", path.display()))
+                })?;
+            Ok(true)
+        }
+        Err(error) => Err(WebhookError::Config(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// Decide an existing file's schema version from its header bytes, opening it
+/// `O_NOFOLLOW` read-only, before SQLite touches it. `Ok(true)`: the file is
+/// empty (an earlier open crashed before its first write) and is fresh.
+fn refuse_foreign_header(path: &Path) -> Result<bool, WebhookError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut header = Vec::with_capacity(100);
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+        .and_then(|file| file.take(100).read_to_end(&mut header))
+        .map_err(|error| WebhookError::Config(format!("read {}: {error}", path.display())))?;
+    if header.is_empty() {
+        return Ok(true);
+    }
+    if header.len() < 100 || !header.starts_with(b"SQLite format 3\0") {
+        return Err(WebhookError::Config(format!(
+            "{} is not a SQLite database; {RECOURSE}",
+            path.display()
+        )));
+    }
+    let version = i64::from(u32::from_be_bytes([
+        header[60], header[61], header[62], header[63],
+    ]));
+    if version == SCHEMA_VERSION {
+        Ok(false)
+    } else {
+        Err(foreign_version(path, version))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    /// A fresh store is owner-only end to end: the directory `0700`, the db and
+    /// both WAL sidecars `0600`.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_store_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let store = WebhookStore::open(&state).unwrap();
+        store.claim("d", "ping", "h", &["t".to_owned()]).unwrap();
+        assert_eq!(mode(&state), 0o700);
+        for file in [DB_FILE, "webhooks.db-wal", "webhooks.db-shm"] {
+            assert_eq!(mode(&state.join(file)), 0o600, "{file}");
+        }
+    }
+
+    /// An existing state directory or db file readable by group or other is
+    /// refused, not silently used.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_readable_state_dir_or_db_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let open_dir = dir.path().join("open-dir");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let error = WebhookStore::open(&open_dir).unwrap_err().to_string();
+        assert!(error.contains("0700"), "{error}");
+        assert!(!open_dir.join(DB_FILE).exists(), "nothing was created");
+
+        let state = dir.path().join("state");
+        drop(WebhookStore::open(&state).unwrap());
+        std::fs::set_permissions(state.join(DB_FILE), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let error = WebhookStore::open(&state).unwrap_err().to_string();
+        assert!(error.contains("0600"), "{error}");
+    }
+
+    /// A db at a foreign schema version is refused BEFORE any pragma: its bytes
+    /// are unchanged and no WAL sidecar appears.
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_version_db_is_refused_without_being_touched() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = state.join(DB_FILE);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE other (x); PRAGMA user_version = 7;")
+            .unwrap();
+        drop(conn);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = Sha256::digest(std::fs::read(&path).unwrap());
+        let error = WebhookStore::open(&state).unwrap_err().to_string();
+        assert!(error.contains("version 7"), "{error}");
+        assert_eq!(Sha256::digest(std::fs::read(&path).unwrap()), before);
+        assert!(!state.join("webhooks.db-wal").exists());
+        assert!(!state.join("webhooks.db-shm").exists());
+
+        std::fs::write(&path, b"not a database at all, just text").unwrap();
+        assert!(WebhookStore::open(&state).is_err());
+    }
 
     #[test]
     fn claims_are_taken_once_and_a_different_payload_conflicts() {
@@ -623,6 +848,15 @@ mod tests {
         store.release("d1", "b").unwrap();
         let retry = store.claim("d1", "pull_request", "h1", &ids).unwrap();
         assert_eq!(retry.claimed, ["b"]);
+        let dup = store
+            .claim(
+                "d-dup",
+                "pull_request",
+                "h1",
+                &["x".to_owned(), "x".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(dup.claimed, ["x"]);
     }
 
     #[test]
@@ -638,13 +872,16 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&state, &link).unwrap();
             assert!(WebhookStore::open(&link).is_err());
             let fresh = dir.path().join("fresh");
             std::fs::create_dir(&fresh).unwrap();
+            std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::os::unix::fs::symlink(state.join(DB_FILE), fresh.join(DB_FILE)).unwrap();
-            assert!(WebhookStore::open(&fresh).is_err());
+            let err = WebhookStore::open(&fresh).unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{err}");
         }
     }
 }

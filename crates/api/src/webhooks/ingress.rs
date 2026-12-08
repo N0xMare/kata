@@ -26,6 +26,8 @@ use crate::state::AppState;
 
 /// The marker's `stage=` for a whole-run report.
 const REPORT_STAGE: &str = "run";
+/// The longest failure text a report summary carries.
+const SUMMARY_ERROR_BYTES: usize = 1000;
 /// The largest admission response body read back.
 const ADMISSION_RESPONSE_LIMIT: usize = 64 * 1024;
 
@@ -332,21 +334,33 @@ async fn track_and_report(
         warn!(%error, execution_id, "could not record the report to keep");
         return;
     }
-    if let Err(error) = reconcile_report(state, service, &row).await {
+    if let Err(error) = reconcile_report(state, service, &row.execution_id).await {
         warn!(%error, execution_id, "first report failed; the sweeper retries");
     }
 }
 
-/// Make `row`'s reports show the execution's current status. Returns whether
-/// anything was written.
+/// Make `execution_id`'s reports show the execution's current status. Returns
+/// whether anything was written.
+///
+/// Holds the service's report lock throughout, and reads the report row INSIDE
+/// it: two reconcilers can then never both observe "absent" and both create.
 async fn reconcile_report(
     state: &AppState,
     service: &WebhookService,
-    row: &ReportRow,
+    execution_id: &str,
 ) -> Result<bool, String> {
     let Some(reporter) = service.reporter() else {
         return Ok(false);
     };
+    let _serial = service.report_lock().lock().await;
+    let Some(row) = service
+        .store()
+        .open_report(execution_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    let row = &row;
     let Some(executor) = state.workflow_executor.as_ref() else {
         return Err("no workflow executor on this node".to_owned());
     };
@@ -358,17 +372,7 @@ async fn reconcile_report(
     if row.last_reported.as_deref() == Some(status.tag()) {
         return Ok(false);
     }
-    let summary = match (&record.error, record.status.is_terminal()) {
-        (Some(error), true) => {
-            let mut error = error.clone();
-            error.truncate(1000);
-            format!("Admitted by trigger `{}`. Error: {error}", row.trigger_id)
-        }
-        _ => format!(
-            "Admitted by trigger `{}` from delivery `{}`.",
-            row.trigger_id, row.delivery_id
-        ),
-    };
+    let summary = report_summary(row, record.error.as_deref(), record.status.is_terminal());
     let report = RunReport {
         execution_id: row.execution_id.clone(),
         workflow: record.workflow_name.clone(),
@@ -441,7 +445,7 @@ pub async fn sweep(state: &AppState, now_ms: u64) -> SweepReport {
     match service.store().open_reports() {
         Ok(rows) => {
             for row in &rows {
-                match reconcile_report(state, &service, row).await {
+                match reconcile_report(state, &service, &row.execution_id).await {
                     Ok(true) => report.reports_updated += 1,
                     Ok(false) => {}
                     Err(error) => report
@@ -522,4 +526,56 @@ pub fn spawn_sweeper(state: AppState, period: Duration) -> tokio::task::JoinHand
             }
         }
     })
+}
+
+/// The human paragraph of a report: the error of a terminal failure (bounded
+/// to [`SUMMARY_ERROR_BYTES`]), else the trigger and delivery that admitted it.
+fn report_summary(row: &ReportRow, error: Option<&str>, terminal: bool) -> String {
+    match (error, terminal) {
+        (Some(error), true) => {
+            let mut error = error.to_owned();
+            super::truncate_on_char_boundary(&mut error, SUMMARY_ERROR_BYTES);
+            format!("Admitted by trigger `{}`. Error: {error}", row.trigger_id)
+        }
+        _ => format!(
+            "Admitted by trigger `{}` from delivery `{}`.",
+            row.trigger_id, row.delivery_id
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> ReportRow {
+        ReportRow {
+            execution_id: "E".to_owned(),
+            delivery_id: "d".to_owned(),
+            trigger_id: "t".to_owned(),
+            repo: "a/b".to_owned(),
+            number: Some(1),
+            head_sha: None,
+            comment: true,
+            check_run: false,
+            last_reported: None,
+        }
+    }
+
+    /// A failure message whose byte `SUMMARY_ERROR_BYTES` falls inside a
+    /// multi-byte character is cut at the character before it, never split
+    /// (a split would panic the sweeper on every pass).
+    #[test]
+    fn a_multibyte_error_is_truncated_on_a_char_boundary() {
+        // 999 ASCII bytes, then a 3-byte `—` spanning bytes 999..1002.
+        let error = format!("{}—tail", "x".repeat(SUMMARY_ERROR_BYTES - 1));
+        let summary = report_summary(&row(), Some(&error), true);
+        assert!(
+            summary.ends_with(&"x".repeat(SUMMARY_ERROR_BYTES - 1)),
+            "{summary}"
+        );
+        let emoji = "🦀".repeat(SUMMARY_ERROR_BYTES);
+        let summary = report_summary(&row(), Some(&emoji), true);
+        assert!(summary.len() < SUMMARY_ERROR_BYTES + 64);
+    }
 }

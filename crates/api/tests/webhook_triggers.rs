@@ -101,9 +101,13 @@ impl Rig {
         String::from_utf8(bytes).unwrap()
     }
 
+    fn webhook_state_dir(&self) -> std::path::PathBuf {
+        self.webhook_dir.path().join("webhooks")
+    }
+
     fn webhook_db(&self) -> Connection {
         Connection::open_with_flags(
-            self.webhook_dir.path().join("webhooks.db"),
+            self.webhook_state_dir().join("webhooks.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap()
@@ -155,7 +159,14 @@ fn state_for(stack: &common::ExecutorStack, webhooks: Option<WebhookService>) ->
 fn rig_with(secret: Option<&str>, reporter: Option<GitHubReporterConfig>) -> Rig {
     let stack = common::boot_executor();
     let webhook_dir = tempfile::tempdir().unwrap();
-    let state = state_for(&stack, Some(service(webhook_dir.path(), secret, reporter)));
+    let state = state_for(
+        &stack,
+        Some(service(
+            &webhook_dir.path().join("webhooks"),
+            secret,
+            reporter,
+        )),
+    );
     let router = ApiServer::build(&kata_test_utils::disabled_auth_config(), state.clone())
         .unwrap()
         .into_router();
@@ -268,7 +279,10 @@ async fn ingress_without_a_secret_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let secretless = ApiServer::build(
         &kata_test_utils::disabled_auth_config(),
-        state_for(&stack, Some(service(dir.path(), None, None))),
+        state_for(
+            &stack,
+            Some(service(&dir.path().join("webhooks"), None, None)),
+        ),
     )
     .unwrap()
     .into_router();
@@ -691,7 +705,7 @@ async fn a_cron_slot_admits_at_most_once_across_sweeps_and_restarts() {
     // A control restart: a new service over the same state directory.
     let restarted = state_for(
         &rig.stack,
-        Some(service(rig.webhook_dir.path(), Some(SECRET), None)),
+        Some(service(&rig.webhook_state_dir(), Some(SECRET), None)),
     );
     assert!(sweep(&restarted, at + 50_000).await.fired.is_empty());
     assert_eq!(rig.invocation_count(), 1);
@@ -726,6 +740,32 @@ struct MockGitHub {
     /// `METHOD path` of every request.
     log: Vec<String>,
     unauthorized: usize,
+    /// Answer every listing with this status and [`FAILURE_BODY`].
+    fail_listings: Option<StatusCode>,
+    /// Hold every listing this long before answering.
+    listing_delay: std::time::Duration,
+}
+
+/// An error body whose byte 512 falls inside a 3-byte `—`.
+fn failure_body() -> String {
+    format!("{}{}", "x".repeat(511), "—".repeat(64))
+}
+
+/// The mock's listing preamble: log, apply the configured delay, and answer the
+/// configured failure (or `None` to proceed).
+async fn listing_gate(
+    gh: &Gh,
+    headers: &HeaderMap,
+    line: String,
+) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    record(gh, headers, line);
+    let (delay, fail) = {
+        let gh = gh.lock().unwrap();
+        (gh.listing_delay, gh.fail_listings)
+    };
+    tokio::time::sleep(delay).await;
+    fail.map(|status| (status, failure_body()).into_response())
 }
 
 type Gh = Arc<Mutex<MockGitHub>>;
@@ -745,8 +785,11 @@ async fn list_comments(
     headers: HeaderMap,
     AxPath((_owner, _repo, number)): AxPath<(String, String, u64)>,
     Query(query): Query<BTreeMap<String, String>>,
-) -> axum::Json<Value> {
-    record(&gh, &headers, format!("GET comments {number}"));
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(failure) = listing_gate(&gh, &headers, format!("GET comments {number}")).await {
+        return failure;
+    }
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let per_page: usize = query
         .get("per_page")
@@ -761,7 +804,7 @@ async fn list_comments(
         .take(per_page)
         .map(|(id, _, body)| json!({"id": id, "body": body}))
         .collect();
-    axum::Json(json!(items))
+    axum::Json(json!(items)).into_response()
 }
 
 async fn create_comment(
@@ -797,8 +840,11 @@ async fn list_check_runs(
     headers: HeaderMap,
     AxPath((_owner, _repo, sha)): AxPath<(String, String, String)>,
     Query(query): Query<BTreeMap<String, String>>,
-) -> axum::Json<Value> {
-    record(&gh, &headers, "GET check-runs".to_owned());
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if let Some(failure) = listing_gate(&gh, &headers, "GET check-runs".to_owned()).await {
+        return failure;
+    }
     let gh = gh.lock().unwrap();
     let runs: Vec<Value> = gh
         .check_runs
@@ -811,7 +857,7 @@ async fn list_check_runs(
         })
         .cloned()
         .collect();
-    axum::Json(json!({"total_count": runs.len(), "check_runs": runs}))
+    axum::Json(json!({"total_count": runs.len(), "check_runs": runs})).into_response()
 }
 
 async fn create_check_run(
@@ -957,7 +1003,7 @@ async fn reports_are_created_once_and_updated_in_place() {
     );
 
     // Lose the record of the last report, as a crash after the write would.
-    let conn = Connection::open(rig.webhook_dir.path().join("webhooks.db")).unwrap();
+    let conn = Connection::open(rig.webhook_state_dir().join("webhooks.db")).unwrap();
     conn.execute(
         "UPDATE webhook_reports SET last_reported = NULL, terminal = 0",
         [],
@@ -1077,4 +1123,86 @@ async fn a_full_comment_listing_refuses_to_create() {
         .unwrap_err();
     assert!(error.to_string().contains("bound"), "{error}");
     assert_eq!(count(&gh, "POST"), 0);
+}
+
+/// A GitHub error body whose truncation point falls inside a multi-byte
+/// character is reported as an error, never a panic.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn a_multibyte_github_error_body_is_an_error_not_a_panic() {
+    let (gh, base, _server) = mock_github().await;
+    gh.lock().unwrap().fail_listings = Some(StatusCode::UNPROCESSABLE_ENTITY);
+    let reporter = GitHubReporter::new(reporter_config(&base)).unwrap();
+    let report = RunReport {
+        execution_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+        workflow: "w".to_owned(),
+        stage: "run".to_owned(),
+        status: ReportStatus::Queued,
+        summary: "s".to_owned(),
+    };
+    let error = reporter
+        .upsert_comment("acme/widgets", 3, &report)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("422"), "{error}");
+    assert!(error.len() < 1024, "the body is bounded: {error}");
+    let error = reporter
+        .upsert_check_run("acme/widgets", SHA, &report)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("422"), "{error}");
+}
+
+/// Reports for one execution are reconciled one at a time: four concurrent
+/// sweeps over a report nobody has made yet (the first attempt at admission
+/// failed) create ONE comment and ONE Check Run, even with GitHub's listings slow
+/// enough that every sweep would otherwise observe "absent" before any writes.
+#[kata_test_utils::kata_timeout]
+#[tokio::test]
+async fn concurrent_reconcilers_create_each_report_once() {
+    let (gh, base, _server) = mock_github().await;
+    gh.lock().unwrap().fail_listings = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let rig = rig_with(Some(SECRET), Some(reporter_config(&base)));
+    let rule = pr_rule("pr", json!({"comment": true, "check_run": true}));
+    assert_eq!(register(&rig.router, &rule).await.0, StatusCode::CREATED);
+    let payload = pr_payload("opened", "acme/widgets", 42);
+    let (status, body) = deliver(&rig.router, "pull_request", "d-race", &payload, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        count(&gh, "POST"),
+        0,
+        "the first report failed at the listing"
+    );
+
+    {
+        let mut gh = gh.lock().unwrap();
+        gh.fail_listings = None;
+        gh.listing_delay = std::time::Duration::from_millis(150);
+    }
+    let (a, b, c, d) = tokio::join!(
+        sweep(&rig.state, 0),
+        sweep(&rig.state, 0),
+        sweep(&rig.state, 0),
+        sweep(&rig.state, 0)
+    );
+    for report in [&a, &b, &c, &d] {
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+    assert_eq!(
+        count(&gh, "POST comment"),
+        1,
+        "{:?}",
+        gh.lock().unwrap().log
+    );
+    assert_eq!(
+        count(&gh, "POST check-run"),
+        1,
+        "{:?}",
+        gh.lock().unwrap().log
+    );
+    let gh = gh.lock().unwrap();
+    assert_eq!(gh.comments.len(), 1);
+    assert_eq!(gh.check_runs.len(), 1);
 }

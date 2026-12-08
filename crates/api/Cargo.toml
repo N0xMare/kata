@@ -47,6 +47,8 @@ thiserror.workspace = true
 sha2.workspace = true
 # `webhooks.db`, the webhook delivery ledger and trigger registry.
 rusqlite.workspace = true
+# `webhooks.db`'s owner check (effective uid) and `O_NOFOLLOW` header read.
+rustix.workspace = true
 # The GitHub reporter's REST client, and the crypto provider it installs.
 reqwest.workspace = true
 rustls.workspace = true

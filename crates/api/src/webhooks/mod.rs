@@ -35,6 +35,15 @@ pub use reporter::{GitHubReporter, GitHubReporterConfig};
 pub use store::{PutTrigger, WebhookStore};
 pub use trigger::{TriggerRule, ValidatedTrigger};
 
+/// Cut `text` to at most `max_bytes`, at the last character boundary at or
+/// before it. `String::truncate` at a raw byte index panics inside a multi-byte
+/// character, and the texts cut here (execution errors, GitHub error bodies) are
+/// arbitrary UTF-8.
+pub(crate) fn truncate_on_char_boundary(text: &mut String, max_bytes: usize) {
+    let cut = text.floor_char_boundary(max_bytes);
+    text.truncate(cut);
+}
+
 /// A webhook-subsystem failure, classed by what the caller should do.
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
@@ -70,6 +79,10 @@ pub struct WebhookService {
     secret: Option<WebhookSecret>,
     store: WebhookStore,
     reporter: Option<GitHubReporter>,
+    /// Serialises report reconciliation process-wide: the observer's "absent"
+    /// answer is only sound if no other reconciler can write between it and
+    /// the `POST` it licenses.
+    report_lock: tokio::sync::Mutex<()>,
 }
 
 impl WebhookService {
@@ -90,6 +103,7 @@ impl WebhookService {
             secret: config.github_secret,
             store,
             reporter,
+            report_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -105,6 +119,10 @@ impl WebhookService {
 
     pub(crate) fn reporter(&self) -> Option<&GitHubReporter> {
         self.reporter.as_ref()
+    }
+
+    pub(crate) fn report_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.report_lock
     }
 
     /// Validate and register `rule`.

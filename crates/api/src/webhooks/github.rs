@@ -342,7 +342,8 @@ pub fn parse_event(kind: GitHubEventKind, body: &[u8]) -> Result<GitHubEvent, St
         }
         GitHubEventKind::IssueComment => {
             event.number = Some(required_number(&["issue", "number"])?);
-            event.is_pull_request = at(&payload, &["issue", "pull_request"]).is_some();
+            event.is_pull_request =
+                at(&payload, &["issue", "pull_request"]).is_some_and(|pr| !pr.is_null());
             event.labels = labels_at(&payload, &["issue", "labels"]);
             event.author_association = str_at(&payload, &["comment", "author_association"]);
             event.comment_body = str_at(&payload, &["comment", "body"]);
@@ -579,6 +580,17 @@ mod tests {
         .unwrap();
         assert!(event.is_pull_request);
         assert_eq!(event.comment_body.as_deref(), Some("/kata run fast"));
+        let mut on_issue = comment.clone();
+        on_issue["issue"]["pull_request"] = Value::Null;
+        let event = parse_event(
+            GitHubEventKind::IssueComment,
+            on_issue.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            !event.is_pull_request,
+            "a null pull_request is a plain issue"
+        );
         assert_eq!(event.author_association.as_deref(), Some("OWNER"));
     }
 

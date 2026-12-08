@@ -26,7 +26,7 @@ subsystem, and `AppState::with_webhooks` attaches it:
 
 | Field | Meaning |
 | --- | --- |
-| `state_dir` | Directory for `webhooks.db`, created `0700` when absent. It must not be a symlink. |
+| `state_dir` | A dedicated directory for `webhooks.db`, created `0700` when absent. An existing one must be a real directory (not a symlink), owned by the main's uid, with no group or other access. Do not use the data directory's top level: boot refuses databases there that its durable-asset map does not declare. Use a subdirectory such as `<data_dir>/webhooks`. |
 | `github_secret` | The GitHub hook's shared secret (`WebhookSecret::new`, which refuses an empty one). If it is `None`, GitHub ingress is refused. |
 | `reporter` | `GitHubReporterConfig { api_base, token, check_name }`. If it is `None`, no reports are made. |
 
@@ -237,6 +237,13 @@ never creates a second one. The stated residual: GitHub's listings are
 eventually consistent. If a crash and restart both fall inside GitHub's
 indexing delay, a just-created comment could be missed by the next listing.
 
+Report reconciliation is serialised within the main: one lock covers the
+admission-time report and every sweep. The report row is read inside that lock,
+so two reconcilers can never both observe "absent" and both create. The reporter
+follows no redirects, which keeps the token from being sent anywhere a response
+points. `api_base` must be an `http(s)` URL with no userinfo, query or fragment.
+Error bodies and failure text are cut at a character boundary.
+
 The token needs `issues: write` / `pull_requests: write` for comments and
 `checks: write` for Check Runs. GitHub grants `checks: write` only to GitHub App
 installation tokens. A report that fails, including a refusal from GitHub, stays
@@ -245,9 +252,14 @@ open, and the next sweep observes it and retries.
 ## `webhooks.db`
 
 This is a dedicated SQLite file, opened `SQLITE_OPEN_NOFOLLOW` in WAL mode with
-`synchronous = FULL`. It is never `operational.db`, and no operational schema
+`synchronous = FULL`. It is created `0600` (SQLite gives `-wal` and `-shm` the
+same mode). An existing file must be a regular file owned by the main's uid with
+no group or other access. Its header `user_version` is read by plain
+`O_NOFOLLOW` I/O before SQLite opens it, so a refused file is left byte-for-byte
+as found, with no sidecar created. It is never `operational.db`, and no operational schema
 version depends on it. Its tables are `webhook_deliveries` (the ledger),
-`webhook_triggers` and `webhook_reports`. `PRAGMA user_version` is 1. kata
-refuses a file at any other version, and also a non-empty file with no version.
+`webhook_triggers` and `webhook_reports`. `PRAGMA user_version` is 1, stamped in
+the transaction that first writes the file. kata refuses a file at any other
+version, including a non-empty file at version 0.
 The recourse for either refusal is to point the webhook state path at a new,
 empty directory.
