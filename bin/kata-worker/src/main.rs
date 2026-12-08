@@ -103,6 +103,9 @@ enum Command {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Enroll this remote execution node with `kata-control` in a single command
+    /// using a signed join token from `kata-control node join-token`.
+    Join(Box<kata_worker_bin::join::JoinArgs>),
     /// Connect outbound over WebSocket to `kata-control --node-session-listen`
     /// (zero inbound ports on this host; certifies rootless OCI before dialing).
     Connect(Box<ConnectArgs>),
@@ -405,6 +408,7 @@ fn main() -> Result<()> {
             println!("{}", hex::encode(sk.verifying_key().to_bytes()));
             Ok(())
         }
+        Command::Join(args) => kata_worker_bin::join::run_join_cmd(*args),
         Command::Connect(args) => {
             let ConnectArgs {
                 control_url,

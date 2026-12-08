@@ -11,4 +11,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod join;
 pub mod pidfile;

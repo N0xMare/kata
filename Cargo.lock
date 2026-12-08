@@ -3951,6 +3951,7 @@ name = "kata-node-session"
 version = "0.0.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "futures",
@@ -4284,7 +4285,9 @@ dependencies = [
  "kata-content-contract",
  "kata-content-plane",
  "kata-core",
+ "kata-crypto",
  "kata-firecracker-protocol",
+ "kata-node-session",
  "kata-release-digest",
  "kata-types",
  "kata-worker",
@@ -4295,6 +4298,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

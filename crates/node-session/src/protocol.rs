@@ -19,6 +19,10 @@ pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 2;
 /// Domain separation prefix for Ed25519 session handshake signatures.
 pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v2\0";
 
+/// Discriminator tag in [`NodeJoinRequest::frame`] distinguishing one-shot
+/// node enrollment from a [`NodeHello`] session handshake on `--node-session-listen`.
+pub const NODE_JOIN_FRAME_TAG: &str = "node_join";
+
 const fn default_intake_schema_version() -> i64 {
     INTAKE_JOURNAL_SCHEMA_VERSION
 }
@@ -283,6 +287,158 @@ pub enum ControlHandshakeResponse {
     },
 }
 
+/// Unsigned payload signed by the joining node's newly-generated Ed25519 key in
+/// [`NodeJoinRequest`], proving possession of the private key for `node_public_key_hex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeJoinPayload {
+    /// Protocol version (`NODE_SESSION_PROTOCOL_VERSION`).
+    pub protocol_version: u32,
+    /// Single-use join token ULID from `kata-control node join-token`.
+    pub token_id: String,
+    /// Single-use 256-bit enrollment secret (64 lowercase hex chars).
+    pub secret_hex: String,
+    /// Joining node's Ed25519 public key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Fresh 32-byte random nonce (64 lowercase hex chars) echoed in [`ControlJoinAccepted`].
+    pub node_nonce_hex: String,
+    /// Kata release string of the joining worker.
+    pub release: String,
+}
+
+/// First-frame enrollment request sent by `kata-worker join <token>` over the
+/// `--node-session-listen` WebSocket endpoint to atomically consume a single-use
+/// join token and register `node_public_key_hex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeJoinRequest {
+    /// Must equal [`NODE_JOIN_FRAME_TAG`] (`"node_join"`).
+    pub frame: String,
+    /// Signed enrollment claim payload.
+    pub payload: NodeJoinPayload,
+    /// Proof-of-possession Ed25519 signature over
+    /// `NODE_SESSION_DOMAIN || "node-join\0" || canonical_json(payload)`.
+    pub signature_hex: String,
+}
+
+impl NodeJoinRequest {
+    /// Sign `payload` with `node_key`.
+    pub fn sign(payload: NodeJoinPayload, node_key: &SigningKey) -> Result<Self, SessionError> {
+        let msg = node_join_signing_bytes(&payload)?;
+        let sig = node_key.sign(&msg);
+        Ok(Self {
+            frame: NODE_JOIN_FRAME_TAG.to_owned(),
+            payload,
+            signature_hex: hex::encode(sig.to_bytes()),
+        })
+    }
+
+    /// Verify `frame == NODE_JOIN_FRAME_TAG` and the proof-of-possession signature,
+    /// returning the joining node's decoded [`VerifyingKey`].
+    pub fn verify_signature(&self) -> Result<VerifyingKey, SessionError> {
+        if self.frame != NODE_JOIN_FRAME_TAG {
+            return Err(SessionError::InvalidJoinToken(format!(
+                "unexpected join frame tag {:?}",
+                self.frame
+            )));
+        }
+        let key = decode_verifying_key(&self.payload.node_public_key_hex)?;
+        let sig = decode_signature(&self.signature_hex)?;
+        let msg = node_join_signing_bytes(&self.payload)?;
+        key.verify(&msg, &sig).map_err(|err| {
+            SessionError::Crypto(format!("invalid NodeJoinRequest signature: {err}"))
+        })?;
+        Ok(key)
+    }
+}
+
+/// Unsigned acceptance payload signed by `kata-control`'s Ed25519 key in
+/// [`ControlJoinAccepted`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlJoinAcceptedPayload {
+    /// Protocol version (`NODE_SESSION_PROTOCOL_VERSION`).
+    pub protocol_version: u32,
+    /// Control-assigned stable node ULID.
+    pub node_id: String,
+    /// Admitted node name.
+    pub node_name: String,
+    /// Admitted concurrent execution slot ceiling.
+    pub slots: u32,
+    /// Control plane's Ed25519 verifying key (64 lowercase hex chars).
+    pub control_public_key_hex: String,
+    /// Echoed admitted node Ed25519 verifying key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Echoed node nonce binding this acceptance to the specific [`NodeJoinRequest`].
+    pub node_nonce_hex: String,
+}
+
+/// Signed acceptance frame returned by `kata-control` after atomically consuming
+/// the join token and inserting the node into `admission.db`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlJoinAccepted {
+    /// Signed acceptance payload.
+    pub payload: ControlJoinAcceptedPayload,
+    /// Ed25519 signature over
+    /// `NODE_SESSION_DOMAIN || "control-join-accepted\0" || canonical_json(payload)`.
+    pub signature_hex: String,
+}
+
+impl ControlJoinAccepted {
+    /// Sign `payload` with `control_key`.
+    pub fn sign(
+        payload: ControlJoinAcceptedPayload,
+        control_key: &SigningKey,
+    ) -> Result<Self, SessionError> {
+        let msg = control_join_accepted_signing_bytes(&payload)?;
+        let sig = control_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(sig.to_bytes()),
+        })
+    }
+
+    /// Verify `signature_hex` against the join token's pinned `expected_control_key`,
+    /// confirm the echoed `node_nonce_hex`, and confirm the admitted `node_public_key_hex`.
+    pub fn verify_against_pinned_control(
+        &self,
+        expected_control_key: &VerifyingKey,
+        expected_node_nonce_hex: &str,
+        expected_node_pubkey_hex: &str,
+    ) -> Result<(), SessionError> {
+        if self.payload.node_nonce_hex != expected_node_nonce_hex {
+            return Err(SessionError::Crypto(
+                "ControlJoinAccepted node_nonce_hex does not match our NodeJoinRequest nonce"
+                    .to_owned(),
+            ));
+        }
+        if self.payload.node_public_key_hex != expected_node_pubkey_hex {
+            return Err(SessionError::Crypto(
+                "ControlJoinAccepted node_public_key_hex does not match our node key".to_owned(),
+            ));
+        }
+        let sig = decode_signature(&self.signature_hex)?;
+        let msg = control_join_accepted_signing_bytes(&self.payload)?;
+        expected_control_key.verify(&msg, &sig).map_err(|err| {
+            SessionError::Crypto(format!(
+                "ControlJoinAccepted signature failed against pinned control key: {err}"
+            ))
+        })
+    }
+}
+
+/// Server response frame answering [`NodeJoinRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlJoinResponse {
+    /// Join token consumed and node Ed25519 key durably admitted.
+    Accepted(ControlJoinAccepted),
+    /// Enrollment refused fail-closed.
+    Refused {
+        /// Machine-readable refusal code (e.g. `invalid_join_token`, `invalid_signature`).
+        code: String,
+        /// Human-readable explanation.
+        reason: String,
+    },
+}
+
 /// Post-handshake frames sent from `kata-node` -> `kata-control`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -402,6 +558,31 @@ fn welcome_signing_bytes(payload: &ControlWelcomePayload) -> Result<Vec<u8>, Ses
     let mut out = Vec::with_capacity(NODE_SESSION_DOMAIN.len() + 16 + encoded.len());
     out.extend_from_slice(NODE_SESSION_DOMAIN);
     out.extend_from_slice(b"control-welcome\0");
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+fn node_join_signing_bytes(payload: &NodeJoinPayload) -> Result<Vec<u8>, SessionError> {
+    let value = serde_json::to_value(payload)
+        .map_err(|err| SessionError::Crypto(format!("serialize NodeJoinPayload: {err}")))?;
+    let encoded = kata_types::idempotency::canonicalize_args(&value);
+    let mut out = Vec::with_capacity(NODE_SESSION_DOMAIN.len() + 10 + encoded.len());
+    out.extend_from_slice(NODE_SESSION_DOMAIN);
+    out.extend_from_slice(b"node-join\0");
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+fn control_join_accepted_signing_bytes(
+    payload: &ControlJoinAcceptedPayload,
+) -> Result<Vec<u8>, SessionError> {
+    let value = serde_json::to_value(payload).map_err(|err| {
+        SessionError::Crypto(format!("serialize ControlJoinAcceptedPayload: {err}"))
+    })?;
+    let encoded = kata_types::idempotency::canonicalize_args(&value);
+    let mut out = Vec::with_capacity(NODE_SESSION_DOMAIN.len() + 22 + encoded.len());
+    out.extend_from_slice(NODE_SESSION_DOMAIN);
+    out.extend_from_slice(b"control-join-accepted\0");
     out.extend_from_slice(&encoded);
     Ok(out)
 }

@@ -39,9 +39,11 @@ use crate::clock::{
 use crate::enrollment::{AdmittedNode, NodeRegistry, SessionError};
 use crate::intake::{INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, settle_open_attempt};
 use crate::protocol::{
-    ControlHandshakeResponse, ControlRefusalCode, ControlToNodeFrame, ControlWelcome,
-    ControlWelcomePayload, GatewaySliceGrant, HelloMode, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
-    NodeHelloPayload, NodeIsolationClass, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
+    ControlHandshakeResponse, ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse,
+    ControlRefusalCode, ControlToNodeFrame, ControlWelcome, ControlWelcomePayload,
+    GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
+    NodeHelloPayload, NodeIsolationClass, NodeJoinPayload, NodeJoinRequest, NodeToControlFrame,
+    SettledAttempt, SliceRefillOutcome,
 };
 
 /// Optional control-plane hook that mints a per-attempt credential-free
@@ -187,6 +189,16 @@ pub struct PriorOpenAttempt {
     pub uses_gateway_marks: bool,
     /// Whether `kata-control` already wrote the dispatch frame to the wire.
     pub frame_written: bool,
+}
+
+/// Outcome of accepting one WebSocket connection on `--node-session-listen`:
+/// either an authenticated live worker session (`Hello`/`Resume`), or a one-shot
+/// node enrollment (`kata-worker join <token>`) that durably admitted the node's key.
+pub enum IncomingNodeStream {
+    /// Authenticated remote worker session ready for dispatch.
+    Session(ConnectedNodeSession),
+    /// One-shot enrollment completed; the node's Ed25519 key is now admitted.
+    Enrolled(AdmittedNode),
 }
 
 /// Outcome returned when `RemoteNodeSessionServer` accepts an authenticated node.
@@ -473,9 +485,166 @@ impl RemoteNodeSessionServer {
         self.handshake_stream(stream).await
     }
 
+    /// Upgrade an accepted TCP stream to WebSocket and run either a one-shot
+    /// `NodeJoinRequest` enrollment (`kata-worker join <token>`) or a mutual
+    /// Ed25519 `NodeHello`/`Resume` session handshake.
+    pub async fn accept_or_enroll_stream(
+        &self,
+        stream: TcpStream,
+    ) -> Result<IncomingNodeStream, SessionError> {
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .map_err(|err| SessionError::Transport(format!("ws server upgrade: {err}")))?;
+
+        let first_msg = ws
+            .next()
+            .await
+            .ok_or_else(|| SessionError::Transport("peer closed before first frame".to_owned()))?
+            .map_err(|err| SessionError::Transport(format!("read first frame: {err}")))?;
+
+        let first_text = match first_msg {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bytes) => String::from_utf8(bytes.to_vec()).map_err(|err| {
+                SessionError::Transport(format!("invalid UTF-8 handshake frame: {err}"))
+            })?,
+            other => {
+                return Err(SessionError::Transport(format!(
+                    "expected text/binary handshake frame, got {other:?}"
+                )));
+            }
+        };
+
+        let is_join_frame = serde_json::from_str::<serde_json::Value>(&first_text)
+            .ok()
+            .and_then(|v| v.get("frame").and_then(|f| f.as_str()).map(str::to_owned))
+            .is_some_and(|tag| tag == NODE_JOIN_FRAME_TAG);
+
+        if is_join_frame {
+            let admitted = self.handle_node_join(ws, &first_text).await?;
+            return Ok(IncomingNodeStream::Enrolled(admitted));
+        }
+
+        let connected = self.complete_hello_handshake(ws, &first_text).await?;
+        Ok(IncomingNodeStream::Session(connected))
+    }
+
+    async fn send_join_refuse(
+        ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+        code: String,
+        reason: String,
+    ) -> Result<AdmittedNode, SessionError> {
+        let resp = ControlJoinResponse::Refused {
+            code: code.clone(),
+            reason: reason.clone(),
+        };
+        if let Ok(encoded) = serde_json::to_string(&resp) {
+            let _ = ws.send(Message::Text(encoded.into())).await;
+        }
+        let _ = ws.close(None).await;
+        Err(SessionError::HandshakeRefused { code, reason })
+    }
+
+    async fn handle_node_join(
+        &self,
+        mut ws: tokio_tungstenite::WebSocketStream<TcpStream>,
+        raw_text: &str,
+    ) -> Result<AdmittedNode, SessionError> {
+        let req: NodeJoinRequest = match serde_json::from_str(raw_text) {
+            Ok(req) => req,
+            Err(err) => {
+                return Self::send_join_refuse(
+                    &mut ws,
+                    "malformed_join_request".to_owned(),
+                    format!("decode NodeJoinRequest: {err}"),
+                )
+                .await;
+            }
+        };
+
+        if req.payload.protocol_version != NODE_SESSION_PROTOCOL_VERSION {
+            return Self::send_join_refuse(
+                &mut ws,
+                ControlRefusalCode::UnsupportedProtocol.as_str().to_owned(),
+                format!(
+                    "unsupported protocol version {}, expected {NODE_SESSION_PROTOCOL_VERSION}",
+                    req.payload.protocol_version
+                ),
+            )
+            .await;
+        }
+
+        let node_key = match req.verify_signature() {
+            Ok(key) => key,
+            Err(err) => {
+                return Self::send_join_refuse(
+                    &mut ws,
+                    ControlRefusalCode::InvalidSignature.as_str().to_owned(),
+                    err.to_string(),
+                )
+                .await;
+            }
+        };
+
+        let now_unix = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let admitted = match self.registry.admit_node(
+            &req.payload.token_id,
+            &req.payload.secret_hex,
+            &node_key,
+            now_unix,
+        ) {
+            Ok(admitted) => admitted,
+            Err(SessionError::InvalidJoinToken(reason)) => {
+                return Self::send_join_refuse(&mut ws, "invalid_join_token".to_owned(), reason)
+                    .await;
+            }
+            Err(SessionError::RestoreMirrorAdoptionPending) => {
+                return Self::send_join_refuse(
+                    &mut ws,
+                    ControlRefusalCode::RestoreAdoptionPending
+                        .as_str()
+                        .to_owned(),
+                    SessionError::RestoreMirrorAdoptionPending.to_string(),
+                )
+                .await;
+            }
+            Err(err) => {
+                return Self::send_join_refuse(
+                    &mut ws,
+                    "enrollment_failed".to_owned(),
+                    err.to_string(),
+                )
+                .await;
+            }
+        };
+
+        let accepted_payload = ControlJoinAcceptedPayload {
+            protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+            node_id: admitted.node_id.clone(),
+            node_name: admitted.node_name.clone(),
+            slots: admitted.slots,
+            control_public_key_hex: hex::encode(
+                self.config.control_signing_key.verifying_key().to_bytes(),
+            ),
+            node_public_key_hex: admitted.public_key_hex.clone(),
+            node_nonce_hex: req.payload.node_nonce_hex,
+        };
+        let accepted =
+            ControlJoinAccepted::sign(accepted_payload, &self.config.control_signing_key)?;
+        let encoded = serde_json::to_string(&ControlJoinResponse::Accepted(accepted))
+            .map_err(|err| SessionError::Storage(format!("encode ControlJoinResponse: {err}")))?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            ws.send(Message::Text(encoded.into())),
+        )
+        .await
+        .map_err(|_| SessionError::Transport("timed out sending ControlJoinAccepted".to_owned()))?
+        .map_err(|err| SessionError::Transport(format!("send ControlJoinAccepted: {err}")))?;
+        let _ = ws.close(None).await;
+        Ok(admitted)
+    }
+
     /// Upgrade an accepted TCP stream to WebSocket and run the mutual Ed25519
     /// `Hello`/`Resume` handshake.
-    #[allow(clippy::too_many_lines)]
     pub async fn handshake_stream(
         &self,
         stream: TcpStream,
@@ -502,7 +671,16 @@ impl RemoteNodeSessionServer {
             }
         };
 
-        let hello: NodeHello = serde_json::from_str(&hello_text)
+        self.complete_hello_handshake(ws, &hello_text).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn complete_hello_handshake(
+        &self,
+        mut ws: tokio_tungstenite::WebSocketStream<TcpStream>,
+        hello_text: &str,
+    ) -> Result<ConnectedNodeSession, SessionError> {
+        let hello: NodeHello = serde_json::from_str(hello_text)
             .map_err(|err| SessionError::Transport(format!("decode NodeHello: {err}")))?;
 
         match self.validate_and_commit_hello(&hello).await {
@@ -1093,6 +1271,89 @@ impl std::fmt::Debug for RemoteNodeClient {
 }
 
 impl RemoteNodeClient {
+    /// Dial `kata-control --node-session-listen` outbound to perform a single-use
+    /// Ed25519 node enrollment (`kata-worker join <token>`).
+    ///
+    /// Proves possession of `node_signing_key`, consumes `(token_id, secret_hex)`
+    /// atomically on `kata-control`, and verifies the server's signed
+    /// [`ControlJoinAccepted`] frame against `pinned_control_key` and our fresh
+    /// random nonce before returning.
+    pub async fn enroll(
+        control_ws_url: &str,
+        pinned_control_key: &VerifyingKey,
+        node_signing_key: &SigningKey,
+        token_id: &str,
+        secret_hex: &str,
+        release: &str,
+    ) -> Result<ControlJoinAccepted, SessionError> {
+        let addr = parse_ws_authority(control_ws_url)?;
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .map_err(|err| SessionError::Transport(format!("connect to control {addr}: {err}")))?;
+        let (mut ws, _resp) = tokio_tungstenite::client_async(control_ws_url, tcp)
+            .await
+            .map_err(|err| SessionError::Transport(format!("ws client handshake: {err}")))?;
+
+        let mut node_nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut node_nonce);
+        let node_nonce_hex = hex::encode(node_nonce);
+        let node_pubkey_hex = hex::encode(node_signing_key.verifying_key().to_bytes());
+
+        let req = NodeJoinRequest::sign(
+            NodeJoinPayload {
+                protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+                token_id: token_id.to_owned(),
+                secret_hex: secret_hex.to_owned(),
+                node_public_key_hex: node_pubkey_hex.clone(),
+                node_nonce_hex: node_nonce_hex.clone(),
+                release: release.to_owned(),
+            },
+            node_signing_key,
+        )?;
+        let encoded = serde_json::to_string(&req)
+            .map_err(|err| SessionError::Storage(format!("encode NodeJoinRequest: {err}")))?;
+
+        ws.send(Message::Text(encoded.into()))
+            .await
+            .map_err(|err| SessionError::Transport(format!("send NodeJoinRequest: {err}")))?;
+
+        let resp_msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .map_err(|_| SessionError::Transport("timed out waiting for join response".to_owned()))?
+            .ok_or_else(|| {
+                SessionError::Transport("control closed before join response".to_owned())
+            })?
+            .map_err(|err| SessionError::Transport(format!("read join response: {err}")))?;
+        let resp_text = match resp_msg {
+            Message::Text(t) => t.to_string(),
+            Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|err| {
+                SessionError::Transport(format!("invalid UTF-8 join response: {err}"))
+            })?,
+            other => {
+                return Err(SessionError::Transport(format!(
+                    "expected text/binary join response frame, got {other:?}"
+                )));
+            }
+        };
+        let _ = ws.close(None).await;
+
+        let resp: ControlJoinResponse = serde_json::from_str(&resp_text)
+            .map_err(|err| SessionError::Transport(format!("decode join response: {err}")))?;
+        match resp {
+            ControlJoinResponse::Accepted(accepted) => {
+                accepted.verify_against_pinned_control(
+                    pinned_control_key,
+                    &node_nonce_hex,
+                    &node_pubkey_hex,
+                )?;
+                Ok(accepted)
+            }
+            ControlJoinResponse::Refused { code, reason } => {
+                Err(SessionError::HandshakeRefused { code, reason })
+            }
+        }
+    }
+
     /// Dial `kata-control` outbound, complete mutual Ed25519 `Hello`/`Resume`
     /// authentication, and start the `CLOCK_BOOTTIME` lease-renewal loop.
     pub async fn connect(config: NodeSessionClientConfig) -> Result<Self, SessionError> {
@@ -1641,5 +1902,139 @@ mod tests {
     fn effective_session_slots_normalizes_zero_grant_to_one() {
         assert_eq!(effective_session_slots(4, 0), 1);
         assert_eq!(effective_session_slots(0, 0), 1);
+    }
+
+    #[tokio::test]
+    async fn live_ws_enroll_admits_node_refuses_replay_and_completes_hello_handshake() {
+        use super::{
+            ControlSessionConfig, IncomingNodeStream, NodeSessionClientConfig, RemoteNodeClient,
+            RemoteNodeSessionServer,
+        };
+        use crate::enrollment::NodeRegistry;
+        use crate::join_token::{SignedJoinToken, SignedJoinTokenParams};
+        use crate::protocol::{HelloMode, NodeIsolationClass};
+        use kata_crypto::SigningKey;
+        use std::sync::Arc;
+
+        let registry = Arc::new(NodeRegistry::open_in_memory().expect("registry"));
+        let control_sk = SigningKey::from_seed([77u8; 32]);
+        let node_sk = SigningKey::from_seed([88u8; 32]);
+        let second_node_sk = SigningKey::from_seed([99u8; 32]);
+
+        let server = Arc::new(
+            RemoteNodeSessionServer::bind(
+                "127.0.0.1:0",
+                Arc::clone(&registry),
+                ControlSessionConfig {
+                    control_signing_key: control_sk.clone(),
+                    control_incarnation: 1,
+                    control_generation: 1,
+                    expected_release: "0.0.2-test".to_owned(),
+                    expected_executor_term_hex: None,
+                    lease_ttl_ms: 20_000,
+                    renew_interval_ms: 5_000,
+                    kill_bound_ms: 500,
+                    settlement_slack_ms: 500,
+                },
+            )
+            .await
+            .expect("bind server"),
+        );
+        let ws_url = format!("ws://{}", server.local_addr());
+
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let signed_token = SignedJoinToken::mint_and_sign(
+            &registry,
+            &control_sk,
+            SignedJoinTokenParams {
+                node_name: "join-test-node".to_owned(),
+                node_id: None,
+                slots: 3,
+                control_url: ws_url.clone(),
+                content_plane_url: None,
+                gateway_url: None,
+                gateway_key: None,
+                r2_endpoint: None,
+                r2_bucket: None,
+                ttl_secs: 300,
+            },
+            now,
+        )
+        .expect("mint token");
+        let encoded = signed_token.encode().expect("encode");
+        let (verified, pinned_control_vk) =
+            SignedJoinToken::decode_and_verify(&encoded, now).expect("verify");
+
+        // Spawn server loop accepting 3 connections: enroll (ok), replay (refused), Hello (ok).
+        let srv = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            let s1 = srv.accept_tcp().await.unwrap();
+            let o1 = srv.accept_or_enroll_stream(s1).await.expect("enroll ok");
+            assert!(matches!(o1, IncomingNodeStream::Enrolled(_)));
+
+            let s2 = srv.accept_tcp().await.unwrap();
+            let o2 = srv.accept_or_enroll_stream(s2).await;
+            assert!(o2.is_err(), "replayed join token must be refused");
+
+            let s3 = srv.accept_tcp().await.unwrap();
+            let o3 = srv.accept_or_enroll_stream(s3).await.expect("hello ok");
+            match o3 {
+                IncomingNodeStream::Session(sess) => sess,
+                IncomingNodeStream::Enrolled(_) => panic!("expected live session"),
+            }
+        });
+
+        // 1. Live enroll succeeds and verifies signed ControlJoinAccepted against pinned control key.
+        let accepted = RemoteNodeClient::enroll(
+            &verified.payload.control_url,
+            &pinned_control_vk,
+            &node_sk,
+            &verified.payload.token_id,
+            &verified.payload.secret_hex,
+            "0.0.2-test",
+        )
+        .await
+        .expect("live enroll succeeds");
+        assert_eq!(accepted.payload.node_name, "join-test-node");
+        assert_eq!(accepted.payload.slots, 3);
+
+        // 2. Replaying the same single-use token is refused by control plane.
+        let replay_err = RemoteNodeClient::enroll(
+            &verified.payload.control_url,
+            &pinned_control_vk,
+            &second_node_sk,
+            &verified.payload.token_id,
+            &verified.payload.secret_hex,
+            "0.0.2-test",
+        )
+        .await
+        .expect_err("replaying consumed token must fail");
+        assert!(
+            replay_err.to_string().contains("already consumed"),
+            "unexpected replay err: {replay_err}"
+        );
+
+        // 3. Immediately after join, the admitted node completes a real mutual-Ed25519 Hello/Welcome handshake.
+        let client = RemoteNodeClient::connect(NodeSessionClientConfig {
+            control_ws_url: ws_url,
+            pinned_control_key: pinned_control_vk,
+            node_signing_key: node_sk,
+            generation: 1,
+            incarnation: 1,
+            release: "0.0.2-test".to_owned(),
+            executor_term_hex: "aa".repeat(32),
+            isolation_class: NodeIsolationClass::Oci,
+            containment_certified: true,
+            subtree_clean: true,
+            slots: 3,
+            prior_intake: Vec::new(),
+            mode: HelloMode::Hello,
+        })
+        .await
+        .expect("newly joined node handshakes cleanly");
+        assert_eq!(client.welcome().payload.node_id, accepted.payload.node_id);
+        let session = server_task.await.expect("server task");
+        assert_eq!(session.node.node_id, accepted.payload.node_id);
+        assert_eq!(session.slots, 3);
     }
 }

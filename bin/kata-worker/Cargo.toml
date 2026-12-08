@@ -33,6 +33,7 @@ kata-content-contract.workspace = true
 kata-content-plane.workspace = true
 kata-core.workspace = true
 kata-firecracker-protocol.workspace = true
+kata-node-session.workspace = true
 kata-release-digest.workspace = true
 kata-types.workspace = true
 anyhow.workspace = true
@@ -46,12 +47,14 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
 kata-agent-nanocode = { workspace = true, features = ["test-support"] }
+kata-crypto.workspace = true
 tempfile.workspace = true
 
 [lints]

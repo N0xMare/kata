@@ -9,6 +9,7 @@ description = "Remote Node Session protocol: Ed25519 enrollment & revocation, du
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 futures.workspace = true

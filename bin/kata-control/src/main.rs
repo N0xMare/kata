@@ -47,8 +47,8 @@ use kata_gateway_contract::{
     LoginMode, ModelProtocol, NodeRevocationSyncRequest, SliceGrantRequest,
 };
 use kata_node_session::{
-    AdmittedNode, ControlSessionConfig, GatewaySliceGrant, GatewaySliceMinter, JoinToken,
-    NodeRegistry, RemoteNodeSessionServer,
+    AdmittedNode, ControlSessionConfig, GatewaySliceGrant, GatewaySliceMinter, IncomingNodeStream,
+    JoinToken, NodeRegistry, RemoteNodeSessionServer, SignedJoinToken, SignedJoinTokenParams,
 };
 use kata_transport::WorkerTransport;
 use kata_transport::heartbeat::HeartbeatMonitor;
@@ -255,7 +255,7 @@ enum Command {
     /// and declared node Nix environments.
     Node {
         #[command(subcommand)]
-        action: NodeCommand,
+        action: Box<NodeCommand>,
     },
     /// Validate a `kata.toml` control-plane configuration file.
     Config {
@@ -351,8 +351,60 @@ enum NodeEnvironmentCommand {
     },
 }
 
+#[derive(Debug, Args)]
+struct NodeJoinTokenArgs {
+    /// Control-plane configuration file (`kata.toml`).
+    #[arg(long)]
+    config: PathBuf,
+    /// Separate owner-only identity directory override (ADR 0003 §2).
+    #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
+    /// Optional path to the control signing key (defaults to `<identity_dir>/control.ed25519.key`).
+    #[arg(long, env = "KATA_CONTROL_KEY_FILE")]
+    control_key_file: Option<PathBuf>,
+    /// Unique operator-chosen node name.
+    #[arg(long)]
+    name: String,
+    /// Outbound WebSocket URL of `kata-control --node-session-listen` (`ws://...` or `wss://...`).
+    #[arg(long, env = "KATA_CONTROL_URL")]
+    control_url: String,
+    /// Optional operator-assigned node identifier hint.
+    #[arg(long)]
+    node_id: Option<String>,
+    /// Concurrent execution slots granted to this node.
+    #[arg(long, default_value_t = 2)]
+    slots: u32,
+    /// Token lifetime in seconds (0 uses default 900s).
+    #[arg(long, default_value_t = 900)]
+    ttl_secs: u64,
+    /// Optional Content Plane base URL (`http://...` or `https://...`).
+    #[arg(long, env = "KATA_CONTENT_PLANE_URL")]
+    content_plane_url: Option<String>,
+    /// Optional Model Gateway URL embedded in the join token.
+    #[arg(long, env = "KATA_GATEWAY_URL")]
+    gateway_url: Option<String>,
+    /// Optional pinned Ed25519 verifying key of `kata-gateway` (64 hex chars or `.pub` path).
+    #[arg(long)]
+    gateway_pubkey: Option<String>,
+    /// Optional Cloudflare R2 S3 endpoint hint (`https://<account>.r2.cloudflarestorage.com`).
+    #[arg(long, env = "R2_ENDPOINT")]
+    r2_endpoint: Option<String>,
+    /// Optional Cloudflare R2 bucket hint.
+    #[arg(long, env = "R2_BUCKET")]
+    r2_bucket: Option<String>,
+    /// Emit JSON metadata (including `token` and `join_command`) instead of raw token string.
+    #[arg(long)]
+    json: bool,
+    /// Optional path to write the token (`0600`) instead of stdout.
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum NodeCommand {
+    /// Mint a signed, single-use copy-pasteable join token (`kata-join-v1.<b64url>`)
+    /// for single-command `kata-worker join <token>` onboarding.
+    JoinToken(Box<NodeJoinTokenArgs>),
     /// Mint a single-use enrollment token (`JoinToken` JSON on stdout).
     TokenCreate {
         /// Control-plane configuration file (`kata.toml`).
@@ -561,7 +613,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", hex::encode(signing_key.verifying_key().to_bytes()));
             Ok(())
         }
-        Command::Node { action } => run_node_command(action).await,
+        Command::Node { action } => run_node_command(*action).await,
         Command::Config {
             action: ConfigCommand::Check { config },
         } => kata_control::admin::config_check::config_check(&config),
@@ -649,6 +701,91 @@ fn open_node_registry_for_config(
 
 async fn run_node_command(action: NodeCommand) -> Result<()> {
     match action {
+        NodeCommand::JoinToken(args) => {
+            let NodeJoinTokenArgs {
+                config,
+                identity_dir,
+                control_key_file,
+                name,
+                control_url,
+                node_id,
+                slots,
+                ttl_secs,
+                content_plane_url,
+                gateway_url,
+                gateway_pubkey,
+                r2_endpoint,
+                r2_bucket,
+                json,
+                out,
+            } = *args;
+            let (identity_dir, registry) =
+                open_node_registry_for_config(&config, identity_dir.as_deref())?;
+            let key_path =
+                control_key_file.unwrap_or_else(|| identity_dir.join("control.ed25519.key"));
+            let control_key = load_or_create_control_key(&key_path)?;
+            let gateway_key = gateway_pubkey
+                .as_deref()
+                .map(decode_verifying_key_arg)
+                .transpose()?;
+            let signed = SignedJoinToken::mint_and_sign(
+                &registry,
+                &control_key,
+                SignedJoinTokenParams {
+                    node_name: name,
+                    node_id,
+                    slots,
+                    control_url,
+                    content_plane_url,
+                    gateway_url,
+                    gateway_key,
+                    r2_endpoint,
+                    r2_bucket,
+                    ttl_secs,
+                },
+                unix_now_secs(),
+            )
+            .map_err(|err| anyhow::anyhow!("create signed join token: {err}"))?;
+            let encoded = signed
+                .encode()
+                .map_err(|err| anyhow::anyhow!("encode signed join token: {err}"))?;
+            let rendered = if json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "token": encoded,
+                    "token_id": signed.payload.token_id,
+                    "node_name": signed.payload.node_name,
+                    "slots": signed.payload.slots,
+                    "control_url": signed.payload.control_url,
+                    "control_public_key_hex": signed.payload.control_public_key_hex,
+                    "content_plane_url": signed.payload.content_plane_url,
+                    "gateway_url": signed.payload.gateway_url,
+                    "r2_endpoint": signed.payload.r2_endpoint,
+                    "r2_bucket": signed.payload.r2_bucket,
+                    "issued_at_unix": signed.payload.issued_at_unix,
+                    "expires_at_unix": signed.payload.expires_at_unix,
+                    "join_command": format!("kata-worker join '{encoded}'"),
+                }))
+                .context("serialize join token output")?
+            } else {
+                encoded
+            };
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, format!("{rendered}\n"))
+                    .with_context(|| format!("write join token {}", out_path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("chmod 0600 {}", out_path.display()))?;
+                }
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
         NodeCommand::TokenCreate {
             config,
             identity_dir,
@@ -2859,8 +2996,21 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 // Spawn per-connection handshake & reconciliation so one slow
                 // node handshake never stalls cluster-wide accepts or renewals.
                 tokio::spawn(async move {
-                    let connected = match conn_server.handshake_stream(stream).await {
-                        Ok(connected) => connected,
+                    let connected = match conn_server.accept_or_enroll_stream(stream).await {
+                        Ok(IncomingNodeStream::Session(connected)) => connected,
+                        Ok(IncomingNodeStream::Enrolled(admitted)) => {
+                            eprintln!(
+                                "KATA_NODE_ENROLLED={}:{}",
+                                admitted.node_id, admitted.node_name
+                            );
+                            tracing::info!(
+                                node_id = %admitted.node_id,
+                                node_name = %admitted.node_name,
+                                slots = admitted.slots,
+                                "remote kata-node enrolled via single-use join token"
+                            );
+                            return;
+                        }
                         Err(err) => {
                             tracing::warn!(error = %err, "remote kata-node handshake rejected");
                             return;

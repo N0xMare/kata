@@ -25,6 +25,7 @@
 pub mod clock;
 pub mod enrollment;
 pub mod intake;
+pub mod join_token;
 pub mod protocol;
 pub mod ws_transport;
 
@@ -41,14 +42,20 @@ pub use intake::{
     INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, IntakeRecordState, NodeIntakeJournal,
     SettlementVerdict, settle_open_attempt,
 };
+pub use join_token::{
+    MAX_SIGNED_JOIN_TOKEN_BYTES, SIGNED_JOIN_TOKEN_DOMAIN, SIGNED_JOIN_TOKEN_PREFIX,
+    SIGNED_JOIN_TOKEN_VERSION, SignedJoinToken, SignedJoinTokenParams, SignedJoinTokenPayload,
+};
 pub use kata_types::identity_dir;
 pub use protocol::{
-    ControlRefusalCode, ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode,
+    ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode,
+    ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG,
     NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeIsolationClass,
-    NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
+    NodeJoinPayload, NodeJoinRequest, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
 };
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, GatewaySliceRefiller,
-    NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient, RemoteNodeSessionServer,
-    RemoteNodeTransport, RemoteSliceRefillHandle, SessionAuthorityHook, effective_session_slots,
+    IncomingNodeStream, NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient,
+    RemoteNodeSessionServer, RemoteNodeTransport, RemoteSliceRefillHandle, SessionAuthorityHook,
+    effective_session_slots,
 };
