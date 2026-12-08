@@ -7,6 +7,7 @@ mod cockpit;
 mod context;
 mod evidence;
 mod init;
+mod lsp;
 pub mod mcp;
 mod operator;
 mod output;
@@ -359,6 +360,15 @@ pub enum Command {
     Skill {
         #[command(subcommand)]
         cmd: SkillCmd,
+    },
+    /// Run the Starlark language server for workflow packs: compiler
+    /// diagnostics, budget/posture lints, hover docs and completions over
+    /// LSP JSON-RPC 2.0 on stdin/stdout.
+    Lsp {
+        /// Serve over stdin/stdout (the only transport; accepted for editors
+        /// that pass it).
+        #[arg(long)]
+        stdio: bool,
     },
     /// Run the thin OPERATE-only stdio JSON-RPC 2.0 MCP server.
     Mcp {
@@ -880,6 +890,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }),
+        Command::Lsp { stdio: _ } => lsp::serve_stdio(),
         Command::Mcp { no_engine, connect } => block_on(async {
             let binding = if no_engine {
                 mcp::ThinMcpBinding::LocalOnly

@@ -39,6 +39,9 @@ pub mod execution_program;
 pub mod invocation_plan;
 pub mod library;
 pub mod loops;
+/// The analysis behind `kata lsp`: diagnostics, hover and completion for a
+/// workflow pack, computed by this crate's compiler and DSL catalog.
+pub mod lsp;
 pub mod orchestrator;
 mod parser;
 pub mod policy;

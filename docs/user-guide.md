@@ -169,6 +169,14 @@ fc_ro = sandbox_profile(
 
 Browse [workflows/examples/](../workflows/examples/README.md) for complete patterns (`gate-fix-loop.star`, `code-review-loop.star`, `branch-routing.star`, `human-gate-approval.star`, `fanout-merge.star`).
 
+### Editor support (`kata lsp`)
+
+`kata lsp` is a Language Server Protocol server (JSON-RPC 2.0 over stdio, full text sync) for `.star` packs; point any LSP client at the command `kata lsp --stdio` for the `starlark` language. It runs no node and needs no API:
+
+- **Diagnostics** compile the open buffer exactly as `kata check <pack.star>` does (node-less; `load(..)` resolves against the workflow library roots plus the pack's own directory) and report the refusal at the span the compiler names — a syntax error, a Starlark eval error, a collect-all DSL definition error, or a failure inside a loaded helper on the line that called it. A pack that checks reports its verifier diagnostics plus these lints: `agent_stage_unbounded` (warning: no `token_bound`/`cost_bound`/`time_bound` or `cost_budget` covers an agent stage), `agent_stage_spend_unbounded` (hint: bounded by time alone), `shell_stage_network_egress` (warning: a shell stage authoring `net = "host"`), `shell_stage_whole_tree_reads` (hint: no `reads` closure), `shell_stage_hand_built_json` (hint: JSON assembled with `printf`/`tr`/`echo` instead of `shell_capture_stage` / `capture =`), and `writable_stage_not_worktree_isolated` (warning).
+- **Hover** shows a builtin's signature, docstring, parameters and closed values from the DSL catalog (`kata workflows schema`), and a `load(..)`ed or `kata/std.star` helper's signature from its `def`.
+- **Completion** offers builtins and helpers (an unloaded `kata/std.star` helper brings its `load(..)`), the keywords of the call under the cursor, and the closed values of the slot it is in (`capture = "`, `field("`, `reads = "`, ...).
+
 ---
 
 ## 4. Deploying Topology B (Cloudflare R2 + Workers Model Gateway)
@@ -231,6 +239,7 @@ Common operator commands against `--api-url` (or `KATA_API_URL`):
 | `kata status` / `kata workers` | Inspect control-plane status and live worker slots/capabilities |
 | `kata skill install --host claude-code\|agents\|codex [--connect <url>]` | Install kata's MCP registration and authoring/operations skill into a coding agent |
 | `kata mcp [--connect <url>] [--no-engine]` | Run the concurrent stdio MCP server (API-derived OPERATE tools + workstation-local `check`/`author`/catalog forms per [ADR 0004](spec/0004-mcp-workstation-local-forms.md)) |
+| `kata lsp [--stdio]` | Run the Starlark language server for workflow packs over stdio (see [Editor support](#editor-support-kata-lsp)) |
 
 Worker administration:
 - `kata-worker certify --isolation oci|microvm` — verify kernel/runtime preconditions and print `executor_term`.
