@@ -161,13 +161,14 @@ pub async fn execute_capsule_frame(
 }
 
 /// [`execute_capsule_frame`] with an optional backing [`kata_content_plane::build_cache::BuildCacheStore`]
-/// used to spawn a scoped per-attempt [`crate::build_cache_bridge::BuildCacheBridge`]
-/// ONLY when the resolved capsule declares `build_cache: Some(policy)`.
+/// forwarded into [`crate::oci_driver::CapsuleDriver::drive_capsule_with_build_cache`]
+/// so `OciStageDriver` performs the guest-namespace `SCM_RIGHTS` listener
+/// handoff (`kata-oci-hook hand-listener`) and spawns the scoped
+/// [`crate::build_cache_bridge::BuildCacheBridge`] ONLY when the resolved
+/// capsule declares `build_cache: Some(policy)`.
 ///
 /// When `capsule.build_cache()` is `None`, ZERO proxy listeners are spawned and
-/// ZERO build-cache environment variables are exposed. When `Some(policy)` is
-/// declared without a configured store, the attempt fails closed before any
-/// container starts (`ProvenNotPerformed`).
+/// ZERO build-cache environment variables or hooks are emitted.
 pub async fn execute_capsule_frame_with_build_cache(
     execution: &CapsuleExecution<'_>,
     frame: &CapsuleAssignment,
@@ -178,28 +179,18 @@ pub async fn execute_capsule_frame_with_build_cache(
 ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
     let capsule = crate::capsule_frame::resolve(execution.source, frame)
         .map_err(CapsuleAttemptRefusal::before_the_container)?;
-    let bridge =
-        crate::build_cache_bridge::BuildCacheBridge::for_capsule(&capsule, build_cache_store)
-            .await
-            .map_err(CapsuleAttemptRefusal::before_the_container)?;
     let unreported = kata_types::metering::unreported_capsule_usage(capsule.process());
-    let outcome = execute_resolved_capsule(execution, frame, capsule, started, cancel, progress)
-        .await
-        .map_err(|refusal| refusal.charged_unless_reported(unreported));
-    if let Some(metrics) = bridge.shutdown().await {
-        tracing::info!(
-            attempt = %frame.attempt_id,
-            hits = metrics.hits,
-            misses = metrics.misses,
-            puts = metrics.puts,
-            bytes_read = metrics.bytes_read,
-            bytes_written = metrics.bytes_written,
-            refused_writes = metrics.refused_writes,
-            corrupt_reads = metrics.corrupt_reads,
-            "capsule execution: scoped build-cache proxy shut down"
-        );
-    }
-    outcome
+    execute_resolved_capsule(
+        execution,
+        frame,
+        capsule,
+        started,
+        cancel,
+        progress,
+        build_cache_store,
+    )
+    .await
+    .map_err(|refusal| refusal.charged_unless_reported(unreported))
 }
 
 /// [`execute_capsule_frame`] past the capsule's resolution — the agent arm or the
@@ -211,6 +202,7 @@ async fn execute_resolved_capsule(
     started: std::time::Instant,
     cancel: tokio::sync::oneshot::Receiver<String>,
     progress: Option<&crate::capsule_progress::CapsuleProgress>,
+    build_cache_store: Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
 ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
     // THE ATTEMPT'S INTAKE ENTRY, resolved before anything is driven: a lease epoch
     // the journal cannot record is refused here, where nothing has run.
@@ -223,6 +215,15 @@ async fn execute_resolved_capsule(
     // composition; every other shape runs the shell arm's RESOLVE / DRIVE /
     // PUBLISH below, with `Egress` reading its own arm inside the drive.
     if let kata_types::execution_contract::CapsuleProcess::Agent(..) = capsule.process() {
+        if capsule.build_cache().is_some() {
+            return Err(CapsuleAttemptRefusal::before_the_container(
+                KataError::Validation(
+                    "build_cache_agent_unsupported: scoped build_cache is supported on Command \
+                     capsules only"
+                        .to_owned(),
+                ),
+            ));
+        }
         // The AGENT arm — the toolhost IS the container's init and the protocol's
         // lifecycle owns it from launch to teardown, so the whole composition
         // is one call rather than the shell arm's RESOLVE / DRIVE / PUBLISH.
@@ -303,7 +304,7 @@ async fn execute_resolved_capsule(
     });
     let output = execution
         .driver
-        .drive_capsule(
+        .drive_capsule_with_build_cache(
             &attempt_tag,
             &OciStageRequest {
                 capsule: &capsule,
@@ -319,6 +320,7 @@ async fn execute_resolved_capsule(
             // before it sent the start checkpoint the main measures from.
             started + crate::oci_driver::CAPSULE_PREPARE_BUDGET,
             cancel,
+            build_cache_store,
         )
         .await;
     // The tail ends WITH the drive, on whichever arm it took — a refused

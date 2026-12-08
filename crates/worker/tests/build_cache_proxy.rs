@@ -27,11 +27,11 @@ use kata_content_plane::build_cache::{
 };
 use kata_content_plane::r2::R2Config;
 use kata_content_plane::r2_sigv4::{sha256_hex, verify_presigned_sigv4};
-use kata_provider_protocol::PinnedRuntime;
+use kata_provider_protocol::{OciHookMode, PinnedRuntime};
 use kata_types::execution_contract::{
     ArtifactId, ArtifactPrivacy, BuildCacheMode, BuildCachePolicy, Capsule, CapsuleBudgets,
-    CapsuleNetwork, CapsuleProcess, EnvironmentId, GuestAccess, GuestMapping, GuestPath,
-    OccurrenceId, PlatformRef, PreparedActionId,
+    CapsuleNetwork, CapsuleProcess, EgressAuthority, EnvironmentId, GuestAccess, GuestMapping,
+    GuestPath, OccurrenceId, PlatformRef, PreparedActionId,
 };
 use kata_types::nix_environment::{
     ClosureEntry, IntegrityPolicy, NarVerification, NixEnvironmentManifest, Provenance,
@@ -431,6 +431,14 @@ async fn path_traversal_bad_keys_and_egress_abuse_are_refused_over_raw_wire() {
     let (propfind_status, _) = send_raw_http(addr, &propfind_traversal).await;
     assert_eq!(propfind_status, 400);
 
+    // Empty-segment `/webdav//` MUST be refused with 400 on both MKCOL and PROPFIND.
+    let mkcol_double =
+        format!("MKCOL /webdav// HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    assert_eq!(send_raw_http(addr, &mkcol_double).await.0, 400);
+    let propfind_double =
+        format!("PROPFIND /webdav// HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    assert_eq!(send_raw_http(addr, &propfind_double).await.0, 400);
+
     // CONNECT egress tunnel attempt MUST be refused (405 Method Not Allowed).
     let connect_req =
         "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n";
@@ -578,7 +586,8 @@ async fn unpermitted_capsule_has_no_proxy_no_env_and_oci_bundle_enforces_agreeme
         sha256: "a".repeat(64),
     };
 
-    // Unpermitted capsule + no build_cache plumbing -> succeeds with zero build-cache env vars.
+    // Unpermitted capsule + no build_cache plumbing -> succeeds with LoopbackOnly,
+    // 1 hook (`loopback-up`), and zero build-cache env vars.
     let base_mounts = BundleMounts::under(&attempt_root, 16 * 1024 * 1024).unwrap();
     let plain_plan = spec_for_as(
         &unpermitted,
@@ -591,13 +600,26 @@ async fn unpermitted_capsule_has_no_proxy_no_env_and_oci_bundle_enforces_agreeme
         1000,
     )
     .unwrap();
-    let plain_json = plain_plan.config_json;
-    assert!(!plain_json.contains(KATA_BUILD_CACHE_URL_ENV));
-    assert!(!plain_json.contains(SCCACHE_WEBDAV_ENDPOINT_ENV));
+    assert_eq!(plain_plan.hooks.mode, OciHookMode::LoopbackOnly);
+    let plain_spec: serde_json::Value = serde_json::from_str(&plain_plan.config_json).unwrap();
+    let plain_hooks = plain_spec["hooks"]["createContainer"].as_array().unwrap();
+    assert_eq!(
+        plain_hooks.len(),
+        1,
+        "Offline without build_cache has only loopback-up"
+    );
+    assert!(!plain_plan.config_json.contains(KATA_BUILD_CACHE_URL_ENV));
+    assert!(!plain_plan.config_json.contains(SCCACHE_WEBDAV_ENDPOINT_ENV));
+
+    let handoff_sock = attempt_root.join("build-cache").join("handoff.sock");
+    let reader_plumbing = BuildCachePlumbing::loopback_handoff(
+        handoff_sock.clone(),
+        BUILD_CACHE_GUEST_PORT,
+        BuildCacheMode::ReadOnly,
+    )
+    .unwrap();
 
     // Unpermitted capsule + build_cache plumbing -> REFUSED.
-    let reader_plumbing =
-        BuildCachePlumbing::loopback(BUILD_CACHE_GUEST_PORT, BuildCacheMode::ReadOnly).unwrap();
     let bad_mounts = base_mounts
         .clone()
         .with_build_cache(reader_plumbing.clone());
@@ -615,9 +637,32 @@ async fn unpermitted_capsule_has_no_proxy_no_env_and_oci_bundle_enforces_agreeme
         .is_err()
     );
 
+    // Permitted capsule + loopback plumbing WITHOUT SCM_RIGHTS handoff_socket -> REFUSED
+    // (an Offline container without a `hand-listener` hook would have no loopback listener).
+    let no_handoff_plumbing =
+        BuildCachePlumbing::loopback(BUILD_CACHE_GUEST_PORT, BuildCacheMode::ReadOnly).unwrap();
+    let no_handoff_mounts = base_mounts.clone().with_build_cache(no_handoff_plumbing);
+    assert!(
+        spec_for_as(
+            &permitted,
+            &env_manifest,
+            &no_handoff_mounts,
+            &containment,
+            NetPolicy::Offline,
+            &hook,
+            1000,
+            1000,
+        )
+        .is_err()
+    );
+
     // Permitted ReadOnly capsule + ReadWrite plumbing -> REFUSED (mode mismatch).
-    let writer_plumbing =
-        BuildCachePlumbing::loopback(BUILD_CACHE_GUEST_PORT, BuildCacheMode::ReadWrite).unwrap();
+    let writer_plumbing = BuildCachePlumbing::loopback_handoff(
+        handoff_sock.clone(),
+        BUILD_CACHE_GUEST_PORT,
+        BuildCacheMode::ReadWrite,
+    )
+    .unwrap();
     let mismatch_mounts = base_mounts.clone().with_build_cache(writer_plumbing);
     assert!(
         spec_for_as(
@@ -633,7 +678,52 @@ async fn unpermitted_capsule_has_no_proxy_no_env_and_oci_bundle_enforces_agreeme
         .is_err()
     );
 
-    // Permitted ReadOnly capsule + matching ReadOnly plumbing -> SUCCEEDS with Offline netns + env.
+    // Combining Egress + build_cache on one OCI container -> REFUSED fail-closed
+    // (kata-provider-youki v12 authorizes at most one `hand-listener` hook).
+    let egress_capsule = Capsule::new(
+        OccurrenceId(test_hash(1)),
+        PreparedActionId(test_hash(2)),
+        EnvironmentId(test_hash(3)),
+        PlatformRef::new("x86_64-linux", test_hash(11)).id(),
+        permitted.inputs().to_vec(),
+        permitted.process().clone(),
+        CapsuleNetwork::Egress {
+            allowlist: std::collections::BTreeSet::from([
+                EgressAuthority::new("crates.io", 443).unwrap()
+            ]),
+        },
+        None,
+        test_budgets(),
+        None,
+    )
+    .unwrap()
+    .with_build_cache(BuildCachePolicy::read_only("ci-cache").unwrap());
+    let egress_plumbing = kata_worker::egress_proxy::EgressPlumbing::loopback(
+        attempt_root.join("egress").join("handoff.sock"),
+        19_200,
+    )
+    .unwrap();
+    let both_mounts = base_mounts
+        .clone()
+        .with_egress(egress_plumbing)
+        .with_build_cache(reader_plumbing.clone());
+    assert!(
+        spec_for_as(
+            &egress_capsule,
+            &env_manifest,
+            &both_mounts,
+            &containment,
+            NetPolicy::Offline,
+            &hook,
+            1000,
+            1000,
+        )
+        .is_err()
+    );
+
+    // Permitted Offline ReadOnly capsule + matching ReadOnly loopback_handoff plumbing ->
+    // SUCCEEDS with Offline netns, `LoopbackAndEgress` hook plan, exact `hand-listener`
+    // createContainer entry, build-cache env vars, and ZERO internet egress proxy env!
     let good_mounts = base_mounts.with_build_cache(reader_plumbing);
     let cached_plan = spec_for_as(
         &permitted,
@@ -646,6 +736,26 @@ async fn unpermitted_capsule_has_no_proxy_no_env_and_oci_bundle_enforces_agreeme
         1000,
     )
     .unwrap();
+    assert_eq!(cached_plan.hooks.mode, OciHookMode::LoopbackAndEgress);
+    let cached_spec: serde_json::Value = serde_json::from_str(&cached_plan.config_json).unwrap();
+    let hooks = cached_spec["hooks"]["createContainer"].as_array().unwrap();
+    assert_eq!(hooks.len(), 2, "must emit loopback-up + hand-listener");
+    assert_eq!(
+        hooks[0]["args"],
+        serde_json::json!([hook.store_path, "loopback-up"])
+    );
+    assert_eq!(
+        hooks[1]["args"],
+        serde_json::json!([
+            hook.store_path,
+            "hand-listener",
+            "--port",
+            BUILD_CACHE_GUEST_PORT.to_string(),
+            "--to",
+            handoff_sock.to_string_lossy(),
+        ])
+    );
+
     let cached_json = cached_plan.config_json;
     assert!(cached_json.contains(&format!(
         "{KATA_BUILD_CACHE_URL_ENV}=http://127.0.0.1:{BUILD_CACHE_GUEST_PORT}"
@@ -675,7 +785,8 @@ async fn scm_rights_handoff_unix_bridge_and_scope_isolation() {
     let handoff_sock = attempt_root.join("build-cache").join("handoff.sock");
 
     let sender = std::thread::spawn(move || {
-        let mut ch = StdUnixStream::connect(&handoff_sock).unwrap();
+        let addr = kata_transport::unix_socket::UnixSocketAddress::resolve(&handoff_sock).unwrap();
+        let mut ch = StdUnixStream::connect(addr.as_path()).unwrap();
         let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
         let mut ancillary = SendAncillaryBuffer::new(&mut space);
         let fds = [guest_listener.as_fd()];
@@ -735,7 +846,8 @@ async fn scm_rights_handoff_unix_bridge_and_scope_isolation() {
     assert!(unix_bridge.is_active());
     assert!(unix_sock.exists());
 
-    let mut ustream = UnixStream::connect(&unix_sock).await.unwrap();
+    let uaddr = kata_transport::unix_socket::UnixSocketAddress::resolve(&unix_sock).unwrap();
+    let mut ustream = UnixStream::connect(uaddr.as_path()).await.unwrap();
     ustream
         .write_all(b"GET /kv/shared-name HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
@@ -1514,4 +1626,602 @@ async fn real_offline_rustc_cas_ac_build_cache_speedup_proof() {
     }
     let store = Arc::new(LocalBuildCacheStore::new(&cache_dir).unwrap());
     run_rustc_cas_ac_speedup_proof(&rustc, &sources, work.path(), store).await;
+}
+
+// ─── 9. End-to-end CapsuleExecution -> OciStageDriver -> OCI hook -> SCM_RIGHTS handoff ───
+
+struct StaticProbePresent;
+impl kata_worker::materialize::StorePathProbe for StaticProbePresent {
+    fn inspect(
+        &self,
+        _path: &StorePath,
+    ) -> kata_types::KataResult<Option<kata_worker::materialize::StorePathKind>> {
+        Ok(Some(kata_worker::materialize::StorePathKind::Directory))
+    }
+}
+
+struct EmptyTreeResolver(ArtifactId);
+impl kata_worker::materialize::TreeResolver for EmptyTreeResolver {
+    fn tree_manifest(
+        &self,
+        artifact: ArtifactId,
+    ) -> kata_types::KataResult<kata_types::tree_artifact::TreeManifest> {
+        assert_eq!(artifact, self.0);
+        kata_types::tree_artifact::TreeManifest::new(Vec::new())
+    }
+
+    fn tree_reference(
+        &self,
+        artifact: ArtifactId,
+    ) -> kata_types::KataResult<kata_types::execution_contract::ArtifactRef> {
+        assert_eq!(artifact, self.0);
+        let bytes = kata_types::tree_artifact::TreeManifest::new(Vec::new())?.manifest_bytes()?;
+        Ok(kata_types::execution_contract::ArtifactRef::new(
+            kata_types::cache::object_id_for_canonical_bytes(&bytes),
+            bytes.len() as u64,
+            ArtifactPrivacy::Public,
+        ))
+    }
+}
+
+struct FixedEnvIndex(kata_worker::plane_index::EnvironmentClaim);
+impl kata_worker::plane_index::EnvironmentIndex for FixedEnvIndex {
+    fn environment_claim(
+        &self,
+        _id: EnvironmentId,
+    ) -> kata_types::KataResult<Option<kata_worker::plane_index::EnvironmentClaim>> {
+        Ok(Some(self.0))
+    }
+}
+
+struct NoAgentAdapters;
+impl kata_agent::adapter::capsule_registry::AgentAdapterRegistry for NoAgentAdapters {
+    fn adapter(
+        &self,
+        _kind: kata_types::agent::AdapterKind,
+    ) -> Option<Arc<dyn kata_agent::adapter::AgentAdapter>> {
+        None
+    }
+}
+
+/// Recording `CapsuleDriver` exercising the exact production build-cache path:
+/// `oci_driver::build_cache_attempt` -> `BundleMounts::with_build_cache` ->
+/// `oci_bundle::spec_for_as` -> `egress_handoff::Receiver` (`SCM_RIGHTS`) ->
+/// `BuildCacheBridge::for_capsule_on_handoff_with_socket` -> live HTTP traffic
+/// against the exact `KATA_BUILD_CACHE_URL` rendered into `config.json`.
+struct HandoffVerifyingDriver {
+    worker_state: PathBuf,
+    observed_hook_mode: Mutex<Option<OciHookMode>>,
+    observed_cache_roundtrip: Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl kata_worker::oci_driver::CapsuleDriver for HandoffVerifyingDriver {
+    async fn drive_capsule(
+        &self,
+        attempt_tag: &str,
+        request: &kata_worker::oci_driver::OciStageRequest<'_>,
+        assign_by: Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+    ) -> Result<kata_worker::oci_driver::OciStageOutput, kata_worker::oci_driver::OciDriveRefusal>
+    {
+        self.drive_capsule_with_build_cache(attempt_tag, request, assign_by, cancel, None)
+            .await
+    }
+
+    async fn drive_capsule_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &kata_worker::oci_driver::OciStageRequest<'_>,
+        _assign_by: Instant,
+        _cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<Arc<dyn BuildCacheStore>>,
+    ) -> Result<kata_worker::oci_driver::OciStageOutput, kata_worker::oci_driver::OciDriveRefusal>
+    {
+        let attempt_dir = self.worker_state.join("attempts").join(attempt_tag);
+        let owned_root = kata_worker::attempt_root::OwnedAttemptRoot::acquire(&attempt_dir)
+            .map_err(kata_worker::oci_driver::OciDriveRefusal::AttemptRootUnavailable)?;
+        std::fs::create_dir_all(owned_root.path().join("work")).unwrap();
+        std::fs::create_dir_all(owned_root.path().join("out")).unwrap();
+        let spool = owned_root.path().join("capture");
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(spool.join("stdout"), b"ok").unwrap();
+        std::fs::write(spool.join("stderr"), b"").unwrap();
+
+        // Exact production build-cache kit construction from `oci_driver::build_cache_attempt`.
+        let bc_attempt = kata_worker::oci_driver::build_cache_attempt(
+            request.capsule,
+            owned_root.path(),
+            build_cache_store,
+        )?;
+        let base_mounts = BundleMounts::under(owned_root.path(), 16 * 1024 * 1024)
+            .map_err(kata_worker::oci_driver::OciDriveRefusal::PlanRefused)?;
+        let mounts = match &bc_attempt {
+            Some(attempt) => base_mounts.with_build_cache(attempt.plumbing.clone()),
+            None => base_mounts,
+        };
+        let containment = AttemptContainment::new(
+            PathBuf::from("/sys/fs/cgroup/kata.test/kata.provider.youki.1/kata.oci.kata-e2e"),
+            owned_root.path().join("oci"),
+        )
+        .map_err(kata_worker::oci_driver::OciDriveRefusal::PlanRefused)?;
+        let hook = PinnedRuntime {
+            store_path: "/nix/store/00000000000000000000000000000000-kata-oci-hook".to_owned(),
+            sha256: "b".repeat(64),
+        };
+        let plan = spec_for_as(
+            request.capsule,
+            request.environment,
+            &mounts,
+            &containment,
+            request.network.clone(),
+            &hook,
+            1000,
+            1000,
+        )
+        .map_err(kata_worker::oci_driver::OciDriveRefusal::PlanRefused)?;
+        *self.observed_hook_mode.lock() = Some(plan.hooks.mode);
+
+        let spec: serde_json::Value = serde_json::from_str(&plan.config_json).unwrap();
+        let hooks = spec["hooks"]["createContainer"].as_array().unwrap();
+        let env_list: Vec<String> = spec["process"]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+
+        if let Some(attempt) = bc_attempt {
+            assert_eq!(plan.hooks.mode, OciHookMode::LoopbackAndEgress);
+            assert_eq!(hooks.len(), 2, "must emit loopback-up + hand-listener");
+            let hook_args = hooks[1]["args"].as_array().unwrap();
+            assert_eq!(hook_args[1], "hand-listener");
+            assert_eq!(hook_args[2], "--port");
+            assert_eq!(hook_args[3], BUILD_CACHE_GUEST_PORT.to_string());
+            assert_eq!(hook_args[4], "--to");
+            let rendered_handoff = PathBuf::from(hook_args[5].as_str().unwrap());
+            assert_eq!(
+                Some(rendered_handoff.as_path()),
+                attempt.plumbing.handoff_socket()
+            );
+            assert!(env_list.iter().any(|e| e
+                == &format!(
+                    "{KATA_BUILD_CACHE_URL_ENV}=http://127.0.0.1:{BUILD_CACHE_GUEST_PORT}"
+                )));
+            assert!(env_list.iter().any(|e| e
+                == &format!(
+                    "{SCCACHE_WEBDAV_ENDPOINT_ENV}=http://127.0.0.1:{BUILD_CACHE_GUEST_PORT}/webdav"
+                )));
+            assert!(!env_list.iter().any(|e| e.starts_with("HTTP_PROXY=")));
+
+            // Perform real SCM_RIGHTS listener handoff on the rendered `--to` path
+            // using a free loopback port so parallel test runs never collide on 19201.
+            let guest_listener =
+                StdTcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let bound_port = guest_listener.local_addr().unwrap().port();
+            let receiver =
+                egress_handoff::bind_build_cache_handoff(owned_root.path(), bound_port).unwrap();
+            let sock_for_hook = rendered_handoff.clone();
+            let hook_thread = std::thread::spawn(move || {
+                let addr = kata_transport::unix_socket::UnixSocketAddress::resolve(&sock_for_hook)
+                    .unwrap();
+                let mut ch = StdUnixStream::connect(addr.as_path()).unwrap();
+                let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
+                let mut ancillary = SendAncillaryBuffer::new(&mut space);
+                let fds = [guest_listener.as_fd()];
+                assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+                sendmsg(
+                    &ch,
+                    &[IoSlice::new(b"F")],
+                    &mut ancillary,
+                    SendFlags::empty(),
+                )
+                .unwrap();
+                let mut ack = [0u8; 1];
+                std::io::Read::read_exact(&mut ch, &mut ack).unwrap();
+                assert_eq!(ack[0], b'A');
+            });
+            let handoff = receiver.receive().await.unwrap();
+            hook_thread.join().unwrap();
+
+            let bridge = BuildCacheBridge::for_capsule_on_handoff_with_socket(
+                request.capsule,
+                handoff,
+                rendered_handoff.clone(),
+                Arc::clone(&attempt.store),
+            )
+            .unwrap();
+            assert_eq!(
+                bridge.plumbing().unwrap().handoff_socket(),
+                Some(rendered_handoff.as_path())
+            );
+            let url = bridge.endpoint_url().unwrap().to_owned();
+            let client = http_client();
+            let payload = b"e2e-handed-off-oci-blob".to_vec();
+            let sha = sha256_hex(&payload);
+            assert_eq!(
+                client
+                    .put(format!("{url}/cas/{sha}"))
+                    .body(payload.clone())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
+            let fetched = client.get(format!("{url}/cas/{sha}")).send().await.unwrap();
+            assert_eq!(fetched.status(), reqwest::StatusCode::OK);
+            assert_eq!(fetched.bytes().await.unwrap().as_ref(), payload.as_slice());
+            let metrics = bridge.shutdown().await.unwrap();
+            assert_eq!(metrics.puts, 1);
+            assert_eq!(metrics.hits, 1);
+            assert_eq!(metrics.refused_writes, 0);
+            *self.observed_cache_roundtrip.lock() = true;
+        } else {
+            assert_eq!(plan.hooks.mode, OciHookMode::LoopbackOnly);
+            assert_eq!(
+                hooks.len(),
+                1,
+                "unpermitted Offline capsule has only loopback-up"
+            );
+            assert!(
+                !env_list
+                    .iter()
+                    .any(|e| e.starts_with(KATA_BUILD_CACHE_URL_ENV))
+            );
+            assert!(!owned_root.path().join("build-cache").exists());
+        }
+
+        Ok(kata_worker::oci_driver::OciStageOutput {
+            exit_code: Some(0),
+            stdout_bytes: 2,
+            stderr_bytes: 0,
+            capture_exceeded: false,
+            teardown: kata_agent::resource_bounds::TeardownOutcome::Confirmed {
+                probe: kata_agent::resource_bounds::TeardownProbe::CgroupPopulation,
+                elapsed_ms: 0,
+            },
+            attempt_root: owned_root,
+            container_id: format!("kata-{}", request.capsule.id().0),
+            work_snapshot: None,
+            work_overlay: None,
+            egress: None,
+        })
+    }
+
+    fn attempt_root(&self, attempt_tag: &str) -> PathBuf {
+        self.worker_state.join("attempts").join(attempt_tag)
+    }
+
+    fn describe_driver(&self) -> String {
+        "handoff-verifying build-cache driver".to_owned()
+    }
+}
+
+fn provision_marker_provider(
+    root: &Path,
+) -> (kata_worker::oci_driver::OciProviderInstallation, PathBuf) {
+    let marker = root.join("provider-was-spawned");
+    let source = root.join("provider-src");
+    std::fs::create_dir_all(&source).unwrap();
+    let binary = source.join(format!(
+        "kata-provider-{}",
+        kata_worker::oci_driver::OCI_PROVIDER_NAME
+    ));
+    std::fs::write(
+        &binary,
+        format!(
+            "#!{sh}\n: > {marker}\nexit 0\n",
+            sh = kata_worker::resolve_in_path("sh").display(),
+            marker = marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let hook = source.join("kata-oci-hook");
+    std::fs::write(&hook, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let store_root = root.join("provider-store");
+    let store = kata_worker::ProviderStore::new(&store_root);
+    let provisioned = store
+        .provision(kata_worker::oci_driver::OCI_PROVIDER_NAME, &source)
+        .unwrap();
+    let address = kata_worker::execution_route::ExternalProviderAddress::parse(
+        &provisioned.address.to_string(),
+    )
+    .unwrap();
+    (
+        kata_worker::oci_driver::OciProviderInstallation::new(store_root, address),
+        marker,
+    )
+}
+
+#[tokio::test]
+async fn oci_driver_and_capsule_execution_end_to_end_handoff_wiring() {
+    let dir = tempfile::tempdir().unwrap();
+    let unseal = kata_worker::UnsealOnDrop::new(dir.path());
+    let cas_db = dir.path().join("cas.db");
+    let cas_blobs = dir.path().join("cas-blobs");
+    let cas = kata_core::store::cas::CasStore::open(&cas_db, &cas_blobs).unwrap();
+    let empty_tree_manifest = kata_types::tree_artifact::TreeManifest::new(Vec::new()).unwrap();
+    let empty_tree_bytes = empty_tree_manifest.manifest_bytes().unwrap();
+    let tree_receipt = cas.put_durable(&empty_tree_bytes).unwrap();
+    let tree_ref = kata_types::execution_contract::ArtifactRef::new(
+        tree_receipt.object_id(),
+        tree_receipt.size(),
+        ArtifactPrivacy::Public,
+    );
+
+    let env_manifest = test_environment();
+    let env_bytes = env_manifest.manifest_bytes().unwrap();
+    let env_receipt = cas.put_durable(&env_bytes).unwrap();
+    let env_ref = kata_types::execution_contract::EnvironmentRef::new(
+        kata_types::nix_environment::environment_manifest_id(&env_bytes),
+        env_manifest.closure_digest(),
+    );
+    let env_claim = kata_worker::plane_index::EnvironmentClaim {
+        manifest: kata_worker::plane_index::ObjectClaim {
+            object: env_receipt.object_id(),
+            size_bytes: env_receipt.size(),
+        },
+        released: false,
+        root_promoted: true,
+    };
+
+    let build_capsule = |network: CapsuleNetwork, policy: Option<BuildCachePolicy>| {
+        let base = Capsule::new(
+            OccurrenceId(test_hash(0x41)),
+            PreparedActionId(test_hash(0x42)),
+            env_ref.id(),
+            PlatformRef::new("x86_64-linux", test_hash(11)).id(),
+            vec![
+                GuestMapping {
+                    artifact: tree_ref.id(),
+                    guest_path: GuestPath::new("/work").unwrap(),
+                    access: GuestAccess::ReadWrite,
+                },
+                GuestMapping {
+                    artifact: tree_ref.id(),
+                    guest_path: GuestPath::new("/out").unwrap(),
+                    access: GuestAccess::ReadWrite,
+                },
+                GuestMapping {
+                    artifact: tree_ref.id(),
+                    guest_path: GuestPath::new("/tmp").unwrap(),
+                    access: GuestAccess::ReadWrite,
+                },
+            ],
+            CapsuleProcess::Command {
+                argv: vec![SmolStr::new("sh"), SmolStr::new("-c"), SmolStr::new("true")],
+            },
+            network,
+            None,
+            test_budgets(),
+            None,
+        )
+        .unwrap();
+        match policy {
+            Some(p) => base.with_build_cache(p),
+            None => base,
+        }
+    };
+
+    let cache_store: Arc<dyn BuildCacheStore> =
+        Arc::new(LocalBuildCacheStore::new(dir.path().join("bc-store")).unwrap());
+
+    // ── Part A: Real `OciStageDriver::drive_capsule_with_build_cache` fail-closed checks ──
+    let (installation, marker) = provision_marker_provider(dir.path());
+    let runtime_file = dir.path().join("pinned-youki");
+    let runtime_bytes = b"fixture-youki-bytes\n";
+    std::fs::write(&runtime_file, runtime_bytes).unwrap();
+    let cert = kata_worker::oci_runtime::YoukiCertification {
+        store_path: runtime_file,
+        sha256: kata_worker::oci_runtime::sha256_hex(runtime_bytes),
+        version: (0, 7, 0),
+        spec_version: (1, 0, 2),
+        libseccomp_version: "2.6.1".to_owned(),
+        profile: kata_worker::oci_runtime::ApparmorProfile::Loaded,
+        installed_profile_sha256: "e".repeat(64),
+        userns_restriction: kata_worker::oci_runtime::UsernsRestriction::Restricted,
+        delegation: kata_worker::sandbox_bounds::cgroup_delegation().clone(),
+        functional_probe_id: "kata-bc-driver-test".to_owned(),
+    };
+    let oci_driver = kata_worker::oci_driver::OciStageDriver::new(
+        kata_worker::execution_route::OciRoute::new(cert),
+        dir.path().join("oci-state"),
+        installation,
+    );
+    let cas_source =
+        kata_worker::materialize::LocalCasBlobSource::open(&cas_db, &cas_blobs).unwrap();
+    let tree_resolver = EmptyTreeResolver(tree_ref.id());
+
+    // A1: `build_cache: Some(_)` without a store refuses `PlanRefused` before spawning provider.
+    let cap_bc = build_capsule(
+        CapsuleNetwork::Offline,
+        Some(BuildCachePolicy::read_write("oci-e2e").unwrap()),
+    );
+    let req_bc = kata_worker::oci_driver::OciStageRequest {
+        capsule: &cap_bc,
+        environment: &env_manifest,
+        network: NetPolicy::Offline,
+        trees: &tree_resolver,
+        source: &cas_source,
+        probe: &StaticProbePresent,
+        execution_id: ulid::Ulid::new(),
+        intake: None,
+    };
+    let err_no_store = oci_driver
+        .drive_cancellable_with_build_cache(
+            "attempt-no-store",
+            &req_bc,
+            Instant::now() + Duration::from_secs(30),
+            tokio::sync::oneshot::channel().1,
+            None,
+        )
+        .await
+        .err()
+        .expect("missing store must refuse fail-closed");
+    assert!(
+        err_no_store
+            .to_string()
+            .contains("build_cache_store_unconfigured"),
+        "unexpected refusal: {err_no_store}"
+    );
+    assert!(
+        !marker.exists(),
+        "provider must NOT be spawned when build_cache_store is unconfigured"
+    );
+
+    // A2: `Egress` + `build_cache: Some(_)` refuses `PlanRefused` before spawning provider.
+    let cap_both = build_capsule(
+        CapsuleNetwork::Egress {
+            allowlist: std::collections::BTreeSet::from([
+                EgressAuthority::new("crates.io", 443).unwrap()
+            ]),
+        },
+        Some(BuildCachePolicy::read_only("oci-e2e").unwrap()),
+    );
+    let req_both = kata_worker::oci_driver::OciStageRequest {
+        capsule: &cap_both,
+        environment: &env_manifest,
+        network: NetPolicy::Offline,
+        trees: &tree_resolver,
+        source: &cas_source,
+        probe: &StaticProbePresent,
+        execution_id: ulid::Ulid::new(),
+        intake: None,
+    };
+    let err_both = oci_driver
+        .drive_cancellable_with_build_cache(
+            "attempt-egress-and-bc",
+            &req_both,
+            Instant::now() + Duration::from_secs(30),
+            tokio::sync::oneshot::channel().1,
+            Some(Arc::clone(&cache_store)),
+        )
+        .await
+        .err()
+        .expect("egress + build_cache must refuse fail-closed");
+    assert!(
+        err_both
+            .to_string()
+            .contains("build_cache_egress_unsupported"),
+        "unexpected refusal: {err_both}"
+    );
+    assert!(
+        !marker.exists(),
+        "provider must NOT be spawned when egress + build_cache are combined"
+    );
+
+    // ── Part B: Full `execute_capsule_frame_with_build_cache` end-to-end chain ──
+    let make_frame = |cap: &Capsule| {
+        let cap_bytes = serde_json::to_vec(cap).unwrap();
+        let cap_receipt = cas.put_durable(&cap_bytes).unwrap();
+        kata_transport::types::CapsuleAssignment {
+            attempt_id: ulid::Ulid::new(),
+            execution_id: ulid::Ulid::new(),
+            occurrence_id: cap.occurrence(),
+            capsule: kata_transport::types::CapsuleRef {
+                id: cap.id(),
+                object: cap_receipt.object_id(),
+                size_bytes: cap_receipt.size(),
+            },
+            lease_epoch: 0,
+            placed_on: SmolStr::new("worker-bc-test"),
+            command_id: None,
+            effect_domain: None,
+            start_deadline_ms: None,
+            progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+            trace: kata_transport::types::TraceContext::default(),
+            isolation: None,
+            worker_incarnation: 0,
+            control_generation: 0,
+            control_incarnation: 0,
+        }
+    };
+
+    let driver = HandoffVerifyingDriver {
+        worker_state: dir.path().join("driver-state"),
+        observed_hook_mode: Mutex::new(None),
+        observed_cache_roundtrip: Mutex::new(false),
+    };
+    let sink = kata_worker::result_publication::CasBlobSink(&cas);
+    let env_index = FixedEnvIndex(env_claim);
+    let credentials = kata_worker::agent_credential::AgentCredentialSource::ambient();
+    let execution = kata_worker::capsule_execution::CapsuleExecution {
+        driver: &driver,
+        environments: &env_index,
+        trees: &tree_resolver,
+        source: &cas_source,
+        probe: &StaticProbePresent,
+        sink: &sink,
+        credentials: &credentials,
+        adapters: &NoAgentAdapters,
+        intake: None,
+    };
+
+    // B1: Permitted Offline capsule -> `LoopbackAndEgress` + `hand-listener` + live CAS roundtrip.
+    let frame_bc = make_frame(&cap_bc);
+    let completed = kata_worker::capsule_execution::execute_capsule_frame_with_build_cache(
+        &execution,
+        &frame_bc,
+        Instant::now(),
+        tokio::sync::oneshot::channel().1,
+        None,
+        Some(Arc::clone(&cache_store)),
+    )
+    .await
+    .expect("permitted Offline build_cache capsule must complete cleanly");
+    assert!(matches!(
+        completed,
+        kata_transport::types::WorkerMessage::CompletedCapsule {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        *driver.observed_hook_mode.lock(),
+        Some(OciHookMode::LoopbackAndEgress)
+    );
+    assert!(*driver.observed_cache_roundtrip.lock());
+
+    // Independent on-disk check: blob uploaded over handed-off fd lives in `<bc-store>/build-cache/oci-e2e/cas/`.
+    let (blob_count, blob_bytes) = walk_files(
+        &dir.path()
+            .join("bc-store")
+            .join("build-cache")
+            .join("oci-e2e")
+            .join("cas"),
+    );
+    assert_eq!(blob_count, 1);
+    assert_eq!(blob_bytes, b"e2e-handed-off-oci-blob".len() as u64);
+
+    // B2: Unpermitted Offline capsule (`build_cache: None`) -> `LoopbackOnly`, zero hooks/env/dir.
+    *driver.observed_hook_mode.lock() = None;
+    *driver.observed_cache_roundtrip.lock() = false;
+    let cap_none = build_capsule(CapsuleNetwork::Offline, None);
+    let frame_none = make_frame(&cap_none);
+    let completed_none = kata_worker::capsule_execution::execute_capsule_frame(
+        &execution,
+        &frame_none,
+        Instant::now(),
+        tokio::sync::oneshot::channel().1,
+        None,
+    )
+    .await
+    .expect("unpermitted Offline capsule must complete cleanly");
+    assert!(matches!(
+        completed_none,
+        kata_transport::types::WorkerMessage::CompletedCapsule {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        *driver.observed_hook_mode.lock(),
+        Some(OciHookMode::LoopbackOnly)
+    );
+    assert!(!*driver.observed_cache_roundtrip.lock());
+
+    drop(unseal);
 }

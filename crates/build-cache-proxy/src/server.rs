@@ -2,6 +2,7 @@
 //! guest-namespace TCP listener (`SCM_RIGHTS`), or a Unix domain socket.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,7 +112,9 @@ impl BuildCacheProxy {
         if path.exists() {
             let _ = std::fs::remove_file(&path);
         }
-        let listener = UnixListener::bind(&path)?;
+        // Resolve through an `O_PATH` parent fd (`/proc/self/fd/<fd>/<name>`) so
+        // binding never fails Linux's 108-byte `sun_path` limit under deep data dirs.
+        let listener = bind_unix_long_path(&path)?;
         let (state, metrics) = build_state(store, policy.clone());
         let app = build_router(state);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -228,6 +231,25 @@ impl Drop for BuildCacheProxy {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn bind_unix_long_path(path: &Path) -> Result<UnixListener, std::io::Error> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return UnixListener::bind(path);
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let fd = rustix::fs::open(
+        parent_dir,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let short = Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())).join(name);
+    UnixListener::bind(short)
 }
 
 fn build_state(

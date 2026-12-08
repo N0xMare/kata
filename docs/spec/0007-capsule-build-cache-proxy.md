@@ -125,10 +125,22 @@ beside `egress_handoff` and `oci_bundle`:
     - `KATA_BUILD_CACHE_URL=http://127.0.0.1:<port>`
     - `SCCACHE_WEBDAV_ENDPOINT=http://127.0.0.1:<port>/webdav`
     - `SCCACHE_WEBDAV_RW_MODE=READ_ONLY` | `READ_WRITE`
+  - `OciStageDriver::drive_capsule_with_build_cache` (via `CapsuleExecution` ->
+    `execute_capsule_frame_with_build_cache`) calls `oci_driver::build_cache_attempt`,
+    attaches `BuildCachePlumbing::loopback_handoff(<attempt_root>/build-cache/handoff.sock, 19201, mode)`
+    to `BundleMounts::with_build_cache`, binds `egress_handoff::bind_build_cache_handoff`,
+    adopts the guest-namespace listener fd via
+    `BuildCacheBridge::for_capsule_on_handoff_with_socket`, and shuts down the
+    proxy cleanly after container teardown.
   - `oci_bundle::spec_for_as` enforces exact two-halves agreement between
     `Capsule::build_cache()` and `BundleMounts::build_cache()` (including
-    matching `BuildCacheMode`), refusing any mismatch while keeping the
-    container's network namespace strictly `Offline`.
+    matching `BuildCacheMode` and requiring `handoff_socket` + `guest_port`),
+    emits `OciHookMode::LoopbackAndEgress` with `hooks.createContainer =
+    [loopback-up, hand-listener --port 19201 --to <attempt_root>/build-cache/handoff.sock]`
+    matching `kata-provider-youki` v12 verbatim, keeps the container's network
+    namespace strictly `Offline` (zero internet egress proxy env), and fails
+    closed if a capsule attempts to combine `CapsuleNetwork::Egress` with
+    `build_cache: Some(_)` (which would require two `hand-listener` hooks).
 
 ## Verification
 

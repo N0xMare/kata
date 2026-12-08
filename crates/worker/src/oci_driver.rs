@@ -222,6 +222,62 @@ pub(crate) fn egress_attempt(
     }))
 }
 
+/// One `Offline` + `build_cache: Some(policy)` attempt's drive-time kit: the
+/// `SCM_RIGHTS` guest loopback plumbing rendered into `config.json` (both env
+/// vars and `kata-oci-hook hand-listener`) plus the backing `BuildCacheStore`
+/// adopted by [`crate::build_cache_bridge::BuildCacheBridge::for_capsule_on_handoff_with_socket`].
+pub struct BuildCacheAttempt {
+    /// Guest-namespace loopback plumbing carrying `<attempt_root>/build-cache/handoff.sock`
+    /// and [`crate::build_cache_bridge::BUILD_CACHE_GUEST_PORT`].
+    pub plumbing: crate::build_cache_bridge::BuildCachePlumbing,
+    /// Backing Content-Plane build-cache store (`LocalBuildCacheStore` or `R2BuildCacheStore`).
+    pub store: std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+}
+
+/// Build the OCI build-cache handoff kit for `capsule`, or `Ok(None)` when
+/// `capsule.build_cache()` is `None`.
+///
+/// Fails closed with [`OciDriveRefusal::PlanRefused`] before any provider is
+/// spawned if:
+/// * `capsule` declares BOTH `CapsuleNetwork::Egress` and `build_cache` (v12
+///   `kata-provider-youki` authorizes at most one `hand-listener` hook); or
+/// * `capsule` declares `build_cache: Some(_)` while `store` is `None`.
+pub fn build_cache_attempt(
+    capsule: &Capsule,
+    attempt_root: &Path,
+    store: Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+) -> Result<Option<BuildCacheAttempt>, OciDriveRefusal> {
+    let Some(policy) = capsule.build_cache() else {
+        return Ok(None);
+    };
+    if !matches!(capsule.network(), CapsuleNetwork::Offline) {
+        return Err(OciDriveRefusal::PlanRefused(KataError::Validation(
+            "build_cache_egress_unsupported: combining `network: egress` with `build_cache` \
+             requires two guest `hand-listener` hooks; `build_cache` is supported on `network: \
+             offline` capsules only"
+                .to_owned(),
+        )));
+    }
+    let store = store.ok_or_else(|| {
+        OciDriveRefusal::PlanRefused(KataError::Validation(format!(
+            "build_cache_store_unconfigured: capsule declares build_cache scope `{}` ({}) \
+             but this worker has no BuildCacheStore configured",
+            policy.scope(),
+            policy.mode().as_tag(),
+        )))
+    })?;
+    let handoff_socket = attempt_root
+        .join(crate::build_cache_bridge::ATTEMPT_BUILD_CACHE_DIRECTORY)
+        .join(crate::build_cache_bridge::BUILD_CACHE_HANDOFF_SOCKET_FILE);
+    let plumbing = crate::build_cache_bridge::BuildCachePlumbing::loopback_handoff(
+        handoff_socket,
+        crate::build_cache_bridge::BUILD_CACHE_GUEST_PORT,
+        policy.mode(),
+    )
+    .map_err(OciDriveRefusal::PlanRefused)?;
+    Ok(Some(BuildCacheAttempt { plumbing, store }))
+}
+
 /// The longest a capsule attempt may spend between the worker's start anchor and the
 /// provider's assignment — `kata_types::capsule_timing::CAPSULE_PREPARE_BUDGET_MS`, whose
 /// module derives the main's wall-time grace from it.
@@ -662,6 +718,26 @@ pub trait CapsuleDriver: Send + Sync {
         cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<OciStageOutput, OciDriveRefusal>;
 
+    /// [`Self::drive_capsule`] carrying an optional per-call [`kata_content_plane::build_cache::BuildCacheStore`]
+    /// for capsules declaring `build_cache: Some(policy)` (ADR 0005 Layer 6B).
+    ///
+    /// Default implementation delegates to [`Self::drive_capsule`] so test
+    /// doubles that do not inspect `build_cache_store` require zero churn.
+    async fn drive_capsule_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: std::time::Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
+        let _ = build_cache_store;
+        self.drive_capsule(attempt_tag, request, assign_by, cancel)
+            .await
+    }
+
     /// LAUNCH one agent capsule — the interactive container the
     /// adapter speaks a protocol to — under `attempt_tag`.
     ///
@@ -720,6 +796,26 @@ impl CapsuleDriver for OciStageDriver {
     ) -> Result<OciStageOutput, OciDriveRefusal> {
         self.drive_cancellable(attempt_tag, request, assign_by, cancel)
             .await
+    }
+
+    async fn drive_capsule_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: std::time::Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
+        self.drive_cancellable_with_build_cache(
+            attempt_tag,
+            request,
+            assign_by,
+            cancel,
+            build_cache_store,
+        )
+        .await
     }
 
     async fn launch_interactive(
@@ -846,6 +942,9 @@ pub struct OciStageDriver {
     /// remote node session's welcome is verified; unbound on a co-located worker,
     /// whose stages carry no lease.
     lease_deadlines: std::sync::Arc<std::sync::OnceLock<tokio::sync::watch::Receiver<u64>>>,
+    /// Optional default Content-Plane build-cache store for `Offline` capsules
+    /// declaring `build_cache: Some(policy)` (ADR 0005 Layer 6B / ADR 0007).
+    build_cache_store: Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
 }
 
 impl OciStageDriver {
@@ -862,7 +961,20 @@ impl OciStageDriver {
             provider,
             upstream_dial: None,
             lease_deadlines: std::sync::Arc::default(),
+            build_cache_store: None,
         }
+    }
+
+    /// Configure the worker's backing [`kata_content_plane::build_cache::BuildCacheStore`]
+    /// used to serve scoped build-cache proxies for `Offline` capsules declaring
+    /// `build_cache: Some(policy)`.
+    #[must_use]
+    pub fn with_build_cache_store(
+        mut self,
+        store: std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+    ) -> Self {
+        self.build_cache_store = Some(store);
+        self
     }
 
     /// Bind the node's live lease deadlines. The first binding wins: one worker
@@ -1009,6 +1121,22 @@ impl OciStageDriver {
         assign_by: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<OciStageOutput, OciDriveRefusal> {
+        self.drive_cancellable_with_build_cache(attempt_tag, request, assign_by, cancel, None)
+            .await
+    }
+
+    /// [`Self::drive_cancellable`] accepting an optional per-call build-cache
+    /// store override (falling back to [`Self::with_build_cache_store`]).
+    pub async fn drive_cancellable_with_build_cache(
+        &self,
+        attempt_tag: &str,
+        request: &OciStageRequest<'_>,
+        assign_by: std::time::Instant,
+        cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
+    ) -> Result<OciStageOutput, OciDriveRefusal> {
         // OWNED for the whole drive: created and `flock`ed here, so the worker-start
         // sweep of another worker sharing this `worker_state` never touches it. A root
         // another live process holds is refused WITHOUT disposal — it is that drive's.
@@ -1034,7 +1162,14 @@ impl OciStageDriver {
             }
         }
         match self
-            .drive_under(attempt_root.path(), attempt_tag, request, assign_by, cancel)
+            .drive_under(
+                attempt_root.path(),
+                attempt_tag,
+                request,
+                assign_by,
+                cancel,
+                build_cache_store,
+            )
             .await
         {
             Ok(output) => Ok(OciStageOutput::from_parts(output, attempt_root)),
@@ -1062,6 +1197,9 @@ impl OciStageDriver {
         request: &OciStageRequest<'_>,
         assign_by: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
+        build_cache_store: Option<
+            std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>,
+        >,
     ) -> Result<(PartialOutput, TeardownOutcome), OciDriveRefusal> {
         // 1 — the provider's BYTES (`kata-provider-youki` + `kata-oci-hook`)
         // and the RUNTIME's bytes, before anything is written. See the order
@@ -1102,6 +1240,17 @@ impl OciStageDriver {
             None => mounts,
         };
 
+        // 2b — the SCOPED BUILD-CACHE KIT: `Some` only for an `Offline` capsule
+        // declaring `build_cache: Some(policy)`; fails closed before spawning
+        // the provider if no `BuildCacheStore` is configured or if combined
+        // with `Egress`.
+        let effective_store = build_cache_store.or_else(|| self.build_cache_store.clone());
+        let build_cache = build_cache_attempt(request.capsule, attempt_root, effective_store)?;
+        let mounts = match &build_cache {
+            Some(attempt) => mounts.with_build_cache(attempt.plumbing.clone()),
+            None => mounts,
+        };
+
         // 3 — the supervisor, whose sweep root the container's cgroup goes inside. Not
         // launched past the prepare budget: nothing would be assigned to it.
         refuse_past_the_prepare_budget(assign_by)?;
@@ -1123,6 +1272,7 @@ impl OciStageDriver {
                 &mounts,
                 &hook,
                 egress,
+                build_cache,
                 assign_by,
                 cancel,
             )
@@ -1278,6 +1428,7 @@ impl OciStageDriver {
         mounts: &BundleMounts,
         hook: &PinnedRuntime,
         egress: Option<EgressAttempt>,
+        build_cache: Option<BuildCacheAttempt>,
         assign_by: std::time::Instant,
         cancel: tokio::sync::oneshot::Receiver<String>,
     ) -> Result<(PartialOutput, TeardownOutcome), OciDriveRefusal> {
@@ -1342,12 +1493,20 @@ impl OciStageDriver {
         // acceptance wait itself, so binding late would refuse a healthy create. A bind
         // refusal is still PRE-assignment, so the provider that answered everything is
         // shut down in order — the same arm the plan refusal above takes.
-        let receiver = match &egress {
-            Some(attempt) => match egress_handoff::Receiver::bind(
+        enum StagedListener<'a> {
+            Egress(&'a EgressAttempt, egress_handoff::Receiver),
+            BuildCache(&'a BuildCacheAttempt, egress_handoff::Receiver),
+        }
+        enum ActiveAttemptProxy {
+            Egress(EgressProxy),
+            BuildCache(crate::build_cache_bridge::BuildCacheBridge),
+        }
+        let staged_listener = match (&egress, &build_cache) {
+            (Some(attempt), None) => match egress_handoff::Receiver::bind(
                 attempt.plumbing.socket_path(),
                 SocketAddrV4::new(Ipv4Addr::LOCALHOST, attempt.plumbing.guest_port()),
             ) {
-                Ok(receiver) => Some(receiver),
+                Ok(receiver) => Some(StagedListener::Egress(attempt, receiver)),
                 Err(refusal) => {
                     let teardown = supervisor.shutdown().await;
                     tracing::warn!(
@@ -1363,7 +1522,33 @@ impl OciStageDriver {
                     ));
                 }
             },
-            None => None,
+            (None, Some(attempt)) => {
+                let guest_port = attempt
+                    .plumbing
+                    .guest_port()
+                    .expect("build_cache_attempt always constructs loopback_handoff with a port");
+                match egress_handoff::bind_build_cache_handoff(attempt_root, guest_port) {
+                    Ok(receiver) => Some(StagedListener::BuildCache(attempt, receiver)),
+                    Err(refusal) => {
+                        let teardown = supervisor.shutdown().await;
+                        tracing::warn!(
+                            provider = OCI_PROVIDER_NAME,
+                            attempt = attempt_tag,
+                            reason = %refusal,
+                            teardown = teardown.label(),
+                            "oci stage driver: the build-cache handoff endpoint could not be \
+                             bound; the provider was shut down before anything was assigned"
+                        );
+                        return Err(OciDriveRefusal::EgressListenerUnavailable(
+                            refusal.to_string(),
+                        ));
+                    }
+                }
+            }
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                unreachable!("egress + build_cache refused in build_cache_attempt")
+            }
         };
 
         // THE PRE-ASSIGNMENT GATE (ADR 0003 §4), the last step before the assignment,
@@ -1395,13 +1580,13 @@ impl OciStageDriver {
         // kata-owned subtree the container's cgroup is inside, which is what reaps the
         // container (`oci_provider_live.rs` proves that sweep reaches it).
         //
-        // THE TWO ARMS. `Offline` is the unchanged `run_stage` pair. `Egress` is
-        // the STAGED version of it — assign (which triggers the provider's
-        // create and its hooks), gate on the handoff's listener fd (the create
-        // cannot complete without this side's ack), then await the terminal
-        // frame — all inside the same cancel race, so a stop lands identically
-        // on either arm.
-        let raced = if let (Some(attempt), Some(receiver)) = (&egress, receiver) {
+        // THE TWO ARMS. Plain `Offline` is the unchanged `run_stage` pair. Both
+        // `Egress` and `Offline + build_cache` use the STAGED version — assign
+        // (which triggers the provider's create and its `hand-listener` hook),
+        // gate on the handoff's listener fd (the create cannot complete without
+        // this side's ack), then await the terminal frame — all inside the same
+        // cancel race, so a stop lands identically on every arm.
+        let raced = if let Some(staged_listener) = staged_listener {
             let staged = async {
                 let accepted = supervisor
                     .assign_stage(assignment, plan.clone())
@@ -1412,26 +1597,51 @@ impl OciStageDriver {
                 // fd), so a refusal here is still a container that never ran:
                 // `EgressListenerUnavailable` stays on `rules_out_a_container`'s
                 // `true` arm for exactly this reason.
-                let handoff = receiver
-                    .receive()
-                    .await
-                    .map_err(|refusal| StagePhase::Gate(refusal.to_string()))?;
-                let listener = egress_handoff::into_tokio_listener(handoff)
-                    .map_err(|error| StagePhase::Gate(error.to_string()))?;
-                let proxy = match self.upstream_dial {
-                    Some(dial) => EgressProxy::accept_on_dialing(
-                        listener,
-                        attempt.allowlist.clone(),
-                        crate::egress_proxy::EgressBudgets::default(),
-                        dial,
-                    ),
-                    None => EgressProxy::accept_on(
-                        listener,
-                        attempt.allowlist.clone(),
-                        crate::egress_proxy::EgressBudgets::default(),
-                    ),
-                }
-                .map_err(|error| StagePhase::Gate(error.to_string()))?;
+                let active_proxy = match staged_listener {
+                    StagedListener::Egress(attempt, receiver) => {
+                        let handoff = receiver
+                            .receive()
+                            .await
+                            .map_err(|refusal| StagePhase::Gate(refusal.to_string()))?;
+                        let listener = egress_handoff::into_tokio_listener(handoff)
+                            .map_err(|error| StagePhase::Gate(error.to_string()))?;
+                        let proxy = match self.upstream_dial {
+                            Some(dial) => EgressProxy::accept_on_dialing(
+                                listener,
+                                attempt.allowlist.clone(),
+                                crate::egress_proxy::EgressBudgets::default(),
+                                dial,
+                            ),
+                            None => EgressProxy::accept_on(
+                                listener,
+                                attempt.allowlist.clone(),
+                                crate::egress_proxy::EgressBudgets::default(),
+                            ),
+                        }
+                        .map_err(|error| StagePhase::Gate(error.to_string()))?;
+                        ActiveAttemptProxy::Egress(proxy)
+                    }
+                    StagedListener::BuildCache(attempt, receiver) => {
+                        let handoff = receiver
+                            .receive()
+                            .await
+                            .map_err(|refusal| StagePhase::Gate(refusal.to_string()))?;
+                        let handoff_socket = attempt
+                            .plumbing
+                            .handoff_socket()
+                            .expect("build_cache_attempt always carries handoff_socket")
+                            .to_path_buf();
+                        let bridge =
+                            crate::build_cache_bridge::BuildCacheBridge::for_capsule_on_handoff_with_socket(
+                                request.capsule,
+                                handoff,
+                                handoff_socket,
+                                std::sync::Arc::clone(&attempt.store),
+                            )
+                            .map_err(|error| StagePhase::Gate(error.to_string()))?;
+                        ActiveAttemptProxy::BuildCache(bridge)
+                    }
+                };
                 let completed = supervisor
                     .await_stage_completion(attempt_tag)
                     .await
@@ -1441,7 +1651,7 @@ impl OciStageDriver {
                         accepted,
                         completed,
                     },
-                    Some(proxy),
+                    Some(active_proxy),
                 ))
             };
             let cancellation = async move {
@@ -1566,7 +1776,7 @@ impl OciStageDriver {
         // is, because an egress path that outlives its attempt is residue kata
         // cannot account for in exactly the same sense.
         let egress_outcome = match proxy {
-            Some(proxy) => {
+            Some(ActiveAttemptProxy::Egress(proxy)) => {
                 let refusals = proxy.refusals().await;
                 let refusals_dropped = proxy.refusals_dropped();
                 let opened_tunnels = proxy.opened_tunnels();
@@ -1579,6 +1789,23 @@ impl OciStageDriver {
                     relayed_bytes,
                     close,
                 })
+            }
+            Some(ActiveAttemptProxy::BuildCache(bridge)) => {
+                if let Some(metrics) = bridge.shutdown().await {
+                    tracing::info!(
+                        provider = OCI_PROVIDER_NAME,
+                        attempt = attempt_tag,
+                        hits = metrics.hits,
+                        misses = metrics.misses,
+                        puts = metrics.puts,
+                        bytes_read = metrics.bytes_read,
+                        bytes_written = metrics.bytes_written,
+                        refused_writes = metrics.refused_writes,
+                        corrupt_reads = metrics.corrupt_reads,
+                        "oci stage driver: scoped build-cache proxy shut down"
+                    );
+                }
+                None
             }
             None => None,
         };

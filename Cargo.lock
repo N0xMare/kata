@@ -3624,6 +3624,7 @@ dependencies = [
  "kata-content-plane",
  "kata-types",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "sha2 0.10.9",

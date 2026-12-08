@@ -351,4 +351,63 @@ mod tests {
         assert_eq!(writer_stats.bytes_written, 24);
         assert_eq!(writer_stats.refused_writes, 2);
     }
+
+    #[tokio::test]
+    async fn webdav_double_slash_root_is_refused_with_400_on_mkcol_and_propfind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalBuildCacheStore::new(dir.path()).unwrap());
+        let proxy = BuildCacheProxy::bind_loopback(
+            store,
+            BuildCachePolicy::read_write("slash-check").unwrap(),
+        )
+        .await
+        .unwrap();
+        let base = proxy.base_url().unwrap();
+        let client = http_client();
+        let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+        // Single-slash collection root `/webdav/` remains valid (201 / 207).
+        assert_eq!(
+            client
+                .request(mkcol.clone(), format!("{base}/webdav/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::CREATED
+        );
+        assert_eq!(
+            client
+                .request(propfind.clone(), format!("{base}/webdav/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::MULTI_STATUS
+        );
+
+        // Empty-segment `/webdav//` MUST be refused with 400 on both MKCOL and PROPFIND.
+        assert_eq!(
+            client
+                .request(mkcol, format!("{base}/webdav//"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .request(propfind, format!("{base}/webdav//"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        let stats = proxy.shutdown().await;
+        assert_eq!(stats.bad_requests, 2);
+    }
 }

@@ -182,20 +182,18 @@ fn handle_webdav_root(state: &ProxyState, method: &Method, raw_path: &str) -> Re
 
 async fn handle_webdav_propfind(state: &ProxyState, raw_path: &str, raw_rest: &str) -> Response {
     if let Some(dir_part) = raw_rest.strip_suffix('/') {
-        if !dir_part.is_empty() {
-            let decoded = match decode_and_sanitize_key(dir_part) {
-                Ok(key) => key,
-                Err(reason) => {
-                    state.metrics.record_bad_request();
-                    return (StatusCode::BAD_REQUEST, reason).into_response();
-                }
-            };
-            if let Err(err) =
-                BuildCacheKey::new(state.policy.scope(), BuildCacheNamespace::Webdav, decoded)
-            {
+        let decoded = match decode_and_sanitize_key(dir_part) {
+            Ok(key) => key,
+            Err(reason) => {
                 state.metrics.record_bad_request();
-                return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+                return (StatusCode::BAD_REQUEST, reason).into_response();
             }
+        };
+        if let Err(err) =
+            BuildCacheKey::new(state.policy.scope(), BuildCacheNamespace::Webdav, decoded)
+        {
+            state.metrics.record_bad_request();
+            return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
         }
         return webdav_collection_multistatus(raw_path);
     }
@@ -295,20 +293,17 @@ fn webdav_file_multistatus(href: &str, size_bytes: u64) -> Response {
 
 fn handle_webdav_mkcol(state: &ProxyState, raw_rest: &str) -> Response {
     let trimmed = raw_rest.strip_suffix('/').unwrap_or(raw_rest);
-    if !trimmed.is_empty() {
-        let decoded = match decode_and_sanitize_key(trimmed) {
-            Ok(key) => key,
-            Err(reason) => {
-                state.metrics.record_bad_request();
-                return (StatusCode::BAD_REQUEST, reason).into_response();
-            }
-        };
-        if let Err(err) =
-            BuildCacheKey::new(state.policy.scope(), BuildCacheNamespace::Webdav, decoded)
-        {
+    let decoded = match decode_and_sanitize_key(trimmed) {
+        Ok(key) => key,
+        Err(reason) => {
             state.metrics.record_bad_request();
-            return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+            return (StatusCode::BAD_REQUEST, reason).into_response();
         }
+    };
+    if let Err(err) = BuildCacheKey::new(state.policy.scope(), BuildCacheNamespace::Webdav, decoded)
+    {
+        state.metrics.record_bad_request();
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
 
     if !state.policy.mode().allows_writes() {

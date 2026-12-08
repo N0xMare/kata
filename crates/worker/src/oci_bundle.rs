@@ -760,14 +760,11 @@ pub fn spec_for_as(
 
     // The DECLARED network posture and the mounts' egress plumbing are the TWO
     // halves of one claim, and they must agree exactly: `Offline` arrives with
-    // no egress plumbing (yielding `OciHookMode::LoopbackOnly`), `Egress`
-    // arrives with its plumbing (yielding `OciHookMode::LoopbackAndEgress`), and
-    // any mismatch is refused.
-    let (hook_mode, egress_plumbing) = match (declared_network, mounts.egress()) {
-        (CapsuleNetwork::Offline, None) => (OciHookMode::LoopbackOnly, None),
-        (CapsuleNetwork::Egress { .. }, Some(plumbing)) => {
-            (OciHookMode::LoopbackAndEgress, Some(plumbing))
-        }
+    // no egress plumbing, `Egress` arrives with its plumbing, and any mismatch
+    // is refused.
+    let egress_plumbing = match (declared_network, mounts.egress()) {
+        (CapsuleNetwork::Offline, None) => None,
+        (CapsuleNetwork::Egress { .. }, Some(plumbing)) => Some(plumbing),
         (CapsuleNetwork::Offline, Some(_)) => {
             return refuse(
                 "the capsule declares `network: offline` but arrives with egress plumbing env. \
@@ -786,12 +783,15 @@ pub fn spec_for_as(
         }
     };
 
-    // Scoped build-cache permit agreement check (ADR 0005 Layer 6B):
+    // Scoped build-cache permit agreement check (ADR 0005 Layer 6B / ADR 0007):
     // `Capsule::build_cache` and `mounts.build_cache()` must agree exactly —
-    // an unpermitted capsule never receives build-cache env vars, and a
-    // permitted capsule's mode must match its rendered plumbing.
-    match (declared_build_cache, mounts.build_cache()) {
-        (None, None) => {}
+    // an unpermitted capsule never receives build-cache env vars, a permitted
+    // capsule's mode must match its rendered plumbing, and OCI bundles require
+    // `loopback_handoff` plumbing so `kata-oci-hook hand-listener` binds the
+    // guest loopback port inside the container's isolated netns.
+    let build_cache_hook: Option<(&Path, u16)> = match (declared_build_cache, mounts.build_cache())
+    {
+        (None, None) => None,
         (Some(policy), Some(plumbing)) => {
             if policy.mode() != plumbing.mode() {
                 return refuse(format!(
@@ -801,6 +801,27 @@ pub fn spec_for_as(
                     plumbing.mode().as_tag(),
                 ));
             }
+            if egress_plumbing.is_some() {
+                return refuse(
+                    "the capsule declares BOTH `network: egress` and `build_cache`, which would \
+                     require two `hand-listener` hooks; `kata-provider-youki` v12 authorizes at \
+                     most one `hand-listener` hook per container, so `build_cache` is supported \
+                     on `network: offline` capsules only"
+                        .to_owned(),
+                );
+            }
+            let (Some(handoff_socket), Some(guest_port)) =
+                (plumbing.handoff_socket(), plumbing.guest_port())
+            else {
+                return refuse(
+                    "the capsule declares `build_cache` but its OCI build-cache plumbing carries \
+                     no `SCM_RIGHTS` handoff socket / guest loopback port (`BuildCachePlumbing::\
+                     loopback_handoff`) — without a `hand-listener` hook, an Offline container's \
+                     loopback would have no listener"
+                        .to_owned(),
+                );
+            };
+            Some((handoff_socket, guest_port))
         }
         (None, Some(_)) => {
             return refuse(
@@ -818,7 +839,31 @@ pub fn spec_for_as(
                 policy.mode().as_tag(),
             ));
         }
-    }
+    };
+
+    // Single guest `hand-listener` hook target, if either `Egress` OR `Offline + build_cache`.
+    // Both `LoopbackOnly` (plain Offline) and `LoopbackAndEgress` (`loopback-up` + one
+    // `hand-listener` entry) match `kata-provider-youki` v12 verbatim.
+    let (hook_mode, listener_hook) = match (egress_plumbing, build_cache_hook) {
+        (None, None) => (OciHookMode::LoopbackOnly, None),
+        (Some(egress), None) => (
+            OciHookMode::LoopbackAndEgress,
+            Some(GuestListenerHook {
+                handoff_socket: egress.socket_path(),
+                guest_port: egress.guest_port(),
+                label: "the egress hook's handoff socket",
+            }),
+        ),
+        (None, Some((handoff_socket, guest_port))) => (
+            OciHookMode::LoopbackAndEgress,
+            Some(GuestListenerHook {
+                handoff_socket,
+                guest_port,
+                label: "the build-cache hook's handoff socket",
+            }),
+        ),
+        (Some(_), Some(_)) => unreachable!("refused above"),
+    };
 
     // Contract v10's GIT VIEW — the same agreement shape the egress check
     // states: the capsule's `git_view` field, the materialized mounts and the
@@ -1038,7 +1083,7 @@ pub fn spec_for_as(
         argv,
         &declared_env,
         hook,
-        egress_plumbing,
+        listener_hook,
         host_user,
         host_group,
         memory_bytes,
@@ -1682,6 +1727,16 @@ fn arch_for(token: &str) -> KataResult<Arch> {
     }
 }
 
+/// Guest-namespace loopback listener handed to the worker over `SCM_RIGHTS` by
+/// `kata-oci-hook hand-listener` (either an `Egress` proxy or an `Offline`
+/// capsule's scoped `build_cache` proxy).
+#[derive(Clone, Copy)]
+struct GuestListenerHook<'a> {
+    handoff_socket: &'a Path,
+    guest_port: u16,
+    label: &'static str,
+}
+
 /// Assemble the whole spec. One function, so the field set a reader has to check
 /// against the OCI spec is in one place.
 fn build_spec(
@@ -1692,7 +1747,7 @@ fn build_spec(
     argv: &[smol_str::SmolStr],
     declared_env: &[String],
     hook: &PinnedRuntime,
-    egress_plumbing: Option<&EgressPlumbing>,
+    listener_hook: Option<GuestListenerHook<'_>>,
     host_user: u32,
     host_group: u32,
     memory_bytes: u64,
@@ -1929,7 +1984,7 @@ fn build_spec(
     // passes the listening fd to the worker over `SCM_RIGHTS`, and waits for the
     // worker's ack. `kata-provider-youki` enforces exact agreement between
     // `OciBundlePlan::hooks.mode` and these entries.
-    let hooks = container_hooks(hook, egress_plumbing)?;
+    let hooks = container_hooks(hook, listener_hook)?;
     SpecBuilder::default()
         // oci-spec's own version constant, so the spec kata claims compliance with
         // is the one whose types it used. On oci-spec 0.8.4 that renders
@@ -1971,7 +2026,7 @@ fn build_spec(
 /// `timeout` fields are emitted.
 fn container_hooks(
     hook_pin: &PinnedRuntime,
-    plumbing: Option<&EgressPlumbing>,
+    listener_hook: Option<GuestListenerHook<'_>>,
 ) -> KataResult<Hooks> {
     let build = |error: oci_spec::OciSpecError| {
         KataError::Validation(format!(
@@ -1989,13 +2044,13 @@ fn container_hooks(
         hook_pin.store_path.clone(),
         "loopback-up".to_owned(),
     ])?];
-    if let Some(plumbing) = plumbing {
-        let handoff = utf8_source(plumbing.socket_path(), "the egress hook's handoff socket")?;
+    if let Some(listener) = listener_hook {
+        let handoff = utf8_source(listener.handoff_socket, listener.label)?;
         entries.push(make_hook(vec![
             hook_pin.store_path.clone(),
             "hand-listener".to_owned(),
             "--port".to_owned(),
-            plumbing.guest_port().to_string(),
+            listener.guest_port.to_string(),
             "--to".to_owned(),
             handoff.to_owned(),
         ])?);

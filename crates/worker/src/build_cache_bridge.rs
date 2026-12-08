@@ -256,6 +256,28 @@ impl BuildCacheBridge {
         handoff: egress_handoff::Handoff,
         store: Arc<dyn BuildCacheStore>,
     ) -> KataResult<Self> {
+        Self::for_capsule_on_handoff_inner(capsule, handoff, None, store)
+    }
+
+    /// Variant of [`Self::for_capsule_on_handoff`] that records the host-side
+    /// `handoff_socket` path on [`BuildCachePlumbing::handoff_socket`], used by
+    /// [`crate::oci_driver::OciStageDriver`] after `kata-oci-hook hand-listener`
+    /// completes the `SCM_RIGHTS` exchange.
+    pub fn for_capsule_on_handoff_with_socket(
+        capsule: &Capsule,
+        handoff: egress_handoff::Handoff,
+        handoff_socket: PathBuf,
+        store: Arc<dyn BuildCacheStore>,
+    ) -> KataResult<Self> {
+        Self::for_capsule_on_handoff_inner(capsule, handoff, Some(handoff_socket), store)
+    }
+
+    fn for_capsule_on_handoff_inner(
+        capsule: &Capsule,
+        handoff: egress_handoff::Handoff,
+        handoff_socket: Option<PathBuf>,
+        store: Arc<dyn BuildCacheStore>,
+    ) -> KataResult<Self> {
         let Some(policy) = capsule.build_cache() else {
             return Err(KataError::Validation(
                 "build_cache_unpermitted: received a build-cache listener handoff for a capsule \
@@ -273,7 +295,12 @@ impl BuildCacheBridge {
                     .to_owned(),
             )
         })?;
-        let plumbing = BuildCachePlumbing::loopback(addr.port(), policy.mode())?;
+        let plumbing = match handoff_socket {
+            Some(socket) => {
+                BuildCachePlumbing::loopback_handoff(socket, addr.port(), policy.mode())?
+            }
+            None => BuildCachePlumbing::loopback(addr.port(), policy.mode())?,
+        };
         Ok(Self {
             active: Some(ActiveBuildCache { proxy, plumbing }),
         })
