@@ -7,5 +7,6 @@
 
 pub mod admin;
 pub(crate) mod authority_file;
+pub mod backup_spool;
 pub mod build_info;
 pub mod data_dir_lock;

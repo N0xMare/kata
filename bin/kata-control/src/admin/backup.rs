@@ -200,13 +200,31 @@ pub fn run_restore_cmd(
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => cfg.node.resolved_identity_dir(),
     };
-
-    preflight_restore_artifact(
+    let restore_config_to = restore_config.then_some(config_target);
+    let report = restore_from_artifact_dir(
         &from,
         data_dir,
-        restore_config.then_some(config_target.as_path()),
-    )
-    .with_context(|| format!("restore artifact preflight failed for {}", from.display()))?;
+        &identity_dir,
+        restore_config_to.as_deref(),
+        no_gateway_mirror,
+    )?;
+    print!("{report}");
+    Ok(())
+}
+
+/// Core offline restore pipeline shared by local `--from <dir>` and R2
+/// `--from-r2` restores: preflight -> exclusive offline lock -> `restore_data_dir`
+/// -> control generation bump + post-restore dispatch hold `W` -> `admission.db`
+/// restore policy (ADR 0003 §2, §4, §10 & `Restore.tla`).
+pub fn restore_from_artifact_dir(
+    from: &Path,
+    data_dir: &Path,
+    identity_dir: &Path,
+    restore_config_to: Option<&Path>,
+    no_gateway_mirror: bool,
+) -> Result<String> {
+    preflight_restore_artifact(from, data_dir, restore_config_to)
+        .with_context(|| format!("restore artifact preflight failed for {}", from.display()))?;
 
     let authority_lock = OfflineRestoreLock::acquire(data_dir).with_context(|| {
         format!(
@@ -216,8 +234,7 @@ pub fn run_restore_cmd(
     })?;
 
     let data_dir = authority_lock.data_dir();
-    let restore_config_to = restore_config.then_some(config_target);
-    let manifest = restore_data_dir(&from, data_dir, restore_config_to.as_deref())
+    let manifest = restore_data_dir(from, data_dir, restore_config_to)
         .with_context(|| format!("restore into {} failed", data_dir.display()))?;
     std::fs::create_dir_all(data_dir.join("cas"))
         .with_context(|| format!("ensure restored cas dir in {}", data_dir.display()))?;
@@ -267,7 +284,7 @@ pub fn run_restore_cmd(
     let artifact_admission = from.join(BACKUP_ADMISSION_DB_REL);
     let target_admission = identity_dir.join("admission.db");
     let admission_status = if target_admission.is_file() {
-        kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(
+        kata_types::identity_dir::ensure_or_verify_identity_dir(identity_dir).with_context(
             || {
                 format!(
                     "verify surviving identity directory {}",
@@ -283,7 +300,7 @@ pub fn run_restore_cmd(
         .context("checkpoint surviving admission.db after applying restore policy")?;
         status
     } else if artifact_admission.is_file() {
-        kata_types::identity_dir::ensure_or_verify_identity_dir(&identity_dir).with_context(
+        kata_types::identity_dir::ensure_or_verify_identity_dir(identity_dir).with_context(
             || {
                 format!(
                     "verify target identity directory {}",
@@ -331,7 +348,7 @@ pub fn run_restore_cmd(
                 target_admission.display()
             )
         })?;
-        if let Ok(dir_handle) = std::fs::File::open(&identity_dir) {
+        if let Ok(dir_handle) = std::fs::File::open(identity_dir) {
             let _ = dir_handle.sync_all();
         }
         status
@@ -339,19 +356,15 @@ pub fn run_restore_cmd(
         RestoreAdmissionStatus::NoAdmissionDb
     };
 
-    print!(
-        "{}",
-        render_restore_report(
-            &from,
-            data_dir,
-            &identity_dir,
-            &manifest,
-            restore_config_to.as_deref(),
-            restored_control_gen,
-            &admission_status,
-        )
-    );
-    Ok(())
+    Ok(render_restore_report(
+        from,
+        data_dir,
+        identity_dir,
+        &manifest,
+        restore_config_to,
+        restored_control_gen,
+        &admission_status,
+    ))
 }
 
 fn apply_restore_admission_policy(

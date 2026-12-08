@@ -185,6 +185,12 @@ test-group = "proc-fd-scan"
 filter = 'binary(backup_recovery_v4)'
 test-group = "heavy-io"
 
+[[profile.default.overrides]]
+# Continuous backup spool e2e and R2 backup shipper unit tests also reach
+# the per-euid immutable-SQLite inspection lock via backup capture/restore.
+filter = 'binary(backup_spool_e2e) | test(backup_ship::tests::)'
+test-group = "heavy-io"
+
 # ─── Tests that hold the per-uid TEST inspection lock ────────────────────────
 #
 # WHY THESE NEED A LONGER KILL, measured rather than assumed. Every test matched
@@ -229,6 +235,7 @@ filter = '''
     | binary(backup_recovery_v4)
     | binary(durable_asset_map)
     | binary(admin_ops_e2e)
+    | binary(backup_spool_e2e)
 '''
 slow-timeout = { period = "120s", terminate-after = 3 }
 

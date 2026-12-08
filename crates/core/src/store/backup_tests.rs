@@ -2070,3 +2070,215 @@ fn backup_captures_operational_admission_after_delivery_copy() {
         1
     );
 }
+
+#[test]
+fn snapshot_spool_config_refuses_invalid_bounds() {
+    let mut cfg = SnapshotSpoolConfig::new(PathBuf::from("/tmp/kata-spool"));
+    assert_eq!(cfg.interval_secs, DEFAULT_SPOOL_INTERVAL_SECS);
+    assert_eq!(cfg.retention_count, DEFAULT_SPOOL_RETENTION_COUNT);
+    assert_eq!(cfg.tier, SnapshotSpoolTier::Full);
+    cfg.validate().unwrap();
+
+    cfg.interval_secs = MIN_SPOOL_INTERVAL_SECS - 1;
+    assert!(cfg.validate().is_err());
+
+    cfg.interval_secs = MIN_SPOOL_INTERVAL_SECS;
+    cfg.retention_count = 0;
+    assert!(cfg.validate().is_err());
+
+    cfg.retention_count = MIN_SPOOL_RETENTION_COUNT;
+    cfg.spool_dir = PathBuf::new();
+    assert!(cfg.validate().is_err());
+
+    cfg.spool_dir = PathBuf::from("/tmp/../escape");
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn snapshot_spool_utc_compact_formatting() {
+    assert_eq!(spool::format_utc_compact(0), "19700101T000000Z");
+    // 2024-02-29T23:59:59Z = 1709251199s
+    assert_eq!(
+        spool::format_utc_compact(1_709_251_199_000),
+        "20240229T235959Z"
+    );
+    // 2026-12-08T00:00:00Z = 1796688000s
+    assert_eq!(
+        spool::format_utc_compact(1_796_688_000_000),
+        "20261208T000000Z"
+    );
+}
+
+#[test]
+fn snapshot_spool_captures_sweeps_staging_prunes_after_commit_and_restores_independently() {
+    let _inspection_lock = kata_test_utils::inspection_lock::hold();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("data");
+    std::fs::create_dir_all(&source).unwrap();
+    let spool_dir = root.path().join("spool");
+    std::fs::create_dir_all(&spool_dir).unwrap();
+
+    // Seed real operational.db row + file-backed CAS blob.
+    let operational = crate::OperationalDb::open(source.join("operational.db")).unwrap();
+    let exec_id = Ulid::new();
+    operational
+        .submit_execution(
+            exec_id,
+            &crate::ProgramRecord {
+                program_hash: kata_types::primitives::ContentHash::new([77; 32]),
+                schema_version: 4,
+                program_json: b"{\"spool\":true}".to_vec(),
+            },
+            &crate::InvocationRecord {
+                schema_version: 1,
+                kind: crate::InvocationKind::Workflow,
+                admission_digest: kata_types::identity_algebra::AdmissionDigest(
+                    kata_types::primitives::ContentHash::new([77; 32]),
+                ),
+                invocation_json: b"{}".to_vec(),
+            },
+        )
+        .unwrap();
+    let cas = crate::store::cas::CasStore::open(source.join("cas.db"), source.join("cas")).unwrap();
+    let large_blob = vec![0x5a_u8; crate::store::cas::INLINE_THRESHOLD + 256];
+    let blob_id = cas.put(&large_blob).unwrap();
+
+    // Plant crash-window residue: an abandoned `.staging-*` dir and a symlink
+    // pointing outside `spool_dir` whose target MUST survive untouched.
+    let crashed_dir = spool_dir.join(".staging-spool-crashed-prior");
+    std::fs::create_dir_all(crashed_dir.join("stores")).unwrap();
+    std::fs::write(crashed_dir.join("stores/partial.db"), b"torn").unwrap();
+    let external_sentinel = root.path().join("outside-sentinel.txt");
+    std::fs::write(&external_sentinel, b"must-survive").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external_sentinel, spool_dir.join(".staging-link")).unwrap();
+
+    let cfg = SnapshotSpoolConfig {
+        spool_dir: spool_dir.clone(),
+        interval_secs: 300,
+        retention_count: 2,
+        tier: SnapshotSpoolTier::Full,
+    };
+
+    // Capture #1: sweeps crash residue without deleting external symlink target.
+    let r1 = capture_to_spool(&source, None, &cfg).unwrap();
+    assert!(
+        r1.swept_staging_dirs
+            .iter()
+            .any(|s| s == ".staging-spool-crashed-prior")
+    );
+    assert!(!crashed_dir.exists());
+    assert_eq!(std::fs::read(&external_sentinel).unwrap(), b"must-survive");
+    assert_eq!(
+        read_spool_latest(&spool_dir).unwrap().as_deref(),
+        Some(r1.snapshot_id.as_str())
+    );
+    assert!(r1.pruned_snapshots.is_empty());
+
+    // Failed extra hook must clean its staging dir and leave committed #1 & LATEST intact.
+    let failed = capture_to_spool_with_extra(&source, None, &cfg, |_| {
+        Err(KataError::Storage("injected stage failure".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        read_spool_latest(&spool_dir).unwrap().as_deref(),
+        Some(r1.snapshot_id.as_str())
+    );
+    assert!(r1.snapshot_dir.is_dir());
+    let leftovers: Vec<_> = std::fs::read_dir(&spool_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(SPOOL_STAGING_PREFIX)
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed capture must leave no .staging-* dir"
+    );
+
+    // Capture #2 and #3: retention_count = 2 prunes #1 ONLY AFTER #3 commits.
+    let r2 = capture_to_spool(&source, None, &cfg).unwrap();
+    assert!(r2.pruned_snapshots.is_empty());
+    let r3 = capture_to_spool(&source, None, &cfg).unwrap();
+    assert_eq!(r3.pruned_snapshots, vec![r1.snapshot_id.clone()]);
+    assert!(
+        !r1.snapshot_dir.exists(),
+        "pruned snapshot dir must be removed"
+    );
+    assert!(r2.snapshot_dir.is_dir());
+    assert!(r3.snapshot_dir.is_dir());
+    assert_eq!(
+        read_spool_latest(&spool_dir).unwrap().as_deref(),
+        Some(r3.snapshot_id.as_str())
+    );
+
+    // Marking shipped persists durably in spool-index.json.
+    mark_snapshot_shipped(&spool_dir, &r3.snapshot_id, 1_796_688_000_000).unwrap();
+    let idx = read_spool_index(&spool_dir).unwrap();
+    assert_eq!(idx.snapshots.len(), 2);
+    assert_eq!(idx.latest.as_deref(), Some(r3.snapshot_id.as_str()));
+    assert_eq!(
+        idx.snapshots
+            .iter()
+            .find(|s| s.snapshot_id == r3.snapshot_id)
+            .unwrap()
+            .shipped_at_ms,
+        Some(1_796_688_000_000)
+    );
+
+    // Restore #3 into a fresh dir and independently read SQLite via read-only handle + CAS bytes.
+    let restored = root.path().join("restored");
+    restore_data_dir(&r3.snapshot_dir, &restored, None).unwrap();
+    let ro = Connection::open_with_flags(
+        restored.join("operational.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let prog_count: i64 = ro
+        .query_row("SELECT COUNT(*) FROM programs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(prog_count, 1);
+    let restored_cas =
+        crate::store::cas::CasStore::open(restored.join("cas.db"), restored.join("cas")).unwrap();
+    assert_eq!(restored_cas.get(&blob_id).unwrap().unwrap(), large_blob);
+}
+
+#[test]
+fn snapshot_spool_operational_only_tier_omits_cas_tree() {
+    let _inspection_lock = kata_test_utils::inspection_lock::hold();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("data");
+    std::fs::create_dir_all(&source).unwrap();
+    let spool_dir = root.path().join("spool");
+
+    let _op = crate::OperationalDb::open(source.join("operational.db")).unwrap();
+    let cas = crate::store::cas::CasStore::open(source.join("cas.db"), source.join("cas")).unwrap();
+    let large_blob = vec![0xab_u8; crate::store::cas::INLINE_THRESHOLD + 128];
+    let _ = cas.put(&large_blob).unwrap();
+
+    let cfg = SnapshotSpoolConfig {
+        spool_dir: spool_dir.clone(),
+        interval_secs: 60,
+        retention_count: 3,
+        tier: SnapshotSpoolTier::OperationalOnly,
+    };
+    let report = capture_to_spool(&source, None, &cfg).unwrap();
+    assert!(report.outcome.manifest.tree_roots.is_empty());
+    assert!(report.outcome.manifest.trees.is_empty());
+    assert!(!report.snapshot_dir.join(TREES_SUBDIR).exists());
+    assert!(
+        report
+            .outcome
+            .manifest
+            .databases
+            .iter()
+            .any(|db| db == "operational.db")
+    );
+
+    let restored = root.path().join("restored-op-only");
+    restore_data_dir(&report.snapshot_dir, &restored, None).unwrap();
+    assert!(restored.join("operational.db").is_file());
+}

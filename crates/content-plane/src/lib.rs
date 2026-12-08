@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_ship;
 pub mod build_cache;
 pub mod local;
 pub mod node_cache;

@@ -228,6 +228,27 @@ struct ServeArgs {
     /// R2 S3 secret access key (held ONLY by `kata-control`, never sent to workers).
     #[arg(long, env = "KATA_R2_SECRET_ACCESS_KEY", default_value = "")]
     r2_secret_access_key: String,
+
+    /// Optional local directory for ADR 0003 §10 continuous periodic snapshots.
+    /// Zero off-host R2 backup credentials are held by `kata-control serve`.
+    #[arg(long, env = "KATA_BACKUP_SPOOL_DIR")]
+    backup_spool_dir: Option<PathBuf>,
+
+    /// Interval in seconds between continuous local spool snapshots (default 300, min 10).
+    #[arg(
+        long,
+        env = "KATA_BACKUP_SPOOL_INTERVAL_SECS",
+        default_value_t = kata_core::store::backup::DEFAULT_SPOOL_INTERVAL_SECS
+    )]
+    backup_spool_interval_secs: u64,
+
+    /// Number of committed local spool snapshots to retain after each commit (default 12, min 1).
+    #[arg(
+        long,
+        env = "KATA_BACKUP_SPOOL_RETAIN",
+        default_value_t = kata_core::store::backup::DEFAULT_SPOOL_RETENTION_COUNT
+    )]
+    backup_spool_retain: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -262,38 +283,25 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// Capture an offline database + CAS snapshot of `<node.data_dir>` and `<identity_dir>/admission.db`.
+    /// Capture an offline database + CAS snapshot of `<node.data_dir>` and
+    /// `<identity_dir>/admission.db`, or ship committed local spool snapshots off-host (`ship-r2`).
     Backup {
-        /// Control-plane configuration file (`kata.toml`).
+        /// Optional subcommand (`ship-r2`) for off-host backup spool operations.
+        #[command(subcommand)]
+        action: Option<Box<BackupCommand>>,
+        /// Control-plane configuration file (`kata.toml`) for one-shot local capture.
         #[arg(long)]
-        config: PathBuf,
-        /// Output directory for the backup artifact.
+        config: Option<PathBuf>,
+        /// Output directory for one-shot local capture artifact.
         #[arg(long)]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// Separate owner-only identity directory override (ADR 0003 §2).
         #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
         identity_dir: Option<PathBuf>,
     },
-    /// Restore a verified database + CAS snapshot into an empty offline target.
-    Restore {
-        /// Path to the backup artifact directory.
-        #[arg(long)]
-        from: PathBuf,
-        /// Target control-plane configuration file (`kata.toml`).
-        #[arg(long)]
-        config: PathBuf,
-        /// Also restore the bundled `kata.toml` file from the artifact.
-        #[arg(long)]
-        restore_config: bool,
-        /// Separate owner-only identity directory override (ADR 0003 §2).
-        #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
-        identity_dir: Option<PathBuf>,
-        /// Explicitly restore without an existing gateway revocation mirror (new host or
-        /// lost gateway identity): drops all admitted node keys while preserving revocations
-        /// and advancing `admission_seq` (ADR 0003 §2, `Restore.tla`).
-        #[arg(long)]
-        no_gateway_mirror: bool,
-    },
+    /// Restore a verified database + CAS snapshot into an empty offline target
+    /// (from a local `--from <dir>` artifact or from off-host R2 with `--from-r2`).
+    Restore(Box<RestoreArgs>),
     /// Preview or validate durable store & checked-program compatibility before boot.
     Upgrade {
         /// Control-plane data directory containing `operational.db`.
@@ -321,6 +329,101 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Ship unshipped committed snapshots from a local spool directory to Cloudflare R2
+    /// idempotently (designed for a separate host-owned shipper unit per ADR 0003 §10).
+    ShipR2 {
+        /// Local backup spool directory populated by `kata-control serve --backup-spool-dir`.
+        #[arg(long, env = "KATA_BACKUP_SPOOL_DIR")]
+        spool_dir: PathBuf,
+        /// S3-compatible R2 endpoint (`https://<account_id>.r2.cloudflarestorage.com`).
+        #[arg(long, env = "R2_ENDPOINT")]
+        r2_endpoint: String,
+        /// Target R2 bucket name.
+        #[arg(long, env = "R2_BUCKET")]
+        r2_bucket: String,
+        /// Optional R2 key prefix isolating this cluster's backups (default empty).
+        #[arg(long, env = "R2_BACKUP_PREFIX", default_value = "")]
+        r2_prefix: String,
+        /// Signing region (Cloudflare R2 uses `"auto"`).
+        #[arg(long, env = "R2_REGION", default_value = "auto")]
+        r2_region: String,
+        /// R2 S3 access key ID (from `R2_ACCESS_KEY_ID` env; prefer `--r2-access-key-id-file`).
+        #[arg(long, env = "R2_ACCESS_KEY_ID", hide_env_values = true)]
+        r2_access_key_id: Option<String>,
+        /// Owner-only file containing the R2 S3 access key ID.
+        #[arg(long)]
+        r2_access_key_id_file: Option<PathBuf>,
+        /// R2 S3 secret access key (from `R2_SECRET_ACCESS_KEY` env; prefer `--r2-secret-access-key-file`).
+        #[arg(long, env = "R2_SECRET_ACCESS_KEY", hide_env_values = true)]
+        r2_secret_access_key: Option<String>,
+        /// Owner-only file containing the R2 S3 secret access key.
+        #[arg(long)]
+        r2_secret_access_key_file: Option<PathBuf>,
+        /// Optional number of newest committed remote snapshots to retain (prunes older after commit).
+        #[arg(long)]
+        retain_remote: Option<usize>,
+        /// Emit JSON output instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    /// Path to a local backup artifact directory (required unless `--from-r2` is set).
+    #[arg(long, conflicts_with = "from_r2")]
+    from: Option<PathBuf>,
+    /// Download, SHA-256-verify, and restore a committed backup snapshot from Cloudflare R2.
+    #[arg(long)]
+    from_r2: bool,
+    /// Remote snapshot ID to restore when `--from-r2` is set (`<id>` or `"latest"`).
+    #[arg(long, default_value = "latest")]
+    snapshot_id: String,
+    /// S3-compatible R2 endpoint (`https://<account_id>.r2.cloudflarestorage.com`).
+    #[arg(long, env = "R2_ENDPOINT")]
+    r2_endpoint: Option<String>,
+    /// Source R2 bucket name.
+    #[arg(long, env = "R2_BUCKET")]
+    r2_bucket: Option<String>,
+    /// Optional R2 key prefix matching the shipped backups (default empty).
+    #[arg(long, env = "R2_BACKUP_PREFIX", default_value = "")]
+    r2_prefix: String,
+    /// Signing region (Cloudflare R2 uses `"auto"`).
+    #[arg(long, env = "R2_REGION", default_value = "auto")]
+    r2_region: String,
+    /// R2 S3 access key ID (from `R2_ACCESS_KEY_ID` env; prefer `--r2-access-key-id-file`).
+    #[arg(long, env = "R2_ACCESS_KEY_ID", hide_env_values = true)]
+    r2_access_key_id: Option<String>,
+    /// Owner-only file containing the R2 S3 access key ID.
+    #[arg(long)]
+    r2_access_key_id_file: Option<PathBuf>,
+    /// R2 S3 secret access key (from `R2_SECRET_ACCESS_KEY` env; prefer `--r2-secret-access-key-file`).
+    #[arg(long, env = "R2_SECRET_ACCESS_KEY", hide_env_values = true)]
+    r2_secret_access_key: Option<String>,
+    /// Owner-only file containing the R2 S3 secret access key.
+    #[arg(long)]
+    r2_secret_access_key_file: Option<PathBuf>,
+    /// Target offline data directory for `--from-r2` restore (optional when `--config` is passed).
+    #[arg(long)]
+    target: Option<PathBuf>,
+    /// Target control-plane configuration file (`kata.toml`).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Also restore the bundled `kata.toml` file from the artifact.
+    #[arg(long)]
+    restore_config: bool,
+    /// Separate owner-only identity directory override (ADR 0003 §2).
+    #[arg(long, env = "KATA_CONTROL_IDENTITY_DIR")]
+    identity_dir: Option<PathBuf>,
+    /// Explicitly restore without an existing gateway revocation mirror (new host or
+    /// lost gateway identity): drops all admitted node keys while preserving revocations
+    /// and advancing `admission_seq` (ADR 0003 §2, `Restore.tla`).
+    #[arg(long)]
+    no_gateway_mirror: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -566,6 +669,9 @@ async fn run(cli: Cli) -> Result<()> {
                 r2_region,
                 r2_access_key_id,
                 r2_secret_access_key,
+                backup_spool_dir,
+                backup_spool_interval_secs,
+                backup_spool_retain,
             } = *args;
             let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
                 gateway_cf_access_client_id.as_deref(),
@@ -600,6 +706,9 @@ async fn run(cli: Cli) -> Result<()> {
                 r2_region,
                 r2_access_key_id,
                 r2_secret_access_key,
+                backup_spool_dir,
+                backup_spool_interval_secs,
+                backup_spool_retain,
             })
             .await
         }
@@ -618,23 +727,115 @@ async fn run(cli: Cli) -> Result<()> {
             action: ConfigCommand::Check { config },
         } => kata_control::admin::config_check::config_check(&config),
         Command::Backup {
+            action,
             config,
             out,
             identity_dir,
-        } => kata_control::admin::backup::run_backup_cmd(config, out, identity_dir),
-        Command::Restore {
-            from,
-            config,
-            restore_config,
-            identity_dir,
-            no_gateway_mirror,
-        } => kata_control::admin::backup::run_restore_cmd(
-            from,
-            config,
-            restore_config,
-            identity_dir,
-            no_gateway_mirror,
-        ),
+        } => match action.map(|b| *b) {
+            Some(BackupCommand::ShipR2 {
+                spool_dir,
+                r2_endpoint,
+                r2_bucket,
+                r2_prefix,
+                r2_region,
+                r2_access_key_id,
+                r2_access_key_id_file,
+                r2_secret_access_key,
+                r2_secret_access_key_file,
+                retain_remote,
+                json,
+            }) => {
+                kata_control::backup_spool::run_ship_r2_cmd(
+                    kata_control::backup_spool::ShipR2Opts {
+                        spool_dir,
+                        r2_endpoint,
+                        r2_bucket,
+                        r2_prefix,
+                        r2_region,
+                        r2_access_key_id,
+                        r2_access_key_id_file,
+                        r2_secret_access_key,
+                        r2_secret_access_key_file,
+                        retain_remote,
+                        json,
+                    },
+                )
+                .await
+            }
+            None => {
+                let config = config.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "kata-control backup requires --config <path> and --out <dir> (or subcommand `ship-r2`)"
+                    )
+                })?;
+                let out = out.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "kata-control backup requires --config <path> and --out <dir> (or subcommand `ship-r2`)"
+                    )
+                })?;
+                kata_control::admin::backup::run_backup_cmd(config, out, identity_dir)
+            }
+        },
+        Command::Restore(args) => {
+            let RestoreArgs {
+                from,
+                from_r2,
+                snapshot_id,
+                r2_endpoint,
+                r2_bucket,
+                r2_prefix,
+                r2_region,
+                r2_access_key_id,
+                r2_access_key_id_file,
+                r2_secret_access_key,
+                r2_secret_access_key_file,
+                target,
+                config,
+                restore_config,
+                identity_dir,
+                no_gateway_mirror,
+            } = *args;
+            if from_r2 {
+                let r2_endpoint = r2_endpoint.ok_or_else(|| {
+                    anyhow::anyhow!("restore --from-r2 requires --r2-endpoint <url>")
+                })?;
+                let r2_bucket = r2_bucket.ok_or_else(|| {
+                    anyhow::anyhow!("restore --from-r2 requires --r2-bucket <bucket>")
+                })?;
+                kata_control::backup_spool::run_restore_from_r2_cmd(
+                    kata_control::backup_spool::RestoreFromR2Opts {
+                        snapshot_id,
+                        r2_endpoint,
+                        r2_bucket,
+                        r2_prefix,
+                        r2_region,
+                        r2_access_key_id,
+                        r2_access_key_id_file,
+                        r2_secret_access_key,
+                        r2_secret_access_key_file,
+                        target,
+                        config,
+                        restore_config,
+                        identity_dir,
+                        no_gateway_mirror,
+                    },
+                )
+                .await
+            } else {
+                let from = from
+                    .ok_or_else(|| anyhow::anyhow!("restore requires --from <dir> or --from-r2"))?;
+                let config = config.ok_or_else(|| {
+                    anyhow::anyhow!("local restore --from <dir> requires --config <path>")
+                })?;
+                kata_control::admin::backup::run_restore_cmd(
+                    from,
+                    config,
+                    restore_config,
+                    identity_dir,
+                    no_gateway_mirror,
+                )
+            }
+        }
         Command::Upgrade {
             data_dir,
             config,
@@ -2296,6 +2497,9 @@ struct ServeOpts {
     r2_region: String,
     r2_access_key_id: String,
     r2_secret_access_key: String,
+    backup_spool_dir: Option<PathBuf>,
+    backup_spool_interval_secs: u64,
+    backup_spool_retain: usize,
 }
 
 fn load_or_create_control_key(key_path: &Path) -> Result<SigningKey> {
@@ -2542,8 +2746,23 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         opts.node_kill_bound_ms,
         opts.node_settlement_slack_ms,
     )?;
-    let manager = ConfigManager::load(&opts.config_path)
-        .with_context(|| format!("load config {}", opts.config_path.display()))?;
+    let backup_spool_cfg = if let Some(spool_dir) = opts.backup_spool_dir {
+        let cfg = kata_core::store::backup::SnapshotSpoolConfig {
+            spool_dir,
+            interval_secs: opts.backup_spool_interval_secs,
+            retention_count: opts.backup_spool_retain,
+            tier: kata_core::store::backup::SnapshotSpoolTier::Full,
+        };
+        cfg.validate()
+            .context("validate --backup-spool-* configuration")?;
+        Some(cfg)
+    } else {
+        None
+    };
+    let manager = Arc::new(
+        ConfigManager::load(&opts.config_path)
+            .with_context(|| format!("load config {}", opts.config_path.display()))?,
+    );
     if let (Some(raw), Some(digest)) = (manager.initial_content(), manager.initial_content_digest())
     {
         kata_types::pricing::load_overrides_from_snapshot(raw, manager.path(), digest)
@@ -3337,6 +3556,19 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             }
         })
     });
+    let backup_spool_task = match backup_spool_cfg {
+        Some(spool_cfg) => Some(
+            kata_control::backup_spool::spawn_backup_spool_loop(
+                data_dir.clone(),
+                identity_dir.clone(),
+                Arc::clone(&manager),
+                spool_cfg,
+            )
+            .context("start continuous local backup spool loop")?,
+        ),
+        None => None,
+    };
+
     tracing::info!(%bound_addr, node_id = %cfg.node.id, "kata-control listening");
 
     wait_for_shutdown_signal().await;
@@ -3344,6 +3576,9 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let _ = kata_types::systemd_notify::notify_stopping();
     if let Some(task) = watchdog_task {
         task.abort();
+    }
+    if let Some(spool) = backup_spool_task {
+        spool.shutdown(Duration::from_secs(5)).await;
     }
     let _ = server_task.finish_shutdown(Duration::from_secs(5)).await;
     if let Some(task) = content_plane_task {
@@ -3601,5 +3836,67 @@ mod tests {
         assert!(validate_lease_timings(5_000, 0, 2_000, 3_000).is_err());
         assert!(validate_lease_timings(5_000, 1_000, 0, 3_000).is_err());
         assert!(validate_lease_timings(5_000, 1_000, 2_000, 0).is_err());
+    }
+
+    #[test]
+    fn backup_spool_and_r2_cli_flags_parse_cleanly() {
+        let args = serve_args(&[
+            "--backup-spool-dir",
+            "/tmp/kata-spool",
+            "--backup-spool-interval-secs",
+            "60",
+            "--backup-spool-retain",
+            "6",
+        ])
+        .expect("parse serve with backup spool flags");
+        assert_eq!(
+            args.backup_spool_dir,
+            Some(PathBuf::from("/tmp/kata-spool"))
+        );
+        assert_eq!(args.backup_spool_interval_secs, 60);
+        assert_eq!(args.backup_spool_retain, 6);
+
+        let ship = Cli::try_parse_from([
+            "kata-control",
+            "backup",
+            "ship-r2",
+            "--spool-dir",
+            "/tmp/kata-spool",
+            "--r2-endpoint",
+            "https://example.r2.cloudflarestorage.com",
+            "--r2-bucket",
+            "kata-backups",
+            "--r2-prefix",
+            "prod",
+            "--retain-remote",
+            "12",
+        ])
+        .expect("parse backup ship-r2");
+        assert!(matches!(
+            ship.command,
+            Command::Backup {
+                action: Some(_),
+                ..
+            }
+        ));
+
+        let restore = Cli::try_parse_from([
+            "kata-control",
+            "restore",
+            "--from-r2",
+            "--snapshot-id",
+            "latest",
+            "--r2-endpoint",
+            "https://example.r2.cloudflarestorage.com",
+            "--r2-bucket",
+            "kata-backups",
+            "--r2-prefix",
+            "prod",
+            "--target",
+            "/tmp/restored-data",
+            "--no-gateway-mirror",
+        ])
+        .expect("parse restore --from-r2");
+        assert!(matches!(restore.command, Command::Restore(_)));
     }
 }

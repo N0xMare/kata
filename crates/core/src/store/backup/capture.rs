@@ -253,8 +253,28 @@ pub(super) fn backup_data_dir_with_hooks(
         out_dir,
         config,
         tree_bounds,
+        true,
         after_discovery,
         after_copy,
+        None,
+    )
+}
+
+/// Capture only durable SQLite databases (and optional config), omitting
+/// directory trees such as `cas/`. Used by `SnapshotSpoolTier::OperationalOnly`.
+pub(super) fn backup_data_dir_databases_only(
+    data_dir: &Path,
+    out_dir: &Path,
+    config: Option<&crate::ConfigManager>,
+) -> KataResult<CaptureOutcome> {
+    backup_data_dir_with_recovery(
+        data_dir,
+        out_dir,
+        config,
+        TreeBounds::PRODUCTION,
+        false,
+        || {},
+        |_name| {},
         None,
     )
 }
@@ -279,6 +299,7 @@ pub fn backup_recovery_data_dir(
         out_dir,
         config,
         TreeBounds::PRODUCTION,
+        true,
         || {},
         |_| {},
         Some((recovery, verifier)),
@@ -286,11 +307,13 @@ pub fn backup_recovery_data_dir(
     Ok(VerifiedRecoveryArtifact::from_verified(captured.manifest))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn backup_data_dir_with_recovery(
     data_dir: &Path,
     out_dir: &Path,
     config: Option<&crate::ConfigManager>,
     tree_bounds: TreeBounds,
+    include_trees: bool,
     after_discovery: impl FnOnce(),
     mut after_copy: impl FnMut(&str),
     recovery: Option<(&RecoveryCapture, &dyn RecoveryVerifier)>,
@@ -310,7 +333,11 @@ fn backup_data_dir_with_recovery(
     // The SECOND discovery pass, driven by the durable-asset map rather than by
     // a filename rule. See the "tree capture and restore" section for why
     // widening `discover_databases` was the wrong fix.
-    let tree_sources = discover_captured_trees(&data_dir)?;
+    let tree_sources = if include_trees {
+        discover_captured_trees(&data_dir)?
+    } else {
+        Vec::new()
+    };
     let config_snapshot = config
         .map(|config| validated_config_snapshot(config, &data_dir))
         .transpose()?;
