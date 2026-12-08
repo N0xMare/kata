@@ -84,7 +84,7 @@ function compress(
   state[14] = blockLen >>> 0;
   state[15] = flags >>> 0;
 
-  let m = new Uint32Array(blockWords);
+  let m: Uint32Array = new Uint32Array(blockWords);
   round(state, m);
   m = permute(m);
   round(state, m);
@@ -136,7 +136,7 @@ function parentWords(left: Uint32Array, right: Uint32Array): Uint32Array {
 /** Compute the standard 32-byte BLAKE3 digest of `input`. */
 export function blake3(input: Uint8Array): Uint8Array {
   if (input.length <= CHUNK_LEN) {
-    let cv = new Uint32Array(IV);
+    let cv: Uint32Array = new Uint32Array(IV);
     const totalBlocks = Math.max(1, Math.ceil(input.length / BLOCK_LEN));
     for (let blockIdx = 0; blockIdx < totalBlocks; blockIdx += 1) {
       const start = blockIdx * BLOCK_LEN;
@@ -158,7 +158,7 @@ export function blake3(input: Uint8Array): Uint8Array {
   for (let offset = 0; offset < input.length; offset += CHUNK_LEN) {
     const chunkEnd = Math.min(input.length, offset + CHUNK_LEN);
     const chunk = input.subarray(offset, chunkEnd);
-    let cv = new Uint32Array(IV);
+    let cv: Uint32Array = new Uint32Array(IV);
     const totalBlocks = Math.max(1, Math.ceil(chunk.length / BLOCK_LEN));
     for (let blockIdx = 0; blockIdx < totalBlocks; blockIdx += 1) {
       const start = blockIdx * BLOCK_LEN;
