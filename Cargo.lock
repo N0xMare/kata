@@ -3543,6 +3543,7 @@ dependencies = [
  "kata-crypto",
  "kata-gateway",
  "kata-gateway-contract",
+ "kata-harness-protocol",
  "kata-toolhost-protocol",
  "kata-types",
  "nanocode-agent-config",
@@ -3969,6 +3970,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "kata-harness"
+version = "0.0.2"
+dependencies = [
+ "kata-agent-nanocode",
+ "kata-code-mode-host",
+ "kata-harness-protocol",
+ "kata-toolhost-protocol",
+ "kata-types",
+ "libc",
+ "nanocode-code-mode-engine",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -84,8 +84,8 @@ use std::time::Duration;
 
 use kata_agent::adapter::{IssuanceFrame, IssuanceWatermark, Marked, MayHaveIssued, observe_frame};
 use kata_toolhost_protocol::{
-    FRAME_HEADER_BYTES, Hello, RequestId, SessionId, SignalKind, Stream, ToolhostFrame,
-    WorkerFrame, body_len, decode_frame, encode_frame,
+    FRAME_HEADER_BYTES, Hello, LocalToToolhost, MAX_FRAME_BYTES, RequestId, SessionId, SignalKind,
+    Stream, ToolhostFrame, WorkerFrame, body_len, decode_frame, encode_frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -541,6 +541,7 @@ impl std::fmt::Display for WireRefusal {
 /// an effect's frame BEFORE it marks the watermark, so a frame too large to
 /// send is refused with nothing marked.
 pub(crate) struct Outbound {
+    frame: WorkerFrame,
     bytes: Vec<u8>,
     /// Whether a closed gate holds it ([`held_by_the_gate`]).
     held: bool,
@@ -551,11 +552,25 @@ impl Outbound {
     /// over the wire's frame bound.
     pub(crate) fn encode(frame: &WorkerFrame) -> Result<Self, String> {
         let held = held_by_the_gate(frame);
-        encode_frame(frame)
-            .map(|bytes| Self { bytes, held })
-            .map_err(|error| {
-                format!("the tool call was not sent: its frame does not encode ({error})")
+        let bytes = encode_frame(frame).map_err(|error| {
+            format!("the tool call was not sent: its frame does not encode ({error})")
+        })?;
+        // Ensure the in-capsule `LocalToToolhost::Tool` wrapper (+24 bytes) also
+        // fits `MAX_FRAME_BYTES` when near the ceiling so a marked effect can
+        // never fail encoding on the socketpair writer.
+        if bytes.len().saturating_add(64) > MAX_FRAME_BYTES {
+            encode_frame(&LocalToToolhost::Tool {
+                frame: frame.clone(),
             })
+            .map_err(|error| {
+                format!("the tool call was not sent: its local frame does not encode ({error})")
+            })?;
+        }
+        Ok(Self {
+            frame: frame.clone(),
+            bytes,
+            held,
+        })
     }
 }
 
@@ -572,12 +587,23 @@ struct Routes {
     retired: BTreeSet<SessionId>,
 }
 
-/// One turn's client over the toolhost's taken streams.
+enum FrameQueue {
+    /// Host-side FIFOs: whole encoded `WorkerFrame` bytes to the writer task.
+    Direct {
+        frames: mpsc::Sender<Vec<u8>>,
+        writer: AbortHandle,
+    },
+    /// In-capsule socketpair: `LocalToToolhost::Tool` frames shared with the
+    /// harness relay writer task.
+    Local {
+        frames: mpsc::Sender<LocalToToolhost>,
+    },
+}
+
+/// One turn's client over the toolhost's taken streams (or in-capsule local
+/// socketpair channels).
 pub(crate) struct ToolhostClient {
-    /// Whole encoded frames, to the one writer task.
-    frames: mpsc::Sender<Vec<u8>>,
-    /// The writer task, aborted by [`Self::close_stdin`].
-    writer: AbortHandle,
+    queue: FrameQueue,
     /// Set by [`Self::close_stdin`]: nothing is queued after it.
     stdin_closed: AtomicBool,
     /// The turn's gate, read under its own lock as a frame is queued.
@@ -603,8 +629,33 @@ impl ToolhostClient {
         let (frames, queue) = mpsc::channel(QUEUED_FRAMES);
         let writer = tokio::spawn(write_frames(stdin, queue, Arc::clone(&latch))).abort_handle();
         Arc::new(Self {
-            frames,
-            writer,
+            queue: FrameQueue::Direct { frames, writer },
+            stdin_closed: AtomicBool::new(false),
+            gate,
+            routes,
+            latch,
+            next_id: AtomicU64::new(1),
+            next_session: AtomicU32::new(1),
+        })
+    }
+
+    /// Start the client in-capsule over the local `kata-harness` <->
+    /// `kata-toolhost` socketpair demultiplexed into `LocalToToolhost::Tool`
+    /// and `LocalFromToolhost::Tool` channels (ADR 0003 Stage S4).
+    pub(crate) fn start_local(
+        outbound: mpsc::Sender<LocalToToolhost>,
+        inbound: mpsc::Receiver<ToolhostFrame>,
+        latch: Arc<ProtocolLatch>,
+        gate: Arc<TurnGate>,
+    ) -> Arc<Self> {
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        tokio::spawn(read_local_frames(
+            inbound,
+            Arc::clone(&routes),
+            Arc::clone(&latch),
+        ));
+        Arc::new(Self {
+            queue: FrameQueue::Local { frames: outbound },
             stdin_closed: AtomicBool::new(false),
             gate,
             routes,
@@ -705,27 +756,54 @@ impl ToolhostClient {
         if self.latch.reason().is_some() {
             return Err(self.broken());
         }
-        let Outbound { bytes, held } = frame;
-        let room = tokio::select! {
-            biased;
-            () = self.latch.wait() => return Err(self.broken()),
-            room = self.frames.reserve() => room,
-        };
-        let room = match room {
-            Ok(room) if !self.stdin_closed.load(Ordering::SeqCst) => room,
-            Ok(_) | Err(_) => {
-                return Err(WireRefusal::Broken(
-                    "the toolhost's stdin is closed".to_owned(),
-                ));
+        let Outbound { frame, bytes, held } = frame;
+        match &self.queue {
+            FrameQueue::Direct { frames, .. } => {
+                let room = tokio::select! {
+                    biased;
+                    () = self.latch.wait() => return Err(self.broken()),
+                    room = frames.reserve() => room,
+                };
+                let room = match room {
+                    Ok(room) if !self.stdin_closed.load(Ordering::SeqCst) => room,
+                    Ok(_) | Err(_) => {
+                        return Err(WireRefusal::Broken(
+                            "the toolhost's stdin is closed".to_owned(),
+                        ));
+                    }
+                };
+                if !held {
+                    room.send(bytes);
+                    return Ok(());
+                }
+                self.gate
+                    .while_open(move || room.send(bytes))
+                    .ok_or(WireRefusal::Stopping)
             }
-        };
-        if !held {
-            room.send(bytes);
-            return Ok(());
+            FrameQueue::Local { frames } => {
+                let room = tokio::select! {
+                    biased;
+                    () = self.latch.wait() => return Err(self.broken()),
+                    room = frames.reserve() => room,
+                };
+                let room = match room {
+                    Ok(room) if !self.stdin_closed.load(Ordering::SeqCst) => room,
+                    Ok(_) | Err(_) => {
+                        return Err(WireRefusal::Broken(
+                            "the toolhost's local link is closed".to_owned(),
+                        ));
+                    }
+                };
+                let local = LocalToToolhost::Tool { frame };
+                if !held {
+                    room.send(local);
+                    return Ok(());
+                }
+                self.gate
+                    .while_open(move || room.send(local))
+                    .ok_or(WireRefusal::Stopping)
+            }
         }
-        self.gate
-            .while_open(move || room.send(bytes))
-            .ok_or(WireRefusal::Stopping)
     }
 
     /// `KillAll`, and its answer.
@@ -762,7 +840,9 @@ impl ToolhostClient {
     /// it started (D1 §1.4).
     pub(crate) fn close_stdin(&self) {
         self.stdin_closed.store(true, Ordering::SeqCst);
-        self.writer.abort();
+        if let FrameQueue::Direct { writer, .. } = &self.queue {
+            writer.abort();
+        }
     }
 
     fn broken(&self) -> WireRefusal {
@@ -863,6 +943,35 @@ async fn read_frames(
     // returns the latch's reason, and the writer drops any write in progress;
     // a request on a wire that stays whole but silent is bounded by its
     // caller (the turn's deadline, the turn end's grace), not here.
+    let mut routes = lock(&routes);
+    routes.replies.clear();
+    for (_, buffer) in routes.sessions.drain() {
+        buffer.finish(SessionEnd::Lost);
+    }
+}
+
+/// The in-capsule local frame reader: routes every `ToolhostFrame` received
+/// over `LocalFromToolhost::Tool`, and latches on the first break or socketpair
+/// EOF.
+async fn read_local_frames(
+    mut inbound: mpsc::Receiver<ToolhostFrame>,
+    routes: Arc<Mutex<Routes>>,
+    latch: Arc<ProtocolLatch>,
+) {
+    loop {
+        let frame = tokio::select! {
+            frame = inbound.recv() => frame,
+            () = latch.wait() => break,
+        };
+        let Some(frame) = frame else {
+            latch.set("toolhost_lost: the toolhost closed the harness socketpair mid-turn");
+            break;
+        };
+        if let Err(reason) = route(&routes, frame) {
+            latch.set(format!("toolhost_lost: {reason}"));
+            break;
+        }
+    }
     let mut routes = lock(&routes);
     routes.replies.clear();
     for (_, buffer) in routes.sessions.drain() {

@@ -14,16 +14,20 @@
 //! Every syscall [`allowed`] does not list, every listed one on arguments its
 //! rule does not admit, any call of a foreign architecture and every x32
 //! number END THE PROCESS by SIGSYS (`SECCOMP_RET_KILL_PROCESS`), before the
-//! call runs. Two listed calls never run either: `clone3` fails with `ENOSYS`
+//! call runs. Four listed calls never run either: `clone3` fails with `ENOSYS`
 //! (glibc then makes the thread with `clone`, whose flags the filter can read),
-//! and an `openat` whose flags are exactly `O_RDONLY | O_CLOEXEC` fails with
-//! `EACCES`; any other `openat` ends the process. So whatever code runs in the
-//! interpreter opens, creates and executes nothing, makes no socket, no
-//! process and no namespace, signals no process but its own threads, traces
-//! no other process and reads neither its memory nor its CPU clock, changes
-//! none of its own limits, its parent-death signal or its dumpability, and
-//! reads or writes no descriptor but the three it holds (its socket on 0,
-//! `/dev/null` on 1, its standard error on 2).
+//! `tkill` fails with `ENOSYS` (musl's `abort()` then falls through to its
+//! `a_crash()` trap without ever signaling any process), `openat` whose flags
+//! are exactly `O_RDONLY | O_CLOEXEC` fails with `EACCES`, and `open` whose
+//! flags are exactly `O_RDONLY | O_CLOEXEC | 0o100000` (`O_LARGEFILE`, which
+//! musl's `open`/`open64` passes) fails with `EACCES`; any other `openat` or
+//! `open` ends the process. So whatever code runs in the interpreter opens,
+//! creates and executes nothing, makes no socket, no process and no namespace,
+//! signals no process but its own threads, traces no other process and reads
+//! neither its memory nor its CPU clock, changes none of its own limits, its
+//! parent-death signal or its dumpability, and reads or writes no descriptor
+//! but the three it holds (its socket on 0, `/dev/null` on 1, its standard
+//! error on 2).
 //!
 //! What it does NOT refuse, stated: the calls listed below, on the arguments
 //! they admit. Among them, `sched_getaffinity` of any process id tells the
@@ -53,12 +57,18 @@
 //! `rt_sigreturn`, `getpid`, `tgkill` (its removal reds only the filter's own
 //! digest pin), and the four clock reads the vDSO serves; each stays for the
 //! reason given beside it.
-//! nanocode's djs engine (since `8ec3b215`) needed no change to the list:
+//! nanocode's djs engine (since `8ec3b215`) needed no change to the glibc list:
 //! strace of `interpreter_process`'s interpreters past their confinement saw
 //! only listed calls (`clone` and `clone3`, `futex`, `getrandom`, `gettid`,
 //! `mmap`, `mprotect`, `mremap`, `munmap`, `openat` answered EACCES, `prctl`,
 //! `read`, `rseq`, `rt_sigprocmask`, `sched_getaffinity`, `set_robust_list`,
 //! `sigaltstack`, `write`), and every Code Mode suite runs under it.
+//! Static-musl `kata-harness` (`x86_64-unknown-linux-musl`, ADR 0003 Stage S4)
+//! added two never-executing errno entries measured under `strace -f`:
+//! `open(..., O_RDONLY | O_CLOEXEC | O_LARGEFILE)` answered `EACCES` (musl's
+//! `open64` when probing `/proc/meminfo` / cgroup files) and `tkill` answered
+//! `ENOSYS` (musl's `abort()` on native stack overflow, falling through to
+//! `a_crash()` without permitting signaling any process).
 
 use kata_types::sandbox_seccomp::SockFilter;
 #[cfg(target_arch = "x86_64")]
@@ -68,6 +78,17 @@ use kata_types::sandbox_seccomp::{Admit, AllowedSyscall, allow_list_program, ser
 /// `/dev/null` (1) and its standard error (2).
 #[cfg(target_arch = "x86_64")]
 const HELD: [u32; 3] = [0, 1, 2];
+
+/// Linux x86_64 `O_LARGEFILE` bit (`0o100000` / `0x8000`).
+///
+/// glibc defines `O_LARGEFILE` as `0` on x86_64 and routes `open`/`open64` to
+/// `SYS_openat(AT_FDCWD, ..., O_RDONLY | O_CLOEXEC)`. musl defines
+/// `O_LARGEFILE` as `0o100000` on x86_64 and routes `open`/`open64` to
+/// `SYS_open(..., O_RDONLY | O_CLOEXEC | 0o100000)`. Spelling the kernel ABI
+/// bit directly keeps the compiled filter and `syscall_filter_digest()`
+/// identical across glibc and musl builds.
+#[cfg(target_arch = "x86_64")]
+const LINUX_O_LARGEFILE: u32 = 0o100_000;
 
 /// The interpreter's ALLOW-list; `pid` is its own process id, the one process
 /// `tgkill` may aim at.
@@ -185,6 +206,16 @@ pub(crate) fn allowed(pid: u32) -> Vec<AllowedSyscall> {
                 values: vec![pid],
             },
         ),
+        // musl's `abort()` (reached on Rust's native stack-overflow abort or
+        // OOM `handle_alloc_error` inside the static-musl `kata-harness` binary)
+        // raises SIGABRT via `tkill(self->tid, SIGABRT)` instead of glibc's
+        // `tgkill(pid, tid, SIGABRT)`. Unlike `tgkill`, `tkill` carries no tgid
+        // argument, so allowing it on arbitrary tids would let a compromised
+        // interpreter signal another process. Answering ENOSYS never runs
+        // `tkill` (so no process can ever be signaled by it) and causes musl's
+        // `abort()` to fall directly into its `a_crash()` trap instruction,
+        // ending only the aborting interpreter cleanly without SIGSYS.
+        entry("tkill", libc::SYS_tkill, Admit::Errno(errno(libc::ENOSYS))),
         // The clock reads (the engine's walls and timers, Date.now): the vDSO
         // answers them without a syscall here, and falls back to these where
         // the clock source has no vDSO reading. clock_gettime and
@@ -212,6 +243,22 @@ pub(crate) fn allowed(pid: u32) -> Vec<AllowedSyscall> {
             Admit::ErrnoWhenLowWordIs {
                 arg: 2,
                 value: u32::try_from(libc::O_RDONLY | libc::O_CLOEXEC).expect("open flags"),
+                errno: errno(libc::EACCES),
+            },
+        ),
+        // musl's `open`/`open64` (used by Rust's `std::fs::File::open` in the
+        // static-musl `kata-harness` binary when djs/std probes `/proc/meminfo`
+        // or cgroup files) invokes `SYS_open` with
+        // `O_RDONLY | O_CLOEXEC | O_LARGEFILE` (`0x88000`). Answered EACCES it
+        // opens nothing; any other `open` (including plain `O_RDONLY` or any
+        // write/create flag) ends the process by SIGSYS.
+        entry(
+            "open",
+            libc::SYS_open,
+            Admit::ErrnoWhenLowWordIs {
+                arg: 1,
+                value: u32::try_from(libc::O_RDONLY | libc::O_CLOEXEC).expect("open flags")
+                    | LINUX_O_LARGEFILE,
                 errno: errno(libc::EACCES),
             },
         ),
@@ -602,6 +649,7 @@ mod tests {
                 [pid, tid, libc::c_long::from(libc::SIGUSR1), 0, 0, 0],
             ),
         );
+        out.insert("tkill", raw(libc::SYS_tkill, [0; 6]));
         out.insert(
             "rt_sigreturn",
             if HANDLED.load(Ordering::SeqCst) {
@@ -736,6 +784,23 @@ mod tests {
                 ],
             ),
         );
+        out.insert(
+            "open",
+            raw(
+                libc::SYS_open,
+                [
+                    root.as_ptr() as libc::c_long,
+                    libc::c_long::from(
+                        u32::try_from(libc::O_RDONLY | libc::O_CLOEXEC).expect("open flags")
+                            | super::LINUX_O_LARGEFILE,
+                    ),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+        );
         // Last: descriptor 1 is /dev/null, which nothing here writes again.
         out.insert("close", raw(libc::SYS_close, [1, 0, 0, 0, 0, 0]));
         // exit_group: this process's own exit, read by its parent.
@@ -861,6 +926,24 @@ mod tests {
             "open" => (
                 libc::SYS_open,
                 [root.as_ptr() as libc::c_long, 0, 0, 0, 0, 0],
+            ),
+            "open-write-largefile" => (
+                libc::SYS_open,
+                [
+                    root.as_ptr() as libc::c_long,
+                    libc::c_long::from(
+                        u32::try_from(libc::O_WRONLY | libc::O_CLOEXEC).expect("open flags")
+                            | super::LINUX_O_LARGEFILE,
+                    ),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            "tkill-parent" => (
+                libc::SYS_tkill,
+                [parent, libc::c_long::from(libc::SIGKILL), 0, 0, 0, 0],
             ),
             "openat-plain" => (
                 libc::SYS_openat,
@@ -1132,6 +1215,14 @@ mod tests {
     #[test]
     fn a_kill_of_its_parent_ends_the_interpreter_and_the_parent_lives() {
         ends_by_sigsys("kill-parent");
+        // `tkill(parent, SIGKILL)` never runs (answered ENOSYS so musl's abort()
+        // falls through to `a_crash()` without exposing arbitrary-tid signaling).
+        let (report, status) = adversary("tkill-parent", |_| {});
+        assert_eq!(status.code(), Some(0), "adversary ended {status:?}");
+        assert_eq!(
+            report.as_deref(),
+            Some((-i64::from(libc::ENOSYS)).to_string().as_str())
+        );
     }
 
     /// **R11: ptrace ends the interpreter by SIGSYS.** Would red without the
@@ -1243,8 +1334,8 @@ mod tests {
         let refused: Vec<(&String, &i64)> = returned
             .iter()
             .filter(|(name, value)| match name.as_str() {
-                "clone3" => **value != enosys,
-                "openat" => **value != eacces,
+                "clone3" | "tkill" => **value != enosys,
+                "open" | "openat" => **value != eacces,
                 "rseq" | "set_robust_list" => **value != einval,
                 "restart_syscall" => **value != eintr,
                 _ => **value < 0,
@@ -1322,6 +1413,7 @@ mod tests {
         for act in [
             "getppid",
             "open",
+            "open-write-largefile",
             "openat-plain",
             "prctl-pdeathsig",
             "prctl-dumpable",

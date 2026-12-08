@@ -45,6 +45,12 @@ members = [
     # `toolhost/`. Shipped like the provider: the flake installs it as
     # `share/kata/provider-source/toolhost/kata-toolhost` (`kataToolhost`).
     "bin/kata-toolhost",
+    # The in-capsule agent harness (ADR 0003 §6): runs nanocode's agent loop and
+    # Code Mode inside the capsule over kata-toolhost's socketpair with zero
+    # credentials and zero network access. Built static for
+    # x86_64-unknown-linux-musl and staged beside kata-toolhost at `/.kata`, so
+    # it is no default member.
+    "bin/kata-harness",
     "crates/provider-protocol",
     # Leaf wire protocol for kata-provider-firecracker and kata-vm-init (ADR 0006).
     "crates/firecracker-protocol",

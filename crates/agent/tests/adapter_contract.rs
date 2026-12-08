@@ -404,7 +404,9 @@ const ADAPTER_SOURCES: &[(&str, &str)] = &[
 /// [`NANOCODE_HOST_SIDE`], which the pin below names.
 const NANOCODE_SOURCES: &[&str] = &[
     "lib.rs",
+    "harness_runner.rs",
     "adapter/mod.rs",
+    "adapter/relay.rs",
     "adapter/session.rs",
     "adapter/seam.rs",
     "adapter/toolhost_client.rs",

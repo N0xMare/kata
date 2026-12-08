@@ -1,0 +1,41 @@
+[package]
+name = "kata-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The in-capsule agent harness: runs nanocode's agent loop and Code Mode inside the capsule over kata-toolhost's socketpair with zero credentials and zero network access. Built static (x86_64-unknown-linux-musl). Not a release artifact on its own."
+
+[[bin]]
+name = "kata-harness"
+path = "src/main.rs"
+
+# Runs inside the attempt capsule as a child of `kata-toolhost` with an empty
+# environment and zero credentials, built static for x86_64-unknown-linux-musl.
+# `tests/manifest.rs` pins its C-building crate closure to exactly
+# `["blake3", "ring"]` and refuses any control-plane, worker, gateway, login,
+# or SQLite crate in its linked closure.
+#
+# tokio's features are named here rather than taken from the workspace's `full`
+# so the runtime stays single-threaded (`Builder::new_current_thread`) against
+# the capsule's `pids.max = 64` ceiling.
+[dependencies]
+kata-agent-nanocode.workspace = true
+kata-code-mode-host.workspace = true
+kata-harness-protocol.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "stdio"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "time"] }
+
+[dev-dependencies]
+kata-toolhost-protocol.workspace = true
+kata-types.workspace = true
+nanocode-code-mode-engine.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+
+[lints]
+workspace = true

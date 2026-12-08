@@ -56,12 +56,13 @@ use kata_types::agent::AdapterKind;
 
 use std::sync::Arc;
 
-mod events;
+pub(crate) mod events;
 pub(crate) mod platform;
-mod seam;
-mod session;
-mod toolhost_client;
-mod wire;
+pub(crate) mod relay;
+pub(crate) mod seam;
+pub(crate) mod session;
+pub(crate) mod toolhost_client;
+pub(crate) mod wire;
 
 pub use session::NanocodeSession;
 

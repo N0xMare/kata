@@ -770,19 +770,20 @@ struct End {
 }
 
 impl End {
-    /// Whether the interpreter ended on its cell thread's stack: by SIGABRT,
-    /// with Rust's stack-overflow handler's line for that thread
-    /// ([`crate::interpreter::CELL_THREAD`]) in what its standard error kept.
-    /// The guard page below that thread's `thread_stack_bytes` stops the
-    /// recursion; the handler names the thread and aborts. The line is the
-    /// interpreter's own text, so an interpreter that writes it and aborts
-    /// reads the same: a compromised one can report a stack hit that did not
-    /// happen, as it can any report.
+    /// Whether the interpreter ended on its cell thread's stack: by SIGABRT
+    /// (glibc `abort()`) or SIGSEGV (musl `abort()` falling through
+    /// ENOSYS-denied `tkill` into `a_crash()`), with Rust's stack-overflow
+    /// handler's line for that thread ([`crate::interpreter::CELL_THREAD`]) in
+    /// what its standard error kept. The guard page below that thread's
+    /// `thread_stack_bytes` stops the recursion; the handler names the thread
+    /// and aborts. The line is the interpreter's own text, so an interpreter
+    /// that writes it and aborts reads the same: a compromised one can report
+    /// a stack hit that did not happen, as it can any report.
     fn overflowed_the_cell_thread(&self) -> bool {
         let aborted = self
             .status
             .and_then(|status| status.signal())
-            .is_some_and(|signal| signal == libc::SIGABRT);
+            .is_some_and(|signal| matches!(signal, libc::SIGABRT | libc::SIGSEGV));
         let named = format!("thread '{}' ", crate::interpreter::CELL_THREAD);
         aborted
             && self

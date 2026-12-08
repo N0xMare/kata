@@ -19,10 +19,9 @@ use std::path::{Path, PathBuf};
 
 /// In-tree source roots hashed into `HARNESS_SOURCE_DIGEST`, relative to the
 /// workspace root.
-///
-/// Wave S4-B appends `bin/kata-harness/Cargo.toml` and `bin/kata-harness/src`
-/// when `bin/kata-harness` lands.
-const ROOTS: [&str; 8] = [
+const ROOTS: [&str; 10] = [
+    "bin/kata-harness/Cargo.toml",
+    "bin/kata-harness/src",
     "crates/agent-nanocode/Cargo.toml",
     "crates/agent-nanocode/src",
     "crates/code-mode-host/Cargo.toml",

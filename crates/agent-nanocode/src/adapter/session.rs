@@ -206,11 +206,11 @@ use super::wire::{AntigravityWireSender, ResponsesHttpLayer, ResponsesWireLayer,
 use super::{Endpoint, HarnessAuth};
 
 /// The `text.format.name` a turn's strict output schema is sent under.
-const OUTPUT_SCHEMA_NAME: &str = "kata_output";
+pub(crate) const OUTPUT_SCHEMA_NAME: &str = "kata_output";
 
 /// The refusal of a turn that names no model: nanocode would pick its own
 /// default, and kata never invents one.
-const MODEL_UNDECLARED: &str = "agent_model_undeclared: a nanocode turn runs the model its \
+pub(crate) const MODEL_UNDECLARED: &str = "agent_model_undeclared: a nanocode turn runs the model its \
      `[agents.*]` block declares, and this prompt names none; the harness's own default is \
      never chosen for it";
 
@@ -381,10 +381,10 @@ connection or a name that does not resolve is that rule, not a fault to work aro
 </kata_capsule>";
 
 /// How often the drive loop reads the cancel token.
-const CANCEL_POLL: Duration = Duration::from_millis(100);
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// How long nanocode has to confirm a cancel before the stop is ambiguous.
-const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// How long `close` waits for the toolhost's `Bye`, then for it to exit before
 /// it kills it, then for the kill's delivery, then for it to exit after the kill.
@@ -392,7 +392,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// How long each bounded step of a turn's end (the `KillAll`'s `Done`,
 /// nanocode's shutdown) may take.
-const TURN_END_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const TURN_END_GRACE: Duration = Duration::from_secs(5);
 
 /// The scheduling margin [`NanocodeSession::stop_grace`] adds on top of the
 /// bounded steps it sums: a `prompt` that has run them all is answering, not
@@ -401,7 +401,7 @@ const STOP_GRACE_MARGIN: Duration = Duration::from_secs(1);
 
 /// Why the drive loop stopped asking nanocode for a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
+pub(crate) enum Stop {
     /// The cancel token fired: the operator's stop or the wall deadline's
     /// (module doc, "The outcome map").
     Token,
@@ -1280,7 +1280,7 @@ impl NanocodeSession {
 /// not waited for: this returns once stdin is closed. Answers which of the two
 /// it was (`wire_broken`, `unconfirmed`), or `None` when the `Done` confirmed
 /// the kill.
-async fn kill_capsule_processes(client: &ToolhostClient) -> Option<&'static str> {
+pub(crate) async fn kill_capsule_processes(client: &ToolhostClient) -> Option<&'static str> {
     let outcome = if client.latch().reason().is_none() {
         let answered = tokio::time::timeout(TURN_END_GRACE, client.kill_all()).await;
         if matches!(answered, Ok(Ok(ToolhostFrame::Done { .. }))) {
@@ -1316,7 +1316,7 @@ impl Drop for NanocodeSession {
 }
 
 /// A watermark crossed at `crossed`, or clean.
-fn watermark_at(crossed: Option<MayHaveIssued>) -> IssuanceWatermark {
+pub(crate) fn watermark_at(crossed: Option<MayHaveIssued>) -> IssuanceWatermark {
     let mut watermark = IssuanceWatermark::clean();
     if let Some(issued) = crossed {
         let frame = match issued {
@@ -1338,7 +1338,7 @@ fn watermark_at(crossed: Option<MayHaveIssued>) -> IssuanceWatermark {
 /// so far on a token stop, the watermark's answer on any other; any other
 /// error is ambiguous once crossed, and `model_unreachable` when the
 /// watermark is clean.
-fn classify_error(
+pub(crate) fn classify_error(
     asked: Option<Stop>,
     crossed: Option<MayHaveIssued>,
     error: &NanocodeError,
@@ -1378,7 +1378,7 @@ fn classify_error(
 /// ([`stopped_by_the_gate`]); `None` leaves the turn to [`classify_error`]. A
 /// provider failure on a turn kata asked to stop stays that stop's answer, which
 /// is no known failure: the stop raced the provider's answer.
-fn provider_failed(
+pub(crate) fn provider_failed(
     asked: Option<Stop>,
     crossed: Option<MayHaveIssued>,
     error: &NanocodeError,
@@ -1622,7 +1622,7 @@ fn provider_answer(status: Option<u16>, body: &str) -> String {
 /// request made once the turn's gate was closed: the Responses wire's
 /// ([`is_responses_refusal`]), a [`TurnStopped`] itself, or [`MessagesMark`]'s
 /// ([`is_messages_refusal`]).
-fn stopped_by_the_gate(error: &NanocodeError) -> bool {
+pub(crate) fn stopped_by_the_gate(error: &NanocodeError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
         if error.downcast_ref::<TurnStopped>().is_some()
@@ -1669,11 +1669,14 @@ fn is_responses_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
 /// never the settled outcome: a token stop nanocode confirmed with
 /// `TurnCancelled` after the issuance latch set is an acknowledgement although
 /// the latch's `Refused` or `Ambiguous` settles the turn.
-fn acknowledges_cancel(asked: Option<Stop>, finished: &Result<TurnResult, NanocodeError>) -> bool {
+pub(crate) fn acknowledges_cancel(
+    asked: Option<Stop>,
+    finished: &Result<TurnResult, NanocodeError>,
+) -> bool {
     asked == Some(Stop::Token) && matches!(finished, Err(NanocodeError::TurnCancelled))
 }
 
-fn refused(reason: &str) -> TurnOutcome {
+pub(crate) fn refused(reason: &str) -> TurnOutcome {
     TurnOutcome::Refused {
         reason: reason.to_owned(),
     }
@@ -1683,7 +1686,7 @@ fn refused(reason: &str) -> TurnOutcome {
 /// `LoginMode::ClaudeOAuth` turns. Emits zero provider tokens; `MessagesMark`
 /// strips client auth headers and signs the request with the node's Ed25519 key
 /// while the Model Gateway injects the real rotating Claude OAuth bearer token.
-struct PlaceholderClaudeGatewayAuth;
+pub(crate) struct PlaceholderClaudeGatewayAuth;
 
 impl nanocode_backend_claude::ClaudeAuthProvider for PlaceholderClaudeGatewayAuth {
     fn headers(
@@ -1809,7 +1812,7 @@ fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
 /// without splitting, nanocode formats `{prefix}/{name}` and would double-prefix
 /// `openai/x-ai/grok-4`. When `model_str` has no `/`, returns `(parsed, None)`
 /// so nanocode's own `gateway.model_id_prefix_for(model)` applies cleanly.
-fn split_prefixed_gateway_model(
+pub(crate) fn split_prefixed_gateway_model(
     model_str: &str,
 ) -> Result<(nanocode_backend_codex::Model, Option<&str>), String> {
     use nanocode_backend_codex::Model;
@@ -2248,7 +2251,7 @@ pub(crate) fn check_tool_set(tools: &Tools, expected: &[&str]) -> Result<(), Str
 }
 
 /// Today's date, UTC, as the harness's environment states it.
-fn turn_date() -> String {
+pub(crate) fn turn_date() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
@@ -2333,10 +2336,10 @@ fn session_uuid(scope: &AttemptScope) -> String {
 /// and non-retryable error whose message is [`TurnStopped`]'s (the layer's
 /// error carries a message and flags only, which [`is_messages_refusal`] reads
 /// back).
-pub(super) struct MessagesMark {
-    pub(super) gate: Arc<TurnGate>,
-    pub(super) wire: Arc<Wire>,
-    pub(super) gateway: Option<Arc<super::GatewayAuthConfig>>,
+pub(crate) struct MessagesMark {
+    pub(crate) gate: Arc<TurnGate>,
+    pub(crate) wire: Arc<Wire>,
+    pub(crate) gateway: Option<Arc<super::GatewayAuthConfig>>,
 }
 
 impl nanocode_backend_claude::transport::Layer for MessagesMark {

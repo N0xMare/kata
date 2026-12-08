@@ -936,6 +936,16 @@ const A_NATIVE_RECURSION: &str = "let f = function () {};\n\
 /// **Would red if:** the supervisor did not read the overflow off the end
 /// (`End::overflowed_the_cell_thread` answering `false`: the end's report
 /// alone), or read it off a thread other than the cell thread.
+/// Signal delivered by `abort()` inside the confined interpreter: glibc's
+/// `abort()` raises `SIGABRT` via `tgkill(pid, tid, SIGABRT)`, while musl's
+/// `abort()` calls `tkill` (answered `ENOSYS` by the syscall filter so no
+/// arbitrary tid can be signaled) and falls through into `a_crash()` (`SIGSEGV`).
+const ABORT_SIGNAL: &str = if cfg!(target_env = "musl") {
+    "SIGSEGV"
+} else {
+    "SIGABRT"
+};
+
 #[tokio::test]
 async fn a_native_recursion_past_the_thread_stack_ends_only_its_interpreter_and_is_reported() {
     installed();
@@ -949,18 +959,20 @@ async fn a_native_recursion_past_the_thread_stack_ends_only_its_interpreter_and_
 
     let cell = run(&mut host, 2, A_NATIVE_RECURSION).await;
 
+    let ended = format!("Code Mode's interpreter process ended by {ABORT_SIGNAL}");
     assert_eq!(
         cell.notified,
         [
             "Code Mode cell exceeded its 8388608-byte native stack limit",
-            "Code Mode's interpreter process ended by SIGABRT",
+            ended.as_str(),
         ],
         "{:?}",
         cell.error
     );
     let error = cell.error.expect("the cell fails");
+    let prefix = format!("{ended}; its standard error");
     assert!(
-        error.starts_with("Code Mode's interpreter process ended by SIGABRT; its standard error")
+        error.starts_with(&prefix)
             && error.contains("thread 'code-mode-cell' (")
             && error.contains(" has overflowed its stack"),
         "{error}"
@@ -1035,7 +1047,9 @@ async fn a_native_allocation_past_the_address_space_ends_only_its_interpreter() 
     );
     assert_eq!(
         cell.notified,
-        ["Code Mode's interpreter process ended by SIGABRT"],
+        [format!(
+            "Code Mode's interpreter process ended by {ABORT_SIGNAL}"
+        )],
         "{:?}",
         cell.error
     );

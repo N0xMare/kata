@@ -23,6 +23,7 @@ use kata_code_mode_host::CodeModeLimits;
 
 pub mod adapter;
 pub mod credential;
+pub mod harness_runner;
 
 pub use adapter::{
     GatewayAuthConfig, GatewayRefillOutcome, HarnessAuth, NanocodeAdapter, SliceRefillRequester,

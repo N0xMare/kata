@@ -809,8 +809,7 @@ impl nanocode_backend_codex::client::transport::layer::Layer for ResponsesHttpLa
                     let (status, headers, body, events) = response.into_parts();
                     let body = ResponsesCutWatchStream {
                         body,
-                        pending: Vec::new(),
-                        wire,
+                        watcher: SseCutWatcher::new(wire),
                     };
                     return Ok(with_events(
                         layer::Response::new(status, headers, Box::pin(body)),
@@ -823,16 +822,23 @@ impl nanocode_backend_codex::client::transport::layer::Layer for ResponsesHttpLa
     }
 }
 
-/// Pass-through SSE wrapper for Responses HTTP 200 streams that detects an
-/// in-band gateway cut sentinel carrying `"should_retry": false` even if an
-/// intermediate proxy stripped response headers.
-struct ResponsesCutWatchStream {
-    body: layer::Body,
+/// Line-buffered SSE scanner that latches [`Wire::set_inflight_no_retry_on_cut`]
+/// whenever an in-band gateway cut sentinel carries `"should_retry": false`
+/// (ADR 0003 §5 M0 F3), shared by [`ResponsesHttpLayer`] and the in-capsule
+/// [`super::relay::RelayHostTransport`].
+pub(crate) struct SseCutWatcher {
     pending: Vec<u8>,
     wire: Arc<Wire>,
 }
 
-impl ResponsesCutWatchStream {
+impl SseCutWatcher {
+    pub(crate) const fn new(wire: Arc<Wire>) -> Self {
+        Self {
+            pending: Vec::new(),
+            wire,
+        }
+    }
+
     fn inspect_line(&self, line: &[u8]) {
         let text = String::from_utf8_lossy(line);
         if let Some(data) = text.trim_end().strip_prefix("data:") {
@@ -846,7 +852,7 @@ impl ResponsesCutWatchStream {
         }
     }
 
-    fn inspect_chunk(&mut self, chunk: &[u8]) {
+    pub(crate) fn inspect_chunk(&mut self, chunk: &[u8]) {
         self.pending.extend_from_slice(chunk);
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
@@ -854,12 +860,20 @@ impl ResponsesCutWatchStream {
         }
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         if !self.pending.is_empty() {
             let tail = std::mem::take(&mut self.pending);
             self.inspect_line(&tail);
         }
     }
+}
+
+/// Pass-through SSE wrapper for Responses HTTP 200 streams that detects an
+/// in-band gateway cut sentinel carrying `"should_retry": false` even if an
+/// intermediate proxy stripped response headers.
+struct ResponsesCutWatchStream {
+    body: layer::Body,
+    watcher: SseCutWatcher,
 }
 
 impl nanocode_sync::Stream for ResponsesCutWatchStream {
@@ -869,11 +883,11 @@ impl nanocode_sync::Stream for ResponsesCutWatchStream {
         let this = &mut *self;
         match nanocode_sync::Stream::poll_next(this.body.as_mut(), context) {
             Poll::Ready(Some(Ok(chunk))) => {
-                this.inspect_chunk(&chunk);
+                this.watcher.inspect_chunk(&chunk);
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(None) => {
-                this.finish();
+                this.watcher.finish();
                 Poll::Ready(None)
             }
             other => other,
@@ -881,7 +895,7 @@ impl nanocode_sync::Stream for ResponsesCutWatchStream {
     }
 }
 
-fn sse_error_forbids_retry(val: &serde_json::Value) -> bool {
+pub(crate) fn sse_error_forbids_retry(val: &serde_json::Value) -> bool {
     let top_false = val.get("should_retry").and_then(serde_json::Value::as_bool) == Some(false);
     let nested_false = val
         .get("error")
@@ -2908,8 +2922,7 @@ mod tests {
             body: chunks(vec![Ok(
                 br#"data: {"type":"error","error":{"should_retry":false}}"#.to_vec(),
             )]),
-            pending: Vec::new(),
-            wire: Arc::clone(&cut_wire),
+            watcher: SseCutWatcher::new(Arc::clone(&cut_wire)),
         };
         while watch.next().await.is_some() {}
         assert!(
