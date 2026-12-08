@@ -159,6 +159,11 @@ kata-agent-nanocode = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
 futures.workspace = true
 axum.workspace = true
+# `build_cache_oci_live` compiles a real Starlark workflow through kata-program
+# and assembles its capsules through kata-workflow before driving real rootless
+# youki Offline containers. DEV-only: the worker itself never evaluates Starlark.
+kata-program.workspace = true
+kata-workflow = { path = "../workflow" }
 
 [lints]
 workspace = true
