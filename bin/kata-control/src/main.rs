@@ -68,6 +68,10 @@ use kata_workflow::reactor::ResultReactor;
 use smol_str::SmolStr;
 use ulid::Ulid;
 
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const DEFAULT_GITHUB_CHECK_NAME: &str = "kata";
+const DEFAULT_WEBHOOK_SWEEP_INTERVAL_SECS: u64 = 30;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "kata-control",
@@ -249,6 +253,35 @@ struct ServeArgs {
         default_value_t = kata_core::store::backup::DEFAULT_SPOOL_RETENTION_COUNT
     )]
     backup_spool_retain: usize,
+
+    /// Optional owner-only (`0600`) file holding the GitHub webhook HMAC-SHA256 shared secret.
+    /// Enables `POST /api/v1/webhooks/github`, `/api/v1/triggers`, and the periodic sweeper.
+    #[arg(long, env = "KATA_WEBHOOK_SECRET_FILE")]
+    webhook_secret_file: Option<PathBuf>,
+
+    /// Optional dedicated owner-only (`0700`) state directory holding `webhooks.db`
+    /// (defaults to `<data_dir>/webhooks`; must never equal `<data_dir>` root).
+    #[arg(long, env = "KATA_WEBHOOK_STATE_DIR")]
+    webhook_state_dir: Option<PathBuf>,
+
+    /// Optional owner-only (`0600`) file holding a GitHub token for ADR 0002 marked PR
+    /// comment and Check Run reporting (requires `--webhook-secret-file`).
+    #[arg(long, env = "KATA_GITHUB_TOKEN_FILE")]
+    github_token_file: Option<PathBuf>,
+
+    /// GitHub REST API base URL for PR comment and Check Run reporting
+    /// (default `https://api.github.com`; requires `--github-token-file` when overridden).
+    #[arg(long, env = "KATA_GITHUB_API_BASE", default_value = DEFAULT_GITHUB_API_BASE)]
+    github_api_base: String,
+
+    /// Interval in seconds between cron-trigger and GitHub report reconciliation sweeps
+    /// (default 30; zero is refused).
+    #[arg(
+        long,
+        env = "KATA_WEBHOOK_SWEEP_INTERVAL_SECS",
+        default_value_t = DEFAULT_WEBHOOK_SWEEP_INTERVAL_SECS
+    )]
+    webhook_sweep_interval_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -672,6 +705,11 @@ async fn run(cli: Cli) -> Result<()> {
                 backup_spool_dir,
                 backup_spool_interval_secs,
                 backup_spool_retain,
+                webhook_secret_file,
+                webhook_state_dir,
+                github_token_file,
+                github_api_base,
+                webhook_sweep_interval_secs,
             } = *args;
             let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
                 gateway_cf_access_client_id.as_deref(),
@@ -709,6 +747,11 @@ async fn run(cli: Cli) -> Result<()> {
                 backup_spool_dir,
                 backup_spool_interval_secs,
                 backup_spool_retain,
+                webhook_secret_file,
+                webhook_state_dir,
+                github_token_file,
+                github_api_base,
+                webhook_sweep_interval_secs,
             })
             .await
         }
@@ -2500,6 +2543,11 @@ struct ServeOpts {
     backup_spool_dir: Option<PathBuf>,
     backup_spool_interval_secs: u64,
     backup_spool_retain: usize,
+    webhook_secret_file: Option<PathBuf>,
+    webhook_state_dir: Option<PathBuf>,
+    github_token_file: Option<PathBuf>,
+    github_api_base: String,
+    webhook_sweep_interval_secs: u64,
 }
 
 fn load_or_create_control_key(key_path: &Path) -> Result<SigningKey> {
@@ -2737,6 +2785,201 @@ fn effects_io_timeout(secs: u64) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
+struct PreparedWebhookBoot {
+    secret: kata_api::webhooks::WebhookSecret,
+    state_dir_override: Option<PathBuf>,
+    reporter: Option<kata_api::webhooks::GitHubReporterConfig>,
+    sweep_interval: Duration,
+}
+
+fn read_owner_only_secret_file(path: &Path, flag_name: &str) -> Result<String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("{flag_name}: stat {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!(
+            "{flag_name}: {} must be a regular non-symlink file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("{flag_name}: open {}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("{flag_name}: open {}", path.display()))?;
+
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("{flag_name}: fstat {}", path.display()))?;
+    if !fd_meta.is_file() {
+        bail!("{flag_name}: {} must be a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = nix::unistd::geteuid().as_raw();
+        let mode = fd_meta.mode() & 0o7777;
+        if fd_meta.uid() != euid || mode & 0o7177 != 0 {
+            bail!(
+                "{flag_name}: {} must be owned by uid {euid} with mode 0600 (or 0400, no \
+                 group/other/execute access); got uid {} mode {mode:04o}",
+                path.display(),
+                fd_meta.uid(),
+            );
+        }
+    }
+
+    let mut raw = String::new();
+    file.take(64 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("{flag_name}: read {}", path.display()))?;
+    if raw.len() > 64 * 1024 {
+        bail!(
+            "{flag_name}: {} exceeds 64 KiB secret limit",
+            path.display()
+        );
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{flag_name}: {} must not be empty", path.display());
+    }
+    if trimmed.contains(['\r', '\n']) {
+        bail!(
+            "{flag_name}: {} must contain a single-line secret without embedded CR/LF",
+            path.display()
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn prepare_webhook_boot(
+    secret_file: Option<&Path>,
+    state_dir: Option<PathBuf>,
+    github_token_file: Option<&Path>,
+    github_api_base: &str,
+    sweep_interval_secs: u64,
+) -> Result<Option<PreparedWebhookBoot>> {
+    if sweep_interval_secs == 0 {
+        bail!(
+            "--webhook-sweep-interval-secs (KATA_WEBHOOK_SWEEP_INTERVAL_SECS) must be non-zero; \
+             the default is {DEFAULT_WEBHOOK_SWEEP_INTERVAL_SECS}"
+        );
+    }
+    let api_base = github_api_base.trim();
+    if api_base.is_empty() {
+        bail!("--github-api-base (KATA_GITHUB_API_BASE) must not be empty");
+    }
+    let custom_api_base = api_base != DEFAULT_GITHUB_API_BASE;
+
+    let Some(secret_path) = secret_file else {
+        if github_token_file.is_some() {
+            bail!("--github-token-file (KATA_GITHUB_TOKEN_FILE) requires --webhook-secret-file");
+        }
+        if state_dir.is_some() {
+            bail!("--webhook-state-dir (KATA_WEBHOOK_STATE_DIR) requires --webhook-secret-file");
+        }
+        if custom_api_base {
+            bail!(
+                "--github-api-base (KATA_GITHUB_API_BASE) requires --webhook-secret-file and \
+                 --github-token-file"
+            );
+        }
+        return Ok(None);
+    };
+
+    if github_token_file.is_none() && custom_api_base {
+        bail!("--github-api-base (KATA_GITHUB_API_BASE) requires --github-token-file");
+    }
+
+    let secret_raw = read_owner_only_secret_file(secret_path, "--webhook-secret-file")?;
+    let secret = kata_api::webhooks::WebhookSecret::new(secret_raw)
+        .map_err(|err| anyhow::anyhow!("--webhook-secret-file: {err}"))?;
+
+    let reporter = if let Some(token_path) = github_token_file {
+        let token = read_owner_only_secret_file(token_path, "--github-token-file")?;
+        let cfg = kata_api::webhooks::GitHubReporterConfig {
+            api_base: api_base.to_owned(),
+            token,
+            check_name: DEFAULT_GITHUB_CHECK_NAME.to_owned(),
+        };
+        kata_api::webhooks::GitHubReporter::new(cfg.clone())
+            .map_err(|err| anyhow::anyhow!("invalid GitHub webhook reporter config: {err}"))?;
+        Some(cfg)
+    } else {
+        None
+    };
+
+    Ok(Some(PreparedWebhookBoot {
+        secret,
+        state_dir_override: state_dir,
+        reporter,
+        sweep_interval: Duration::from_secs(sweep_interval_secs),
+    }))
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_webhook_state_dir(
+    data_dir: &Path,
+    identity_dir: &Path,
+    override_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let candidate = match override_dir {
+        Some(dir) => {
+            if dir.as_os_str().is_empty() {
+                bail!("--webhook-state-dir (KATA_WEBHOOK_STATE_DIR) must not be empty");
+            }
+            dir
+        }
+        None => data_dir.join("webhooks"),
+    };
+    if same_directory(&candidate, data_dir) {
+        bail!(
+            "--webhook-state-dir ({}) must be a dedicated subdirectory (e.g. {}) and never \
+             equal [node].data_dir ({}), because boot refuses undeclared databases in data_dir",
+            candidate.display(),
+            data_dir.join("webhooks").display(),
+            data_dir.display(),
+        );
+    }
+    if same_directory(&candidate, identity_dir) {
+        bail!(
+            "--webhook-state-dir ({}) must not equal control identity directory ({})",
+            candidate.display(),
+            identity_dir.display(),
+        );
+    }
+    Ok(candidate)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn serve(opts: ServeOpts) -> Result<()> {
     let effects_io_timeout = effects_io_timeout(opts.effects_io_timeout_secs)?;
@@ -2745,6 +2988,13 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         opts.node_renew_interval_ms,
         opts.node_kill_bound_ms,
         opts.node_settlement_slack_ms,
+    )?;
+    let prepared_webhooks = prepare_webhook_boot(
+        opts.webhook_secret_file.as_deref(),
+        opts.webhook_state_dir,
+        opts.github_token_file.as_deref(),
+        &opts.github_api_base,
+        opts.webhook_sweep_interval_secs,
     )?;
     let backup_spool_cfg = if let Some(spool_dir) = opts.backup_spool_dir {
         let cfg = kata_core::store::backup::SnapshotSpoolConfig {
@@ -2848,6 +3098,29 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         )
     })?;
     let data_dir = authority_lock.data_dir().to_path_buf();
+
+    let webhooks_boot: Option<(Arc<kata_api::webhooks::WebhookService>, PathBuf, Duration)> =
+        if let Some(prepared) = prepared_webhooks {
+            let webhook_dir =
+                resolve_webhook_state_dir(&data_dir, &identity_dir, prepared.state_dir_override)?;
+            let has_reporter = prepared.reporter.is_some();
+            let service =
+                kata_api::webhooks::WebhookService::open(kata_api::webhooks::WebhookConfig {
+                    state_dir: webhook_dir.clone(),
+                    github_secret: Some(prepared.secret),
+                    reporter: prepared.reporter,
+                })
+                .map_err(|err| anyhow::anyhow!("open webhook subsystem: {err}"))?;
+            tracing::info!(
+                webhook_state_dir = %webhook_dir.display(),
+                reporter_enabled = has_reporter,
+                sweep_interval_secs = prepared.sweep_interval.as_secs(),
+                "webhook and cron trigger subsystem initialized"
+            );
+            Some((Arc::new(service), webhook_dir, prepared.sweep_interval))
+        } else {
+            None
+        };
 
     // Refuse boot if any non-terminal execution retains a checked program this
     // binary cannot dispatch (same check and phrasing as `kata-control upgrade`).
@@ -3519,12 +3792,18 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         .release(&dispatcher)
         .context("release startup recovery fence")?;
 
-    let state = AppState::with_executor(health, workflow_executor)
+    let mut state = AppState::with_executor(health, workflow_executor)
         .with_memory_store(memory_store)
         .with_version_info(kata_control::build_info::version_info())
         .with_deployment_facts(deployment_facts)
         .with_eval_child_program(EvalChildProgram::this_executable())
         .with_runtime_status(cfg.node.id.clone());
+    let webhook_sweeper_cfg = if let Some((service, webhook_dir, sweep_interval)) = webhooks_boot {
+        state = state.with_webhooks(service);
+        Some((state.clone(), webhook_dir, sweep_interval))
+    } else {
+        None
+    };
 
     let listener = tokio::net::TcpListener::bind(&cfg.api.bind)
         .await
@@ -3535,6 +3814,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     api_cfg.bind = bound_addr.to_string();
     let server = ApiServer::build(&api_cfg, state).context("build ApiServer")?;
     let mut server_task = server.spawn_on(listener);
+    let webhook_sweeper_task = webhook_sweeper_cfg.map(|(sweeper_state, webhook_dir, period)| {
+        eprintln!("KATA_WEBHOOKS_ENABLED={}", webhook_dir.display());
+        kata_api::webhooks::spawn_sweeper(sweeper_state, period)
+    });
 
     eprintln!("KATA_CONTROL_LISTENING={bound_addr}");
     if let Err(err) = kata_types::systemd_notify::notify_ready() {
@@ -3576,6 +3859,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let _ = kata_types::systemd_notify::notify_stopping();
     if let Some(task) = watchdog_task {
         task.abort();
+    }
+    if let Some(task) = webhook_sweeper_task {
+        task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
     if let Some(spool) = backup_spool_task {
         spool.shutdown(Duration::from_secs(5)).await;
@@ -3898,5 +4185,164 @@ mod tests {
         ])
         .expect("parse restore --from-r2");
         assert!(matches!(restore.command, Command::Restore(_)));
+    }
+
+    #[test]
+    fn webhook_cli_flags_parse_and_validate_fail_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let args = serve_args(&[
+            "--webhook-secret-file",
+            "/tmp/wh.secret",
+            "--webhook-state-dir",
+            "/tmp/wh-state",
+            "--github-token-file",
+            "/tmp/gh.token",
+            "--github-api-base",
+            "https://ghe.example/api/v3",
+            "--webhook-sweep-interval-secs",
+            "15",
+        ])
+        .expect("parse serve with webhook flags");
+        assert_eq!(
+            args.webhook_secret_file,
+            Some(PathBuf::from("/tmp/wh.secret"))
+        );
+        assert_eq!(args.webhook_state_dir, Some(PathBuf::from("/tmp/wh-state")));
+        assert_eq!(args.github_token_file, Some(PathBuf::from("/tmp/gh.token")));
+        assert_eq!(args.github_api_base, "https://ghe.example/api/v3");
+        assert_eq!(args.webhook_sweep_interval_secs, 15);
+
+        // Unconfigured is cleanly disabled.
+        assert!(
+            prepare_webhook_boot(None, None, None, DEFAULT_GITHUB_API_BASE, 30)
+                .unwrap()
+                .is_none()
+        );
+
+        // Zero sweep interval refused.
+        let zero_err = prepare_webhook_boot(None, None, None, DEFAULT_GITHUB_API_BASE, 0)
+            .err()
+            .expect("zero sweep interval refused");
+        assert!(
+            zero_err.to_string().contains("must be non-zero"),
+            "{zero_err}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_file = tmp.path().join("webhook.secret");
+        std::fs::write(&secret_file, "s3cret-value\n").unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let token_file = tmp.path().join("github.token");
+        std::fs::write(&token_file, "ghs_test_token\n").unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Partial configs refused fail-closed.
+        let tok_only =
+            prepare_webhook_boot(None, None, Some(&token_file), DEFAULT_GITHUB_API_BASE, 30)
+                .err()
+                .expect("token without secret refused");
+        assert!(
+            tok_only.to_string().contains("--webhook-secret-file"),
+            "{tok_only}"
+        );
+
+        let dir_only = prepare_webhook_boot(
+            None,
+            Some(tmp.path().join("webhooks")),
+            None,
+            DEFAULT_GITHUB_API_BASE,
+            30,
+        )
+        .err()
+        .expect("state dir without secret refused");
+        assert!(
+            dir_only.to_string().contains("--webhook-secret-file"),
+            "{dir_only}"
+        );
+
+        let api_without_token = prepare_webhook_boot(
+            Some(&secret_file),
+            None,
+            None,
+            "https://ghe.example/api/v3",
+            30,
+        )
+        .err()
+        .expect("custom api base without token refused");
+        assert!(
+            api_without_token
+                .to_string()
+                .contains("--github-token-file"),
+            "{api_without_token}"
+        );
+
+        // Loose file permissions (> 0600) refused.
+        let loose_secret = tmp.path().join("loose.secret");
+        std::fs::write(&loose_secret, "s3cret\n").unwrap();
+        std::fs::set_permissions(&loose_secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loose_err =
+            prepare_webhook_boot(Some(&loose_secret), None, None, DEFAULT_GITHUB_API_BASE, 30)
+                .err()
+                .expect("0644 secret refused");
+        assert!(loose_err.to_string().contains("0600"), "{loose_err}");
+
+        // Empty secret file refused.
+        let empty_secret = tmp.path().join("empty.secret");
+        std::fs::write(&empty_secret, "   \n").unwrap();
+        std::fs::set_permissions(&empty_secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let empty_err =
+            prepare_webhook_boot(Some(&empty_secret), None, None, DEFAULT_GITHUB_API_BASE, 30)
+                .err()
+                .expect("empty secret refused");
+        assert!(
+            empty_err.to_string().contains("must not be empty"),
+            "{empty_err}"
+        );
+
+        // Symlink secret file refused.
+        let link_secret = tmp.path().join("link.secret");
+        std::os::unix::fs::symlink(&secret_file, &link_secret).unwrap();
+        let link_err =
+            prepare_webhook_boot(Some(&link_secret), None, None, DEFAULT_GITHUB_API_BASE, 30)
+                .err()
+                .expect("symlink secret refused");
+        assert!(link_err.to_string().contains("non-symlink"), "{link_err}");
+
+        // Valid secret + token + custom API base succeeds.
+        let valid = prepare_webhook_boot(
+            Some(&secret_file),
+            Some(tmp.path().join("webhooks")),
+            Some(&token_file),
+            "http://127.0.0.1:9999",
+            10,
+        )
+        .expect("valid webhook config succeeds")
+        .expect("Some(PreparedWebhookBoot)");
+        assert!(valid.reporter.is_some());
+        assert_eq!(valid.sweep_interval, Duration::from_secs(10));
+
+        // State dir == data_dir or identity_dir refused; dedicated subdir allowed.
+        let data_dir = tmp.path().join("data");
+        let identity_dir = tmp.path().join("identity");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let eq_data = resolve_webhook_state_dir(&data_dir, &identity_dir, Some(data_dir.clone()))
+            .expect_err("state dir == data_dir refused");
+        assert!(
+            eq_data.to_string().contains("never equal [node].data_dir"),
+            "{eq_data}"
+        );
+        let eq_ident =
+            resolve_webhook_state_dir(&data_dir, &identity_dir, Some(identity_dir.clone()))
+                .expect_err("state dir == identity_dir refused");
+        assert!(
+            eq_ident.to_string().contains("identity directory"),
+            "{eq_ident}"
+        );
+        let default_dir =
+            resolve_webhook_state_dir(&data_dir, &identity_dir, None).expect("default subdir");
+        assert_eq!(default_dir, data_dir.join("webhooks"));
     }
 }

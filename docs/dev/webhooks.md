@@ -3,8 +3,10 @@
 kata can admit a workflow on an outside event: a signed GitHub delivery
 (`pull_request`, `issue_comment`, `issues`, `check_run`, `check_suite`) or a
 5-field UTC cron slot. This document is the operator and security contract.
-The code is `crates/api/src/webhooks/` and `crates/api/src/rest/webhooks.rs`;
-the end-to-end cells are `crates/api/tests/webhook_triggers.rs`.
+The code is `crates/api/src/webhooks/`, `crates/api/src/rest/webhooks.rs`, and
+the `kata-control serve` boot wiring in `bin/kata-control/src/main.rs`; the
+end-to-end cells are `crates/api/tests/webhook_triggers.rs` and the spawned-daemon
+suite `bin/kata-control/tests/webhook_serve_e2e.rs`.
 
 ## What admits, and through which door
 
@@ -20,6 +22,28 @@ A trigger pins its workflow as a canonical `SourceBundle`, and the bundle's
 `digest` is its identity. kata never resolves a pack name when a trigger fires.
 
 ## Wiring
+
+### `kata-control serve` CLI & NixOS
+
+Webhooks and the periodic cron/report sweeper are wired directly into
+`kata-control serve` (disabled by default until `--webhook-secret-file` is set):
+
+| CLI flag | Env var | Meaning |
+| --- | --- | --- |
+| `--webhook-secret-file <path>` | `KATA_WEBHOOK_SECRET_FILE` | Required to enable webhooks. Owner-only (`0600` or `0400`, non-symlink) regular file holding the non-empty GitHub HMAC-SHA256 shared secret. |
+| `--webhook-state-dir <path>` | `KATA_WEBHOOK_STATE_DIR` | Optional dedicated owner-only (`0700`) directory holding `webhooks.db`. Defaults to `<data_dir>/webhooks`. Refused fail-closed if equal to `<data_dir>` root or `<identity_dir>` so `refuse_undeclared_databases` stays clean. |
+| `--github-token-file <path>` | `KATA_GITHUB_TOKEN_FILE` | Optional owner-only (`0600` or `0400`, non-symlink) file holding a GitHub token for ADR 0002 marked PR comment and Check Run reporting. Requires `--webhook-secret-file`. |
+| `--github-api-base <url>` | `KATA_GITHUB_API_BASE` | GitHub REST API base URL (default `https://api.github.com`). Overriding requires `--github-token-file`. |
+| `--webhook-sweep-interval-secs <N>` | `KATA_WEBHOOK_SWEEP_INTERVAL_SECS` | Sweeper period in seconds (default `30`; `0` refused). Cleanly stopped on `SIGTERM`/`SIGINT`. |
+
+Partial or invalid flags fail closed at boot before listeners open (for example:
+`--github-token-file` or `--webhook-state-dir` without `--webhook-secret-file`,
+loose permissions `> 0600`, symlinks, empty secrets, `--webhook-state-dir == data_dir`,
+or `--webhook-sweep-interval-secs 0`). On NixOS, configure declaratively via
+`services.kata.control.webhooks.{enable,secretFile,stateDir,githubTokenFile,githubApiBase,sweepIntervalSecs}`
+in `nix/modules/kata-control.nix` (disabled by default).
+
+### Library seam
 
 `kata_api::webhooks::WebhookService::open(WebhookConfig { .. })` builds the
 subsystem, and `AppState::with_webhooks` attaches it:

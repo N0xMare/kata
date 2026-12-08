@@ -143,6 +143,40 @@ in
       };
     };
 
+    webhooks = {
+      enable = lib.mkEnableOption "signed GitHub webhook and cron trigger ingress (`POST /api/v1/webhooks/github`, `/api/v1/triggers`)";
+
+      secretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Absolute host path to an owner-only (`0600`) file holding the GitHub webhook HMAC-SHA256 shared secret (typed `str` so Nix never copies secrets into `/nix/store`). Required when `webhooks.enable = true`.";
+      };
+
+      stateDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional dedicated owner-only (`0700`) state directory holding `webhooks.db` (defaults to `<data_dir>/webhooks`; must never equal `<data_dir>` root).";
+      };
+
+      githubTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional absolute host path to an owner-only (`0600`) file holding a GitHub token for ADR 0002 marked PR comment and Check Run reporting (typed `str` so Nix never copies secrets into `/nix/store`).";
+      };
+
+      githubApiBase = lib.mkOption {
+        type = lib.types.str;
+        default = "https://api.github.com";
+        description = "GitHub REST API base URL for PR comment and Check Run reporting (used when `githubTokenFile` is set).";
+      };
+
+      sweepIntervalSecs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = "Interval in seconds between cron-trigger and GitHub report reconciliation sweeps.";
+      };
+    };
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -157,6 +191,10 @@ in
           cfg.contentPlane != "r2"
           || (cfg.r2.endpoint != null && cfg.r2.bucket != null && cfg.r2.credentialsFile != null);
         message = "services.kata.control.r2.{endpoint,bucket,credentialsFile} must all be set when contentPlane = \"r2\".";
+      }
+      {
+        assertion = !cfg.webhooks.enable || cfg.webhooks.secretFile != null;
+        message = "services.kata.control.webhooks.secretFile must be set when services.kata.control.webhooks.enable = true.";
       }
     ];
 
@@ -190,10 +228,13 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
-        ReadWritePaths = lib.unique [
-          cfg.stateDir
-          cfg.identityDir
-        ];
+        ReadWritePaths = lib.unique (
+          [
+            cfg.stateDir
+            cfg.identityDir
+          ]
+          ++ lib.optional (cfg.webhooks.enable && cfg.webhooks.stateDir != null) cfg.webhooks.stateDir
+        );
         Restart = "on-failure";
         RestartSec = "2s";
         LimitNOFILE = 65536;
@@ -222,7 +263,20 @@ in
           "KATA_R2_ENDPOINT=${cfg.r2.endpoint}"
           "KATA_R2_BUCKET=${cfg.r2.bucket}"
           "KATA_R2_REGION=${cfg.r2.region}"
-        ];
+        ]
+        ++ lib.optionals cfg.webhooks.enable (
+          [
+            "KATA_WEBHOOK_SECRET_FILE=${cfg.webhooks.secretFile}"
+            "KATA_WEBHOOK_SWEEP_INTERVAL_SECS=${toString cfg.webhooks.sweepIntervalSecs}"
+          ]
+          ++ lib.optional (
+            cfg.webhooks.stateDir != null
+          ) "KATA_WEBHOOK_STATE_DIR=${cfg.webhooks.stateDir}"
+          ++ lib.optionals (cfg.webhooks.githubTokenFile != null) [
+            "KATA_GITHUB_TOKEN_FILE=${cfg.webhooks.githubTokenFile}"
+            "KATA_GITHUB_API_BASE=${cfg.webhooks.githubApiBase}"
+          ]
+        );
 
         ExecStart = "${cfg.package}/bin/kata-control serve --config ${lib.escapeShellArg cfg.configFile} ${lib.escapeShellArgs cfg.extraArgs}";
       };
