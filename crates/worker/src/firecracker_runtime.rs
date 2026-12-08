@@ -183,6 +183,14 @@ pub struct FirecrackerStageOutcome {
     pub capture_exceeded: bool,
     pub work_files_synced: u64,
     pub work_bytes_synced: u64,
+    /// Provider-measured Firecracker launch/restore latency in microseconds
+    /// until guest PID 1 reported `Configured`.
+    pub vmm_ready_us: Option<u64>,
+    /// Pure Firecracker `PUT /snapshot/load` + resume RPC latency in
+    /// microseconds (present on warm snapshot restores).
+    pub snapshot_load_us: Option<u64>,
+    /// Whether this stage restored from a warm snapshot.
+    pub restored_from_snapshot: bool,
 }
 
 /// Active handle to a spawned `kata-provider-firecracker` child whose
@@ -412,6 +420,9 @@ impl FirecrackerProviderHandle {
                 capture_exceeded,
                 work_files_synced,
                 work_bytes_synced,
+                vmm_ready_us,
+                snapshot_load_us,
+                restored_from_snapshot,
             } if got_id == assignment_id => Ok(FirecrackerStageOutcome {
                 vmm_pid,
                 exit_code,
@@ -421,6 +432,9 @@ impl FirecrackerProviderHandle {
                 capture_exceeded,
                 work_files_synced,
                 work_bytes_synced,
+                vmm_ready_us,
+                snapshot_load_us,
+                restored_from_snapshot: restored_from_snapshot.unwrap_or(false),
             }),
             VmProviderFrame::Refused { code, reason, .. } => Err(KataError::Validation(format!(
                 "firecracker provider refused stage ({code}): {reason}"

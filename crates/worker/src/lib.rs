@@ -64,6 +64,8 @@ pub mod executor_term;
 /// Hardware-isolated Firecracker microVM [`oci_driver::CapsuleDriver`] implementation (ADR 0006).
 pub mod firecracker_driver;
 pub mod firecracker_runtime;
+/// Digest-pinned Firecracker microVM warm snapshot key & atomic LRU store (ADR 0006 §7).
+pub mod firecracker_snapshot;
 /// The agent capsule's DISPOSABLE GIT VIEW: the history artifact
 /// materialized read-only, the writable scratch git dir configured off it, and
 /// the `/work/.git` gitfile — plus the bounded `scratch_commits` evidence read.

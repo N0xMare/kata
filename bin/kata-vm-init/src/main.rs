@@ -18,7 +18,11 @@
 //!    stream the post-run `/work` tree back over vsock, await `AckShutdown`,
 //!    and trigger `reboot(LINUX_REBOOT_CMD_RESTART)` so Firecracker exits `0`.
 
-#![forbid(unsafe_code)]
+// The workspace `deny(unsafe_code)` applies rather than `#![forbid(unsafe_code)]`
+// solely for the single Linux `RNDRESEEDCRNG` (`_IO('R', 0x07)`) no-argument
+// ioctl on `/dev/urandom` in `reseed_guest_entropy`, which forces an immediate
+// kernel ChaCha20 CRNG reseed after warm snapshot restore (ADR 0006 §7). No
+// other `unsafe` block exists in this binary.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -55,10 +59,12 @@ mod linux_vm_init {
     use rustix::mount::{MountFlags, mount};
     use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
     use rustix::system::{RebootCommand, reboot};
-    use vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+    use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener, VsockStream};
 
     const GUEST_EGRESS_LISTEN: &str = "127.0.0.1:18080";
     const GUEST_TOOLHOST_PATH: &str = "/.kata/kata-toolhost";
+    /// Linux `uapi/linux/random.h` `_IO('R', 0x07)` — forces immediate kernel CRNG reseed.
+    const RNDRESEEDCRNG: rustix::ioctl::Opcode = 0x5207;
 
     pub fn clean_reboot() {
         let _ = reboot(RebootCommand::Restart);
@@ -77,40 +83,122 @@ mod linux_vm_init {
         let mut reader = stream
             .try_clone()
             .map_err(|e| format!("clone control vsock stream: {e}"))?;
-        let writer = Arc::new(Mutex::new(stream));
+        let mut writer = Arc::new(Mutex::new(stream));
 
         send_guest(&writer, &GuestVsockFrame::Ready { kernel_release })?;
 
-        let (
-            work_tmpfs_mib,
-            egress_enabled,
-            mount_nix_store_vdb,
-            sh_path,
-            busybox_path,
-            env_path,
-            ssl_cert_file,
-        ) = match read_frame::<_, HostVsockFrame>(&mut reader)
-            .map_err(|e| format!("read Configure: {e}"))?
-        {
-            HostVsockFrame::Configure {
-                work_tmpfs_mib,
-                egress_enabled,
-                mount_nix_store_vdb,
-                sh_path,
-                busybox_path,
-                env_path,
-                ssl_cert_file,
-            } => (
-                work_tmpfs_mib.max(16),
-                egress_enabled,
-                mount_nix_store_vdb,
-                sh_path,
-                busybox_path,
-                env_path,
-                ssl_cert_file,
-            ),
-            other => {
-                let msg = format!("expected Configure frame, got {other:?}");
+        let first_frame = read_frame::<_, HostVsockFrame>(&mut reader)
+            .map_err(|e| format!("read initial host control frame: {e}"))?;
+
+        let (work_tmpfs_mib, egress_enabled, ssl_cert_file, entropy_seed_hex, from_snapshot) =
+            match first_frame {
+                HostVsockFrame::Configure {
+                    work_tmpfs_mib,
+                    egress_enabled,
+                    mount_nix_store_vdb,
+                    sh_path,
+                    busybox_path,
+                    env_path,
+                    ssl_cert_file,
+                    entropy_seed_hex,
+                } => {
+                    if mount_nix_store_vdb {
+                        mount_nix_store_erofs()?;
+                    }
+                    install_guest_bin_shims(
+                        sh_path.as_deref(),
+                        busybox_path.as_deref(),
+                        env_path.as_deref(),
+                    )?;
+                    bring_loopback_up()?;
+                    (
+                        work_tmpfs_mib.max(16),
+                        egress_enabled,
+                        ssl_cert_file,
+                        entropy_seed_hex,
+                        false,
+                    )
+                }
+                HostVsockFrame::PrepareSnapshot {
+                    mount_nix_store_vdb,
+                    sh_path,
+                    busybox_path,
+                    env_path,
+                    ssl_cert_file: snap_ssl_cert_file,
+                } => {
+                    if mount_nix_store_vdb {
+                        mount_nix_store_erofs()?;
+                    }
+                    install_guest_bin_shims(
+                        sh_path.as_deref(),
+                        busybox_path.as_deref(),
+                        env_path.as_deref(),
+                    )?;
+                    bring_loopback_up()?;
+
+                    // Bind the post-restore control listener BEFORE acknowledging
+                    // `SnapshotReady` so every clone restored from this snapshot is
+                    // already parked inside kernel `accept()` with zero polling delay.
+                    let listener = bind_vsock_control_listener()?;
+                    send_guest(&writer, &GuestVsockFrame::SnapshotReady)?;
+
+                    // Close the capture control connection so the capture host sees
+                    // deterministic EOF before pausing the VM and dumping `vmstate.bin`.
+                    drop(reader);
+                    drop(writer);
+
+                    // --- SNAPSHOT PAUSE & CAPTURE OCCURS HERE ---
+                    // Every clone resumes cleanly here and accepts its own fresh
+                    // per-attempt host control stream via `vsock_override`.
+                    let restored_stream = accept_post_restore_control(listener)?;
+                    reader = restored_stream
+                        .try_clone()
+                        .map_err(|e| format!("clone restored control vsock stream: {e}"))?;
+                    writer = Arc::new(Mutex::new(restored_stream));
+
+                    match read_frame::<_, HostVsockFrame>(&mut reader)
+                        .map_err(|e| format!("read post-restore Configure: {e}"))?
+                    {
+                        HostVsockFrame::Configure {
+                            work_tmpfs_mib,
+                            egress_enabled,
+                            ssl_cert_file,
+                            entropy_seed_hex,
+                            ..
+                        } => (
+                            work_tmpfs_mib.max(16),
+                            egress_enabled,
+                            ssl_cert_file.or(snap_ssl_cert_file),
+                            entropy_seed_hex,
+                            true,
+                        ),
+                        other => {
+                            let msg = format!("expected post-restore Configure, got {other:?}");
+                            let _ = send_guest(
+                                &writer,
+                                &GuestVsockFrame::Error {
+                                    message: msg.clone(),
+                                },
+                            );
+                            return Err(msg);
+                        }
+                    }
+                }
+                other => {
+                    let msg = format!("expected Configure or PrepareSnapshot frame, got {other:?}");
+                    let _ = send_guest(
+                        &writer,
+                        &GuestVsockFrame::Error {
+                            message: msg.clone(),
+                        },
+                    );
+                    return Err(msg);
+                }
+            };
+
+        if from_snapshot {
+            let Some(ref seed_hex) = entropy_seed_hex else {
+                let msg = "post-snapshot Configure missing required entropy_seed_hex".to_owned();
                 let _ = send_guest(
                     &writer,
                     &GuestVsockFrame::Error {
@@ -118,19 +206,21 @@ mod linux_vm_init {
                     },
                 );
                 return Err(msg);
+            };
+            if let Err(err) = reseed_guest_entropy(seed_hex) {
+                let _ = send_guest(
+                    &writer,
+                    &GuestVsockFrame::Error {
+                        message: err.clone(),
+                    },
+                );
+                return Err(err);
             }
-        };
-
-        if mount_nix_store_vdb {
-            mount_nix_store_erofs()?;
+        } else if let Some(ref seed_hex) = entropy_seed_hex {
+            let _ = reseed_guest_entropy(seed_hex);
         }
-        install_guest_bin_shims(
-            sh_path.as_deref(),
-            busybox_path.as_deref(),
-            env_path.as_deref(),
-        )?;
+
         mount_work_tmpfs(work_tmpfs_mib)?;
-        bring_loopback_up()?;
         if egress_enabled {
             start_loopback_egress_relay()?;
         }
@@ -284,6 +374,101 @@ mod linux_vm_init {
             Some(opts.as_c_str()),
         )
         .map_err(|err| format!("mount /work tmpfs ({opts:?}): {err}"))
+    }
+
+    fn bind_vsock_control_listener() -> Result<VsockListener, String> {
+        let addr = VsockAddr::new(VMADDR_CID_ANY, VSOCK_PORT_CONTROL);
+        VsockListener::bind(&addr)
+            .map_err(|e| format!("bind vsock control listener port {VSOCK_PORT_CONTROL}: {e}"))
+    }
+
+    fn accept_post_restore_control(mut listener: VsockListener) -> Result<VsockStream, String> {
+        for attempt in 0..8 {
+            match listener.accept() {
+                Ok((stream, _peer)) => return Ok(stream),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) if attempt < 7 => {
+                    drop(listener);
+                    listener = bind_vsock_control_listener()?;
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "accept post-restore vsock control connection: {err}"
+                    ));
+                }
+            }
+        }
+        Err("exhausted retries accepting post-restore vsock control connection".to_owned())
+    }
+
+    fn decode_hex_seed(seed_hex: &str) -> Result<Vec<u8>, String> {
+        let bytes = seed_hex.as_bytes();
+        if bytes.len() < 64 || !bytes.len().is_multiple_of(2) {
+            return Err(format!(
+                "entropy_seed_hex must be an even hex string of at least 64 chars (32 bytes), got {} chars",
+                bytes.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let (chunks, _) = bytes.as_chunks::<2>();
+        for chunk in chunks {
+            let hi = hex_nibble(chunk[0])?;
+            let lo = hex_nibble(chunk[1])?;
+            out.push((hi << 4) | lo);
+        }
+        Ok(out)
+    }
+
+    fn hex_nibble(b: u8) -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex byte 0x{b:02x} in entropy_seed_hex")),
+        }
+    }
+
+    /// Mix the fresh per-attempt host CSPRNG seed (and fresh `/dev/hwrng` bytes
+    /// from Firecracker's `virtio-rng`, if present) into the guest kernel's
+    /// BLAKE2s input pool and immediately force a kernel ChaCha20 CRNG reseed
+    /// via `ioctl(/dev/urandom, RNDRESEEDCRNG)` so concurrent clones restored
+    /// from the same warm snapshot never share `/dev/urandom` or `getrandom()`
+    /// state.
+    ///
+    /// Also drains 512 bytes from `/dev/hwrng` so Linux's `virtio-rng` /
+    /// `hw_random` pre-snapshot internal cache buffer (64 bytes) is completely
+    /// flushed and every subsequent `/dev/hwrng` read returns fresh per-clone
+    /// host entropy.
+    fn reseed_guest_entropy(seed_hex: &str) -> Result<(), String> {
+        let mut mix = decode_hex_seed(seed_hex)?;
+        if let Ok(mut hwrng) = File::open("/dev/hwrng") {
+            let mut hw = [0u8; 512];
+            if hwrng.read_exact(&mut hw).is_ok() {
+                mix.extend_from_slice(&hw);
+            }
+        }
+        let mut urandom = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/urandom")
+            .map_err(|e| format!("open /dev/urandom for post-restore reseed: {e}"))?;
+        urandom
+            .write_all(&mix)
+            .map_err(|e| format!("write entropy seed into /dev/urandom: {e}"))?;
+        urandom
+            .flush()
+            .map_err(|e| format!("flush /dev/urandom seed write: {e}"))?;
+        // SAFETY: `RNDRESEEDCRNG` (`_IO('R', 0x07)` = `0x5207`) is a Linux
+        // no-argument ioctl on `/dev/urandom` that reads or writes zero
+        // userspace memory and invokes `crng_reseed(false)` in
+        // `drivers/char/random.c` under PID 1's `CAP_SYS_ADMIN`.
+        #[allow(unsafe_code)]
+        unsafe {
+            let ctl = rustix::ioctl::NoArg::<{ RNDRESEEDCRNG }>::new();
+            rustix::ioctl::ioctl(&urandom, ctl)
+        }
+        .map_err(|e| format!("ioctl(/dev/urandom, RNDRESEEDCRNG) failed: {e}"))?;
+        Ok(())
     }
 
     fn connect_vsock_with_retry(port: u32, timeout: Duration) -> Result<VsockStream, String> {
@@ -571,7 +756,9 @@ mod linux_vm_init {
                     }
                     return Ok(StageCommand::Toolhost { env, cwd });
                 }
-                HostVsockFrame::Configure { .. } | HostVsockFrame::AckShutdown => {
+                HostVsockFrame::Configure { .. }
+                | HostVsockFrame::PrepareSnapshot { .. }
+                | HostVsockFrame::AckShutdown => {
                     return Err("unexpected control frame during work upload".to_owned());
                 }
             }

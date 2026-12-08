@@ -29,12 +29,13 @@ use kata_firecracker_protocol::{
     FIRECRACKER_CERTIFICATE_VERSION, FIRECRACKER_GUEST_CID, FIRECRACKER_PROTOCOL_VERSION,
     FirecrackerMeasuredBasis, FirecrackerVmPlan, GuestVsockFrame, HostVsockFrame,
     MAX_WORK_CHUNK_BYTES, VSOCK_PORT_CONTROL, VSOCK_PORT_EGRESS, VSOCK_PORT_TOOLHOST,
-    VmCaptureSpec, VmProviderCertificate, VmProviderFrame, VmProviderHello, VmStageMode,
-    VmSupervisorFrame, read_frame, write_frame,
+    VmCaptureSpec, VmProviderCertificate, VmProviderFrame, VmProviderHello, VmSnapshotPlan,
+    VmStageMode, VmSupervisorFrame, read_frame, write_frame,
 };
 use sha2::{Digest as _, Sha256};
 
 mod jailer;
+mod snapshot;
 
 const PROVIDER_NAME: &str = "firecracker";
 const O_NOFOLLOW: i32 = 0x20000;
@@ -307,6 +308,49 @@ fn execute_assignment(
     fs::create_dir_all(&env_cache_dir)
         .map_err(|e| Refusal::new("env_cache_io", format!("create env_cache_dir: {e}")))?;
 
+    // Dispatch warm snapshot Capture or Restore paths (ADR 0006 §7).
+    if let Some(ref snap_plan) = plan.snapshot {
+        if jailer_cfg.is_some() {
+            return Err(Refusal::new(
+                "snapshot_jailer_unsupported",
+                "warm snapshots are currently supported in direct unprivileged Firecracker mode \
+                 only; omit --firecracker-jailer-* or disable warm snapshots",
+            ));
+        }
+        return match snap_plan {
+            VmSnapshotPlan::Capture { output_dir } => execute_snapshot_capture(
+                assignment_id,
+                basis,
+                plan,
+                &state_root,
+                &env_cache_dir,
+                &guest_init_path,
+                output_dir,
+                initial_lease_ns,
+            ),
+            VmSnapshotPlan::Restore {
+                vmstate_path,
+                vmstate_sha256,
+                mem_path,
+                mem_sha256,
+                ..
+            } => execute_snapshot_restore(
+                assignment_id,
+                basis,
+                plan,
+                capture,
+                &state_root,
+                &work_dir,
+                &spool_dir,
+                vmstate_path,
+                vmstate_sha256,
+                mem_path,
+                mem_sha256,
+                initial_lease_ns,
+            ),
+        };
+    }
+
     // Build or reuse the tiny runtime-only `/dev/vda` EROFS rootfs (depends only
     // on guest init + optional toolhost) and resolve or build the read-only
     // `/dev/vdb` `/nix/store` EROFS closure image.
@@ -364,7 +408,7 @@ fn execute_assignment(
     // so a worker opening its read ends `O_RDONLY | O_NONBLOCK` never observes a
     // premature EOF before the guest connects on vsock port 5001.
     let toolhost_stop = Arc::new(AtomicBool::new(false));
-    let (toolhost_thread, mut toolhost_stderr_fifo) = match &plan.mode {
+    let (toolhost_thread, toolhost_stderr_fifo) = match &plan.mode {
         VmStageMode::AgentToolhost {
             stdin_fifo,
             stdout_fifo,
@@ -481,6 +525,7 @@ fn execute_assignment(
         jailer::try_chown_group_for_jail(&vm_log_path, jcfg.gid);
     }
 
+    let vmm_launch_start = Instant::now();
     let child = if let (Some(jcfg), Some(jail)) = (jailer_cfg, prepared_jail.as_ref()) {
         let jailer_argv = jailer::build_jailer_argv(
             jcfg,
@@ -630,6 +675,7 @@ fn execute_assignment(
             busybox_path: env_shims.busybox_path,
             env_path: env_shims.env_path,
             ssl_cert_file: env_shims.ssl_cert_file,
+            entropy_seed_hex: None,
         },
     )
     .map_err(|e| {
@@ -646,11 +692,57 @@ fn execute_assignment(
             ));
         }
     }
+    let vmm_ready_us = u64::try_from(vmm_launch_start.elapsed().as_micros()).ok();
 
+    let completed = drive_configured_stage(
+        assignment_id,
+        plan,
+        capture,
+        &state_root,
+        &work_dir,
+        &spool_dir,
+        ctrl_stream,
+        toolhost_thread,
+        toolhost_stderr_fifo,
+        &vmm_handle,
+        &egress_stop,
+        &toolhost_stop,
+        &cancel_flag,
+        vmm_ready_us,
+        None,
+        false,
+    )?;
+
+    if let Some(jail) = prepared_jail {
+        let _ = jail.guard.cleanup_now();
+    }
+
+    Ok(completed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_configured_stage(
+    assignment_id: &str,
+    plan: &FirecrackerVmPlan,
+    capture: &VmCaptureSpec,
+    state_root: &Path,
+    work_dir: &Path,
+    spool_dir: &Path,
+    mut ctrl_stream: UnixStream,
+    toolhost_thread: Option<thread::JoinHandle<()>>,
+    mut toolhost_stderr_fifo: Option<File>,
+    vmm_handle: &Arc<Mutex<Option<Child>>>,
+    egress_stop: &Arc<AtomicBool>,
+    toolhost_stop: &Arc<AtomicBool>,
+    cancel_flag: &Arc<AtomicBool>,
+    vmm_ready_us: Option<u64>,
+    snapshot_load_us: Option<u64>,
+    restored_from_snapshot: bool,
+) -> Result<VmProviderFrame, Refusal> {
     // 2. Upload host `/work` directory tree into guest `/work` tmpfs over vsock.
     if work_dir.is_dir() {
-        upload_work_dir(&mut ctrl_stream, &work_dir, &work_dir).map_err(|e| {
-            kill_vmm(&vmm_handle);
+        upload_work_dir(&mut ctrl_stream, work_dir, work_dir).map_err(|e| {
+            kill_vmm(vmm_handle);
             Refusal::new("work_upload_failed", e)
         })?;
     }
@@ -683,7 +775,7 @@ fn execute_assignment(
                 },
             )
             .map_err(|e| {
-                kill_vmm(&vmm_handle);
+                kill_vmm(vmm_handle);
                 Refusal::new("guest_io", format!("send RunShell: {e}"))
             })?;
         }
@@ -700,7 +792,7 @@ fn execute_assignment(
                 },
             )
             .map_err(|e| {
-                kill_vmm(&vmm_handle);
+                kill_vmm(vmm_handle);
                 Refusal::new("guest_io", format!("send RunToolhost: {e}"))
             })?;
         }
@@ -738,11 +830,11 @@ fn execute_assignment(
                 capture_exceeded,
             }) => break (exit_code, signal, capture_exceeded),
             Ok(GuestVsockFrame::Error { message }) => {
-                kill_vmm(&vmm_handle);
+                kill_vmm(vmm_handle);
                 return Err(Refusal::new("guest_stage_error", message));
             }
             other => {
-                kill_vmm(&vmm_handle);
+                kill_vmm(vmm_handle);
                 return Err(Refusal::new(
                     "guest_protocol_error",
                     format!("unexpected guest frame during stage: {other:?}"),
@@ -765,12 +857,12 @@ fn execute_assignment(
         plan.work_max_entries,
     )
     .map_err(|e| {
-        kill_vmm(&vmm_handle);
+        kill_vmm(vmm_handle);
         Refusal::new("work_delta_refused", e)
     })?;
 
     // Sync validated staged tree into host `work_dir` (cleanly reflecting deletions too!).
-    replace_directory_contents(&work_dir, &staged_work)
+    replace_directory_contents(work_dir, &staged_work)
         .map_err(|e| Refusal::new("work_sync_io", format!("apply staged /work delta: {e}")))?;
 
     // 6b. Receive post-run `/out` delta over vsock (always emitted by kata-vm-init).
@@ -785,7 +877,7 @@ fn execute_assignment(
         plan.work_max_entries,
     )
     .map_err(|e| {
-        kill_vmm(&vmm_handle);
+        kill_vmm(vmm_handle);
         Refusal::new("out_delta_refused", e)
     })?;
     if let Some(ref out_raw) = plan.out_dir {
@@ -807,10 +899,7 @@ fn execute_assignment(
         let _ = handle.join();
     }
 
-    wait_or_kill_vmm(&vmm_handle, Duration::from_secs(5));
-    if let Some(jail) = prepared_jail {
-        let _ = jail.guard.cleanup_now();
-    }
+    wait_or_kill_vmm(vmm_handle, Duration::from_secs(5));
 
     Ok(VmProviderFrame::Completed {
         assignment_id: assignment_id.to_owned(),
@@ -821,7 +910,507 @@ fn execute_assignment(
         capture_exceeded,
         work_files_synced,
         work_bytes_synced,
+        vmm_ready_us,
+        snapshot_load_us,
+        restored_from_snapshot: Some(restored_from_snapshot),
     })
+}
+
+/// Capture a clean pre-assignment warm Firecracker snapshot (`vmstate.bin`,
+/// `mem.bin`, `capture-meta.json`) with `/nix/store` mounted RO, guest shims
+/// installed, loopback UP, and `kata-vm-init` parked inside `VsockListener::accept()`
+/// with ZERO `/work`, `/tmp`, or stage state (ADR 0006 §7).
+#[allow(clippy::too_many_arguments)]
+fn execute_snapshot_capture(
+    assignment_id: &str,
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+    state_root: &Path,
+    env_cache_dir: &Path,
+    guest_init_path: &Path,
+    output_dir_raw: &str,
+    initial_lease_ns: Option<u64>,
+) -> Result<VmProviderFrame, Refusal> {
+    let output_dir = validate_abs_clean("snapshot.output_dir", output_dir_raw)?;
+    fs::create_dir_all(&output_dir)
+        .map_err(|e| Refusal::new("snapshot_capture_io", format!("create output_dir: {e}")))?;
+    let _ = fs::set_permissions(&output_dir, fs::Permissions::from_mode(0o700));
+
+    let rootfs_erofs_path =
+        ensure_runtime_rootfs_erofs(plan, basis, env_cache_dir, guest_init_path)?;
+    let (env_erofs_path, env_shims) = ensure_env_store_erofs(plan, basis, env_cache_dir)?;
+    let rootfs_erofs_sha256 = sha256_file(&rootfs_erofs_path)?;
+    let env_erofs_sha256 = sha256_file(&env_erofs_path)?;
+
+    let (vsock_base, _vsock_dir_guard) = prepare_vsock_base(state_root)?;
+    let api_sock = snapshot::api_socket_path_beside(&vsock_base);
+    let ctrl_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_CONTROL));
+    let _ = fs::remove_file(&api_sock);
+    let _ = fs::remove_file(&vsock_base);
+    let _ = fs::remove_file(&ctrl_sock_path);
+
+    let ctrl_listener = UnixListener::bind(&ctrl_sock_path).map_err(|e| {
+        Refusal::new(
+            "vsock_bind_failed",
+            format!(
+                "bind capture control vsock `{}`: {e}",
+                ctrl_sock_path.display()
+            ),
+        )
+    })?;
+
+    let vm_json_path = state_root.join("vm-capture.json");
+    let vm_log_path = state_root.join("firecracker-capture.log");
+    let vm_cfg = build_firecracker_vm_json(
+        plan,
+        basis,
+        &rootfs_erofs_path,
+        &env_erofs_path,
+        &vsock_base,
+    );
+    fs::write(&vm_json_path, vm_cfg)
+        .map_err(|e| Refusal::new("vm_config_io", format!("write vm-capture.json: {e}")))?;
+
+    let serial_log = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(state_root.join("serial.log"))
+        .map_err(|e| Refusal::new("serial_log_io", format!("open serial.log: {e}")))?;
+    let serial_err = serial_log
+        .try_clone()
+        .map_err(|e| Refusal::new("serial_log_io", format!("clone serial.log: {e}")))?;
+    let _ = File::create(&vm_log_path);
+
+    let capture_start = Instant::now();
+    // Launch with `--api-sock` AND `--config-file` (built-in seccomp v2 enabled;
+    // `--no-seccomp` is never passed) so we can pause & snapshot via HTTP API.
+    let child = Command::new(&basis.firecracker.store_path)
+        .args([
+            "--api-sock",
+            api_sock.to_str().unwrap_or_default(),
+            "--id",
+            &plan.vm_id,
+            "--config-file",
+            vm_json_path.to_str().unwrap_or_default(),
+            "--log-path",
+            vm_log_path.to_str().unwrap_or_default(),
+            "--level",
+            "Warning",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(serial_log))
+        .stderr(Stdio::from(serial_err))
+        .spawn()
+        .map_err(|e| {
+            Refusal::new(
+                "vmm_spawn_failed",
+                format!("spawn firecracker for snapshot capture: {e}"),
+            )
+        })?;
+
+    let vmm_pid = child.id();
+    let vmm_handle = Arc::new(Mutex::new(Some(child)));
+    if let Some(ref cg_parent) = plan.cgroup_parent {
+        let procs_path = Path::new(cg_parent).join("cgroup.procs");
+        let _ = fs::write(&procs_path, format!("{vmm_pid}\n"));
+    }
+
+    send_provider_frame(&VmProviderFrame::Accepted {
+        assignment_id: assignment_id.to_owned(),
+        vmm_pid,
+    })
+    .map_err(|e| Refusal::new("protocol_io", e))?;
+
+    let lease_deadline_ns = Arc::new(AtomicU64::new(initial_lease_ns.unwrap_or(0)));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    spawn_stdin_lease_watcher(
+        Arc::clone(&lease_deadline_ns),
+        Arc::clone(&cancel_flag),
+        Arc::clone(&vmm_handle),
+    );
+    if initial_lease_ns.is_some() {
+        spawn_lease_enforcer(
+            Arc::clone(&lease_deadline_ns),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&vmm_handle),
+        );
+    }
+
+    snapshot::wait_for_api_socket(&api_sock, Duration::from_secs(10), &cancel_flag, || {
+        vmm_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+            .map(|s| format!("exit status {s}"))
+    })
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("snapshot_api_sock_failed", e)
+    })?;
+
+    let mut ctrl_stream =
+        accept_with_timeout(&ctrl_listener, Duration::from_secs(15), &cancel_flag).map_err(
+            |e| {
+                kill_vmm(&vmm_handle);
+                Refusal::new("guest_boot_timeout", e)
+            },
+        )?;
+
+    match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+        Ok(GuestVsockFrame::Ready { .. }) => {}
+        other => {
+            kill_vmm(&vmm_handle);
+            return Err(Refusal::new(
+                "guest_handshake_failed",
+                format!("expected Ready during snapshot capture, got {other:?}"),
+            ));
+        }
+    }
+
+    write_frame(
+        &mut ctrl_stream,
+        &HostVsockFrame::PrepareSnapshot {
+            mount_nix_store_vdb: true,
+            sh_path: env_shims.sh_path.clone(),
+            busybox_path: env_shims.busybox_path.clone(),
+            env_path: env_shims.env_path.clone(),
+            ssl_cert_file: env_shims.ssl_cert_file.clone(),
+        },
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("guest_io", format!("send PrepareSnapshot: {e}"))
+    })?;
+
+    match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+        Ok(GuestVsockFrame::SnapshotReady) => {}
+        other => {
+            kill_vmm(&vmm_handle);
+            return Err(Refusal::new(
+                "snapshot_prepare_failed",
+                format!("expected SnapshotReady, got {other:?}"),
+            ));
+        }
+    }
+
+    // Wait for guest to close the capture control connection so we know the
+    // post-restore `VsockListener` is already bound and entering `accept()`.
+    let _ = ctrl_stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut eof_probe = [0u8; 16];
+    let _ = ctrl_stream.read(&mut eof_probe);
+    drop(ctrl_stream);
+    thread::sleep(Duration::from_millis(3));
+
+    // Pause VM and capture full snapshot (vmstate.bin + mem.bin).
+    let vmstate_out = output_dir.join("vmstate.bin");
+    let mem_out = output_dir.join("mem.bin");
+    let _ = fs::remove_file(&vmstate_out);
+    let _ = fs::remove_file(&mem_out);
+
+    snapshot::pause_vm(&api_sock).map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("snapshot_pause_failed", e)
+    })?;
+    snapshot::create_full_snapshot(&api_sock, &vmstate_out, &mem_out).map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("snapshot_create_failed", e)
+    })?;
+
+    let meta = snapshot::CaptureSidecarMeta {
+        rootfs_erofs_path: rootfs_erofs_path.to_string_lossy().into_owned(),
+        rootfs_erofs_sha256,
+        env_erofs_path: env_erofs_path.to_string_lossy().into_owned(),
+        env_erofs_sha256,
+        sh_path: env_shims.sh_path,
+        busybox_path: env_shims.busybox_path,
+        env_path: env_shims.env_path,
+        ssl_cert_file: env_shims.ssl_cert_file,
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| Refusal::new("snapshot_meta_io", format!("serialize capture-meta: {e}")))?;
+    fs::write(output_dir.join("capture-meta.json"), meta_bytes)
+        .map_err(|e| Refusal::new("snapshot_meta_io", format!("write capture-meta.json: {e}")))?;
+
+    let capture_us = u64::try_from(capture_start.elapsed().as_micros()).ok();
+    cancel_flag.store(true, Ordering::SeqCst);
+    kill_vmm(&vmm_handle);
+    let _ = fs::remove_file(&api_sock);
+
+    Ok(VmProviderFrame::Completed {
+        assignment_id: assignment_id.to_owned(),
+        exit_code: Some(0),
+        signal: None,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        capture_exceeded: false,
+        work_files_synced: 0,
+        work_bytes_synced: 0,
+        vmm_ready_us: capture_us,
+        snapshot_load_us: None,
+        restored_from_snapshot: Some(false),
+    })
+}
+
+/// Restore a fresh isolated microVM clone from a verified immutable warm
+/// snapshot (`vmstate.bin` + read-only `MAP_PRIVATE` `mem.bin`) with its own
+/// per-attempt vsock UDS (`vsock_override`), per-attempt 32-byte host CSPRNG
+/// entropy seed, and per-attempt `/work` + `/out` tmpfs (ADR 0006 §7).
+#[allow(clippy::too_many_arguments)]
+fn execute_snapshot_restore(
+    assignment_id: &str,
+    basis: &FirecrackerMeasuredBasis,
+    plan: &FirecrackerVmPlan,
+    capture: &VmCaptureSpec,
+    state_root: &Path,
+    work_dir: &Path,
+    spool_dir: &Path,
+    vmstate_path_raw: &str,
+    vmstate_sha256: &str,
+    mem_path_raw: &str,
+    mem_sha256: &str,
+    initial_lease_ns: Option<u64>,
+) -> Result<VmProviderFrame, Refusal> {
+    let vmstate_path = validate_abs_clean("snapshot.vmstate_path", vmstate_path_raw)?;
+    let mem_path = validate_abs_clean("snapshot.mem_path", mem_path_raw)?;
+
+    // Fail-closed: verify non-symlink regular files, strictly read-only mode
+    // ((mode & 0o222) == 0), and exact SHA-256 BEFORE launching Firecracker.
+    snapshot::verify_restore_backing(&vmstate_path, vmstate_sha256, &mem_path, mem_sha256)
+        .map_err(|(c, r)| Refusal::new(c, r))?;
+
+    // Fresh per-attempt 32-byte host CSPRNG entropy seed for guest CRNG reseed.
+    let entropy_seed_hex =
+        snapshot::generate_entropy_seed_hex().map_err(|(c, r)| Refusal::new(c, r))?;
+
+    // Fresh per-attempt vsock UDS & API socket paths (never shared between clones!).
+    let (vsock_base, _vsock_dir_guard) = prepare_vsock_base(state_root)?;
+    let api_sock = snapshot::api_socket_path_beside(&vsock_base);
+    let _ = fs::remove_file(&api_sock);
+    let _ = fs::remove_file(&vsock_base);
+
+    // Optional toolhost FIFO bridge listener (port 5001) bound on this clone's fresh vsock path.
+    let toolhost_stop = Arc::new(AtomicBool::new(false));
+    let (toolhost_thread, toolhost_stderr_fifo) = match &plan.mode {
+        VmStageMode::AgentToolhost {
+            stdin_fifo,
+            stdout_fifo,
+            stderr_fifo,
+            ..
+        } => {
+            let in_fifo = validate_abs_clean("stdin_fifo", stdin_fifo)?;
+            let out_fifo = validate_abs_clean("stdout_fifo", stdout_fifo)?;
+            let err_fifo = validate_abs_clean("stderr_fifo", stderr_fifo)?;
+            let fifo_out_file = OpenOptions::new()
+                .write(true)
+                .open(&out_fifo)
+                .map_err(|e| {
+                    Refusal::new(
+                        "fifo_open_failed",
+                        format!("open stdout_fifo `{}` for write: {e}", out_fifo.display()),
+                    )
+                })?;
+            let fifo_err_file = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc_o_nonblock())
+                .open(&err_fifo)
+                .ok();
+            let th_sock_path =
+                PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_TOOLHOST));
+            let _ = fs::remove_file(&th_sock_path);
+            let th_listener = UnixListener::bind(&th_sock_path).map_err(|e| {
+                Refusal::new(
+                    "vsock_bind_failed",
+                    format!("bind toolhost vsock `{}`: {e}", th_sock_path.display()),
+                )
+            })?;
+            (
+                Some(spawn_toolhost_bridge(th_listener, in_fifo, fifo_out_file)),
+                fifo_err_file,
+            )
+        }
+        VmStageMode::Shell { .. } => (None, None),
+    };
+
+    // Optional L7 egress allowlist proxy listener (port 5002) bound on this clone's fresh vsock path.
+    let egress_stop = Arc::new(AtomicBool::new(false));
+    let egress_enabled = !plan.egress_allow.is_empty();
+    if egress_enabled {
+        let eg_sock_path = PathBuf::from(format!("{}_{}", vsock_base.display(), VSOCK_PORT_EGRESS));
+        let _ = fs::remove_file(&eg_sock_path);
+        let eg_listener = UnixListener::bind(&eg_sock_path).map_err(|e| {
+            Refusal::new(
+                "vsock_bind_failed",
+                format!("bind egress vsock `{}`: {e}", eg_sock_path.display()),
+            )
+        })?;
+        let allowed: BTreeSet<String> = plan
+            .egress_allow
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        spawn_l7_egress_proxy(eg_listener, allowed, Arc::clone(&egress_stop));
+    }
+
+    let vm_log_path = state_root.join("firecracker-restore.log");
+    let serial_log = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(state_root.join("serial.log"))
+        .map_err(|e| Refusal::new("serial_log_io", format!("open serial.log: {e}")))?;
+    let serial_err = serial_log
+        .try_clone()
+        .map_err(|e| Refusal::new("serial_log_io", format!("clone serial.log: {e}")))?;
+    let _ = File::create(&vm_log_path);
+
+    let restore_start = Instant::now();
+    // Spawn Firecracker with `--api-sock` ONLY (no `--config-file`; built-in
+    // seccomp v2 stays active; `--no-seccomp` is never passed).
+    let child = Command::new(&basis.firecracker.store_path)
+        .args([
+            "--api-sock",
+            api_sock.to_str().unwrap_or_default(),
+            "--id",
+            &plan.vm_id,
+            "--log-path",
+            vm_log_path.to_str().unwrap_or_default(),
+            "--level",
+            "Warning",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(serial_log))
+        .stderr(Stdio::from(serial_err))
+        .spawn()
+        .map_err(|e| {
+            Refusal::new(
+                "vmm_spawn_failed",
+                format!("spawn firecracker for snapshot restore: {e}"),
+            )
+        })?;
+
+    let vmm_pid = child.id();
+    let vmm_handle = Arc::new(Mutex::new(Some(child)));
+    if let Some(ref cg_parent) = plan.cgroup_parent {
+        let procs_path = Path::new(cg_parent).join("cgroup.procs");
+        let _ = fs::write(&procs_path, format!("{vmm_pid}\n"));
+    }
+
+    send_provider_frame(&VmProviderFrame::Accepted {
+        assignment_id: assignment_id.to_owned(),
+        vmm_pid,
+    })
+    .map_err(|e| Refusal::new("protocol_io", e))?;
+
+    let lease_deadline_ns = Arc::new(AtomicU64::new(initial_lease_ns.unwrap_or(0)));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    spawn_stdin_lease_watcher(
+        Arc::clone(&lease_deadline_ns),
+        Arc::clone(&cancel_flag),
+        Arc::clone(&vmm_handle),
+    );
+    if initial_lease_ns.is_some() {
+        spawn_lease_enforcer(
+            Arc::clone(&lease_deadline_ns),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&vmm_handle),
+        );
+    }
+
+    let check_exited = || {
+        vmm_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+            .map(|s| format!("exit status {s}"))
+    };
+
+    snapshot::wait_for_api_socket(
+        &api_sock,
+        Duration::from_secs(10),
+        &cancel_flag,
+        check_exited,
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("snapshot_api_sock_failed", e)
+    })?;
+
+    // PUT /snapshot/load (MAP_PRIVATE read-only mem.bin + per-clone vsock_override + resume_vm: true).
+    let load_rpc_start = Instant::now();
+    snapshot::load_and_resume_snapshot(&api_sock, &vmstate_path, &mem_path, &vsock_base).map_err(
+        |e| {
+            kill_vmm(&vmm_handle);
+            Refusal::new("snapshot_load_failed", e)
+        },
+    )?;
+    let snapshot_load_us = u64::try_from(load_rpc_start.elapsed().as_micros()).ok();
+
+    // Connect host -> restored guest PID 1 control listener (`CONNECT 5000\n`).
+    let mut ctrl_stream = snapshot::connect_host_to_guest_vsock(
+        &vsock_base,
+        VSOCK_PORT_CONTROL,
+        Duration::from_secs(10),
+        &cancel_flag,
+        check_exited,
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("snapshot_vsock_connect_failed", e)
+    })?;
+
+    // Send per-attempt Configure carrying mandatory 32-byte host CSPRNG entropy seed.
+    write_frame(
+        &mut ctrl_stream,
+        &HostVsockFrame::Configure {
+            work_tmpfs_mib: plan.work_tmpfs_mib.max(16),
+            egress_enabled,
+            mount_nix_store_vdb: false,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: plan.ssl_cert_file.clone(),
+            entropy_seed_hex: Some(entropy_seed_hex),
+        },
+    )
+    .map_err(|e| {
+        kill_vmm(&vmm_handle);
+        Refusal::new("guest_io", format!("send post-restore Configure: {e}"))
+    })?;
+
+    match read_frame::<_, GuestVsockFrame>(&mut ctrl_stream) {
+        Ok(GuestVsockFrame::Configured) => {}
+        other => {
+            kill_vmm(&vmm_handle);
+            return Err(Refusal::new(
+                "guest_configure_failed",
+                format!("expected Configured after restore, got {other:?}"),
+            ));
+        }
+    }
+    let vmm_ready_us = u64::try_from(restore_start.elapsed().as_micros()).ok();
+
+    let res = drive_configured_stage(
+        assignment_id,
+        plan,
+        capture,
+        state_root,
+        work_dir,
+        spool_dir,
+        ctrl_stream,
+        toolhost_thread,
+        toolhost_stderr_fifo,
+        &vmm_handle,
+        &egress_stop,
+        &toolhost_stop,
+        &cancel_flag,
+        vmm_ready_us,
+        snapshot_load_us,
+        true,
+    );
+    let _ = fs::remove_file(&api_sock);
+    res
 }
 
 fn verify_artifact_digest(name: &str, path: &Path, expected_sha256: &str) -> Result<(), Refusal> {
@@ -908,6 +1497,7 @@ fn build_firecracker_vm_json_from_paths(
             }
         ],
         "machine-config": machine,
+        "entropy": {},
         "vsock": {
             "guest_cid": FIRECRACKER_GUEST_CID,
             "uds_path": vsock_uds_path,

@@ -1,0 +1,1398 @@
+//! Digest-pinned Firecracker microVM warm snapshot key & atomic LRU store
+//! (ADR 0006 §7).
+//!
+//! # Security & Isolation Invariants
+//! - **Domain-separated BLAKE3 key**: [`WarmSnapshotKey`] commits over EVERY
+//!   execution-relevant axis (`ExecutorTerm`, `EnvironmentId`, `env.erofs`
+//!   SHA-256, `vmlinux` SHA-256, runtime `rootfs.erofs` SHA-256, `kata-vm-init`
+//!   SHA-256, `boot_args` SHA-256, `firecracker` binary SHA-256, `vcpu_count`,
+//!   `mem_size_mib`, `host_arch`, `cpu_template`, `kvm_api_version`, and guest
+//!   shim paths). Moving ANY axis misses the cache and never aliases an older
+//!   snapshot.
+//! - **Atomic publish (`manifest.json` written LAST)**: snapshots are captured
+//!   into `<root>/.stage-*` (`0700`), `vmstate.bin` and `mem.bin` are sealed
+//!   strictly read-only (`0444`, zero write bits so concurrent Firecracker
+//!   clones map `mem.bin` `O_RDONLY` + `MAP_PRIVATE` CoW with zero cross-clone
+//!   RAM visibility), `manifest.json` (`0600`) is written and fsynced last, and
+//!   the directory is atomically renamed to `<root>/<key_hex>/` (`0700`).
+//! - **Fail-closed verification**: [`WarmSnapshotStore::acquire_verified`]
+//!   refuses symlinks, malformed manifests, key/input mismatches, writable
+//!   backing files, size mismatches, and 1-byte SHA-256 tampering on either
+//!   `vmstate.bin` or `mem.bin`, quarantining corrupt unpinned entries so the
+//!   driver falls back cleanly to a cold boot.
+//! - **Pinned bounded LRU eviction**: every live clone holds a
+//!   [`PinnedWarmSnapshot`] RAII guard; LRU eviction skips active pinned
+//!   snapshots and retries automatically when the last pin drops.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kata_firecracker_protocol::{
+    FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmSnapshotPlan,
+};
+use kata_types::error::{KataError, KataResult};
+use kata_types::execution_platform::ExecutorTerm;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::firecracker_runtime::{FirecrackerProviderHandle, FirecrackerStageOutcome};
+
+/// Domain separator for [`WarmSnapshotKey`] BLAKE3 derivation.
+const WARM_SNAPSHOT_KEY_DOMAIN: &[u8] = b"kata.firecracker.warm-snapshot-key.v1\0";
+
+/// Current on-disk `manifest.json` schema version.
+pub const WARM_SNAPSHOT_MANIFEST_SCHEMA: u16 = 1;
+
+/// Default maximum warm snapshot entries retained per worker.
+pub const DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES: usize = 8;
+
+/// Default maximum aggregate disk bytes (`vmstate.bin` + `mem.bin`) retained per worker (4 GiB).
+pub const DEFAULT_WARM_SNAPSHOT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// All execution-relevant inputs folded into [`WarmSnapshotKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmSnapshotKeyInputs {
+    /// Hex digest of the Firecracker node's [`ExecutorTerm`].
+    pub executor_term_digest: String,
+    /// Declared environment identity (e.g., `EnvironmentId` hex or label).
+    pub environment_id: String,
+    /// Exact SHA-256 hex digest of the pinned read-only `/dev/vdb` `env.erofs`.
+    pub env_erofs_sha256: String,
+    /// Exact SHA-256 hex digest of the pinned `vmlinux` kernel image.
+    pub kernel_sha256: String,
+    /// Exact SHA-256 hex digest of the pinned `/dev/vda` runtime `rootfs.erofs`.
+    pub rootfs_erofs_sha256: String,
+    /// Exact SHA-256 hex digest of the static musl `kata-vm-init` guest PID 1.
+    pub guest_init_sha256: String,
+    /// Exact SHA-256 hex digest of the canonical kernel command line.
+    pub boot_args_sha256: String,
+    /// Exact SHA-256 hex digest of the pinned `firecracker` VMM binary.
+    pub firecracker_sha256: String,
+    /// Guest vCPU count.
+    pub vcpu_count: u8,
+    /// Guest RAM allocation in MiB.
+    pub mem_size_mib: u32,
+    /// Host CPU architecture (`std::env::consts::ARCH`, e.g. `"x86_64"`).
+    pub host_arch: String,
+    /// Optional Firecracker CPU template (`"T2"`, `"C3"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_template: Option<String>,
+    /// Verified KVM API version (`12`).
+    pub kvm_api_version: u32,
+    /// Optional guest `/bin/sh` symlink target installed before snapshot capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_path: Option<String>,
+    /// Optional guest `/bin/busybox` symlink target installed before snapshot capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busybox_path: Option<String>,
+    /// Optional guest `/usr/bin/env` symlink target installed before snapshot capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_path: Option<String>,
+    /// Optional CA bundle path inside `/nix/store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_cert_file: Option<String>,
+}
+
+impl WarmSnapshotKeyInputs {
+    /// Construct canonical key inputs from a certified [`FirecrackerMeasuredBasis`],
+    /// [`ExecutorTerm`], pinned EROFS image digests, VM dimensions, and guest shims.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_basis_and_env(
+        executor_term: &ExecutorTerm,
+        basis: &FirecrackerMeasuredBasis,
+        environment_id: impl Into<String>,
+        env_erofs_sha256: impl Into<String>,
+        rootfs_erofs_sha256: impl Into<String>,
+        vcpu_count: u8,
+        mem_size_mib: u32,
+        sh_path: Option<String>,
+        busybox_path: Option<String>,
+        env_path: Option<String>,
+        ssl_cert_file: Option<String>,
+    ) -> Self {
+        Self {
+            executor_term_digest: executor_term.digest().to_string(),
+            environment_id: environment_id.into(),
+            env_erofs_sha256: env_erofs_sha256.into(),
+            kernel_sha256: basis.kernel.sha256.clone(),
+            rootfs_erofs_sha256: rootfs_erofs_sha256.into(),
+            guest_init_sha256: basis.guest_init_sha256.clone(),
+            boot_args_sha256: basis.boot_args_sha256.clone(),
+            firecracker_sha256: basis.firecracker.sha256.clone(),
+            vcpu_count,
+            mem_size_mib,
+            host_arch: std::env::consts::ARCH.to_owned(),
+            cpu_template: basis.cpu_template.clone(),
+            kvm_api_version: basis.kvm_api_version,
+            sh_path,
+            busybox_path,
+            env_path,
+            ssl_cert_file,
+        }
+    }
+
+    /// Derive the deterministic BLAKE3 [`WarmSnapshotKey`] for these inputs.
+    #[must_use]
+    pub fn derive_key(&self) -> WarmSnapshotKey {
+        WarmSnapshotKey::derive(self)
+    }
+
+    /// Return the first disagreeing field name and `(expected, actual)` values,
+    /// or `None` when both input structs match identically.
+    #[must_use]
+    pub fn first_mismatch(&self, actual: &Self) -> Option<(&'static str, String, String)> {
+        macro_rules! check_field {
+            ($name:ident) => {
+                if self.$name != actual.$name {
+                    return Some((
+                        stringify!($name),
+                        format!("{:?}", self.$name),
+                        format!("{:?}", actual.$name),
+                    ));
+                }
+            };
+        }
+        check_field!(executor_term_digest);
+        check_field!(environment_id);
+        check_field!(env_erofs_sha256);
+        check_field!(kernel_sha256);
+        check_field!(rootfs_erofs_sha256);
+        check_field!(guest_init_sha256);
+        check_field!(boot_args_sha256);
+        check_field!(firecracker_sha256);
+        check_field!(vcpu_count);
+        check_field!(mem_size_mib);
+        check_field!(host_arch);
+        check_field!(cpu_template);
+        check_field!(kvm_api_version);
+        check_field!(sh_path);
+        check_field!(busybox_path);
+        check_field!(env_path);
+        check_field!(ssl_cert_file);
+        None
+    }
+}
+
+/// Deterministic, domain-separated 32-byte BLAKE3 warm snapshot key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WarmSnapshotKey([u8; 32]);
+
+impl WarmSnapshotKey {
+    /// Derive a domain-separated BLAKE3 key with length-prefixed labeled fields
+    /// over every field of [`WarmSnapshotKeyInputs`].
+    #[must_use]
+    pub fn derive(inputs: &WarmSnapshotKeyInputs) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(WARM_SNAPSHOT_KEY_DOMAIN);
+        update_field(
+            &mut h,
+            "executor_term_digest",
+            inputs.executor_term_digest.as_bytes(),
+        );
+        update_field(&mut h, "environment_id", inputs.environment_id.as_bytes());
+        update_field(
+            &mut h,
+            "env_erofs_sha256",
+            inputs.env_erofs_sha256.as_bytes(),
+        );
+        update_field(&mut h, "kernel_sha256", inputs.kernel_sha256.as_bytes());
+        update_field(
+            &mut h,
+            "rootfs_erofs_sha256",
+            inputs.rootfs_erofs_sha256.as_bytes(),
+        );
+        update_field(
+            &mut h,
+            "guest_init_sha256",
+            inputs.guest_init_sha256.as_bytes(),
+        );
+        update_field(
+            &mut h,
+            "boot_args_sha256",
+            inputs.boot_args_sha256.as_bytes(),
+        );
+        update_field(
+            &mut h,
+            "firecracker_sha256",
+            inputs.firecracker_sha256.as_bytes(),
+        );
+        update_field(&mut h, "vcpu_count", &[inputs.vcpu_count]);
+        update_field(&mut h, "mem_size_mib", &inputs.mem_size_mib.to_le_bytes());
+        update_field(&mut h, "host_arch", inputs.host_arch.as_bytes());
+        update_opt_field(&mut h, "cpu_template", inputs.cpu_template.as_deref());
+        update_field(
+            &mut h,
+            "kvm_api_version",
+            &inputs.kvm_api_version.to_le_bytes(),
+        );
+        update_opt_field(&mut h, "sh_path", inputs.sh_path.as_deref());
+        update_opt_field(&mut h, "busybox_path", inputs.busybox_path.as_deref());
+        update_opt_field(&mut h, "env_path", inputs.env_path.as_deref());
+        update_opt_field(&mut h, "ssl_cert_file", inputs.ssl_cert_file.as_deref());
+        Self(*h.finalize().as_bytes())
+    }
+
+    /// Lowercase 64-character hex encoding of the 32-byte BLAKE3 key.
+    #[must_use]
+    pub fn as_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// Raw 32-byte digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WarmSnapshotKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WarmSnapshotKey({})", self.as_hex())
+    }
+}
+
+impl fmt::Display for WarmSnapshotKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_hex())
+    }
+}
+
+fn update_field(hasher: &mut blake3::Hasher, label: &str, bytes: &[u8]) {
+    let label_len = u32::try_from(label.len()).unwrap_or(u32::MAX);
+    let val_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&label_len.to_le_bytes());
+    hasher.update(label.as_bytes());
+    hasher.update(&val_len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn update_opt_field(hasher: &mut blake3::Hasher, label: &str, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            update_field(hasher, label, &[1u8]);
+            update_field(hasher, label, s.as_bytes());
+        }
+        None => {
+            update_field(hasher, label, &[0u8]);
+        }
+    }
+}
+
+/// On-disk `manifest.json` written LAST in `<worker_state>/fc-snapshots/<key_hex>/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmSnapshotManifest {
+    pub schema: u16,
+    pub key_hex: String,
+    pub inputs: WarmSnapshotKeyInputs,
+    pub vmstate_sha256: String,
+    pub vmstate_size_bytes: u64,
+    pub mem_sha256: String,
+    pub mem_size_bytes: u64,
+    pub rootfs_erofs_path: String,
+    pub env_erofs_path: String,
+    pub created_at_unix_ms: u64,
+}
+
+/// Configuration for [`WarmSnapshotStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmSnapshotConfig {
+    /// Maximum snapshot entries kept before LRU eviction (unpinned entries only).
+    pub max_entries: usize,
+    /// Maximum total bytes (`vmstate.bin` + `mem.bin`) kept before LRU eviction.
+    pub max_total_bytes: u64,
+    /// When `true`, `FirecrackerStageDriver` automatically captures a warm
+    /// snapshot on a verified miss before restoring.
+    pub capture_on_miss: bool,
+}
+
+impl Default for WarmSnapshotConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES,
+            max_total_bytes: DEFAULT_WARM_SNAPSHOT_MAX_TOTAL_BYTES,
+            capture_on_miss: false,
+        }
+    }
+}
+
+/// Typed fail-closed refusal returned when an on-disk warm snapshot fails
+/// integrity, permissions, or key verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarmSnapshotRefusal {
+    SymlinkRefused {
+        path: PathBuf,
+    },
+    ManifestInvalid {
+        path: PathBuf,
+        reason: String,
+    },
+    KeyHashMismatch {
+        expected: String,
+        actual: String,
+    },
+    KeyInputsMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+    BackingPermissionsWritable {
+        path: PathBuf,
+        mode: u32,
+    },
+    SizeMismatch {
+        artifact: &'static str,
+        expected: u64,
+        actual: u64,
+    },
+    DigestMismatch {
+        artifact: &'static str,
+        expected: String,
+        actual: String,
+    },
+    MissingArtifact {
+        artifact: &'static str,
+        path: PathBuf,
+    },
+    Io(String),
+}
+
+impl fmt::Display for WarmSnapshotRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SymlinkRefused { path } => {
+                write!(f, "warm snapshot symlink refused at `{}`", path.display())
+            }
+            Self::ManifestInvalid { path, reason } => {
+                write!(
+                    f,
+                    "warm snapshot manifest `{}` invalid: {reason}",
+                    path.display()
+                )
+            }
+            Self::KeyHashMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "warm snapshot key hash mismatch: expected `{expected}`, manifest had `{actual}`"
+                )
+            }
+            Self::KeyInputsMismatch {
+                field,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "warm snapshot input `{field}` mismatch: expected {expected}, manifest had {actual}"
+                )
+            }
+            Self::BackingPermissionsWritable { path, mode } => {
+                write!(
+                    f,
+                    "warm snapshot backing file `{}` has writable mode {mode:#05o}; must be strictly read-only",
+                    path.display()
+                )
+            }
+            Self::SizeMismatch {
+                artifact,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "warm snapshot `{artifact}` size mismatch: expected {expected} B, got {actual} B"
+                )
+            }
+            Self::DigestMismatch {
+                artifact,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "warm snapshot `{artifact}` SHA-256 mismatch: expected `{expected}`, got `{actual}`"
+                )
+            }
+            Self::MissingArtifact { artifact, path } => {
+                write!(
+                    f,
+                    "warm snapshot missing `{artifact}` at `{}`",
+                    path.display()
+                )
+            }
+            Self::Io(msg) => write!(f, "warm snapshot I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for WarmSnapshotRefusal {}
+
+/// Snapshot of [`WarmSnapshotStore`] occupancy and eviction counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmSnapshotStoreStats {
+    pub entry_count: usize,
+    pub total_bytes: u64,
+    pub pinned_count: usize,
+    pub eviction_count: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StoreEntry {
+    key_hex: String,
+    total_bytes: u64,
+    last_used_seq: u64,
+    active_pins: usize,
+    pending_delete: bool,
+}
+
+#[derive(Debug)]
+struct StoreInner {
+    root_dir: PathBuf,
+    config: WarmSnapshotConfig,
+    next_lru_seq: u64,
+    eviction_count: u64,
+    entries: BTreeMap<String, StoreEntry>,
+}
+
+impl StoreInner {
+    fn entry_dir(&self, key_hex: &str) -> PathBuf {
+        self.root_dir.join(key_hex)
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter(|e| !e.pending_delete)
+            .map(|e| e.total_bytes)
+            .sum()
+    }
+
+    fn live_entry_count(&self) -> usize {
+        self.entries.values().filter(|e| !e.pending_delete).count()
+    }
+
+    fn bump_lru(&mut self) -> u64 {
+        self.next_lru_seq = self.next_lru_seq.saturating_add(1);
+        self.next_lru_seq
+    }
+
+    /// Evict oldest unpinned entries until both `max_entries` and
+    /// `max_total_bytes` hold, PLUS delete any `pending_delete` entries whose
+    /// pin count reached zero. NEVER touches any entry with `active_pins > 0`.
+    fn evict_lru_locked(&mut self) {
+        let ready_deleted: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.pending_delete && e.active_pins == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in ready_deleted {
+            let dir = self.entry_dir(&key);
+            let _ = fs::remove_dir_all(&dir);
+            self.entries.remove(&key);
+        }
+
+        loop {
+            let over_entries =
+                self.config.max_entries > 0 && self.live_entry_count() > self.config.max_entries;
+            let over_bytes =
+                self.config.max_total_bytes > 0 && self.total_bytes() > self.config.max_total_bytes;
+            if !over_entries && !over_bytes {
+                break;
+            }
+            let victim = self
+                .entries
+                .values()
+                .filter(|e| !e.pending_delete && e.active_pins == 0)
+                .min_by_key(|e| (e.last_used_seq, e.key_hex.clone()))
+                .map(|e| e.key_hex.clone());
+            let Some(victim_key) = victim else {
+                // Every remaining entry is actively pinned; eviction will retry on pin Drop.
+                break;
+            };
+            let dir = self.entry_dir(&victim_key);
+            let _ = fs::remove_dir_all(&dir);
+            self.entries.remove(&victim_key);
+            self.eviction_count = self.eviction_count.saturating_add(1);
+        }
+    }
+}
+
+/// RAII pin holding a verified warm snapshot immune from LRU eviction while a
+/// Firecracker clone is restoring or running against its `MAP_PRIVATE` `mem.bin`.
+#[derive(Debug)]
+pub struct PinnedWarmSnapshot {
+    key: WarmSnapshotKey,
+    manifest: WarmSnapshotManifest,
+    vmstate_path: PathBuf,
+    mem_path: PathBuf,
+    manifest_path: PathBuf,
+    store: Arc<Mutex<StoreInner>>,
+}
+
+impl PinnedWarmSnapshot {
+    #[must_use]
+    pub const fn key(&self) -> WarmSnapshotKey {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &WarmSnapshotManifest {
+        &self.manifest
+    }
+
+    #[must_use]
+    pub fn vmstate_path(&self) -> &Path {
+        &self.vmstate_path
+    }
+
+    #[must_use]
+    pub fn mem_path(&self) -> &Path {
+        &self.mem_path
+    }
+
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+
+    /// Build the [`VmSnapshotPlan::Restore`] payload for `kata-provider-firecracker`.
+    #[must_use]
+    pub fn to_restore_plan(&self) -> VmSnapshotPlan {
+        VmSnapshotPlan::Restore {
+            vmstate_path: self.vmstate_path.to_string_lossy().into_owned(),
+            vmstate_sha256: self.manifest.vmstate_sha256.clone(),
+            mem_path: self.mem_path.to_string_lossy().into_owned(),
+            mem_sha256: self.manifest.mem_sha256.clone(),
+            snapshot_key: self.key.as_hex(),
+        }
+    }
+}
+
+impl Drop for PinnedWarmSnapshot {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.store.lock() {
+            let key_hex = self.key.as_hex();
+            if let Some(entry) = inner.entries.get_mut(&key_hex) {
+                entry.active_pins = entry.active_pins.saturating_sub(1);
+            }
+            inner.evict_lru_locked();
+        }
+    }
+}
+
+/// Private staging directory for an in-flight warm snapshot capture.
+/// Automatically deleted on `Drop` unless committed via [`WarmSnapshotStore::commit_staged`].
+#[derive(Debug)]
+pub struct StagedSnapshotDir {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagedSnapshotDir {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagedSnapshotDir {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Atomic, fail-closed, bounded-LRU Firecracker warm snapshot store rooted at
+/// `<worker_state>/fc-snapshots/`.
+#[derive(Clone, Debug)]
+pub struct WarmSnapshotStore {
+    inner: Arc<Mutex<StoreInner>>,
+}
+
+impl WarmSnapshotStore {
+    /// Open (or create with `0700` permissions) a warm snapshot store at `root_dir`,
+    /// sweeping abandoned `.stage-*` directories and indexing any valid committed
+    /// snapshots already on disk.
+    pub fn open(root_dir: PathBuf, config: WarmSnapshotConfig) -> KataResult<Self> {
+        fs::create_dir_all(&root_dir).map_err(|e| {
+            KataError::Internal(format!(
+                "create warm snapshot root `{}`: {e}",
+                root_dir.display()
+            ))
+        })?;
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            KataError::Internal(format!(
+                "chmod 0700 warm snapshot root `{}`: {e}",
+                root_dir.display()
+            ))
+        })?;
+
+        let mut inner = StoreInner {
+            root_dir: root_dir.clone(),
+            config,
+            next_lru_seq: 0,
+            eviction_count: 0,
+            entries: BTreeMap::new(),
+        };
+
+        // Sweep abandoned staging directories and index committed entries.
+        let mut discovered: Vec<(u64, String, u64)> = Vec::new();
+        for dir_entry in fs::read_dir(&root_dir).map_err(|e| {
+            KataError::Internal(format!(
+                "read warm snapshot root `{}`: {e}",
+                root_dir.display()
+            ))
+        })? {
+            let Ok(dir_entry) = dir_entry else { continue };
+            let name = dir_entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let path = dir_entry.path();
+            if name_str.starts_with(".stage-") {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            if name_str.len() != 64 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let manifest_path = path.join("manifest.json");
+            let Ok(bytes) = fs::read(&manifest_path) else {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<WarmSnapshotManifest>(&bytes) else {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            };
+            if manifest.schema != WARM_SNAPSHOT_MANIFEST_SCHEMA || manifest.key_hex != name_str {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            let total_bytes = manifest
+                .vmstate_size_bytes
+                .saturating_add(manifest.mem_size_bytes);
+            discovered.push((
+                manifest.created_at_unix_ms,
+                name_str.to_owned(),
+                total_bytes,
+            ));
+        }
+
+        discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, key_hex, total_bytes) in discovered {
+            let seq = inner.bump_lru();
+            inner.entries.insert(
+                key_hex.clone(),
+                StoreEntry {
+                    key_hex,
+                    total_bytes,
+                    last_used_seq: seq,
+                    active_pins: 0,
+                    pending_delete: false,
+                },
+            );
+        }
+        inner.evict_lru_locked();
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+        })
+    }
+
+    /// Root directory hosting `<key_hex>/` warm snapshot entries.
+    #[must_use]
+    pub fn root_dir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.root_dir.clone())
+            .unwrap_or_default()
+    }
+
+    /// Active store configuration.
+    #[must_use]
+    pub fn config(&self) -> WarmSnapshotConfig {
+        self.inner
+            .lock()
+            .map(|g| g.config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Allocate a private `0700` staging directory under `<root>/.stage-*` for
+    /// an in-flight snapshot capture.
+    pub fn prepare_staging_dir(&self, key: &WarmSnapshotKey) -> KataResult<StagedSnapshotDir> {
+        let root_dir = self.root_dir();
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key_hex = key.as_hex();
+        let stage_path = root_dir.join(format!(
+            ".stage-{}-{}-{}",
+            &key_hex[..16],
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir(&stage_path).map_err(|e| {
+            KataError::Internal(format!(
+                "create warm snapshot staging dir `{}`: {e}",
+                stage_path.display()
+            ))
+        })?;
+        fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_path);
+            KataError::Internal(format!(
+                "chmod 0700 staging dir `{}`: {e}",
+                stage_path.display()
+            ))
+        })?;
+        Ok(StagedSnapshotDir {
+            path: stage_path,
+            committed: false,
+        })
+    }
+
+    /// Seal `vmstate.bin` and `mem.bin` read-only (`0444`), write and fsync
+    /// `manifest.json` (`0600`) LAST, atomically publish into `<root>/<key_hex>/`
+    /// (`0700`), pin the entry, enforce bounded LRU eviction over unpinned
+    /// entries, and return a [`PinnedWarmSnapshot`].
+    pub fn commit_staged(
+        &self,
+        mut staged: StagedSnapshotDir,
+        inputs: WarmSnapshotKeyInputs,
+        rootfs_erofs_path: &Path,
+        env_erofs_path: &Path,
+    ) -> KataResult<PinnedWarmSnapshot> {
+        let key = WarmSnapshotKey::derive(&inputs);
+        let key_hex = key.as_hex();
+        let stage_dir = staged.path.clone();
+
+        let staged_vmstate = stage_dir.join("vmstate.bin");
+        let staged_mem = stage_dir.join("mem.bin");
+        let (vmstate_sha256, vmstate_size_bytes) =
+            seal_staged_artifact("vmstate.bin", &staged_vmstate)?;
+        let (mem_sha256, mem_size_bytes) = seal_staged_artifact("mem.bin", &staged_mem)?;
+
+        // Remove optional provider sidecar metadata so committed dirs hold only
+        // vmstate.bin, mem.bin, and manifest.json.
+        let _ = fs::remove_file(stage_dir.join("capture-meta.json"));
+
+        let created_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        let manifest = WarmSnapshotManifest {
+            schema: WARM_SNAPSHOT_MANIFEST_SCHEMA,
+            key_hex: key_hex.clone(),
+            inputs,
+            vmstate_sha256,
+            vmstate_size_bytes,
+            mem_sha256,
+            mem_size_bytes,
+            rootfs_erofs_path: rootfs_erofs_path.to_string_lossy().into_owned(),
+            env_erofs_path: env_erofs_path.to_string_lossy().into_owned(),
+            created_at_unix_ms,
+        };
+
+        // Write `manifest.json` LAST with `0600` permissions and fsync before atomic publish.
+        write_manifest_atomic(&stage_dir, &manifest)?;
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            KataError::Internal(format!(
+                "chmod 0700 staged snapshot dir `{}`: {e}",
+                stage_dir.display()
+            ))
+        })?;
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| KataError::Internal("warm snapshot store lock poisoned".to_owned()))?;
+        let final_dir = inner.entry_dir(&key_hex);
+        let total_bytes = vmstate_size_bytes.saturating_add(mem_size_bytes);
+
+        if final_dir.exists() {
+            // If an existing unpinned directory sits at `final_dir` (e.g. a
+            // concurrent capture for the exact same key), replace cleanly only
+            // when unpinned; if actively pinned, keep the live committed dir.
+            let is_pinned = inner
+                .entries
+                .get(&key_hex)
+                .is_some_and(|e| e.active_pins > 0);
+            if is_pinned {
+                drop(staged);
+                let seq = inner.bump_lru();
+                let entry = inner.entries.entry(key_hex.clone()).or_insert(StoreEntry {
+                    key_hex: key_hex.clone(),
+                    total_bytes,
+                    last_used_seq: seq,
+                    active_pins: 0,
+                    pending_delete: false,
+                });
+                entry.last_used_seq = seq;
+                entry.active_pins = entry.active_pins.saturating_add(1);
+                let live_manifest_bytes =
+                    fs::read(final_dir.join("manifest.json")).map_err(|e| {
+                        KataError::Internal(format!("read existing pinned manifest.json: {e}"))
+                    })?;
+                let live_manifest: WarmSnapshotManifest =
+                    serde_json::from_slice(&live_manifest_bytes).map_err(|e| {
+                        KataError::Internal(format!("parse existing pinned manifest.json: {e}"))
+                    })?;
+                return Ok(PinnedWarmSnapshot {
+                    key,
+                    manifest: live_manifest,
+                    vmstate_path: final_dir.join("vmstate.bin"),
+                    mem_path: final_dir.join("mem.bin"),
+                    manifest_path: final_dir.join("manifest.json"),
+                    store: Arc::clone(&self.inner),
+                });
+            }
+            let _ = fs::remove_dir_all(&final_dir);
+        }
+
+        fs::rename(&stage_dir, &final_dir).map_err(|e| {
+            KataError::Internal(format!(
+                "atomic publish warm snapshot `{}` -> `{}`: {e}",
+                stage_dir.display(),
+                final_dir.display()
+            ))
+        })?;
+        staged.committed = true;
+
+        let seq = inner.bump_lru();
+        inner.entries.insert(
+            key_hex.clone(),
+            StoreEntry {
+                key_hex,
+                total_bytes,
+                last_used_seq: seq,
+                active_pins: 1,
+                pending_delete: false,
+            },
+        );
+        inner.evict_lru_locked();
+
+        Ok(PinnedWarmSnapshot {
+            key,
+            manifest,
+            vmstate_path: final_dir.join("vmstate.bin"),
+            mem_path: final_dir.join("mem.bin"),
+            manifest_path: final_dir.join("manifest.json"),
+            store: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Look up and fail-closed verify the warm snapshot for `inputs`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(pinned))`: verified intact, pinned against LRU eviction.
+    /// - `Ok(None)`: no snapshot stored for this [`WarmSnapshotKey`].
+    /// - `Err(refusal)`: snapshot failed digest, permission, symlink, or input
+    ///   verification (quarantined if unpinned so caller falls back to cold boot).
+    pub fn acquire_verified(
+        &self,
+        inputs: &WarmSnapshotKeyInputs,
+    ) -> Result<Option<PinnedWarmSnapshot>, WarmSnapshotRefusal> {
+        let expected_key = WarmSnapshotKey::derive(inputs);
+        let key_hex = expected_key.as_hex();
+
+        let entry_dir = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| WarmSnapshotRefusal::Io("warm snapshot store lock poisoned".into()))?;
+            let dir = inner.entry_dir(&key_hex);
+            if fs::symlink_metadata(&dir).is_err() {
+                inner.entries.remove(&key_hex);
+                return Ok(None);
+            }
+            let seq = inner.bump_lru();
+            let entry = inner.entries.entry(key_hex.clone()).or_insert(StoreEntry {
+                key_hex: key_hex.clone(),
+                total_bytes: 0,
+                last_used_seq: seq,
+                active_pins: 0,
+                pending_delete: false,
+            });
+            if entry.pending_delete {
+                return Ok(None);
+            }
+            entry.active_pins = entry.active_pins.saturating_add(1);
+            entry.last_used_seq = seq;
+            dir
+        };
+
+        // Run full verification outside the mutex so concurrent clones do not
+        // serialize behind each other's disk SHA-256 verification.
+        match verify_entry_on_disk(&entry_dir, expected_key, inputs) {
+            Ok((manifest, vmstate_path, mem_path, manifest_path)) => {
+                if let Ok(mut inner) = self.inner.lock()
+                    && let Some(entry) = inner.entries.get_mut(&key_hex)
+                {
+                    entry.total_bytes = manifest
+                        .vmstate_size_bytes
+                        .saturating_add(manifest.mem_size_bytes);
+                }
+                Ok(Some(PinnedWarmSnapshot {
+                    key: expected_key,
+                    manifest,
+                    vmstate_path,
+                    mem_path,
+                    manifest_path,
+                    store: Arc::clone(&self.inner),
+                }))
+            }
+            Err(refusal) => {
+                if let Ok(mut inner) = self.inner.lock() {
+                    if let Some(entry) = inner.entries.get_mut(&key_hex) {
+                        entry.active_pins = entry.active_pins.saturating_sub(1);
+                        entry.pending_delete = true;
+                    }
+                    inner.evict_lru_locked();
+                }
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Explicitly invalidate a snapshot key (deleting immediately when unpinned,
+    /// or scheduling deletion once the last active clone drops its pin).
+    pub fn invalidate(&self, key: &WarmSnapshotKey) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let key_hex = key.as_hex();
+        let Some(entry) = inner.entries.get_mut(&key_hex) else {
+            return false;
+        };
+        entry.pending_delete = true;
+        inner.evict_lru_locked();
+        true
+    }
+
+    /// Return whether `key` is currently present and live in the store index.
+    #[must_use]
+    pub fn contains_key(&self, key: &WarmSnapshotKey) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner
+            .entries
+            .get(&key.as_hex())
+            .is_some_and(|e| !e.pending_delete)
+    }
+
+    /// Current store occupancy, active pins, and eviction count.
+    #[must_use]
+    pub fn stats(&self) -> WarmSnapshotStoreStats {
+        let Ok(inner) = self.inner.lock() else {
+            return WarmSnapshotStoreStats {
+                entry_count: 0,
+                total_bytes: 0,
+                pinned_count: 0,
+                eviction_count: 0,
+            };
+        };
+        WarmSnapshotStoreStats {
+            entry_count: inner.live_entry_count(),
+            total_bytes: inner.total_bytes(),
+            pinned_count: inner.entries.values().map(|e| e.active_pins).sum(),
+            eviction_count: inner.eviction_count,
+        }
+    }
+}
+
+/// Sidecar metadata written by `kata-provider-firecracker` during capture.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderCaptureSidecarMeta {
+    rootfs_erofs_path: String,
+    rootfs_erofs_sha256: String,
+    env_erofs_path: String,
+    env_erofs_sha256: String,
+    #[serde(default)]
+    sh_path: Option<String>,
+    #[serde(default)]
+    busybox_path: Option<String>,
+    #[serde(default)]
+    env_path: Option<String>,
+    #[serde(default)]
+    ssl_cert_file: Option<String>,
+}
+
+/// Capture a clean pre-assignment Firecracker warm snapshot through
+/// `kata-provider-firecracker` and commit it atomically into `store`.
+///
+/// The guest boots into `kata-vm-init`, mounts read-only `/nix/store`, installs
+/// `/bin` & `/usr/bin` shims, brings `lo` UP, binds the post-restore vsock
+/// listener, pauses with ZERO `/work` or stage state, dumps `vmstate.bin` +
+/// `mem.bin`, and seals the snapshot into `store` under the exact measured
+/// [`WarmSnapshotKey`].
+pub fn capture_warm_snapshot_for_plan(
+    store: &WarmSnapshotStore,
+    provider_bin: &Path,
+    basis: &FirecrackerMeasuredBasis,
+    executor_term: &ExecutorTerm,
+    mut plan: FirecrackerVmPlan,
+    capture_spool_dir: &Path,
+) -> KataResult<(PinnedWarmSnapshot, FirecrackerStageOutcome)> {
+    fs::create_dir_all(capture_spool_dir).map_err(|e| {
+        KataError::Internal(format!(
+            "create capture spool dir `{}`: {e}",
+            capture_spool_dir.display()
+        ))
+    })?;
+
+    // Placeholder staging key before measured rootfs/env SHA-256 is finalized;
+    // `commit_staged` publishes under the exact derived `WarmSnapshotKey`.
+    let placeholder_key = WarmSnapshotKey(*blake3::hash(plan.vm_id.as_bytes()).as_bytes());
+    let staged = store.prepare_staging_dir(&placeholder_key)?;
+    plan.snapshot = Some(VmSnapshotPlan::Capture {
+        output_dir: staged.path().to_string_lossy().into_owned(),
+    });
+
+    let assignment_id = format!("fc-snap-cap-{}", plan.vm_id);
+    let mut handle = FirecrackerProviderHandle::spawn(provider_bin, basis.clone())?;
+    let vmm_pid = handle.assign_and_wait_accepted(
+        &assignment_id,
+        plan.clone(),
+        VmCaptureSpec {
+            spool_dir: capture_spool_dir.to_string_lossy().into_owned(),
+            limit_bytes: 65536,
+        },
+        None,
+    )?;
+    let outcome = handle.wait_completed(&assignment_id, vmm_pid)?;
+    if outcome.exit_code != Some(0) {
+        return Err(KataError::Internal(format!(
+            "warm snapshot capture exited with {:?} (signal {:?})",
+            outcome.exit_code, outcome.signal
+        )));
+    }
+
+    let meta_path = staged.path().join("capture-meta.json");
+    let meta_bytes = fs::read(&meta_path).map_err(|e| {
+        KataError::Internal(format!(
+            "read provider capture-meta `{}`: {e}",
+            meta_path.display()
+        ))
+    })?;
+    let meta: ProviderCaptureSidecarMeta = serde_json::from_slice(&meta_bytes).map_err(|e| {
+        KataError::Internal(format!(
+            "parse provider capture-meta `{}`: {e}",
+            meta_path.display()
+        ))
+    })?;
+
+    let rootfs_path = PathBuf::from(&meta.rootfs_erofs_path);
+    let env_path = PathBuf::from(&meta.env_erofs_path);
+    // Re-verify the measured backing EROFS digests independently on the worker side.
+    let verified_rootfs_sha = sha256_file(&rootfs_path).map_err(|e| {
+        KataError::Internal(format!(
+            "hash captured rootfs `{}`: {e}",
+            rootfs_path.display()
+        ))
+    })?;
+    if verified_rootfs_sha != meta.rootfs_erofs_sha256 {
+        return Err(KataError::Validation(format!(
+            "captured rootfs sha256 mismatch: worker={verified_rootfs_sha} provider={}",
+            meta.rootfs_erofs_sha256
+        )));
+    }
+    let verified_env_sha = sha256_file(&env_path).map_err(|e| {
+        KataError::Internal(format!(
+            "hash captured env.erofs `{}`: {e}",
+            env_path.display()
+        ))
+    })?;
+    if verified_env_sha != meta.env_erofs_sha256 {
+        return Err(KataError::Validation(format!(
+            "captured env.erofs sha256 mismatch: worker={verified_env_sha} provider={}",
+            meta.env_erofs_sha256
+        )));
+    }
+
+    let inputs = WarmSnapshotKeyInputs::from_basis_and_env(
+        executor_term,
+        basis,
+        plan.environment_id,
+        verified_env_sha,
+        verified_rootfs_sha,
+        plan.vcpu_count,
+        plan.mem_size_mib,
+        meta.sh_path,
+        meta.busybox_path,
+        meta.env_path,
+        meta.ssl_cert_file,
+    );
+    let pinned = store.commit_staged(staged, inputs, &rootfs_path, &env_path)?;
+    Ok((pinned, outcome))
+}
+
+/// Deterministic runtime `/dev/vda` EROFS cache path matching
+/// `kata-provider-firecracker::ensure_runtime_rootfs_erofs`.
+#[must_use]
+pub fn runtime_rootfs_erofs_cache_path(
+    cache_dir: &Path,
+    guest_init_sha256: &str,
+    toolhost_sha256: Option<&str>,
+) -> PathBuf {
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"erofs-runtime-rootfs-v3\0");
+    key_hasher.update(guest_init_sha256.as_bytes());
+    key_hasher.update(b"\0");
+    if let Some(th_sha) = toolhost_sha256 {
+        key_hasher.update(th_sha.as_bytes());
+    }
+    key_hasher.update(b"\0");
+    let cache_key = hex::encode(key_hasher.finalize());
+    cache_dir.join(format!("runtime-{}.erofs", &cache_key[..32]))
+}
+
+/// Deterministic locally-packed `/dev/vdb` EROFS cache path matching
+/// `kata-provider-firecracker::ensure_env_store_erofs`.
+#[must_use]
+pub fn local_env_erofs_cache_path(
+    cache_dir: &Path,
+    environment_id: &str,
+    closure_store_paths: &[String],
+) -> PathBuf {
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"erofs-nixstore-v3\0");
+    key_hasher.update(environment_id.as_bytes());
+    key_hasher.update(b"\0");
+    for sp in closure_store_paths {
+        key_hasher.update(sp.as_bytes());
+        key_hasher.update(b"\0");
+    }
+    let cache_key = hex::encode(key_hasher.finalize());
+    cache_dir.join(format!("env-{}.erofs", &cache_key[..32]))
+}
+
+fn seal_staged_artifact(label: &'static str, path: &Path) -> KataResult<(String, u64)> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        KataError::Validation(format!(
+            "warm snapshot capture missing `{label}` at `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(KataError::Validation(format!(
+            "warm snapshot `{label}` at `{}` must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(KataError::Validation(format!(
+            "warm snapshot `{label}` at `{}` is empty",
+            path.display()
+        )));
+    }
+    let digest = sha256_file(path)
+        .map_err(|e| KataError::Internal(format!("hash `{}`: {e}", path.display())))?;
+    // Strictly read-only (zero write bits) so concurrent Firecracker clones
+    // map `mem.bin` `O_RDONLY` + `MAP_PRIVATE` CoW safely.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+        .map_err(|e| KataError::Internal(format!("chmod 0444 `{}`: {e}", path.display())))?;
+    Ok((digest, meta.len()))
+}
+
+fn write_manifest_atomic(dir: &Path, manifest: &WarmSnapshotManifest) -> KataResult<()> {
+    let json = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| KataError::Internal(format!("serialize warm snapshot manifest: {e}")))?;
+    let tmp = dir.join(".manifest.json.tmp");
+    let final_path = dir.join("manifest.json");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| KataError::Internal(format!("create `{}`: {e}", tmp.display())))?;
+        f.write_all(&json)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| KataError::Internal(format!("write/fsync `{}`: {e}", tmp.display())))?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| KataError::Internal(format!("chmod 0600 `{}`: {e}", tmp.display())))?;
+    fs::rename(&tmp, &final_path).map_err(|e| {
+        KataError::Internal(format!(
+            "rename `{}` -> `{}`: {e}",
+            tmp.display(),
+            final_path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn verify_entry_on_disk(
+    entry_dir: &Path,
+    expected_key: WarmSnapshotKey,
+    expected_inputs: &WarmSnapshotKeyInputs,
+) -> Result<(WarmSnapshotManifest, PathBuf, PathBuf, PathBuf), WarmSnapshotRefusal> {
+    let dir_meta = fs::symlink_metadata(entry_dir)
+        .map_err(|e| WarmSnapshotRefusal::Io(format!("lstat `{}`: {e}", entry_dir.display())))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(WarmSnapshotRefusal::SymlinkRefused {
+            path: entry_dir.to_path_buf(),
+        });
+    }
+
+    let manifest_path = entry_dir.join("manifest.json");
+    let manifest_meta =
+        fs::symlink_metadata(&manifest_path).map_err(|_| WarmSnapshotRefusal::MissingArtifact {
+            artifact: "manifest.json",
+            path: manifest_path.clone(),
+        })?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+        return Err(WarmSnapshotRefusal::SymlinkRefused {
+            path: manifest_path,
+        });
+    }
+    let manifest_bytes =
+        fs::read(&manifest_path).map_err(|e| WarmSnapshotRefusal::ManifestInvalid {
+            path: manifest_path.clone(),
+            reason: format!("read error: {e}"),
+        })?;
+    let manifest: WarmSnapshotManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        WarmSnapshotRefusal::ManifestInvalid {
+            path: manifest_path.clone(),
+            reason: format!("parse JSON: {e}"),
+        }
+    })?;
+
+    if manifest.schema != WARM_SNAPSHOT_MANIFEST_SCHEMA {
+        return Err(WarmSnapshotRefusal::ManifestInvalid {
+            path: manifest_path,
+            reason: format!(
+                "unsupported schema {} (expected {WARM_SNAPSHOT_MANIFEST_SCHEMA})",
+                manifest.schema
+            ),
+        });
+    }
+
+    let expected_hex = expected_key.as_hex();
+    if manifest.key_hex != expected_hex {
+        return Err(WarmSnapshotRefusal::KeyHashMismatch {
+            expected: expected_hex,
+            actual: manifest.key_hex,
+        });
+    }
+
+    let recomputed = WarmSnapshotKey::derive(&manifest.inputs);
+    if recomputed != expected_key {
+        return Err(WarmSnapshotRefusal::KeyHashMismatch {
+            expected: expected_hex,
+            actual: recomputed.as_hex(),
+        });
+    }
+
+    if let Some((field, expected, actual)) = expected_inputs.first_mismatch(&manifest.inputs) {
+        return Err(WarmSnapshotRefusal::KeyInputsMismatch {
+            field,
+            expected,
+            actual,
+        });
+    }
+
+    let vmstate_path = entry_dir.join("vmstate.bin");
+    let mem_path = entry_dir.join("mem.bin");
+    verify_backing_file(
+        "vmstate.bin",
+        &vmstate_path,
+        manifest.vmstate_size_bytes,
+        &manifest.vmstate_sha256,
+    )?;
+    verify_backing_file(
+        "mem.bin",
+        &mem_path,
+        manifest.mem_size_bytes,
+        &manifest.mem_sha256,
+    )?;
+
+    // Ensure backing read-only EROFS drives recorded inside `vmstate.bin` still exist.
+    for (label, raw) in [
+        ("rootfs.erofs", &manifest.rootfs_erofs_path),
+        ("env.erofs", &manifest.env_erofs_path),
+    ] {
+        let p = Path::new(raw);
+        if !p.is_file() {
+            return Err(WarmSnapshotRefusal::MissingArtifact {
+                artifact: label,
+                path: p.to_path_buf(),
+            });
+        }
+    }
+
+    Ok((manifest, vmstate_path, mem_path, manifest_path))
+}
+
+fn verify_backing_file(
+    artifact: &'static str,
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), WarmSnapshotRefusal> {
+    let meta = fs::symlink_metadata(path).map_err(|_| WarmSnapshotRefusal::MissingArtifact {
+        artifact,
+        path: path.to_path_buf(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(WarmSnapshotRefusal::SymlinkRefused {
+            path: path.to_path_buf(),
+        });
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o222) != 0 {
+        return Err(WarmSnapshotRefusal::BackingPermissionsWritable {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    if meta.len() != expected_size {
+        return Err(WarmSnapshotRefusal::SizeMismatch {
+            artifact,
+            expected: expected_size,
+            actual: meta.len(),
+        });
+    }
+    let actual_sha = sha256_file(path)
+        .map_err(|e| WarmSnapshotRefusal::Io(format!("hash `{}`: {e}", path.display())))?;
+    if actual_sha != expected_sha256 {
+        return Err(WarmSnapshotRefusal::DigestMismatch {
+            artifact,
+            expected: expected_sha256.to_owned(),
+            actual: actual_sha,
+        });
+    }
+    Ok(())
+}
+
+/// Streaming SHA-256 hex digest of a local file (64 KiB buffer).
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}

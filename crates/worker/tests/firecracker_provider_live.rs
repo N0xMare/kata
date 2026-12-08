@@ -146,6 +146,7 @@ fn firecracker_shell_stage_runs_and_syncs_work_delta_over_vsock_live() {
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
         measured_basis: basis.clone(),
+        snapshot: None,
         mode: VmStageMode::Shell {
             argv: vec![
                 "/bin/sh".into(),
@@ -249,6 +250,7 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: Vec::new(),
             measured_basis: basis.clone(),
+            snapshot: None,
             mode: VmStageMode::Shell {
                 argv: vec![
                     "/bin/sh".into(),
@@ -365,6 +367,7 @@ fn firecracker_offline_zero_nic_and_egress_l7_allowlist_live() {
             boot_args: pin.kernel().boot_args().to_owned(),
             egress_allow: vec![allowed_addr.to_string()],
             measured_basis: basis.clone(),
+            snapshot: None,
             mode: VmStageMode::Shell {
                 argv: vec!["/bin/sh".into(), "-c".into(), script],
                 env: Vec::new(),
@@ -457,6 +460,7 @@ fn firecracker_abrupt_provider_sigkill_reaps_vmm_via_cgroup_kill_live() {
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
         measured_basis: basis.clone(),
+        snapshot: None,
         mode: VmStageMode::Shell {
             argv: vec!["/bin/sh".into(), "-c".into(), "sleep 300".into()],
             env: Vec::new(),
@@ -574,6 +578,7 @@ fn firecracker_agent_toolhost_session_runs_over_vsock_live() {
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
         measured_basis: basis.clone(),
+        snapshot: None,
         mode: VmStageMode::AgentToolhost {
             env: Vec::new(),
             cwd: "/work".into(),
@@ -832,6 +837,7 @@ print('PY_OK', out['python'], out['kernel'])
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
         measured_basis: basis.clone(),
+        snapshot: None,
         mode: VmStageMode::Shell {
             argv: vec![
                 "/bin/sh".into(),
@@ -918,6 +924,7 @@ fn firecracker_tampered_env_erofs_is_refused_fail_closed_live() {
         boot_args: pin.kernel().boot_args().to_owned(),
         egress_allow: Vec::new(),
         measured_basis: basis.clone(),
+        snapshot: None,
         mode: VmStageMode::Shell {
             argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
             env: Vec::new(),

@@ -217,17 +217,83 @@ Therefore `certify_firecracker`:
 ### 6. Protocol & certificate versioning
 
 - The microVM wire contract lives in a dedicated leaf crate,
-  `crates/firecracker-protocol` (`FIRECRACKER_PROTOCOL_VERSION = 1`,
+  `crates/firecracker-protocol` (`FIRECRACKER_PROTOCOL_VERSION = 2`,
   `FIRECRACKER_CERTIFICATE_VERSION = 1`), keeping `crates/provider-protocol`
   (rootless OCI `youki`) and `TOOLHOST_SOURCE_DIGEST` independently versioned
   with zero cross-coupling.
 - `crates/firecracker-protocol` defines both the host↔provider frames
   (`VmSupervisorFrame` / `VmProviderFrame` / `FirecrackerMeasuredBasis` /
-  `FirecrackerVmPlan`) and the host↔guest `virtio-vsock` frames
-  (`HostVsockFrame` / `GuestVsockFrame` for `/work` upload, stage/toolhost
-  execution, capture streaming, and post-run `/work` delta collection).
+  `FirecrackerVmPlan` / optional `VmSnapshotPlan`) and the host↔guest
+  `virtio-vsock` frames (`HostVsockFrame` / `GuestVsockFrame` for `/work`
+  upload, warm-snapshot preparation, stage/toolhost execution, capture
+  streaming, and post-run `/work` delta collection).
 - Every decode enforces `#[serde(deny_unknown_fields)]` and exhaustive
   destructuring.
+
+### 7. Digest-pinned warm snapshots per `env.erofs` (sub-15 ms KVM clone restore)
+
+To eliminate repeated ~700–1000 ms cold Linux kernel boots across stages
+sharing a pinned `env.erofs`, `kata-worker` (`crates/worker/src/firecracker_snapshot.rs`)
+and `kata-provider-firecracker` (`bin/kata-provider-firecracker/src/snapshot.rs`)
+support optional digest-pinned warm snapshots (direct unprivileged Firecracker
+mode; `jailer` mode stays on cold boot fail-closed):
+
+- **Strict `WarmSnapshotKey` derivation:** A domain-separated BLAKE3 digest
+  (`"kata.firecracker.warm-snapshot-key.v1\0"`) with length-prefixed labeled
+  fields over ALL execution-relevant inputs:
+  - Firecracker `ExecutorTerm` digest
+  - `EnvironmentId` and pinned `/dev/vdb` `env.erofs` SHA-256
+  - Pinned `vmlinux` SHA-256 and canonical `boot_args` SHA-256
+  - Pinned `/dev/vda` runtime `rootfs.erofs` SHA-256 and `kata-vm-init` SHA-256
+  - Pinned `firecracker` binary SHA-256
+  - Guest `vcpu_count`, `mem_size_mib`, host `ARCH`, `cpu_template`, `kvm_api_version`
+  - Guest shim paths (`sh_path`, `busybox_path`, `env_path`, `ssl_cert_file`)
+  Moving ANY axis by 1 bit misses the store and never aliases a stale snapshot.
+- **Atomic on-disk store & pinned LRU (`<worker_state>/fc-snapshots/<key_hex>/`):**
+  - Root and entry directories are owner-only (`0700`); captures stage into
+    `.stage-*` (`0700`, swept on restart).
+  - `vmstate.bin` and `mem.bin` are sealed strictly read-only (`0444`, zero
+    write bits), then `manifest.json` (`0600`, `#[serde(deny_unknown_fields)]`,
+    carrying SHA-256 + byte lengths of both files and full `WarmSnapshotKeyInputs`)
+    is written and fsynced **LAST** before atomic directory rename.
+  - Every active clone holds a `PinnedWarmSnapshot` RAII pin; bounded LRU
+    eviction (`max_entries`, `max_total_bytes`) skips all actively pinned
+    entries and triggers deferred eviction when the last pin drops.
+- **Clean pre-assignment capture phase (`VmSnapshotPlan::Capture`):**
+  - Launches Firecracker with `--api-sock` + `--config-file` (built-in seccomp
+    v2 enabled; `"entropy": {}` `virtio-rng` attached; zero `virtio-net` NIC).
+  - Sends `HostVsockFrame::PrepareSnapshot`: guest PID 1 (`kata-vm-init`)
+    mounts read-only `/nix/store` (`/dev/vdb`), installs `/bin` and `/usr/bin`
+    shims, brings `lo` UP, binds `VsockListener` on `VSOCK_PORT_CONTROL` (`5000`),
+    emits `GuestVsockFrame::SnapshotReady`, closes the capture stream, and blocks
+    in kernel `accept()` with **ZERO `/work`, `/tmp`, or stage state**.
+  - Provider calls `PATCH /vm {"state": "Paused"}` and `PUT /snapshot/create`
+    (`snapshot_type: "Full"`) over Firecracker's local HTTP/1.1 API socket, then
+    terminates the capture VMM.
+- **Per-clone isolated restore phase (`VmSnapshotPlan::Restore`):**
+  - **Fail-closed pre-flight:** Both `WarmSnapshotStore::acquire_verified` and
+    `kata-provider-firecracker` verify non-symlink regular files, strictly
+    read-only permissions (`(mode & 0o222) == 0`), exact sizes, exact SHA-256
+    of `vmstate.bin` and `mem.bin`, and exact `WarmSnapshotKeyInputs` match.
+    Any mismatch refuses fail-closed, quarantines unpinned corrupt entries, and
+    falls back cleanly to a cold boot.
+  - **Private CoW RAM & fresh per-attempt vsock:** Provider launches Firecracker
+    with `--api-sock <attempt_api_sock>` (built-in seccomp v2 active) and sends
+    `PUT /snapshot/load` using `mem_backend: { backend_type: "File", backend_path }`
+    (Firecracker opens `mem.bin` `O_RDONLY` and maps `MAP_PRIVATE` CoW so
+    concurrent clones NEVER observe each other's RAM or `/tmp` mutations and
+    never modify `mem.bin` on disk), `vsock_override: { uds_path }` (giving each
+    clone its own private control/toolhost/egress Unix socket paths), and
+    `resume_vm: true`.
+  - **Cryptographic per-clone entropy isolation:** Provider dials host→guest
+    `CONNECT 5000\n` on the clone's private vsock UDS, generates a fresh 32-byte
+    host CSPRNG seed from `/dev/urandom`, and sends `HostVsockFrame::Configure`
+    with `entropy_seed_hex`. Guest PID 1 drains 512 bytes from `/dev/hwrng`
+    (flushing Linux's 64-byte pre-snapshot `virtio-rng` buffer cache), writes
+    host seed + fresh `hwrng` bytes into `/dev/urandom`, invokes
+    `ioctl(/dev/urandom, RNDRESEEDCRNG)` (`0x5207`) to force an immediate
+    kernel ChaCha20 CRNG reseed (refusing fail-closed if reseeding fails), and
+    mounts a fresh per-attempt `/work` `tmpfs`.
 
 ## Acceptance criteria
 
@@ -235,12 +301,15 @@ Therefore `certify_firecracker`:
   `ProtocolVersion(11)` / `CertificateVersion(5)` framing & certificate
   mismatch refusals, executor-term separation (`youki` vs `firecracker`),
   zero-fallback routing when `isolation = "microvm"` has no Firecracker node,
-  and Firecracker `jailer` hardening (fail-closed refusal of `uid=0`/`gid=0`,
-  relative/`..` paths, `vm_id` outside `[A-Za-z0-9-]`, `SUN_LEN` overflow, and
-  `--mode user` without root or the full required capability set; deterministic
-  `jailer` argv and chroot-relative path translation; safe read-only hard-link
-  staging with isolated `0444` copy fallback; host API socket probe with
-  child-exit fast-fail; and deterministic per-VM chroot cleanup on teardown).
+  warm-snapshot key sensitivity on every input axis, atomic commit permissions
+  (`0700`/`0600`/`0444`), tamper/symlink/writable-backing/key-mismatch refusals,
+  pinned LRU eviction, and Firecracker `jailer` hardening (fail-closed refusal
+  of `uid=0`/`gid=0`, relative/`..` paths, `vm_id` outside `[A-Za-z0-9-]`,
+  `SUN_LEN` overflow, and `--mode user` without root or the full required
+  capability set; deterministic `jailer` argv and chroot-relative path
+  translation; safe read-only hard-link staging with isolated `0444` copy
+  fallback; host API socket probe with child-exit fast-fail; and deterministic
+  per-VM chroot cleanup on teardown).
 - Live `/dev/kvm` tests prove:
   1. Shell stage execution + `/work` create/modify/delete round-trip over
      `vsock` into CAS `TreeDelta`.
@@ -250,5 +319,11 @@ Therefore `certify_firecracker`:
      raw sockets refused).
   4. Abrupt `SIGKILL` of `kata-provider-firecracker` → `cgroup.kill` empties
      the VMM and vCPU threads cleanly.
+  5. Warm snapshot capture & concurrent clone restore (`firecracker_snapshot_live`):
+     sub-15 ms KVM restore (`PUT /snapshot/load` + configured guest vsock,
+     >50x faster than cold boot), zero cross-clone RAM/`/tmp`/`/work`/`/out`
+     leakage, byte-unchanged read-only `mem.bin`, distinct per-clone
+     `/dev/urandom` & `/dev/hwrng` entropy, and fail-closed refusal on mutated
+     `ExecutorTerm` or 1-byte `vmstate.bin` tampering.
 - Protected properties and live cells are recorded in
   `docs/architecture/protected-properties.{md,toml}` and verified in L1 gates.

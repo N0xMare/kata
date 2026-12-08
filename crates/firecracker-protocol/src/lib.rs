@@ -300,6 +300,41 @@ impl ErofsEnvManifest {
     }
 }
 
+/// Warm snapshot execution directive attached to [`FirecrackerVmPlan`] (ADR 0006 §7).
+///
+/// Optional (`None` = standard cold boot). When present:
+/// - `Capture`: boot a clean pre-assignment idle guest (pinned kernel + runtime
+///   rootfs + read-only `/nix/store` EROFS + shims + loopback UP, ZERO `/work`
+///   or stage state), pause via Firecracker's HTTP API, dump `vmstate.bin` and
+///   `mem.bin` into `output_dir`, and exit cleanly.
+/// - `Restore`: launch Firecracker with `--api-sock`, re-verify `vmstate.bin`
+///   and `mem.bin` SHA-256 + read-only permissions fail-closed, invoke
+///   `PUT /snapshot/load` with `MAP_PRIVATE` read-only `mem.bin` and fresh
+///   per-attempt `vsock_override`, deliver a fresh per-attempt 32-byte host
+///   CSPRNG entropy seed over the fresh vsock channel, and execute the stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum VmSnapshotPlan {
+    Capture {
+        /// Staging directory where the provider writes `vmstate.bin`, `mem.bin`,
+        /// and `capture-meta.json`.
+        output_dir: String,
+    },
+    Restore {
+        /// Absolute path to immutable read-only `vmstate.bin`.
+        vmstate_path: String,
+        /// Expected SHA-256 hex digest of `vmstate.bin` (re-verified fail-closed).
+        vmstate_sha256: String,
+        /// Absolute path to immutable read-only `mem.bin` (mapped `MAP_PRIVATE`).
+        mem_path: String,
+        /// Expected SHA-256 hex digest of `mem.bin` (re-verified fail-closed).
+        mem_sha256: String,
+        /// Deterministic `WarmSnapshotKey` hex digest recorded for auditability.
+        snapshot_key: String,
+    },
+}
+
 /// Full Firecracker microVM execution plan handed from `kata-worker` to
 /// `kata-provider-firecracker`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +400,9 @@ pub struct FirecrackerVmPlan {
     pub egress_allow: Vec<String>,
     /// Measured basis verified by the provider before launching Firecracker.
     pub measured_basis: FirecrackerMeasuredBasis,
+    /// Optional warm snapshot capture or restore directive (ADR 0006 §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<VmSnapshotPlan>,
     /// Shell vs. interactive `kata-toolhost` mode.
     pub mode: VmStageMode,
 }
@@ -405,6 +443,17 @@ pub enum VmProviderFrame {
         capture_exceeded: bool,
         work_files_synced: u64,
         work_bytes_synced: u64,
+        /// Optional provider-measured Firecracker boot or snapshot-load latency
+        /// (microseconds until the guest control channel is configured).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vmm_ready_us: Option<u64>,
+        /// Optional pure Firecracker `PUT /snapshot/load` + resume RPC latency
+        /// in microseconds (present on warm snapshot restores).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_load_us: Option<u64>,
+        /// Whether this attempt restored from a warm snapshot (`None` or `Some(false)` = cold boot).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_from_snapshot: Option<bool>,
     },
     Refused {
         assignment_id: String,
@@ -424,10 +473,34 @@ pub enum VmProviderFrame {
 #[serde(deny_unknown_fields)]
 pub enum HostVsockFrame {
     /// Configure guest `/nix/store` (`/dev/vdb`) mount, `/bin` & `/usr/bin` shims,
-    /// `/work` tmpfs size, optional CA bundle default, and optional L7 egress loopback proxy.
+    /// `/work` tmpfs size, optional CA bundle default, optional per-attempt CSPRNG
+    /// entropy seed (mandatory after warm snapshot restore), and optional L7 egress
+    /// loopback proxy.
     Configure {
         work_tmpfs_mib: u32,
         egress_enabled: bool,
+        #[serde(default)]
+        mount_nix_store_vdb: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sh_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busybox_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssl_cert_file: Option<String>,
+        /// Fresh per-attempt 32-byte host CSPRNG entropy seed encoded as 64 hex chars.
+        /// Written to `/dev/urandom` followed by `RNDRESEEDCRNG` so every clone
+        /// restored from the same warm snapshot gets an independent guest CRNG.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entropy_seed_hex: Option<String>,
+    },
+    /// Prepare a clean pre-assignment idle guest for warm snapshot capture
+    /// (ADR 0006 §7): mount read-only `/nix/store`, install `/bin` & `/usr/bin`
+    /// shims, bring `lo` UP, bind the post-restore control vsock listener on
+    /// `VSOCK_PORT_CONTROL`, emit `GuestVsockFrame::SnapshotReady`, close the
+    /// capture stream, and block in `accept()` with ZERO `/work` or stage state.
+    PrepareSnapshot {
         #[serde(default)]
         mount_nix_store_vdb: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,8 +544,12 @@ pub enum HostVsockFrame {
 #[serde(tag = "kind", content = "frame", rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum GuestVsockFrame {
-    /// Guest PID 1 booted, mounted `/proc`/`/sys`/`/dev`, ready for `Configure`.
+    /// Guest PID 1 booted, mounted `/proc`/`/sys`/`/dev`, ready for `Configure`
+    /// or `PrepareSnapshot`.
     Ready { kernel_release: String },
+    /// Guest finished `PrepareSnapshot`, bound its post-restore vsock listener,
+    /// and is parked cleanly for `PATCH /vm {"state": "Paused"}` + `PUT /snapshot/create`.
+    SnapshotReady,
     /// Guest confirmed `Configure` and mounted `/work` tmpfs.
     Configured,
     /// Captured stdout bytes from a `RunShell` stage.
@@ -618,5 +695,68 @@ mod tests {
         assert!(
             ErofsEnvManifest::from_json_bytes(&serde_json::to_vec(&bad_schema).unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn snapshot_protocol_frames_round_trip_and_preserve_v2_compatibility() {
+        // Legacy Configure without `entropy_seed_hex` still decodes cleanly.
+        let legacy_cfg = br#"{"kind":"configure","frame":{"work_tmpfs_mib":32,"egress_enabled":false,"mount_nix_store_vdb":true}}"#;
+        let decoded_cfg: HostVsockFrame = serde_json::from_slice(legacy_cfg).expect("legacy cfg");
+        assert!(matches!(
+            decoded_cfg,
+            HostVsockFrame::Configure {
+                work_tmpfs_mib: 32,
+                egress_enabled: false,
+                mount_nix_store_vdb: true,
+                entropy_seed_hex: None,
+                ..
+            }
+        ));
+
+        // PrepareSnapshot and SnapshotReady round-trip cleanly.
+        let prep = HostVsockFrame::PrepareSnapshot {
+            mount_nix_store_vdb: true,
+            sh_path: Some("/nix/store/a/bin/sh".into()),
+            busybox_path: Some("/nix/store/a/bin/busybox".into()),
+            env_path: Some("/nix/store/a/bin/env".into()),
+            ssl_cert_file: None,
+        };
+        let encoded = encode_frame(&prep).expect("encode PrepareSnapshot");
+        let back: HostVsockFrame =
+            read_frame(&mut std::io::Cursor::new(encoded)).expect("decode PrepareSnapshot");
+        assert_eq!(back, prep);
+
+        let ready_enc = encode_frame(&GuestVsockFrame::SnapshotReady).expect("encode ready");
+        let ready_back: GuestVsockFrame =
+            read_frame(&mut std::io::Cursor::new(ready_enc)).expect("decode ready");
+        assert_eq!(ready_back, GuestVsockFrame::SnapshotReady);
+
+        // VmSnapshotPlan round-trips and refuses unknown fields.
+        let restore = VmSnapshotPlan::Restore {
+            vmstate_path: "/var/lib/kata/fc-snapshots/k/vmstate.bin".into(),
+            vmstate_sha256: "a".repeat(64),
+            mem_path: "/var/lib/kata/fc-snapshots/k/mem.bin".into(),
+            mem_sha256: "b".repeat(64),
+            snapshot_key: "c".repeat(64),
+        };
+        let json = serde_json::to_string(&restore).expect("serialize restore");
+        let parsed: VmSnapshotPlan = serde_json::from_str(&json).expect("deserialize restore");
+        assert_eq!(parsed, restore);
+
+        let bad_snap = br#"{"action":"capture","output_dir":"/tmp/x","bogus":1}"#;
+        assert!(serde_json::from_slice::<VmSnapshotPlan>(bad_snap).is_err());
+
+        // Legacy Completed frame without timing fields decodes cleanly.
+        let legacy_done = br#"{"kind":"completed","frame":{"assignment_id":"a1","exit_code":0,"signal":null,"stdout_bytes":10,"stderr_bytes":0,"capture_exceeded":false,"work_files_synced":1,"work_bytes_synced":5}}"#;
+        let done: VmProviderFrame = serde_json::from_slice(legacy_done).expect("legacy completed");
+        assert!(matches!(
+            done,
+            VmProviderFrame::Completed {
+                vmm_ready_us: None,
+                snapshot_load_us: None,
+                restored_from_snapshot: None,
+                ..
+            }
+        ));
     }
 }
