@@ -1768,3 +1768,34 @@ test("Cloudflare GatewayDO S3 parity: single-flight OAuth refresh coalescing, Cl
     }
   }
 });
+
+test("GatewayDOEngine refuses legacy unversioned or mismatched SQLite schemas fail-closed", () => {
+  // 1. Legacy pre-v3 SQLite DO (e.g. deployed `"singleton"` lacking `slices.model_rates_json`).
+  const legacy = makeNodeSqliteAdapter();
+  legacy.db.exec(`CREATE TABLE slices (slice_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL)`);
+  assert.throws(
+    () => new GatewayDOEngine(legacy.adapter, null),
+    /legacy unversioned GatewayDO SQLite schema refused.*schema_version=3.*singleton-v3/,
+  );
+
+  // 2. Older or newer explicit schema_version row is refused.
+  for (const badVersion of [2, 99]) {
+    const bad = makeNodeSqliteAdapter();
+    bad.db.exec(`CREATE TABLE gateway_schema (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL)`);
+    bad.db.prepare(`INSERT INTO gateway_schema (id, schema_version) VALUES (1, ?)`).run(badVersion);
+    assert.throws(
+      () => new GatewayDOEngine(bad.adapter, null),
+      new RegExp(`unsupported GatewayDO schema_version=${badVersion}.*expected 3.*singleton-v3`),
+    );
+  }
+
+  // 3. Fresh empty DO stamps schema_version = 3 and reopens cleanly preserving gateway_generation.
+  const fresh = makeNodeSqliteAdapter();
+  const first = new GatewayDOEngine(fresh.adapter, null);
+  const versionRow = fresh.db.prepare("SELECT schema_version FROM gateway_schema WHERE id = 1").get() as {
+    schema_version: number;
+  };
+  assert.equal(versionRow.schema_version, 3);
+  const reopened = new GatewayDOEngine(fresh.adapter, null);
+  assert.equal(reopened.gatewayGeneration, first.gatewayGeneration);
+});

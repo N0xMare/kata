@@ -52,6 +52,7 @@ import {
 } from "../../generated/types.ts";
 import { constantTimeEqual, sha256Hex, verifyEd25519Signature } from "./crypto.ts";
 import {
+  GATEWAY_DO_SINGLETON_NAME,
   GatewayDO,
   GatewayRefusalError,
   type OAuthIssuerEndpoints,
@@ -1284,7 +1285,7 @@ export default {
     if (!env.GATEWAY_DO) {
       return jsonError(500, "invalid_request", "GATEWAY_DO Durable Object binding missing", false);
     }
-    const stub = env.GATEWAY_DO.get(env.GATEWAY_DO.idFromName("singleton"));
+    const stub = env.GATEWAY_DO.get(env.GATEWAY_DO.idFromName(GATEWAY_DO_SINGLETON_NAME));
     const client = createDurableObjectEngineClient(stub);
     const handler = createGatewayFetchHandler(client, env, undefined, undefined, ctx);
     return handler(request, ctx);

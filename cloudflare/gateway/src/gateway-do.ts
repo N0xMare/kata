@@ -270,6 +270,9 @@ export interface OpenMarkResult {
   is_cost_bounded: boolean;
 }
 
+export const GATEWAY_DO_SCHEMA_VERSION = 3;
+export const GATEWAY_DO_SINGLETON_NAME = `singleton-v${GATEWAY_DO_SCHEMA_VERSION}`;
+
 export class GatewayDOEngine {
   readonly sql: SqlStorageAdapter;
   readonly alarmScheduler: AlarmScheduler | null;
@@ -290,6 +293,45 @@ export class GatewayDOEngine {
   }
 
   private initSchemaAndRecover(nowUnixMs: number): number {
+    // Explicit durable schema-version gate (AGENTS.md): refuse any legacy
+    // unversioned DO (such as pre-v3 `"singleton"` lacking `slices.model_rates_json`)
+    // or mismatched schema version rather than failing later with opaque SQLITE_ERROR.
+    const existingTables = new Set(
+      this.sql
+        .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map((r) => String(r.name ?? "")),
+    );
+    if (existingTables.has("gateway_schema")) {
+      const rows = this.sql.exec("SELECT schema_version FROM gateway_schema WHERE id = 1");
+      const found = rows.length > 0 ? Number(rows[0].schema_version) : null;
+      if (found !== GATEWAY_DO_SCHEMA_VERSION) {
+        throw new GatewayRefusalError(
+          "invalid_request",
+          `unsupported GatewayDO schema_version=${String(found)} (expected ${GATEWAY_DO_SCHEMA_VERSION}); ` +
+            `address a fresh empty Durable Object singleton ("${GATEWAY_DO_SINGLETON_NAME}")`,
+        );
+      }
+    } else if (
+      existingTables.has("gateway_meta") ||
+      existingTables.has("slices") ||
+      existingTables.has("marks") ||
+      existingTables.has("oauth_credentials")
+    ) {
+      throw new GatewayRefusalError(
+        "invalid_request",
+        `legacy unversioned GatewayDO SQLite schema refused (expected schema_version=${GATEWAY_DO_SCHEMA_VERSION}); ` +
+          `address a fresh empty Durable Object singleton ("${GATEWAY_DO_SINGLETON_NAME}")`,
+      );
+    }
+
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS gateway_schema (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      schema_version INTEGER NOT NULL
+    )`);
+    this.sql.exec(
+      `INSERT OR IGNORE INTO gateway_schema (id, schema_version) VALUES (1, ?)`,
+      GATEWAY_DO_SCHEMA_VERSION,
+    );
     this.sql.exec(`CREATE TABLE IF NOT EXISTS gateway_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       gateway_generation INTEGER NOT NULL
