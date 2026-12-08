@@ -2,12 +2,15 @@
 # gates on trusted Linux/KVM hardware before tagging `vX.Y.Z`.
 #
 # On a `v*` tag push (or manual `workflow_dispatch` re-run for an existing tag):
-#   1. Validates tag format, `Cargo.toml` version parity, and `CHANGELOG.md` entry.
-#   2. Runs the Nix flake checks (`kata-build`, `youki-pin`, `firecracker-pin`,
-#      `packaged-layout`).
-#   3. Pushes ONLY the four release outputs (`.#kata`, `.#youki`, `.#firecracker`,
-#      `.#firecracker-kernel`) to `katacode.cachix.org` and verifies HTTP 200 `.narinfo`.
-#   4. Creates or updates the GitHub Release from `CHANGELOG.md`.
+#   1. `prepare` validates tag format, `Cargo.toml` version parity, and `CHANGELOG.md`.
+#   2. `release` runs the Nix flake checks (`kata-build`, `youki-pin`, `firecracker-pin`,
+#      `packaged-layout`), pushes ONLY the four release outputs (`.#kata`, `.#youki`,
+#      `.#firecracker`, `.#firecracker-kernel`) to `katacode.cachix.org` (verifying
+#      HTTP 200 `.narinfo`), and creates or updates the GitHub Release.
+#   3. In parallel, `build-cli-linux-musl` and `build-cli-macos-arm64` build the
+#      portable thin `kata` CLI release tarballs.
+#   4. `publish-cli-assets` generates and verifies `SHA256SUMS.txt` and uploads
+#      both CLI tarballs and `SHA256SUMS.txt` to the GitHub Release.
 #
 # Required repository secret: `CACHIX_AUTH_TOKEN` (write token for `katacode`).
 
@@ -32,10 +35,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build Nix package, push Cachix, and publish GitHub Release
+  prepare:
+    name: Validate release tag, Cargo.toml parity, and CHANGELOG
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
 
     steps:
       - name: Resolve and validate release tag
@@ -67,6 +74,32 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Resolved release tag=$tag version=$version prerelease=$prerelease"
 
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Validate Cargo.toml parity and CHANGELOG entry
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release-notes.py --self-test
+          python3 -B scripts/release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out /tmp/release-notes.md
+          head -n 20 /tmp/release-notes.md
+
+  release:
+    name: Build Nix package, push Cachix, and publish GitHub Release
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
       - name: Verify CACHIX_AUTH_TOKEN secret is configured
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -81,12 +114,12 @@ jobs:
       - name: Checkout tagged commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
 
-      - name: Validate Cargo.toml parity and render release notes
+      - name: Render release notes
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -166,9 +199,9 @@ jobs:
       - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -187,3 +220,177 @@ jobs:
               --notes-file /tmp/release-notes.md \
               "${flags[@]}"
           fi
+
+  build-cli-linux-musl:
+    name: Build thin kata CLI (x86_64-unknown-linux-musl)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install musl-tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-linux-musl
+
+      - name: Build static musl thin kata CLI
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target x86_64-unknown-linux-musl \
+            -p kata --bin kata
+          bin="target/x86_64-unknown-linux-musl/release/kata"
+          file_desc="$(file "$bin")"
+          echo "$file_desc"
+          if ! printf '%s\n' "$file_desc" | grep -qiE "statically linked|static-pie linked"; then
+            echo "release: FAIL — musl kata CLI binary is not statically linked: $file_desc" >&2
+            exit 1
+          fi
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "release: FAIL — musl kata CLI binary has a dynamic PT_INTERP segment" >&2
+            exit 1
+          fi
+          "$bin" --version
+
+      - name: Package linux-musl release tarball
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target="x86_64-unknown-linux-musl"
+          archive_root="kata-${RELEASE_TAG}-${target}"
+          mkdir -p "dist/${archive_root}"
+          install -m 0755 "target/${target}/release/kata" "dist/${archive_root}/kata"
+          cp LICENSE-APACHE LICENSE-MIT README.md "dist/${archive_root}/"
+          tar -C dist -czf "dist/${archive_root}.tar.gz" "${archive_root}"
+          rm -rf "dist/${archive_root}"
+          ls -lh "dist/${archive_root}.tar.gz"
+
+      - name: Upload linux-musl CLI tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-musl
+          path: dist/kata-*.tar.gz
+          if-no-files-found: error
+
+  build-cli-macos-arm64:
+    name: Build thin kata CLI (aarch64-apple-darwin)
+    needs: [prepare]
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-macos-arm64
+
+      - name: Build macOS arm64 thin kata CLI
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target aarch64-apple-darwin \
+            -p kata --bin kata
+          bin="target/aarch64-apple-darwin/release/kata"
+          file_desc="$(file "$bin")"
+          echo "$file_desc"
+          if ! printf '%s\n' "$file_desc" | grep -qi "arm64"; then
+            echo "release: FAIL — macOS kata CLI binary is not arm64: $file_desc" >&2
+            exit 1
+          fi
+          "$bin" --version
+
+      - name: Package macOS arm64 release tarball
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target="aarch64-apple-darwin"
+          archive_root="kata-${RELEASE_TAG}-${target}"
+          mkdir -p "dist/${archive_root}"
+          install -m 0755 "target/${target}/release/kata" "dist/${archive_root}/kata"
+          cp LICENSE-APACHE LICENSE-MIT README.md "dist/${archive_root}/"
+          tar -C dist -czf "dist/${archive_root}.tar.gz" "${archive_root}"
+          rm -rf "dist/${archive_root}"
+          ls -lh "dist/${archive_root}.tar.gz"
+
+      - name: Upload macOS arm64 CLI tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos-arm64
+          path: dist/kata-*.tar.gz
+          if-no-files-found: error
+
+  publish-cli-assets:
+    name: Generate SHA256SUMS.txt and upload CLI assets to GitHub Release
+    needs: [prepare, release, build-cli-linux-musl, build-cli-macos-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download cross-platform CLI tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate and verify SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          linux_tar="kata-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+          macos_tar="kata-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
+          for asset in "$linux_tar" "$macos_tar"; do
+            if [ ! -f "$asset" ]; then
+              echo "release: FAIL — missing expected CLI asset $asset" >&2
+              exit 1
+            fi
+          done
+          sha256sum "$macos_tar" "$linux_tar" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload CLI tarballs and SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            "dist/kata-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            "dist/kata-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --clobber
