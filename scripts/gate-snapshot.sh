@@ -159,6 +159,24 @@ $dirty"
         || die "cannot detach $wt at $rev."
 }
 
+# THE DESCRIPTOR FLOOR. A user unit's or login session's soft RLIMIT_NOFILE is often
+# 1024, and the tiers run suites that hold hundreds of sockets and files at once, so a
+# caller's low soft limit must not decide a verdict. Raise the soft limit to
+# $NOFILE_FLOOR, clamped to the hard limit (which an unprivileged process cannot
+# raise), and never lower it; a refused raise is reported, not fatal. Defence in depth:
+# each test is also meant to pass under a soft 1024 on its own.
+NOFILE_FLOOR=65536
+raise_nofile_floor() {
+    local soft hard want
+    soft="$(ulimit -Sn)" hard="$(ulimit -Hn)" want="$NOFILE_FLOOR"
+    [ "$hard" = unlimited ] || [ "$hard" -ge "$want" ] || want="$hard"
+    if [ "$soft" = unlimited ] || [ "$soft" -ge "$want" ]; then
+        return 0
+    fi
+    ulimit -Sn "$want" 2>/dev/null \
+        || echo "gate-snapshot: cannot raise the soft descriptor limit from $soft to $want; the tiers run under $soft." >&2
+}
+
 # Entries directly in $1 (0 when it is absent).
 entry_count() { if [ -d "$1" ]; then find "$1" -mindepth 1 -maxdepth 1 | wc -l; else echo 0; fi; }
 
@@ -195,7 +213,18 @@ self_test() {
     if (reuse_worktree "$wt" "$first") 2>/dev/null; then
         die "self-test: a worktree with uncommitted changes was checked out over"
     fi
-    echo "gate-snapshot self-test: PASS (same-revision reuse leaves the index; another revision is checked out; uncommitted changes refused)"
+    # The descriptor floor: a soft 1024 rises to the floor clamped to the hard limit, and
+    # a soft limit already above the floor is never lowered.
+    local hard want
+    hard="$(ulimit -Hn)" want="$NOFILE_FLOOR"
+    [ "$hard" = unlimited ] || [ "$hard" -ge "$want" ] || want="$hard"
+    [ "$(ulimit -Sn 1024 && raise_nofile_floor && ulimit -Sn)" = "$want" ] \
+        || die "self-test: a soft descriptor limit of 1024 did not rise to $want"
+    if [ "$hard" = unlimited ] || [ "$hard" -gt "$NOFILE_FLOOR" ]; then
+        [ "$(ulimit -Sn $((NOFILE_FLOOR + 1)) && raise_nofile_floor && ulimit -Sn)" = "$((NOFILE_FLOOR + 1))" ] \
+            || die "self-test: a soft descriptor limit above the floor was lowered"
+    fi
+    echo "gate-snapshot self-test: PASS (same-revision reuse leaves the index; another revision is checked out; uncommitted changes refused; the descriptor floor rises and never lowers)"
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -307,8 +336,10 @@ else
     echo "$OUT" > "$LAST_FILE"
 fi
 
+raise_nofile_floor
 started="$(date +%s)"
 echo "gate-snapshot: $SHORT ($REV) in $WT"
+echo "gate-snapshot: soft descriptor limit $(ulimit -Sn) (hard $(ulimit -Hn))"
 echo "gate-snapshot: output $OUT"
 if [ "$TIER" = nightly ]; then
     echo "gate-snapshot: host checks, then the L2 NIGHTLY tier (gate-nightly)."
