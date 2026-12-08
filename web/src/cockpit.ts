@@ -444,3 +444,89 @@ export function mergeTimelineEvents(
   }
   return combined.slice(-MAX_LIVE_EVENTS);
 }
+
+export const DEFAULT_API_URL = "http://127.0.0.1:8400";
+
+/**
+ * Strictly validate an operator-supplied or query-supplied kata-control base URL.
+ *
+ * Accepts ONLY absolute `http://` or `https://` URLs with no embedded credentials,
+ * query string, or fragment, and returns the normalized URL with trailing slashes
+ * stripped. Rejects `javascript:`, `data:`, `file:`, protocol-relative `//...`,
+ * relative paths, and malformed inputs with `null`.
+ */
+export function validateHttpApiUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+    return null;
+  }
+  return parsed.href.replace(/\/+$/, "");
+}
+
+export interface InitialConnectionInput {
+  search: string;
+  savedUrl: string | null;
+  savedToken: string | null;
+  defaultUrl?: string;
+}
+
+export interface InitialConnectionConfig {
+  apiUrl: string;
+  token: string;
+  autoConnect: boolean;
+}
+
+/**
+ * Resolve initial cockpit connection state safely against `?api=` URL-param
+ * hijacking and bearer-token exfiltration:
+ *
+ * - Whenever `?api=` is present at all, `autoConnect` is ALWAYS `false` and
+ *   `token` is ALWAYS `""` so visiting a crafted `?api=https://attacker.example`
+ *   link can never dispatch requests or expose a saved `localStorage` bearer
+ *   token before the operator explicitly reviews and clicks Connect.
+ * - Invalid `?api=` values (e.g. `javascript:`, `data:`, `//...`) are ignored
+ *   completely.
+ * - Only when `?api=` is absent AND `savedUrl` is a valid `http:`/`https:` URL
+ *   does the cockpit restore the saved token and auto-connect on load.
+ */
+export function resolveInitialConnection(
+  input: InitialConnectionInput,
+): InitialConnectionConfig {
+  const fallback = validateHttpApiUrl(input.defaultUrl) ?? DEFAULT_API_URL;
+  const rawQueryApi = new URLSearchParams(input.search).get("api");
+  const validSavedUrl = validateHttpApiUrl(input.savedUrl);
+
+  if (rawQueryApi !== null) {
+    const validQueryUrl = validateHttpApiUrl(rawQueryApi);
+    return {
+      apiUrl: validQueryUrl ?? validSavedUrl ?? fallback,
+      token: "",
+      autoConnect: false,
+    };
+  }
+
+  if (validSavedUrl !== null) {
+    return {
+      apiUrl: validSavedUrl,
+      token: input.savedToken ?? "",
+      autoConnect: true,
+    };
+  }
+
+  return {
+    apiUrl: fallback,
+    token: "",
+    autoConnect: false,
+  };
+}

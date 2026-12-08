@@ -17,6 +17,8 @@ import {
   mergeTimelineEvents,
   parseUnifiedDiff,
   renderDiffLinesSafe,
+  resolveInitialConnection,
+  validateHttpApiUrl,
   type SafeDomDocument,
   type SafeDomElement,
 } from "./cockpit.ts";
@@ -433,16 +435,125 @@ describe("SSE chunk parsing and cockpit state transitions", () => {
   });
 });
 
-describe("first-load browser hygiene", () => {
+describe("first-load browser hygiene and ?api= connection security", () => {
   it("declares an inline SVG favicon in index.html so browsers never 404 on /favicon.ico", () => {
     const webRoot = dirname(dirname(fileURLToPath(import.meta.url)));
     const html = readFileSync(join(webRoot, "index.html"), "utf8");
     assert.match(html, /<link\b[^>]*rel=["']icon["'][^>]*href=["']data:image\/svg\+xml,/);
   });
 
-  it("defers auto-connect on a fresh browser until savedApiUrl is present in localStorage", () => {
+  it("validateHttpApiUrl accepts only http(s) URLs without credentials, query, or hash", () => {
+    assert.equal(validateHttpApiUrl("http://127.0.0.1:8400"), "http://127.0.0.1:8400");
+    assert.equal(validateHttpApiUrl("https://kata.tailnet.ts.net///"), "https://kata.tailnet.ts.net");
+    assert.equal(
+      validateHttpApiUrl("  https://kata.example/base/  "),
+      "https://kata.example/base",
+    );
+
+    for (const bad of [
+      null,
+      undefined,
+      "",
+      "   ",
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "ftp://example.com",
+      "//attacker.example",
+      "/relative/path",
+      "http://user:pass@127.0.0.1:8400",
+      "https://kata.example?token=leak",
+      "https://kata.example#frag",
+      "not a url",
+    ]) {
+      assert.equal(validateHttpApiUrl(bad), null, `expected ${JSON.stringify(bad)} to be rejected`);
+    }
+  });
+
+  it("prevents ?api= bearer-token exfiltration and localStorage hijack for returning operators", () => {
+    // (a) Crafted attacker URL when operator has saved URL + bearer token in localStorage:
+    //     MUST NOT auto-connect and MUST clear token to "".
+    const attacker = resolveInitialConnection({
+      search: "?api=https://attacker.example",
+      savedUrl: "https://kata.tailnet.ts.net",
+      savedToken: "super-secret-admin-bearer",
+    });
+    assert.deepEqual(attacker, {
+      apiUrl: "https://attacker.example",
+      token: "",
+      autoConnect: false,
+    });
+
+    // (b) Invalid schemes in ?api= are rejected/ignored completely and never auto-connect.
+    for (const bad of [
+      "?api=javascript:alert(1)",
+      "?api=data:text/html,%3Cscript%3Ealert(1)%3C/script%3E",
+      "?api=//attacker.example",
+    ]) {
+      const res = resolveInitialConnection({
+        search: bad,
+        savedUrl: "https://kata.tailnet.ts.net",
+        savedToken: "super-secret-admin-bearer",
+      });
+      assert.deepEqual(res, {
+        apiUrl: "https://kata.tailnet.ts.net",
+        token: "",
+        autoConnect: false,
+      });
+    }
+
+    // (c) Normal ?api=http://127.0.0.1:8400 pre-fills only the URL safely without auto-connecting
+    //     or leaking another origin's token.
+    const normalQuery = resolveInitialConnection({
+      search: "?api=http://127.0.0.1:8400/",
+      savedUrl: "https://prod.kata.example",
+      savedToken: "prod-secret-token",
+    });
+    assert.deepEqual(normalQuery, {
+      apiUrl: "http://127.0.0.1:8400",
+      token: "",
+      autoConnect: false,
+    });
+
+    // (d) Returning operator with no ?api= and valid saved http(s) URL auto-connects cleanly.
+    const returning = resolveInitialConnection({
+      search: "",
+      savedUrl: "https://kata.tailnet.ts.net/",
+      savedToken: "saved-token",
+    });
+    assert.deepEqual(returning, {
+      apiUrl: "https://kata.tailnet.ts.net",
+      token: "saved-token",
+      autoConnect: true,
+    });
+
+    // (e) Fresh browser (or invalid saved URL in localStorage) never auto-connects.
+    const fresh = resolveInitialConnection({
+      search: "",
+      savedUrl: null,
+      savedToken: "stale-orphan-token",
+    });
+    assert.deepEqual(fresh, {
+      apiUrl: "http://127.0.0.1:8400",
+      token: "",
+      autoConnect: false,
+    });
+    const corruptedSaved = resolveInitialConnection({
+      search: "",
+      savedUrl: "javascript:alert(1)",
+      savedToken: "stale-token",
+    });
+    assert.deepEqual(corruptedSaved, {
+      apiUrl: "http://127.0.0.1:8400",
+      token: "",
+      autoConnect: false,
+    });
+  });
+
+  it("gates startup reconnect() strictly on initialConn.autoConnect in main.ts", () => {
     const srcDir = dirname(fileURLToPath(import.meta.url));
     const mainTs = readFileSync(join(srcDir, "main.ts"), "utf8");
-    assert.match(mainTs, /if\s*\(\s*savedApiUrl\s*\)\s*\{\s*reconnect\(\);/);
+    assert.match(mainTs, /if\s*\(\s*initialConn\.autoConnect\s*\)\s*\{\s*reconnect\(\);/);
   });
 });

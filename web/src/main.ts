@@ -20,6 +20,8 @@ import {
   mergeTimelineEvents,
   parseUnifiedDiff,
   renderDiffLinesSafe,
+  resolveInitialConnection,
+  validateHttpApiUrl,
   type CockpitStreamState,
   type TimelineKindFilter,
 } from "./cockpit";
@@ -57,12 +59,15 @@ interface AppModel {
   busyAction: boolean;
 }
 
-const savedApiUrl = localStorage.getItem(STORAGE_URL_KEY);
-const queryApiUrl = new URLSearchParams(window.location.search).get("api")?.trim() || null;
+const initialConn = resolveInitialConnection({
+  search: window.location.search,
+  savedUrl: localStorage.getItem(STORAGE_URL_KEY),
+  savedToken: localStorage.getItem(STORAGE_TOKEN_KEY),
+});
 
 const model: AppModel = {
-  apiUrl: queryApiUrl || savedApiUrl || "http://127.0.0.1:8400",
-  token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
+  apiUrl: initialConn.apiUrl,
+  token: initialConn.token,
   sseState: "disconnected",
   sseExecId: null,
   filter: "all",
@@ -346,10 +351,21 @@ function selectStage(stageId: string): void {
 }
 
 function reconnect(): void {
+  const validUrl = validateHttpApiUrl(model.apiUrl);
+  if (!validUrl) {
+    const msg =
+      "Invalid API URL: enter an http:// or https:// URL without credentials, query, or hash.";
+    model.error = msg;
+    showToast("error", msg);
+    renderAll();
+    return;
+  }
+  model.apiUrl = validUrl;
+  if (shell) shell.urlInput.value = validUrl;
   hasConnected = true;
-  localStorage.setItem(STORAGE_URL_KEY, model.apiUrl);
+  localStorage.setItem(STORAGE_URL_KEY, validUrl);
   localStorage.setItem(STORAGE_TOKEN_KEY, model.token);
-  client = new KataApiClient({ apiUrl: model.apiUrl, token: model.token });
+  client = new KataApiClient({ apiUrl: validUrl, token: model.token });
   model.stream = createCockpitStreamState();
   bindSseStream(model.selectedExecId);
   void refreshCluster();
@@ -1450,10 +1466,9 @@ function renderAll(): void {
 
 shell = mountShell();
 renderAll();
-// Only auto-connect on load when an operator has already saved a connection in
-// localStorage; a fresh browser waits for Connect instead of firing cross-origin
-// requests to a guessed localhost port before credentials are entered.
-if (savedApiUrl) {
+// Only auto-connect on load when `?api=` is absent and a valid http(s) URL was
+// previously saved in localStorage (see `resolveInitialConnection`).
+if (initialConn.autoConnect) {
   reconnect();
 }
 

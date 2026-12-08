@@ -1,4 +1,9 @@
-import { createSseBuffer, feedSseChunk, type ParsedSseFrame } from "./cockpit";
+import {
+  createSseBuffer,
+  feedSseChunk,
+  validateHttpApiUrl,
+  type ParsedSseFrame,
+} from "./cockpit";
 
 export type ExecutionStatus =
   | "pending"
@@ -259,7 +264,13 @@ export class KataApiClient {
   constructor(public config: ConnectionConfig) {}
 
   private base(): string {
-    return this.config.apiUrl.replace(/\/+$/, "");
+    const valid = validateHttpApiUrl(this.config.apiUrl);
+    if (!valid) {
+      throw new Error(
+        "Invalid API URL: must be an http:// or https:// URL without credentials, query, or hash.",
+      );
+    }
+    return valid;
   }
 
   private headers(json = false): Record<string, string> {

@@ -210,7 +210,9 @@ assert.ok(
   `missing built cockpit bundle at ${DIST_DIR} (run \`cd web && npm run build\`)`,
 );
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kata-lm-web-"));
+const tmpBase =
+  process.env.KATA_SMOKE_TMPDIR || (fs.existsSync("/dev/shm") ? "/dev/shm" : os.tmpdir());
+const tmpDir = fs.mkdtempSync(path.join(tmpBase, "kata-lm-web-"));
 const procs = [];
 let staticServer = null;
 let cdp = null;
@@ -500,6 +502,7 @@ workflow(
   const pageExceptions = [];
   const failedRequests = [];
   const httpErrors = [];
+  const allRequestUrls = [];
   const reqUrls = new Map();
 
   cdp.on("Runtime.consoleAPICalled", (p) => {
@@ -516,7 +519,10 @@ workflow(
       consoleErrors.push({ source: "Log", text: p.entry.text, url: p.entry.url });
     }
   });
-  cdp.on("Network.requestWillBeSent", (p) => reqUrls.set(p.requestId, p.request.url));
+  cdp.on("Network.requestWillBeSent", (p) => {
+    reqUrls.set(p.requestId, p.request.url);
+    allRequestUrls.push(p.request.url);
+  });
   cdp.on("Network.loadingFailed", (p) => {
     failedRequests.push({
       url: reqUrls.get(p.requestId),
@@ -647,6 +653,54 @@ workflow(
   const finalSse = await cdp.evalJs(`document.querySelector('.brand .run-meta')?.textContent`);
   assert.equal(finalSse, "SSE: connected");
 
+  // Security proof: with real `kata.web.apiUrl` + `kata.web.token` persisted in
+  // localStorage, visiting `?api=https://attacker.invalid` MUST NOT auto-connect,
+  // MUST NOT send any request to attacker.invalid, MUST clear `#api-token` to "",
+  // and MUST leave `localStorage.getItem('kata.web.apiUrl')` intact.
+  await cdp.send("Page.navigate", { url: `${uiOrigin}/?api=https://attacker.invalid` });
+  await cdp.waitFor(`document.querySelector('#api-url') !== null`, "attacker query load");
+  await new Promise((r) => setTimeout(r, 500));
+  const attackerState = await cdp.evalJs(`(() => ({
+    urlInput: document.querySelector('#api-url')?.value,
+    tokenInput: document.querySelector('#api-token')?.value,
+    storedUrl: localStorage.getItem('kata.web.apiUrl'),
+    sse: document.querySelector('.brand .run-meta')?.textContent,
+  }))()`);
+  assert.equal(attackerState.urlInput, "https://attacker.invalid");
+  assert.equal(attackerState.tokenInput, "", "saved bearer token must NOT populate under ?api=");
+  assert.equal(
+    attackerState.storedUrl,
+    ctrl.url,
+    "localStorage kata.web.apiUrl must NOT be overwritten by ?api= before Connect",
+  );
+  assert.equal(attackerState.sse, "SSE: disconnected", "?api= must NOT auto-connect");
+  assert.deepEqual(
+    allRequestUrls.filter((u) => {
+      try {
+        return new URL(u).hostname === "attacker.invalid";
+      } catch {
+        return false;
+      }
+    }),
+    [],
+    "zero requests may be dispatched to ?api= origin before operator clicks Connect",
+  );
+
+  // Invalid URL scheme (`javascript:`) in `?api=` must be ignored completely.
+  await cdp.send("Page.navigate", {
+    url: `${uiOrigin}/?api=${encodeURIComponent("javascript:alert(1)")}`,
+  });
+  await cdp.waitFor(`document.querySelector('#api-url') !== null`, "invalid scheme query load");
+  await new Promise((r) => setTimeout(r, 300));
+  const badSchemeState = await cdp.evalJs(`(() => ({
+    urlInput: document.querySelector('#api-url')?.value,
+    tokenInput: document.querySelector('#api-token')?.value,
+    sse: document.querySelector('.brand .run-meta')?.textContent,
+  }))()`);
+  assert.equal(badSchemeState.urlInput, ctrl.url, "javascript: ?api= must be rejected");
+  assert.equal(badSchemeState.tokenInput, "", "invalid ?api= must not pre-populate token");
+  assert.equal(badSchemeState.sse, "SSE: disconnected", "invalid ?api= must not auto-connect");
+
   const realFailedRequests = failedRequests.filter(
     (r) => !(r.canceled && r.url && r.url.includes("/api/v1/events")),
   );
@@ -656,7 +710,7 @@ workflow(
   assert.deepEqual(httpErrors, [], `HTTP >= 400 errors: ${JSON.stringify(httpErrors)}`);
 
   console.log(
-    `web browser_smoke: PASS (diffLines=${diffLines}, parkedRef=refs/heads/parked/cockpit-e2e-parked, sse=${finalSse}, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
+    `web browser_smoke: PASS (diffLines=${diffLines}, parkedRef=refs/heads/parked/cockpit-e2e-parked, sse=${finalSse}, apiQueryGuarded=true, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
   );
 } finally {
   if (cdp) cdp.close();
