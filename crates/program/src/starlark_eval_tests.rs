@@ -2160,6 +2160,22 @@ workflow("bad", root = [s])
             "build_cache_egress_unsupported",
         ),
         (
+            "inline microvm sandbox",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = sandbox_profile(isolation = "microvm"), build_cache = build_cache("proj"))
+workflow("bad", root = [s])
+"#,
+            "build_cache_microvm_unsupported",
+        ),
+        (
+            "named microvm sandbox",
+            r#"
+s = stage(id = "s", agent = "shell", run = "true", sandbox = "vm_only", build_cache = build_cache("proj"))
+workflow("bad", root = [s], sandbox_profiles = {"vm_only": sandbox_profile(isolation = "microvm")})
+"#,
+            "build_cache_microvm_unsupported",
+        ),
+        (
             "scope traversal",
             r#"
 s = stage(id = "s", agent = "shell", run = "true", build_cache = build_cache("a..b"))

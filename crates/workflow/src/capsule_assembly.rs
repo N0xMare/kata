@@ -708,6 +708,18 @@ pub fn assemble_capsule(
                 stage.stage_id.0
             )));
         }
+        if matches!(
+            stage.policies.sandbox.as_ref(),
+            Some(kata_types::sandbox::SandboxRef::Inline(profile))
+                if profile.isolation == Some(kata_types::sandbox::IsolationClass::MicroVm)
+        ) {
+            return Err(refused(&format!(
+                "build_cache_microvm_unsupported: stage {} declares `build_cache` alongside \
+                 `isolation = \"microvm\"`; scoped build_cache is supported on rootless OCI \
+                 (`isolation = \"oci\"`) capsules only",
+                stage.stage_id.0
+            )));
+        }
         capsule = capsule.with_build_cache(build_cache);
     }
     Ok((action, capsule))

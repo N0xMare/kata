@@ -694,8 +694,16 @@ async fn starlark_build_cache_live_body() {
     let port = BUILD_CACHE_GUEST_PORT;
 
     // Real Starlark scripts executed by `sh -c` inside each rootless `youki` container.
+    // Every HTTP/1.1 request runs through `nc -e sh -c 'cat "$1"; exec cat > "$2"'` so the
+    // child writes the full request directly to the connected socket and blocks in kernel
+    // `read(0)` until the proxy closes the TCP connection after flushing the full response —
+    // zero `sleep`/`usleep` races under arbitrary host disk I/O contention.
     let warm_script = format!(
         r#"set -eu
+http_send() {{
+    timeout 15 nc -w 15 127.0.0.1 {port} -e sh -c 'cat "$1"; exec cat > "$2"' _ "$1" "$2"
+}}
+
 tr '\000' '\n' < /proc/self/environ > /out/environ
 ip link show lo > /out/lo-link
 ip addr show lo > /out/lo-addr
@@ -718,16 +726,20 @@ sha256sum /tmp/cas.rlib | awk '{{print $1}}' > /out/cas-local-sha
 sha256sum /tmp/webdav.rlib | awk '{{print $1}}' > /out/webdav-local-sha
 
 # 1. Authentic CAS PUT -> 200 OK
-{{ printf 'PUT /cas/{cas_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.rlib; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/cas-put.http
+{{ printf 'PUT /cas/{cas_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.rlib; }} > /tmp/req.http
+http_send /tmp/req.http /out/cas-put.http
 
 # 2. Poisoned CAS PUT (digest mismatch) -> 400 Bad Request
-{{ printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.rlib; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/cas-bad-put.http
+{{ printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {cas_len}\r\nConnection: close\r\n\r\n'; cat /tmp/cas.rlib; }} > /tmp/req.http
+http_send /tmp/req.http /out/cas-bad-put.http
 
 # 3. WebDAV MKCOL -> 201 Created
-{{ printf 'MKCOL /webdav/rust/target/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/webdav-mkcol.http
+printf 'MKCOL /webdav/rust/target/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/webdav-mkcol.http
 
 # 4. WebDAV PUT -> 201 Created
-{{ printf 'PUT /webdav/rust/target/libdemo.rlib HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {webdav_len}\r\nConnection: close\r\n\r\n'; cat /tmp/webdav.rlib; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/webdav-put.http
+{{ printf 'PUT /webdav/rust/target/libdemo.rlib HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {webdav_len}\r\nConnection: close\r\n\r\n'; cat /tmp/webdav.rlib; }} > /tmp/req.http
+http_send /tmp/req.http /out/webdav-put.http
 "#,
         cas_payload = CAS_PAYLOAD.trim_end_matches('\n'),
         webdav_payload = WEBDAV_PAYLOAD.trim_end_matches('\n'),
@@ -735,6 +747,10 @@ sha256sum /tmp/webdav.rlib | awk '{{print $1}}' > /out/webdav-local-sha
 
     let ro_script = format!(
         r#"set -eu
+http_send() {{
+    timeout 15 nc -w 15 127.0.0.1 {port} -e sh -c 'cat "$1"; exec cat > "$2"' _ "$1" "$2"
+}}
+
 tr '\000' '\n' < /proc/self/environ > /out/environ
 
 # 1. CAS GET hit via $KATA_BUILD_CACHE_URL -> 200 OK + exact SHA-256
@@ -746,16 +762,25 @@ wget -q -S -O /out/webdav-hit.bin "$SCCACHE_WEBDAV_ENDPOINT/rust/target/libdemo.
 sha256sum /out/webdav-hit.bin | awk '{{print $1}}' > /out/webdav-hit-sha
 
 # 3. Read-only mutation refusals -> 403 Forbidden
-{{ printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/ro-cas-put.http
-{{ printf 'PUT /webdav/rust/target/poison.rlib HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/ro-webdav-put.http
-{{ printf 'MKCOL /webdav/evil/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/ro-mkcol.http
+printf 'PUT /cas/{wrong_sha} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison' > /tmp/req.http
+http_send /tmp/req.http /out/ro-cas-put.http
+
+printf 'PUT /webdav/rust/target/poison.rlib HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison' > /tmp/req.http
+http_send /tmp/req.http /out/ro-webdav-put.http
+
+printf 'MKCOL /webdav/evil/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/ro-mkcol.http
 
 # 4. Forward-proxy CONNECT smuggling refusal -> 405 Method Not Allowed
-{{ printf 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/connect.http
+printf 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/connect.http
 
 # 5. Path traversal refusals -> 400 Bad Request
-{{ printf 'GET /webdav/../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/traversal-raw.http
-{{ printf 'GET /webdav/%%2e%%2e/%%2e%%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n'; usleep 300000; }} | nc -w 5 127.0.0.1 {port} > /out/traversal-enc.http
+printf 'GET /webdav/../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/traversal-raw.http
+
+printf 'GET /webdav/%%2e%%2e/%%2e%%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n' > /tmp/req.http
+http_send /tmp/req.http /out/traversal-enc.http
 "#,
     );
 

@@ -1967,4 +1967,25 @@ fn assemble_capsule_threads_starlark_build_cache_and_refuses_egress_or_agent() {
         err.contains("build_cache_egress_unsupported"),
         "unexpected refusal: {err}"
     );
+
+    // Defense-in-depth at assembly door: a stage carrying inline isolation = MicroVm
+    // alongside build_cache must be refused rather than silently dropping build_cache.
+    let mut microvm_prog = writer_prog.clone();
+    let stage_id = StageId(SmolStr::new("a"));
+    let microvm_stage = microvm_prog
+        .stages
+        .get_mut(&stage_id)
+        .expect("stage a exists");
+    let mut microvm_profile = kata_types::sandbox::SandboxProfile::confined_default();
+    microvm_profile.isolation = Some(kata_types::sandbox::IsolationClass::MicroVm);
+    microvm_stage.policies.sandbox = Some(kata_types::sandbox::SandboxRef::Inline(Box::new(
+        microvm_profile,
+    )));
+    let err = assemble(&microvm_prog, &b)
+        .expect_err("assemble_capsule must refuse build_cache + MicroVm")
+        .to_string();
+    assert!(
+        err.contains("build_cache_microvm_unsupported"),
+        "unexpected refusal: {err}"
+    );
 }
