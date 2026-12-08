@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::dpop::DpopKey;
 use crate::fs_guard::{
-    acquire_flock, check_path_owner_only, encode_form, ensure_logins_dir, issuer_http_client,
-    lock_path_for, now_u64_secs, pkce_s256_challenge, random_urlsafe, read_bounded_response,
+    acquire_flock, encode_form, ensure_logins_dir, issuer_http_client, lock_path_for, now_u64_secs,
+    pkce_s256_challenge, random_urlsafe, read_bounded_response, read_owner_only,
     sweep_crashed_copies, truncate_err, write_owner_only,
 };
 use crate::{
@@ -147,10 +147,7 @@ impl std::fmt::Debug for GoogleAntigravityTokenSnapshot {
 pub(crate) fn read_antigravity_creds(
     path: &Path,
 ) -> Result<AntigravityCredentials, KataLoginError> {
-    let bytes = std::fs::read(path).map_err(|source| KataLoginError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = read_owner_only(path, LoginFile::GoogleAntigravity)?;
     let creds: AntigravityCredentials =
         serde_json::from_slice(&bytes).map_err(|err| KataLoginError::Malformed {
             path: path.to_path_buf(),
@@ -173,6 +170,10 @@ pub(crate) fn inspect_google_antigravity_state(path: &Path) -> LoginState {
             access_expires_at_s: creds.expires_at_secs(),
             refresh_token: !creds.refresh_token.trim().is_empty(),
         },
+        Err(KataLoginError::Absent { .. }) => LoginState::Absent,
+        Err(KataLoginError::Insecure { path, reason }) => {
+            LoginState::Insecure(format!("{}: {reason}", path.display()))
+        }
         Err(error) => LoginState::Malformed(error.to_string()),
     }
 }
@@ -186,7 +187,6 @@ pub(crate) async fn resolve_google_antigravity_token(
     lock_wait: Duration,
     rejected_access_token: Option<&str>,
 ) -> Result<GoogleAntigravityTokenSnapshot, KataLoginError> {
-    check_path_owner_only(path, LoginFile::GoogleAntigravity)?;
     let initial = read_antigravity_creds(path)?;
     let now = now_u64_secs();
     if rejected_access_token.is_none() && initial.is_fresh(now) {
@@ -196,7 +196,6 @@ pub(crate) async fn resolve_google_antigravity_token(
     let _in_proc = in_proc_lock.lock().await;
     let _flock = acquire_flock(lock_path_for(path), path, lock_wait).await?;
 
-    check_path_owner_only(path, LoginFile::GoogleAntigravity)?;
     let current = read_antigravity_creds(path)?;
     let now = now_u64_secs();
     if let Some(rejected) = rejected_access_token {
@@ -663,10 +662,7 @@ impl std::fmt::Debug for GoogleAiPlanTokenSnapshot {
 pub(crate) fn read_ai_plan_creds(
     path: &Path,
 ) -> Result<(GoogleAiPlanCredentials, DpopKey), KataLoginError> {
-    let bytes = std::fs::read(path).map_err(|source| KataLoginError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = read_owner_only(path, LoginFile::GoogleAiPlan)?;
     let creds: GoogleAiPlanCredentials =
         serde_json::from_slice(&bytes).map_err(|err| KataLoginError::Malformed {
             path: path.to_path_buf(),
@@ -697,6 +693,10 @@ pub(crate) fn inspect_google_ai_plan_state(path: &Path) -> LoginState {
             access_expires_at_s: creds.expires_at,
             refresh_token: !creds.refresh_token.trim().is_empty(),
         },
+        Err(KataLoginError::Absent { .. }) => LoginState::Absent,
+        Err(KataLoginError::Insecure { path, reason }) => {
+            LoginState::Insecure(format!("{}: {reason}", path.display()))
+        }
         Err(error) => LoginState::Malformed(error.to_string()),
     }
 }
@@ -710,7 +710,6 @@ pub(crate) async fn resolve_google_ai_plan_token(
     lock_wait: Duration,
     rejected_access_token: Option<&str>,
 ) -> Result<GoogleAiPlanTokenSnapshot, KataLoginError> {
-    check_path_owner_only(path, LoginFile::GoogleAiPlan)?;
     let (initial, initial_key) = read_ai_plan_creds(path)?;
     let now = now_u64_secs();
     if rejected_access_token.is_none() && initial.is_fresh(now) {
@@ -720,7 +719,6 @@ pub(crate) async fn resolve_google_ai_plan_token(
     let _in_proc = in_proc_lock.lock().await;
     let _flock = acquire_flock(lock_path_for(path), path, lock_wait).await?;
 
-    check_path_owner_only(path, LoginFile::GoogleAiPlan)?;
     let (current, key) = read_ai_plan_creds(path)?;
     let now = now_u64_secs();
     if let Some(rejected) = rejected_access_token {
@@ -1225,7 +1223,7 @@ async fn exchange_and_commit_ai_plan(
         access_token,
         refresh_token,
         expires_at: started.saturating_add(expires_in),
-        dpop_key: dpop.to_encoded_pkcs8(),
+        dpop_key: dpop.to_encoded_raw_scalar(),
         dpop_nonce: reply.nonce,
     };
     let _flock = acquire_flock(lock_path_for(&path), &path, LOCK_WAIT).await?;

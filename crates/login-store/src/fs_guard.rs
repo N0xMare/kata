@@ -1,8 +1,8 @@
 //! Owner-only filesystem checks, atomic `0600` writes, `flock` serialization,
 //! and shared HTTP/encoding utilities for `kata-login-store`.
 
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -107,28 +107,10 @@ pub fn check_logins_dir(dir: &Path, file: LoginFile) -> Result<(), KataLoginErro
     Ok(())
 }
 
-/// Check one login file: a regular file (not a symlink) with one link, owned
-/// by the effective uid, with no group or world bits.
-///
-/// # Errors
-/// [`KataLoginError::Absent`] when it does not exist;
-/// [`KataLoginError::Insecure`] otherwise.
-pub fn check_login_file(path: &Path, file: LoginFile) -> Result<(), KataLoginError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(KataLoginError::Absent {
-                file,
-                path: path.to_path_buf(),
-            });
-        }
-        Err(source) => {
-            return Err(KataLoginError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
+/// Validate `metadata` (from `symlink_metadata` or `fstat`) for one login or
+/// lock file: regular non-symlink, single hard link, owned by effective uid,
+/// with no group or world permission bits.
+fn validate_login_file_metadata(metadata: &Metadata, path: &Path) -> Result<(), KataLoginError> {
     let insecure = |reason: String| KataLoginError::Insecure {
         path: path.to_path_buf(),
         reason,
@@ -159,6 +141,31 @@ pub fn check_login_file(path: &Path, file: LoginFile) -> Result<(), KataLoginErr
         }
     }
     Ok(())
+}
+
+/// Check one login file: a regular file (not a symlink) with one link, owned
+/// by the effective uid, with no group or world bits.
+///
+/// # Errors
+/// [`KataLoginError::Absent`] when it does not exist;
+/// [`KataLoginError::Insecure`] otherwise.
+pub fn check_login_file(path: &Path, file: LoginFile) -> Result<(), KataLoginError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(KataLoginError::Absent {
+                file,
+                path: path.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(KataLoginError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    validate_login_file_metadata(&metadata, path)
 }
 
 /// Why a login path another account owns is refused. kata never proposes
@@ -193,15 +200,6 @@ pub(crate) fn check_file(dir: &Path, file: LoginFile) -> Result<PathBuf, KataLog
     Ok(path)
 }
 
-/// Check both the parent logins directory and `path` itself for owner-only permissions
-/// before reading or refreshing an already-resolved login file path.
-pub(crate) fn check_path_owner_only(path: &Path, file: LoginFile) -> Result<(), KataLoginError> {
-    if let Some(dir) = path.parent() {
-        check_logins_dir(dir, file)?;
-    }
-    check_login_file(path, file)
-}
-
 /// Create the logins directory (and its parents) owner-only, or check the one
 /// that exists.
 ///
@@ -225,12 +223,88 @@ pub fn ensure_logins_dir(dir: &Path, file: LoginFile) -> Result<(), KataLoginErr
     check_logins_dir(dir, file)
 }
 
-/// Read an API key file: one line, the trailing newline dropped.
-pub(crate) fn read_api_key(path: &Path) -> Result<String, KataLoginError> {
-    let bytes = std::fs::read(path).map_err(|source| KataLoginError::Io {
+/// Open `path` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verify
+/// the parent logins directory and `fstat` the opened descriptor for owner-only
+/// regular single-link metadata, and read its full contents without TOCTOU.
+pub(crate) fn read_owner_only(path: &Path, file: LoginFile) -> Result<Vec<u8>, KataLoginError> {
+    if let Some(dir) = path.parent() {
+        check_logins_dir(dir, file)?;
+    }
+    #[cfg(unix)]
+    let mut handle = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| match errno {
+            rustix::io::Errno::NOENT => KataLoginError::Absent {
+                file,
+                path: path.to_path_buf(),
+            },
+            rustix::io::Errno::LOOP => KataLoginError::Insecure {
+                path: path.to_path_buf(),
+                reason: "it must be a regular file, not a symlink".into(),
+            },
+            other => KataLoginError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::from(other),
+            },
+        })?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut handle = {
+        check_login_file(path, file)?;
+        File::open(path).map_err(|source| {
+            if source.kind() == ErrorKind::NotFound {
+                KataLoginError::Absent {
+                    file,
+                    path: path.to_path_buf(),
+                }
+            } else {
+                KataLoginError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })?
+    };
+
+    let metadata = handle.metadata().map_err(|source| KataLoginError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    validate_login_file_metadata(&metadata, path)?;
+
+    let mut bytes = Vec::new();
+    handle
+        .read_to_end(&mut bytes)
+        .map_err(|source| KataLoginError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(bytes)
+}
+
+/// Like [`read_owner_only`], returning `Ok(None)` when `path` does not exist
+/// while still refusing insecure files fail-closed.
+pub(crate) fn read_owner_only_optional(
+    path: &Path,
+    file: LoginFile,
+) -> Result<Option<Vec<u8>>, KataLoginError> {
+    match read_owner_only(path, file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(KataLoginError::Absent { .. }) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// Read an API key file: one line, the trailing newline dropped.
+pub(crate) fn read_api_key(path: &Path, file: LoginFile) -> Result<String, KataLoginError> {
+    let bytes = read_owner_only(path, file)?;
     let text = String::from_utf8(bytes).map_err(|_| KataLoginError::Malformed {
         path: path.to_path_buf(),
         detail: "not UTF-8".into(),
@@ -361,7 +435,8 @@ pub(crate) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), KataLogi
     File::open(dir).and_then(|d| d.sync_all()).map_err(io)
 }
 
-/// Acquire an exclusive OS `flock` on `lock_path`, waiting at most `wait`.
+/// Acquire an exclusive OS `flock` on `lock_path`, creating it (`0600`) if
+/// absent and waiting at most `wait`.
 ///
 /// The wait uses the kernel's blocking `flock` on a blocking thread so waiters
 /// wake immediately upon release. A timed-out wait returns at `wait` and leaves
@@ -371,18 +446,43 @@ pub(crate) async fn acquire_flock(
     target_path: &Path,
     wait: Duration,
 ) -> Result<File, KataLoginError> {
+    acquire_flock_inner(lock_path, target_path, wait, true)
+        .await?
+        .ok_or_else(|| KataLoginError::Refresh {
+            path: target_path.to_path_buf(),
+            detail: "lockfile unexpectedly absent when opened with O_CREAT".into(),
+        })
+}
+
+/// Acquire an exclusive OS `flock` on `lock_path` only if it already exists
+/// (opened without `O_CREAT`, avoiding any `exists()` TOCTOU race or creating
+/// a stray `.lock` file during logout).
+pub(crate) async fn acquire_flock_if_exists(
+    lock_path: PathBuf,
+    target_path: &Path,
+    wait: Duration,
+) -> Result<Option<File>, KataLoginError> {
+    acquire_flock_inner(lock_path, target_path, wait, false).await
+}
+
+async fn acquire_flock_inner(
+    lock_path: PathBuf,
+    target_path: &Path,
+    wait: Duration,
+    create: bool,
+) -> Result<Option<File>, KataLoginError> {
     let lp = lock_path.clone();
-    let waiting = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
-        let file = open_lock_file_nofollow(&lp)?;
-        file.lock()?;
-        Ok(file)
+    let waiting = tokio::task::spawn_blocking(move || -> Result<Option<File>, KataLoginError> {
+        let Some(file) = open_lock_file_nofollow(&lp, create)? else {
+            return Ok(None);
+        };
+        file.lock()
+            .map_err(|source| KataLoginError::Io { path: lp, source })?;
+        Ok(Some(file))
     });
     match tokio::time::timeout(wait, waiting).await {
         Ok(Ok(Ok(file))) => Ok(file),
-        Ok(Ok(Err(source))) => Err(KataLoginError::Io {
-            path: lock_path,
-            source,
-        }),
+        Ok(Ok(Err(error))) => Err(error),
         Ok(Err(join_err)) => Err(KataLoginError::Refresh {
             path: target_path.to_path_buf(),
             detail: format!("locking task failed: {join_err}"),
@@ -394,29 +494,55 @@ pub(crate) async fn acquire_flock(
     }
 }
 
-/// Open or create a `0600` companion lockfile without following symlinks on Unix.
-fn open_lock_file_nofollow(path: &Path) -> std::io::Result<File> {
+/// Open (and optionally create) a `0600` companion lockfile without following
+/// symlinks, then `fstat`-verify its owner, mode, regularity, and link count.
+fn open_lock_file_nofollow(path: &Path, create: bool) -> Result<Option<File>, KataLoginError> {
     #[cfg(unix)]
-    {
+    let file = {
         use rustix::fs::{Mode, OFlags};
 
-        let fd = rustix::fs::open(
-            path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(std::io::Error::from)?;
-        Ok(File::from(fd))
-    }
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if create {
+            flags |= OFlags::CREATE;
+        }
+        match rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(KataLoginError::Insecure {
+                    path: path.to_path_buf(),
+                    reason: "it must be a regular file, not a symlink".into(),
+                });
+            }
+            Err(other) => {
+                return Err(KataLoginError::Io {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::from(other),
+                });
+            }
+        }
+    };
     #[cfg(not(unix))]
-    {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    }
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(create).truncate(false);
+        match opts.open(path) {
+            Ok(file) => file,
+            Err(err) if !create && err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(KataLoginError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+    let metadata = file.metadata().map_err(|source| KataLoginError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    validate_login_file_metadata(&metadata, path)?;
+    Ok(Some(file))
 }
 
 /// Run `future` to completion on a dedicated current-thread Tokio runtime on

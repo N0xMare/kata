@@ -30,7 +30,8 @@ use crate::fs_guard::{
 };
 use crate::google::{
     AntigravityCredentials, GoogleAiPlanClient, GoogleAiPlanCredentials, GoogleAiPlanEndpoints,
-    GoogleAntigravityConfig, resolve_google_ai_plan_token, resolve_google_antigravity_token,
+    GoogleAntigravityConfig, login_google_ai_plan_browser_on, login_google_ai_plan_manual_on,
+    resolve_google_ai_plan_token, resolve_google_antigravity_token,
 };
 use crate::*;
 
@@ -2425,7 +2426,7 @@ async fn refresh_handle_refuses_midflight_permission_drift_and_symlink_lockfile(
         "expected Insecure on 0644 drift, got {err:?}"
     );
 
-    // 2. Restore 0600, replace `.lock` with a symlink -> `O_NOFOLLOW` must refuse with IO error.
+    // 2. Restore 0600, replace `.lock` with a symlink -> `O_NOFOLLOW` must refuse as Insecure.
     set_mode(&path, 0o600);
     let lock = lock_path_for(&path);
     let _ = std::fs::remove_file(&lock);
@@ -2434,9 +2435,46 @@ async fn refresh_handle_refuses_midflight_permission_drift_and_symlink_lockfile(
     symlink(&decoy, &lock).unwrap();
     let err = handle.resolve().await.unwrap_err();
     assert!(
-        matches!(err, KataLoginError::Io { .. }),
-        "expected ELOOP Io refusal on symlink lockfile, got {err:?}"
+        matches!(err, KataLoginError::Insecure { .. }),
+        "expected Insecure refusal on symlink lockfile, got {err:?}"
     );
+
+    // 3. Replace `.lock` with a group-readable regular file (0644) -> fstat must refuse as Insecure.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    set_mode(&lock, 0o644);
+    let err = handle.resolve().await.unwrap_err();
+    assert!(
+        matches!(err, KataLoginError::Insecure { .. }),
+        "expected Insecure refusal on 0644 lockfile, got {err:?}"
+    );
+
+    // 4. `commit_chatgpt_seed` refuses an existing insecure (0644) login file before reading prev_rev.
+    set_mode(&lock, 0o600);
+    set_mode(&path, 0o644);
+    let err = commit_chatgpt_seed(
+        &dir,
+        expired.clone(),
+        "rt-new".to_owned(),
+        "acct-drift".to_owned(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, KataLoginError::Insecure { .. }),
+        "expected Insecure refusal on commit over 0644 login file, got {err:?}"
+    );
+
+    // 5. `logout` refuses an insecure (0755) logins directory fail-closed.
+    set_mode(&path, 0o600);
+    set_mode(&dir, 0o755);
+    let err = logout(&dir, LoginProvider::Openai).unwrap_err();
+    assert!(
+        matches!(err, KataLoginError::Insecure { .. }),
+        "expected Insecure refusal on logout in 0755 logins_dir, got {err:?}"
+    );
+    set_mode(&dir, 0o700);
 }
 
 #[tokio::test]
@@ -2519,4 +2557,299 @@ async fn chatgpt_409_supersede_adopts_concurrently_updated_disk_state() {
         "expected Expired refusal when 409 has no newer disk state, got {err:?}"
     );
     server.await.unwrap();
+}
+
+#[test]
+fn claude_default_binding_matches_nanocode_subscription_config_hash() {
+    // Must match `nanocode_backend_claude::subscription::ClaudeSubscription::new`
+    // struct field declaration order byte-for-byte.
+    assert_eq!(
+        ClaudeEndpoints::default().default_binding(),
+        "VRaMPVzLo8ZuzmpeFENCOPBz_-s6XHPye6-AwLFu2rw"
+    );
+}
+
+#[tokio::test]
+async fn google_ai_plan_browser_and_manual_logins_persist_32_byte_raw_dpop_scalar() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn run_mock_plan_token_server(
+        listener: tokio::net::TcpListener,
+        expected_nonce: Arc<Mutex<String>>,
+        seen_pubkeys: Arc<Mutex<Vec<[u8; 65]>>>,
+        token_url: String,
+    ) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0_u8; 16_384];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let dpop_header = req
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("dpop").then(|| v.trim().to_owned())
+            })
+            .expect("missing DPoP header on token exchange");
+        let verified = verify_dpop_proof(&dpop_header).unwrap();
+        assert_eq!(verified.htm, "POST");
+        assert_eq!(verified.htu, token_url);
+        seen_pubkeys
+            .lock()
+            .unwrap()
+            .push(verified.public_key_uncompressed);
+
+        let nonce = expected_nonce.lock().unwrap().clone();
+        let id_tok = jwt(&serde_json::json!({
+            "iss": "https://accounts.google.com",
+            "aud": "plan-client-id-1",
+            "nonce": nonce,
+            "exp": now_u64_secs() + 3_600,
+        }));
+        let body = serde_json::json!({
+            "access_token": "plan-at-fresh",
+            "refresh_token": "plan-rt-fresh",
+            "expires_in": 3600,
+            "scope": "openid email https://www.googleapis.com/auth/generative-language.peruserquota",
+            "id_token": id_tok,
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDPoP-Nonce: nonce-initial\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    // 1. Manual login flow
+    let (_tmp_m, dir_m) = logins();
+    let listener_m = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_m = listener_m.local_addr().unwrap();
+    let token_url_m = format!("http://{addr_m}/oauth2/token");
+    let nonce_m = Arc::new(Mutex::new(String::new()));
+    let pubkeys_m = Arc::new(Mutex::new(Vec::new()));
+    let srv_m = tokio::spawn(run_mock_plan_token_server(
+        listener_m,
+        Arc::clone(&nonce_m),
+        Arc::clone(&pubkeys_m),
+        token_url_m.clone(),
+    ));
+    let endpoints_m = GoogleAiPlanEndpoints {
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+        token_url: token_url_m,
+    };
+    let client_m = GoogleAiPlanClient {
+        client_id: "plan-client-id-1".to_owned(),
+        client_secret: "plan-client-secret-1".to_owned(),
+    };
+    let callback_m = Arc::new(Mutex::new(String::new()));
+    let cb_slot_m = Arc::clone(&callback_m);
+    let nonce_slot_m = Arc::clone(&nonce_m);
+    let acct_m = login_google_ai_plan_manual_on(
+        &dir_m,
+        &endpoints_m,
+        client_m,
+        move |auth_url| {
+            let parsed = reqwest::Url::parse(auth_url).unwrap();
+            let mut state = String::new();
+            let mut redirect = String::new();
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "state" => state = v.into_owned(),
+                    "redirect_uri" => redirect = v.into_owned(),
+                    "nonce" => *nonce_slot_m.lock().unwrap() = v.into_owned(),
+                    _ => {}
+                }
+            }
+            *cb_slot_m.lock().unwrap() = format!("{redirect}?code=manual-code-1&state={state}");
+        },
+        async move { Ok(callback_m.lock().unwrap().clone()) },
+    )
+    .await
+    .unwrap();
+    srv_m.await.unwrap();
+    assert_eq!(acct_m.client_id, "plan-client-id-1");
+
+    let raw_m: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(LoginFile::GoogleAiPlan.path(&dir_m)).unwrap())
+            .unwrap();
+    let dpop_encoded_m = raw_m["dpop_key"].as_str().unwrap();
+    let dpop_bytes_m = URL_SAFE_NO_PAD.decode(dpop_encoded_m).unwrap();
+    assert_eq!(
+        dpop_bytes_m.len(),
+        32,
+        "google-ai-plan.json must persist 32-byte raw P-256 scalar for nanocode compatibility, got {} bytes",
+        dpop_bytes_m.len()
+    );
+    let reloaded_m = DpopKey::from_encoded(dpop_encoded_m).unwrap();
+    assert_eq!(
+        reloaded_m.public_key_uncompressed(),
+        &pubkeys_m.lock().unwrap()[0]
+    );
+    assert!(matches!(
+        login_state(&dir_m, LoginFile::GoogleAiPlan),
+        LoginState::GoogleAiPlan { .. }
+    ));
+
+    // 2. Browser loopback login flow
+    let (_tmp_b, dir_b) = logins();
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let token_url_b = format!("http://{addr_b}/oauth2/token");
+    let nonce_b = Arc::new(Mutex::new(String::new()));
+    let pubkeys_b = Arc::new(Mutex::new(Vec::new()));
+    let srv_b = tokio::spawn(run_mock_plan_token_server(
+        listener_b,
+        Arc::clone(&nonce_b),
+        Arc::clone(&pubkeys_b),
+        token_url_b.clone(),
+    ));
+    let endpoints_b = GoogleAiPlanEndpoints {
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+        token_url: token_url_b,
+    };
+    let client_b = GoogleAiPlanClient {
+        client_id: "plan-client-id-1".to_owned(),
+        client_secret: "plan-client-secret-1".to_owned(),
+    };
+    let nonce_slot_b = Arc::clone(&nonce_b);
+    let acct_b = login_google_ai_plan_browser_on(&dir_b, &endpoints_b, client_b, move |auth_url| {
+        let parsed = reqwest::Url::parse(auth_url).unwrap();
+        let mut state = String::new();
+        let mut redirect = String::new();
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "state" => state = v.into_owned(),
+                "redirect_uri" => redirect = v.into_owned(),
+                "nonce" => *nonce_slot_b.lock().unwrap() = v.into_owned(),
+                _ => {}
+            }
+        }
+        let cb_url = format!("{redirect}?code=browser-code-1&state={state}");
+        std::thread::spawn(move || {
+            let parsed_cb = reqwest::Url::parse(&cb_url).unwrap();
+            let host = parsed_cb.host_str().unwrap();
+            let port = parsed_cb.port().unwrap();
+            let path_and_query = match parsed_cb.query() {
+                Some(q) => format!("{}?{q}", parsed_cb.path()),
+                None => parsed_cb.path().to_owned(),
+            };
+            let mut stream = std::net::TcpStream::connect((host, port)).unwrap();
+            let req = format!(
+                "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = stream.read_to_end(&mut resp);
+        });
+    })
+    .await
+    .unwrap();
+    srv_b.await.unwrap();
+    assert_eq!(acct_b.client_id, "plan-client-id-1");
+
+    let raw_b: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(LoginFile::GoogleAiPlan.path(&dir_b)).unwrap())
+            .unwrap();
+    let dpop_encoded_b = raw_b["dpop_key"].as_str().unwrap();
+    let dpop_bytes_b = URL_SAFE_NO_PAD.decode(dpop_encoded_b).unwrap();
+    assert_eq!(
+        dpop_bytes_b.len(),
+        32,
+        "browser login must persist 32-byte raw P-256 scalar, got {} bytes",
+        dpop_bytes_b.len()
+    );
+    let reloaded_b = DpopKey::from_encoded(dpop_encoded_b).unwrap();
+    assert_eq!(
+        reloaded_b.public_key_uncompressed(),
+        &pubkeys_b.lock().unwrap()[0]
+    );
+}
+
+#[tokio::test]
+async fn google_ai_plan_refresh_retries_invalid_dpop_proof_with_server_date_header() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_tmp, dir) = logins();
+    let path = LoginFile::GoogleAiPlan.path(&dir);
+    let scalar = [7_u8; 32];
+    let creds = GoogleAiPlanCredentials {
+        client: GoogleAiPlanClient {
+            client_id: "plan-skew-client".to_owned(),
+            client_secret: "plan-skew-secret".to_owned(),
+        },
+        access_token: "plan-expired-at".to_owned(),
+        refresh_token: "plan-skew-rt".to_owned(),
+        expires_at: now_u64_secs().saturating_sub(30),
+        dpop_key: URL_SAFE_NO_PAD.encode(scalar),
+        dpop_nonce: None,
+    };
+    write_owner_only(&path, &serde_json::to_vec(&creds).unwrap()).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token_url = format!("http://{addr}/oauth2/token");
+    let token_url_srv = token_url.clone();
+    // Wed, 21 Oct 2015 07:28:00 GMT == Unix 1445412480
+    const SERVER_DATE_HEADER: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const SERVER_DATE_SECS: u64 = 1_445_412_480;
+
+    let server = tokio::spawn(async move {
+        let mut seen_iats = Vec::new();
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 16_384];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let dpop_header = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("dpop").then(|| v.trim().to_owned())
+                })
+                .expect("missing DPoP header");
+            let verified = verify_dpop_proof(&dpop_header).unwrap();
+            assert_eq!(verified.htm, "POST");
+            assert_eq!(verified.htu, token_url_srv);
+            seen_iats.push(verified.iat);
+            if attempt == 0 {
+                let body =
+                    r#"{"error":"invalid_dpop_proof","error_description":"iat out of window"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nDate: {SERVER_DATE_HEADER}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            } else {
+                let body = serde_json::json!({
+                    "access_token": "plan-skew-refreshed-at",
+                    "refresh_token": "plan-skew-rt-2",
+                    "expires_in": 3600,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        }
+        seen_iats
+    });
+
+    let endpoints = GoogleAiPlanEndpoints {
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+        token_url,
+    };
+    let in_proc = Arc::new(tokio::sync::Mutex::new(()));
+    let snap = resolve_google_ai_plan_token(&path, &endpoints, &in_proc, LOCK_WAIT, None)
+        .await
+        .unwrap();
+    let seen_iats = server.await.unwrap();
+    assert_eq!(snap.access_token, "plan-skew-refreshed-at");
+    assert_eq!(seen_iats.len(), 2);
+    assert_ne!(seen_iats[0], SERVER_DATE_SECS);
+    assert_eq!(
+        seen_iats[1], SERVER_DATE_SECS,
+        "retry DPoP proof must adopt the server Date header timestamp"
+    );
 }

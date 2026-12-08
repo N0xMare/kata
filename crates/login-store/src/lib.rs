@@ -62,8 +62,8 @@ pub use google::{
 use chatgpt::{inspect_chatgpt_state, resolve_chatgpt_token};
 use claude::{ClaudeEndpoints, inspect_claude_state, resolve_claude_token};
 use fs_guard::{
-    acquire_flock, check_file, lock_path_for, on_own_runtime, read_api_key, sweep_crashed_copies,
-    validate_api_key, write_owner_only,
+    acquire_flock_if_exists, check_file, lock_path_for, on_own_runtime, read_api_key,
+    sweep_crashed_copies, validate_api_key, write_owner_only,
 };
 use google::{
     GoogleAiPlanEndpoints, GoogleAntigravityConfig, inspect_google_ai_plan_state,
@@ -740,7 +740,7 @@ pub fn load_for_provider(
     let path = check_file(logins_dir, file)?;
     match file {
         LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
-            let key = read_api_key(&path)?;
+            let key = read_api_key(&path, file)?;
             let auth = WorkerAuth::api_key(kind, key.clone());
             Ok(LoadedLogin {
                 auth,
@@ -910,8 +910,12 @@ pub fn login_state(logins_dir: &Path, file: LoginFile) -> LoginState {
     };
     match file {
         LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
-            match read_api_key(&path) {
+            match read_api_key(&path, file) {
                 Ok(_) => LoginState::ApiKey,
+                Err(KataLoginError::Absent { .. }) => LoginState::Absent,
+                Err(KataLoginError::Insecure { path, reason }) => {
+                    LoginState::Insecure(format!("{}: {reason}", path.display()))
+                }
                 Err(error) => LoginState::Malformed(error.to_string()),
             }
         }
@@ -958,6 +962,12 @@ pub fn remove_provider(
 /// Remove every login file of `provider` from `logins_dir`, and every
 /// temporary copy a crashed write of one left behind.
 pub fn logout(logins_dir: &Path, provider: LoginProvider) -> Result<Removed, KataLoginError> {
+    let first_file = provider.files()[0];
+    match check_logins_dir(logins_dir, first_file) {
+        Ok(()) => {}
+        Err(KataLoginError::Absent { .. }) => return Ok(Removed::default()),
+        Err(other) => return Err(other),
+    }
     let mut removed = Removed::default();
     for file in provider.files() {
         let path = file.path(logins_dir);
@@ -969,8 +979,8 @@ pub fn logout(logins_dir: &Path, provider: LoginProvider) -> Result<Removed, Kat
                 | LoginFile::GoogleAntigravity
                 | LoginFile::GoogleAiPlan
         );
-        let lock = if takes_lock && lock_path.exists() {
-            Some(on_own_runtime(acquire_flock(lock_path, &path, LOCK_WAIT))?)
+        let lock = if takes_lock {
+            on_own_runtime(acquire_flock_if_exists(lock_path, &path, LOCK_WAIT))?
         } else {
             None
         };

@@ -2,7 +2,6 @@
 //! browser PKCE flow, device-code flow, and single-flight `flock`-serialized
 //! rotating-token refresher.
 
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::fs_guard::{
-    acquire_flock, check_path_owner_only, encode_form, ensure_logins_dir, issuer_http_client,
-    lock_path_for, now_ms, pkce_s256_challenge, random_urlsafe, read_bounded_response,
+    acquire_flock, encode_form, ensure_logins_dir, issuer_http_client, lock_path_for, now_ms,
+    pkce_s256_challenge, random_urlsafe, read_bounded_response, read_owner_only_optional,
     sweep_crashed_copies, truncate_err, write_owner_only,
 };
 use crate::{
@@ -182,22 +181,14 @@ pub(crate) fn parse_chatgpt_store(
     })
 }
 
-/// Read `openai-chatgpt.json`; returns revision 0 / empty state when absent.
+/// Read `openai-chatgpt.json` via `O_NOFOLLOW | O_NONBLOCK` + `fstat`;
+/// returns revision 0 / empty state when absent and refuses insecure files fail-closed.
 pub(crate) fn read_chatgpt_store(path: &Path) -> Result<ChatGptStoreSnapshot, KataLoginError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(ChatGptStoreSnapshot {
-                revision: 0,
-                state: PersistedChatGptState::default(),
-            });
-        }
-        Err(source) => {
-            return Err(KataLoginError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+    let Some(bytes) = read_owner_only_optional(path, LoginFile::OpenAiChatGpt)? else {
+        return Ok(ChatGptStoreSnapshot {
+            revision: 0,
+            state: PersistedChatGptState::default(),
+        });
     };
     parse_chatgpt_store(path, &bytes)
 }
@@ -226,6 +217,10 @@ pub(crate) fn encode_chatgpt_store(
 pub(crate) fn inspect_chatgpt_state(path: &Path) -> LoginState {
     let snapshot = match read_chatgpt_store(path) {
         Ok(snapshot) => snapshot,
+        Err(KataLoginError::Absent { .. }) => return LoginState::Absent,
+        Err(KataLoginError::Insecure { path, reason }) => {
+            return LoginState::Insecure(format!("{}: {reason}", path.display()));
+        }
         Err(error) => return LoginState::Malformed(error.to_string()),
     };
     let Some(cred) = snapshot.state.credential else {
@@ -276,10 +271,9 @@ pub(crate) async fn commit_chatgpt_seed(
     let path = LoginFile::OpenAiChatGpt.path(logins_dir);
     let _lock = acquire_flock(lock_path_for(&path), &path, LOCK_WAIT).await?;
 
-    let prev_rev = match std::fs::read(&path) {
-        Ok(bytes) => parse_chatgpt_store(&path, &bytes).map_or(0, |s| s.revision),
-        Err(err) if err.kind() == ErrorKind::NotFound => 0,
-        Err(source) => return Err(KataLoginError::Io { path, source }),
+    let prev_rev = match read_owner_only_optional(&path, LoginFile::OpenAiChatGpt)? {
+        Some(bytes) => parse_chatgpt_store(&path, &bytes).map_or(0, |s| s.revision),
+        None => 0,
     };
     let next_rev = prev_rev.wrapping_add(1);
     let expires_at = jwt_exp_ms(&access_token);
@@ -322,7 +316,6 @@ pub(crate) async fn resolve_chatgpt_token(
     lock_wait: Duration,
     rejected_access_token: Option<&str>,
 ) -> Result<ChatGptTokenSnapshot, KataLoginError> {
-    check_path_owner_only(path, LoginFile::OpenAiChatGpt)?;
     let initial = read_chatgpt_store(path)?;
     let initial_cred = initial
         .state
@@ -356,9 +349,8 @@ pub(crate) async fn resolve_chatgpt_token(
     let _in_proc = in_proc_lock.lock().await;
     let _flock = acquire_flock(lock_path_for(path), path, lock_wait).await?;
 
-    // Re-verify permissions and re-read disk under lock so waiters adopt any
-    // rotation already committed and never read a file whose mode drifted.
-    check_path_owner_only(path, LoginFile::OpenAiChatGpt)?;
+    // Re-read disk via O_NOFOLLOW + fstat under lock so waiters adopt any
+    // rotation already committed and refuse a file whose mode drifted.
     let current = read_chatgpt_store(path)?;
     let current_cred = current
         .state
@@ -429,7 +421,6 @@ pub(crate) async fn resolve_chatgpt_token(
             superseded_hint,
         }) => {
             if superseded_hint
-                && let Ok(()) = check_path_owner_only(path, LoginFile::OpenAiChatGpt)
                 && let Ok(reread) = read_chatgpt_store(path)
                 && let Some(reread_cred) = reread.state.credential
                 && !reread_cred.access_token.trim().is_empty()

@@ -163,7 +163,7 @@ pub fn check_login(logins_dir: &Path, file: LoginFile, hosts: &CheckHosts) -> Lo
     let url = hosts.read_url(file);
     let checked = match file {
         LoginFile::OpenAiApiKey | LoginFile::AnthropicApiKey | LoginFile::GoogleApiKey => {
-            let key = match read_api_key(&path) {
+            let key = match read_api_key(&path, file) {
                 Ok(key) => key,
                 Err(error) => return LoginCheck::Refused(error.to_string()),
             };

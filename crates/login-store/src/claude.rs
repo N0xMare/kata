@@ -2,7 +2,6 @@
 //! browser PKCE + manual code-paste flows, profile validation, and single-flight
 //! `flock`-serialized token refresh.
 
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +13,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::fs_guard::{
-    acquire_flock, check_path_owner_only, ensure_logins_dir, issuer_http_client, lock_path_for,
-    now_u64_ms, pct_encode, pkce_s256_challenge, random_urlsafe, read_bounded_response,
-    sweep_crashed_copies, truncate_err, write_owner_only,
+    acquire_flock, ensure_logins_dir, issuer_http_client, lock_path_for, now_u64_ms, pct_encode,
+    pkce_s256_challenge, random_urlsafe, read_bounded_response, read_owner_only,
+    read_owner_only_optional, sweep_crashed_copies, truncate_err, write_owner_only,
 };
 use crate::{
     ClaudeAccount, DEFAULT_CLAUDE_AUTHORIZE_URL, DEFAULT_CLAUDE_CLIENT_ID,
@@ -57,20 +56,36 @@ impl Default for ClaudeEndpoints {
     }
 }
 
+/// Canonical field-ordered config struct matching
+/// `nanocode_backend_claude::subscription::ClaudeSubscriptionConfig` so
+/// `serde_json::to_vec` produces the exact byte sequence hashed into `binding`.
+#[derive(Serialize)]
+struct ClaudeBindingConfig<'a> {
+    authorize_url: &'a str,
+    token_url: &'a str,
+    profile_url: &'a str,
+    manual_redirect_uri: &'a str,
+    client_id: &'a str,
+    scopes: &'static [&'static str],
+    refresh_margin_millis: u64,
+    login_ttl_millis: u64,
+    allow_loopback_http: bool,
+}
+
 impl ClaudeEndpoints {
     /// Compute the canonical config binding digest matching legacy `ClaudeSubscriptionConfig`.
     pub(crate) fn default_binding(&self) -> String {
-        let canonical = serde_json::json!({
-            "authorize_url": self.authorize_url,
-            "token_url": self.token_url,
-            "profile_url": self.profile_url,
-            "manual_redirect_uri": self.manual_redirect_uri,
-            "client_id": self.client_id,
-            "scopes": DEFAULT_CLAUDE_SCOPES,
-            "refresh_margin_millis": self.refresh_margin_ms,
-            "login_ttl_millis": 15 * 60 * 1_000_u64,
-            "allow_loopback_http": false,
-        });
+        let canonical = ClaudeBindingConfig {
+            authorize_url: &self.authorize_url,
+            token_url: &self.token_url,
+            profile_url: &self.profile_url,
+            manual_redirect_uri: &self.manual_redirect_uri,
+            client_id: &self.client_id,
+            scopes: DEFAULT_CLAUDE_SCOPES,
+            refresh_margin_millis: self.refresh_margin_ms,
+            login_ttl_millis: 15 * 60 * 1_000_u64,
+            allow_loopback_http: false,
+        };
         URL_SAFE_NO_PAD.encode(Sha256::digest(
             serde_json::to_vec(&canonical).unwrap_or_default(),
         ))
@@ -295,20 +310,17 @@ pub(crate) fn encode_claude_record(
 }
 
 fn read_claude_file(path: &Path) -> Result<ParsedClaudeFile, KataLoginError> {
-    let bytes = std::fs::read(path).map_err(|source| KataLoginError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = read_owner_only(path, LoginFile::AnthropicClaude)?;
     parse_claude_bytes(path, &bytes)
 }
 
 /// Offline inspection of `anthropic-claude.json`.
 pub(crate) fn inspect_claude_state(path: &Path) -> LoginState {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => return LoginState::Malformed(error.to_string()),
-    };
-    match parse_claude_bytes(path, &bytes) {
+    match read_claude_file(path) {
+        Err(KataLoginError::Absent { .. }) => LoginState::Absent,
+        Err(KataLoginError::Insecure { path, reason }) => {
+            LoginState::Insecure(format!("{}: {reason}", path.display()))
+        }
         Err(error) => LoginState::Malformed(error.to_string()),
         Ok(ParsedClaudeFile::SignedOut { revision }) => LoginState::Claude {
             account_id: None,
@@ -336,7 +348,6 @@ pub(crate) async fn resolve_claude_token(
     lock_wait: Duration,
     rejected_access_token: Option<&str>,
 ) -> Result<ClaudeTokenSnapshot, KataLoginError> {
-    check_path_owner_only(path, LoginFile::AnthropicClaude)?;
     let initial = match read_claude_file(path)? {
         ParsedClaudeFile::Ready(rec) => rec,
         ParsedClaudeFile::SignedOut { .. } => {
@@ -355,9 +366,8 @@ pub(crate) async fn resolve_claude_token(
     let _in_proc = in_proc_lock.lock().await;
     let _flock = acquire_flock(lock_path_for(path), path, lock_wait).await?;
 
-    // Re-verify permissions and re-read from disk under lock so concurrent waiters
+    // Re-read from disk via O_NOFOLLOW + fstat under lock so concurrent waiters
     // adopt any committed rotation and refuse a file whose mode drifted.
-    check_path_owner_only(path, LoginFile::AnthropicClaude)?;
     let current = match read_claude_file(path)? {
         ParsedClaudeFile::Ready(rec) => rec,
         ParsedClaudeFile::SignedOut { .. } => {
@@ -916,14 +926,13 @@ async fn exchange_and_commit_claude(
 
     let path = LoginFile::AnthropicClaude.path(logins_dir);
     let _flock = acquire_flock(lock_path_for(&path), &path, LOCK_WAIT).await?;
-    let prev_rev = match std::fs::read(&path) {
-        Ok(bytes) => match parse_claude_bytes(&path, &bytes) {
+    let prev_rev = match read_owner_only_optional(&path, LoginFile::AnthropicClaude)? {
+        Some(bytes) => match parse_claude_bytes(&path, &bytes) {
             Ok(ParsedClaudeFile::Ready(r)) => r.revision,
             Ok(ParsedClaudeFile::SignedOut { revision }) => revision,
             Err(_) => 0,
         },
-        Err(err) if err.kind() == ErrorKind::NotFound => 0,
-        Err(source) => return Err(KataLoginError::Io { path, source }),
+        None => 0,
     };
     let rec = ClaudeStoredRecord {
         revision: prev_rev.wrapping_add(1),

@@ -30,6 +30,7 @@ const P256_PKCS8_PUB_PREFIX: [u8; 5] = [0xa1, 0x44, 0x03, 0x42, 0x00];
 /// Validated ES256 (NIST P-256) DPoP signing key backed by `ring`.
 #[derive(Clone)]
 pub struct DpopKey {
+    raw_scalar: [u8; 32],
     pkcs8: Vec<u8>,
     public_key_uncompressed: [u8; 65],
 }
@@ -38,6 +39,7 @@ impl std::fmt::Debug for DpopKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DpopKey")
             .field("alg", &"ES256")
+            .field("raw_scalar", &"<redacted>")
             .field("pkcs8", &"<redacted>")
             .finish()
     }
@@ -81,7 +83,13 @@ impl DpopKey {
         if public_key_uncompressed[0] != 0x04 {
             return Err("P-256 public key is not uncompressed SEC1".to_owned());
         }
+        let raw_scalar = extract_p256_raw_scalar(pkcs8)?;
+        let derived = wrap_raw_p256_scalar_to_pkcs8(&raw_scalar)?;
+        if derived[73..138] != public_key_uncompressed {
+            return Err("P-256 PKCS#8 scalar does not match its public key".to_owned());
+        }
         Ok(Self {
+            raw_scalar,
             pkcs8: pkcs8.to_vec(),
             public_key_uncompressed,
         })
@@ -89,8 +97,9 @@ impl DpopKey {
 
     /// Decode a base64url (no-pad) DPoP key stored in `google-ai-plan.json`.
     ///
-    /// Accepts both canonical PKCS#8 v1 DER bytes (138 bytes) and legacy
-    /// 32-byte raw P-256 private scalars, promoting legacy scalars into
+    /// Accepts both canonical 32-byte raw P-256 private scalars (matching
+    /// `nanocode_backend_antigravity`'s `PlanCredentials.dpop_key` on-disk
+    /// format) and 138-byte PKCS#8 v1 DER bytes, promoting raw scalars into
     /// canonical PKCS#8 v1 DER validated by `ring`.
     pub fn from_encoded(encoded: &str) -> Result<Self, String> {
         let raw = URL_SAFE_NO_PAD
@@ -106,13 +115,26 @@ impl DpopKey {
         Self::from_pkcs8(&raw)
     }
 
+    /// Raw 32-byte big-endian NIST P-256 private scalar.
+    #[must_use]
+    pub const fn raw_scalar(&self) -> &[u8; 32] {
+        &self.raw_scalar
+    }
+
+    /// Canonical base64url (no-pad) encoding of the 32-byte raw P-256 private
+    /// scalar persisted in `google-ai-plan.json`.
+    #[must_use]
+    pub fn to_encoded_raw_scalar(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.raw_scalar)
+    }
+
     /// Canonical PKCS#8 v1 DER bytes of this keypair.
     #[must_use]
     pub fn pkcs8_bytes(&self) -> &[u8] {
         &self.pkcs8
     }
 
-    /// Canonical base64url (no-pad) encoding of the PKCS#8 v1 DER keypair.
+    /// Base64url (no-pad) encoding of the PKCS#8 v1 DER keypair.
     #[must_use]
     pub fn to_encoded_pkcs8(&self) -> String {
         URL_SAFE_NO_PAD.encode(&self.pkcs8)
@@ -276,6 +298,59 @@ pub fn verify_dpop_proof(jwt: &str) -> Result<VerifiedDpopProof, String> {
         nonce,
         public_key_uncompressed,
     })
+}
+
+/// Read one ASN.1 DER TLV `(value, rest)` expecting `expected_tag`.
+fn der_take_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), String> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| "truncated PKCS#8 DER".to_owned())?;
+    if tag != expected_tag {
+        return Err(format!("unexpected DER tag 0x{tag:02x}"));
+    }
+    let (&len_byte, rest) = rest
+        .split_first()
+        .ok_or_else(|| "truncated PKCS#8 DER length".to_owned())?;
+    let (len, rest) = if len_byte < 0x80 {
+        (usize::from(len_byte), rest)
+    } else {
+        let num_octets = usize::from(len_byte & 0x7f);
+        if num_octets == 0 || num_octets > 2 || rest.len() < num_octets {
+            return Err("invalid PKCS#8 DER length encoding".to_owned());
+        }
+        let mut len = 0_usize;
+        for &b in &rest[..num_octets] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, &rest[num_octets..])
+    };
+    if rest.len() < len {
+        return Err("truncated PKCS#8 DER payload".to_owned());
+    }
+    Ok(rest.split_at(len))
+}
+
+/// Extract the raw 32-byte big-endian P-256 private scalar from an RFC 5958
+/// PKCS#8 DER document wrapping an RFC 5915 `ECPrivateKey`.
+fn extract_p256_raw_scalar(pkcs8: &[u8]) -> Result<[u8; 32], String> {
+    if pkcs8.len() == 138
+        && pkcs8.starts_with(&P256_PKCS8_PREFIX)
+        && pkcs8[68..73] == P256_PKCS8_PUB_PREFIX
+    {
+        let mut scalar = [0_u8; 32];
+        scalar.copy_from_slice(&pkcs8[36..68]);
+        return Ok(scalar);
+    }
+    let (top, _) = der_take_tlv(pkcs8, 0x30)?;
+    let (_version, rest) = der_take_tlv(top, 0x02)?;
+    let (_alg_id, rest) = der_take_tlv(rest, 0x30)?;
+    let (private_key_octet, _) = der_take_tlv(rest, 0x04)?;
+    let (ec_priv_seq, _) = der_take_tlv(private_key_octet, 0x30)?;
+    let (_ec_version, rest) = der_take_tlv(ec_priv_seq, 0x02)?;
+    let (scalar_bytes, _) = der_take_tlv(rest, 0x04)?;
+    scalar_bytes
+        .try_into()
+        .map_err(|_| "P-256 ECPrivateKey scalar is not 32 bytes".to_owned())
 }
 
 /// Wrap a raw 32-byte NIST P-256 private scalar into a canonical 138-byte
