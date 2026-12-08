@@ -288,6 +288,8 @@ pub const fn worker_kind(frame: &WorkerFrame) -> &'static str {
         WorkerFrame::WriteFile { .. } => "write_file",
         WorkerFrame::RemoveFile { .. } => "remove_file",
         WorkerFrame::Shutdown { .. } => "shutdown",
+        WorkerFrame::StartHarness { .. } => "start_harness",
+        WorkerFrame::Harness { .. } => "harness",
     }
 }
 
@@ -640,6 +642,15 @@ async fn run(
                     break;
                 }
             }
+            WorkerFrame::StartHarness { id } => vec![ToolhostFrame::HarnessSpawnFailed {
+                id,
+                errno: 38,
+                message: "toolhost_double does not spawn kata-harness".to_owned(),
+            }],
+            WorkerFrame::Harness { .. } => vec![ToolhostFrame::Error {
+                id: None,
+                message: "harness_not_running: toolhost_double has no harness".to_owned(),
+            }],
         };
         for answer in answers {
             if write(&mut stdout, &answer).await.is_err() {

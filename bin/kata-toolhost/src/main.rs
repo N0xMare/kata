@@ -2,11 +2,13 @@
 //!
 //! A rootless runtime cannot exec a second process into a running container, so
 //! the one long-lived process kata places in a nanocode agent capsule is its init,
-//! and that init is this program. The harness runs in the worker; every tool call
-//! it makes arrives here as a `kata_toolhost_protocol::WorkerFrame` on stdin, and
-//! every process it asks for is a child of this one. Answers leave as
+//! and that init is this program. Frames arrive as
+//! `kata_toolhost_protocol::WorkerFrame` on stdin and answers leave as
 //! `ToolhostFrame`s on stdout; stderr carries plain-text diagnostics and never a
-//! frame.
+//! frame. Under protocol v3 `StartHarness` spawns the sibling `kata-harness`
+//! binary over a `CLOEXEC` socketpair with an empty environment, routes its
+//! local tool requests inside the capsule, and relays opaque `Harness` chunks
+//! between the worker and the harness.
 //!
 //! # What ends it
 //!
@@ -67,6 +69,7 @@
 //! `/proc/<pid>/task` under load.
 
 mod files;
+mod harness;
 mod host;
 mod procs;
 mod session;

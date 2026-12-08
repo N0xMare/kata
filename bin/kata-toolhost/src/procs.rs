@@ -8,9 +8,11 @@
 //! an orphan is re-parented to the nearest child subreaper, which this process
 //! is, and as a pid namespace's init every other process in the namespace
 //! descends from it. So the set [`kill_descendants`] kills is "every process whose
-//! parent chain reaches this one", read from `/proc/<pid>/stat`. A process forked
-//! between the listing and the kill is a descendant the next pass finds; a killed
-//! process cannot fork, so the passes converge.
+//! parent chain reaches this one" (optionally excluding one named subtree such
+//! as `kata-harness` and its Code Mode children during a harness-originated
+//! `KillAll`), read from `/proc/<pid>/stat`. A process forked between the
+//! listing and the kill is a descendant the next pass finds; a killed process
+//! cannot fork, so the passes converge.
 //!
 //! Each kill goes through a pidfd opened on the listed pid and is sent only when
 //! the process behind that pidfd still has the start time the listing read, so a
@@ -23,7 +25,7 @@ use std::collections::HashMap;
 use rustix::process::{Pid, PidfdFlags, Signal, WaitOptions, WaitStatus};
 
 /// One process as its `/proc/<pid>/stat` states it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     pid: i32,
     parent: i32,
@@ -78,9 +80,14 @@ fn scan() -> Vec<Entry> {
     .collect()
 }
 
-/// Every process whose parent chain reaches `ancestor`, zombies included.
-fn descendants(ancestor: i32) -> Vec<Entry> {
-    let entries = scan();
+/// Every process in `entries` whose parent chain reaches `ancestor`, zombies
+/// included, excluding `exclude_root` and its entire transitive subtree when
+/// `exclude_root` is `Some`.
+fn descendants_from_entries(
+    ancestor: i32,
+    entries: Vec<Entry>,
+    exclude_root: Option<i32>,
+) -> Vec<Entry> {
     let mut children: HashMap<i32, Vec<Entry>> = HashMap::new();
     for entry in entries {
         children.entry(entry.parent).or_default().push(entry);
@@ -89,19 +96,31 @@ fn descendants(ancestor: i32) -> Vec<Entry> {
     let mut frontier = vec![ancestor];
     while let Some(parent) = frontier.pop() {
         if let Some(below) = children.remove(&parent) {
-            frontier.extend(below.iter().map(|entry| entry.pid));
-            found.extend(below);
+            for entry in below {
+                if exclude_root == Some(entry.pid) {
+                    continue;
+                }
+                frontier.push(entry.pid);
+                found.push(entry);
+            }
         }
     }
     found
 }
 
-/// SIGKILL every descendant of this process, and answer their pids (zombies
+/// Every process whose parent chain reaches `ancestor`, zombies included,
+/// excluding `exclude_root` and its transitive descendants when set.
+fn descendants(ancestor: i32, exclude_root: Option<i32>) -> Vec<Entry> {
+    descendants_from_entries(ancestor, scan(), exclude_root)
+}
+
+/// SIGKILL every descendant of this process (excluding `exclude_root` and all
+/// of its transitive descendants when `Some`), and answer their pids (zombies
 /// included, so a caller looping until none is listed also waits for each to be
 /// reaped).
-pub(crate) fn kill_descendants() -> Vec<i32> {
+pub(crate) fn kill_descendants(exclude_root: Option<i32>) -> Vec<i32> {
     let me = rustix::process::getpid().as_raw_nonzero().get();
-    let found = descendants(me);
+    let found = descendants(me, exclude_root);
     for entry in &found {
         kill_exact(*entry);
     }
@@ -137,5 +156,59 @@ pub(crate) fn reap_children() -> Vec<(i32, WaitStatus)> {
             // do than stop the pass.
             Ok(None) | Err(_) => return reaped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, descendants_from_entries};
+
+    fn entry(pid: i32, parent: i32) -> Entry {
+        Entry {
+            pid,
+            parent,
+            start: u64::try_from(pid).unwrap_or(0),
+        }
+    }
+
+    #[test]
+    fn exclude_root_omits_harness_and_its_entire_subtree_while_keeping_tool_descendants() {
+        // Process tree rooted at toolhost (pid 10):
+        //   10 (toolhost)
+        //   ├── 20 (kata-harness)
+        //   │   ├── 21 (code-mode worker)
+        //   │   │   └── 22 (grandchild)
+        //   │   └── 23 (code-mode worker 2)
+        //   ├── 30 (tool session 1)
+        //   │   └── 31 (tool child)
+        //   └── 40 (double-forked tool orphan reparented to subreaper 10)
+        //   99 (unrelated host process, parent 1)
+        let entries = vec![
+            entry(10, 1),
+            entry(20, 10),
+            entry(21, 20),
+            entry(22, 21),
+            entry(23, 20),
+            entry(30, 10),
+            entry(31, 30),
+            entry(40, 10),
+            entry(99, 1),
+        ];
+
+        // Harness-originated KillAll excludes pid 20 and its transitive subtree.
+        let mut scoped: Vec<i32> = descendants_from_entries(10, entries.clone(), Some(20))
+            .into_iter()
+            .map(|e| e.pid)
+            .collect();
+        scoped.sort_unstable();
+        assert_eq!(scoped, vec![30, 31, 40]);
+
+        // Worker-originated Shutdown excludes nothing: kills harness + subtree + tools + orphans.
+        let mut all: Vec<i32> = descendants_from_entries(10, entries, None)
+            .into_iter()
+            .map(|e| e.pid)
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, vec![20, 21, 22, 23, 30, 31, 40]);
     }
 }

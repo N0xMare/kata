@@ -1464,3 +1464,956 @@ fn a_shutdown_whose_worker_stops_reading_stdout_still_exits_two_in_bounded_time(
 fn the_end_of_stdin_with_stdout_unread_still_exits_two_in_bounded_time() {
     a_worker_that_stops_reading_cannot_hold_the_kill(Ending::EndOfStdin);
 }
+
+// ---------------------------------------------------------------------------
+// Protocol v3: in-capsule `kata-harness` spawning, relay, local tool routing,
+// and scoped `KillAll` vs full `Shutdown`
+// ---------------------------------------------------------------------------
+
+/// Pure-`std` Rust mock `kata-harness` binary compiled once per test tempdir
+/// with `rustc` (zero external dependencies, zero shell wrapper, so
+/// `std::env::vars()` observes the exact environment `kata-toolhost` passed).
+const MOCK_HARNESS_SRC: &str = r#"
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_val(b: u8) -> u8 {
+    match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("invalid base64 byte {b}"),
+    }
+}
+
+fn b64_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    assert_eq!(bytes.len() % 4, 0, "unpadded base64");
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = u32::from(b64_val(chunk[0]));
+        let v1 = u32::from(b64_val(chunk[1]));
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { u32::from(b64_val(chunk[2])) };
+        let v3 = if pad3 { 0 } else { u32::from(b64_val(chunk[3])) };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn read_frame(sock: &mut UnixStream) -> Option<String> {
+    let mut hdr = [0u8; 4];
+    let mut filled = 0;
+    while filled < 4 {
+        match sock.read(&mut hdr[filled..]) {
+            Ok(0) if filled == 0 => return None,
+            Ok(0) => panic!("eof inside frame header"),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("read header failed: {e}"),
+        }
+    }
+    let len = u32::from_be_bytes(hdr) as usize;
+    let mut body = vec![0u8; len];
+    sock.read_exact(&mut body).expect("read frame body");
+    Some(String::from_utf8(body).expect("utf8 frame body"))
+}
+
+fn write_frame(sock: &mut UnixStream, json: &str) {
+    let bytes = json.as_bytes();
+    let len = u32::try_from(bytes.len()).expect("frame fits u32");
+    sock.write_all(&len.to_be_bytes()).expect("write hdr");
+    sock.write_all(bytes).expect("write body");
+    sock.flush().expect("flush");
+}
+
+fn send_relay_message(sock: &mut UnixStream, payload: &[u8]) {
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+    framed.extend_from_slice(payload);
+    // Split into <= 64 KiB LocalToToolhost::Relay chunks to exercise multi-chunk relay.
+    for slice in framed.chunks(64 * 1024) {
+        let json = format!(
+            "{{\"kind\":\"relay\",\"frame\":{{\"data_b64\":\"{}\"}}}}",
+            b64_encode(slice)
+        );
+        write_frame(sock, &json);
+    }
+}
+
+fn parse_relay_bytes(json: &str) -> Option<Vec<u8>> {
+    let rest = json.strip_prefix("{\"kind\":\"relay\",\"frame\":{\"data_b64\":\"")?;
+    let b64 = rest.strip_suffix("\"}}")?;
+    Some(b64_decode(b64))
+}
+
+fn parse_tool_inner(json: &str) -> Option<&str> {
+    let rest = json.strip_prefix("{\"kind\":\"tool\",\"frame\":{\"frame\":")?;
+    rest.strip_suffix("}}")
+}
+
+fn wait_tool_frame(sock: &mut UnixStream, relay_buf: &mut Vec<u8>) -> String {
+    loop {
+        let raw = read_frame(sock).expect("socketpair stayed open awaiting tool reply");
+        if let Some(bytes) = parse_relay_bytes(&raw) {
+            relay_buf.extend_from_slice(&bytes);
+            continue;
+        }
+        if let Some(inner) = parse_tool_inner(&raw) {
+            return inner.to_owned();
+        }
+        panic!("unexpected local frame: {raw}");
+    }
+}
+
+fn take_relay_command(relay_buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if relay_buf.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes(relay_buf[..4].try_into().unwrap()) as usize;
+    if relay_buf.len() < 4 + len {
+        return None;
+    }
+    let payload = relay_buf[4..4 + len].to_vec();
+    relay_buf.drain(..4 + len);
+    Some(payload)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--sleep-child") => {
+            if args.next().as_deref() == Some("--with-grandchild") {
+                let exe = std::env::current_exe().expect("current_exe");
+                let child = Command::new(exe)
+                    .arg("--sleep-grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn grandchild");
+                println!("{}", child.id());
+                let _ = std::io::stdout().flush();
+                let _keep = child;
+                std::thread::sleep(Duration::from_secs(300));
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(300));
+            return;
+        }
+        Some("--sleep-grandchild") => {
+            std::thread::sleep(Duration::from_secs(300));
+            return;
+        }
+        _ => {}
+    }
+
+    let owned = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .expect("clone stdin socketpair fd 0");
+    let mut sock = UnixStream::from(owned);
+    let mut relay_buf = Vec::new();
+    let mut children: Vec<Child> = Vec::new();
+
+    loop {
+        while let Some(cmd_bytes) = take_relay_command(&mut relay_buf) {
+            let cmd = String::from_utf8(cmd_bytes).expect("utf8 cmd");
+            if cmd == "ENV" {
+                let mut vars: Vec<String> = std::env::vars()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                vars.sort();
+                send_relay_message(&mut sock, vars.join("\n").as_bytes());
+            } else if let Some(payload) = cmd.strip_prefix("ECHO:") {
+                send_relay_message(&mut sock, payload.as_bytes());
+            } else if let Some(raw_tool) = cmd.strip_prefix("TOOL_ONE:") {
+                let envelope = format!("{{\"kind\":\"tool\",\"frame\":{{\"frame\":{raw_tool}}}}}");
+                write_frame(&mut sock, &envelope);
+                let reply = wait_tool_frame(&mut sock, &mut relay_buf);
+                send_relay_message(&mut sock, reply.as_bytes());
+            } else if let Some(raw_tool) = cmd.strip_prefix("TOOL_UNTIL_DONE:") {
+                let envelope = format!("{{\"kind\":\"tool\",\"frame\":{{\"frame\":{raw_tool}}}}}");
+                write_frame(&mut sock, &envelope);
+                let mut frames = Vec::new();
+                loop {
+                    let reply = wait_tool_frame(&mut sock, &mut relay_buf);
+                    let is_done = reply.starts_with("{\"kind\":\"done\",")
+                        || reply.starts_with("{\"kind\":\"error\",");
+                    frames.push(reply);
+                    if is_done {
+                        break;
+                    }
+                }
+                send_relay_message(&mut sock, frames.join("\n").as_bytes());
+            } else if let Some(raw_tool) = cmd.strip_prefix("TOOL_EXEC_DRAIN:") {
+                let envelope = format!("{{\"kind\":\"tool\",\"frame\":{{\"frame\":{raw_tool}}}}}");
+                write_frame(&mut sock, &envelope);
+                let mut frames = Vec::new();
+                loop {
+                    let reply = wait_tool_frame(&mut sock, &mut relay_buf);
+                    let is_end = reply.starts_with("{\"kind\":\"exited\",")
+                        || reply.starts_with("{\"kind\":\"spawn_failed\",")
+                        || reply.starts_with("{\"kind\":\"error\",");
+                    frames.push(reply);
+                    if is_end {
+                        break;
+                    }
+                }
+                send_relay_message(&mut sock, frames.join("\n").as_bytes());
+            } else if cmd == "SPAWN_SUBTREE" {
+                let exe = std::env::current_exe().expect("current_exe");
+                let mut child = Command::new(exe)
+                    .args(["--sleep-child", "--with-grandchild"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn child");
+                let child_pid = child.id();
+                let mut line = String::new();
+                let mut stdout = child.stdout.take().expect("child stdout");
+                let mut byte = [0u8; 1];
+                while stdout.read(&mut byte).expect("read grandchild pid") == 1 {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0] as char);
+                }
+                children.push(child);
+                let resp = format!("{child_pid} {}", line.trim());
+                send_relay_message(&mut sock, resp.as_bytes());
+            } else if let Some(code_str) = cmd.strip_prefix("EXIT:") {
+                let code: i32 = code_str.parse().expect("exit code");
+                send_relay_message(&mut sock, b"final-relay-before-exit");
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+                std::process::exit(code);
+            } else {
+                panic!("unknown mock harness command: {cmd}");
+            }
+        }
+        let Some(raw) = read_frame(&mut sock) else {
+            break;
+        };
+        if let Some(bytes) = parse_relay_bytes(&raw) {
+            relay_buf.extend_from_slice(&bytes);
+        }
+    }
+}
+"#;
+
+/// Compile `MOCK_HARNESS_SRC` into `out_path` using the sibling `rustc` beside
+/// `env!("CARGO")`.
+fn compile_mock_harness(dir: &Path, out_path: &Path) {
+    let src_path = dir.join("mock_harness.rs");
+    std::fs::write(&src_path, MOCK_HARNESS_SRC).expect("write mock_harness.rs");
+    let rustc = Path::new(env!("CARGO")).with_file_name("rustc");
+    let output = Command::new(&rustc)
+        .args(["--edition=2024", "-C", "opt-level=0", "-o"])
+        .arg(out_path)
+        .arg(&src_path)
+        .output()
+        .unwrap_or_else(|e| panic!("running {}: {e}", rustc.display()));
+    assert!(
+        output.status.success(),
+        "compiling mock_harness failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_file(&src_path);
+}
+
+/// Stage `kata-toolhost` (and optionally a sibling `kata-harness`) into a fresh
+/// temporary directory and spawn the staged `kata-toolhost`.
+struct StagedToolhost {
+    toolhost: Toolhost,
+    _bin_dir: tempfile::TempDir,
+}
+
+impl StagedToolhost {
+    fn start(setup_harness: impl FnOnce(&Path), extra_env: &[(&str, &str)]) -> Self {
+        let bin_dir = tempfile::tempdir().expect("staged bin dir");
+        let staged_toolhost = bin_dir.path().join("kata-toolhost");
+        std::fs::copy(env!("CARGO_BIN_EXE_kata-toolhost"), &staged_toolhost)
+            .expect("copy kata-toolhost");
+        setup_harness(bin_dir.path());
+
+        let home = tempfile::tempdir().expect("the toolhost's own HOME");
+        let mut command = Command::new(&staged_toolhost);
+        command.env("HOME", home.path());
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("staged toolhost spawns");
+        let mut stdout = child.stdout.take().expect("its stdout");
+        let (tx, frames) = mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                match read_frame::<_, ToolhostFrame>(&mut stdout) {
+                    Ok(frame) => {
+                        if tx.send(Some(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(FrameError::PeerClosed) => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    Err(error) => {
+                        panic!("the toolhost wrote a frame that does not decode: {error}")
+                    }
+                }
+            }
+        });
+        let toolhost = Toolhost {
+            stdin: child.stdin.take(),
+            child,
+            frames,
+            pending: std::cell::RefCell::default(),
+            next_id: 1,
+            _home: home,
+        };
+        match toolhost.next() {
+            Some(ToolhostFrame::Hello(hello)) => assert_eq!(hello, Hello::current()),
+            other => panic!("the first frame is not this build's Hello: {other:?}"),
+        }
+        Self {
+            toolhost,
+            _bin_dir: bin_dir,
+        }
+    }
+
+    fn start_with_mock_harness(extra_env: &[(&str, &str)]) -> Self {
+        Self::start(
+            |dir| compile_mock_harness(dir, &dir.join("kata-harness")),
+            extra_env,
+        )
+    }
+
+    fn start_harness(&mut self) -> u32 {
+        let id = self.toolhost.id();
+        self.toolhost.send(&WorkerFrame::StartHarness { id });
+        match self.toolhost.next() {
+            Some(ToolhostFrame::HarnessStarted { id: answered, pid }) if answered == id => pid,
+            other => panic!("StartHarness answered {other:?}"),
+        }
+    }
+
+    fn send_harness_cmd(&mut self, cmd: &str, chunk_size: usize) {
+        let bytes = cmd.as_bytes();
+        let mut framed = Vec::with_capacity(4 + bytes.len());
+        framed.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+        framed.extend_from_slice(bytes);
+        for slice in framed.chunks(chunk_size) {
+            self.toolhost.send(&WorkerFrame::Harness {
+                data_b64: Chunk::new(slice.to_vec()).unwrap(),
+            });
+        }
+    }
+
+    fn recv_harness_reply(&self) -> String {
+        let mut buf = Vec::new();
+        loop {
+            if buf.len() >= 4 {
+                let expected = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+                if buf.len() >= 4 + expected {
+                    assert_eq!(
+                        buf.len(),
+                        4 + expected,
+                        "unexpected trailing bytes in single reply"
+                    );
+                    return String::from_utf8(buf[4..].to_vec()).expect("utf8 reply");
+                }
+            }
+            match self.toolhost.next() {
+                Some(ToolhostFrame::Harness { data_b64 }) => {
+                    buf.extend_from_slice(data_b64.as_bytes());
+                }
+                other => {
+                    panic!("expected ToolhostFrame::Harness while reading reply, got {other:?}")
+                }
+            }
+        }
+    }
+}
+
+fn process_is_gone_esrch(pid: u32) -> bool {
+    let raw = i32::try_from(pid).expect("pid fits i32");
+    let Some(pid_t) = rustix::process::Pid::from_raw(raw) else {
+        return true;
+    };
+    matches!(
+        rustix::process::test_kill_process(pid_t),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// **1. `StartHarness` spawns `kata-harness` with an empty environment.**
+/// Even when `kata-toolhost` carries `HOME`, `PATH`, and an explicit secret-like
+/// variable, `kata-harness` observes `std::env::vars().count() == 0`.
+#[test]
+fn start_harness_spawns_with_empty_environment() {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[
+        ("KATA_TEST_AMBIENT_SECRET", "must-not-reach-harness"),
+        ("EXTRA_VAR", "also-stripped"),
+    ]);
+    let _pid = staged.start_harness();
+    staged.send_harness_cmd("ENV", 64);
+    let observed_env = staged.recv_harness_reply();
+    assert_eq!(
+        observed_env, "",
+        "kata-harness must start with an empty environment, saw: {observed_env:?}"
+    );
+}
+
+/// **2. Bidirectional `Harness` relay round-trips multi-chunk payloads and
+/// orders final `Harness` bytes strictly before `HarnessExited`.**
+#[test]
+fn harness_bidirectional_multi_chunk_relay_and_exit_ordering() {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let _pid = staged.start_harness();
+
+    // 200 KiB payload > 3 * MAX_CHUNK_BYTES (64 KiB), split across 4096-byte
+    // worker -> harness chunks and echoed back across 64 KiB harness -> worker chunks.
+    let big_payload = "0123456789abcdef".repeat(12_800);
+    assert_eq!(big_payload.len(), 204_800);
+    staged.send_harness_cmd(&format!("ECHO:{big_payload}"), 4096);
+    let echoed = staged.recv_harness_reply();
+    assert_eq!(echoed, big_payload);
+
+    // Ask the harness to emit a final relay message and exit 0: the relay frame
+    // MUST arrive strictly BEFORE `HarnessExited { code: Some(0), signal: None }`.
+    staged.send_harness_cmd("EXIT:0", 64);
+    let final_msg = staged.recv_harness_reply();
+    assert_eq!(final_msg, "final-relay-before-exit");
+    assert_eq!(
+        staged.toolhost.next(),
+        Some(ToolhostFrame::HarnessExited {
+            code: Some(0),
+            signal: None,
+        })
+    );
+}
+
+/// **3. Harness executes local `WriteFile`, `ReadFile`, and `Exec` inside
+/// toolhost; spawned tool child does NOT inherit the harness socketpair fd.**
+#[test]
+fn harness_local_exec_read_write_and_no_socketpair_fd_leak_to_tool_child() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let target = scratch.path().join("from_harness.txt");
+    let target_str = target.to_str().unwrap().to_owned();
+
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let _pid = staged.start_harness();
+
+    // Local WriteFile from harness -> toolhost writes disk & replies Done to harness.
+    let write_frame = serde_json::to_string(&WorkerFrame::WriteFile {
+        id: RequestId(10),
+        path: target_str.clone(),
+        data_b64: FileBody::new(b"written-by-harness".to_vec()).unwrap(),
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_ONE:{write_frame}"), 1024);
+    let write_reply: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+    assert_eq!(write_reply, ToolhostFrame::Done { id: RequestId(10) });
+    // Independently verify bytes on the filesystem.
+    assert_eq!(std::fs::read(&target).unwrap(), b"written-by-harness");
+
+    // Local ReadFile from harness -> toolhost returns FileBytes to harness.
+    let read_frame = serde_json::to_string(&WorkerFrame::ReadFile {
+        id: RequestId(11),
+        path: target_str,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_ONE:{read_frame}"), 1024);
+    let read_reply: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+    assert_eq!(
+        read_reply,
+        ToolhostFrame::FileBytes {
+            id: RequestId(11),
+            data_b64: Some(FileBody::new(b"written-by-harness".to_vec()).unwrap()),
+        }
+    );
+
+    // Local Exec from harness -> tool child inspects its own `/proc/$$/fd`:
+    // MUST hold ONLY fds 0, 1, 2 (the harness socketpair parent fd is CLOEXEC!).
+    let exec_frame = serde_json::to_string(&WorkerFrame::Exec {
+        id: RequestId(12),
+        session: SessionId(1),
+        shell: None,
+        login: false,
+        script: "ls /proc/$$/fd; true".into(),
+        workdir: None,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_EXEC_DRAIN:{exec_frame}"), 1024);
+    let lines = staged.recv_harness_reply();
+    let frames: Vec<ToolhostFrame> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        matches!(
+            frames.first(),
+            Some(ToolhostFrame::Started {
+                id: RequestId(12),
+                session: SessionId(1),
+                ..
+            })
+        ),
+        "expected Started first: {frames:?}"
+    );
+    let mut stdout = Vec::new();
+    for frame in &frames {
+        if let ToolhostFrame::Output {
+            stream: Stream::Stdout,
+            data_b64,
+            ..
+        } = frame
+        {
+            stdout.extend_from_slice(data_b64.as_bytes());
+        }
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "0\n1\n2\n",
+        "tool child must NOT inherit the harness socketpair fd"
+    );
+    assert_eq!(
+        frames.last(),
+        Some(&ToolhostFrame::Exited {
+            session: SessionId(1),
+            code: Some(0),
+            signal: None,
+        })
+    );
+}
+
+/// **4. Harness sending `Shutdown`, `StartHarness`, or `Harness` as a local
+/// `Tool` frame is refused fail-closed without stopping toolhost.**
+#[test]
+fn harness_sending_forbidden_frames_is_refused_fail_closed() {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let _pid = staged.start_harness();
+
+    let forbidden = [
+        (
+            WorkerFrame::Shutdown { id: RequestId(20) },
+            Some(RequestId(20)),
+        ),
+        (
+            WorkerFrame::StartHarness { id: RequestId(21) },
+            Some(RequestId(21)),
+        ),
+        (
+            WorkerFrame::Harness {
+                data_b64: Chunk::new(b"smuggled".to_vec()).unwrap(),
+            },
+            None,
+        ),
+    ];
+    for (frame, expected_id) in forbidden {
+        let json = serde_json::to_string(&frame).unwrap();
+        staged.send_harness_cmd(&format!("TOOL_ONE:{json}"), 1024);
+        let reply: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+        match reply {
+            ToolhostFrame::Error { id, message } => {
+                assert_eq!(id, expected_id);
+                assert!(
+                    message.starts_with("harness_frame_forbidden:"),
+                    "expected harness_frame_forbidden refusal, got: {message}"
+                );
+            }
+            other => panic!("expected fail-closed Error for {frame:?}, got {other:?}"),
+        }
+    }
+
+    // Both toolhost and harness remain healthy and responsive.
+    staged.send_harness_cmd("ECHO:still-alive", 64);
+    assert_eq!(staged.recv_harness_reply(), "still-alive");
+}
+
+/// **5. Harness-originated `KillAll` kills live tool sessions AND double-forked
+/// tool orphans (`kill(pid, 0) == ESRCH`) while preserving `kata-harness` AND
+/// its transitive subtree (e.g. Code Mode child + grandchild).**
+#[test]
+fn harness_kill_all_kills_tool_orphans_while_keeping_harness_and_subtree_alive() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let orphan_pid_file = scratch.path().join("orphan.pid");
+    let orphan_pid_path = orphan_pid_file.to_str().unwrap().to_owned();
+
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let harness_pid = staged.start_harness();
+
+    // Harness spawns its own child + grandchild (simulating Code Mode workers).
+    staged.send_harness_cmd("SPAWN_SUBTREE", 64);
+    let subtree = staged.recv_harness_reply();
+    let subtree_pids: Vec<u32> = subtree
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(
+        subtree_pids.len(),
+        2,
+        "expected child + grandchild: {subtree}"
+    );
+    let (harness_child, harness_grandchild) = (subtree_pids[0], subtree_pids[1]);
+    assert_eq!(parent(harness_child), harness_pid);
+    assert_eq!(parent(harness_grandchild), harness_child);
+
+    // Harness spawns a tool that double-forks an orphaned `sleep 300` (which
+    // re-parents to `kata-toolhost`, the child subreaper) and exits 0.
+    let orphan_script = format!(
+        "( (sleep 300 </dev/null >/dev/null 2>&1 & echo $! > '{orphan_pid_path}') & ); \
+         while [ ! -s '{orphan_pid_path}' ]; do sleep 0.02; done"
+    );
+    let exec_orphan = serde_json::to_string(&WorkerFrame::Exec {
+        id: RequestId(30),
+        session: SessionId(1),
+        shell: None,
+        login: false,
+        script: orphan_script,
+        workdir: None,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_EXEC_DRAIN:{exec_orphan}"), 1024);
+    let _ = staged.recv_harness_reply();
+
+    let orphan_pid: u32 = std::fs::read_to_string(&orphan_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    eventually(
+        Duration::from_secs(5),
+        "orphan re-parented to toolhost subreaper",
+        || alive(orphan_pid) && parent(orphan_pid) == staged.toolhost.pid(),
+    );
+
+    // Also start a live background tool session.
+    let exec_live = serde_json::to_string(&WorkerFrame::Exec {
+        id: RequestId(31),
+        session: SessionId(2),
+        shell: None,
+        login: false,
+        script: "exec sleep 300".into(),
+        workdir: None,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_ONE:{exec_live}"), 1024);
+    let live_started: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+    let live_tool_pid = match live_started {
+        ToolhostFrame::Started { pid, .. } => pid,
+        other => panic!("expected Started for live session, got {other:?}"),
+    };
+
+    // Harness sends local `KillAll`: kills orphan + live tool session, preserves
+    // harness + its subtree, and answers `Done` to the harness.
+    let kill_all = serde_json::to_string(&WorkerFrame::KillAll { id: RequestId(32) }).unwrap();
+    staged.send_harness_cmd(&format!("TOOL_UNTIL_DONE:{kill_all}"), 1024);
+    let kill_reply = staged.recv_harness_reply();
+    let kill_frames: Vec<ToolhostFrame> = kill_reply
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        kill_frames.contains(&ToolhostFrame::Exited {
+            session: SessionId(2),
+            code: None,
+            signal: Some(9),
+        }),
+        "expected Exited for live session 2: {kill_frames:?}"
+    );
+    assert_eq!(
+        kill_frames.last(),
+        Some(&ToolhostFrame::Done { id: RequestId(32) })
+    );
+
+    // Independently verify: tool orphan and live tool session are ESRCH/gone;
+    // harness, harness child, and harness grandchild are ALL still alive!
+    assert!(
+        process_is_gone_esrch(orphan_pid),
+        "orphan {orphan_pid} survived KillAll"
+    );
+    assert!(!alive(orphan_pid));
+    assert!(
+        process_is_gone_esrch(live_tool_pid),
+        "live tool {live_tool_pid} survived KillAll"
+    );
+    assert!(alive(harness_pid), "harness died during its own KillAll");
+    assert!(
+        alive(harness_child),
+        "harness child died during harness KillAll"
+    );
+    assert!(
+        alive(harness_grandchild),
+        "harness grandchild died during harness KillAll"
+    );
+
+    staged.send_harness_cmd("ECHO:survived", 64);
+    assert_eq!(staged.recv_harness_reply(), "survived");
+}
+
+/// **6. Worker `Shutdown` kills `kata-harness` AND its entire transitive
+/// subtree, emits `HarnessExited` before `Bye`, and exits 0.**
+#[test]
+fn worker_shutdown_kills_harness_and_its_children_and_emits_harness_exited_and_bye() {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let harness_pid = staged.start_harness();
+
+    staged.send_harness_cmd("SPAWN_SUBTREE", 64);
+    let subtree = staged.recv_harness_reply();
+    let subtree_pids: Vec<u32> = subtree
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let (harness_child, harness_grandchild) = (subtree_pids[0], subtree_pids[1]);
+    assert!(alive(harness_pid));
+    assert!(alive(harness_child));
+    assert!(alive(harness_grandchild));
+
+    let shutdown_id = staged.toolhost.id();
+    staged
+        .toolhost
+        .send(&WorkerFrame::Shutdown { id: shutdown_id });
+    let mut frames = Vec::new();
+    while let Some(frame) = staged.toolhost.next() {
+        frames.push(frame);
+    }
+    let exit_code = staged.toolhost.exit_code(Duration::from_secs(10));
+    assert_eq!(exit_code, Some(0));
+
+    let exited_pos = frames
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                ToolhostFrame::HarnessExited {
+                    code: None,
+                    signal: Some(9),
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("expected HarnessExited(SIGKILL) in {frames:?}"));
+    let bye_pos = frames
+        .iter()
+        .position(|f| matches!(f, ToolhostFrame::Bye { id, reaped } if *id == shutdown_id && *reaped >= 1))
+        .unwrap_or_else(|| panic!("expected Bye in {frames:?}"));
+    assert!(
+        exited_pos < bye_pos,
+        "HarnessExited must precede Bye: {frames:?}"
+    );
+
+    // Independently verify harness and all of its children are dead (`ESRCH`).
+    for pid in [harness_pid, harness_child, harness_grandchild] {
+        assert!(
+            process_is_gone_esrch(pid),
+            "process {pid} survived worker Shutdown"
+        );
+        assert!(!alive(pid), "/proc/{pid} still exists after Shutdown");
+    }
+}
+
+/// **7. Missing, symlinked, non-executable, or directory `kata-harness` fails
+/// closed with `HarnessSpawnFailed` and appropriate errno; `Harness` relay
+/// without a running harness fails closed with `harness_not_running`.**
+#[test]
+fn start_harness_refuses_missing_symlink_non_exec_and_dir_fail_closed() {
+    // Missing binary -> ENOENT.
+    let mut missing = StagedToolhost::start(|_dir| {}, &[]);
+    // Also verify sending WorkerFrame::Harness before starting fails closed.
+    missing.toolhost.send(&WorkerFrame::Harness {
+        data_b64: Chunk::new(b"early".to_vec()).unwrap(),
+    });
+    match missing.toolhost.next() {
+        Some(ToolhostFrame::Error { id: None, message }) => {
+            assert!(
+                message.starts_with("harness_not_running:"),
+                "unexpected error: {message}"
+            );
+        }
+        other => panic!("expected harness_not_running Error, got {other:?}"),
+    }
+    let id = missing.toolhost.id();
+    missing.toolhost.send(&WorkerFrame::StartHarness { id });
+    match missing.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed {
+            id: answered,
+            errno,
+            ..
+        }) => {
+            assert_eq!(answered, id);
+            assert_eq!(errno, libc::ENOENT);
+        }
+        other => panic!("expected ENOENT HarnessSpawnFailed, got {other:?}"),
+    }
+
+    // Symlinked binary -> ELOOP.
+    let real_dir = tempfile::tempdir().expect("real binary dir");
+    let real_harness = real_dir.path().join("real-harness");
+    compile_mock_harness(real_dir.path(), &real_harness);
+    let mut symlinked = StagedToolhost::start(
+        |dir| {
+            std::os::unix::fs::symlink(&real_harness, dir.join("kata-harness"))
+                .expect("create symlink");
+        },
+        &[],
+    );
+    let id = symlinked.toolhost.id();
+    symlinked.toolhost.send(&WorkerFrame::StartHarness { id });
+    match symlinked.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed {
+            id: answered,
+            errno,
+            message,
+        }) => {
+            assert_eq!(answered, id);
+            assert_eq!(errno, libc::ELOOP, "message: {message}");
+        }
+        other => panic!("expected ELOOP HarnessSpawnFailed, got {other:?}"),
+    }
+
+    // Non-executable regular file (0644) -> EACCES.
+    let mut non_exec = StagedToolhost::start(
+        |dir| {
+            let p = dir.join("kata-harness");
+            std::fs::copy(&real_harness, &p).expect("copy");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        },
+        &[],
+    );
+    let id = non_exec.toolhost.id();
+    non_exec.toolhost.send(&WorkerFrame::StartHarness { id });
+    match non_exec.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed {
+            id: answered,
+            errno,
+            ..
+        }) => {
+            assert_eq!(answered, id);
+            assert_eq!(errno, libc::EACCES);
+        }
+        other => panic!("expected EACCES HarnessSpawnFailed for non-exec, got {other:?}"),
+    }
+
+    // Directory named `kata-harness` -> EACCES.
+    let mut is_dir = StagedToolhost::start(
+        |dir| {
+            std::fs::create_dir(dir.join("kata-harness")).expect("mkdir");
+        },
+        &[],
+    );
+    let id = is_dir.toolhost.id();
+    is_dir.toolhost.send(&WorkerFrame::StartHarness { id });
+    match is_dir.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed {
+            id: answered,
+            errno,
+            ..
+        }) => {
+            assert_eq!(answered, id);
+            assert_eq!(errno, libc::EACCES);
+        }
+        other => panic!("expected EACCES HarnessSpawnFailed for dir, got {other:?}"),
+    }
+}
+
+/// **8. Duplicate `StartHarness` fails closed with `EEXIST` both while running
+/// and after exit (one harness per capsule/toolhost lifetime).**
+#[test]
+fn duplicate_start_harness_fails_closed_with_eexist() {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let _pid = staged.start_harness();
+
+    // Duplicate while running -> EEXIST.
+    let dup1 = staged.toolhost.id();
+    staged
+        .toolhost
+        .send(&WorkerFrame::StartHarness { id: dup1 });
+    match staged.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed { id, errno, message }) => {
+            assert_eq!(id, dup1);
+            assert_eq!(errno, libc::EEXIST, "message: {message}");
+        }
+        other => panic!("expected EEXIST while running, got {other:?}"),
+    }
+
+    // Exit cleanly.
+    staged.send_harness_cmd("EXIT:0", 64);
+    assert_eq!(staged.recv_harness_reply(), "final-relay-before-exit");
+    assert_eq!(
+        staged.toolhost.next(),
+        Some(ToolhostFrame::HarnessExited {
+            code: Some(0),
+            signal: None,
+        })
+    );
+
+    // Duplicate after exit -> still EEXIST!
+    let dup2 = staged.toolhost.id();
+    staged
+        .toolhost
+        .send(&WorkerFrame::StartHarness { id: dup2 });
+    match staged.toolhost.next() {
+        Some(ToolhostFrame::HarnessSpawnFailed { id, errno, message }) => {
+            assert_eq!(id, dup2);
+            assert_eq!(errno, libc::EEXIST, "message: {message}");
+        }
+        other => panic!("expected EEXIST after exit, got {other:?}"),
+    }
+
+    // Relay after exit -> harness_not_running Error!
+    staged.toolhost.send(&WorkerFrame::Harness {
+        data_b64: Chunk::new(b"after-exit".to_vec()).unwrap(),
+    });
+    match staged.toolhost.next() {
+        Some(ToolhostFrame::Error { id: None, message }) => {
+            assert!(
+                message.starts_with("harness_not_running:"),
+                "unexpected error after exit: {message}"
+            );
+        }
+        other => panic!("expected harness_not_running after exit, got {other:?}"),
+    }
+}

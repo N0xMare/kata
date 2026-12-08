@@ -63,6 +63,10 @@ fn every_worker_frame() -> Vec<WorkerFrame> {
             path: "/work/a".into(),
         },
         WorkerFrame::Shutdown { id },
+        WorkerFrame::StartHarness { id },
+        WorkerFrame::Harness {
+            data_b64: Chunk::new(b"\x00\x01relay".to_vec()).unwrap(),
+        },
     ]
 }
 
@@ -104,6 +108,19 @@ fn every_toolhost_frame() -> Vec<ToolhostFrame> {
         },
         ToolhostFrame::Done { id },
         ToolhostFrame::Bye { id, reaped: 2 },
+        ToolhostFrame::HarnessStarted { id, pid: 99 },
+        ToolhostFrame::HarnessSpawnFailed {
+            id,
+            errno: 2,
+            message: "ENOENT".into(),
+        },
+        ToolhostFrame::Harness {
+            data_b64: Chunk::new(b"harness-bytes".to_vec()).unwrap(),
+        },
+        ToolhostFrame::HarnessExited {
+            code: Some(0),
+            signal: None,
+        },
         ToolhostFrame::Error {
             id: None,
             message: "unknown variant".into(),
@@ -290,6 +307,8 @@ fn codec_an_absent_field_is_refused_option_fields_included() {
         ("exited", "code"),
         ("exited", "signal"),
         ("file_bytes", "data_b64"),
+        ("harness_exited", "code"),
+        ("harness_exited", "signal"),
         ("error", "id"),
     ] {
         assert!(
@@ -514,7 +533,122 @@ fn the_wire_spelling_is_pinned() {
     });
     assert_eq!(
         serde_json::to_string(&hello).unwrap(),
-        r#"{"kind":"hello","frame":{"protocol":2,"source_digest":"ab"}}"#
+        r#"{"kind":"hello","frame":{"protocol":3,"source_digest":"ab"}}"#
+    );
+    let start_harness = WorkerFrame::StartHarness { id: RequestId(7) };
+    assert_eq!(
+        serde_json::to_string(&start_harness).unwrap(),
+        r#"{"kind":"start_harness","frame":{"id":7}}"#
+    );
+    let worker_harness = WorkerFrame::Harness {
+        data_b64: Chunk::new(b"hi".to_vec()).unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_string(&worker_harness).unwrap(),
+        r#"{"kind":"harness","frame":{"data_b64":"aGk="}}"#
+    );
+    let harness_started = ToolhostFrame::HarnessStarted {
+        id: RequestId(7),
+        pid: 42,
+    };
+    assert_eq!(
+        serde_json::to_string(&harness_started).unwrap(),
+        r#"{"kind":"harness_started","frame":{"id":7,"pid":42}}"#
+    );
+    let harness_failed = ToolhostFrame::HarnessSpawnFailed {
+        id: RequestId(7),
+        errno: 2,
+        message: "missing".into(),
+    };
+    assert_eq!(
+        serde_json::to_string(&harness_failed).unwrap(),
+        r#"{"kind":"harness_spawn_failed","frame":{"id":7,"errno":2,"message":"missing"}}"#
+    );
+    let harness_exited = ToolhostFrame::HarnessExited {
+        code: None,
+        signal: Some(9),
+    };
+    assert_eq!(
+        serde_json::to_string(&harness_exited).unwrap(),
+        r#"{"kind":"harness_exited","frame":{"code":null,"signal":9}}"#
+    );
+    let local_relay = LocalToToolhost::Relay {
+        data_b64: Chunk::new(b"hi".to_vec()).unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_string(&local_relay).unwrap(),
+        r#"{"kind":"relay","frame":{"data_b64":"aGk="}}"#
+    );
+    let local_from_tool = LocalFromToolhost::Tool {
+        frame: ToolhostFrame::Done { id: RequestId(7) },
+    };
+    assert_eq!(
+        serde_json::to_string(&local_from_tool).unwrap(),
+        r#"{"kind":"tool","frame":{"frame":{"kind":"done","frame":{"id":7}}}}"#
+    );
+}
+
+#[test]
+fn local_socketpair_envelopes_round_trip_and_refuse_unknown_or_missing_fields() {
+    let to_frames = vec![
+        LocalToToolhost::Tool {
+            frame: WorkerFrame::KillAll { id: RequestId(5) },
+        },
+        LocalToToolhost::Tool {
+            frame: WorkerFrame::WriteFile {
+                id: RequestId(6),
+                path: "/work/max".into(),
+                data_b64: FileBody::new(vec![b'z'; MAX_FILE_BYTES]).unwrap(),
+            },
+        },
+        LocalToToolhost::Relay {
+            data_b64: Chunk::new(b"abc".to_vec()).unwrap(),
+        },
+    ];
+    for frame in to_frames {
+        let bytes = encode_frame(&frame).unwrap();
+        let decoded: LocalToToolhost = read_frame(&mut &bytes[..]).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    let from_frames = vec![
+        LocalFromToolhost::Tool {
+            frame: ToolhostFrame::FileBytes {
+                id: RequestId(7),
+                data_b64: Some(FileBody::new(vec![b'q'; MAX_FILE_BYTES]).unwrap()),
+            },
+        },
+        LocalFromToolhost::Relay {
+            data_b64: Chunk::new(b"xyz".to_vec()).unwrap(),
+        },
+    ];
+    for frame in from_frames {
+        let bytes = encode_frame(&frame).unwrap();
+        let decoded: LocalFromToolhost = read_frame(&mut &bytes[..]).unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    malformed(
+        read_frame::<_, LocalToToolhost>(
+            &mut &framed(br#"{"kind":"relay","frame":{"data_b64":"aGk=","extra":1}}"#)[..],
+        ),
+        "unknown field `extra`",
+    );
+    malformed(
+        read_frame::<_, LocalFromToolhost>(
+            &mut &framed(
+                br#"{"kind":"tool","frame":{"frame":{"kind":"done","frame":{"id":1}}},"extra":1}"#,
+            )[..],
+        ),
+        r#"invalid value: string "extra", expected "kind" or "frame""#,
+    );
+    malformed(
+        read_frame::<_, LocalToToolhost>(&mut &framed(br#"{"kind":"other","frame":{}}"#)[..]),
+        "unknown variant",
+    );
+    malformed(
+        read_frame::<_, LocalFromToolhost>(&mut &framed(br#"{"kind":"tool","frame":{}}"#)[..]),
+        "missing field `frame`",
     );
 }
 

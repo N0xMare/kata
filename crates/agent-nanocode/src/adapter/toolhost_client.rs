@@ -319,6 +319,10 @@ pub(crate) const fn frame_kind(frame: &ToolhostFrame) -> &'static str {
         ToolhostFrame::FileError { .. } => "file_error",
         ToolhostFrame::Done { .. } => "done",
         ToolhostFrame::Bye { .. } => "bye",
+        ToolhostFrame::HarnessStarted { .. } => "harness_started",
+        ToolhostFrame::HarnessSpawnFailed { .. } => "harness_spawn_failed",
+        ToolhostFrame::Harness { .. } => "harness",
+        ToolhostFrame::HarnessExited { .. } => "harness_exited",
         ToolhostFrame::Error { .. } => "error",
     }
 }
@@ -779,7 +783,9 @@ const fn held_by_the_gate(frame: &WorkerFrame) -> bool {
         | WorkerFrame::Stdin { .. }
         | WorkerFrame::ReadFile { .. }
         | WorkerFrame::WriteFile { .. }
-        | WorkerFrame::RemoveFile { .. } => true,
+        | WorkerFrame::RemoveFile { .. }
+        | WorkerFrame::StartHarness { .. }
+        | WorkerFrame::Harness { .. } => true,
         WorkerFrame::Signal { .. } | WorkerFrame::KillAll { .. } | WorkerFrame::Shutdown { .. } => {
             false
         }
@@ -868,6 +874,13 @@ fn route(routes: &Mutex<Routes>, frame: ToolhostFrame) -> Result<(), String> {
     let mut routes = lock(routes);
     match frame {
         ToolhostFrame::Hello(_) => Err("the toolhost sent a second Hello".to_owned()),
+        frame @ (ToolhostFrame::HarnessStarted { .. }
+        | ToolhostFrame::HarnessSpawnFailed { .. }
+        | ToolhostFrame::Harness { .. }
+        | ToolhostFrame::HarnessExited { .. }) => Err(format!(
+            "the toolhost sent an unexpected {} frame on a direct tool session",
+            frame_kind(&frame)
+        )),
         ToolhostFrame::Error { id, message } => Err(format!(
             "the toolhost refused a frame (request {id:?}): {message}"
         )),
@@ -925,11 +938,15 @@ const fn reply_id(frame: &ToolhostFrame) -> RequestId {
         | ToolhostFrame::FileBytes { id, .. }
         | ToolhostFrame::FileError { id, .. }
         | ToolhostFrame::Done { id }
-        | ToolhostFrame::Bye { id, .. } => *id,
+        | ToolhostFrame::Bye { id, .. }
+        | ToolhostFrame::HarnessStarted { id, .. }
+        | ToolhostFrame::HarnessSpawnFailed { id, .. } => *id,
         ToolhostFrame::Hello(_)
         | ToolhostFrame::Output { .. }
         | ToolhostFrame::Exited { .. }
         | ToolhostFrame::SessionGone { .. }
+        | ToolhostFrame::Harness { .. }
+        | ToolhostFrame::HarnessExited { .. }
         | ToolhostFrame::Error { .. } => RequestId(0),
     }
 }

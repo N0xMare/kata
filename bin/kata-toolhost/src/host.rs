@@ -1,21 +1,34 @@
-//! The toolhost's loop: one task that owns every session and answers every
-//! frame in the order the worker sent them.
+//! The toolhost's loop: one task that owns every session and the optional
+//! in-capsule `kata-harness`, answering every frame in the order received.
 //!
 //! # Tasks and order
 //!
 //! A reader task decodes stdin into frames; a writer task encodes the outbound
-//! queue onto stdout; each session has two output pumps and a stdin writer. The
-//! loop owns the session table, and it alone writes `Started`, `Exited`, `Done`
-//! and `Bye`, so the order the protocol promises holds by construction:
+//! queue onto stdout; each session has two output pumps and a stdin writer;
+//! when `StartHarness` spawns `kata-harness` over a `CLOEXEC` socketpair, a
+//! reader/writer task pair serves `LocalToToolhost` / `LocalFromToolhost`. The
+//! loop owns the session table and harness state, and it alone writes `Started`,
+//! `Exited`, `HarnessStarted`, `HarnessExited`, `Done` and `Bye`, so the order
+//! the protocol promises holds by construction:
 //!
 //! * a session's `Started` is queued before its pumps can queue an `Output` (the
 //!   queue slot is reserved before the process spawns);
 //! * a pump queues its last `Output` before it reports its pipe closed, and the
 //!   loop queues `Exited` only after both pipes closed AND the reaper collected
 //!   the exit status, so `Exited` follows every `Output` of its session;
+//! * `HarnessStarted` is queued before any `ToolhostFrame::Harness` or
+//!   `HarnessExited`;
+//! * `HarnessExited` is queued only after BOTH the harness socketpair reader
+//!   reaches EOF (every outbound `Relay` chunk already queued to worker stdout)
+//!   AND the reaper collects `harness_pid`'s exit status;
+//! * a harness-originated `KillAll` excludes `harness_pid` and its entire
+//!   transitive subtree so `kata-harness` survives to receive `Done` and emit
+//!   `TurnFinished`, while a worker-originated `KillAll`, `Shutdown`, stdin EOF,
+//!   or broken stdout kills EVERY descendant including `kata-harness` and its
+//!   children;
 //! * `KillAll`'s `Done` and `Shutdown`'s `Bye` are queued only once `/proc`
-//!   shows no descendant of this process and every session that was live has
-//!   queued its `Exited`;
+//!   shows no non-excluded descendant of this process and every session that
+//!   was live has queued its `Exited` (plus `HarnessExited` for full kills);
 //! * a kill that gave up writes its `Error` (if any) as the last frame: the
 //!   writer takes it ahead of the queue and writes nothing after it.
 //!
@@ -32,23 +45,15 @@
 //! the full queue cannot take by then is not queued, and its session counts as
 //! one that never exited.
 //!
-//! Given up, it claims nothing: no `Done` and no `Bye`. A `KillAll` or
+//! Given up, it claims nothing: no `Done` and no `Bye`. A worker `KillAll` or
 //! `Shutdown` is answered `Error` with its id, naming the pids still listed and
-//! the sessions whose `Exited` was never queued; the end of stdin and a broken stdout are
-//! answered nothing. That `Error` goes to the writer ahead of the queue, as the
-//! last frame: no frame is read or answered after it, and no `Output` still
-//! queued, or still to be read from a session's pipe, is written. The toolhost
-//! then waits at most [`LAST_FRAME_GRACE`] for the `Error` to reach stdout
-//! (written whole, or not at all if the writer is stuck on a frame a stalled
-//! worker never reads) and exits [`crate::EXIT_UNKILLED`]: from the kill's
-//! start, within `KILL_ALL_DEADLINE + LAST_FRAME_GRACE` plus one last walk,
-//! whatever the worker reads. Inside a capsule that exit is the kill: when a pid
-//! namespace's init exits, the kernel SIGKILLs every process left in the
-//! namespace. Nothing here claims those processes are gone by the time the
-//! worker reads the `Error`; the runtime's cgroup sweep is the backstop for
-//! that. Outside a pid namespace (the host-free tests) they outlive it. Nor is
-//! the time before a kill begins bounded: a loop blocked on a full queue reads
-//! no `KillAll` until the worker reads stdout, which is the backpressure below.
+//! the sessions whose `Exited` was never queued; the end of stdin and a broken
+//! stdout are answered nothing. That `Error` goes to the writer ahead of the
+//! queue, as the last frame: no frame is read or answered after it, and no
+//! `Output` still queued, or still to be read from a session's pipe, is written.
+//! The toolhost then waits at most [`LAST_FRAME_GRACE`] for the `Error` to reach
+//! stdout (written whole, or not at all if the writer is stuck on a frame a
+//! stalled worker never reads) and exits [`crate::EXIT_UNKILLED`].
 //!
 //! # Backpressure
 //!
@@ -69,8 +74,8 @@ use std::os::fd::AsFd as _;
 use std::time::Duration;
 
 use kata_toolhost_protocol::{
-    FRAME_HEADER_BYTES, FrameError, Hello, RequestId, SessionId, SignalKind, ToolhostFrame,
-    WorkerFrame, body_len, decode_frame, encode_frame,
+    FRAME_HEADER_BYTES, FrameError, Hello, LocalFromToolhost, LocalToToolhost, RequestId,
+    SessionId, SignalKind, ToolhostFrame, WorkerFrame, body_len, decode_frame, encode_frame,
 };
 use rustix::process::{Pid, Signal, WaitStatus};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -78,8 +83,9 @@ use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::files;
+use crate::harness::{self, HarnessInbound};
 use crate::procs;
-use crate::session::{self, Event};
+use crate::session::{self, Event, ToolSink};
 
 /// The most sessions live at once: nanocode's own cap on unified-exec
 /// processes. Beyond it an `Exec` answers `SpawnFailed` with EAGAIN; the
@@ -112,7 +118,7 @@ const NAMED_PIDS: usize = 16;
 /// How long a clean exit waits for the outbound queue to drain to stdout.
 const FLUSH_GRACE: Duration = Duration::from_secs(5);
 
-/// `SpawnFailed` errnos the toolhost itself decides.
+/// `SpawnFailed` / `HarnessSpawnFailed` errnos the toolhost itself decides.
 const EAGAIN: i32 = 11;
 const EEXIST: i32 = 17;
 
@@ -125,6 +131,14 @@ pub(crate) enum End {
     /// A kill gave up at [`KILL_ALL_DEADLINE`]: some process this toolhost
     /// started may still be listed, or a session's `Exited` was never queued.
     Unkilled,
+}
+
+/// Who issued a tool request (`Worker` over stdio, or `Harness` over the
+/// in-capsule socketpair).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Worker,
+    Harness,
 }
 
 /// What a kill that gave up left: the descendants its last `/proc` walk
@@ -166,11 +180,33 @@ enum Inbound {
 /// A session that has not yet written its `Exited`.
 struct Live {
     pid: i32,
+    origin: Origin,
+    sink: ToolSink,
     /// Output pipes not yet at EOF: 2 at spawn.
     open: u8,
     status: Option<WaitStatus>,
     /// `None` once a `Stdin` closed it.
     stdin: Option<mpsc::Sender<Vec<u8>>>,
+}
+
+/// The one optional `kata-harness` child in this toolhost lifetime.
+struct LiveHarness {
+    pid: i32,
+    /// Outbound queue to the harness socketpair writer; `None` once closed or broken.
+    out: Option<mpsc::Sender<LocalFromToolhost>>,
+    /// At most one backpressured relay frame waiting for room in `out`,
+    /// drained via `reserve()` in `serve()` without deadlocking bidirectional bursts.
+    pending_out: Option<LocalFromToolhost>,
+    /// Inbound frames from the harness socketpair reader; `None` once EOF arrived.
+    inbound: Option<mpsc::Receiver<HarnessInbound>>,
+    stream_closed: bool,
+    status: Option<WaitStatus>,
+}
+
+enum HarnessState {
+    NeverStarted,
+    Running(LiveHarness),
+    Exited,
 }
 
 struct Host {
@@ -186,6 +222,7 @@ struct Host {
     sigchld: tokio::signal::unix::Signal,
     sessions: HashMap<SessionId, Live>,
     pids: HashMap<i32, SessionId>,
+    harness: HarnessState,
     stdout_broken: bool,
 }
 
@@ -224,14 +261,15 @@ pub(crate) async fn run() -> Result<End, String> {
         sigchld,
         sessions: HashMap::new(),
         pids: HashMap::new(),
+        harness: HarnessState::NeverStarted,
         stdout_broken: false,
     };
     host.send(ToolhostFrame::Hello(Hello::current())).await;
     let end = host.serve(frames).await;
-    // On a clean end every session ended, so every pump has dropped its sender
-    // and dropping the loop's closes the queue: the writer drains it and
-    // returns. On a broken stdout it already returned. On a kill that gave up,
-    // pumps may still hold the queue open; the writer ends on its last frame.
+    // On a clean end every session and harness ended, so every pump has dropped
+    // its sender and dropping the loop's closes the queue: the writer drains it
+    // and returns. On a broken stdout it already returned. On a kill that gave
+    // up, pumps may still hold the queue open; the writer ends on its last frame.
     let grace = match end {
         End::Clean | End::StdoutBroken => FLUSH_GRACE,
         End::Unkilled => LAST_FRAME_GRACE,
@@ -244,10 +282,23 @@ pub(crate) async fn run() -> Result<End, String> {
 impl Host {
     async fn serve(&mut self, mut frames: mpsc::Receiver<Inbound>) -> End {
         loop {
+            let pending_tx = match &self.harness {
+                HarnessState::Running(live) if live.pending_out.is_some() => live.out.clone(),
+                _ => None,
+            };
+            let accept_worker_frames = pending_tx.is_none();
+            let has_harness_inbound = matches!(
+                &self.harness,
+                HarnessState::Running(LiveHarness {
+                    inbound: Some(_),
+                    ..
+                })
+            );
+
             tokio::select! {
-                inbound = frames.recv() => match inbound {
+                inbound = frames.recv(), if accept_worker_frames => match inbound {
                     Some(Inbound::Frame(frame)) => {
-                        if let Some(end) = self.handle(frame).await {
+                        if let Some(end) = self.handle_worker_frame(frame).await {
                             return end;
                         }
                     }
@@ -255,11 +306,45 @@ impl Host {
                         self.send(ToolhostFrame::Error { id: None, message }).await;
                     }
                     Some(Inbound::End) | None => {
-                        return match self.kill_all().await {
+                        return match self.kill_all(None).await {
                             Ok(_) => End::Clean,
                             Err(unkilled) => self.give_up("the end of stdin", &unkilled, None),
                         };
                     }
+                },
+                reserved = async {
+                    pending_tx
+                        .as_ref()
+                        .expect("guarded by pending_tx.is_some()")
+                        .reserve()
+                        .await
+                }, if pending_tx.is_some() => {
+                    if let HarnessState::Running(live) = &mut self.harness {
+                        let msg = live.pending_out.take();
+                        match (reserved, msg) {
+                            (Ok(permit), Some(frame)) => permit.send(frame),
+                            (Err(_), _) => {
+                                live.out = None;
+                                self.send(ToolhostFrame::Error {
+                                    id: None,
+                                    message: "harness_not_running: the harness socketpair closed"
+                                        .to_owned(),
+                                })
+                                .await;
+                            }
+                            (Ok(_), None) => {}
+                        }
+                    }
+                },
+                harness_msg = async {
+                    match &mut self.harness {
+                        HarnessState::Running(LiveHarness {
+                            inbound: Some(rx), ..
+                        }) => rx.recv().await,
+                        _ => std::future::pending().await,
+                    }
+                }, if has_harness_inbound => {
+                    self.handle_harness_inbound(harness_msg).await;
                 },
                 Some(event) = self.events_rx.recv() => self.on_event(event).await,
                 _ = self.sigchld.recv() => {
@@ -267,7 +352,7 @@ impl Host {
                 }
             }
             if self.stdout_broken {
-                return match self.kill_all().await {
+                return match self.kill_all(None).await {
                     Ok(_) => End::StdoutBroken,
                     Err(unkilled) => self.give_up("a broken stdout", &unkilled, None),
                 };
@@ -275,8 +360,8 @@ impl Host {
         }
     }
 
-    /// Answer one frame; how the loop ends, when the frame ends it.
-    async fn handle(&mut self, frame: WorkerFrame) -> Option<End> {
+    /// Answer one frame from worker stdin; how the loop ends, when the frame ends it.
+    async fn handle_worker_frame(&mut self, frame: WorkerFrame) -> Option<End> {
         match frame {
             WorkerFrame::Exec {
                 id,
@@ -293,15 +378,20 @@ impl Host {
                     script: &script,
                     workdir: workdir.as_deref(),
                 };
-                self.exec(id, &request).await;
+                self.exec(Origin::Worker, id, &request).await;
             }
             WorkerFrame::Stdin {
                 session,
                 data_b64,
                 close,
-            } => self.stdin(session, data_b64.into_bytes(), close).await,
-            WorkerFrame::Signal { session, signal } => self.signal(session, signal).await,
-            WorkerFrame::KillAll { id } => match self.kill_all().await {
+            } => {
+                self.stdin(Origin::Worker, session, data_b64.into_bytes(), close)
+                    .await;
+            }
+            WorkerFrame::Signal { session, signal } => {
+                self.signal(Origin::Worker, session, signal).await;
+            }
+            WorkerFrame::KillAll { id } => match self.kill_all(None).await {
                 Ok(_) => {
                     self.send(ToolhostFrame::Done { id }).await;
                 }
@@ -317,7 +407,7 @@ impl Host {
                 self.send(files::remove(id, &path)).await;
             }
             WorkerFrame::Shutdown { id } => {
-                return Some(match self.kill_all().await {
+                return Some(match self.kill_all(None).await {
                     Ok(reaped) => {
                         self.send(ToolhostFrame::Bye { id, reaped }).await;
                         End::Clean
@@ -325,8 +415,245 @@ impl Host {
                     Err(unkilled) => self.refuse_kill(id, "Shutdown", &unkilled),
                 });
             }
+            WorkerFrame::StartHarness { id } => {
+                self.start_harness(id).await;
+            }
+            WorkerFrame::Harness { data_b64 } => {
+                self.forward_to_harness(data_b64).await;
+            }
         }
         None
+    }
+
+    async fn start_harness(&mut self, id: RequestId) {
+        if !matches!(self.harness, HarnessState::NeverStarted) {
+            self.send(ToolhostFrame::HarnessSpawnFailed {
+                id,
+                errno: EEXIST,
+                message: "a harness has already been started in this toolhost lifetime".to_owned(),
+            })
+            .await;
+            return;
+        }
+        // Reserve the `HarnessStarted` slot BEFORE spawning so no relayed
+        // `Harness` frame or `HarnessExited` can precede `HarnessStarted`.
+        let Ok(slot) = self.out.reserve().await else {
+            return;
+        };
+        match harness::spawn(&self.events) {
+            Ok(spawned) => {
+                let pid = spawned.pid.unsigned_abs();
+                self.harness = HarnessState::Running(LiveHarness {
+                    pid: spawned.pid,
+                    out: Some(spawned.out),
+                    pending_out: None,
+                    inbound: Some(spawned.inbound),
+                    stream_closed: false,
+                    status: None,
+                });
+                slot.send(ToolhostFrame::HarnessStarted { id, pid });
+            }
+            Err((errno, message)) => {
+                slot.send(ToolhostFrame::HarnessSpawnFailed { id, errno, message });
+            }
+        }
+    }
+
+    async fn forward_to_harness(&mut self, data_b64: kata_toolhost_protocol::Chunk) {
+        let error_msg = match &mut self.harness {
+            HarnessState::NeverStarted => {
+                Some("harness_not_running: no harness has been started".to_owned())
+            }
+            HarnessState::Exited => {
+                Some("harness_not_running: the harness has already exited".to_owned())
+            }
+            HarnessState::Running(live) => match &live.out {
+                None => Some("harness_not_running: the harness socketpair is closed".to_owned()),
+                Some(tx) => match tx.try_send(LocalFromToolhost::Relay { data_b64 }) {
+                    Ok(()) => None,
+                    Err(mpsc::error::TrySendError::Full(msg)) => {
+                        live.pending_out = Some(msg);
+                        None
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        live.out = None;
+                        Some("harness_not_running: the harness socketpair closed".to_owned())
+                    }
+                },
+            },
+        };
+        if let Some(message) = error_msg {
+            self.send(ToolhostFrame::Error { id: None, message }).await;
+        }
+    }
+
+    async fn handle_harness_inbound(&mut self, message: Option<HarnessInbound>) {
+        match message {
+            Some(HarnessInbound::Frame(LocalToToolhost::Relay { data_b64 })) => {
+                self.send(ToolhostFrame::Harness { data_b64 }).await;
+            }
+            Some(HarnessInbound::Frame(LocalToToolhost::Tool { frame })) => {
+                self.handle_harness_tool_frame(frame).await;
+            }
+            Some(HarnessInbound::Refused(message)) => {
+                self.send_tool(Origin::Harness, ToolhostFrame::Error { id: None, message })
+                    .await;
+            }
+            Some(HarnessInbound::End) | None => {
+                let _ = self.on_harness_stream_closed().await;
+            }
+        }
+    }
+
+    async fn handle_harness_tool_frame(&mut self, frame: WorkerFrame) {
+        match frame {
+            WorkerFrame::Shutdown { id } => {
+                self.send_tool(
+                    Origin::Harness,
+                    ToolhostFrame::Error {
+                        id: Some(id),
+                        message: "harness_frame_forbidden: Shutdown is only accepted from the \
+                                  worker"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            }
+            WorkerFrame::StartHarness { id } => {
+                self.send_tool(
+                    Origin::Harness,
+                    ToolhostFrame::Error {
+                        id: Some(id),
+                        message: "harness_frame_forbidden: StartHarness is only accepted from the \
+                                  worker"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            }
+            WorkerFrame::Harness { .. } => {
+                self.send_tool(
+                    Origin::Harness,
+                    ToolhostFrame::Error {
+                        id: None,
+                        message: "harness_frame_forbidden: Harness frames must travel as \
+                                  LocalToToolhost::Relay"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            }
+            WorkerFrame::Exec {
+                id,
+                session,
+                shell,
+                login,
+                script,
+                workdir,
+            } => {
+                let request = session::Request {
+                    session,
+                    shell: shell.as_deref(),
+                    login,
+                    script: &script,
+                    workdir: workdir.as_deref(),
+                };
+                self.exec(Origin::Harness, id, &request).await;
+            }
+            WorkerFrame::Stdin {
+                session,
+                data_b64,
+                close,
+            } => {
+                self.stdin(Origin::Harness, session, data_b64.into_bytes(), close)
+                    .await;
+            }
+            WorkerFrame::Signal { session, signal } => {
+                self.signal(Origin::Harness, session, signal).await;
+            }
+            WorkerFrame::KillAll { id } => {
+                let exclude = match &self.harness {
+                    HarnessState::Running(live) => Some(live.pid),
+                    HarnessState::NeverStarted | HarnessState::Exited => None,
+                };
+                match self.kill_all(exclude).await {
+                    Ok(_) => {
+                        self.send_tool(Origin::Harness, ToolhostFrame::Done { id })
+                            .await;
+                    }
+                    Err(unkilled) => {
+                        self.send_tool(
+                            Origin::Harness,
+                            ToolhostFrame::Error {
+                                id: Some(id),
+                                message: format!("KillAll: {unkilled}"),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            WorkerFrame::ReadFile { id, path } => {
+                self.send_tool(Origin::Harness, files::read(id, &path))
+                    .await;
+            }
+            WorkerFrame::WriteFile { id, path, data_b64 } => {
+                self.send_tool(Origin::Harness, files::write(id, &path, &data_b64))
+                    .await;
+            }
+            WorkerFrame::RemoveFile { id, path } => {
+                self.send_tool(Origin::Harness, files::remove(id, &path))
+                    .await;
+            }
+        }
+    }
+
+    async fn on_harness_stream_closed(&mut self) -> u32 {
+        if let HarnessState::Running(live) = &mut self.harness {
+            live.stream_closed = true;
+            live.inbound = None;
+            live.out = None;
+            live.pending_out = None;
+        }
+        // Reap opportunistically in case the harness exited right before EOF.
+        let reaped = self.reap().await;
+        self.finish_harness_if_done().await;
+        reaped
+    }
+
+    async fn finish_harness_if_done(&mut self) {
+        let HarnessState::Running(LiveHarness {
+            stream_closed: true,
+            status: Some(status),
+            ..
+        }) = &self.harness
+        else {
+            return;
+        };
+        let status = *status;
+        let queued = self
+            .send(ToolhostFrame::HarnessExited {
+                code: status.exit_status(),
+                signal: status.terminating_signal(),
+            })
+            .await;
+        if queued {
+            self.harness = HarnessState::Exited;
+        }
+    }
+
+    fn harness_running(&self) -> bool {
+        matches!(self.harness, HarnessState::Running(_))
+    }
+
+    fn sink_for(&self, origin: Origin) -> Option<ToolSink> {
+        match origin {
+            Origin::Worker => Some(ToolSink::Worker(self.out.clone())),
+            Origin::Harness => match &self.harness {
+                HarnessState::Running(live) => live.out.clone().map(ToolSink::Harness),
+                HarnessState::NeverStarted | HarnessState::Exited => None,
+            },
+        }
     }
 
     /// Answer the `KillAll` or `Shutdown` `id` whose kill gave up: `Error` with
@@ -350,7 +677,7 @@ impl Host {
         End::Unkilled
     }
 
-    async fn exec(&mut self, id: RequestId, request: &session::Request<'_>) {
+    async fn exec(&mut self, origin: Origin, id: RequestId, request: &session::Request<'_>) {
         let session = request.session;
         let refusal = if self.sessions.contains_key(&session) {
             Some((EEXIST, format!("session {} is live", session.0)))
@@ -363,27 +690,35 @@ impl Host {
             None
         };
         if let Some((errno, message)) = refusal {
-            self.send(ToolhostFrame::SpawnFailed {
-                id,
-                session,
-                errno,
-                message,
-            })
+            self.send_tool(
+                origin,
+                ToolhostFrame::SpawnFailed {
+                    id,
+                    session,
+                    errno,
+                    message,
+                },
+            )
             .await;
             return;
         }
-        // The slot for `Started` first: once the process spawns its pumps may
-        // queue `Output`, and none may precede the `Started`.
-        let Ok(slot) = self.out.reserve().await else {
+        let Some(sink) = self.sink_for(origin) else {
             return;
         };
-        match session::spawn(request, &self.out, &self.events) {
+        // The slot for `Started` first: once the process spawns its pumps may
+        // queue `Output`, and none may precede the `Started`.
+        let Ok(slot) = sink.reserve().await else {
+            return;
+        };
+        match session::spawn(request, &sink, &self.events) {
             Ok(spawned) => {
                 self.pids.insert(spawned.pid, session);
                 self.sessions.insert(
                     session,
                     Live {
                         pid: spawned.pid,
+                        origin,
+                        sink: sink.clone(),
                         open: 2,
                         status: None,
                         stdin: Some(spawned.stdin),
@@ -405,9 +740,14 @@ impl Host {
         }
     }
 
-    async fn stdin(&mut self, session: SessionId, bytes: Vec<u8>, close: bool) {
-        let Some(live) = self.sessions.get_mut(&session) else {
-            self.send(ToolhostFrame::SessionGone { session }).await;
+    async fn stdin(&mut self, origin: Origin, session: SessionId, bytes: Vec<u8>, close: bool) {
+        let Some(live) = self
+            .sessions
+            .get_mut(&session)
+            .filter(|live| live.origin == origin)
+        else {
+            self.send_tool(origin, ToolhostFrame::SessionGone { session })
+                .await;
             return;
         };
         let Some(stdin) = &live.stdin else {
@@ -433,22 +773,30 @@ impl Host {
             live.stdin = None;
         }
         if refused > 0 {
-            self.send(ToolhostFrame::Error {
-                id: None,
-                message: format!(
-                    "session {}: {refused} byte(s) of stdin refused: its process is not reading \
-                     its stdin and {} chunks already wait",
-                    session.0,
-                    session::STDIN_QUEUE
-                ),
-            })
+            self.send_tool(
+                origin,
+                ToolhostFrame::Error {
+                    id: None,
+                    message: format!(
+                        "session {}: {refused} byte(s) of stdin refused: its process is not \
+                         reading its stdin and {} chunks already wait",
+                        session.0,
+                        session::STDIN_QUEUE
+                    ),
+                },
+            )
             .await;
         }
     }
 
-    async fn signal(&mut self, session: SessionId, signal: SignalKind) {
-        let Some(live) = self.sessions.get(&session) else {
-            self.send(ToolhostFrame::SessionGone { session }).await;
+    async fn signal(&mut self, origin: Origin, session: SessionId, signal: SignalKind) {
+        let Some(live) = self
+            .sessions
+            .get(&session)
+            .filter(|live| live.origin == origin)
+        else {
+            self.send_tool(origin, ToolhostFrame::SessionGone { session })
+                .await;
             return;
         };
         let signal = match signal {
@@ -476,11 +824,18 @@ impl Host {
                 eprintln!("kata-toolhost: stdout broke ({error}); killing every process");
                 self.stdout_broken = true;
             }
+            Event::HarnessBroken(error) => {
+                eprintln!("kata-toolhost: harness socketpair write failed ({error})");
+                if let HarnessState::Running(live) = &mut self.harness {
+                    live.out = None;
+                    live.pending_out = None;
+                }
+            }
         }
     }
 
-    /// Reap every child that ended, and finish the sessions that leaves done.
-    /// Answers how many processes were reaped.
+    /// Reap every child that ended, and finish the sessions or harness that
+    /// leaves done. Answers how many processes were reaped.
     async fn reap(&mut self) -> u32 {
         let reaped = procs::reap_children();
         let count = u32::try_from(reaped.len()).unwrap_or(u32::MAX);
@@ -490,6 +845,11 @@ impl Host {
                     live.status = Some(status);
                 }
                 self.finish_if_done(session).await;
+            } else if let HarnessState::Running(live) = &mut self.harness
+                && live.pid == pid
+            {
+                live.status = Some(status);
+                self.finish_harness_if_done().await;
             }
         }
         count
@@ -499,18 +859,23 @@ impl Host {
         let Some(Live {
             open: 0,
             status: Some(status),
+            sink,
             ..
         }) = self.sessions.get(&session)
         else {
             return;
         };
         let status = *status;
+        let sink = sink.clone();
         let queued = self
-            .send(ToolhostFrame::Exited {
-                session,
-                code: status.exit_status(),
-                signal: status.terminating_signal(),
-            })
+            .send_to_sink(
+                &sink,
+                ToolhostFrame::Exited {
+                    session,
+                    code: status.exit_status(),
+                    signal: status.terminating_signal(),
+                },
+            )
             .await;
         // An `Exited` a kill could not queue by its deadline leaves the session
         // live, so the kill names it rather than claiming it.
@@ -520,24 +885,39 @@ impl Host {
         }
     }
 
-    /// Kill every descendant and reap until `/proc` lists none and every session
-    /// has queued its `Exited`, giving up at [`KILL_ALL_DEADLINE`] (see "A kill
-    /// that cannot finish"). Answers how many processes were reaped.
-    async fn kill_all(&mut self) -> Result<u32, Unkilled> {
+    /// Kill every non-excluded descendant and reap until `/proc` lists none and
+    /// every session has queued its `Exited` (and for `exclude_root == None`,
+    /// the harness has finished and queued `HarnessExited`), giving up at
+    /// [`KILL_ALL_DEADLINE`]. Answers how many processes were reaped.
+    async fn kill_all(&mut self, exclude_root: Option<i32>) -> Result<u32, Unkilled> {
         let deadline = tokio::time::Instant::now() + KILL_ALL_DEADLINE;
         self.kill_by = Some(deadline);
-        let killed = self.kill_until(deadline).await;
+        let killed = self.kill_until(deadline, exclude_root).await;
         self.kill_by = None;
         killed
     }
 
-    async fn kill_until(&mut self, deadline: tokio::time::Instant) -> Result<u32, Unkilled> {
+    async fn kill_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        exclude_root: Option<i32>,
+    ) -> Result<u32, Unkilled> {
+        if exclude_root.is_none()
+            && let HarnessState::Running(live) = &mut self.harness
+        {
+            // Close our write side of the socketpair so the harness writer
+            // task exits cleanly during full teardown.
+            live.out = None;
+            live.pending_out = None;
+        }
+
         let mut pass = FIRST_KILL_PASS;
         let mut reaped = 0_u32;
         loop {
-            let listed = procs::kill_descendants();
+            let listed = procs::kill_descendants(exclude_root);
             reaped = reaped.saturating_add(self.reap().await);
-            if listed.is_empty() && self.sessions.is_empty() {
+            let harness_done = exclude_root.is_some() || !self.harness_running();
+            if listed.is_empty() && self.sessions.is_empty() && harness_done {
                 return Ok(reaped);
             }
             let now = tokio::time::Instant::now();
@@ -549,8 +929,38 @@ impl Host {
             let walk = (now + pass).min(deadline);
             pass = (pass * 2).min(LAST_KILL_PASS);
             loop {
+                let drain_harness = exclude_root.is_none()
+                    && matches!(
+                        &self.harness,
+                        HarnessState::Running(LiveHarness {
+                            inbound: Some(_),
+                            ..
+                        })
+                    );
                 tokio::select! {
                     Some(event) = self.events_rx.recv() => self.on_event(event).await,
+                    harness_msg = async {
+                        match &mut self.harness {
+                            HarnessState::Running(LiveHarness {
+                                inbound: Some(rx), ..
+                            }) => rx.recv().await,
+                            _ => std::future::pending().await,
+                        }
+                    }, if drain_harness => {
+                        match harness_msg {
+                            Some(HarnessInbound::Frame(LocalToToolhost::Relay { data_b64 })) => {
+                                self.send(ToolhostFrame::Harness { data_b64 }).await;
+                            }
+                            Some(HarnessInbound::End) | None => {
+                                reaped =
+                                    reaped.saturating_add(self.on_harness_stream_closed().await);
+                            }
+                            Some(
+                                HarnessInbound::Frame(LocalToToolhost::Tool { .. })
+                                | HarnessInbound::Refused(_),
+                            ) => {}
+                        }
+                    },
                     _ = self.sigchld.recv() => {
                         reaped = reaped.saturating_add(self.reap().await);
                     }
@@ -560,11 +970,31 @@ impl Host {
         }
     }
 
-    /// Queue a frame; whether it was queued. Outside a kill it waits for room
-    /// (the backpressure above); inside one, only until the kill's deadline,
-    /// after which a frame the full queue cannot take at once is not queued. A
-    /// closed queue means the writer is gone, which its `StdoutBroken` already
-    /// reported, and counts as queued: nothing will read the frame either way.
+    async fn send_tool(&self, origin: Origin, frame: ToolhostFrame) -> bool {
+        let Some(sink) = self.sink_for(origin) else {
+            return true;
+        };
+        self.send_to_sink(&sink, frame).await
+    }
+
+    async fn send_to_sink(&self, sink: &ToolSink, frame: ToolhostFrame) -> bool {
+        match self.kill_by {
+            None => {
+                let _ = sink.send(frame).await;
+                true
+            }
+            Some(deadline) => tokio::time::timeout_at(deadline, sink.send(frame))
+                .await
+                .is_ok(),
+        }
+    }
+
+    /// Queue a frame to worker stdout; whether it was queued. Outside a kill it
+    /// waits for room (the backpressure above); inside one, only until the
+    /// kill's deadline, after which a frame the full queue cannot take at once
+    /// is not queued. A closed queue means the writer is gone, which its
+    /// `StdoutBroken` already reported, and counts as queued: nothing will read
+    /// the frame either way.
     async fn send(&self, frame: ToolhostFrame) -> bool {
         match self.kill_by {
             None => {

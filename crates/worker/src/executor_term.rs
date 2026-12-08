@@ -598,15 +598,14 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             );
         }
-        // Re-pinned for three moved properties in protocol v12 / offline-loopback:
-        // 1. `oci_bundle_template_command`: Offline capsules now carry 1 `createContainer`
-        //    `kata-oci-hook loopback-up` entry (pure-Rust `NETLINK_ROUTE`).
-        // 2. `oci_bundle_template_toolhost`: `loopback-up` dropped the legacy `--ip` flag.
-        // 3. `tool_host`: `crates/provider-protocol/src` folds into `TOOLHOST_SOURCE_DIGEST`
-        //    and moved for protocol v12 (`OciHookPlan` / `OciHookMode`).
+        // Re-pinned for ADR 0003 Stage S4 Wave A (toolhost protocol v3):
+        // `tool_host` moved (`TOOLHOST_PROTOCOL_VERSION` 2 -> 3 and `TOOLHOST_SOURCE_DIGEST`
+        // across `crates/toolhost-protocol/src`, `bin/kata-toolhost/Cargo.toml`, and
+        // `bin/kata-toolhost/src` for `StartHarness`, `Harness` relay, local socketpair
+        // routing, and subtree-excluded harness `KillAll`).
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "0b1fa11d427684ae4546310a2f4fba90dfa85f23fc351b8f66f59923d9836b1f",
+            "4b30dd5bc1d28f97f0c9e247d7a48e4c87b34875fd58760935f46ca733aadb2e",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

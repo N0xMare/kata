@@ -3972,6 +3972,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-harness-protocol"
+version = "0.0.2"
+dependencies = [
+ "blake3",
+ "kata-toolhost-protocol",
+ "kata-types",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.18",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "kata-node-session"
 version = "0.0.2"
 dependencies = [

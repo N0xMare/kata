@@ -1,0 +1,31 @@
+[package]
+name = "kata-harness-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The wire between kata-worker and in-capsule kata-harness (ADR 0003 Stage S4): credential-free turn control, model HTTP/WebSocket relay frames, chunked stream codec, and HARNESS_SOURCE_DIGEST."
+
+# A pure-Rust leaf crate: links ONLY `kata-types` and `kata-toolhost-protocol`
+# internally, and ZERO nanocode-*, djs-*, reqwest, or tokio runtime crates.
+# `tests/manifest.rs` enforces both this manifest and the resolved `cargo
+# metadata` dependency closure.
+[dependencies]
+kata-toolhost-protocol.workspace = true
+kata-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+blake3.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

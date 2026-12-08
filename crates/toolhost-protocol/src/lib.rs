@@ -2,11 +2,14 @@
 //! capsule.
 //!
 //! A rootless runtime cannot exec a second process into a running container, so
-//! the agent harness runs in the worker and every tool call it makes (a shell
-//! command, its stdin, a file read, write or removal) travels to the capsule's
-//! init as a [`WorkerFrame`] over the capsule's stdin. The toolhost answers with
-//! [`ToolhostFrame`]s on its stdout; its stderr carries plain-text diagnostics,
-//! never frames.
+//! `kata-toolhost` is the capsule's init. Over stdin/stdout it speaks
+//! [`WorkerFrame`] / [`ToolhostFrame`] with the worker; its stderr carries
+//! plain-text diagnostics, never frames. In protocol v3 it can also spawn a
+//! sibling in-capsule `kata-harness` (`WorkerFrame::StartHarness`) over a
+//! `SOCK_STREAM | SOCK_CLOEXEC` socketpair speaking [`LocalToToolhost`] /
+//! [`LocalFromToolhost`], executing the harness's tool requests locally while
+//! relaying opaque [`WorkerFrame::Harness`] / [`ToolhostFrame::Harness`] bytes
+//! between the worker and the harness.
 //!
 //! # The frame
 //!
@@ -102,6 +105,8 @@
 //! a `FileError` (EFBIG) and never reads past it; a body over the cap is refused
 //! by the codec on either side.
 
+#![forbid(unsafe_code)]
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -112,7 +117,7 @@ pub use kata_provider_protocol::{
 };
 
 /// The toolhost protocol number: frame shapes and their meaning.
-pub const TOOLHOST_PROTOCOL_VERSION: u32 = 2;
+pub const TOOLHOST_PROTOCOL_VERSION: u32 = 3;
 
 /// The blake3 hex digest of the toolhost's source as this build compiled it
 /// (`build.rs` names the files it covers and the encoding).
@@ -210,6 +215,14 @@ pub enum WorkerFrame {
     /// Do what `KillAll` does, answer `Bye`, and exit; `Error` with this id
     /// instead of `Bye` when the kill's deadline passed first.
     Shutdown { id: RequestId },
+    /// Spawn the capsule's `kata-harness` sibling binary over an in-capsule
+    /// `SOCK_STREAM | SOCK_CLOEXEC` socketpair with an empty environment;
+    /// answered `HarnessStarted` or `HarnessSpawnFailed`. At most one harness
+    /// may be started per toolhost lifetime.
+    StartHarness { id: RequestId },
+    /// Opaque bytes of the worker -> harness protocol stream to forward over
+    /// the harness socketpair as [`LocalFromToolhost::Relay`].
+    Harness { data_b64: Chunk },
 }
 
 /// Everything the toolhost sends.
@@ -271,6 +284,27 @@ pub enum ToolhostFrame {
     Done { id: RequestId },
     /// The `Shutdown` answer, written before the toolhost exits.
     Bye { id: RequestId, reaped: u32 },
+    /// A `StartHarness` request spawned `kata-harness`.
+    HarnessStarted { id: RequestId, pid: u32 },
+    /// A `StartHarness` request failed closed (missing/symlink/non-exec binary,
+    /// duplicate start, or spawn error).
+    HarnessSpawnFailed {
+        id: RequestId,
+        errno: i32,
+        message: String,
+    },
+    /// Opaque bytes of the harness -> worker protocol stream relayed from
+    /// [`LocalToToolhost::Relay`].
+    Harness { data_b64: Chunk },
+    /// The capsule's `kata-harness` ended: its socketpair reached EOF (every
+    /// outbound `Harness` relay frame queued ahead of this) AND its process was
+    /// reaped.
+    HarnessExited {
+        #[serde(deserialize_with = "required_option")]
+        code: Option<i32>,
+        #[serde(deserialize_with = "required_option")]
+        signal: Option<i32>,
+    },
     /// A frame the toolhost could not decode or does not define, or (with `id`
     /// null and a message naming the session) a `Stdin` whose bytes the toolhost
     /// dropped because that session's queue was full: its process is not reading
@@ -282,6 +316,42 @@ pub enum ToolhostFrame {
         id: Option<RequestId>,
         message: String,
     },
+}
+
+/// Frames sent by in-capsule `kata-harness` to `kata-toolhost` over their
+/// `SOCK_STREAM` socketpair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "frame",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum LocalToToolhost {
+    /// A capsule-local tool request (`Exec`, `Stdin`, `Signal`, `KillAll`,
+    /// `ReadFile`, `WriteFile`, `RemoveFile`). `Shutdown`, `StartHarness`, and
+    /// `Harness` are forbidden on this link and refused fail-closed.
+    Tool { frame: WorkerFrame },
+    /// Opaque bytes of the harness -> worker protocol stream to relay as
+    /// [`ToolhostFrame::Harness`].
+    Relay { data_b64: Chunk },
+}
+
+/// Frames sent by `kata-toolhost` to in-capsule `kata-harness` over their
+/// `SOCK_STREAM` socketpair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "frame",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum LocalFromToolhost {
+    /// The toolhost's answer to a local tool request from `kata-harness`.
+    Tool { frame: ToolhostFrame },
+    /// Opaque bytes of the worker -> harness protocol stream relayed from
+    /// [`WorkerFrame::Harness`].
+    Relay { data_b64: Chunk },
 }
 
 /// The toolhost's opening statement of what it is.

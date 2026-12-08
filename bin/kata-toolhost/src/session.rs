@@ -13,7 +13,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use kata_toolhost_protocol::{Chunk, MAX_CHUNK_BYTES, SessionId, Stream, ToolhostFrame};
+use kata_toolhost_protocol::{
+    Chunk, LocalFromToolhost, MAX_CHUNK_BYTES, SessionId, Stream, ToolhostFrame,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
@@ -24,13 +26,65 @@ const DEFAULT_SHELL: &str = "sh";
 /// The errno of a `SpawnFailed` whose cause carried none.
 const EIO: i32 = 5;
 
-/// What a session's pumps tell the host loop.
+/// Where a tool session's frames (`Started`, `Output`, `Exited`, etc.) route:
+/// directly to worker stdout, or back to in-capsule `kata-harness` wrapped in
+/// [`LocalFromToolhost::Tool`].
+#[derive(Clone)]
+pub(crate) enum ToolSink {
+    Worker(mpsc::Sender<ToolhostFrame>),
+    Harness(mpsc::Sender<LocalFromToolhost>),
+}
+
+impl ToolSink {
+    pub(crate) async fn send(&self, frame: ToolhostFrame) -> Result<(), ()> {
+        match self {
+            Self::Worker(tx) => tx.send(frame).await.map_err(|_| ()),
+            Self::Harness(tx) => tx
+                .send(LocalFromToolhost::Tool { frame })
+                .await
+                .map_err(|_| ()),
+        }
+    }
+
+    pub(crate) async fn reserve(&self) -> Result<ReservedToolSlot<'_>, ()> {
+        match self {
+            Self::Worker(tx) => tx
+                .reserve()
+                .await
+                .map(ReservedToolSlot::Worker)
+                .map_err(|_| ()),
+            Self::Harness(tx) => tx
+                .reserve()
+                .await
+                .map(ReservedToolSlot::Harness)
+                .map_err(|_| ()),
+        }
+    }
+}
+
+pub(crate) enum ReservedToolSlot<'a> {
+    Worker(mpsc::Permit<'a, ToolhostFrame>),
+    Harness(mpsc::Permit<'a, LocalFromToolhost>),
+}
+
+impl ReservedToolSlot<'_> {
+    pub(crate) fn send(self, frame: ToolhostFrame) {
+        match self {
+            Self::Worker(permit) => permit.send(frame),
+            Self::Harness(permit) => permit.send(LocalFromToolhost::Tool { frame }),
+        }
+    }
+}
+
+/// What a session's pumps or outbound writers tell the host loop.
 pub(crate) enum Event {
     /// One of a session's output pipes reached EOF; every `Output` it read is
     /// already queued ahead of this.
     StreamClosed(SessionId),
     /// Writing to stdout failed: the worker's read end is gone.
     StdoutBroken(String),
+    /// Writing to the harness socketpair failed: the harness closed its end.
+    HarnessBroken(String),
 }
 
 /// The most `Stdin` chunks queued for one session beyond the one being written.
@@ -72,7 +126,7 @@ pub(crate) struct Request<'a> {
 /// `NO_PROXY`, each in both casings); nothing secret.
 pub(crate) fn spawn(
     request: &Request<'_>,
-    out: &mpsc::Sender<ToolhostFrame>,
+    out: &ToolSink,
     events: &mpsc::UnboundedSender<Event>,
 ) -> Result<Spawned, SpawnError> {
     let (shell, note) = match request.shell {
@@ -188,7 +242,7 @@ async fn pump(
     session: SessionId,
     stream: Stream,
     mut pipe: pipe::Receiver,
-    out: mpsc::Sender<ToolhostFrame>,
+    out: ToolSink,
     events: mpsc::UnboundedSender<Event>,
 ) {
     let mut buffer = vec![0_u8; MAX_CHUNK_BYTES];
