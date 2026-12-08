@@ -35,10 +35,10 @@ use kata_gateway::{
     EMPTY_BODY_SHA256_HEX, GATEWAY_WS_BEARER_PREFIX, GatewayControlClient, GatewayJournal,
     GatewayLoginFile, GatewayLoginFileState, GatewayNodeClient, GatewayOAuthStore,
     GatewayServerConfig, GatewayServerState, HEADER_MODEL, HEADER_UPSTREAM_ACTION, LoginMode,
-    MarkTerminal, ModelProtocol, OAuthCredentialUpsertRequest, OAuthIssuerConfig, OAuthProvider,
-    SliceGrantRequest, UpstreamProvider, WsAuthEnvelope, ensure_owner_only_dir, gateway_router,
-    import_login_dir, inspect_login_dir, login_chatgpt_device_code, node_request_signing_bytes,
-    unix_now_ms, verify_owner_only_file,
+    MarkTerminal, ModelPricingRate, ModelProtocol, OAuthCredentialUpsertRequest, OAuthIssuerConfig,
+    OAuthProvider, SliceGrantRequest, SseStreamObserver, UpstreamProvider, WsAuthEnvelope,
+    ensure_owner_only_dir, gateway_router, import_login_dir, inspect_login_dir,
+    login_chatgpt_device_code, node_request_signing_bytes, unix_now_ms, verify_owner_only_file,
 };
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
@@ -1486,5 +1486,217 @@ async fn chatgpt_oauth_sse_without_content_type_header_streams_and_settles_compl
     assert_eq!(
         read_marks_readonly_sqlite(&db_path, "sl-ct-none"),
         vec![("completed".to_owned(), 21, 9)]
+    );
+}
+
+#[tokio::test]
+async fn chatgpt_codex_extracts_cache_write_tokens_and_ws_pre_output_metadata_stays_undelivered() {
+    // 1. Live ChatGPT Codex `response.completed` reports `cache_write_tokens`
+    //    inside `input_tokens_details` (subset of `input_tokens`, parity with
+    //    `kata_agent_nanocode::adapter::wire`).
+    let rate = ModelPricingRate {
+        input_micro_usd_per_mtok: 2_000_000,
+        output_micro_usd_per_mtok: 10_000_000,
+        cache_read_micro_usd_per_mtok: 200_000,
+        cache_write_micro_usd_per_mtok: 5_000_000,
+    };
+    let mut obs = SseStreamObserver::new(ModelProtocol::OpenAiResponses, Some(rate));
+    obs.feed_json_event(
+        r#"{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{},"credits":{}}"#,
+    );
+    obs.feed_json_event(r#"{"type":"codex.response.metadata","headers":{}}"#);
+    obs.feed_json_event(
+        r#"{"type":"response.created","sequence_number":0,"response":{"id":"r1"}}"#,
+    );
+    obs.feed_json_event(
+        r#"{"type":"response.in_progress","sequence_number":1,"response":{"id":"r1"}}"#,
+    );
+    obs.feed_json_event(
+        r#"{"type":"response.metadata","sequence_number":2,"response_id":"r1","metadata":{}}"#,
+    );
+    obs.feed_json_event(r#"{"type":"responsesapi.websocket_timing","timing_metrics":{}}"#);
+    assert!(
+        !obs.delivered(),
+        "pre-output Codex control/metadata frames must NOT set delivered=true"
+    );
+
+    obs.feed_json_event(
+        r#"{"type":"response.output_text.delta","sequence_number":3,"delta":"OK"}"#,
+    );
+    assert!(obs.delivered());
+    obs.feed_json_event(
+        r#"{"type":"response.completed","sequence_number":4,"response":{"id":"r1","status":"completed","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":300,"cache_write_tokens":200,"cache_write_tokens_details":{"ttl_30m_tokens":200,"ttl_12h_tokens":0}},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":1050}}}"#,
+    );
+    assert!(obs.is_cleanly_completed());
+    let usage = obs.usage();
+    assert_eq!(usage.input_tokens, 1_000);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 300);
+    assert_eq!(usage.cache_creation_tokens, 200);
+    // 500 uncached * $2/MTok = 1000 micros
+    // 300 cache_read * $0.2/MTok = 60 micros
+    // 200 cache_write * $5/MTok = 1000 micros
+    // 50 output * $10/MTok = 500 micros
+    // total = 2560 micros
+    assert_eq!(usage.cost_micros, Some(2_560));
+
+    // 2. End-to-end WS: upstream emits `codex.rate_limits` + `codex.response.metadata`
+    //    followed by a 400 `error` frame before any output -> MUST settle as
+    //    `Rejected(400)`, NOT `Unknown { delivered: true }`!
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+    let login_dir = dir.path().join("logins");
+    ensure_owner_only_dir(&login_dir).unwrap();
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = upstream_listener.accept().await {
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut sink, mut rx) = ws.split();
+            if let Some(Ok(Message::Text(_))) = rx.next().await {
+                for frame in [
+                    serde_json::json!({"type": "codex.rate_limits", "plan_type": "pro"}),
+                    serde_json::json!({"type": "codex.response.metadata", "headers": {}}),
+                    serde_json::json!({
+                        "type": "error",
+                        "status": 400,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "model_not_found",
+                            "message": "model rejected before output"
+                        }
+                    }),
+                ] {
+                    let _ = sink.send(Message::Text(frame.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let oauth_store =
+        Arc::new(GatewayOAuthStore::new(&login_dir, OAuthIssuerConfig::default()).unwrap());
+    let journal = Arc::new(GatewayJournal::open(&db_path, unix_now_ms()).unwrap());
+    let state = Arc::new(
+        GatewayServerState::new(
+            journal,
+            GatewayServerConfig {
+                control_bearer_token: "ctrl-ws-meta".to_owned(),
+                max_auth_skew_ms: kata_gateway::MAX_AUTH_SKEW_MS,
+                upstreams: HashMap::new(),
+            },
+        )
+        .unwrap()
+        .with_oauth_store(oauth_store)
+        .with_chatgpt_base_url(format!("http://{upstream_addr}/backend-api/codex")),
+    );
+    let gw_url = spawn_router(gateway_router(state)).await;
+    let gw_ws_url = format!("{}/v1/responses", gw_url.replacen("http://", "ws://", 1));
+
+    let ctrl = GatewayControlClient::new(&gw_url, "ctrl-ws-meta").unwrap();
+    ctrl.upsert_oauth_credential(&OAuthCredentialUpsertRequest {
+        provider: OAuthProvider::ChatGpt.as_str().to_owned(),
+        access_token: "chatgpt-ws-meta-tok".to_owned(),
+        refresh_token: "chatgpt-ws-meta-rt".to_owned(),
+        expires_at_unix_ms: Some(unix_now_ms() + 3_600_000),
+        account_id: Some("acct-codex-ws".to_owned()),
+        organization_id: None,
+        scopes: Vec::new(),
+        fedramp: false,
+        project: None,
+    })
+    .await
+    .unwrap();
+
+    let node_sk = SigningKey::from_seed([56u8; 32]);
+    let node_pub = hex::encode(node_sk.verifying_key().to_bytes());
+    let deadline = unix_now_ms() + 60_000;
+    ctrl.grant_slice(&SliceGrantRequest {
+        slice_id: "sl-ws-meta-reject".to_owned(),
+        attempt_id: "att-ws-meta-reject".to_owned(),
+        lease_epoch: 1,
+        node_id: "node-ws-meta".to_owned(),
+        node_public_key_hex: node_pub.clone(),
+        node_incarnation: 1,
+        node_generation: 1,
+        protocol: ModelProtocol::OpenAiResponses,
+        login_mode: LoginMode::ChatGptOAuth,
+        allowed_models: vec!["gpt-6-luna".to_owned()],
+        model_rates: BTreeMap::new(),
+        deadline_unix_ms: deadline,
+        scopes: Vec::new(),
+        grant_tokens: Some(1_000),
+        grant_cost_micros: None,
+    })
+    .await
+    .unwrap();
+
+    let ts = unix_now_ms();
+    let preimage = node_request_signing_bytes(
+        "GET",
+        "/v1/responses",
+        "sl-ws-meta-reject",
+        "att-ws-meta-reject",
+        1,
+        ts,
+        EMPTY_BODY_SHA256_HEX,
+    );
+    let sig_hex = hex::encode(node_sk.sign(&preimage).to_bytes());
+    let env = WsAuthEnvelope {
+        node_public_key_hex: node_pub,
+        signature_hex: sig_hex,
+        timestamp_ms: ts,
+        slice_id: "sl-ws-meta-reject".to_owned(),
+        attempt_id: "att-ws-meta-reject".to_owned(),
+        node_incarnation: 1,
+        login_mode: Some(LoginMode::ChatGptOAuth),
+    };
+    let bearer = format!(
+        "Bearer {GATEWAY_WS_BEARER_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&env).unwrap())
+    );
+    let mut ws_req = gw_ws_url.into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert(header::AUTHORIZATION, bearer.parse().unwrap());
+    let gw_host = gw_url.trim_start_matches("http://");
+    let tcp = tokio::net::TcpStream::connect(gw_host).await.unwrap();
+    let (mut ws_stream, _) = tokio_tungstenite::client_async(ws_req, tcp).await.unwrap();
+    ws_stream
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6-luna",
+                "input": "hi"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_error = false;
+    while let Some(Ok(Message::Text(txt))) = ws_stream.next().await {
+        if txt.contains("model rejected before output") {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "expected forwarded upstream error event");
+    let _ = ws_stream.close(None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let marks = ctrl.list_marks(Some("sl-ws-meta-reject")).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    assert!(
+        matches!(
+            &marks[0].terminal,
+            MarkTerminal::Rejected {
+                status_code: 400,
+                ..
+            }
+        ),
+        "expected Rejected(400) after pre-output Codex metadata, got {:?}",
+        marks[0].terminal
     );
 }

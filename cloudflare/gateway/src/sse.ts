@@ -193,6 +193,8 @@ export function extractUsageFromJson(parsed: unknown): MarkUsage {
     | undefined;
   const openaiCached =
     details && typeof details === "object" ? finiteNonNeg(details.cached_tokens) : 0;
+  const openaiCacheWrite =
+    details && typeof details === "object" ? finiteNonNeg(details.cache_write_tokens) : 0;
 
   let outputTokens = finiteNonNeg(u.output_tokens ?? u.completion_tokens);
 
@@ -220,7 +222,7 @@ export function extractUsageFromJson(parsed: unknown): MarkUsage {
   const cacheReadTokens = Math.min(inputTokens, Math.max(anthropicCacheRead, openaiCached));
   const cacheCreationTokens = Math.min(
     Math.max(0, inputTokens - cacheReadTokens),
-    anthropicCacheCreate,
+    Math.max(anthropicCacheCreate, openaiCacheWrite),
   );
 
   let costMicros: number | null = null;
@@ -415,7 +417,15 @@ export class SseStreamObserver {
       this._delivered = true;
     } else if (this.protocol === "open_ai_responses") {
       const ty = typeof rec.type === "string" ? rec.type : eventName;
-      if (ty === "response.created" || ty === "response.in_progress" || ty === "response.queued") {
+      if (
+        ty === "response.created" ||
+        ty === "response.in_progress" ||
+        ty === "response.queued" ||
+        ty === "codex.rate_limits" ||
+        ty === "codex.response.metadata" ||
+        ty === "response.metadata" ||
+        ty === "responsesapi.websocket_timing"
+      ) {
         return;
       }
       if (ty === "error" || ty === "response.failed" || ty === "response.incomplete") {

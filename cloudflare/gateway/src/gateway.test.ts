@@ -39,6 +39,7 @@ import {
   type SqlStorageAdapter,
   type SqlValue,
 } from "./gateway-do.ts";
+import { SseStreamObserver } from "./sse.ts";
 import workerDefault, {
   createGatewayFetchHandler,
   extractWireUsage,
@@ -1891,4 +1892,62 @@ test("Cloudflare Worker streams HTTP 200 ChatGPT OAuth SSE responses with absent
     assert.equal(marks[0].terminal.usage.input_tokens, 19);
     assert.equal(marks[0].terminal.usage.output_tokens, 7);
   }
+});
+
+test("ChatGPT Codex SSE observer extracts input_tokens_details.cache_write_tokens and keeps pre-output metadata undelivered", () => {
+  const rate = {
+    input_micro_usd_per_mtok: 2_000_000,
+    output_micro_usd_per_mtok: 10_000_000,
+    cache_read_micro_usd_per_mtok: 200_000,
+    cache_write_micro_usd_per_mtok: 5_000_000,
+  };
+  const obs = new SseStreamObserver("open_ai_responses", rate);
+  obs.feedJsonEvent(
+    JSON.stringify({ type: "codex.rate_limits", plan_type: "pro", rate_limits: {}, credits: {} }),
+  );
+  obs.feedJsonEvent(JSON.stringify({ type: "codex.response.metadata", headers: {} }));
+  obs.feedJsonEvent(
+    JSON.stringify({ type: "response.created", sequence_number: 0, response: { id: "r1" } }),
+  );
+  obs.feedJsonEvent(
+    JSON.stringify({ type: "response.metadata", sequence_number: 1, response_id: "r1", metadata: {} }),
+  );
+  obs.feedJsonEvent(
+    JSON.stringify({ type: "responsesapi.websocket_timing", timing_metrics: {} }),
+  );
+  assert.equal(obs.delivered(), false);
+
+  obs.feedJsonEvent(
+    JSON.stringify({ type: "response.output_text.delta", sequence_number: 2, delta: "OK" }),
+  );
+  assert.equal(obs.delivered(), true);
+  obs.feedJsonEvent(
+    JSON.stringify({
+      type: "response.completed",
+      sequence_number: 3,
+      response: {
+        id: "r1",
+        status: "completed",
+        usage: {
+          input_tokens: 1000,
+          input_tokens_details: {
+            cached_tokens: 300,
+            cache_write_tokens: 200,
+            cache_write_tokens_details: { ttl_30m_tokens: 200, ttl_12h_tokens: 0 },
+          },
+          output_tokens: 50,
+          output_tokens_details: { reasoning_tokens: 0 },
+          total_tokens: 1050,
+        },
+      },
+    }),
+  );
+  assert.equal(obs.isCleanlyCompleted(), true);
+  assert.deepEqual(obs.usage(), {
+    input_tokens: 1000,
+    output_tokens: 50,
+    cache_read_tokens: 300,
+    cache_creation_tokens: 200,
+    cost_micros: 2560,
+  });
 });

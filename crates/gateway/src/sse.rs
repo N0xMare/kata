@@ -150,6 +150,12 @@ pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let openai_cache_write = u
+        .get("input_tokens_details")
+        .or_else(|| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
 
     let mut output_tokens = u
         .get("output_tokens")
@@ -194,8 +200,9 @@ pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
         .saturating_add(anthropic_cache_read)
         .saturating_add(anthropic_cache_creation);
     let cache_read_tokens = anthropic_cache_read.max(openai_cached).min(input_tokens);
-    let cache_creation_tokens =
-        anthropic_cache_creation.min(input_tokens.saturating_sub(cache_read_tokens));
+    let cache_creation_tokens = anthropic_cache_creation
+        .max(openai_cache_write)
+        .min(input_tokens.saturating_sub(cache_read_tokens));
 
     let cost_micros = u
         .get("cost_micros")
@@ -446,7 +453,15 @@ impl SseStreamObserver {
             .and_then(serde_json::Value::as_str)
             .or(event_name);
         match ty {
-            Some("response.created" | "response.in_progress" | "response.queued") => {}
+            Some(
+                "response.created"
+                | "response.in_progress"
+                | "response.queued"
+                | "codex.rate_limits"
+                | "codex.response.metadata"
+                | "response.metadata"
+                | "responsesapi.websocket_timing",
+            ) => {}
             Some("error" | "response.failed" | "response.incomplete") => {
                 if self.stream_error.is_none() {
                     self.stream_error =
