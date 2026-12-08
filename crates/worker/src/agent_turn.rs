@@ -696,6 +696,10 @@ async fn run_session_and_settle(
         }
         None => None,
     };
+    let egress_opened_tunnels = egress_outcome
+        .as_ref()
+        .map_or(0, |egress| egress.opened_tunnels);
+    let egress_reached_network = egress_opened_tunnels > 0;
     let teardown_confirmed = match (&teardown_outcome, &egress_outcome) {
         // The shell arm's paired verdict: a confirmed sweep whose proxy never
         // drained reports the PROXY's ambiguity.
@@ -729,14 +733,24 @@ async fn run_session_and_settle(
     match settled {
         Settled::TimedOutBeforeIssuance => {
             settle("session_settled");
-            Err(CapsuleAttemptRefusal::with_verdict(
-                lifted.scrub(&timed_out_reason(format!(
+            let detail = if egress_reached_network {
+                format!(
+                    "the fenced stop went out and {} ms of grace passed unanswered; the host \
+                     model relay watermark was clean, but the capsule's egress proxy observed \
+                     {egress_opened_tunnels} opened tunnel(s)",
+                    stop_grace.as_millis(),
+                )
+            } else {
+                format!(
                     "the fenced stop went out and {} ms of grace passed unanswered, and \
                      the session's own watermark was never crossed — the harness never \
                      reached an issuance-capable frame",
                     stop_grace.as_millis(),
-                ))),
-                if teardown_confirmed {
+                )
+            };
+            Err(CapsuleAttemptRefusal::with_verdict(
+                lifted.scrub(&timed_out_reason(detail)),
+                if teardown_confirmed && !egress_reached_network {
                     ExecutionProvenanceVerdict::ProvenNotPerformed
                 } else {
                     ExecutionProvenanceVerdict::ProvenAmbiguous
@@ -1018,20 +1032,41 @@ async fn run_session_and_settle(
             }
             TurnOutcome::Refused { reason } => {
                 settle("session_settled");
-                Err(CapsuleAttemptRefusal::before_the_container(
-                    KataError::Validation(lifted.scrub(&if deadline_fired {
-                        timed_out_reason(format!(
-                            "the harness answered inside the grace having refused the turn \
-                             before issuing it — adapter `{}`: {reason}",
-                            turn.adapter.as_label(),
-                        ))
+                let base_reason = if deadline_fired {
+                    timed_out_reason(format!(
+                        "the harness answered inside the grace having refused the turn \
+                         before issuing it — adapter `{}`: {reason}",
+                        turn.adapter.as_label(),
+                    ))
+                } else {
+                    format!(
+                        "adapter `{}` refused the turn before issuing it: {reason}",
+                        turn.adapter.as_label(),
+                    )
+                };
+                if egress_reached_network || !teardown_confirmed {
+                    let why = if egress_reached_network {
+                        format!(
+                            "the capsule's egress proxy observed {egress_opened_tunnels} opened \
+                             tunnel(s)"
+                        )
                     } else {
                         format!(
-                            "adapter `{}` refused the turn before issuing it: {reason}",
-                            turn.adapter.as_label(),
+                            "the agent container's cgroup teardown could not confirm the \
+                             container's subtree empty: {teardown_debug}"
                         )
-                    })),
-                ))
+                    };
+                    Err(CapsuleAttemptRefusal::at_or_after_the_container(
+                        &lifted.scrub(&format!(
+                            "the turn's answer is unknown despite pre-issuance refusal: \
+                             {base_reason}; {why}"
+                        )),
+                    ))
+                } else {
+                    Err(CapsuleAttemptRefusal::before_the_container(
+                        KataError::Validation(lifted.scrub(&base_reason)),
+                    ))
+                }
             }
             TurnOutcome::Cancelled { usage } => {
                 settle("session_settled");
@@ -1113,10 +1148,16 @@ async fn run_session_and_settle(
                 // container's subtree empty, as for a completed turn. Every other
                 // provider failure is known: the requests the provider answered,
                 // and capsule-local effects nothing publishes.
-                let reached_beyond =
-                    tool_called && !matches!(capsule.network(), CapsuleNetwork::Offline);
+                let reached_beyond = (tool_called
+                    && !matches!(capsule.network(), CapsuleNetwork::Offline))
+                    || egress_reached_network;
                 if reached_beyond || !teardown_confirmed {
-                    let why = if reached_beyond {
+                    let why = if egress_reached_network {
+                        format!(
+                            "the capsule's egress proxy observed {egress_opened_tunnels} opened \
+                             tunnel(s)"
+                        )
+                    } else if reached_beyond {
                         "a tool call ran in a capsule that can reach the network".to_owned()
                     } else {
                         format!(
@@ -1124,7 +1165,7 @@ async fn run_session_and_settle(
                              subtree empty: {teardown_debug}"
                         )
                     };
-                    let issued = if tool_called {
+                    let issued = if tool_called || egress_reached_network {
                         MayHaveIssued::ToolCall
                     } else {
                         MayHaveIssued::ModelTokens

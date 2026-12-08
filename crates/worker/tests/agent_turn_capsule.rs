@@ -120,7 +120,10 @@ impl InteractiveTeardown for FakeTeardown {
     }
 
     fn take_egress(&mut self) -> Option<kata_worker::egress_proxy::EgressProxy> {
-        None
+        INJECTED_EGRESS
+            .lock()
+            .expect("the egress injector is unpoisoned")
+            .take()
     }
 
     async fn teardown(self: Box<Self>) -> TeardownOutcome {
@@ -136,6 +139,7 @@ impl InteractiveTeardown for FakeTeardown {
 }
 
 static INJECTED_TEARDOWN: Mutex<Option<TeardownOutcome>> = Mutex::new(None);
+static INJECTED_EGRESS: Mutex<Option<kata_worker::egress_proxy::EgressProxy>> = Mutex::new(None);
 
 struct FixtureTrees {
     tree: ArtifactId,
@@ -2466,6 +2470,321 @@ async fn a_provider_failure_with_an_unconfirmed_teardown_is_proven_ambiguous() {
             reason.contains("the model provider failed the turn (refused)")
                 && reason.contains("teardown could not confirm the container's subtree empty"),
             "{kind:?}: {reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_egress_capsule_that_opened_a_tunnel_never_settles_proven_not_performed() {
+    use kata_worker::egress_proxy::{EgressAllowlist, EgressBudgets, EgressProxy};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[derive(Clone, Copy)]
+    enum BypassVector {
+        SpoofedRefused,
+        SpoofedProviderFailedNoTool,
+        MidTurnHarnessExit,
+        TimedOutBeforeIssuance,
+    }
+
+    for (label, vector) in [
+        ("spoofed_refused", BypassVector::SpoofedRefused),
+        (
+            "spoofed_provider_failed_tool_called_false",
+            BypassVector::SpoofedProviderFailedNoTool,
+        ),
+        ("mid_turn_harness_exit", BypassVector::MidTurnHarnessExit),
+        (
+            "timed_out_before_issuance",
+            BypassVector::TimedOutBeforeIssuance,
+        ),
+    ] {
+        // Real loopback upstream + real host EgressProxy so `opened_tunnels` is
+        // measured independently on the host outside the capsule harness.
+        let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback upstream");
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let _upstream_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let _ = s.write_all(b"pong").await;
+            }
+        });
+        let proxy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind egress proxy");
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy = EgressProxy::accept_on_dialing(
+            proxy_listener,
+            EgressAllowlist::exact([("127.0.0.1", upstream_port)]).expect("allowlist"),
+            EgressBudgets::default(),
+            |host, port| {
+                let authority = format!("{host}:{port}");
+                Box::pin(async move {
+                    tokio::net::TcpStream::connect((host, port))
+                        .await
+                        .map_err(|error| {
+                            kata_worker::egress_proxy::EgressRefusal::UpstreamUnreachable {
+                                authority,
+                                error: error.to_string(),
+                            }
+                        })
+                })
+            },
+        )
+        .expect("start host egress proxy");
+        *INJECTED_EGRESS.lock().unwrap() = Some(proxy);
+
+        let rig = rig();
+        let mock = mock_provider::MockProvider::start(Vec::new()).await;
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "KATA_EGRESS_BYPASS_KEY".to_owned(),
+            "sk-egress-bypass".to_owned(),
+        );
+        let credentials = kata_worker::agent_credential::AgentCredentialSource::for_test(env);
+        let (tree, tree_ref) = empty_tree(&rig);
+        let (environment, claim) = publish_manifest(&rig);
+        let prompt = rig.publish_prompt("go");
+        let occurrence = OccurrenceId(FixedBytes([0x6b; 32]));
+        let wall_ms = match vector {
+            BypassVector::TimedOutBeforeIssuance => 400,
+            _ => 30_000,
+        };
+        let template = agent_capsule_budgeted(
+            occurrence,
+            environment,
+            tree,
+            prompt,
+            AdapterKind::NanocodeOpenai,
+            Some(credential_ref(
+                kata_types::metering::CredentialMode::ApiKey,
+                kata_types::execution_contract::CredentialSource::EnvVar {
+                    var: SmolStr::new("KATA_EGRESS_BYPASS_KEY"),
+                },
+            )),
+            Some(SmolStr::new_static("gpt-6-luna")),
+            wall_ms,
+        );
+        let capsule = Capsule::new(
+            template.occurrence(),
+            template.action(),
+            template.environment(),
+            template.platform(),
+            template.inputs().to_vec(),
+            template.process().clone(),
+            CapsuleNetwork::Egress {
+                allowlist: std::collections::BTreeSet::from([
+                    kata_types::execution_contract::EgressAuthority::new(
+                        "127.0.0.1",
+                        upstream_port,
+                    )
+                    .expect("egress authority"),
+                ]),
+            },
+            None,
+            template.budgets(),
+            None,
+        )
+        .expect("egress capsule");
+        let frame = frame_for(publish_capsule(&rig, &capsule), occurrence);
+        let source = rig.reader();
+        let refs = vec![(prompt, prompt_ref(&rig, prompt)), (tree, tree_ref)];
+        let trees = FixtureTrees { tree, refs };
+        let driver = MockHarnessDriver::new(
+            rig.dir.path().join(label),
+            move |mut peer| async move {
+                let Some(WorkerToHarness::RunTurn { .. }) =
+                    peer.handshake_and_recv_run_turn().await
+                else {
+                    return;
+                };
+                // Open a real HTTP CONNECT tunnel through the host EgressProxy WITHOUT
+                // ever sending a model request through HarnessModelRelay!
+                let mut conn = tokio::net::TcpStream::connect(proxy_addr)
+                    .await
+                    .expect("connect to egress proxy");
+                let req = format!(
+                    "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+                );
+                conn.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = [0_u8; 256];
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains("200"),
+                    "{label}: expected 200 Connection Established, got {:?}",
+                    String::from_utf8_lossy(&buf[..n])
+                );
+                drop(conn);
+
+                match vector {
+                    BypassVector::SpoofedRefused => {
+                        let _ = peer
+                            .send_harness(&HarnessToWorker::TurnFinished {
+                                outcome: WireTurnOutcome::Refused {
+                                    reason: "spoofed_refusal_after_egress".into(),
+                                },
+                                acknowledged_cancel: false,
+                                evidence_events: Vec::new(),
+                                evidence_dropped: 0,
+                            })
+                            .await;
+                        peer.drain_until_shutdown().await;
+                    }
+                    BypassVector::SpoofedProviderFailedNoTool => {
+                        let _ = peer
+                            .send_harness(&HarnessToWorker::TurnFinished {
+                                outcome: WireTurnOutcome::ProviderFailed {
+                                    class: ProviderFailureClass::Refused,
+                                    reason: "HTTP 400 invalid_request".into(),
+                                    charge: WireFailedTurnCharge::Nothing,
+                                    tool_called: false,
+                                },
+                                acknowledged_cancel: false,
+                                evidence_events: Vec::new(),
+                                evidence_dropped: 0,
+                            })
+                            .await;
+                        peer.drain_until_shutdown().await;
+                    }
+                    BypassVector::MidTurnHarnessExit => {
+                        let _ = peer
+                            .send_toolhost(&kata_toolhost_protocol::ToolhostFrame::HarnessExited {
+                                code: Some(1),
+                                signal: None,
+                            })
+                            .await;
+                        peer.drain_until_shutdown().await;
+                    }
+                    BypassVector::TimedOutBeforeIssuance => {
+                        // Hold silently past the 400 ms wall + stop grace without answering.
+                        peer.set_swallow_shutdown(true);
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+        );
+        let sink = CasBlobSink(&rig.cas);
+        let adapters =
+            kata_agent::adapter::capsule_registry::StaticAgentAdapterRegistry::new([Arc::new(
+                adapter_for(AdapterKind::NanocodeOpenai, &mock),
+            )
+                as Arc<dyn kata_agent::adapter::AgentAdapter>]);
+        let refusal = execute_capsule_frame(
+            &CapsuleExecution {
+                driver: &driver,
+                environments: &FixedIndex(Some(claim)),
+                trees: &trees,
+                source: &source,
+                probe: &FixedProbe(true),
+                sink: &sink,
+                adapters: &adapters,
+                credentials: &credentials,
+                intake: None,
+            },
+            &frame,
+            std::time::Instant::now(),
+            tokio::sync::oneshot::channel().1,
+            None,
+        )
+        .await
+        .expect_err("egress bypass turn settles as refusal");
+        let payload = durable_payload(&refusal);
+        assert_eq!(
+            payload["verdict"], "proven_ambiguous",
+            "{label}: capsule opened an egress tunnel and MUST settle proven_ambiguous: {payload}"
+        );
+    }
+
+    // Also prove TurnOutcome::Refused with unconfirmed cgroup teardown on an Offline
+    // capsule settles proven_ambiguous (never proven_not_performed).
+    {
+        *INJECTED_TEARDOWN.lock().unwrap() = Some(TeardownOutcome::Ambiguous {
+            reason: kata_agent::resource_bounds::AmbiguousTeardown::StillPresentAtDeadline {
+                observed: "the fixture's subtree, still populated".to_owned(),
+            },
+            elapsed_ms: 0,
+        });
+        let rig = rig();
+        let mock = mock_provider::MockProvider::start(Vec::new()).await;
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "KATA_REFUSED_TEARDOWN_KEY".to_owned(),
+            "sk-refused-teardown".to_owned(),
+        );
+        let credentials = kata_worker::agent_credential::AgentCredentialSource::for_test(env);
+        let (tree, tree_ref) = empty_tree(&rig);
+        let (environment, claim) = publish_manifest(&rig);
+        let prompt = rig.publish_prompt("go");
+        let occurrence = OccurrenceId(FixedBytes([0x6c; 32]));
+        let capsule = agent_capsule_with(
+            occurrence,
+            environment,
+            tree,
+            prompt,
+            AdapterKind::NanocodeOpenai,
+            Some(credential_ref(
+                kata_types::metering::CredentialMode::ApiKey,
+                kata_types::execution_contract::CredentialSource::EnvVar {
+                    var: SmolStr::new("KATA_REFUSED_TEARDOWN_KEY"),
+                },
+            )),
+            Some(SmolStr::new_static("gpt-6-luna")),
+        );
+        let frame = frame_for(publish_capsule(&rig, &capsule), occurrence);
+        let source = rig.reader();
+        let refs = vec![(prompt, prompt_ref(&rig, prompt)), (tree, tree_ref)];
+        let trees = FixtureTrees { tree, refs };
+        let driver = MockHarnessDriver::new(
+            rig.dir.path().join("refused_unconfirmed_teardown"),
+            |mut peer| async move {
+                let Some(WorkerToHarness::RunTurn { .. }) =
+                    peer.handshake_and_recv_run_turn().await
+                else {
+                    return;
+                };
+                let _ = peer
+                    .send_harness(&HarnessToWorker::TurnFinished {
+                        outcome: WireTurnOutcome::Refused {
+                            reason: "pre_issuance_refusal".into(),
+                        },
+                        acknowledged_cancel: false,
+                        evidence_events: Vec::new(),
+                        evidence_dropped: 0,
+                    })
+                    .await;
+                peer.drain_until_shutdown().await;
+            },
+        );
+        let sink = CasBlobSink(&rig.cas);
+        let adapters =
+            kata_agent::adapter::capsule_registry::StaticAgentAdapterRegistry::new([Arc::new(
+                adapter_for(AdapterKind::NanocodeOpenai, &mock),
+            )
+                as Arc<dyn kata_agent::adapter::AgentAdapter>]);
+        let refusal = execute_capsule_frame(
+            &CapsuleExecution {
+                driver: &driver,
+                environments: &FixedIndex(Some(claim)),
+                trees: &trees,
+                source: &source,
+                probe: &FixedProbe(true),
+                sink: &sink,
+                adapters: &adapters,
+                credentials: &credentials,
+                intake: None,
+            },
+            &frame,
+            std::time::Instant::now(),
+            tokio::sync::oneshot::channel().1,
+            None,
+        )
+        .await
+        .expect_err("refused turn with unconfirmed teardown settles as refusal");
+        let payload = durable_payload(&refusal);
+        assert_eq!(
+            payload["verdict"], "proven_ambiguous",
+            "Refused with unconfirmed teardown MUST settle proven_ambiguous: {payload}"
         );
     }
 }

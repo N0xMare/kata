@@ -46,7 +46,8 @@ use futures::{SinkExt as _, StreamExt as _};
 use kata_agent::adapter::session::{IssuanceFrame, IssuanceWatermark};
 use kata_gateway_contract::{
     GatewayErrorBody, GatewayRefusalCode, HEADER_CF_ACCESS_CLIENT_ID,
-    HEADER_CF_ACCESS_CLIENT_SECRET, HEADER_SLICE_LOW_WATER, LoginMode, ModelProtocol,
+    HEADER_CF_ACCESS_CLIENT_SECRET, HEADER_MODEL, HEADER_SLICE_LOW_WATER, HEADER_UPSTREAM_ACTION,
+    LoginMode, ModelProtocol,
 };
 use kata_harness_protocol::{
     Chunk, HarnessToWorker, MAX_CHUNK_BYTES, ModelTransportMode, RelayedProtocol, WorkerToHarness,
@@ -458,6 +459,11 @@ fn vertex_base_url(location: &str) -> String {
     }
 }
 
+/// Maximum concurrent pending HTTP streams buffered from `kata-harness` at once
+/// (prevents an untrusted capsule from allocating `MAX_GATEWAY_DECODED_BODY_BYTES * N`
+/// in worker host RAM).
+const MAX_CONCURRENT_HTTP_STREAMS: usize = 8;
+
 /// Resolved upstream target for a validated HTTP relay request.
 #[derive(Clone, Debug)]
 struct ResolvedUpstreamHttp {
@@ -465,6 +471,10 @@ struct ResolvedUpstreamHttp {
     url: String,
     /// Canonical gateway signing path (Some iff `WorkerAuth::Gateway`).
     gateway_canonical_path: Option<&'static str>,
+    /// Validated capsule request path for Gateway `GoogleAntigravity | GoogleGemini`
+    /// requests so the host relay derives `HEADER_MODEL` and `HEADER_UPSTREAM_ACTION`
+    /// after decoding the body (matching `AntigravityWireSender::send`).
+    gateway_antigravity_path: Option<String>,
     /// Extra host-owned headers injected from `AgentProviderConfig` (e.g.
     /// OpenRouter `HTTP-Referer`/`X-OpenRouter-Title`, Cloudflare
     /// `cf-aig-gateway-id`/`cf-aig-byok-alias`, Vertex `x-goog-user-project`).
@@ -602,10 +612,16 @@ fn resolve_upstream_http(
                 );
             }
         };
+        let gateway_antigravity_path = matches!(
+            protocol,
+            RelayedProtocol::GoogleAntigravity | RelayedProtocol::GoogleGemini
+        )
+        .then(|| path.to_owned());
         return Ok(ResolvedUpstreamHttp {
             method,
             url: format!("{base}{canonical}"),
             gateway_canonical_path: Some(canonical),
+            gateway_antigravity_path,
             extra_headers: Vec::new(),
             direct_auth_override: DirectAuthOverride::Standard,
         });
@@ -758,6 +774,7 @@ fn resolve_upstream_http(
                 method,
                 url,
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers,
                 direct_auth_override,
             })
@@ -795,6 +812,7 @@ fn resolve_upstream_http(
                 method,
                 url,
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::Standard,
             })
@@ -833,6 +851,7 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::Standard,
             })
@@ -856,6 +875,7 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::Standard,
             })
@@ -874,6 +894,7 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::GoogleBearerToken,
             })
@@ -928,6 +949,7 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(&canonical_path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: vec![("x-goog-user-project".to_owned(), project.clone())],
                 direct_auth_override: DirectAuthOverride::GoogleBearerToken,
             })
@@ -948,6 +970,7 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::Standard,
             })
@@ -971,12 +994,66 @@ fn resolve_antigravity_direct_http(
                 method,
                 url: format!("{base}{}", suffix_with_query(path)),
                 gateway_canonical_path: None,
+                gateway_antigravity_path: None,
                 extra_headers: Vec::new(),
                 direct_auth_override: DirectAuthOverride::Standard,
             })
         }
         _ => Err("relay_protocol_mismatch: incompatible Antigravity auth/provider".to_owned()),
     }
+}
+
+/// Extract `(model, upstream_action)` for Model Gateway `GoogleAntigravity` /
+/// `GoogleGemini` routing from the validated capsule path (`/v1beta/models/{model}:{action}`
+/// or `/v1internal:{action}`) and decoded JSON body, matching
+/// `crates/agent-nanocode/src/adapter/wire.rs::parse_antigravity_gateway_target`.
+fn parse_antigravity_gateway_target(path: &str, body: &[u8]) -> (Option<String>, String) {
+    let without_query = path.split('?').next().unwrap_or(path);
+    if let Some((_, rest)) = without_query.rsplit_once("/models/")
+        && let Some((model, action)) = rest.split_once(':')
+        && !model.is_empty()
+        && !action.is_empty()
+    {
+        return (Some(model.to_owned()), action.to_owned());
+    }
+    let body_model = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("model")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    if let Some((_, action)) = without_query.rsplit_once("/v1internal:")
+        && !action.is_empty()
+    {
+        return (body_model, action.to_owned());
+    }
+    (body_model, "streamGenerateContent".to_owned())
+}
+
+/// Inject the host login's managed Antigravity `project` into a direct
+/// `GoogleAntigravityOAuth` JSON envelope when the credential-free capsule left
+/// `"project"` absent or empty.
+fn inject_antigravity_project_if_missing(raw_body: &[u8], project: &str) -> Vec<u8> {
+    let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(raw_body) else {
+        return raw_body.to_vec();
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return raw_body.to_vec();
+    };
+    let needs_proj = obj
+        .get("project")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|p| p.trim().is_empty());
+    if !needs_proj {
+        return raw_body.to_vec();
+    }
+    obj.insert(
+        "project".to_owned(),
+        serde_json::Value::String(project.to_owned()),
+    );
+    serde_json::to_vec(&parsed).unwrap_or_else(|_| raw_body.to_vec())
 }
 
 /// Resolve the canonical Responses WebSocket upstream URL strictly from host
@@ -1220,12 +1297,19 @@ impl RelayShared {
         self.cancel_closed.load(Ordering::Acquire)
     }
 
-    fn mark_model_issuance(&self) {
+    /// Atomically check that the turn has not been cancelled and mark the host
+    /// `IssuanceWatermark` under the watermark lock BEFORE the first upstream
+    /// byte leaves the worker. Returns `false` if `close_gate()` already closed
+    /// the relay, guaranteeing a cancelled task never poisons the watermark.
+    #[must_use]
+    fn try_mark_model_issuance(&self) -> bool {
+        let mut guard = self.watermark.lock();
+        if self.cancel_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let _marked = kata_agent::adapter::observe_frame(&mut guard, IssuanceFrame::ModelToken);
         self.ever_issued.store(true, Ordering::Release);
-        let _marked = kata_agent::adapter::observe_frame(
-            &mut self.watermark.lock(),
-            IssuanceFrame::ModelToken,
-        );
+        true
     }
 
     async fn send_frame(&self, frame: WorkerToHarness) {
@@ -1317,7 +1401,12 @@ impl HarnessModelRelay {
     /// wakes immediately from `wait_cancel` to drop its upstream request/socket
     /// and notify `kata-harness` (`HttpError { interrupted: true }` / `WsClosed`).
     pub fn close_gate(&mut self) {
-        self.shared.cancel_closed.store(true, Ordering::Release);
+        // Synchronize under the watermark lock so `try_mark_model_issuance` can
+        // never observe `cancel_closed == false` once `close_gate` returns.
+        {
+            let _guard = self.shared.watermark.lock();
+            self.shared.cancel_closed.store(true, Ordering::Release);
+        }
         self.shared.cancel_notify.notify_waiters();
         self.pending_http.clear();
     }
@@ -1426,6 +1515,20 @@ impl HarnessModelRelay {
                 .send_http_error(
                     stream_id,
                     format!("relay_duplicate_stream: HTTP stream_id {stream_id} is already active"),
+                    RelayHttpFailure::RefusedUnsent,
+                )
+                .await;
+            return;
+        }
+        if self.pending_http.len() >= MAX_CONCURRENT_HTTP_STREAMS {
+            self.rejected_http.insert(stream_id);
+            self.shared
+                .send_http_error(
+                    stream_id,
+                    format!(
+                        "relay_too_many_pending_streams: concurrent pending HTTP streams capped \
+                         at {MAX_CONCURRENT_HTTP_STREAMS}"
+                    ),
                     RelayHttpFailure::RefusedUnsent,
                 )
                 .await;
@@ -1630,6 +1733,7 @@ async fn execute_gateway_http(
     if was_encoded {
         req.headers.remove("content-encoding");
     }
+    req.headers.remove("accept-encoding");
 
     for attempt in 0..=MAX_SLICE_REFILL_ATTEMPTS {
         if shared.is_closed() {
@@ -1646,6 +1750,25 @@ async fn execute_gateway_http(
         }
 
         let mut headers = req.headers.clone();
+        for (k, v) in &req.resolved.extra_headers {
+            if let (Ok(hname), Ok(hval)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(hname, hval);
+            }
+        }
+        if let Some(agy_path) = req.resolved.gateway_antigravity_path.as_deref() {
+            let (model, action) = parse_antigravity_gateway_target(agy_path, &decoded_body);
+            if let Some(model) = model
+                && let Ok(hval) = HeaderValue::from_str(&model)
+            {
+                headers.insert(HeaderName::from_static(HEADER_MODEL), hval);
+            }
+            if let Ok(hval) = HeaderValue::from_str(&action) {
+                headers.insert(HeaderName::from_static(HEADER_UPSTREAM_ACTION), hval);
+            }
+        }
         let now_ms = unix_now_ms();
         let resolved_auth =
             match shared
@@ -1681,7 +1804,18 @@ async fn execute_gateway_http(
         }
 
         // CRITICAL SECURITY INVARIANT: mark host watermark BEFORE first byte leaves.
-        shared.mark_model_issuance();
+        if !shared.try_mark_model_issuance() {
+            shared
+                .send_http_error(
+                    stream_id,
+                    "relay_cancelled: turn was cancelled before gateway request left".to_owned(),
+                    RelayHttpFailure::Cancelled {
+                        unsent: attempt == 0,
+                    },
+                )
+                .await;
+            return;
+        }
 
         let send_fut = shared
             .client
@@ -1836,6 +1970,9 @@ async fn execute_gateway_http(
                 }
                 resp_headers.retain(|(k, _)| k != "x-should-retry");
                 resp_headers.push(("x-should-retry".to_owned(), "false".to_owned()));
+            }
+            if truncated {
+                resp_headers.retain(|(k, _)| k != "content-length");
             }
             send_buffered_response(&shared, stream_id, status_u16, resp_headers, &body_bytes).await;
             return;
@@ -2028,13 +2165,32 @@ async fn execute_direct_http(shared: RelayShared, stream_id: u64, req: PendingHt
         }
 
         // CRITICAL SECURITY INVARIANT: mark host watermark BEFORE first byte leaves.
-        shared.mark_model_issuance();
+        if !shared.try_mark_model_issuance() {
+            shared
+                .send_http_error(
+                    stream_id,
+                    "relay_cancelled: turn was cancelled before upstream request left".to_owned(),
+                    RelayHttpFailure::Cancelled {
+                        unsent: attempt == 0,
+                    },
+                )
+                .await;
+            return;
+        }
+
+        let outbound_body = if matches!(shared.auth, WorkerAuth::GoogleAntigravityOAuth { .. })
+            && let Some(project) = resolved_auth.project_id().filter(|p| !p.trim().is_empty())
+        {
+            inject_antigravity_project_if_missing(&req.body, project)
+        } else {
+            req.body.clone()
+        };
 
         let send_fut = shared
             .client
             .request(req.resolved.method.clone(), &req.resolved.url)
             .headers(headers)
-            .body(req.body.clone())
+            .body(outbound_body)
             .send();
 
         let response = tokio::select! {
@@ -2086,18 +2242,30 @@ async fn execute_direct_http(shared: RelayShared, stream_id: u64, req: PendingHt
                 dpop_nonce = server_nonce;
                 continue;
             }
-            if let Some(rejected) = resolved_auth.bearer_token()
-                && let Ok(refreshed) = shared
-                    .auth
-                    .refresh_http_auth_after_unauthorized(rejected)
-                    .await
-            {
-                record_scrub_values(&shared.extra_secrets, refreshed.scrub_values());
-                resolved_auth = refreshed;
-                if let Some(nonce) = server_nonce {
-                    dpop_nonce = Some(nonce);
+            if let Some(rejected) = resolved_auth.bearer_token() {
+                let refreshed_res = tokio::select! {
+                    biased;
+                    () = wait_cancel(&shared) => {
+                        shared
+                            .send_http_error(
+                                stream_id,
+                                "relay_cancelled: cancelled while refreshing OAuth credential"
+                                    .to_owned(),
+                                RelayHttpFailure::Cancelled { unsent: false },
+                            )
+                            .await;
+                        return;
+                    }
+                    res = shared.auth.refresh_http_auth_after_unauthorized(rejected) => res,
+                };
+                if let Ok(refreshed) = refreshed_res {
+                    record_scrub_values(&shared.extra_secrets, refreshed.scrub_values());
+                    resolved_auth = refreshed;
+                    if let Some(nonce) = server_nonce {
+                        dpop_nonce = Some(nonce);
+                    }
+                    continue;
                 }
-                continue;
             }
         }
 
@@ -2356,7 +2524,12 @@ async fn dial_ws_upstream(
             .map_err(|err| WsDialFailure::Transport(format!("init TLS verifier: {err}")))?
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = ServerName::try_from(host)
+        let sni_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_owned();
+        let server_name = ServerName::try_from(sni_host)
             .map_err(|err| WsDialFailure::Transport(format!("invalid TLS SNI host: {err}")))?;
         let tls = tokio::time::timeout(RELAY_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
@@ -2477,13 +2650,31 @@ async fn run_relayed_ws(
             }
             (hdrs, None)
         } else {
-            let resolved = if let Some(rejected) = rejected_bearer.as_deref() {
-                shared
-                    .auth
-                    .refresh_http_auth_after_unauthorized(rejected)
-                    .await
-            } else {
-                shared.auth.resolve_http_auth().await
+            let resolved = tokio::select! {
+                biased;
+                () = wait_cancel(&shared) => {
+                    shared
+                        .send_frame(WorkerToHarness::WsConnectError {
+                            stream_id,
+                            kind: WsConnectErrorKind::Interrupted {
+                                detail: "relay_cancelled: turn cancelled during WS credential \
+                                         resolution"
+                                    .to_owned(),
+                            },
+                        })
+                        .await;
+                    return;
+                }
+                res = async {
+                    if let Some(rejected) = rejected_bearer.as_deref() {
+                        shared
+                            .auth
+                            .refresh_http_auth_after_unauthorized(rejected)
+                            .await
+                    } else {
+                        shared.auth.resolve_http_auth().await
+                    }
+                } => res,
             };
             match resolved {
                 Ok(auth) => {
@@ -2506,8 +2697,19 @@ async fn run_relayed_ws(
             }
         };
 
-        // Mark host watermark BEFORE dialing upstream WebSocket.
-        shared.mark_model_issuance();
+        // Mark host watermark BEFORE dialing upstream WebSocket, atomically
+        // refusing if `close_gate()` fired while resolving/refreshing auth.
+        if !shared.try_mark_model_issuance() {
+            shared
+                .send_frame(WorkerToHarness::WsConnectError {
+                    stream_id,
+                    kind: WsConnectErrorKind::Interrupted {
+                        detail: "relay_cancelled: turn cancelled before WS handshake".to_owned(),
+                    },
+                })
+                .await;
+            return;
+        }
 
         let dial_res = tokio::select! {
             biased;

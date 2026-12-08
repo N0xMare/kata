@@ -25,7 +25,7 @@
 //!
 //! * **Which kind of capsule a property applies to.** The term is ONE node-wide
 //!   digest, folded into every capsule's reuse key: a command capsule's key folds
-//!   the toolhost template, `tool_host` and `agent_harness` too, though
+//!   the toolhost template, `tool_host` and `harness` too, though
 //!   none of them touches a command capsule, so a change to any of them misses
 //!   every capsule once (a toolhost doc edit missed every shell stage's reuse).
 //!   Keying each capsule by only the properties of its own kind would need a term
@@ -37,7 +37,7 @@
 //!   these misses are deliberate, rare, one-time ones (a toolhost source change,
 //!   a nanocode bump), the cost every toolhost-template or seccomp change
 //!   already pays.
-//! * **The embedded harness beyond `agent_harness`'s facts.** nanocode's own
+//! * **The embedded harness beyond `harness`'s facts.** nanocode's own
 //!   prompts and code are covered only through its pinned rev, and the Code
 //!   Mode engine as kata runs it (its guard, the interpreter process a cell runs
 //!   in, and what each reports to the model and the evidence) through its two

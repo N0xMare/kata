@@ -32,13 +32,14 @@ use kata_agent::adapter::{AgentAdapter as _, MayHaveIssued, TurnOutcome};
 use kata_crypto::{Signature, SigningKey, VerifyingKey};
 use kata_gateway_contract::{
     CfAccessAuth, EMPTY_BODY_SHA256_HEX, GATEWAY_WS_BEARER_PREFIX, GatewayErrorBody,
-    GatewayRefusalCode, HEADER_ATTEMPT_ID, HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY,
-    HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, LoginMode,
-    WsAuthEnvelope, node_request_signing_bytes,
+    GatewayRefusalCode, HEADER_ATTEMPT_ID, HEADER_MODEL, HEADER_NODE_INCARNATION,
+    HEADER_NODE_PUBKEY, HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP, HEADER_SLICE_ID,
+    HEADER_SLICE_LOW_WATER, HEADER_UPSTREAM_ACTION, LoginMode, WsAuthEnvelope,
+    node_request_signing_bytes,
 };
 use kata_harness_protocol::{
     HarnessHello, HarnessToWorker, ModelTransportMode, RelayedProtocol, WireObservationClass,
-    WireObservationKind, WireTurnOutcome, WorkerToHarness,
+    WireObservationKind, WireTurnOutcome, WorkerToHarness, WsConnectErrorKind,
 };
 use kata_login_store::{GatewayAuthConfig, GatewayRefillOutcome, SliceRefillRequester, WorkerAuth};
 use kata_toolhost_protocol::{Hello, ToolhostFrame, WorkerFrame};
@@ -1788,4 +1789,581 @@ async fn host_scrubs_split_stream_observations_and_keeps_run_turn_credential_and
     let raw_to_capsule = String::from_utf8_lossy(&raw_bytes);
     assert!(!raw_to_capsule.contains(SECRET));
     assert!(!raw_to_capsule.contains(&server.url));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Gateway Antigravity/Gemini `x-kata-model` + `x-kata-upstream-action` &
+//     direct GoogleAntigravityOAuth `project` injection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gateway_antigravity_and_gemini_requests_stamp_model_and_upstream_action_headers() {
+    let signing_key = SigningKey::from_seed([0xA1; 32]);
+    let verifying_key = signing_key.verifying_key();
+
+    // 12a. Gateway ApiKey + GoogleGemini `/v1beta/models/{model}:generateContent`
+    //      with NO `"model"` field in the JSON body.
+    {
+        let server =
+            MiniHttpServer::start(vec![ScriptedHttpResponse::ok_json(r#"{"candidates":[]}"#)])
+                .await;
+        let gw_cfg = GatewayAuthConfig {
+            base_url: server.url.clone(),
+            slice_id: "slice-agy-api".into(),
+            attempt_id: "att-agy-api".into(),
+            node_signing_key: signing_key.clone(),
+            node_incarnation: 2,
+            login_mode: LoginMode::ApiKey,
+            cf_access: None,
+            refill_requester: None,
+            use_websocket: false,
+        };
+        let (process, _) = mock_harness::start(|mut peer| async move {
+            let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await
+            else {
+                return;
+            };
+            let resp = peer
+                .http_request(
+                    1,
+                    RelayedProtocol::GoogleGemini,
+                    "POST",
+                    "/v1beta/models/gemini-2.5-pro:generateContent",
+                    vec![
+                        ("content-type".into(), "application/json".into()),
+                        // Spoofed capsule headers must be dropped and replaced by host-derived ones.
+                        ("x-kata-model".into(), "evil-model".into()),
+                        ("x-kata-upstream-action".into(), "evilAction".into()),
+                    ],
+                    br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+                )
+                .await
+                .expect("http")
+                .expect("200");
+            assert_eq!(resp.status, 200);
+            let _ = peer
+                .send_harness(&HarnessToWorker::TurnFinished {
+                    outcome: WireTurnOutcome::Completed {
+                        response: "ok".into(),
+                        usage: None,
+                        model: Some("gemini-2.5-pro".into()),
+                        response_exceeded: false,
+                        stop_reason: Some("completed".into()),
+                    },
+                    acknowledged_cancel: false,
+                    evidence_events: Vec::new(),
+                    evidence_dropped: 0,
+                })
+                .await;
+            peer.drain_until_shutdown().await;
+        });
+        let mut session = CapsuleHarnessAdapter::antigravity()
+            .open(make_scope(LiftedSecrets::none(), None), process)
+            .expect("open");
+        let outcome = session
+            .prompt(
+                &make_prompt("gemini-2.5-pro", WorkerAuth::Gateway(Box::new(gw_cfg))),
+                &CancelToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(session.close().await.teardown().is_confirmed());
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/v1/antigravity");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get(&HEADER_MODEL.to_ascii_lowercase())
+                .map(String::as_str),
+            Some("gemini-2.5-pro"),
+            "Gateway Gemini relay must stamp x-kata-model from URL path"
+        );
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get(&HEADER_UPSTREAM_ACTION.to_ascii_lowercase())
+                .map(String::as_str),
+            Some("generateContent"),
+            "Gateway Gemini relay must stamp x-kata-upstream-action from URL path"
+        );
+        let ts_ms: u64 = reqs[0]
+            .headers
+            .get(&HEADER_NODE_TIMESTAMP.to_ascii_lowercase())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body_sha = hex::encode(Sha256::digest(&reqs[0].body));
+        let sig_bytes: [u8; 64] = hex::decode(
+            reqs[0]
+                .headers
+                .get(&HEADER_NODE_SIG.to_ascii_lowercase())
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let preimage = node_request_signing_bytes(
+            "POST",
+            "/v1/antigravity",
+            "slice-agy-api",
+            "att-agy-api",
+            2,
+            ts_ms,
+            &body_sha,
+        );
+        verifying_key
+            .verify(&preimage, &Signature::from_bytes(sig_bytes))
+            .expect("valid Ed25519 signature");
+    }
+
+    // 12b. Gateway GoogleOAuth + GoogleAntigravity: both `:streamGenerateContent`
+    //      and `:generateContent` stamp exact model + upstream action.
+    for (path, body, expected_model, expected_action) in [
+        (
+            "/v1internal:streamGenerateContent?alt=sse",
+            br#"{"model":"gemini-2.5-pro","request":{"contents":[]}}"#.as_slice(),
+            "gemini-2.5-pro",
+            "streamGenerateContent",
+        ),
+        (
+            "/v1internal:generateContent",
+            br#"{"model":"gemini-2.5-flash","request":{"contents":[]}}"#.as_slice(),
+            "gemini-2.5-flash",
+            "generateContent",
+        ),
+    ] {
+        let server =
+            MiniHttpServer::start(vec![ScriptedHttpResponse::ok_json(r#"{"response":{}}"#)]).await;
+        let gw_cfg = GatewayAuthConfig {
+            base_url: server.url.clone(),
+            slice_id: "slice-agy-oauth".into(),
+            attempt_id: "att-agy-oauth".into(),
+            node_signing_key: signing_key.clone(),
+            node_incarnation: 4,
+            login_mode: LoginMode::GoogleOAuth,
+            cf_access: None,
+            refill_requester: None,
+            use_websocket: false,
+        };
+        let (process, _) = mock_harness::start(move |mut peer| async move {
+            let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await
+            else {
+                return;
+            };
+            let resp = peer
+                .http_request(
+                    1,
+                    RelayedProtocol::GoogleAntigravity,
+                    "POST",
+                    path,
+                    vec![("content-type".into(), "application/json".into())],
+                    body,
+                )
+                .await
+                .expect("http")
+                .expect("200");
+            assert_eq!(resp.status, 200);
+            let _ = peer
+                .send_harness(&HarnessToWorker::TurnFinished {
+                    outcome: WireTurnOutcome::Completed {
+                        response: "ok".into(),
+                        usage: None,
+                        model: Some(expected_model.into()),
+                        response_exceeded: false,
+                        stop_reason: Some("completed".into()),
+                    },
+                    acknowledged_cancel: false,
+                    evidence_events: Vec::new(),
+                    evidence_dropped: 0,
+                })
+                .await;
+            peer.drain_until_shutdown().await;
+        });
+        let mut session = CapsuleHarnessAdapter::antigravity()
+            .open(make_scope(LiftedSecrets::none(), None), process)
+            .expect("open");
+        let outcome = session
+            .prompt(
+                &make_prompt(expected_model, WorkerAuth::Gateway(Box::new(gw_cfg))),
+                &CancelToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(session.close().await.teardown().is_confirmed());
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/v1/antigravity");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get(&HEADER_MODEL.to_ascii_lowercase())
+                .map(String::as_str),
+            Some(expected_model),
+            "path={path}: x-kata-model must match body model"
+        );
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get(&HEADER_UPSTREAM_ACTION.to_ascii_lowercase())
+                .map(String::as_str),
+            Some(expected_action),
+            "path={path}: x-kata-upstream-action must match URL action"
+        );
+    }
+
+    // 12c. Direct GoogleAntigravityOAuth injects the host login's `project`
+    //      into the outgoing JSON envelope when the capsule sent empty/missing `"project"`.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let owner = tempfile::tempdir().unwrap();
+        let logins = kata_login_store::logins_dir(owner.path());
+        std::fs::create_dir_all(&logins).unwrap();
+        std::fs::set_permissions(&logins, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let login_path = kata_login_store::LoginFile::GoogleAntigravity.path(&logins);
+        let far_future = u64::try_from(mock_issuer::now_secs()).unwrap() + 3600;
+        let payload = serde_json::json!({
+            "access_token": "ya29.host-antigravity-token",
+            "refresh_token": "1//host-refresh",
+            "expires_at": far_future,
+            "project": "host-managed-gcp-proj-42"
+        });
+        std::fs::write(&login_path, payload.to_string()).unwrap();
+        std::fs::set_permissions(&login_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = kata_login_store::load_for_provider(
+            &logins,
+            AdapterKind::NanocodeAntigravity,
+            kata_types::metering::CredentialMode::Subscription,
+            None,
+            &kata_login_store::Issuer::default(),
+        )
+        .expect("load GoogleAntigravityOAuth");
+
+        let server =
+            MiniHttpServer::start(vec![ScriptedHttpResponse::ok_json(r#"{"response":{}}"#)]).await;
+        let (process, witness) = mock_harness::start(|mut peer| async move {
+            let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await
+            else {
+                return;
+            };
+            let resp = peer
+                .http_request(
+                    1,
+                    RelayedProtocol::GoogleAntigravity,
+                    "POST",
+                    "/v1internal:streamGenerateContent?alt=sse",
+                    vec![("content-type".into(), "application/json".into())],
+                    br#"{"model":"gemini-2.5-pro","project":"","request":{"contents":[]}}"#,
+                )
+                .await
+                .expect("http")
+                .expect("200");
+            assert_eq!(resp.status, 200);
+            let _ = peer
+                .send_harness(&HarnessToWorker::TurnFinished {
+                    outcome: WireTurnOutcome::Completed {
+                        response: "ok".into(),
+                        usage: None,
+                        model: Some("gemini-2.5-pro".into()),
+                        response_exceeded: false,
+                        stop_reason: Some("completed".into()),
+                    },
+                    acknowledged_cancel: false,
+                    evidence_events: Vec::new(),
+                    evidence_dropped: 0,
+                })
+                .await;
+            peer.drain_until_shutdown().await;
+        });
+        let mut session = CapsuleHarnessAdapter::antigravity()
+            .with_endpoint(TestEndpoint {
+                url: server.url.clone(),
+                websocket_url: None,
+            })
+            .open(make_scope(LiftedSecrets::none(), None), process)
+            .expect("open");
+        let outcome = session
+            .prompt(
+                &make_prompt("gemini-2.5-pro", loaded.auth),
+                &CancelToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(session.close().await.teardown().is_confirmed());
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer ya29.host-antigravity-token")
+        );
+        let sent_json: serde_json::Value =
+            serde_json::from_slice(&reqs[0].body).expect("valid JSON body");
+        assert_eq!(
+            sent_json.get("project").and_then(serde_json::Value::as_str),
+            Some("host-managed-gcp-proj-42"),
+            "direct GoogleAntigravityOAuth must inject host project_id when capsule leaves it empty"
+        );
+        let raw_bytes = witness.raw_bytes_to_capsule();
+        assert!(
+            !String::from_utf8_lossy(&raw_bytes).contains("ya29.host-antigravity-token"),
+            "host OAuth token must never enter capsule"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Post-cancel WS connect during OAuth refresh must NEVER poison watermark
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancelling_ws_connect_during_oauth_refresh_never_poisons_host_watermark() {
+    // Slow OAuth issuer (800 ms) so cancel fires cleanly while `resolve_http_auth` awaits.
+    let issuer = mock_issuer::MockIssuer::start("acct-ws", "rt-ws-0", Duration::from_millis(800));
+    let owner = tempfile::tempdir().unwrap();
+    let logins = kata_login_store::logins_dir(owner.path());
+    let local_issuer = kata_login_store::Issuer::local_for_test(&issuer.url);
+    // Seed a FRESH token so `load_for_provider` loads immediately without refreshing,
+    // then overwrite the login file on disk with an EXPIRED token BEFORE `session.prompt`
+    // so `run_relayed_ws` genuinely blocks inside `resolve_http_auth().await` against the
+    // 800 ms issuer!
+    let fresh_tok = mock_issuer::access_token("acct-ws", mock_issuer::now_secs() + 3600, 0);
+    kata_login_store::store_chatgpt_seed_for_test(
+        &logins,
+        &fresh_tok,
+        "rt-ws-0",
+        "acct-ws",
+        &local_issuer,
+    )
+    .expect("seed fresh login");
+    let loaded = kata_login_store::load_for_provider(
+        &logins,
+        AdapterKind::NanocodeOpenai,
+        kata_types::metering::CredentialMode::Subscription,
+        None,
+        &local_issuer,
+    )
+    .expect("load fresh chatgpt oauth");
+    assert_eq!(issuer.rotations(), 0, "load must not have refreshed yet");
+    let expired_tok = mock_issuer::access_token("acct-ws", mock_issuer::now_secs() - 600, 0);
+    kata_login_store::store_chatgpt_seed_for_test(
+        &logins,
+        &expired_tok,
+        "rt-ws-0",
+        "acct-ws",
+        &local_issuer,
+    )
+    .expect("overwrite login with expired token");
+
+    // Bind a mock WS listener that tracks whether ANY TCP connection ever landed.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let _accept_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = ws_listener.accept().await {
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let (process, _witness) = mock_harness::start(move |mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        peer.send_harness(&HarnessToWorker::WsConnect {
+            stream_id: 1,
+            headers: Vec::new(),
+        })
+        .await
+        .unwrap();
+        // Give `run_relayed_ws` time to enter `resolve_http_auth().await` against the 800 ms issuer,
+        // then cancel well before the issuer can answer.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let cancel_at = std::time::Instant::now();
+        cancel_trigger.cancel();
+
+        let mut saw_cancel = false;
+        let mut saw_ws_interrupted = false;
+        while !(saw_cancel && saw_ws_interrupted) {
+            match peer.recv_harness().await {
+                Some(WorkerToHarness::Cancel) => saw_cancel = true,
+                Some(WorkerToHarness::WsConnectError {
+                    stream_id: 1,
+                    kind: WsConnectErrorKind::Interrupted { .. },
+                }) => saw_ws_interrupted = true,
+                other => panic!("unexpected frame after WS cancel: {other:?}"),
+            }
+        }
+        assert!(
+            cancel_at.elapsed() < Duration::from_millis(450),
+            "WS cancel waited on slow OAuth refresh ({:?}) instead of interrupting immediately",
+            cancel_at.elapsed()
+        );
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Cancelled { usage: None },
+                acknowledged_cancel: true,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+
+    let mut session = CapsuleHarnessAdapter::openai()
+        .with_endpoint(TestEndpoint {
+            url: format!("http://{ws_addr}"),
+            websocket_url: Some(format!("ws://{ws_addr}/v1/responses")),
+        })
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    let outcome = session
+        .prompt(&make_prompt("gpt-6-luna", loaded.auth), &cancel)
+        .await;
+    assert!(
+        matches!(outcome, TurnOutcome::Cancelled { .. }),
+        "expected Cancelled, got {outcome:?}"
+    );
+    assert_eq!(
+        session.issuance(),
+        None,
+        "cancelling WS connect during OAuth refresh must NEVER poison the host watermark"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "zero WS upstream connections may be dialed after cancel"
+    );
+    assert!(session.close().await.teardown().is_confirmed());
+}
+
+// ---------------------------------------------------------------------------
+// 14. Pending HTTP stream cap (host RAM DoS bound) & truncated 429 header strip
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_caps_concurrent_pending_http_streams_and_strips_content_length_on_truncated_429() {
+    let signing_key = SigningKey::from_seed([0xB2; 32]);
+    // 300 KiB 429 body (> 256 KiB MAX_GATEWAY_429_INSPECT_BYTES) with explicit Content-Length.
+    let huge_429_body = "x".repeat(300 * 1024);
+    let server =
+        MiniHttpServer::start(vec![ScriptedHttpResponse::status_json(429, &huge_429_body)]).await;
+    let refiller = MockRefiller::new(Vec::new());
+    let gw_cfg = GatewayAuthConfig {
+        base_url: server.url.clone(),
+        slice_id: "slice-cap".into(),
+        attempt_id: "att-cap".into(),
+        node_signing_key: signing_key,
+        node_incarnation: 1,
+        login_mode: LoginMode::ApiKey,
+        cf_access: None,
+        refill_requester: Some(refiller),
+        use_websocket: false,
+    };
+
+    let (process, _) = mock_harness::start(|mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        // 14a. Open 8 pending HTTP streams without ending them; stream 9 must be refused fail-closed.
+        for sid in 1..=8_u64 {
+            peer.send_harness(&HarnessToWorker::HttpRequestHead {
+                stream_id: sid,
+                protocol: RelayedProtocol::OpenAiResponses,
+                method: "POST".into(),
+                path_and_query: "/v1/responses".into(),
+                headers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        }
+        let err = peer
+            .http_request(
+                9,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                Vec::new(),
+                b"{}",
+            )
+            .await
+            .expect("http frame")
+            .expect_err("9th concurrent pending HTTP stream must be refused");
+        assert!(err.unsent && !err.retryable, "stream cap refusal: {err:?}");
+
+        // Cancel the 8 pending streams so stream 10 can exercise the truncated 429 check.
+        for sid in 1..=8_u64 {
+            peer.send_harness(&HarnessToWorker::HttpCancel { stream_id: sid })
+                .await
+                .unwrap();
+        }
+
+        // 14b. Gateway 429 body > 256 KiB truncates at cap and MUST NOT carry stale Content-Length.
+        let resp = peer
+            .http_request(
+                10,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                vec![("content-type".into(), "application/json".into())],
+                br#"{"model":"gpt-6-luna"}"#,
+            )
+            .await
+            .expect("http frame")
+            .expect("429 response");
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.body.len(), 256 * 1024);
+        assert!(
+            !resp
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length")),
+            "truncated Gateway 429 response must not carry stale upstream content-length: {:?}",
+            resp.headers
+        );
+
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Completed {
+                    response: "ok".into(),
+                    usage: None,
+                    model: Some("gpt-6-luna".into()),
+                    response_exceeded: false,
+                    stop_reason: Some("completed".into()),
+                },
+                acknowledged_cancel: false,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+
+    let mut session = CapsuleHarnessAdapter::openai()
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    let outcome = session
+        .prompt(
+            &make_prompt("gpt-6-luna", WorkerAuth::Gateway(Box::new(gw_cfg))),
+            &CancelToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert!(session.close().await.teardown().is_confirmed());
 }

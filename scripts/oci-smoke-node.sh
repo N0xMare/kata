@@ -219,6 +219,17 @@ oci_smoke_provision_provider() {
         }
         cp "$built" "$source/"
     done
+    # Stage the 2-file `toolhost/` directory (`kata-toolhost` + `kata-harness`,
+    # ADR 0003 S4) whenever the static musl binaries exist beside `bin_dir`.
+    local target_root musl_dir profile
+    profile="$(basename -- "$bin_dir")"
+    target_root="$(dirname -- "$bin_dir")"
+    musl_dir="$target_root/x86_64-unknown-linux-musl/$profile"
+    if [ -x "$musl_dir/kata-toolhost" ] && [ -x "$musl_dir/kata-harness" ]; then
+        mkdir -p "$source/toolhost"
+        cp "$musl_dir/kata-toolhost" "$source/toolhost/kata-toolhost"
+        cp "$musl_dir/kata-harness" "$source/toolhost/kata-harness"
+    fi
     local out address
     # `KATA_EXTERNAL_PROVIDER_STORE` is the input as well as the export — the
     # verb creates the store where it names.
