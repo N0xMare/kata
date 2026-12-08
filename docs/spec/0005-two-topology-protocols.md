@@ -383,9 +383,13 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      loading (`--openai-api-key-file` / `--anthropic-api-key-file`). Shipped binaries in
      `flake.nix` are now strictly the 5 split-plane binaries: `kata`, `kata-control`,
      `kata-gateway`, `kata-effects`, `kata-worker`.
-   - **6B (Future):** In-capsule `kata-harness` (ADR 0003 S4); optional Durable Object
-     `ControlDO`; R2-backed `sccache` / REAPI remote build cache proxy; optional direct
-     Linux kernel capsule launcher / pluggable microVM `CapsuleDriver`.
+   - **6B (Build-cache proxy landed; remaining future work):** Scoped hermetic capsule
+     build-cache proxy (`crates/build-cache-proxy`, `crates/content-plane/src/build_cache.rs`,
+     `crates/worker/src/build_cache_bridge.rs` — `sccache` WebDAV + Bazel/REAPI `/cas` & `/ac`
+     + `/kv` over Local CAS and R2 SigV4 with per-stage permits and OCI `SCM_RIGHTS` handoff;
+     see [`docs/spec/0007-capsule-build-cache-proxy.md`](0007-capsule-build-cache-proxy.md))
+     has landed. Remaining future work: in-capsule `kata-harness` (ADR 0003 S4); optional
+     Durable Object `ControlDO`.
 
 ## Alternatives considered
 

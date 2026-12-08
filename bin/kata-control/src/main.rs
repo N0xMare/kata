@@ -1151,12 +1151,12 @@ fn build_gateway_model_rates(
     }
 
     if any_cost_bound {
-        if login_mode == LoginMode::ChatGptOAuth {
-            return Err(
+        if login_mode.is_oauth() {
+            return Err(format!(
                 "metering_unavailable: cost_bound / cost_budget(\"halt\") is refused on \
-                 subscription login (`chat_gpt_oauth`) because flat-rate plans have no per-token price"
-                    .to_owned(),
-            );
+                 subscription login (`{}`) because flat-rate plans have no per-token price",
+                login_mode.as_str()
+            ));
         }
         match protocol {
             ModelProtocol::AnthropicMessages => {
@@ -1172,6 +1172,14 @@ fn build_gateway_model_rates(
             ModelProtocol::OpenAiResponses => {
                 return Err(
                     "metering_unavailable: cost-bounded `open_ai_responses` has no built-in \
+                     billing backend price table; use `token_bound` or an OpenRouter \
+                     chat-completions provider that reports wire cost"
+                        .to_owned(),
+                );
+            }
+            ModelProtocol::GoogleAntigravity => {
+                return Err(
+                    "metering_unavailable: cost-bounded `google_antigravity` has no built-in \
                      billing backend price table; use `token_bound` or an OpenRouter \
                      chat-completions provider that reports wire cost"
                         .to_owned(),
@@ -1238,15 +1246,18 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
                     ModelProtocol::OpenAiResponses
                 }
             }
-            AdapterKind::NanocodeAntigravity => {
-                return Err(
-                    "Model Gateway does not yet proxy `nanocode_antigravity`; configure local worker credentials"
-                        .to_owned(),
-                );
-            }
+            AdapterKind::NanocodeAntigravity => ModelProtocol::GoogleAntigravity,
         };
-        let login_mode = match turn.credential.as_ref().map(|c| c.mode) {
-            Some(CredentialMode::Subscription) => LoginMode::ChatGptOAuth,
+        let login_mode = match (turn.adapter, turn.credential.as_ref().map(|c| c.mode)) {
+            (AdapterKind::NanocodeAnthropic, Some(CredentialMode::Subscription)) => {
+                LoginMode::ClaudeOAuth
+            }
+            (AdapterKind::NanocodeOpenai, Some(CredentialMode::Subscription)) => {
+                LoginMode::ChatGptOAuth
+            }
+            (AdapterKind::NanocodeAntigravity, Some(CredentialMode::Subscription)) => {
+                LoginMode::GoogleOAuth
+            }
             _ => LoginMode::ApiKey,
         };
         let allowed_models = turn
@@ -1719,6 +1730,7 @@ fn compute_gateway_stage_usage(
     let (billing_backend, adapter_label) = match protocol {
         "anthropic_messages" => (Some(BillingBackend::Anthropic), "nanocode_anthropic"),
         "open_ai_responses" | "open_ai_chat_completions" => (None, "nanocode_openai"),
+        "google_antigravity" => (None, "nanocode_antigravity"),
         other => (None, other),
     };
     let primary_model = marks
@@ -1787,7 +1799,10 @@ fn compute_gateway_stage_usage(
         cache_read,
         cache_write,
     };
-    let credential = if login_mode == "chat_gpt_oauth" {
+    let credential = if matches!(
+        login_mode,
+        "chat_gpt_oauth" | "claude_oauth" | "google_oauth"
+    ) {
         CredentialMode::Subscription
     } else {
         CredentialMode::ApiKey
