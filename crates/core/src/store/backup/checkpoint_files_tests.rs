@@ -45,7 +45,7 @@ fn artifact(source: &Path) -> (tempfile::TempDir, BackupManifest, RecoveryCheckp
         capture_order: None,
         tree_roots: Vec::new(),
         trees: Vec::new(),
-        producer: super::super::producer_identity().unwrap(),
+        producer: super::super::manifest::producer_identity().unwrap(),
         recovery_assets: None,
     };
     (artifact, manifest, tree)

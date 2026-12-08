@@ -1,7 +1,37 @@
 use super::*;
 use crate::InFlightLedger;
+use crate::durable_assets::{
+    AssetLocation, AssetRoot, CaptureRule, SnapshotRank, TreeMemberAddressing,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use ulid::Ulid;
+
+use super::capture::{
+    AUTHORITATIVE_LAST, backup_copy_order, backup_data_dir_with_hooks, snapshot_rank_of,
+};
+use super::databases::{
+    artifact_carries_database, discover_databases, rebuildable_data_dir_databases,
+    validate_database_names,
+};
+use super::limits::{
+    FLAT_MANIFEST_BYTES, MAX_TREE_COUNT, MAX_TREE_ENTRIES, MAX_TREE_ENTRY_MANIFEST_BYTES,
+    TreeBounds,
+};
+use super::manifest::{BUNDLED_CONFIG_ASSET_NAME, producer_identity};
+use super::proven_dir::{
+    DirectoryBudget, ParentWalk, TREE_MEMBER_DIRECTORY_CEILING, TREE_MEMBER_DIRECTORY_RESERVE,
+    open_member_parents, tree_member_directory_budget, tree_member_directory_budget_from,
+};
+use super::restore_journal::read_bounded_handle;
+use super::tier::derived_tier;
+use super::tree_capture::{
+    WalkOutcome, capturable_tree_assets, restorable_tree_asset, tree_entry_digest,
+    tree_entry_relative_path, verify_member_path_shape, walk_tree_entries,
+};
+use super::tree_restore::{activate_captured_tree, validate_tree_records};
 
 /// The capture's refusal and the restore's clearing must be the SAME set.
 ///
@@ -88,15 +118,19 @@ fn the_capture_and_the_restore_refuse_the_same_rebuildable_set() {
 /// carries `O_NOFOLLOW`" was written down in three places and still lost.
 ///
 /// **What it REFUSES vs. what it CLAIMS.** It refuses a `rustix` `openat`/
-/// `open` call, on a non-comment line of THIS file, whose argument text
-/// before the mode argument does not contain `OFlags::NOFOLLOW`, unless the
-/// enclosing function is in `RESOLVING_OPENS`. It does NOT cover: opens
+/// `open` call, on a non-comment line of `store/backup.rs` or of any
+/// `store/backup/*.rs` child except `SCAN_EXEMPT` and the `*_tests.rs` files,
+/// whose argument text before the mode argument does not contain
+/// `OFlags::NOFOLLOW`, unless the enclosing function is in `RESOLVING_OPENS`.
+/// The children are read off the directory, so a child added TOMORROW is in
+/// scope without anyone extending a list. It does NOT cover: opens
 /// written as `File::open`/`OpenOptions` or `std::fs::*` (those carry no
 /// such flag at all and are owned by the module's DECLARED LIMITS section,
 /// which names five surviving `lstat`-then-`open` positions); the
 /// `#[cfg(not(unix))]` arms, which reach the same refusal by a separate
-/// hand-written `lstat`; `rustix` opens in any OTHER module; and a site that
-/// carries the flag and then re-resolves the same path by name. It is also
+/// hand-written `lstat`; `rustix` opens in `SCAN_EXEMPT` or any OTHER module;
+/// and a site that carries the flag and then re-resolves the same path by
+/// name. It is also
 /// fail-CLOSED on a flags expression built indirectly (a constant or a
 /// variable): the text would not contain the flag and the site would be
 /// reported, which is a false positive, not a silent pass.
@@ -107,47 +141,86 @@ fn every_proven_dir_openat_carries_o_nofollow() {
     /// carve-out exists and why it stops at the first component this module
     /// chose.
     const RESOLVING_OPENS: &[&str] = &["open_operator_root"];
+    /// The four children this scan has never covered: they predate the split
+    /// of the module root into `store/backup/*.rs` and own their own opens.
+    const SCAN_EXEMPT: &[&str] = &[
+        "checkpoint_files.rs",
+        "import_catalog.rs",
+        "recovery_assets.rs",
+        "workspace_checkpoints.rs",
+    ];
     // Assembled at runtime so this test's own source does not match the
     // scan it performs.
     let stem = concat!("rustix", "::fs::open");
     let mode_arg = concat!("rustix", "::fs::Mode::");
-    let source: &str = include_str!("backup.rs");
+    // Read at RUNTIME so a new child is scanned without being named here.
+    let store = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+    let mut files = vec![store.join("backup.rs")];
+    for entry in std::fs::read_dir(store.join("backup")).expect("read store/backup") {
+        let path = entry.expect("read store/backup entry").path();
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("a UTF-8 file name");
+        let is_rust = path.extension().is_some_and(|extension| extension == "rs");
+        if is_rust && !name.ends_with("_tests.rs") && !SCAN_EXEMPT.contains(&name) {
+            files.push(path);
+        }
+    }
+    for exempt in SCAN_EXEMPT {
+        assert!(
+            store.join("backup").join(exempt).is_file(),
+            "`{exempt}` is exempt from the scan and no longer exists; a stale exemption \
+             is how a new file of the same name escapes it"
+        );
+    }
 
-    let mut sites: Vec<(&str, bool)> = Vec::new();
-    let mut offset = 0_usize;
-    for line in source.lines() {
-        // `lines()` strips the terminator; this file is LF, and an overshoot
-        // past the last line is never read. The offset is TRACKED rather
-        // than recovered with `source.find(line)`, because the matched lines
-        // are not distinct: the eight sites are only THREE distinct strings
-        // and one of them repeats four times, so a search would attribute
-        // all four to the first and the scan would check one site four
-        // times while reporting eight.
-        let at = offset;
-        offset += line.len() + 1;
-        if line.trim_start().starts_with("//") {
-            continue;
+    let mut sites: Vec<(String, bool)> = Vec::new();
+    for file in &files {
+        let source = std::fs::read_to_string(file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+        let source = source.as_str();
+        let mut offset = 0_usize;
+        for line in source.lines() {
+            // `lines()` strips the terminator; these files are LF, and an
+            // overshoot past the last line is never read. The offset is TRACKED
+            // rather than recovered with `source.find(line)`, because the
+            // matched lines are not distinct: the eight sites are only THREE
+            // distinct strings and one of them repeats four times, so a search
+            // would attribute all four to the first and the scan would check
+            // one site four times while reporting eight.
+            let at = offset;
+            offset += line.len() + 1;
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if !(line.contains(&format!("{stem}(")) || line.contains(&format!("{stem}at("))) {
+                continue;
+            }
+            // The nearest preceding method header, private or `pub(super)`:
+            // a method another child calls is `pub(super)` since the split.
+            let owner = source[..at]
+                .lines()
+                .rev()
+                .find_map(|header| {
+                    let header = header.strip_prefix("    ")?;
+                    let header = header.strip_prefix("pub(super) ").unwrap_or(header);
+                    let name = header.strip_prefix("fn ")?;
+                    let end = name
+                        .find(['(', '<', ' '])
+                        .expect("a method name is followed by its parameter list");
+                    Some(&name[..end])
+                })
+                .expect("every rustix open in this module is inside an indented method");
+            let tail = &source[at..];
+            let flags_end = tail
+                .find(mode_arg)
+                .expect("every rustix open in this module passes a literal mode argument");
+            sites.push((
+                owner.to_owned(),
+                tail[..flags_end].contains("OFlags::NOFOLLOW"),
+            ));
         }
-        if !(line.contains(&format!("{stem}(")) || line.contains(&format!("{stem}at("))) {
-            continue;
-        }
-        let owner = {
-            let head = &source[..at];
-            let start = head
-                .rfind("\n    fn ")
-                .expect("every rustix open in this module is inside an indented method")
-                + "\n    fn ".len();
-            let end = start
-                + source[start..]
-                    .find(['(', '<', ' ', '\n'])
-                    .expect("a method name is followed by its parameter list");
-            &source[start..end]
-        };
-        let tail = &source[at..];
-        let flags_end = tail
-            .find(mode_arg)
-            .expect("every rustix open in this module passes a literal mode argument");
-        sites.push((owner, tail[..flags_end].contains("OFlags::NOFOLLOW")));
     }
 
     // The scan selecting NOTHING would read as a pass, which is the trap
@@ -162,8 +235,8 @@ fn every_proven_dir_openat_carries_o_nofollow() {
     );
     let unbound: Vec<&str> = sites
         .iter()
-        .filter(|(owner, nofollow)| !nofollow && !RESOLVING_OPENS.contains(owner))
-        .map(|(owner, _)| *owner)
+        .filter(|(owner, nofollow)| !nofollow && !RESOLVING_OPENS.contains(&owner.as_str()))
+        .map(|(owner, _)| owner.as_str())
         .collect();
     assert!(
         unbound.is_empty(),
