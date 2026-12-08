@@ -1720,6 +1720,25 @@ fn main() {
                 children.push(child);
                 let resp = format!("{child_pid} {}", line.trim());
                 send_relay_message(&mut sock, resp.as_bytes());
+            } else if cmd == "STALL" {
+                send_relay_message(&mut sock, b"stalling");
+                // Keep fd 0 (`sock`) open and never read again.
+                let _keep_sock = sock;
+                let _keep_children = children;
+                std::thread::sleep(Duration::from_secs(300));
+                return;
+            } else if cmd == "FLOOD_RELAY" {
+                let chunk = b64_encode(&vec![b'R'; 64 * 1024]);
+                let json = format!("{{\"kind\":\"relay\",\"frame\":{{\"data_b64\":\"{chunk}\"}}}}");
+                let bytes = json.as_bytes();
+                let hdr = u32::try_from(bytes.len()).expect("fits u32").to_be_bytes();
+                loop {
+                    if sock.write_all(&hdr).is_err() || sock.write_all(bytes).is_err() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(300));
+                return;
             } else if let Some(code_str) = cmd.strip_prefix("EXIT:") {
                 let code: i32 = code_str.parse().expect("exit code");
                 send_relay_message(&mut sock, b"final-relay-before-exit");
@@ -2416,4 +2435,447 @@ fn duplicate_start_harness_fails_closed_with_eexist() {
         }
         other => panic!("expected harness_not_running after exit, got {other:?}"),
     }
+}
+
+/// Force-kill helper pids on test timeout so a failing deadlock run never
+/// leaves stray processes behind.
+fn force_kill_pids(pids: &[u32]) {
+    for &pid in pids {
+        if let Ok(raw) = i32::try_from(pid)
+            && let Some(pid_t) = rustix::process::Pid::from_raw(raw)
+        {
+            let _ = rustix::process::kill_process(pid_t, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// Drive a stalled harness (fd 0 kept open, never read) flooded with `> 64`
+/// `WorkerFrame::Harness` chunks and verify `ending` (`Shutdown`, worker
+/// `KillAll`, or stdin EOF) still cleanly kills the harness without deadlocking.
+fn drive_stalled_harness_flood_ending(ending: Ending) {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let harness_pid = staged.start_harness();
+    staged.send_harness_cmd("STALL", 64);
+    assert_eq!(staged.recv_harness_reply(), "stalling");
+
+    // Flood 128 x 16 KiB = 2 MiB of `WorkerFrame::Harness` frames (> 64-slot
+    // harness outbound queue + kernel socketpair buffer), then send `ending`.
+    // Run the writes on a helper thread so a deadlock in `write_all` fails
+    // cleanly at the timeout rather than hanging the test runner.
+    let end_id = staged.toolhost.id();
+    let mut stdin = staged.toolhost.stdin.take().expect("stdin is open");
+    let (write_done_tx, write_done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let payload = encode_frame(&WorkerFrame::Harness {
+            data_b64: Chunk::new(vec![b'x'; 16 * 1024]).unwrap(),
+        })
+        .expect("harness chunk encodes");
+        for _ in 0..128 {
+            if stdin.write_all(&payload).is_err() {
+                let _ = write_done_tx.send(Err("stdin write failed during flood"));
+                return None;
+            }
+        }
+        let end_frame = match ending {
+            Ending::Shutdown => Some(encode_frame(&WorkerFrame::Shutdown { id: end_id }).unwrap()),
+            Ending::KillAll => Some(encode_frame(&WorkerFrame::KillAll { id: end_id }).unwrap()),
+            Ending::EndOfStdin => None,
+        };
+        if let Some(bytes) = end_frame {
+            if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                let _ = write_done_tx.send(Err("stdin write failed on ending"));
+                return None;
+            }
+            let _ = write_done_tx.send(Ok(()));
+            Some(stdin)
+        } else {
+            drop(stdin);
+            let _ = write_done_tx.send(Ok(()));
+            None
+        }
+    });
+
+    let write_res = write_done_rx.recv_timeout(Duration::from_secs(8));
+    if write_res.is_err() {
+        force_kill_pids(&[harness_pid, staged.toolhost.pid()]);
+        let _ = staged.toolhost.child.wait();
+        let _ = writer.join();
+        panic!(
+            "{ending:?}: worker deadlocked writing > 64 Harness chunks + {ending:?} to stalled harness"
+        );
+    }
+    write_res.unwrap().expect("flood + ending wrote cleanly");
+    staged.toolhost.stdin = writer.join().expect("writer thread joined");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    match ending {
+        Ending::Shutdown => {
+            let mut frames = Vec::new();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "Shutdown timed out against stalled harness; frames so far: {frames:?}"
+                );
+                match staged.toolhost.frames.recv_timeout(rem) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => break,
+                    Err(_) => {
+                        force_kill_pids(&[harness_pid, staged.toolhost.pid()]);
+                        let _ = staged.toolhost.child.wait();
+                        panic!(
+                            "Shutdown deadlocked waiting for frames from stalled harness; seen: {frames:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(staged.toolhost.exit_code(Duration::from_secs(5)), Some(0));
+            let exited_pos = frames
+                .iter()
+                .position(|f| {
+                    matches!(
+                        f,
+                        ToolhostFrame::HarnessExited {
+                            code: None,
+                            signal: Some(9),
+                        }
+                    )
+                })
+                .unwrap_or_else(|| panic!("expected HarnessExited(SIGKILL) in {frames:?}"));
+            let bye_pos = frames
+                .iter()
+                .position(|f| matches!(f, ToolhostFrame::Bye { id, .. } if *id == end_id))
+                .unwrap_or_else(|| panic!("expected Bye({end_id:?}) in {frames:?}"));
+            assert!(
+                exited_pos < bye_pos,
+                "HarnessExited must precede Bye: {frames:?}"
+            );
+        }
+        Ending::KillAll => {
+            let mut frames = Vec::new();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    force_kill_pids(&[harness_pid, staged.toolhost.pid()]);
+                    let _ = staged.toolhost.child.wait();
+                    panic!("KillAll deadlocked against stalled harness; seen: {frames:?}");
+                }
+                match staged.toolhost.frames.recv_timeout(rem) {
+                    Ok(Some(frame)) => {
+                        let done = frame == ToolhostFrame::Done { id: end_id };
+                        frames.push(frame);
+                        if done {
+                            break;
+                        }
+                    }
+                    Ok(None) => panic!("stdout closed before KillAll Done: {frames:?}"),
+                    Err(_) => {
+                        force_kill_pids(&[harness_pid, staged.toolhost.pid()]);
+                        let _ = staged.toolhost.child.wait();
+                        panic!("KillAll deadlocked against stalled harness; seen: {frames:?}");
+                    }
+                }
+            }
+            assert!(
+                frames.contains(&ToolhostFrame::HarnessExited {
+                    code: None,
+                    signal: Some(9),
+                }),
+                "expected HarnessExited(SIGKILL) before Done: {frames:?}"
+            );
+            // Toolhost remains healthy after worker KillAll kills stalled harness.
+            staged.toolhost.exec(1, "true");
+            assert_eq!(staged.toolhost.drain(1).code, Some(0));
+        }
+        Ending::EndOfStdin => {
+            let mut exited = None;
+            while Instant::now() < deadline {
+                if let Some(status) = staged.toolhost.child.try_wait().expect("try_wait") {
+                    exited = Some(status.code());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if exited.is_none() {
+                force_kill_pids(&[harness_pid, staged.toolhost.pid()]);
+                let _ = staged.toolhost.child.wait();
+                panic!("EndOfStdin deadlocked against stalled harness");
+            }
+            assert_eq!(exited.unwrap(), Some(0));
+        }
+    }
+
+    assert!(
+        process_is_gone_esrch(harness_pid),
+        "{ending:?}: stalled harness {harness_pid} survived"
+    );
+    assert!(!alive(harness_pid));
+}
+
+/// **9. Regression: a stalled harness flooded with > 64 `WorkerFrame::Harness`
+/// chunks is still cleanly killed by `Shutdown`, worker `KillAll`, and stdin EOF.**
+#[test]
+fn stalled_harness_flooded_with_harness_chunks_is_killed_by_shutdown_kill_all_and_eof() {
+    for ending in [Ending::Shutdown, Ending::KillAll, Ending::EndOfStdin] {
+        drive_stalled_harness_flood_ending(ending);
+    }
+}
+
+/// Drive a stalled harness whose own tool child floods stdout (`cat /dev/zero`)
+/// while a second tool child exits, filling `live.out` via tool `Output` frames,
+/// and verify `Shutdown` and stdin EOF still cleanly kill both harness and tool.
+fn drive_stalled_harness_with_flooding_tool(ending: Ending) {
+    let mut staged = StagedToolhost::start_with_mock_harness(&[]);
+    let harness_pid = staged.start_harness();
+
+    // Harness starts a flooding tool child (session 1) and a short-lived tool
+    // child (session 2) that exits after the harness stops reading fd 0.
+    let exec_flood = serde_json::to_string(&WorkerFrame::Exec {
+        id: RequestId(100),
+        session: SessionId(1),
+        shell: None,
+        login: false,
+        script: "exec cat /dev/zero".into(),
+        workdir: None,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_ONE:{exec_flood}"), 1024);
+    let flood_started: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+    let flood_pid = match flood_started {
+        ToolhostFrame::Started { pid, .. } => pid,
+        other => panic!("expected Started for flooding tool, got {other:?}"),
+    };
+
+    let exec_short = serde_json::to_string(&WorkerFrame::Exec {
+        id: RequestId(101),
+        session: SessionId(2),
+        shell: None,
+        login: false,
+        script: "sleep 0.2; exit 0".into(),
+        workdir: None,
+    })
+    .unwrap();
+    staged.send_harness_cmd(&format!("TOOL_ONE:{exec_short}"), 1024);
+    let short_started: ToolhostFrame = serde_json::from_str(&staged.recv_harness_reply()).unwrap();
+    assert!(
+        matches!(short_started, ToolhostFrame::Started { .. }),
+        "expected Started for short tool, got {short_started:?}"
+    );
+
+    // Harness stops reading fd 0 while keeping it open.
+    staged.send_harness_cmd("STALL", 64);
+    assert_eq!(staged.recv_harness_reply(), "stalling");
+
+    // Let `cat /dev/zero` fill the harness socketpair + outbound queue AND let
+    // session 2 exit (triggering `finish_if_done` against the full queue).
+    std::thread::sleep(Duration::from_millis(600));
+
+    let end_id = staged.toolhost.id();
+    match ending {
+        Ending::Shutdown => staged.toolhost.send(&WorkerFrame::Shutdown { id: end_id }),
+        Ending::EndOfStdin => staged.toolhost.close_stdin(),
+        Ending::KillAll => unreachable!("tested with Shutdown and EndOfStdin"),
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    match ending {
+        Ending::Shutdown => {
+            let mut frames = Vec::new();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    force_kill_pids(&[flood_pid, harness_pid, staged.toolhost.pid()]);
+                    let _ = staged.toolhost.child.wait();
+                    panic!(
+                        "Shutdown deadlocked against stalled harness with flooding tool; seen: {frames:?}"
+                    );
+                }
+                match staged.toolhost.frames.recv_timeout(rem) {
+                    Ok(Some(frame)) => frames.push(frame),
+                    Ok(None) => break,
+                    Err(_) => {
+                        force_kill_pids(&[flood_pid, harness_pid, staged.toolhost.pid()]);
+                        let _ = staged.toolhost.child.wait();
+                        panic!(
+                            "Shutdown deadlocked against stalled harness with flooding tool; seen: {frames:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(staged.toolhost.exit_code(Duration::from_secs(5)), Some(0));
+            let exited_pos = frames
+                .iter()
+                .position(|f| {
+                    matches!(
+                        f,
+                        ToolhostFrame::HarnessExited {
+                            code: None,
+                            signal: Some(9),
+                        }
+                    )
+                })
+                .unwrap_or_else(|| panic!("expected HarnessExited(SIGKILL) in {frames:?}"));
+            let bye_pos = frames
+                .iter()
+                .position(|f| matches!(f, ToolhostFrame::Bye { id, .. } if *id == end_id))
+                .unwrap_or_else(|| panic!("expected Bye({end_id:?}) in {frames:?}"));
+            assert!(
+                exited_pos < bye_pos,
+                "HarnessExited must precede Bye: {frames:?}"
+            );
+        }
+        Ending::EndOfStdin => {
+            let mut exited = None;
+            while Instant::now() < deadline {
+                if let Some(status) = staged.toolhost.child.try_wait().expect("try_wait") {
+                    exited = Some(status.code());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if exited.is_none() {
+                force_kill_pids(&[flood_pid, harness_pid, staged.toolhost.pid()]);
+                let _ = staged.toolhost.child.wait();
+                panic!("EndOfStdin deadlocked against stalled harness with flooding tool");
+            }
+            assert_eq!(exited.unwrap(), Some(0));
+        }
+        Ending::KillAll => unreachable!(),
+    }
+
+    for pid in [harness_pid, flood_pid] {
+        assert!(
+            process_is_gone_esrch(pid),
+            "{ending:?}: pid {pid} survived teardown"
+        );
+        assert!(!alive(pid));
+    }
+}
+
+/// **10. Regression: a stalled harness whose own tool child floods stdout is
+/// still cleanly killed by `Shutdown` and stdin EOF.**
+#[test]
+fn stalled_harness_with_flooding_tool_child_is_killed_by_shutdown_and_eof() {
+    for ending in [Ending::Shutdown, Ending::EndOfStdin] {
+        drive_stalled_harness_with_flooding_tool(ending);
+    }
+}
+
+/// **11. Regression: a harness flooding `LocalToToolhost::Relay` chunks while
+/// the worker pauses reading stdout still obeys `Shutdown` in bounded time
+/// (exit 2, no `Bye`, harness killed).**
+#[test]
+fn harness_flooding_relay_while_worker_pauses_stdout_is_killed_by_shutdown() {
+    let bin_dir = tempfile::tempdir().expect("staged bin dir");
+    let staged_toolhost = bin_dir.path().join("kata-toolhost");
+    std::fs::copy(env!("CARGO_BIN_EXE_kata-toolhost"), &staged_toolhost)
+        .expect("copy kata-toolhost");
+    compile_mock_harness(bin_dir.path(), &bin_dir.path().join("kata-harness"));
+
+    let home = tempfile::tempdir().expect("the toolhost's own HOME");
+    let mut child = Command::new(&staged_toolhost)
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("staged toolhost spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+
+    assert!(matches!(
+        read_frame::<_, ToolhostFrame>(&mut stdout).expect("Hello"),
+        ToolhostFrame::Hello(_)
+    ));
+
+    stdin
+        .write_all(&encode_frame(&WorkerFrame::StartHarness { id: RequestId(1) }).unwrap())
+        .expect("write StartHarness");
+    let harness_pid = match read_frame::<_, ToolhostFrame>(&mut stdout).expect("HarnessStarted") {
+        ToolhostFrame::HarnessStarted {
+            id: RequestId(1),
+            pid,
+        } => pid,
+        other => panic!("expected HarnessStarted, got {other:?}"),
+    };
+
+    // Ask mock harness to flood `LocalToToolhost::Relay` frames continuously,
+    // and STOP reading `stdout` from here on.
+    let cmd = b"FLOOD_RELAY";
+    let mut framed = Vec::with_capacity(4 + cmd.len());
+    framed.extend_from_slice(&u32::try_from(cmd.len()).unwrap().to_be_bytes());
+    framed.extend_from_slice(cmd);
+    stdin
+        .write_all(
+            &encode_frame(&WorkerFrame::Harness {
+                data_b64: Chunk::new(framed).unwrap(),
+            })
+            .unwrap(),
+        )
+        .expect("write FLOOD_RELAY");
+    stdin.flush().expect("flush");
+
+    std::thread::sleep(Duration::from_millis(800));
+
+    let ended_at = Instant::now();
+    stdin
+        .write_all(&encode_frame(&WorkerFrame::Shutdown { id: RequestId(2) }).unwrap())
+        .expect("write Shutdown");
+    stdin.flush().expect("flush Shutdown");
+
+    let deadline = ended_at + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let waited = ended_at.elapsed();
+    if status.is_none() {
+        force_kill_pids(&[harness_pid, child.id()]);
+        let _ = child.wait();
+    }
+    drop(stdin);
+
+    let capacity = pipe_capacity(&stdout);
+    let mut left = Vec::new();
+    std::io::Read::read_to_end(&mut stdout, &mut left).expect("drain stdout");
+    let mut unread_frames = Vec::new();
+    let mut unread = left.as_slice();
+    while let Ok(frame) = read_frame::<_, ToolhostFrame>(&mut unread) {
+        unread_frames.push(frame);
+    }
+
+    assert!(
+        status.is_some(),
+        "toolhost deadlocked for {waited:?} when harness flooded Relay while worker paused stdout"
+    );
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(2),
+        "expected exit code 2 when stdout is unread"
+    );
+    assert!(
+        waited < Duration::from_secs(6),
+        "toolhost exited only {waited:?} after Shutdown"
+    );
+    assert!(
+        left.len() >= capacity,
+        "premise: stdout pipe was full ({} bytes left, capacity {capacity})",
+        left.len()
+    );
+    assert!(
+        !unread_frames.iter().any(|f| matches!(
+            f,
+            ToolhostFrame::Bye { .. } | ToolhostFrame::HarnessExited { .. }
+        )),
+        "toolhost claimed Bye/HarnessExited while worker stopped reading stdout: {unread_frames:?}"
+    );
+    assert!(
+        process_is_gone_esrch(harness_pid),
+        "harness {harness_pid} survived Shutdown"
+    );
 }

@@ -36,8 +36,18 @@ pub(crate) enum HarnessInbound {
 /// A live spawned `kata-harness` process and its socketpair channels.
 pub(crate) struct SpawnedHarness {
     pub(crate) pid: i32,
-    pub(crate) out: mpsc::Sender<LocalFromToolhost>,
+    /// `/proc/<pid>/stat` start time captured at spawn, paired with `pid` so a
+    /// recycled PID can never be excluded by a scoped `KillAll`.
+    pub(crate) start_time: Option<u64>,
+    /// Worker->harness `Relay` outbound queue (separate from `tool_out` so
+    /// flooding tool output cannot starve relayed frames).
+    pub(crate) relay_out: mpsc::Sender<LocalFromToolhost>,
+    /// Local tool replies (`Started`, `Output`, `Exited`, `Done`, `Error`).
+    pub(crate) tool_out: mpsc::Sender<LocalFromToolhost>,
     pub(crate) inbound: mpsc::Receiver<HarnessInbound>,
+    /// Writer task handle so stall detection and teardown can cancel a blocked
+    /// `write_all` immediately and drop both receivers.
+    pub(crate) writer: tokio::task::JoinHandle<()>,
 }
 
 /// Resolve the sibling `kata-harness` binary next to `/proc/self/exe`
@@ -144,20 +154,30 @@ pub(crate) fn spawn(
             format!("harness pid {} does not fit a pid_t", child.id()),
         )
     })?;
+    let start_time = crate::procs::start_time(pid);
     // Drop `Child` unwaited: `host.rs`'s single SIGCHLD reaper owns every exit
     // status, and `std::process::Child` neither waits nor kills on drop.
     drop(child);
 
     let (read_half, write_half) = parent_tokio.into_split();
-    let (out_tx, out_rx) = mpsc::channel(HARNESS_OUTBOUND_FRAMES);
+    let (relay_tx, relay_rx) = mpsc::channel(HARNESS_OUTBOUND_FRAMES);
+    let (tool_tx, tool_rx) = mpsc::channel(HARNESS_OUTBOUND_FRAMES);
     let (inbound_tx, inbound_rx) = mpsc::channel(8);
     tokio::spawn(read_harness_frames(read_half, inbound_tx));
-    tokio::spawn(write_harness_frames(write_half, out_rx, events.clone()));
+    let writer = tokio::spawn(write_harness_frames(
+        write_half,
+        relay_rx,
+        tool_rx,
+        events.clone(),
+    ));
 
     Ok(SpawnedHarness {
         pid,
-        out: out_tx,
+        start_time,
+        relay_out: relay_tx,
+        tool_out: tool_tx,
         inbound: inbound_rx,
+        writer,
     })
 }
 
@@ -244,10 +264,27 @@ async fn read_harness_frames(mut stream: OwnedReadHalf, inbound: mpsc::Sender<Ha
 
 async fn write_harness_frames(
     mut stream: OwnedWriteHalf,
-    mut frames: mpsc::Receiver<LocalFromToolhost>,
+    mut relay: mpsc::Receiver<LocalFromToolhost>,
+    mut tool: mpsc::Receiver<LocalFromToolhost>,
     events: mpsc::UnboundedSender<Event>,
 ) {
-    while let Some(frame) = frames.recv().await {
+    let mut relay_open = true;
+    let mut tool_open = true;
+    while relay_open || tool_open {
+        let frame = tokio::select! {
+            msg = relay.recv(), if relay_open => if let Some(frame) = msg {
+                frame
+            } else {
+                relay_open = false;
+                continue;
+            },
+            msg = tool.recv(), if tool_open => if let Some(frame) = msg {
+                frame
+            } else {
+                tool_open = false;
+                continue;
+            },
+        };
         let bytes = match encode_frame(&frame) {
             Ok(bytes) => bytes,
             Err(error) => {

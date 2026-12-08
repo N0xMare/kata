@@ -67,6 +67,12 @@ fn stat(pid: i32) -> Option<(i32, u64)> {
     Some((parent, start))
 }
 
+/// `pid`'s start time (field 22 of `/proc/<pid>/stat`), which together with
+/// `pid` uniquely names one process instance across PID recycling.
+pub(crate) fn start_time(pid: i32) -> Option<u64> {
+    stat(pid).map(|(_, start)| start)
+}
+
 /// Every process `/proc` lists now. A process that vanishes mid-walk is skipped.
 fn scan() -> Vec<Entry> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -81,12 +87,13 @@ fn scan() -> Vec<Entry> {
 }
 
 /// Every process in `entries` whose parent chain reaches `ancestor`, zombies
-/// included, excluding `exclude_root` and its entire transitive subtree when
-/// `exclude_root` is `Some`.
+/// included, excluding `exclude_root` (`(pid, starttime)`) and its entire
+/// transitive subtree when `exclude_root` is `Some`. Matching both PID and
+/// start time ensures a recycled PID is never excluded.
 fn descendants_from_entries(
     ancestor: i32,
     entries: Vec<Entry>,
-    exclude_root: Option<i32>,
+    exclude_root: Option<(i32, u64)>,
 ) -> Vec<Entry> {
     let mut children: HashMap<i32, Vec<Entry>> = HashMap::new();
     for entry in entries {
@@ -97,7 +104,7 @@ fn descendants_from_entries(
     while let Some(parent) = frontier.pop() {
         if let Some(below) = children.remove(&parent) {
             for entry in below {
-                if exclude_root == Some(entry.pid) {
+                if exclude_root == Some((entry.pid, entry.start)) {
                     continue;
                 }
                 frontier.push(entry.pid);
@@ -109,16 +116,17 @@ fn descendants_from_entries(
 }
 
 /// Every process whose parent chain reaches `ancestor`, zombies included,
-/// excluding `exclude_root` and its transitive descendants when set.
-fn descendants(ancestor: i32, exclude_root: Option<i32>) -> Vec<Entry> {
+/// excluding `exclude_root` (`(pid, starttime)`) and its transitive
+/// descendants when set.
+fn descendants(ancestor: i32, exclude_root: Option<(i32, u64)>) -> Vec<Entry> {
     descendants_from_entries(ancestor, scan(), exclude_root)
 }
 
-/// SIGKILL every descendant of this process (excluding `exclude_root` and all
-/// of its transitive descendants when `Some`), and answer their pids (zombies
-/// included, so a caller looping until none is listed also waits for each to be
-/// reaped).
-pub(crate) fn kill_descendants(exclude_root: Option<i32>) -> Vec<i32> {
+/// SIGKILL every descendant of this process (excluding `exclude_root`
+/// `(pid, starttime)` and all of its transitive descendants when `Some`), and
+/// answer their pids (zombies included, so a caller looping until none is
+/// listed also waits for each to be reaped).
+pub(crate) fn kill_descendants(exclude_root: Option<(i32, u64)>) -> Vec<i32> {
     let me = rustix::process::getpid().as_raw_nonzero().get();
     let found = descendants(me, exclude_root);
     for entry in &found {
@@ -195,13 +203,22 @@ mod tests {
             entry(99, 1),
         ];
 
-        // Harness-originated KillAll excludes pid 20 and its transitive subtree.
-        let mut scoped: Vec<i32> = descendants_from_entries(10, entries.clone(), Some(20))
+        // Harness-originated KillAll excludes pid 20 (with matching start time 20)
+        // and its transitive subtree.
+        let mut scoped: Vec<i32> = descendants_from_entries(10, entries.clone(), Some((20, 20)))
             .into_iter()
             .map(|e| e.pid)
             .collect();
         scoped.sort_unstable();
         assert_eq!(scoped, vec![30, 31, 40]);
+
+        // A recycled pid 20 with a different start time MUST NOT be excluded.
+        let mut recycled: Vec<i32> = descendants_from_entries(10, entries.clone(), Some((20, 999)))
+            .into_iter()
+            .map(|e| e.pid)
+            .collect();
+        recycled.sort_unstable();
+        assert_eq!(recycled, vec![20, 21, 22, 23, 30, 31, 40]);
 
         // Worker-originated Shutdown excludes nothing: kills harness + subtree + tools + orphans.
         let mut all: Vec<i32> = descendants_from_entries(10, entries, None)

@@ -602,10 +602,11 @@ mod tests {
         // `tool_host` moved (`TOOLHOST_PROTOCOL_VERSION` 2 -> 3 and `TOOLHOST_SOURCE_DIGEST`
         // across `crates/toolhost-protocol/src`, `bin/kata-toolhost/Cargo.toml`, and
         // `bin/kata-toolhost/src` for `StartHarness`, `Harness` relay, local socketpair
-        // routing, and subtree-excluded harness `KillAll`).
+        // routing, non-blocking control/outbound decoupling, and `(pid, starttime)`
+        // subtree-excluded harness `KillAll`).
         assert_eq!(
             node_executor_term().unwrap().digest().to_string(),
-            "4b30dd5bc1d28f97f0c9e247d7a48e4c87b34875fd58760935f46ca733aadb2e",
+            "98a605538b037ab9a0826dbf2c5d70311709b3dd91f3d26117c08df175194762",
             "this build's executor term moved: re-pin ONLY after naming which fact moved \
              (fence, youki, command or toolhost template, tool host, agent harness) — \
              every capsule reuse key on every node misses once"

@@ -73,11 +73,9 @@ fn every_worker_to_harness_frame() -> Vec<WorkerToHarness> {
                 "required": ["ok"],
                 "additionalProperties": false
             })),
-            provider: Some(AgentProviderConfig::Openrouter {
-                api: Some(OpenAiGatewayApi::Chat),
-                base_url: None,
-                app_title: None,
-                app_url: None,
+            provider: Some(WireProviderProfile::Openrouter {
+                api: OpenAiGatewayApi::Chat,
+                app_title: Some("kata-test".into()),
             }),
             wall_time_ms: 120_000,
             output_bytes: 1_048_576,
@@ -164,12 +162,12 @@ fn every_harness_to_worker_frame() -> Vec<HarnessToWorker> {
     vec![
         HarnessToWorker::Hello(HarnessHello::current()),
         HarnessToWorker::Observation {
-            kind: "agent_message_chunk".into(),
+            kind: WireObservationKind::AgentMessageChunk,
             text: Some("working...".into()),
             class: WireObservationClass::Stream,
         },
         HarnessToWorker::Observation {
-            kind: "model_call_started".into(),
+            kind: WireObservationKind::ModelCallStarted,
             text: None,
             class: WireObservationClass::Milestone,
         },
@@ -377,9 +375,16 @@ fn unknown_fields_and_unknown_variants_are_refused() {
     );
     malformed(
         read_harness_to_worker(&framed(
-            br#"{"kind":"observation","frame":{"kind":"k","text":null,"class":"milestone","extra":1}}"#,
+            br#"{"kind":"observation","frame":{"kind":"model_call_started","text":null,"class":"milestone","extra":1}}"#,
         )),
         "unknown field `extra`",
+    );
+    // Untrusted / arbitrary observation kind strings are refused fail-closed.
+    malformed(
+        read_harness_to_worker(&framed(
+            br#"{"kind":"observation","frame":{"kind":"vendor_custom_event","text":null,"class":"milestone"}}"#,
+        )),
+        "unknown variant",
     );
     malformed(
         read_harness_to_worker(&framed(
@@ -452,9 +457,20 @@ fn missing_option_fields_are_refused() {
         );
     }
 
+    // WireProviderProfile::Openrouter Option field: app_title.
+    let mut absent_title = run_turn;
+    absent_title["frame"]["provider"]["frame"]
+        .as_object_mut()
+        .unwrap()
+        .remove("app_title");
+    malformed(
+        read_worker_to_harness(&framed(&serde_json::to_vec(&absent_title).unwrap())),
+        "missing field `app_title`",
+    );
+
     // Observation Option field: text.
     let obs = serde_json::to_value(HarnessToWorker::Observation {
-        kind: "model_call_started".into(),
+        kind: WireObservationKind::ModelCallStarted,
         text: None,
         class: WireObservationClass::Milestone,
     })
@@ -766,4 +782,135 @@ fn the_harness_source_digest_matches_independent_recomputation_and_moves_on_ever
         seen.insert(recompute_harness_digest(&files, &mutated_pins)),
         "moving the pinned nanocode rev failed to move HARNESS_SOURCE_DIGEST"
     );
+}
+
+#[test]
+fn wire_provider_profile_strips_all_urls_and_account_ids_and_enforces_strict_decode() {
+    let canaries = [
+        "https://secret-proxy.internal:8443/v1",
+        "https://app.internal.example",
+        "cf-acct-secret-99",
+        "cf-gw-secret-42",
+        "cf-byok-secret-alias",
+        "gcp-secret-project-1",
+        "us-central1-secret",
+    ];
+    let configs = vec![
+        AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: Some(canaries[0].into()),
+            app_title: Some("Kata Runner".into()),
+            app_url: Some(canaries[1].into()),
+        },
+        AgentProviderConfig::Openrouter {
+            api: None,
+            base_url: Some(canaries[0].into()),
+            app_title: None,
+            app_url: Some(canaries[1].into()),
+        },
+        AgentProviderConfig::Vercel {
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::Cloudflare {
+            account_id: canaries[2].into(),
+            gateway_id: Some(canaries[3].into()),
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::Cloudflare {
+            account_id: canaries[2].into(),
+            gateway_id: None,
+            api: None,
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::CloudflareGateway {
+            account_id: canaries[2].into(),
+            gateway_id: canaries[3].into(),
+            byok_alias: Some(canaries[4].into()),
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::OpencodeGo {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::OpencodeGo {
+            api: None,
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::CustomEndpoint {
+            base_url: canaries[0].into(),
+        },
+        AgentProviderConfig::AntigravityGateway {
+            base_url: canaries[0].into(),
+        },
+        AgentProviderConfig::Vertex {
+            project: canaries[5].into(),
+            location: Some(canaries[6].into()),
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::VertexExpress {
+            base_url: Some(canaries[0].into()),
+        },
+        AgentProviderConfig::GoogleAiPlan {
+            base_url: Some(canaries[0].into()),
+        },
+    ];
+
+    for config in &configs {
+        let profile = WireProviderProfile::from_agent_provider_config(config);
+        assert_eq!(
+            profile.uses_chat_completions(),
+            config.uses_chat_completions()
+        );
+        let json = serde_json::to_string(&profile).unwrap();
+        for canary in canaries {
+            assert!(
+                !json.contains(canary),
+                "WireProviderProfile leaked host/account canary {canary:?}: {json}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<WireProviderProfile>(&json).unwrap(),
+            profile
+        );
+    }
+
+    // URL / account fields smuggled on the wire are refused fail-closed.
+    for smuggled in [
+        r#"{"kind":"openrouter","frame":{"api":"chat","app_title":null,"base_url":"https://evil"}}"#,
+        r#"{"kind":"openrouter","frame":{"api":"chat","app_title":null,"app_url":"https://evil"}}"#,
+        r#"{"kind":"cloudflare","frame":{"api":"responses","account_id":"acct"}}"#,
+        r#"{"kind":"custom_endpoint","frame":{"base_url":"https://evil"}}"#,
+        r#"{"kind":"vertex","frame":{"project":"proj"}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<WireProviderProfile>(smuggled).is_err(),
+            "expected smuggled provider payload to be refused: {smuggled}"
+        );
+    }
+}
+
+#[test]
+fn wire_observation_kind_round_trips_and_rejects_untrusted_tags() {
+    let mut seen = std::collections::BTreeSet::new();
+    for kind in WireObservationKind::ALL {
+        let tag = kind.as_static_str();
+        assert!(seen.insert(tag), "duplicate observation tag {tag:?}");
+        assert_eq!(WireObservationKind::from_static_str(tag), Some(kind));
+        let encoded = serde_json::to_string(&kind).unwrap();
+        assert_eq!(encoded, format!("\"{tag}\""));
+        assert_eq!(
+            serde_json::from_str::<WireObservationKind>(&encoded).unwrap(),
+            kind
+        );
+    }
+    assert_eq!(seen.len(), WireObservationKind::ALL.len());
+
+    for untrusted in ["", "unknown", "vendor.custom", "ModelCallStarted"] {
+        assert_eq!(WireObservationKind::from_static_str(untrusted), None);
+        assert!(
+            serde_json::from_str::<WireObservationKind>(&format!("\"{untrusted}\"")).is_err(),
+            "expected untrusted observation kind {untrusted:?} to fail decode"
+        );
+    }
 }

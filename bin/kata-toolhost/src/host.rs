@@ -3,13 +3,16 @@
 //!
 //! # Tasks and order
 //!
-//! A reader task decodes stdin into frames; a writer task encodes the outbound
-//! queue onto stdout; each session has two output pumps and a stdin writer;
-//! when `StartHarness` spawns `kata-harness` over a `CLOEXEC` socketpair, a
-//! reader/writer task pair serves `LocalToToolhost` / `LocalFromToolhost`. The
-//! loop owns the session table and harness state, and it alone writes `Started`,
-//! `Exited`, `HarnessStarted`, `HarnessExited`, `Done` and `Bye`, so the order
-//! the protocol promises holds by construction:
+//! A reader task decodes stdin into ordinary frames (`frames`) and control
+//! signals (`Shutdown`, worker `KillAll`, and stdin EOF on `control`); a writer
+//! task encodes the outbound queue onto stdout; each session has two output
+//! pumps and a stdin writer; when `StartHarness` spawns `kata-harness` over a
+//! `CLOEXEC` socketpair, a reader/writer task pair serves `LocalToToolhost` /
+//! `LocalFromToolhost` (with separate `relay_out` and `tool_out` queues so a
+//! flooding tool child cannot starve relayed frames). The loop owns the session
+//! table and harness state, and it alone writes `Started`, `Exited`,
+//! `HarnessStarted`, `HarnessExited`, `Done` and `Bye`, so the order the
+//! protocol promises holds by construction:
 //!
 //! * a session's `Started` is queued before its pumps can queue an `Output` (the
 //!   queue slot is reserved before the process spawns);
@@ -21,14 +24,16 @@
 //! * `HarnessExited` is queued only after BOTH the harness socketpair reader
 //!   reaches EOF (every outbound `Relay` chunk already queued to worker stdout)
 //!   AND the reaper collects `harness_pid`'s exit status;
-//! * a harness-originated `KillAll` excludes `harness_pid` and its entire
-//!   transitive subtree so `kata-harness` survives to receive `Done` and emit
-//!   `TurnFinished`, while a worker-originated `KillAll`, `Shutdown`, stdin EOF,
-//!   or broken stdout kills EVERY descendant including `kata-harness` and its
-//!   children;
+//! * a harness-originated `KillAll` excludes `(harness_pid, starttime)` and its
+//!   entire transitive subtree (only while the harness is still unreaped) so
+//!   `kata-harness` survives to receive `Done` and emit `TurnFinished`, while a
+//!   worker-originated `KillAll`, `Shutdown`, stdin EOF, or broken stdout kills
+//!   EVERY descendant including `kata-harness` and its children (and immediately
+//!   preempts any in-flight harness `KillAll`);
 //! * `KillAll`'s `Done` and `Shutdown`'s `Bye` are queued only once `/proc`
-//!   shows no non-excluded descendant of this process and every session that
-//!   was live has queued its `Exited` (plus `HarnessExited` for full kills);
+//!   shows no non-excluded descendant of this process, every pending outbound
+//!   frame has drained, and every session that was live has queued its `Exited`
+//!   (plus `HarnessExited` for full kills);
 //! * a kill that gave up writes its `Error` (if any) as the last frame: the
 //!   writer takes it ahead of the queue and writes nothing after it.
 //!
@@ -39,11 +44,12 @@
 //! uninterruptible sleep dies only when the sleep ends. So a `KillAll` (and the
 //! kill `Shutdown`, the end of stdin and a broken stdout begin with) walks
 //! `/proc` on a backoff, [`FIRST_KILL_PASS`] doubling to [`LAST_KILL_PASS`], and
-//! gives up at [`KILL_ALL_DEADLINE`]. Between walks it only reaps and pumps, so
-//! a SIGCHLD flood costs `waitpid` calls, never walks. A worker that stopped
-//! reading stdout cannot hold the kill past its deadline either: an `Exited`
-//! the full queue cannot take by then is not queued, and its session counts as
-//! one that never exited.
+//! gives up at [`KILL_ALL_DEADLINE`]. Between walks it only reaps, pumps, and
+//! drains outbound slots, so a SIGCHLD flood costs `waitpid` calls, never walks.
+//! A worker that stopped reading stdout cannot hold the kill past its deadline
+//! either: any pending outbound frame or `Exited`/`HarnessExited` the full queue
+//! cannot take by then is not queued, and the kill gives up rather than
+//! claiming `Done` or `Bye`.
 //!
 //! Given up, it claims nothing: no `Done` and no `Bye`. A worker `KillAll` or
 //! `Shutdown` is answered `Error` with its id, naming the pids still listed and
@@ -55,26 +61,40 @@
 //! stdout (written whole, or not at all if the writer is stuck on a frame a
 //! stalled worker never reads) and exits [`crate::EXIT_UNKILLED`].
 //!
-//! # Backpressure
+//! # Backpressure and deadlock freedom
 //!
-//! The outbound queue holds [`OUTBOUND_FRAMES`] frames. When the worker stops
-//! reading stdout, the writer blocks, the queue fills, the pumps stop reading,
-//! and a tool process blocks on its full pipe: memory stays bounded by the
-//! queue, one 64 KiB read per pump, and one inbound frame. The worker must
-//! therefore read stdout independently of writing stdin.
+//! No non-kill handler in `Host::serve` awaits any outbound channel. Every
+//! outbound stall (`self.out`, `live.relay_out`, `live.tool_out`) is parked in
+//! bounded per-direction queues and drained through `tokio::select!` alongside
+//! `control_rx` (`Shutdown`, worker `KillAll`, stdin EOF), `events_rx`
+//! (`StdoutBroken`, `StreamClosed`, `HarnessBroken`), and `sigchld`:
 //!
-//! The other direction never blocks the loop: a session whose process stops
-//! reading its stdin holds at most `session::STDIN_QUEUE` chunks beyond the one
-//! being written, and a `Stdin` its full queue cannot take is answered `Error`
-//! naming the session, its bytes dropped. Reading stdin goes on, so a `KillAll`
-//! behind it is still served.
+//! * when the worker stops reading stdout, `pending_worker` caps harness
+//!   `Relay` intake to one frame while `control_rx` stays active, so `Shutdown`,
+//!   worker `KillAll`, and stdin EOF always preempt and finish within
+//!   [`KILL_ALL_DEADLINE`] + [`LAST_FRAME_GRACE`];
+//! * when `kata-harness` stops reading fd 0 while worker floods `Harness`
+//!   chunks, `pending_relay` grants a short [`HARNESS_STALL_GRACE`] for healthy
+//!   bursts; if the harness makes zero progress, the toolhost aborts the wedged
+//!   socketpair writer, reports one `harness_stalled` `Error`, and drains
+//!   subsequent flooded chunks without blocking stdin so `Shutdown`/`KillAll`/EOF
+//!   behind them always arrive;
+//! * when `kata-harness` stops reading fd 0 while its own tool child floods
+//!   stdout, `pending_tool` absorbs local `Exited`/tool answers without blocking
+//!   `Host::serve`, so `Shutdown`/worker `KillAll`/EOF abort the socketpair
+//!   writer (waking every blocked tool pump), kill every descendant, and exit
+//!   cleanly;
+//! * a tool process that stops reading its stdin holds at most
+//!   `session::STDIN_QUEUE` chunks beyond the one being written, and a `Stdin`
+//!   its full queue cannot take is answered `Error` naming the session, its
+//!   bytes dropped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsFd as _;
 use std::time::Duration;
 
 use kata_toolhost_protocol::{
-    FRAME_HEADER_BYTES, FrameError, Hello, LocalFromToolhost, LocalToToolhost, RequestId,
+    Chunk, FRAME_HEADER_BYTES, FrameError, Hello, LocalFromToolhost, LocalToToolhost, RequestId,
     SessionId, SignalKind, ToolhostFrame, WorkerFrame, body_len, decode_frame, encode_frame,
 };
 use rustix::process::{Pid, Signal, WaitStatus};
@@ -85,7 +105,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::files;
 use crate::harness::{self, HarnessInbound};
 use crate::procs;
-use crate::session::{self, Event, ToolSink};
+use crate::session::{self, Event, ReservedToolSlot, ToolSink};
 
 /// The most sessions live at once: nanocode's own cap on unified-exec
 /// processes. Beyond it an `Exec` answers `SpawnFailed` with EAGAIN; the
@@ -94,6 +114,16 @@ const MAX_SESSIONS: usize = 64;
 
 /// The outbound queue's depth, in frames.
 const OUTBOUND_FRAMES: usize = 8;
+
+/// Maximum queued worker outbound frames before ordinary worker frame intake
+/// pauses (control frames on `control_rx` NEVER pause).
+const MAX_PENDING_WORKER: usize = 8;
+
+/// How long a single backpressured `WorkerFrame::Harness` waits for a free slot
+/// in the already-full 64-frame harness outbound queue (+ kernel socketpair
+/// buffer) before declaring the harness stalled so stdin floods cannot wedge
+/// a sequential worker ahead of `Shutdown`/`KillAll`/EOF.
+const HARNESS_STALL_GRACE: Duration = Duration::from_millis(250);
 
 /// The wait between a kill's first two `/proc` walks; each later wait doubles,
 /// up to [`LAST_KILL_PASS`].
@@ -142,10 +172,12 @@ enum Origin {
 }
 
 /// What a kill that gave up left: the descendants its last `/proc` walk
-/// listed, and the sessions whose `Exited` was never queued.
+/// listed, the sessions whose `Exited` was never queued, and whether outbound
+/// frames (`HarnessExited`, queued frames, or `Done`/`Bye`) could not flush.
 struct Unkilled {
     listed: Vec<i32>,
     sessions: Vec<SessionId>,
+    pending_frames: bool,
 }
 
 impl std::fmt::Display for Unkilled {
@@ -155,12 +187,17 @@ impl std::fmt::Display for Unkilled {
         write!(
             f,
             "the kill gave up after {KILL_ALL_DEADLINE:?}: /proc still lists {} descendant(s) \
-             of this toolhost (pids {named:?}{}), and session(s) {sessions:?} never \
-             queued their Exited; this toolhost exits so the capsule's pid namespace ends \
-             them, and writes nothing after this",
+             of this toolhost (pids {named:?}{}), session(s) {sessions:?} never \
+             queued their Exited{}, and this toolhost exits so the capsule's pid namespace ends \
+             them, writing nothing after this",
             self.listed.len(),
             if named.len() < self.listed.len() {
                 ", …"
+            } else {
+                ""
+            },
+            if self.pending_frames {
+                ", and pending outbound frame(s) did not flush"
             } else {
                 ""
             },
@@ -168,20 +205,64 @@ impl std::fmt::Display for Unkilled {
     }
 }
 
-/// What the stdin reader hands the loop.
+/// High-priority worker lifecycle controls that never sit behind a stalled
+/// harness or full outbound pipe.
+enum Control {
+    KillAll { id: RequestId },
+    Shutdown { id: RequestId },
+    End,
+}
+
+/// Ordinary frames handed from the stdin reader to the loop.
 enum Inbound {
     Frame(WorkerFrame),
     /// A frame the codec refused, answered `Error`.
     Refused(String),
-    /// Stdin ended.
-    End,
+}
+
+/// A worker-originated spawn deferred until `self.out` has a free slot so its
+/// `Started`/`HarnessStarted` strictly precedes any output or relay frame.
+enum DeferredWorker {
+    StartHarness { id: RequestId },
+    Exec(OwnedExec),
+}
+
+/// Owned copy of a `WorkerFrame::Exec` request when deferred for a queue slot.
+struct OwnedExec {
+    id: RequestId,
+    session: SessionId,
+    shell: Option<String>,
+    login: bool,
+    script: String,
+    workdir: Option<String>,
+}
+
+impl OwnedExec {
+    fn as_request(&self) -> session::Request<'_> {
+        session::Request {
+            session: self.session,
+            shell: self.shell.as_deref(),
+            login: self.login,
+            script: &self.script,
+            workdir: self.workdir.as_deref(),
+        }
+    }
+}
+
+/// Outcome of [`Host::kill_all_until`].
+enum KillOutcome {
+    Ok(u32),
+    Err(Unkilled),
+    /// A scoped harness `KillAll` was preempted by a worker control frame.
+    Preempted(Option<Control>),
+    /// A scoped harness `KillAll` was preempted by `StdoutBroken`.
+    StdoutBroken,
 }
 
 /// A session that has not yet written its `Exited`.
 struct Live {
     pid: i32,
     origin: Origin,
-    sink: ToolSink,
     /// Output pipes not yet at EOF: 2 at spawn.
     open: u8,
     status: Option<WaitStatus>,
@@ -192,25 +273,61 @@ struct Live {
 /// The one optional `kata-harness` child in this toolhost lifetime.
 struct LiveHarness {
     pid: i32,
-    /// Outbound queue to the harness socketpair writer; `None` once closed or broken.
-    out: Option<mpsc::Sender<LocalFromToolhost>>,
-    /// At most one backpressured relay frame waiting for room in `out`,
-    /// drained via `reserve()` in `serve()` without deadlocking bidirectional bursts.
-    pending_out: Option<LocalFromToolhost>,
+    /// `/proc/<pid>/stat` start time captured at spawn so a recycled PID can
+    /// never be excluded by a scoped `KillAll`.
+    start_time: Option<u64>,
+    /// Worker->harness `Relay` outbound queue; `None` once closed, stalled, or torn down.
+    relay_out: Option<mpsc::Sender<LocalFromToolhost>>,
+    /// At most one backpressured `Relay` frame waiting for `relay_out` room,
+    /// bounded by its [`HARNESS_STALL_GRACE`] deadline.
+    pending_relay: Option<(LocalFromToolhost, tokio::time::Instant)>,
+    /// Local tool reply outbound queue; `None` once closed, stalled, or torn down.
+    tool_out: Option<mpsc::Sender<LocalFromToolhost>>,
+    /// Bounded local tool replies waiting for `tool_out` room (`harness.inbound`
+    /// pauses whenever non-empty, so at most `MAX_SESSIONS` `Exited` frames + 1
+    /// reply can wait here).
+    pending_tool: VecDeque<LocalFromToolhost>,
+    /// At most one harness `Exec` waiting for a `tool_out` slot so `Started`
+    /// precedes any `Output`.
+    deferred_tool: Option<OwnedExec>,
+    /// Writer task handle, aborted on stall or full teardown to unblock any
+    /// wedged socketpair `write_all` and wake blocked tool pumps immediately.
+    writer: Option<tokio::task::JoinHandle<()>>,
+    /// True once `HARNESS_STALL_GRACE` elapsed with zero socketpair progress;
+    /// subsequent flooded `WorkerFrame::Harness` chunks drop without blocking.
+    stalled: bool,
     /// Inbound frames from the harness socketpair reader; `None` once EOF arrived.
     inbound: Option<mpsc::Receiver<HarnessInbound>>,
     stream_closed: bool,
     status: Option<WaitStatus>,
 }
 
+impl LiveHarness {
+    fn close_outbound(&mut self) {
+        self.relay_out = None;
+        self.tool_out = None;
+        self.pending_relay = None;
+        self.pending_tool.clear();
+        self.deferred_tool = None;
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+    }
+}
+
 enum HarnessState {
     NeverStarted,
-    Running(LiveHarness),
+    Running(Box<LiveHarness>),
     Exited,
 }
 
 struct Host {
     out: mpsc::Sender<ToolhostFrame>,
+    /// Bounded FIFO queue of frames waiting for `self.out` room so no non-kill
+    /// handler ever blocks `Host::serve` on worker stdout backpressure.
+    pending_worker: VecDeque<ToolhostFrame>,
+    /// At most one worker `Exec` or `StartHarness` waiting for a `self.out` slot.
+    deferred_worker: Option<DeferredWorker>,
     /// The writer's last frame: `Some(frame)` is written ahead of the queue and
     /// ends the writer, `None` ends it at once. Taken by a kill that gave up;
     /// dropped unsent on any other end, which lets the writer drain the queue.
@@ -251,9 +368,12 @@ pub(crate) async fn run() -> Result<End, String> {
     let (events, events_rx) = mpsc::unbounded_channel();
     let writer = tokio::spawn(write_frames(stdout, out_rx, last_rx, events.clone()));
     let (frames_tx, frames) = mpsc::channel(1);
-    tokio::spawn(read_frames(stdin, frames_tx));
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    tokio::spawn(read_frames(stdin, frames_tx, control_tx));
     let mut host = Host {
         out,
+        pending_worker: VecDeque::new(),
+        deferred_worker: None,
         last: Some(last),
         kill_by: None,
         events,
@@ -264,8 +384,8 @@ pub(crate) async fn run() -> Result<End, String> {
         harness: HarnessState::NeverStarted,
         stdout_broken: false,
     };
-    host.send(ToolhostFrame::Hello(Hello::current())).await;
-    let end = host.serve(frames).await;
+    host.queue_worker(ToolhostFrame::Hello(Hello::current()));
+    let end = host.serve(frames, control_rx).await;
     // On a clean end every session and harness ended, so every pump has dropped
     // its sender and dropping the loop's closes the queue: the writer drains it
     // and returns. On a broken stdout it already returned. On a kill that gave
@@ -280,88 +400,207 @@ pub(crate) async fn run() -> Result<End, String> {
 }
 
 impl Host {
-    async fn serve(&mut self, mut frames: mpsc::Receiver<Inbound>) -> End {
+    async fn serve(
+        &mut self,
+        mut frames: mpsc::Receiver<Inbound>,
+        mut control_rx: mpsc::UnboundedReceiver<Control>,
+    ) -> End {
+        let mut frames_open = true;
         loop {
-            let pending_tx = match &self.harness {
-                HarnessState::Running(live) if live.pending_out.is_some() => live.out.clone(),
+            let (pending_relay_tx, stall_deadline) = match &self.harness {
+                HarnessState::Running(live) => match (&live.relay_out, &live.pending_relay) {
+                    (Some(tx), Some((_, deadline))) => (Some(tx.clone()), Some(*deadline)),
+                    _ => (None, None),
+                },
+                HarnessState::NeverStarted | HarnessState::Exited => (None, None),
+            };
+            let pending_tool_tx = match &self.harness {
+                HarnessState::Running(live)
+                    if !live.pending_tool.is_empty() || live.deferred_tool.is_some() =>
+                {
+                    live.tool_out.clone()
+                }
                 _ => None,
             };
-            let accept_worker_frames = pending_tx.is_none();
-            let has_harness_inbound = matches!(
-                &self.harness,
-                HarnessState::Running(LiveHarness {
-                    inbound: Some(_),
-                    ..
-                })
-            );
+            let worker_slot_tx =
+                if !self.pending_worker.is_empty() || self.deferred_worker.is_some() {
+                    Some(self.out.clone())
+                } else {
+                    None
+                };
+            let accept_worker_frames = frames_open
+                && self.deferred_worker.is_none()
+                && self.pending_worker.len() < MAX_PENDING_WORKER
+                && pending_relay_tx.is_none();
+            let accept_harness_inbound = self.pending_worker.is_empty()
+                && matches!(
+                    &self.harness,
+                    HarnessState::Running(live)
+                        if live.inbound.is_some()
+                            && live.pending_tool.is_empty()
+                            && live.deferred_tool.is_none()
+                );
 
             tokio::select! {
-                inbound = frames.recv(), if accept_worker_frames => match inbound {
-                    Some(Inbound::Frame(frame)) => {
-                        if let Some(end) = self.handle_worker_frame(frame).await {
-                            return end;
-                        }
-                    }
-                    Some(Inbound::Refused(message)) => {
-                        self.send(ToolhostFrame::Error { id: None, message }).await;
-                    }
-                    Some(Inbound::End) | None => {
-                        return match self.kill_all(None).await {
-                            Ok(_) => End::Clean,
-                            Err(unkilled) => self.give_up("the end of stdin", &unkilled, None),
-                        };
-                    }
-                },
+                biased;
+                Some(event) = self.events_rx.recv() => self.on_event(event, None),
+                _ = self.sigchld.recv() => {
+                    self.reap(None);
+                }
                 reserved = async {
-                    pending_tx
-                        .as_ref()
-                        .expect("guarded by pending_tx.is_some()")
-                        .reserve()
+                    worker_slot_tx
+                        .expect("guarded by worker_slot_tx.is_some()")
+                        .reserve_owned()
                         .await
-                }, if pending_tx.is_some() => {
-                    if let HarnessState::Running(live) = &mut self.harness {
-                        let msg = live.pending_out.take();
-                        match (reserved, msg) {
-                            (Ok(permit), Some(frame)) => permit.send(frame),
-                            (Err(_), _) => {
-                                live.out = None;
-                                self.send(ToolhostFrame::Error {
-                                    id: None,
-                                    message: "harness_not_running: the harness socketpair closed"
-                                        .to_owned(),
-                                })
-                                .await;
-                            }
-                            (Ok(_), None) => {}
+                }, if worker_slot_tx.is_some() => {
+                    if let Ok(permit) = reserved {
+                        if let Some(frame) = self.pending_worker.pop_front() {
+                            let _ = permit.send(frame);
+                        } else if let Some(deferred) = self.deferred_worker.take() {
+                            self.complete_deferred_worker(permit, deferred);
                         }
+                    } else {
+                        self.pending_worker.clear();
+                        self.deferred_worker = None;
                     }
+                }
+                inbound = frames.recv(), if accept_worker_frames => match inbound {
+                    Some(inbound) => self.handle_worker_inbound(inbound),
+                    None => frames_open = false,
                 },
+                control = control_rx.recv() => {
+                    if let Some(end) = self.handle_control(control).await {
+                        return end;
+                    }
+                }
+                reserved = async {
+                    pending_relay_tx
+                        .expect("guarded by pending_relay_tx.is_some()")
+                        .reserve_owned()
+                        .await
+                }, if pending_relay_tx.is_some() => {
+                    self.on_harness_relay_slot(reserved);
+                }
+                () = async {
+                    tokio::time::sleep_until(
+                        stall_deadline.expect("guarded by stall_deadline.is_some()"),
+                    )
+                    .await;
+                }, if stall_deadline.is_some() => {
+                    self.mark_harness_stalled();
+                }
+                reserved = async {
+                    pending_tool_tx
+                        .expect("guarded by pending_tool_tx.is_some()")
+                        .reserve_owned()
+                        .await
+                }, if pending_tool_tx.is_some() => {
+                    self.on_harness_tool_slot(reserved);
+                }
                 harness_msg = async {
                     match &mut self.harness {
-                        HarnessState::Running(LiveHarness {
-                            inbound: Some(rx), ..
-                        }) => rx.recv().await,
-                        _ => std::future::pending().await,
+                        HarnessState::Running(live) => match live.inbound.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        },
+                        HarnessState::NeverStarted | HarnessState::Exited => {
+                            std::future::pending().await
+                        }
                     }
-                }, if has_harness_inbound => {
-                    self.handle_harness_inbound(harness_msg).await;
-                },
-                Some(event) = self.events_rx.recv() => self.on_event(event).await,
-                _ = self.sigchld.recv() => {
-                    self.reap().await;
+                }, if accept_harness_inbound => {
+                    if let Some(end) = self
+                        .handle_harness_inbound(harness_msg, &mut control_rx)
+                        .await
+                    {
+                        return end;
+                    }
                 }
             }
             if self.stdout_broken {
-                return match self.kill_all(None).await {
-                    Ok(_) => End::StdoutBroken,
-                    Err(unkilled) => self.give_up("a broken stdout", &unkilled, None),
+                let deadline = tokio::time::Instant::now() + KILL_ALL_DEADLINE;
+                return match self.kill_all_until(deadline, None, None).await {
+                    KillOutcome::Ok(_) => End::StdoutBroken,
+                    KillOutcome::Err(unkilled) => self.give_up("a broken stdout", &unkilled, None),
+                    KillOutcome::Preempted(_) | KillOutcome::StdoutBroken => unreachable!(),
                 };
             }
         }
     }
 
-    /// Answer one frame from worker stdin; how the loop ends, when the frame ends it.
-    async fn handle_worker_frame(&mut self, frame: WorkerFrame) -> Option<End> {
+    async fn handle_control(&mut self, control: Option<Control>) -> Option<End> {
+        let deadline = tokio::time::Instant::now() + KILL_ALL_DEADLINE;
+        match control {
+            Some(Control::KillAll { id }) => {
+                match self.kill_all_until(deadline, None, None).await {
+                    KillOutcome::Ok(_) => {
+                        if tokio::time::timeout_at(
+                            deadline,
+                            self.out.send(ToolhostFrame::Done { id }),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            None
+                        } else {
+                            let unkilled = Unkilled {
+                                listed: Vec::new(),
+                                sessions: Vec::new(),
+                                pending_frames: true,
+                            };
+                            Some(self.refuse_kill(id, "KillAll", &unkilled))
+                        }
+                    }
+                    KillOutcome::Err(unkilled) => Some(self.refuse_kill(id, "KillAll", &unkilled)),
+                    KillOutcome::Preempted(_) | KillOutcome::StdoutBroken => unreachable!(),
+                }
+            }
+            Some(Control::Shutdown { id }) => {
+                Some(match self.kill_all_until(deadline, None, None).await {
+                    KillOutcome::Ok(reaped) => {
+                        if tokio::time::timeout_at(
+                            deadline,
+                            self.out.send(ToolhostFrame::Bye { id, reaped }),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            End::Clean
+                        } else {
+                            let unkilled = Unkilled {
+                                listed: Vec::new(),
+                                sessions: Vec::new(),
+                                pending_frames: true,
+                            };
+                            self.refuse_kill(id, "Shutdown", &unkilled)
+                        }
+                    }
+                    KillOutcome::Err(unkilled) => self.refuse_kill(id, "Shutdown", &unkilled),
+                    KillOutcome::Preempted(_) | KillOutcome::StdoutBroken => unreachable!(),
+                })
+            }
+            Some(Control::End) | None => {
+                Some(match self.kill_all_until(deadline, None, None).await {
+                    KillOutcome::Ok(_) => End::Clean,
+                    KillOutcome::Err(unkilled) => self.give_up("the end of stdin", &unkilled, None),
+                    KillOutcome::Preempted(_) | KillOutcome::StdoutBroken => unreachable!(),
+                })
+            }
+        }
+    }
+
+    /// Answer one non-control inbound message from worker stdin synchronously
+    /// (zero outbound awaits).
+    fn handle_worker_inbound(&mut self, inbound: Inbound) {
+        match inbound {
+            Inbound::Frame(frame) => self.handle_worker_frame(frame),
+            Inbound::Refused(message) => {
+                self.queue_worker(ToolhostFrame::Error { id: None, message });
+            }
+        }
+    }
+
+    /// Answer one non-control frame from worker stdin synchronously.
+    fn handle_worker_frame(&mut self, frame: WorkerFrame) {
         match frame {
             WorkerFrame::Exec {
                 id,
@@ -371,95 +610,123 @@ impl Host {
                 script,
                 workdir,
             } => {
-                let request = session::Request {
-                    session,
-                    shell: shell.as_deref(),
-                    login,
-                    script: &script,
-                    workdir: workdir.as_deref(),
-                };
-                self.exec(Origin::Worker, id, &request).await;
+                self.exec(
+                    Origin::Worker,
+                    OwnedExec {
+                        id,
+                        session,
+                        shell,
+                        login,
+                        script,
+                        workdir,
+                    },
+                );
             }
             WorkerFrame::Stdin {
                 session,
                 data_b64,
                 close,
             } => {
-                self.stdin(Origin::Worker, session, data_b64.into_bytes(), close)
-                    .await;
+                self.stdin(Origin::Worker, session, data_b64.into_bytes(), close);
             }
             WorkerFrame::Signal { session, signal } => {
-                self.signal(Origin::Worker, session, signal).await;
+                self.signal(Origin::Worker, session, signal);
             }
-            WorkerFrame::KillAll { id } => match self.kill_all(None).await {
-                Ok(_) => {
-                    self.send(ToolhostFrame::Done { id }).await;
-                }
-                Err(unkilled) => return Some(self.refuse_kill(id, "KillAll", &unkilled)),
-            },
             WorkerFrame::ReadFile { id, path } => {
-                self.send(files::read(id, &path)).await;
+                self.queue_worker(files::read(id, &path));
             }
             WorkerFrame::WriteFile { id, path, data_b64 } => {
-                self.send(files::write(id, &path, &data_b64)).await;
+                self.queue_worker(files::write(id, &path, &data_b64));
             }
             WorkerFrame::RemoveFile { id, path } => {
-                self.send(files::remove(id, &path)).await;
-            }
-            WorkerFrame::Shutdown { id } => {
-                return Some(match self.kill_all(None).await {
-                    Ok(reaped) => {
-                        self.send(ToolhostFrame::Bye { id, reaped }).await;
-                        End::Clean
-                    }
-                    Err(unkilled) => self.refuse_kill(id, "Shutdown", &unkilled),
-                });
+                self.queue_worker(files::remove(id, &path));
             }
             WorkerFrame::StartHarness { id } => {
-                self.start_harness(id).await;
+                self.start_harness(id);
             }
             WorkerFrame::Harness { data_b64 } => {
-                self.forward_to_harness(data_b64).await;
+                self.forward_to_harness(data_b64);
+            }
+            WorkerFrame::KillAll { .. } | WorkerFrame::Shutdown { .. } => {
+                unreachable!("control frames route via control_rx")
             }
         }
-        None
     }
 
-    async fn start_harness(&mut self, id: RequestId) {
+    fn start_harness(&mut self, id: RequestId) {
         if !matches!(self.harness, HarnessState::NeverStarted) {
-            self.send(ToolhostFrame::HarnessSpawnFailed {
+            self.queue_worker(ToolhostFrame::HarnessSpawnFailed {
                 id,
                 errno: EEXIST,
                 message: "a harness has already been started in this toolhost lifetime".to_owned(),
-            })
-            .await;
+            });
             return;
         }
         // Reserve the `HarnessStarted` slot BEFORE spawning so no relayed
-        // `Harness` frame or `HarnessExited` can precede `HarnessStarted`.
-        let Ok(slot) = self.out.reserve().await else {
+        // `Harness` frame or `HarnessExited` can precede `HarnessStarted`,
+        // without blocking `Host::serve` when `self.out` is full.
+        if !self.pending_worker.is_empty() {
+            self.deferred_worker = Some(DeferredWorker::StartHarness { id });
             return;
-        };
+        }
+        match self.out.clone().try_reserve_owned() {
+            Ok(slot) => self.spawn_harness_into(slot, id),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.deferred_worker = Some(DeferredWorker::StartHarness { id });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn spawn_harness_into(&mut self, slot: mpsc::OwnedPermit<ToolhostFrame>, id: RequestId) {
+        if !matches!(self.harness, HarnessState::NeverStarted) {
+            let _ = slot.send(ToolhostFrame::HarnessSpawnFailed {
+                id,
+                errno: EEXIST,
+                message: "a harness has already been started in this toolhost lifetime".to_owned(),
+            });
+            return;
+        }
         match harness::spawn(&self.events) {
             Ok(spawned) => {
                 let pid = spawned.pid.unsigned_abs();
-                self.harness = HarnessState::Running(LiveHarness {
+                self.harness = HarnessState::Running(Box::new(LiveHarness {
                     pid: spawned.pid,
-                    out: Some(spawned.out),
-                    pending_out: None,
+                    start_time: spawned.start_time,
+                    relay_out: Some(spawned.relay_out),
+                    pending_relay: None,
+                    tool_out: Some(spawned.tool_out),
+                    pending_tool: VecDeque::new(),
+                    deferred_tool: None,
+                    writer: Some(spawned.writer),
+                    stalled: false,
                     inbound: Some(spawned.inbound),
                     stream_closed: false,
                     status: None,
-                });
-                slot.send(ToolhostFrame::HarnessStarted { id, pid });
+                }));
+                let _ = slot.send(ToolhostFrame::HarnessStarted { id, pid });
             }
             Err((errno, message)) => {
-                slot.send(ToolhostFrame::HarnessSpawnFailed { id, errno, message });
+                let _ = slot.send(ToolhostFrame::HarnessSpawnFailed { id, errno, message });
             }
         }
     }
 
-    async fn forward_to_harness(&mut self, data_b64: kata_toolhost_protocol::Chunk) {
+    fn complete_deferred_worker(
+        &mut self,
+        slot: mpsc::OwnedPermit<ToolhostFrame>,
+        deferred: DeferredWorker,
+    ) {
+        match deferred {
+            DeferredWorker::StartHarness { id } => self.spawn_harness_into(slot, id),
+            DeferredWorker::Exec(exec) => {
+                let sink = ToolSink::Worker(self.out.clone());
+                self.spawn_session_into(Origin::Worker, sink, ReservedToolSlot::Worker(slot), exec);
+            }
+        }
+    }
+
+    fn forward_to_harness(&mut self, data_b64: Chunk) {
         let error_msg = match &mut self.harness {
             HarnessState::NeverStarted => {
                 Some("harness_not_running: no harness has been started".to_owned())
@@ -467,81 +734,177 @@ impl Host {
             HarnessState::Exited => {
                 Some("harness_not_running: the harness has already exited".to_owned())
             }
-            HarnessState::Running(live) => match &live.out {
-                None => Some("harness_not_running: the harness socketpair is closed".to_owned()),
-                Some(tx) => match tx.try_send(LocalFromToolhost::Relay { data_b64 }) {
-                    Ok(()) => None,
-                    Err(mpsc::error::TrySendError::Full(msg)) => {
-                        live.pending_out = Some(msg);
-                        None
+            HarnessState::Running(live) => {
+                if live.stalled {
+                    // Already reported one `harness_stalled` Error and closed
+                    // the wedged socketpair writer; drop flooded chunks in O(1)
+                    // so stdin reaches `Shutdown`/`KillAll`/EOF without blocking.
+                    None
+                } else {
+                    match &live.relay_out {
+                        None => {
+                            Some("harness_not_running: the harness socketpair is closed".to_owned())
+                        }
+                        Some(tx) => match tx.try_send(LocalFromToolhost::Relay { data_b64 }) {
+                            Ok(()) => None,
+                            Err(mpsc::error::TrySendError::Full(msg)) => {
+                                live.pending_relay =
+                                    Some((msg, tokio::time::Instant::now() + HARNESS_STALL_GRACE));
+                                None
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                live.relay_out = None;
+                                Some(
+                                    "harness_not_running: the harness socketpair closed".to_owned(),
+                                )
+                            }
+                        },
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        live.out = None;
-                        Some("harness_not_running: the harness socketpair closed".to_owned())
-                    }
-                },
-            },
+                }
+            }
         };
         if let Some(message) = error_msg {
-            self.send(ToolhostFrame::Error { id: None, message }).await;
+            self.queue_worker(ToolhostFrame::Error { id: None, message });
         }
     }
 
-    async fn handle_harness_inbound(&mut self, message: Option<HarnessInbound>) {
+    fn on_harness_relay_slot(
+        &mut self,
+        reserved: Result<mpsc::OwnedPermit<LocalFromToolhost>, mpsc::error::SendError<()>>,
+    ) {
+        let mut closed = false;
+        if let HarnessState::Running(live) = &mut self.harness {
+            let msg = live.pending_relay.take().map(|(frame, _)| frame);
+            match (reserved, msg) {
+                (Ok(permit), Some(frame)) => {
+                    let _ = permit.send(frame);
+                }
+                (Err(_), _) => {
+                    live.relay_out = None;
+                    closed = true;
+                }
+                (Ok(_), None) => {}
+            }
+        }
+        if closed {
+            self.queue_worker(ToolhostFrame::Error {
+                id: None,
+                message: "harness_not_running: the harness socketpair closed".to_owned(),
+            });
+        }
+    }
+
+    fn mark_harness_stalled(&mut self) {
+        let already = match &mut self.harness {
+            HarnessState::Running(live) => {
+                let was = live.stalled;
+                live.stalled = true;
+                live.close_outbound();
+                was
+            }
+            HarnessState::NeverStarted | HarnessState::Exited => return,
+        };
+        if !already {
+            self.queue_worker(ToolhostFrame::Error {
+                id: None,
+                message: "harness_stalled: the harness stopped reading its socketpair".to_owned(),
+            });
+        }
+    }
+
+    fn on_harness_tool_slot(
+        &mut self,
+        reserved: Result<mpsc::OwnedPermit<LocalFromToolhost>, mpsc::error::SendError<()>>,
+    ) {
+        let deferred = match &mut self.harness {
+            HarnessState::Running(live) => {
+                if let Ok(permit) = reserved {
+                    if let Some(frame) = live.pending_tool.pop_front() {
+                        let _ = permit.send(frame);
+                        return;
+                    }
+                    let Some(exec) = live.deferred_tool.take() else {
+                        return;
+                    };
+                    let Some(tool_out) = live.tool_out.clone() else {
+                        return;
+                    };
+                    Some((permit, tool_out, exec))
+                } else {
+                    live.tool_out = None;
+                    live.pending_tool.clear();
+                    live.deferred_tool = None;
+                    None
+                }
+            }
+            HarnessState::NeverStarted | HarnessState::Exited => None,
+        };
+        if let Some((permit, tool_out, exec)) = deferred {
+            self.spawn_session_into(
+                Origin::Harness,
+                ToolSink::Harness(tool_out),
+                ReservedToolSlot::Harness(permit),
+                exec,
+            );
+        }
+    }
+
+    async fn handle_harness_inbound(
+        &mut self,
+        message: Option<HarnessInbound>,
+        control_rx: &mut mpsc::UnboundedReceiver<Control>,
+    ) -> Option<End> {
         match message {
             Some(HarnessInbound::Frame(LocalToToolhost::Relay { data_b64 })) => {
-                self.send(ToolhostFrame::Harness { data_b64 }).await;
+                self.queue_worker(ToolhostFrame::Harness { data_b64 });
+                None
             }
             Some(HarnessInbound::Frame(LocalToToolhost::Tool { frame })) => {
-                self.handle_harness_tool_frame(frame).await;
+                self.handle_harness_tool_frame(frame, control_rx).await
             }
             Some(HarnessInbound::Refused(message)) => {
-                self.send_tool(Origin::Harness, ToolhostFrame::Error { id: None, message })
-                    .await;
+                self.queue_harness_tool(ToolhostFrame::Error { id: None, message });
+                None
             }
             Some(HarnessInbound::End) | None => {
-                let _ = self.on_harness_stream_closed().await;
+                let _ = self.on_harness_stream_closed(None);
+                None
             }
         }
     }
 
-    async fn handle_harness_tool_frame(&mut self, frame: WorkerFrame) {
+    async fn handle_harness_tool_frame(
+        &mut self,
+        frame: WorkerFrame,
+        control_rx: &mut mpsc::UnboundedReceiver<Control>,
+    ) -> Option<End> {
         match frame {
             WorkerFrame::Shutdown { id } => {
-                self.send_tool(
-                    Origin::Harness,
-                    ToolhostFrame::Error {
-                        id: Some(id),
-                        message: "harness_frame_forbidden: Shutdown is only accepted from the \
-                                  worker"
-                            .to_owned(),
-                    },
-                )
-                .await;
+                self.queue_harness_tool(ToolhostFrame::Error {
+                    id: Some(id),
+                    message: "harness_frame_forbidden: Shutdown is only accepted from the \
+                              worker"
+                        .to_owned(),
+                });
+                None
             }
             WorkerFrame::StartHarness { id } => {
-                self.send_tool(
-                    Origin::Harness,
-                    ToolhostFrame::Error {
-                        id: Some(id),
-                        message: "harness_frame_forbidden: StartHarness is only accepted from the \
-                                  worker"
-                            .to_owned(),
-                    },
-                )
-                .await;
+                self.queue_harness_tool(ToolhostFrame::Error {
+                    id: Some(id),
+                    message: "harness_frame_forbidden: StartHarness is only accepted from the \
+                              worker"
+                        .to_owned(),
+                });
+                None
             }
             WorkerFrame::Harness { .. } => {
-                self.send_tool(
-                    Origin::Harness,
-                    ToolhostFrame::Error {
-                        id: None,
-                        message: "harness_frame_forbidden: Harness frames must travel as \
-                                  LocalToToolhost::Relay"
-                            .to_owned(),
-                    },
-                )
-                .await;
+                self.queue_harness_tool(ToolhostFrame::Error {
+                    id: None,
+                    message: "harness_frame_forbidden: Harness frames must travel as \
+                              LocalToToolhost::Relay"
+                        .to_owned(),
+                });
+                None
             }
             WorkerFrame::Exec {
                 id,
@@ -551,93 +914,111 @@ impl Host {
                 script,
                 workdir,
             } => {
-                let request = session::Request {
-                    session,
-                    shell: shell.as_deref(),
-                    login,
-                    script: &script,
-                    workdir: workdir.as_deref(),
-                };
-                self.exec(Origin::Harness, id, &request).await;
+                self.exec(
+                    Origin::Harness,
+                    OwnedExec {
+                        id,
+                        session,
+                        shell,
+                        login,
+                        script,
+                        workdir,
+                    },
+                );
+                None
             }
             WorkerFrame::Stdin {
                 session,
                 data_b64,
                 close,
             } => {
-                self.stdin(Origin::Harness, session, data_b64.into_bytes(), close)
-                    .await;
+                self.stdin(Origin::Harness, session, data_b64.into_bytes(), close);
+                None
             }
             WorkerFrame::Signal { session, signal } => {
-                self.signal(Origin::Harness, session, signal).await;
+                self.signal(Origin::Harness, session, signal);
+                None
             }
             WorkerFrame::KillAll { id } => {
+                // Only exclude the harness subtree when the harness is still
+                // live and unreaped, matching `(pid, starttime)` so a reaped
+                // harness PID can never exclude a recycled process.
                 let exclude = match &self.harness {
-                    HarnessState::Running(live) => Some(live.pid),
-                    HarnessState::NeverStarted | HarnessState::Exited => None,
+                    HarnessState::Running(live) if live.status.is_none() => {
+                        live.start_time.map(|start| (live.pid, start))
+                    }
+                    HarnessState::Running(_)
+                    | HarnessState::NeverStarted
+                    | HarnessState::Exited => None,
                 };
-                match self.kill_all(exclude).await {
-                    Ok(_) => {
-                        self.send_tool(Origin::Harness, ToolhostFrame::Done { id })
-                            .await;
+                let exclude = exclude?;
+                let deadline = tokio::time::Instant::now() + KILL_ALL_DEADLINE;
+                match self
+                    .kill_all_until(deadline, Some(exclude), Some(control_rx))
+                    .await
+                {
+                    KillOutcome::Ok(_) => {
+                        self.queue_harness_tool(ToolhostFrame::Done { id });
+                        None
                     }
-                    Err(unkilled) => {
-                        self.send_tool(
-                            Origin::Harness,
-                            ToolhostFrame::Error {
-                                id: Some(id),
-                                message: format!("KillAll: {unkilled}"),
-                            },
-                        )
-                        .await;
+                    KillOutcome::Err(unkilled) => {
+                        self.queue_harness_tool(ToolhostFrame::Error {
+                            id: Some(id),
+                            message: format!("KillAll: {unkilled}"),
+                        });
+                        None
                     }
+                    KillOutcome::Preempted(control) => self.handle_control(control).await,
+                    KillOutcome::StdoutBroken => None,
                 }
             }
             WorkerFrame::ReadFile { id, path } => {
-                self.send_tool(Origin::Harness, files::read(id, &path))
-                    .await;
+                self.queue_harness_tool(files::read(id, &path));
+                None
             }
             WorkerFrame::WriteFile { id, path, data_b64 } => {
-                self.send_tool(Origin::Harness, files::write(id, &path, &data_b64))
-                    .await;
+                self.queue_harness_tool(files::write(id, &path, &data_b64));
+                None
             }
             WorkerFrame::RemoveFile { id, path } => {
-                self.send_tool(Origin::Harness, files::remove(id, &path))
-                    .await;
+                self.queue_harness_tool(files::remove(id, &path));
+                None
             }
         }
     }
 
-    async fn on_harness_stream_closed(&mut self) -> u32 {
+    fn on_harness_stream_closed(&mut self, exclude_root: Option<(i32, u64)>) -> u32 {
         if let HarnessState::Running(live) = &mut self.harness {
             live.stream_closed = true;
             live.inbound = None;
-            live.out = None;
-            live.pending_out = None;
+            live.close_outbound();
         }
         // Reap opportunistically in case the harness exited right before EOF.
-        let reaped = self.reap().await;
-        self.finish_harness_if_done().await;
+        let reaped = self.reap(exclude_root);
+        self.finish_harness_if_done();
         reaped
     }
 
-    async fn finish_harness_if_done(&mut self) {
-        let HarnessState::Running(LiveHarness {
-            stream_closed: true,
-            status: Some(status),
-            ..
-        }) = &self.harness
-        else {
+    fn finish_harness_if_done(&mut self) {
+        let HarnessState::Running(live) = &self.harness else {
             return;
         };
-        let status = *status;
-        let queued = self
-            .send(ToolhostFrame::HarnessExited {
-                code: status.exit_status(),
-                signal: status.terminating_signal(),
-            })
-            .await;
-        if queued {
+        let (true, Some(status)) = (live.stream_closed, live.status) else {
+            return;
+        };
+        let frame = ToolhostFrame::HarnessExited {
+            code: status.exit_status(),
+            signal: status.terminating_signal(),
+        };
+        if self.kill_by.is_none() {
+            self.queue_worker(frame);
+            self.harness = HarnessState::Exited;
+        } else if self.pending_worker.is_empty()
+            && matches!(
+                self.out.try_send(frame),
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_))
+            )
+        {
             self.harness = HarnessState::Exited;
         }
     }
@@ -646,14 +1027,24 @@ impl Host {
         matches!(self.harness, HarnessState::Running(_))
     }
 
-    fn sink_for(&self, origin: Origin) -> Option<ToolSink> {
-        match origin {
-            Origin::Worker => Some(ToolSink::Worker(self.out.clone())),
-            Origin::Harness => match &self.harness {
-                HarnessState::Running(live) => live.out.clone().map(ToolSink::Harness),
-                HarnessState::NeverStarted | HarnessState::Exited => None,
-            },
+    fn harness_ready_to_finish(&self) -> bool {
+        matches!(
+            &self.harness,
+            HarnessState::Running(live) if live.stream_closed && live.status.is_some()
+        )
+    }
+
+    fn harness_pending_tool_empty(&self) -> bool {
+        match &self.harness {
+            HarnessState::Running(live) => live.pending_tool.is_empty(),
+            HarnessState::NeverStarted | HarnessState::Exited => true,
         }
+    }
+
+    fn has_ready_session_for(&self, origin: Origin) -> bool {
+        self.sessions
+            .values()
+            .any(|live| live.origin == origin && live.open == 0 && live.status.is_some())
     }
 
     /// Answer the `KillAll` or `Shutdown` `id` whose kill gave up: `Error` with
@@ -677,9 +1068,8 @@ impl Host {
         End::Unkilled
     }
 
-    async fn exec(&mut self, origin: Origin, id: RequestId, request: &session::Request<'_>) {
-        let session = request.session;
-        let refusal = if self.sessions.contains_key(&session) {
+    fn exec_refusal(&self, session: SessionId) -> Option<(i32, String)> {
+        if self.sessions.contains_key(&session) {
             Some((EEXIST, format!("session {} is live", session.0)))
         } else if self.sessions.len() >= MAX_SESSIONS {
             Some((
@@ -688,66 +1078,121 @@ impl Host {
             ))
         } else {
             None
-        };
-        if let Some((errno, message)) = refusal {
-            self.send_tool(
+        }
+    }
+
+    fn exec(&mut self, origin: Origin, exec: OwnedExec) {
+        if let Some((errno, message)) = self.exec_refusal(exec.session) {
+            self.queue_tool(
                 origin,
                 ToolhostFrame::SpawnFailed {
-                    id,
-                    session,
+                    id: exec.id,
+                    session: exec.session,
                     errno,
                     message,
                 },
-            )
-            .await;
+            );
             return;
         }
-        let Some(sink) = self.sink_for(origin) else {
+        match origin {
+            Origin::Worker => {
+                if !self.pending_worker.is_empty() {
+                    self.deferred_worker = Some(DeferredWorker::Exec(exec));
+                    return;
+                }
+                let sink = ToolSink::Worker(self.out.clone());
+                match sink.try_reserve_owned() {
+                    Ok(slot) => self.spawn_session_into(Origin::Worker, sink, slot, exec),
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        self.deferred_worker = Some(DeferredWorker::Exec(exec));
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {}
+                }
+            }
+            Origin::Harness => {
+                let Some(tool_out) = (match &mut self.harness {
+                    HarnessState::Running(live) => {
+                        if !live.pending_tool.is_empty() {
+                            live.deferred_tool = Some(exec);
+                            return;
+                        }
+                        live.tool_out.clone()
+                    }
+                    HarnessState::NeverStarted | HarnessState::Exited => None,
+                }) else {
+                    return;
+                };
+                let sink = ToolSink::Harness(tool_out);
+                match sink.try_reserve_owned() {
+                    Ok(slot) => self.spawn_session_into(Origin::Harness, sink, slot, exec),
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        if let HarnessState::Running(live) = &mut self.harness {
+                            live.deferred_tool = Some(exec);
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        if let HarnessState::Running(live) = &mut self.harness {
+                            live.tool_out = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_session_into(
+        &mut self,
+        origin: Origin,
+        sink: ToolSink,
+        slot: ReservedToolSlot,
+        exec: OwnedExec,
+    ) {
+        if let Some((errno, message)) = self.exec_refusal(exec.session) {
+            slot.send(ToolhostFrame::SpawnFailed {
+                id: exec.id,
+                session: exec.session,
+                errno,
+                message,
+            });
             return;
-        };
-        // The slot for `Started` first: once the process spawns its pumps may
-        // queue `Output`, and none may precede the `Started`.
-        let Ok(slot) = sink.reserve().await else {
-            return;
-        };
-        match session::spawn(request, &sink, &self.events) {
+        }
+        let request = exec.as_request();
+        match session::spawn(&request, &sink, &self.events) {
             Ok(spawned) => {
-                self.pids.insert(spawned.pid, session);
+                self.pids.insert(spawned.pid, exec.session);
                 self.sessions.insert(
-                    session,
+                    exec.session,
                     Live {
                         pid: spawned.pid,
                         origin,
-                        sink: sink.clone(),
                         open: 2,
                         status: None,
                         stdin: Some(spawned.stdin),
                     },
                 );
                 slot.send(ToolhostFrame::Started {
-                    id,
-                    session,
+                    id: exec.id,
+                    session: exec.session,
                     pid: spawned.pid.unsigned_abs(),
                     note: spawned.note,
                 });
             }
             Err(error) => slot.send(ToolhostFrame::SpawnFailed {
-                id,
-                session,
+                id: exec.id,
+                session: exec.session,
                 errno: error.errno,
                 message: error.message,
             }),
         }
     }
 
-    async fn stdin(&mut self, origin: Origin, session: SessionId, bytes: Vec<u8>, close: bool) {
+    fn stdin(&mut self, origin: Origin, session: SessionId, bytes: Vec<u8>, close: bool) {
         let Some(live) = self
             .sessions
             .get_mut(&session)
             .filter(|live| live.origin == origin)
         else {
-            self.send_tool(origin, ToolhostFrame::SessionGone { session })
-                .await;
+            self.queue_tool(origin, ToolhostFrame::SessionGone { session });
             return;
         };
         let Some(stdin) = &live.stdin else {
@@ -773,7 +1218,7 @@ impl Host {
             live.stdin = None;
         }
         if refused > 0 {
-            self.send_tool(
+            self.queue_tool(
                 origin,
                 ToolhostFrame::Error {
                     id: None,
@@ -784,19 +1229,17 @@ impl Host {
                         session::STDIN_QUEUE
                     ),
                 },
-            )
-            .await;
+            );
         }
     }
 
-    async fn signal(&mut self, origin: Origin, session: SessionId, signal: SignalKind) {
+    fn signal(&mut self, origin: Origin, session: SessionId, signal: SignalKind) {
         let Some(live) = self
             .sessions
             .get(&session)
             .filter(|live| live.origin == origin)
         else {
-            self.send_tool(origin, ToolhostFrame::SessionGone { session })
-                .await;
+            self.queue_tool(origin, ToolhostFrame::SessionGone { session });
             return;
         };
         let signal = match signal {
@@ -812,13 +1255,13 @@ impl Host {
         }
     }
 
-    async fn on_event(&mut self, event: Event) {
+    fn on_event(&mut self, event: Event, exclude_root: Option<(i32, u64)>) {
         match event {
             Event::StreamClosed(session) => {
                 if let Some(live) = self.sessions.get_mut(&session) {
                     live.open = live.open.saturating_sub(1);
                 }
-                self.finish_if_done(session).await;
+                self.finish_if_done(session, exclude_root);
             }
             Event::StdoutBroken(error) => {
                 eprintln!("kata-toolhost: stdout broke ({error}); killing every process");
@@ -827,8 +1270,7 @@ impl Host {
             Event::HarnessBroken(error) => {
                 eprintln!("kata-toolhost: harness socketpair write failed ({error})");
                 if let HarnessState::Running(live) = &mut self.harness {
-                    live.out = None;
-                    live.pending_out = None;
+                    live.close_outbound();
                 }
             }
         }
@@ -836,7 +1278,7 @@ impl Host {
 
     /// Reap every child that ended, and finish the sessions or harness that
     /// leaves done. Answers how many processes were reaped.
-    async fn reap(&mut self) -> u32 {
+    fn reap(&mut self, exclude_root: Option<(i32, u64)>) -> u32 {
         let reaped = procs::reap_children();
         let count = u32::try_from(reaped.len()).unwrap_or(u32::MAX);
         for (pid, status) in reaped {
@@ -844,125 +1286,326 @@ impl Host {
                 if let Some(live) = self.sessions.get_mut(&session) {
                     live.status = Some(status);
                 }
-                self.finish_if_done(session).await;
+                self.finish_if_done(session, exclude_root);
             } else if let HarnessState::Running(live) = &mut self.harness
                 && live.pid == pid
             {
                 live.status = Some(status);
-                self.finish_harness_if_done().await;
+                self.finish_harness_if_done();
             }
         }
         count
     }
 
-    async fn finish_if_done(&mut self, session: SessionId) {
+    fn finish_if_done(&mut self, session: SessionId, exclude_root: Option<(i32, u64)>) {
         let Some(Live {
             open: 0,
             status: Some(status),
-            sink,
+            origin,
             ..
         }) = self.sessions.get(&session)
         else {
             return;
         };
-        let status = *status;
-        let sink = sink.clone();
-        let queued = self
-            .send_to_sink(
-                &sink,
-                ToolhostFrame::Exited {
-                    session,
-                    code: status.exit_status(),
-                    signal: status.terminating_signal(),
-                },
-            )
-            .await;
-        // An `Exited` a kill could not queue by its deadline leaves the session
-        // live, so the kill names it rather than claiming it.
+        let origin = *origin;
+        let frame = ToolhostFrame::Exited {
+            session,
+            code: status.exit_status(),
+            signal: status.terminating_signal(),
+        };
+        if self.kill_by.is_none() {
+            self.queue_tool(origin, frame);
+            self.sessions.remove(&session);
+            return;
+        }
+        let queued = match origin {
+            Origin::Worker => {
+                self.pending_worker.is_empty()
+                    && matches!(
+                        self.out.try_send(frame),
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_))
+                    )
+            }
+            Origin::Harness => {
+                if exclude_root.is_none() {
+                    // Full teardown kills the harness too; its local tool
+                    // replies are discarded once outbound closes.
+                    true
+                } else {
+                    match &mut self.harness {
+                        HarnessState::Running(live) => match &live.tool_out {
+                            None => true,
+                            Some(tx) if live.pending_tool.is_empty() => {
+                                match tx.try_send(LocalFromToolhost::Tool { frame }) {
+                                    Ok(()) => true,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        live.tool_out = None;
+                                        true
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => false,
+                                }
+                            }
+                            Some(_) => false,
+                        },
+                        HarnessState::NeverStarted | HarnessState::Exited => true,
+                    }
+                }
+            }
+        };
+        // An `Exited` a kill could not queue leaves the session live, so the
+        // kill retries on `reserve()` or names it in `Unkilled` at `deadline`.
         if queued {
-            // Dropping the entry drops its stdin sender, which ends its writer.
             self.sessions.remove(&session);
         }
     }
 
-    /// Kill every non-excluded descendant and reap until `/proc` lists none and
-    /// every session has queued its `Exited` (and for `exclude_root == None`,
-    /// the harness has finished and queued `HarnessExited`), giving up at
-    /// [`KILL_ALL_DEADLINE`]. Answers how many processes were reaped.
-    async fn kill_all(&mut self, exclude_root: Option<i32>) -> Result<u32, Unkilled> {
-        let deadline = tokio::time::Instant::now() + KILL_ALL_DEADLINE;
-        self.kill_by = Some(deadline);
-        let killed = self.kill_until(deadline, exclude_root).await;
-        self.kill_by = None;
-        killed
+    /// Flush one pending worker frame, ready `Origin::Worker` `Exited`, or
+    /// `HarnessExited` into a reserved `self.out` permit during a kill.
+    fn flush_one_worker_during_kill(
+        &mut self,
+        permit: mpsc::OwnedPermit<ToolhostFrame>,
+        exclude_root: Option<(i32, u64)>,
+    ) {
+        if let Some(frame) = self.pending_worker.pop_front() {
+            let _ = permit.send(frame);
+            return;
+        }
+        if let Some(session) = self.sessions.iter().find_map(|(&id, live)| {
+            (live.origin == Origin::Worker && live.open == 0 && live.status.is_some()).then_some(id)
+        }) && let Some(live) = self.sessions.remove(&session)
+            && let Some(status) = live.status
+        {
+            let _ = permit.send(ToolhostFrame::Exited {
+                session,
+                code: status.exit_status(),
+                signal: status.terminating_signal(),
+            });
+            return;
+        }
+        if exclude_root.is_none()
+            && let HarnessState::Running(live) = &self.harness
+            && live.stream_closed
+            && let Some(status) = live.status
+        {
+            let frame = ToolhostFrame::HarnessExited {
+                code: status.exit_status(),
+                signal: status.terminating_signal(),
+            };
+            self.harness = HarnessState::Exited;
+            let _ = permit.send(frame);
+        }
     }
 
-    async fn kill_until(
+    /// When `self.out` closes (`StdoutBroken`) during a kill, drop queued
+    /// worker frames and complete ready worker sessions / harness immediately.
+    fn discard_worker_outbound_on_closed(&mut self, exclude_root: Option<(i32, u64)>) {
+        self.pending_worker.clear();
+        self.sessions.retain(|_, live| {
+            !(live.origin == Origin::Worker && live.open == 0 && live.status.is_some())
+        });
+        if exclude_root.is_none() && self.harness_ready_to_finish() {
+            self.harness = HarnessState::Exited;
+        }
+    }
+
+    /// Flush one pending harness tool frame or ready `Origin::Harness` `Exited`
+    /// into a reserved `tool_out` permit during a scoped harness `KillAll`.
+    fn flush_one_harness_tool_during_kill(
+        &mut self,
+        reserved: Result<mpsc::OwnedPermit<LocalFromToolhost>, mpsc::error::SendError<()>>,
+    ) {
+        if let Ok(permit) = reserved {
+            if let HarnessState::Running(live) = &mut self.harness
+                && let Some(frame) = live.pending_tool.pop_front()
+            {
+                let _ = permit.send(frame);
+                return;
+            }
+            if let Some(session) = self.sessions.iter().find_map(|(&id, live)| {
+                (live.origin == Origin::Harness && live.open == 0 && live.status.is_some())
+                    .then_some(id)
+            }) && let Some(live) = self.sessions.remove(&session)
+                && let Some(status) = live.status
+            {
+                let _ = permit.send(LocalFromToolhost::Tool {
+                    frame: ToolhostFrame::Exited {
+                        session,
+                        code: status.exit_status(),
+                        signal: status.terminating_signal(),
+                    },
+                });
+            }
+        } else {
+            if let HarnessState::Running(live) = &mut self.harness {
+                live.tool_out = None;
+                live.pending_tool.clear();
+            }
+            self.sessions.retain(|_, live| {
+                !(live.origin == Origin::Harness && live.open == 0 && live.status.is_some())
+            });
+        }
+    }
+
+    fn kill_satisfied(&self, listed: &[i32], exclude_root: Option<(i32, u64)>) -> bool {
+        if !listed.is_empty() || !self.sessions.is_empty() {
+            return false;
+        }
+        if exclude_root.is_none() {
+            !self.harness_running() && self.pending_worker.is_empty()
+        } else {
+            self.harness_pending_tool_empty()
+        }
+    }
+
+    /// Kill every non-excluded descendant and reap until `/proc` lists none,
+    /// pending outbound frames flush, and every session has queued its `Exited`
+    /// (and for `exclude_root == None`, the harness has finished and queued
+    /// `HarnessExited`), giving up at `deadline`.
+    async fn kill_all_until(
         &mut self,
         deadline: tokio::time::Instant,
-        exclude_root: Option<i32>,
-    ) -> Result<u32, Unkilled> {
-        if exclude_root.is_none()
-            && let HarnessState::Running(live) = &mut self.harness
-        {
-            // Close our write side of the socketpair so the harness writer
-            // task exits cleanly during full teardown.
-            live.out = None;
-            live.pending_out = None;
+        exclude_root: Option<(i32, u64)>,
+        control_rx: Option<&mut mpsc::UnboundedReceiver<Control>>,
+    ) -> KillOutcome {
+        self.kill_by = Some(deadline);
+        let outcome = self.kill_loop(deadline, exclude_root, control_rx).await;
+        self.kill_by = None;
+        outcome
+    }
+
+    async fn kill_loop(
+        &mut self,
+        deadline: tokio::time::Instant,
+        exclude_root: Option<(i32, u64)>,
+        mut control_rx: Option<&mut mpsc::UnboundedReceiver<Control>>,
+    ) -> KillOutcome {
+        if exclude_root.is_none() {
+            self.deferred_worker = None;
+            if let HarnessState::Running(live) = &mut self.harness {
+                // Close our write side and abort the writer task so any blocked
+                // socketpair write cancels and every harness tool pump wakes up
+                // immediately during full teardown.
+                live.close_outbound();
+            }
         }
 
         let mut pass = FIRST_KILL_PASS;
         let mut reaped = 0_u32;
         loop {
             let listed = procs::kill_descendants(exclude_root);
-            reaped = reaped.saturating_add(self.reap().await);
-            let harness_done = exclude_root.is_some() || !self.harness_running();
-            if listed.is_empty() && self.sessions.is_empty() && harness_done {
-                return Ok(reaped);
+            reaped = reaped.saturating_add(self.reap(exclude_root));
+            if self.kill_satisfied(&listed, exclude_root) {
+                return KillOutcome::Ok(reaped);
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 let mut sessions: Vec<SessionId> = self.sessions.keys().copied().collect();
                 sessions.sort_by_key(|session| session.0);
-                return Err(Unkilled { listed, sessions });
+                let pending_frames = if exclude_root.is_none() {
+                    !self.pending_worker.is_empty() || self.harness_running()
+                } else {
+                    !self.harness_pending_tool_empty()
+                };
+                return KillOutcome::Err(Unkilled {
+                    listed,
+                    sessions,
+                    pending_frames,
+                });
             }
             let walk = (now + pass).min(deadline);
             pass = (pass * 2).min(LAST_KILL_PASS);
             loop {
+                if self.kill_satisfied(&listed, exclude_root) {
+                    return KillOutcome::Ok(reaped);
+                }
                 let drain_harness = exclude_root.is_none()
+                    && self.pending_worker.is_empty()
                     && matches!(
                         &self.harness,
-                        HarnessState::Running(LiveHarness {
-                            inbound: Some(_),
-                            ..
-                        })
+                        HarnessState::Running(live) if live.inbound.is_some()
                     );
+                let worker_flush_tx = if !self.pending_worker.is_empty()
+                    || self.has_ready_session_for(Origin::Worker)
+                    || (exclude_root.is_none() && self.harness_ready_to_finish())
+                {
+                    Some(self.out.clone())
+                } else {
+                    None
+                };
+                let harness_tool_tx = if exclude_root.is_some()
+                    && (!self.harness_pending_tool_empty()
+                        || self.has_ready_session_for(Origin::Harness))
+                {
+                    match &self.harness {
+                        HarnessState::Running(live) => live.tool_out.clone(),
+                        HarnessState::NeverStarted | HarnessState::Exited => None,
+                    }
+                } else {
+                    None
+                };
+
                 tokio::select! {
-                    Some(event) = self.events_rx.recv() => self.on_event(event).await,
+                    biased;
+                    control = async {
+                        match control_rx.as_deref_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if exclude_root.is_some() && control_rx.is_some() => {
+                        return KillOutcome::Preempted(control);
+                    }
+                    Some(event) = self.events_rx.recv() => {
+                        self.on_event(event, exclude_root);
+                        if exclude_root.is_some() && self.stdout_broken {
+                            return KillOutcome::StdoutBroken;
+                        }
+                    }
+                    _ = self.sigchld.recv() => {
+                        reaped = reaped.saturating_add(self.reap(exclude_root));
+                    }
+                    reserved = async {
+                        worker_flush_tx
+                            .expect("guarded by worker_flush_tx.is_some()")
+                            .reserve_owned()
+                            .await
+                    }, if worker_flush_tx.is_some() => {
+                        match reserved {
+                            Ok(permit) => self.flush_one_worker_during_kill(permit, exclude_root),
+                            Err(_) => self.discard_worker_outbound_on_closed(exclude_root),
+                        }
+                    }
+                    reserved = async {
+                        harness_tool_tx
+                            .expect("guarded by harness_tool_tx.is_some()")
+                            .reserve_owned()
+                            .await
+                    }, if harness_tool_tx.is_some() => {
+                        self.flush_one_harness_tool_during_kill(reserved);
+                    }
                     harness_msg = async {
                         match &mut self.harness {
-                            HarnessState::Running(LiveHarness {
-                                inbound: Some(rx), ..
-                            }) => rx.recv().await,
-                            _ => std::future::pending().await,
+                            HarnessState::Running(live) => match live.inbound.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            },
+                            HarnessState::NeverStarted | HarnessState::Exited => {
+                                std::future::pending().await
+                            }
                         }
                     }, if drain_harness => {
                         match harness_msg {
                             Some(HarnessInbound::Frame(LocalToToolhost::Relay { data_b64 })) => {
-                                self.send(ToolhostFrame::Harness { data_b64 }).await;
+                                self.queue_worker(ToolhostFrame::Harness { data_b64 });
                             }
                             Some(HarnessInbound::End) | None => {
-                                reaped =
-                                    reaped.saturating_add(self.on_harness_stream_closed().await);
+                                reaped = reaped
+                                    .saturating_add(self.on_harness_stream_closed(exclude_root));
                             }
                             Some(
                                 HarnessInbound::Frame(LocalToToolhost::Tool { .. })
                                 | HarnessInbound::Refused(_),
                             ) => {}
                         }
-                    },
-                    _ = self.sigchld.recv() => {
-                        reaped = reaped.saturating_add(self.reap().await);
                     }
                     () = tokio::time::sleep_until(walk) => break,
                 }
@@ -970,41 +1613,48 @@ impl Host {
         }
     }
 
-    async fn send_tool(&self, origin: Origin, frame: ToolhostFrame) -> bool {
-        let Some(sink) = self.sink_for(origin) else {
-            return true;
+    fn queue_tool(&mut self, origin: Origin, frame: ToolhostFrame) {
+        match origin {
+            Origin::Worker => self.queue_worker(frame),
+            Origin::Harness => self.queue_harness_tool(frame),
+        }
+    }
+
+    fn queue_worker(&mut self, frame: ToolhostFrame) {
+        if self.pending_worker.is_empty() {
+            match self.out.try_send(frame) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    self.pending_worker.push_back(frame);
+                    return;
+                }
+            }
+        }
+        self.pending_worker.push_back(frame);
+    }
+
+    fn queue_harness_tool(&mut self, frame: ToolhostFrame) {
+        let HarnessState::Running(live) = &mut self.harness else {
+            return;
         };
-        self.send_to_sink(&sink, frame).await
-    }
-
-    async fn send_to_sink(&self, sink: &ToolSink, frame: ToolhostFrame) -> bool {
-        match self.kill_by {
-            None => {
-                let _ = sink.send(frame).await;
-                true
+        let Some(tx) = &live.tool_out else {
+            return;
+        };
+        let wrapped = LocalFromToolhost::Tool { frame };
+        if live.pending_tool.is_empty() {
+            match tx.try_send(wrapped) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    live.tool_out = None;
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Full(msg)) => {
+                    live.pending_tool.push_back(msg);
+                    return;
+                }
             }
-            Some(deadline) => tokio::time::timeout_at(deadline, sink.send(frame))
-                .await
-                .is_ok(),
         }
-    }
-
-    /// Queue a frame to worker stdout; whether it was queued. Outside a kill it
-    /// waits for room (the backpressure above); inside one, only until the
-    /// kill's deadline, after which a frame the full queue cannot take at once
-    /// is not queued. A closed queue means the writer is gone, which its
-    /// `StdoutBroken` already reported, and counts as queued: nothing will read
-    /// the frame either way.
-    async fn send(&self, frame: ToolhostFrame) -> bool {
-        match self.kill_by {
-            None => {
-                let _ = self.out.send(frame).await;
-                true
-            }
-            Some(deadline) => tokio::time::timeout_at(deadline, self.out.send(frame))
-                .await
-                .is_ok(),
-        }
+        live.pending_tool.push_back(wrapped);
     }
 }
 
@@ -1033,13 +1683,21 @@ async fn read_full(stdin: &mut pipe::Receiver, buffer: &mut [u8]) -> std::io::Re
 
 /// Decode stdin into frames until it ends.
 ///
+/// Control frames (`Shutdown`, worker `KillAll`, and stdin EOF) travel over the
+/// dedicated `control` channel so they are never blocked behind a backpressured
+/// harness or full outbound queue.
+///
 /// A body the codec refuses (not JSON, an unknown kind or field, a missing
 /// field, an over-cap chunk or file body) and a zero-length header leave the
 /// stream aligned, so each is answered `Error` and reading goes on. A header
 /// declaring more than `MAX_FRAME_BYTES` leaves no next frame to find: it is
 /// answered `Error` and the rest of stdin is read and discarded until it ends,
 /// so even a broken worker's stream ends the toolhost only by ending.
-async fn read_frames(mut stdin: pipe::Receiver, frames: mpsc::Sender<Inbound>) {
+async fn read_frames(
+    mut stdin: pipe::Receiver,
+    frames: mpsc::Sender<Inbound>,
+    control: mpsc::UnboundedSender<Control>,
+) {
     loop {
         let mut header = [0_u8; FRAME_HEADER_BYTES];
         match read_full(&mut stdin, &mut header).await {
@@ -1091,15 +1749,34 @@ async fn read_frames(mut stdin: pipe::Receiver, frames: mpsc::Sender<Inbound>) {
                 break;
             }
         }
-        let inbound = match decode_frame::<WorkerFrame>(&body) {
-            Ok(frame) => Inbound::Frame(frame),
-            Err(error) => Inbound::Refused(error.to_string()),
-        };
-        if frames.send(inbound).await.is_err() {
-            return;
+        match decode_frame::<WorkerFrame>(&body) {
+            Ok(WorkerFrame::KillAll { id }) => {
+                if control.send(Control::KillAll { id }).is_err() {
+                    return;
+                }
+            }
+            Ok(WorkerFrame::Shutdown { id }) => {
+                if control.send(Control::Shutdown { id }).is_err() {
+                    return;
+                }
+            }
+            Ok(frame) => {
+                if frames.send(Inbound::Frame(frame)).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                if frames
+                    .send(Inbound::Refused(error.to_string()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
     }
-    let _ = frames.send(Inbound::End).await;
+    let _ = control.send(Control::End);
 }
 
 /// Encode the outbound queue onto stdout until the queue closes, stdout

@@ -46,32 +46,45 @@ impl ToolSink {
         }
     }
 
-    pub(crate) async fn reserve(&self) -> Result<ReservedToolSlot<'_>, ()> {
+    pub(crate) fn try_reserve_owned(
+        &self,
+    ) -> Result<ReservedToolSlot, mpsc::error::TrySendError<()>> {
         match self {
             Self::Worker(tx) => tx
-                .reserve()
-                .await
+                .clone()
+                .try_reserve_owned()
                 .map(ReservedToolSlot::Worker)
-                .map_err(|_| ()),
+                .map_err(strip_owned_err),
             Self::Harness(tx) => tx
-                .reserve()
-                .await
+                .clone()
+                .try_reserve_owned()
                 .map(ReservedToolSlot::Harness)
-                .map_err(|_| ()),
+                .map_err(strip_owned_err),
         }
     }
 }
 
-pub(crate) enum ReservedToolSlot<'a> {
-    Worker(mpsc::Permit<'a, ToolhostFrame>),
-    Harness(mpsc::Permit<'a, LocalFromToolhost>),
+fn strip_owned_err<T>(err: mpsc::error::TrySendError<T>) -> mpsc::error::TrySendError<()> {
+    match err {
+        mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
+        mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
+    }
 }
 
-impl ReservedToolSlot<'_> {
+pub(crate) enum ReservedToolSlot {
+    Worker(mpsc::OwnedPermit<ToolhostFrame>),
+    Harness(mpsc::OwnedPermit<LocalFromToolhost>),
+}
+
+impl ReservedToolSlot {
     pub(crate) fn send(self, frame: ToolhostFrame) {
         match self {
-            Self::Worker(permit) => permit.send(frame),
-            Self::Harness(permit) => permit.send(LocalFromToolhost::Tool { frame }),
+            Self::Worker(permit) => {
+                let _ = permit.send(frame);
+            }
+            Self::Harness(permit) => {
+                let _ = permit.send(LocalFromToolhost::Tool { frame });
+            }
         }
     }
 }

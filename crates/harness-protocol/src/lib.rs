@@ -22,7 +22,7 @@
 
 #![forbid(unsafe_code)]
 
-use kata_types::agent::{AdapterKind, AgentProviderConfig, SessionEvidenceEvent};
+use kata_types::agent::{AdapterKind, AgentProviderConfig, OpenAiGatewayApi, SessionEvidenceEvent};
 use kata_types::cache::TokenUsage;
 use kata_types::effect::ProviderFailureClass;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -169,6 +169,162 @@ pub enum WsConnectErrorKind {
     },
 }
 
+/// URL-free, credential-free, account-free provider protocol profile sent on
+/// [`WorkerToHarness::RunTurn`].
+///
+/// Carries ONLY the wire-shape routing flags `kata-harness` needs to build its
+/// in-capsule model client (provider kind, Responses vs Chat Completions API,
+/// and non-URL OpenRouter attribution title). Every upstream URL (`base_url`,
+/// `app_url`), account/project/gateway identifier (`account_id`, `gateway_id`,
+/// `byok_alias`, `project`, `location`), and credential stays exclusively on
+/// `kata-worker`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "frame",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum WireProviderProfile {
+    Openrouter {
+        api: OpenAiGatewayApi,
+        #[serde(deserialize_with = "required_option")]
+        app_title: Option<String>,
+    },
+    Vercel,
+    Cloudflare {
+        api: OpenAiGatewayApi,
+    },
+    CloudflareGateway,
+    OpencodeGo {
+        api: OpenAiGatewayApi,
+    },
+    CustomEndpoint,
+    AntigravityGateway,
+    Vertex,
+    VertexExpress,
+    GoogleAiPlan,
+}
+
+impl WireProviderProfile {
+    /// Project a host-side [`AgentProviderConfig`] onto its URL-free,
+    /// credential-free, account-free wire profile for `kata-harness`.
+    #[must_use]
+    pub fn from_agent_provider_config(config: &AgentProviderConfig) -> Self {
+        match config {
+            AgentProviderConfig::Openrouter { api, app_title, .. } => Self::Openrouter {
+                api: api.unwrap_or_default(),
+                app_title: app_title.clone(),
+            },
+            AgentProviderConfig::Vercel { .. } => Self::Vercel,
+            AgentProviderConfig::Cloudflare { api, .. } => Self::Cloudflare {
+                api: api.unwrap_or_default(),
+            },
+            AgentProviderConfig::CloudflareGateway { .. } => Self::CloudflareGateway,
+            AgentProviderConfig::OpencodeGo { api, .. } => Self::OpencodeGo {
+                api: api.unwrap_or_default(),
+            },
+            AgentProviderConfig::CustomEndpoint { .. } => Self::CustomEndpoint,
+            AgentProviderConfig::AntigravityGateway { .. } => Self::AntigravityGateway,
+            AgentProviderConfig::Vertex { .. } => Self::Vertex,
+            AgentProviderConfig::VertexExpress { .. } => Self::VertexExpress,
+            AgentProviderConfig::GoogleAiPlan { .. } => Self::GoogleAiPlan,
+        }
+    }
+
+    /// Whether this profile uses OpenAI Chat Completions rather than Responses.
+    #[must_use]
+    pub const fn uses_chat_completions(&self) -> bool {
+        matches!(
+            self,
+            Self::Openrouter {
+                api: OpenAiGatewayApi::Chat,
+                ..
+            } | Self::Cloudflare {
+                api: OpenAiGatewayApi::Chat
+            } | Self::OpencodeGo {
+                api: OpenAiGatewayApi::Chat
+            }
+        )
+    }
+}
+
+/// Closed kata-named observation tag carried on [`HarnessToWorker::Observation`].
+///
+/// Enumerates every tag emitted by `crates/agent-nanocode/src/adapter/events.rs`
+/// (`Observed::fold`) plus `"request_refused"` from
+/// `crates/agent/src/adapter/scope.rs`. Keeping this closed on the wire lets
+/// `kata-worker` convert losslessly and totally to
+/// `SessionObservation { kind: &'static str }` via [`Self::as_static_str`] with
+/// zero `Box::leak` and zero untrusted strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireObservationKind {
+    AgentMessageChunk,
+    ModelCallStarted,
+    ModelCallCompleted,
+    ModelCallFailed,
+    ToolCall,
+    ToolResult,
+    CodeModeLimit,
+    CodeModeInterpreterEnded,
+    RunError,
+    RequestRefused,
+}
+
+impl WireObservationKind {
+    /// Every admitted observation tag, in a stable order.
+    pub const ALL: [Self; 10] = [
+        Self::AgentMessageChunk,
+        Self::ModelCallStarted,
+        Self::ModelCallCompleted,
+        Self::ModelCallFailed,
+        Self::ToolCall,
+        Self::ToolResult,
+        Self::CodeModeLimit,
+        Self::CodeModeInterpreterEnded,
+        Self::RunError,
+        Self::RequestRefused,
+    ];
+
+    /// Stable snake_case kata tag (`&'static str`), matching the serde
+    /// representation and `SessionObservation::kind`.
+    #[must_use]
+    pub const fn as_static_str(self) -> &'static str {
+        match self {
+            Self::AgentMessageChunk => "agent_message_chunk",
+            Self::ModelCallStarted => "model_call_started",
+            Self::ModelCallCompleted => "model_call_completed",
+            Self::ModelCallFailed => "model_call_failed",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::CodeModeLimit => "code_mode_limit",
+            Self::CodeModeInterpreterEnded => "code_mode_interpreter_ended",
+            Self::RunError => "run_error",
+            Self::RequestRefused => "request_refused",
+        }
+    }
+
+    /// Inverse of [`Self::as_static_str`]: returns `None` for any unknown or
+    /// vendor-controlled tag.
+    #[must_use]
+    pub fn from_static_str(kind: &str) -> Option<Self> {
+        match kind {
+            "agent_message_chunk" => Some(Self::AgentMessageChunk),
+            "model_call_started" => Some(Self::ModelCallStarted),
+            "model_call_completed" => Some(Self::ModelCallCompleted),
+            "model_call_failed" => Some(Self::ModelCallFailed),
+            "tool_call" => Some(Self::ToolCall),
+            "tool_result" => Some(Self::ToolResult),
+            "code_mode_limit" => Some(Self::CodeModeLimit),
+            "code_mode_interpreter_ended" => Some(Self::CodeModeInterpreterEnded),
+            "run_error" => Some(Self::RunError),
+            "request_refused" => Some(Self::RequestRefused),
+            _ => None,
+        }
+    }
+}
+
 /// How the worker's progress emitter treats an observation inside its rate
 /// window — 1:1 with `kata_agent::adapter::scope::ObservationClass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -267,7 +423,7 @@ pub enum WorkerToHarness {
         #[serde(deserialize_with = "required_option")]
         output_schema: Option<serde_json::Value>,
         #[serde(deserialize_with = "required_option")]
-        provider: Option<AgentProviderConfig>,
+        provider: Option<WireProviderProfile>,
         wall_time_ms: u64,
         output_bytes: u64,
         transport_mode: ModelTransportMode,
@@ -326,7 +482,7 @@ pub enum HarnessToWorker {
     Hello(HarnessHello),
     /// Ephemeral progress observation matching `SessionObservation`.
     Observation {
-        kind: String,
+        kind: WireObservationKind,
         #[serde(deserialize_with = "required_option")]
         text: Option<String>,
         class: WireObservationClass,
