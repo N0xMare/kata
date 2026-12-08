@@ -58,13 +58,60 @@ def _wait_for_pending_approval(client: KataClient, execution_id: str, timeout_s:
 
 
 class KataSdkUnitTests(unittest.TestCase):
-    def test_refuses_userinfo_and_invalid_tokens(self) -> None:
+    def test_refuses_invalid_urls_and_tokens(self) -> None:
+        for bad_url in ("file:///etc/passwd", "ftp://127.0.0.1:21"):
+            with self.assertRaisesRegex(KataError, "invalid base_url"):
+                KataClient(bad_url)
         with self.assertRaisesRegex(KataError, "userinfo"):
             KataClient("http://user:pass@127.0.0.1:8400")
+        for bad_url in ("http://127.0.0.1:8400?foo=bar", "http://127.0.0.1:8400#frag"):
+            with self.assertRaisesRegex(KataError, "query"):
+                KataClient(bad_url)
         with self.assertRaisesRegex(KataError, "empty"):
-            KataClient("http://127.0.0.1:8400", bearer_token="   ")
-        with self.assertRaisesRegex(KataError, "whitespace"):
-            KataClient("http://127.0.0.1:8400", bearer_token="bad token")
+            KataClient("http://127.0.0.1:8400", bearer_token="")
+        for bad_token in (
+            "   ",
+            " tok",
+            "tok ",
+            "bad token",
+            "tok\r\nX-Injected: yes",
+            "tok\x00null",
+        ):
+            with self.assertRaisesRegex(KataError, "whitespace"):
+                KataClient("http://127.0.0.1:8400", bearer_token=bad_token)
+
+    def test_refuses_unsafe_execution_id_path_segments(self) -> None:
+        client = KataClient("http://127.0.0.1:1")
+        for bad_id in ("", ".", "..", "a/b", "a\\b", "id?x=1", "id#frag", "id\nnext"):
+            with self.assertRaisesRegex(KataError, "execution_id"):
+                client.get_execution(bad_id)
+            with self.assertRaisesRegex(KataError, "execution_id"):
+                client.execution_graph(bad_id)
+            with self.assertRaisesRegex(KataError, "execution_id"):
+                client.cancel(bad_id)
+
+    def test_validates_source_bundle_paths_subworkflows_and_hex(self) -> None:
+        src = 's = stage(id = "s", prompt = "ok")\nworkflow("w", root = [s])\n'
+        for bad_path in (
+            "",
+            "/abs.star",
+            "dir/",
+            "../escape.star",
+            "a/../b.star",
+            "a//b.star",
+            "a\\b.star",
+            "a\x00b.star",
+        ):
+            with self.assertRaisesRegex(ValueError, "bundle_invalid_path"):
+                build_source_bundle(src, entry=bad_path)
+        with self.assertRaisesRegex(ValueError, "bundle_subworkflow_target_missing"):
+            build_source_bundle(
+                src, entry="main.star", subworkflows={"child": "missing.star"}
+            )
+        with self.assertRaisesRegex(ValueError, "64-character lowercase hex"):
+            build_source_bundle(src, expected_program_hash="A" * 64)
+        with self.assertRaisesRegex(ValueError, "64-character lowercase hex"):
+            build_source_bundle(src, expected_program_hash="not-hex")
 
     def test_blake3_source_bundle_matches_rust_byte_for_byte(self) -> None:
         source = (

@@ -203,8 +203,8 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 function hexToBytes32(hex: string): Uint8Array {
-  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
-    throw new Error(`expected 64-character hex digest, got ${JSON.stringify(hex)}`);
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw new Error(`expected 64-character lowercase hex digest, got ${JSON.stringify(hex)}`);
   }
   const out = new Uint8Array(32);
   for (let i = 0; i < 32; i += 1) {
@@ -237,8 +237,39 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function compareCodepoints(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+const UTF8_ENCODER = new TextEncoder();
+
+function compareUtf8Bytes(a: string, b: string): number {
+  const ab = UTF8_ENCODER.encode(a);
+  const bb = UTF8_ENCODER.encode(b);
+  const len = Math.min(ab.length, bb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (ab[i] !== bb[i]) {
+      return ab[i] - bb[i];
+    }
+  }
+  return ab.length - bb.length;
+}
+
+function validateBundlePath(raw: string): void {
+  if (
+    raw.length === 0 ||
+    raw.startsWith("/") ||
+    raw.endsWith("/") ||
+    raw.includes("\\") ||
+    raw.includes("\0")
+  ) {
+    throw new Error(
+      `bundle_invalid_path: ${JSON.stringify(raw)} must be a non-empty normalized relative POSIX path`,
+    );
+  }
+  for (const segment of raw.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new Error(
+        `bundle_invalid_path: ${JSON.stringify(raw)} contains disallowed path segment ${JSON.stringify(segment)}`,
+      );
+    }
+  }
 }
 
 /**
@@ -275,23 +306,32 @@ export function buildSourceBundle(
   options: BuildSourceBundleOptions = {},
 ): SourceBundle {
   const entry = options.entry ?? "inline.star";
+  validateBundlePath(entry);
   const mergedFiles: Record<string, string> = { ...(options.files ?? {}), [entry]: starlarkSource };
   const subworkflows: Record<string, string> = { ...(options.subworkflows ?? {}) };
 
-  const sortedFileKeys = Object.keys(mergedFiles).sort(compareCodepoints);
-  const sortedSubKeys = Object.keys(subworkflows).sort(compareCodepoints);
+  const sortedFileKeys = Object.keys(mergedFiles).sort(compareUtf8Bytes);
+  const sortedSubKeys = Object.keys(subworkflows).sort(compareUtf8Bytes);
 
   const files: Record<string, string> = {};
   const fileHashes: Record<string, string> = {};
   const sortedSubs: Record<string, string> = {};
 
   for (const path of sortedFileKeys) {
+    validateBundlePath(path);
     const content = mergedFiles[path];
     files[path] = content;
     fileHashes[path] = workflowSourceHash(content);
   }
   for (const pack of sortedSubKeys) {
-    sortedSubs[pack] = subworkflows[pack];
+    const targetPath = subworkflows[pack];
+    validateBundlePath(targetPath);
+    if (!(targetPath in files)) {
+      throw new Error(
+        `bundle_subworkflow_target_missing: subworkflow ${JSON.stringify(pack)} targets missing file ${JSON.stringify(targetPath)}`,
+      );
+    }
+    sortedSubs[pack] = targetPath;
   }
 
   const encoder = new TextEncoder();

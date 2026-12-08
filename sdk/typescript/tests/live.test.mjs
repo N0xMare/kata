@@ -58,19 +58,126 @@ async function waitForPendingApproval(client, executionId, timeoutMs = 15_000) {
 }
 
 describe("KataClient unit invariants", () => {
-  it("refuses embedded userinfo credentials and blank/whitespace bearer tokens", () => {
+  it("refuses invalid baseUrl schemes, userinfo, query/hash, and unsafe bearer tokens", () => {
+    for (const badUrl of [
+      "file:///etc/passwd",
+      "ftp://127.0.0.1:21",
+      "javascript:alert(1)",
+    ]) {
+      assert.throws(
+        () => new KataClient({ baseUrl: badUrl }),
+        (err) => err instanceof KataError && err.message.includes("protocol"),
+      );
+    }
     assert.throws(
       () => new KataClient({ baseUrl: "http://user:pass@127.0.0.1:8400" }),
       (err) => err instanceof KataError && err.message.includes("userinfo"),
     );
+    for (const badUrl of [
+      "http://127.0.0.1:8400?foo=bar",
+      "http://127.0.0.1:8400#frag",
+    ]) {
+      assert.throws(
+        () => new KataClient({ baseUrl: badUrl }),
+        (err) => err instanceof KataError && err.message.includes("query"),
+      );
+    }
     assert.throws(
-      () => new KataClient({ baseUrl: "http://127.0.0.1:8400", bearerToken: "   " }),
+      () => new KataClient({ baseUrl: "http://127.0.0.1:8400", bearerToken: "" }),
       (err) => err instanceof KataError && err.message.includes("empty"),
     );
+    for (const badToken of [
+      "   ",
+      " tok",
+      "tok ",
+      "bad token",
+      "tok\r\nX-Injected: yes",
+      "tok\x00null",
+    ]) {
+      assert.throws(
+        () => new KataClient({ baseUrl: "http://127.0.0.1:8400", bearerToken: badToken }),
+        (err) => err instanceof KataError && err.message.includes("whitespace"),
+      );
+    }
+  });
+
+  it("refuses unsafe executionId path segments before issuing HTTP requests", async () => {
+    let fetchCalled = false;
+    const client = new KataClient({
+      baseUrl: "http://127.0.0.1:8400",
+      fetch: async () => {
+        fetchCalled = true;
+        throw new Error("fetch must not be called for invalid path segments");
+      },
+    });
+    for (const badId of ["", ".", "..", "a/b", "a\\b", "id?x=1", "id#frag", "id\nnext"]) {
+      await assert.rejects(
+        () => client.getExecution(badId),
+        (err) => err instanceof KataError && err.message.includes("executionId"),
+      );
+      await assert.rejects(
+        () => client.executionGraph(badId),
+        (err) => err instanceof KataError && err.message.includes("executionId"),
+      );
+      await assert.rejects(
+        () => client.cancel(badId),
+        (err) => err instanceof KataError && err.message.includes("executionId"),
+      );
+    }
+    assert.equal(fetchCalled, false);
+  });
+
+  it("validates SourceBundle paths, subworkflow targets, expectedProgramHash, and UTF-8 key order", () => {
+    const src = 's = stage(id = "s", prompt = "ok")\nworkflow("w", root = [s])\n';
+    for (const badPath of ["", "/abs.star", "dir/", "../escape.star", "a/../b.star", "a//b.star", "a\\b.star", "a\0b.star"]) {
+      assert.throws(
+        () => buildSourceBundle(src, { entry: badPath }),
+        /bundle_invalid_path/,
+      );
+    }
     assert.throws(
-      () => new KataClient({ baseUrl: "http://127.0.0.1:8400", bearerToken: "bad token" }),
-      (err) => err instanceof KataError && err.message.includes("whitespace"),
+      () => buildSourceBundle(src, { entry: "main.star", subworkflows: { child: "missing.star" } }),
+      /bundle_subworkflow_target_missing/,
     );
+    assert.throws(
+      () => buildSourceBundle(src, { expectedProgramHash: "A".repeat(64) }),
+      /64-character lowercase hex/,
+    );
+    assert.throws(
+      () => buildSourceBundle(src, { expectedProgramHash: "not-hex" }),
+      /64-character lowercase hex/,
+    );
+
+    // UTF-8 byte order places U+E000 (0xEE 0x80 0x80) BEFORE U+10000 (0xF0 0x90 0x80 0x80),
+    // whereas JS UTF-16 code-unit sorting reverses them (0xD800 < 0xE000).
+    const keyBmpHigh = "\uE000.star";
+    const keySupp = "\u{10000}.star";
+    const utf8Bundle = buildSourceBundle(src, {
+      entry: "main.star",
+      files: { [keySupp]: src, [keyBmpHigh]: src },
+    });
+    assert.deepEqual(Object.keys(utf8Bundle.files), ["main.star", keyBmpHigh, keySupp]);
+  });
+
+  it("flushes a final SSE frame on EOF even without a trailing newline", async () => {
+    const encoder = new TextEncoder();
+    const payload = "event: error\ndata: eof-without-newline";
+    const mockFetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(payload));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    const client = new KataClient({ baseUrl: "http://127.0.0.1:8400", fetch: mockFetch });
+    const frames = [];
+    for await (const frame of client.streamEvents()) {
+      frames.push(frame);
+    }
+    assert.deepEqual(frames, [{ event: "error", data: "eof-without-newline" }]);
   });
 
   it("matches Rust BLAKE3 SourceBundle digests byte-for-byte across multi-chunk inputs", () => {

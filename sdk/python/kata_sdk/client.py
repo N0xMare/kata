@@ -106,17 +106,28 @@ def _sanitize_base_url(raw: str) -> tuple[str, str, int | None, str]:
         raise KataError(f"invalid base_url {raw!r}: expected http(s)://host[:port]")
     if parsed.username is not None or parsed.password is not None:
         raise KataError("base_url must not embed userinfo credentials; pass bearer_token instead")
+    if parsed.query or parsed.fragment:
+        raise KataError("base_url must not contain query parameters or fragments")
     base_path = parsed.path.rstrip("/")
     return parsed.scheme, parsed.hostname, parsed.port, base_path
 
 
 def _validate_bearer_token(token: str) -> str:
-    trimmed = token.strip()
-    if not trimmed:
+    if not token:
         raise KataError("bearer_token must not be empty")
-    if any(ch.isspace() for ch in trimmed):
-        raise KataError("bearer_token must not contain whitespace")
-    return trimmed
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise KataError("bearer_token must not contain whitespace or control characters")
+    return token
+
+
+def _encode_path_segment(value: str, field_name: str) -> str:
+    if (
+        not value
+        or value in (".", "..")
+        or any(ch in "/?#\\" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        raise KataError(f"invalid {field_name} path segment {value!r}")
+    return quote(value, safe="")
 
 
 def _parse_error(status: int, reason: str, raw_bytes: bytes) -> KataApiError:
@@ -323,7 +334,9 @@ class KataClient:
     def get_execution(self, execution_id: str) -> ExecutionRecord:
         """`GET /api/v1/executions/{id}`."""
         return ExecutionRecord.from_dict(
-            self._request_json("GET", f"/executions/{quote(execution_id, safe='')}")
+            self._request_json(
+                "GET", f"/executions/{_encode_path_segment(execution_id, 'execution_id')}"
+            )
         )
 
     def list_executions(
@@ -349,7 +362,9 @@ class KataClient:
     def execution_graph(self, execution_id: str) -> ExecutionGraph:
         """`GET /api/v1/executions/{id}/graph`."""
         return ExecutionGraph.from_dict(
-            self._request_json("GET", f"/executions/{quote(execution_id, safe='')}/graph")
+            self._request_json(
+                "GET", f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/graph"
+            )
         )
 
     def execution_timeline(
@@ -371,7 +386,7 @@ class KataClient:
         return ExecutionTimelineResponse.from_dict(
             self._request_json(
                 "GET",
-                f"/executions/{quote(execution_id, safe='')}/timeline",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/timeline",
                 query=query or None,
             )
         )
@@ -392,7 +407,7 @@ class KataClient:
         return ExecutionDiffResponse.from_dict(
             self._request_json(
                 "GET",
-                f"/executions/{quote(execution_id, safe='')}/diff",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/diff",
                 query=query or None,
             )
         )
@@ -407,7 +422,7 @@ class KataClient:
         return ApproveExecutionResponse.from_dict(
             self._request_json(
                 "POST",
-                f"/executions/{quote(execution_id, safe='')}/approve",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/approve",
                 body={"assignment_id": assignment_id},
             )
         )
@@ -422,7 +437,7 @@ class KataClient:
         return RejectExecutionResponse.from_dict(
             self._request_json(
                 "POST",
-                f"/executions/{quote(execution_id, safe='')}/reject",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/reject",
                 body={"assignment_id": assignment_id, "reason": reason},
             )
         )
@@ -430,7 +445,9 @@ class KataClient:
     def promote(self, execution_id: str) -> PromoteExecutionResponse:
         """`POST /api/v1/executions/{id}/promote`."""
         return PromoteExecutionResponse.from_dict(
-            self._request_json("POST", f"/executions/{quote(execution_id, safe='')}/promote")
+            self._request_json(
+                "POST", f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/promote"
+            )
         )
 
     def park(self, execution_id: str, *, ref_name: str | None = None) -> ParkedExecution:
@@ -439,7 +456,7 @@ class KataClient:
         return ParkedExecution.from_dict(
             self._request_json(
                 "POST",
-                f"/executions/{quote(execution_id, safe='')}/park",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/park",
                 body=body,
             )
         )
@@ -450,7 +467,7 @@ class KataClient:
         return CancelExecutionResponse.from_dict(
             self._request_json(
                 "POST",
-                f"/executions/{quote(execution_id, safe='')}/cancel",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/cancel",
                 body=body,
             )
         )
@@ -461,7 +478,7 @@ class KataClient:
         return PauseExecutionResponse.from_dict(
             self._request_json(
                 "POST",
-                f"/executions/{quote(execution_id, safe='')}/pause",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/pause",
                 body=body,
             )
         )
@@ -469,7 +486,9 @@ class KataClient:
     def resume(self, execution_id: str) -> ResumeExecutionResponse:
         """`POST /api/v1/executions/{id}/resume`."""
         return ResumeExecutionResponse.from_dict(
-            self._request_json("POST", f"/executions/{quote(execution_id, safe='')}/resume")
+            self._request_json(
+                "POST", f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/resume"
+            )
         )
 
     def list_workers(self) -> list[WorkerSnapshot]:

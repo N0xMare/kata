@@ -209,8 +209,7 @@ def _ts_type_non_null(schema: Any, indent: str = "") -> str:
 
     enum_vals = _extract_string_enum(schema)
     if enum_vals is not None:
-        vals = ", ".join(json.dumps(v) for v in enum_vals)
-        return f"Literal[{vals}]"
+        return " | ".join(json.dumps(v) for v in enum_vals)
 
     if "enum" in schema and isinstance(schema["enum"], list):
         return " | ".join(json.dumps(v) for v in schema["enum"])
@@ -338,7 +337,10 @@ def generate_typescript(doc: dict[str, Any]) -> str:
         out.append(f"export type {name} = {ts_ty};")
         out.append("")
 
-    return "\n".join(out)
+    rendered = "\n".join(out)
+    if "Literal[" in rendered:
+        raise ValueError("generated TypeScript must not contain Python Literal[...] syntax")
+    return rendered
 
 
 # ---------------------------------------------------------------------------

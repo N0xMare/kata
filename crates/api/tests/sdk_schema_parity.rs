@@ -215,7 +215,8 @@ fn sdk_schema_parity_generator_check_and_drift_refusal() {
     let root = workspace_root();
     let script = root.join("scripts/generate-sdks.py");
 
-    // 1. Committed tree must report zero drift.
+    // 1. Committed tree must report zero drift and emit valid TypeScript literals
+    //    (regression guard against Python `Literal[...]` leaking into TS types).
     let ok_out = Command::new("python3")
         .arg("-B")
         .arg(&script)
@@ -229,6 +230,23 @@ fn sdk_schema_parity_generator_check_and_drift_refusal() {
         String::from_utf8_lossy(&ok_out.stdout),
         String::from_utf8_lossy(&ok_out.stderr)
     );
+    let committed_ts = std::fs::read_to_string(root.join("sdk/typescript/src/types.ts"))
+        .expect("read generated TypeScript types");
+    assert!(
+        !committed_ts.contains("Literal["),
+        "generated TypeScript types must never contain Python Literal[...] syntax"
+    );
+    for expected_ts_tag in [
+        r#"event: "ledger";"#,
+        r#"kind: "pending";"#,
+        r#"state: "healthy";"#,
+        r#"posture: "offline";"#,
+    ] {
+        assert!(
+            committed_ts.contains(expected_ts_tag),
+            "generated TypeScript types missing expected string literal tag {expected_ts_tag}"
+        );
+    }
 
     // 2. Tampering either generated file by 1 byte must be refused non-zero.
     let tmp = tempfile::tempdir().expect("tempdir");

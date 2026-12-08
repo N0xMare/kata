@@ -4,6 +4,7 @@ matching `kata_types::bundle::SourceBundle::new` byte-for-byte.
 
 from __future__ import annotations
 
+import re
 import struct
 from collections.abc import Mapping
 
@@ -175,6 +176,27 @@ def workflow_source_hash(source: str) -> str:
     return blake3(preimage).hex()
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_bundle_path(raw: str) -> None:
+    if not raw or raw.startswith("/") or raw.endswith("/") or "\\" in raw or "\0" in raw:
+        raise ValueError(
+            f"bundle_invalid_path: {raw!r} must be a non-empty normalized relative POSIX path"
+        )
+    for segment in raw.split("/"):
+        if segment in ("", ".", ".."):
+            raise ValueError(
+                f"bundle_invalid_path: {raw!r} contains disallowed path segment {segment!r}"
+            )
+
+
+def _decode_hex32(digest_hex: str) -> bytes:
+    if not _HEX64_RE.match(digest_hex):
+        raise ValueError(f"expected 64-character lowercase hex digest, got {digest_hex!r}")
+    return bytes.fromhex(digest_hex)
+
+
 def _len_prefixed(text: str) -> bytes:
     raw = text.encode("utf-8")
     return struct.pack("<Q", len(raw)) + raw
@@ -191,11 +213,20 @@ def build_source_bundle(
     """Construct a canonical self-verifying `SourceBundle` matching
     `kata_types::bundle::SourceBundle::new` byte-for-byte.
     """
+    _validate_bundle_path(entry)
     merged_files = dict(files or {})
     merged_files[entry] = starlark_source
 
     sorted_files = {k: merged_files[k] for k in sorted(merged_files.keys())}
+    for path in sorted_files:
+        _validate_bundle_path(path)
     sorted_subs = {k: (subworkflows or {})[k] for k in sorted((subworkflows or {}).keys())}
+    for pack, target_path in sorted_subs.items():
+        _validate_bundle_path(target_path)
+        if target_path not in sorted_files:
+            raise ValueError(
+                f"bundle_subworkflow_target_missing: subworkflow {pack!r} targets missing file {target_path!r}"
+            )
     file_hashes = {k: workflow_source_hash(v) for k, v in sorted_files.items()}
 
     parts: list[bytes] = [
@@ -219,9 +250,7 @@ def build_source_bundle(
         parts.append(bytes.fromhex(digest_hex))
 
     if expected_program_hash is not None:
-        raw_expected = bytes.fromhex(expected_program_hash)
-        if len(raw_expected) != 32:
-            raise ValueError("expected_program_hash must be 64 lowercase hex characters")
+        raw_expected = _decode_hex32(expected_program_hash)
         parts.append(b"\x01")
         parts.append(raw_expected)
     else:

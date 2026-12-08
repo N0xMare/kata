@@ -131,23 +131,42 @@ function sanitizeBaseUrl(raw: string): string {
   } catch (err) {
     throw new KataError(`invalid baseUrl ${JSON.stringify(raw)}: ${String(err)}`);
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new KataError(
+      `invalid baseUrl protocol ${JSON.stringify(parsed.protocol)}: expected http: or https:`,
+    );
+  }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new KataError(
       "baseUrl must not embed userinfo credentials; pass bearerToken instead",
     );
   }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new KataError("baseUrl must not contain query parameters or fragments");
+  }
   return raw.replace(/\/+$/, "");
 }
 
 function validateBearerToken(token: string): string {
-  const trimmed = token.trim();
-  if (trimmed.length === 0) {
+  if (token.length === 0) {
     throw new KataError("bearerToken must not be empty");
   }
-  if (/\s/.test(trimmed)) {
-    throw new KataError("bearerToken must not contain whitespace");
+  if (/[\s\x00-\x1f\x7f]/.test(token)) {
+    throw new KataError("bearerToken must not contain whitespace or control characters");
   }
-  return trimmed;
+  return token;
+}
+
+function encodePathSegment(value: string, fieldName: string): string {
+  if (
+    value.length === 0 ||
+    value === "." ||
+    value === ".." ||
+    /[/?#\\\x00-\x1f\x7f]/.test(value)
+  ) {
+    throw new KataError(`invalid ${fieldName} path segment ${JSON.stringify(value)}`);
+  }
+  return encodeURIComponent(value);
 }
 
 function statusToErrorCode(status: number): string {
@@ -252,8 +271,8 @@ export class KataClient {
   }
 
   private url(path: string, query?: URLSearchParams): string {
-    const qs = query && query.size > 0 ? `?${query.toString()}` : "";
-    return `${this.baseUrl}/api/v1${path}${qs}`;
+    const qs = query ? query.toString() : "";
+    return `${this.baseUrl}/api/v1${path}${qs.length > 0 ? `?${qs}` : ""}`;
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -372,7 +391,7 @@ export class KataClient {
   async getExecution(executionId: string): Promise<ExecutionRecord> {
     return this.requestJson<ExecutionRecord>(
       "GET",
-      `/executions/${encodeURIComponent(executionId)}`,
+      `/executions/${encodePathSegment(executionId, "executionId")}`,
     );
   }
 
@@ -398,7 +417,7 @@ export class KataClient {
   async executionGraph(executionId: string): Promise<ExecutionGraph> {
     return this.requestJson<ExecutionGraph>(
       "GET",
-      `/executions/${encodeURIComponent(executionId)}/graph`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/graph`,
     );
   }
 
@@ -419,7 +438,7 @@ export class KataClient {
     }
     return this.requestJson<ExecutionTimelineResponse>(
       "GET",
-      `/executions/${encodeURIComponent(executionId)}/timeline`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/timeline`,
       { query },
     );
   }
@@ -438,7 +457,7 @@ export class KataClient {
     }
     return this.requestJson<ExecutionDiffResponse>(
       "GET",
-      `/executions/${encodeURIComponent(executionId)}/diff`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/diff`,
       { query },
     );
   }
@@ -452,7 +471,7 @@ export class KataClient {
   async approve(executionId: string, assignmentId: string): Promise<ApproveExecutionResponse> {
     return this.requestJson<ApproveExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/approve`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/approve`,
       { body: { assignment_id: assignmentId } },
     );
   }
@@ -465,7 +484,7 @@ export class KataClient {
   ): Promise<RejectExecutionResponse> {
     return this.requestJson<RejectExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/reject`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/reject`,
       { body: { assignment_id: assignmentId, reason } },
     );
   }
@@ -474,7 +493,7 @@ export class KataClient {
   async promote(executionId: string): Promise<PromoteExecutionResponse> {
     return this.requestJson<PromoteExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/promote`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/promote`,
     );
   }
 
@@ -482,7 +501,7 @@ export class KataClient {
   async park(executionId: string, refName?: string): Promise<ParkedExecution> {
     return this.requestJson<ParkedExecution>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/park`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/park`,
       refName !== undefined ? { body: { ref_name: refName } } : {},
     );
   }
@@ -491,7 +510,7 @@ export class KataClient {
   async cancel(executionId: string, reason?: string): Promise<CancelExecutionResponse> {
     return this.requestJson<CancelExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/cancel`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/cancel`,
       reason !== undefined ? { body: { reason } } : {},
     );
   }
@@ -500,7 +519,7 @@ export class KataClient {
   async pause(executionId: string, reason?: string): Promise<PauseExecutionResponse> {
     return this.requestJson<PauseExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/pause`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/pause`,
       reason !== undefined ? { body: { reason } } : {},
     );
   }
@@ -509,7 +528,7 @@ export class KataClient {
   async resume(executionId: string): Promise<ResumeExecutionResponse> {
     return this.requestJson<ResumeExecutionResponse>(
       "POST",
-      `/executions/${encodeURIComponent(executionId)}/resume`,
+      `/executions/${encodePathSegment(executionId, "executionId")}/resume`,
     );
   }
 
@@ -591,45 +610,57 @@ export class KataClient {
       return frame;
     };
 
+    const processLine = (rawLine: string): SseEventFrame | null => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line === "") {
+        return flushFrame();
+      }
+      if (line.startsWith(":")) {
+        return null;
+      }
+      const colonIdx = line.indexOf(":");
+      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+      let fieldVal = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+      if (fieldVal.startsWith(" ")) {
+        fieldVal = fieldVal.slice(1);
+      }
+      if (field === "event") {
+        eventName = fieldVal;
+      } else if (field === "data") {
+        dataLines.push(fieldVal);
+      } else if (field === "id") {
+        eventId = fieldVal;
+      }
+      return null;
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) {
+          buffer += decoder.decode();
           break;
         }
         buffer += decoder.decode(value, { stream: true });
         let newlineIdx = buffer.indexOf("\n");
         while (newlineIdx !== -1) {
-          let line = buffer.slice(0, newlineIdx);
+          const line = buffer.slice(0, newlineIdx);
           buffer = buffer.slice(newlineIdx + 1);
-          if (line.endsWith("\r")) {
-            line = line.slice(0, -1);
-          }
-
-          if (line === "") {
-            const frame = flushFrame();
-            if (frame !== null) {
-              yield frame;
-            }
-          } else if (line.startsWith(":")) {
-            // Keep-alive comment frame.
-          } else {
-            const colonIdx = line.indexOf(":");
-            const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-            let fieldVal = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
-            if (fieldVal.startsWith(" ")) {
-              fieldVal = fieldVal.slice(1);
-            }
-            if (field === "event") {
-              eventName = fieldVal;
-            } else if (field === "data") {
-              dataLines.push(fieldVal);
-            } else if (field === "id") {
-              eventId = fieldVal;
-            }
+          const frame = processLine(line);
+          if (frame !== null) {
+            yield frame;
           }
           newlineIdx = buffer.indexOf("\n");
         }
+      }
+      if (buffer.length > 0) {
+        for (const rem of buffer.split("\n")) {
+          const frame = processLine(rem);
+          if (frame !== null) {
+            yield frame;
+          }
+        }
+        buffer = "";
       }
       const tail = flushFrame();
       if (tail !== null) {

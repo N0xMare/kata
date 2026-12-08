@@ -33,47 +33,47 @@ export interface ApproveExecutionResponse {
 /** Tagged assignment lifecycle status carried inside SSE `LedgerEvent` frames. */
 export type AssignmentStatus =
   | {
-    kind: Literal["pending"];
+    kind: "pending";
   }
   | {
-    kind: Literal["awaiting_approval"];
+    kind: "awaiting_approval";
     reason: string;
     worker_id?: string | null;
   }
   | {
     child_execution_id: string;
-    kind: Literal["awaiting_child_completion"];
+    kind: "awaiting_child_completion";
     reason: string;
   }
   | {
-    kind: Literal["dispatched"];
+    kind: "dispatched";
     worker_id: string;
   }
   | {
-    kind: Literal["running"];
+    kind: "running";
     worker_id: string;
   }
   | {
-    kind: Literal["completed"];
+    kind: "completed";
     worker_id?: string | null;
   }
   | {
-    kind: Literal["failed"];
+    kind: "failed";
     reason: string;
     worker_id?: string | null;
   }
   | {
-    kind: Literal["cancelled"];
+    kind: "cancelled";
     reason: string;
     worker_id?: string | null;
   }
   | {
-    kind: Literal["orphaned"];
+    kind: "orphaned";
     prev_worker?: string | null;
     reason: string;
   }
   | {
-    kind: Literal["stalled"];
+    kind: "stalled";
     last_heartbeat_at_ms: number;
     stalled_for_secs: number;
     worker_id: string;
@@ -95,11 +95,11 @@ export interface CancelExecutionResponse {
 /** Capsule network posture (`offline` or `egress` with exact allowlist). */
 export type CapsuleNetworkPosture =
   | {
-    posture: Literal["offline"];
+    posture: "offline";
   }
   | {
     allowlist: string[];
-    posture: Literal["egress"];
+    posture: "egress";
   };
 
 /** One structured diagnostic emitted by `Operation::Check` (Starlark parse/eval failure or static verifier finding). */
@@ -636,24 +636,24 @@ export interface SourceBundle {
 export type SseEventFrame =
   | {
     data: LedgerEvent;
-    event: Literal["ledger"];
+    event: "ledger";
     id?: number | null;
   }
   | {
     data: ProgressEvent;
-    event: Literal["progress"];
+    event: "progress";
   }
   | {
     data: boolean;
-    event: Literal["progress_lagged"];
+    event: "progress_lagged";
   }
   | {
     data: ExecutionEscrowSummary;
-    event: Literal["escrow"];
+    event: "escrow";
   }
   | {
     data: string;
-    event: Literal["error"];
+    event: "error";
   };
 
 /** One stage's capsule network, as the `check` and `observe` operations state it. */
@@ -690,17 +690,17 @@ export interface StageLogTail {
 /** Operational health of a single subsystem in `GET /api/v1/health`. */
 export type SubsystemHealth =
   | {
-    state: Literal["healthy"];
+    state: "healthy";
   }
   | {
     reason: string;
     since: number;
-    state: Literal["degraded"];
+    state: "degraded";
   }
   | {
     reason: string;
     since: number;
-    state: Literal["unavailable"];
+    state: "unavailable";
   };
 
 /** Subsystem identifier in `GET /api/v1/health`. */
