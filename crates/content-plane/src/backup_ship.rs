@@ -987,7 +987,7 @@ impl R2BackupShipper {
         })?;
         let resp = self
             .client
-            .delete(&signed.url)
+            .request(reqwest::Method::DELETE, &signed.url)
             .send()
             .await
             .map_err(|err| {
@@ -1589,25 +1589,21 @@ mod tests {
 
     fn seed_test_data_dir(data_dir: &Path, marker: &str) {
         fs::create_dir_all(data_dir).unwrap();
-        let op = kata_core::OperationalDb::open(data_dir.join("operational.db")).unwrap();
-        let exec_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap();
-        op.submit_execution(
-            exec_id,
-            &kata_core::ProgramRecord {
-                program_hash: kata_types::primitives::ContentHash::new([0x33; 32]),
-                schema_version: 4,
-                program_json: format!("{{\"marker\":\"{marker}\"}}").into_bytes(),
-            },
-            &kata_core::InvocationRecord {
-                schema_version: 1,
-                kind: kata_core::InvocationKind::Workflow,
-                admission_digest: kata_types::identity_algebra::AdmissionDigest(
-                    kata_types::primitives::ContentHash::new([0x33; 32]),
-                ),
-                invocation_json: b"{}".to_vec(),
-            },
+        let db_path = data_dir.join("operational.db");
+        let _op = kata_core::OperationalDb::open(&db_path).unwrap();
+        drop(_op);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO programs (execution_id, program_hash, schema_version, program_json, created_at_ms) \
+             VALUES (?1, ?2, 4, ?3, 1700000000000)",
+            rusqlite::params![
+                [0x11_u8; 16].as_slice(),
+                [0x33_u8; 32].as_slice(),
+                format!("{{\"marker\":\"{marker}\"}}").into_bytes(),
+            ],
         )
         .unwrap();
+        drop(conn);
         let cas =
             kata_core::store::cas::CasStore::open(data_dir.join("cas.db"), data_dir.join("cas"))
                 .unwrap();

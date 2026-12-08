@@ -972,8 +972,13 @@ mod tests {
 
     #[test]
     fn chroot_staging_hardlinks_falls_back_on_exdev_probes_api_sock_and_cleans_up() {
-        let tmp = tempfile::tempdir().unwrap();
-        let chroot_base = tmp.path().join("jailer-base");
+        // Use a short base under /tmp so `TMPDIR` (e.g. `/run/user/1000/kata-test-1000/...`)
+        // cannot push `<chroot_root>/run/firecracker.sock` past Linux's 104-byte SUN_LEN.
+        let tmp = tempfile::Builder::new()
+            .prefix("kj")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let chroot_base = tmp.path().join("jb");
         let kernel = tmp.path().join("vmlinux");
         let rootfs = tmp.path().join("runtime.erofs");
         let env_img = tmp.path().join("env.erofs");
