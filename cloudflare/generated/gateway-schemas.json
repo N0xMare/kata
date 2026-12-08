@@ -602,9 +602,23 @@
           "type": "string"
         },
         {
-          "description": "Rotating OAuth subscription credential managed by the gateway's single refresher.",
+          "description": "Rotating ChatGPT subscription OAuth credential managed by the gateway's single refresher.",
           "enum": [
-            "chat_gpt_o_auth"
+            "chat_gpt_oauth"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rotating Claude subscription OAuth credential managed by the gateway's single refresher.",
+          "enum": [
+            "claude_oauth"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rotating Google Antigravity / AI Plan OAuth credential managed by the gateway's single refresher.",
+          "enum": [
+            "google_oauth"
           ],
           "type": "string"
         }
@@ -784,7 +798,7 @@
           "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
           "oneOf": [
             {
-              "description": "OpenAI Responses API (`/v1/responses`).",
+              "description": "OpenAI Responses API (`/v1/responses`, HTTP/SSE and WebSocket).",
               "enum": [
                 "open_ai_responses"
               ],
@@ -801,6 +815,13 @@
               "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
               "enum": [
                 "open_ai_chat_completions"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Google Gemini / Antigravity generateContent API (`/v1/antigravity`).",
+              "enum": [
+                "google_antigravity"
               ],
               "type": "string"
             }
@@ -1216,7 +1237,7 @@
       "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
       "oneOf": [
         {
-          "description": "OpenAI Responses API (`/v1/responses`).",
+          "description": "OpenAI Responses API (`/v1/responses`, HTTP/SSE and WebSocket).",
           "enum": [
             "open_ai_responses"
           ],
@@ -1233,6 +1254,13 @@
           "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
           "enum": [
             "open_ai_chat_completions"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Google Gemini / Antigravity generateContent API (`/v1/antigravity`).",
+          "enum": [
+            "google_antigravity"
           ],
           "type": "string"
         }
@@ -1305,6 +1333,131 @@
         "node_public_key_hex"
       ],
       "title": "NodeRevocationSyncResponse",
+      "type": "object"
+    },
+    "OAuthCredentialStatus": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Safe metadata-only OAuth credential status returned by `GET /control/v1/oauth/credentials` (never exposes token material).",
+      "properties": {
+        "account_id": {
+          "description": "Optional account ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_unix_ms": {
+          "description": "Optional Unix epoch ms when the current access token expires.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "has_refresh_token": {
+          "description": "Whether a non-empty refresh token is stored.",
+          "type": "boolean"
+        },
+        "organization_id": {
+          "description": "Optional organization ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "OAuth provider mode (`\"claude_oauth\"`, `\"chat_gpt_oauth\"`, or `\"google_oauth\"`).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Monotonic revision counter bumped on every upsert or token rotation.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "updated_at_unix_ms": {
+          "description": "Unix epoch ms when this credential row was last updated.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "has_refresh_token",
+        "provider",
+        "revision",
+        "updated_at_unix_ms"
+      ],
+      "title": "OAuthCredentialStatus",
+      "type": "object"
+    },
+    "OAuthCredentialUpsertRequest": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Control-plane OAuth credential upsert request (`POST /control/v1/oauth/credentials`). Never logged or returned in status responses.",
+      "properties": {
+        "access_token": {
+          "description": "Current OAuth access token.",
+          "type": "string"
+        },
+        "account_id": {
+          "description": "Optional provider account UUID / ChatGPT account ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at_unix_ms": {
+          "description": "Optional Unix epoch ms when `access_token` expires.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fedramp": {
+          "default": false,
+          "description": "Whether the ChatGPT account uses FedRAMP routing.",
+          "type": "boolean"
+        },
+        "organization_id": {
+          "description": "Optional provider organization UUID (Claude).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "Optional Google Cloud / Antigravity project ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "OAuth provider mode (`\"claude_oauth\"`, `\"chat_gpt_oauth\"`, or `\"google_oauth\"`).",
+          "type": "string"
+        },
+        "refresh_token": {
+          "description": "Rotating OAuth refresh token.",
+          "type": "string"
+        },
+        "scopes": {
+          "default": [],
+          "description": "Granted OAuth scopes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "access_token",
+        "provider",
+        "refresh_token"
+      ],
+      "title": "OAuthCredentialUpsertRequest",
       "type": "object"
     },
     "OAuthRefreshLockRequest": {
@@ -1638,7 +1791,7 @@
           "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
           "oneOf": [
             {
-              "description": "OpenAI Responses API (`/v1/responses`).",
+              "description": "OpenAI Responses API (`/v1/responses`, HTTP/SSE and WebSocket).",
               "enum": [
                 "open_ai_responses"
               ],
@@ -1655,6 +1808,13 @@
               "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
               "enum": [
                 "open_ai_chat_completions"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Google Gemini / Antigravity generateContent API (`/v1/antigravity`).",
+              "enum": [
+                "google_antigravity"
               ],
               "type": "string"
             }
@@ -1764,9 +1924,23 @@
               "type": "string"
             },
             {
-              "description": "Rotating OAuth subscription credential managed by the gateway's single refresher.",
+              "description": "Rotating ChatGPT subscription OAuth credential managed by the gateway's single refresher.",
               "enum": [
-                "chat_gpt_o_auth"
+                "chat_gpt_oauth"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating Claude subscription OAuth credential managed by the gateway's single refresher.",
+              "enum": [
+                "claude_oauth"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating Google Antigravity / AI Plan OAuth credential managed by the gateway's single refresher.",
+              "enum": [
+                "google_oauth"
               ],
               "type": "string"
             }
@@ -1812,7 +1986,7 @@
           "description": "Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).",
           "oneOf": [
             {
-              "description": "OpenAI Responses API (`/v1/responses`).",
+              "description": "OpenAI Responses API (`/v1/responses`, HTTP/SSE and WebSocket).",
               "enum": [
                 "open_ai_responses"
               ],
@@ -1829,6 +2003,13 @@
               "description": "OpenAI-compatible Chat Completions (`/v1/chat/completions`).",
               "enum": [
                 "open_ai_chat_completions"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Google Gemini / Antigravity generateContent API (`/v1/antigravity`).",
+              "enum": [
+                "google_antigravity"
               ],
               "type": "string"
             }
@@ -2066,6 +2247,96 @@
         "reason"
       ],
       "title": "SliceRevokeRequest",
+      "type": "object"
+    },
+    "WsAuthEnvelope": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "LoginMode": {
+          "description": "Upstream credential mode permitted by a slice.",
+          "oneOf": [
+            {
+              "description": "Provider API key held by the gateway.",
+              "enum": [
+                "api_key"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating ChatGPT subscription OAuth credential managed by the gateway's single refresher.",
+              "enum": [
+                "chat_gpt_oauth"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating Claude subscription OAuth credential managed by the gateway's single refresher.",
+              "enum": [
+                "claude_oauth"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Rotating Google Antigravity / AI Plan OAuth credential managed by the gateway's single refresher.",
+              "enum": [
+                "google_oauth"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "description": "Signed WebSocket upgrade envelope encoded inside `Authorization: Bearer kata-ws-v1.<base64url(json)>` when a WebSocket client cannot attach custom `x-kata-node-*` headers directly (zero provider secrets).",
+      "properties": {
+        "attempt_id": {
+          "description": "Attempt ID bound to `slice_id`.",
+          "type": "string"
+        },
+        "login_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LoginMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional login mode asserted by the node."
+        },
+        "node_incarnation": {
+          "description": "Active node incarnation bound to `slice_id`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "node_public_key_hex": {
+          "description": "Admitted node's Ed25519 verifying key (64 lowercase hex chars).",
+          "type": "string"
+        },
+        "signature_hex": {
+          "description": "Ed25519 signature hex over `node_request_signing_bytes(\"GET\", \"/v1/responses\", ..., EMPTY_BODY_SHA256_HEX)`.",
+          "type": "string"
+        },
+        "slice_id": {
+          "description": "Control-granted spend slice ID.",
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "description": "Unix epoch ms timestamp covered by the signature.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "node_incarnation",
+        "node_public_key_hex",
+        "signature_hex",
+        "slice_id",
+        "timestamp_ms"
+      ],
+      "title": "WsAuthEnvelope",
       "type": "object"
     }
   }

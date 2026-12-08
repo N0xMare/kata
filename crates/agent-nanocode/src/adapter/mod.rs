@@ -124,6 +124,10 @@ pub struct GatewayAuthConfig {
     /// Optional Cloudflare Access Service Token headers when the gateway runs
     /// behind a Cloudflare Access Service Auth policy (redacted in `Debug`).
     pub cf_access: Option<kata_gateway_contract::CfAccessAuth>,
+    /// When `true` (or when `base_url` uses `ws://`/`wss://`) and `cf_access`
+    /// is absent, OpenAI Responses turns connect via authenticated WebSocket
+    /// upgrade (`GET /v1/responses`) instead of HTTPS POST.
+    pub use_websocket: bool,
 }
 
 impl std::fmt::Debug for GatewayAuthConfig {
@@ -137,11 +141,62 @@ impl std::fmt::Debug for GatewayAuthConfig {
             .field("node_signing_key", &"<redacted>")
             .field("has_refill_requester", &self.refill_requester.is_some())
             .field("has_cf_access", &self.cf_access.is_some())
+            .field("use_websocket", &self.use_websocket)
             .finish()
     }
 }
 
 impl GatewayAuthConfig {
+    /// Toggle authenticated WebSocket Responses mode for OpenAI Responses turns.
+    #[must_use]
+    pub const fn with_websocket(mut self, enabled: bool) -> Self {
+        self.use_websocket = enabled;
+        self
+    }
+
+    /// Whether OpenAI Responses turns on this gateway config should use
+    /// authenticated WebSocket upgrade (`GET /v1/responses`).
+    #[must_use]
+    pub fn wants_websocket(&self) -> bool {
+        self.cf_access.is_none()
+            && (self.use_websocket
+                || self.base_url.starts_with("ws://")
+                || self.base_url.starts_with("wss://"))
+    }
+
+    /// Compute the signed `kata-ws-v1.<base64url(WsAuthEnvelope)>` bearer token
+    /// authenticating a `GET /v1/responses` WebSocket upgrade with zero provider
+    /// credentials.
+    #[must_use]
+    pub fn sign_ws_upgrade_bearer(&self, now_unix_ms: u64) -> String {
+        use base64::Engine as _;
+        let preimage = kata_gateway_contract::node_request_signing_bytes(
+            "GET",
+            kata_gateway_contract::ModelProtocol::OpenAiResponses.canonical_path(),
+            &self.slice_id,
+            &self.attempt_id,
+            self.node_incarnation,
+            now_unix_ms,
+            kata_gateway_contract::EMPTY_BODY_SHA256_HEX,
+        );
+        let sig = self.node_signing_key.sign(&preimage);
+        let envelope = kata_gateway_contract::WsAuthEnvelope {
+            node_public_key_hex: hex::encode(self.node_signing_key.verifying_key().to_bytes()),
+            signature_hex: hex::encode(sig.to_bytes()),
+            timestamp_ms: now_unix_ms,
+            slice_id: self.slice_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            node_incarnation: self.node_incarnation,
+            login_mode: Some(self.login_mode),
+        };
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&envelope).unwrap_or_default());
+        format!(
+            "{}{encoded}",
+            kata_gateway_contract::GATEWAY_WS_BEARER_PREFIX
+        )
+    }
+
     /// Compute the signed Ed25519 gateway headers for a `POST` to `canonical_path`
     /// carrying `body` at `now_unix_ms`.
     #[must_use]
@@ -415,6 +470,7 @@ mod tests {
                     cf_access: Some(
                         kata_gateway_contract::CfAccessAuth::new("cid-1", key).unwrap(),
                     ),
+                    use_websocket: false,
                 }),
                 "HarnessAuth::Gateway(<redacted>)",
             ),
@@ -438,6 +494,7 @@ mod tests {
             node_signing_key: sk.clone(),
             refill_requester: None,
             cf_access: None,
+            use_websocket: false,
         };
         let body = br#"{"model":"claude-sonnet-4"}"#;
         let headers = cfg.sign_request_headers("/v1/messages", body, 1_700_000_000_000);

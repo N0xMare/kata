@@ -17,8 +17,13 @@ export const HEADER_SLICE_ID = "x-kata-slice-id" as const;
 export const HEADER_ATTEMPT_ID = "x-kata-attempt-id" as const;
 export const HEADER_NODE_INCARNATION = "x-kata-node-incarnation" as const;
 export const HEADER_LOGIN_MODE = "x-kata-login-mode" as const;
+export const HEADER_MODEL = "x-kata-model" as const;
+export const HEADER_UPSTREAM_ACTION = "x-kata-upstream-action" as const;
 export const HEADER_SHOULD_RETRY = "x-should-retry" as const;
 export const HEADER_SLICE_LOW_WATER = "x-kata-slice-low-water" as const;
+export const GATEWAY_WS_BEARER_PREFIX = "kata-ws-v1." as const;
+export const EMPTY_BODY_SHA256_HEX =
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" as const;
 
 export const ALLOWED_CLIENT_FORWARD_HEADERS: readonly string[] = [
   "content-type",
@@ -26,14 +31,25 @@ export const ALLOWED_CLIENT_FORWARD_HEADERS: readonly string[] = [
   "anthropic-version",
   "anthropic-beta",
   "openai-beta",
+  "x-openai-internal-codex-responses-lite",
+  "session-id",
+  "thread-id",
+  "x-client-request-id",
+  "x-codex-turn-state",
+  "x-responsesapi-include-timing-metrics",
 ];
 
 export type ModelProtocol =
   | "open_ai_responses"
   | "anthropic_messages"
-  | "open_ai_chat_completions";
+  | "open_ai_chat_completions"
+  | "google_antigravity";
 
-export type LoginMode = "api_key" | "chat_gpt_oauth";
+export type LoginMode =
+  | "api_key"
+  | "chat_gpt_oauth"
+  | "claude_oauth"
+  | "google_oauth";
 
 export type GatewayRefusalCode =
   | "attempt_fenced"
@@ -206,6 +222,38 @@ export interface OAuthRefreshLockResponse {
   expires_at_unix_ms: number;
 }
 
+export interface OAuthCredentialUpsertRequest {
+  provider: string;
+  access_token: string;
+  refresh_token: string;
+  expires_at_unix_ms?: number | null;
+  account_id?: string | null;
+  organization_id?: string | null;
+  scopes?: string[];
+  fedramp?: boolean;
+  project?: string | null;
+}
+
+export interface OAuthCredentialStatus {
+  provider: string;
+  revision: number;
+  expires_at_unix_ms?: number | null;
+  has_refresh_token: boolean;
+  account_id?: string | null;
+  organization_id?: string | null;
+  updated_at_unix_ms: number;
+}
+
+export interface WsAuthEnvelope {
+  node_public_key_hex: string;
+  signature_hex: string;
+  timestamp_ms: number;
+  slice_id: string;
+  attempt_id: string;
+  node_incarnation: number;
+  login_mode?: LoginMode | null;
+}
+
 export type SliceEffectVerdict =
   | "proven_not_performed"
   | "outcome_reported"
@@ -219,6 +267,8 @@ export function canonicalPathForProtocol(protocol: ModelProtocol): string {
       return "/v1/messages";
     case "open_ai_chat_completions":
       return "/v1/chat/completions";
+    case "google_antigravity":
+      return "/v1/antigravity";
   }
 }
 
@@ -230,6 +280,8 @@ export function protocolFromCanonicalPath(path: string): ModelProtocol | null {
       return "anthropic_messages";
     case "/v1/chat/completions":
       return "open_ai_chat_completions";
+    case "/v1/antigravity":
+      return "google_antigravity";
     default:
       return null;
   }

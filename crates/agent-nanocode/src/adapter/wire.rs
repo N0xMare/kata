@@ -502,6 +502,53 @@ pub(crate) struct ResponsesHttpLayer {
 /// before giving up (bounds degenerate tiny-chunk configurations).
 const MAX_SLICE_REFILL_ATTEMPTS: usize = 8;
 
+/// Decompress any request content-encoding used by nanocode backends (`gzip`
+/// from Anthropic Messages, `zstd` from ChatGPT Responses HTTPS, or `deflate`)
+/// into raw UTF-8 JSON bytes before computing the Model Gateway SHA-256 body
+/// digest and Ed25519 signature.
+async fn decode_gateway_request_body(request: &layer::Request) -> Result<(bool, Vec<u8>), String> {
+    use nanocode_sync::StreamExt as _;
+
+    let raw = request.body.as_bytes().ok_or_else(|| {
+        "kata_gateway_body_unreadable: streaming request body was not materialized".to_owned()
+    })?;
+    let Some(coding_hdr) = request.headers.get(nanocode_http::header::CONTENT_ENCODING) else {
+        return Ok((false, raw.as_ref().to_vec()));
+    };
+    let coding = coding_hdr.to_str().map_or("", str::trim);
+    if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+        return Ok((false, raw.as_ref().to_vec()));
+    }
+    if coding.eq_ignore_ascii_case("gzip") {
+        let decoded = nanocode_http::decode_body(nanocode_http::FlateCoding::Gzip, raw.as_ref())
+            .map_err(|err| format!("kata_gateway_body_unreadable: invalid gzip body: {err}"))?;
+        return Ok((true, decoded));
+    }
+    if coding.eq_ignore_ascii_case("deflate") {
+        let decoded = nanocode_http::decode_body(nanocode_http::FlateCoding::Deflate, raw.as_ref())
+            .map_err(|err| format!("kata_gateway_body_unreadable: invalid deflate body: {err}"))?;
+        return Ok((true, decoded));
+    }
+    if coding.eq_ignore_ascii_case("zstd") {
+        let bytes = raw.as_ref().to_vec();
+        let stream = nanocode_http::zstd_stream(nanocode_sync::stream::once(async move {
+            Ok::<Vec<u8>, std::io::Error>(bytes)
+        }));
+        let mut stream = Box::pin(stream);
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|err| format!("kata_gateway_body_unreadable: invalid zstd body: {err}"))?;
+            out.extend_from_slice(&chunk);
+        }
+        return Ok((true, out));
+    }
+    Err(format!(
+        "kata_gateway_body_unreadable: unsupported request content-encoding `{}`",
+        String::from_utf8_lossy(coding_hdr.as_bytes())
+    ))
+}
+
 /// Send a Model Gateway request with Ed25519 signing, automatic
 /// `SliceGrantExhausted` (HTTP 429) refill + re-sign without consuming `Wire`'s
 /// retry budget, and non-blocking proactive refill on `x-kata-slice-low-water: true`
@@ -524,18 +571,21 @@ async fn send_with_gateway_refill(
         request.body = collected.into();
     }
     request.headers.remove("x-api-key");
+    request.headers.remove("x-goog-api-key");
+    request.headers.remove("chatgpt-account-id");
     request.headers.remove(nanocode_http::header::AUTHORIZATION);
 
-    // Decompress gzip-encoded request bodies (e.g. nanocode's Anthropic client
-    // sends `Content-Encoding: gzip`) into plain UTF-8 JSON bytes and strip
+    // Decompress encoded request bodies (e.g. nanocode's Anthropic client sends
+    // `Content-Encoding: gzip` and its ChatGPT Responses HTTPS client sends
+    // `Content-Encoding: zstd`) into plain UTF-8 JSON bytes and strip
     // `Content-Encoding` / `Content-Length` BEFORE hashing, Ed25519-signing, and
     // forwarding to the Model Gateway so the gateway can parse `model` and
     // verify the signature against the exact JSON bytes on the wire.
-    let (was_gzip, raw_body) = match super::session::decoded_body(&request) {
-        Ok((was_gzip, decoded)) => (was_gzip, decoded.into_owned()),
+    let (was_encoded, raw_body) = match decode_gateway_request_body(&request).await {
+        Ok(decoded) => decoded,
         Err(reason) => return Err(layer::Error::new(reason).unsent(true)),
     };
-    if was_gzip {
+    if was_encoded {
         request
             .headers
             .remove(nanocode_http::header::CONTENT_ENCODING);
@@ -942,7 +992,8 @@ fn record_failed(wire: &Wire, error: &ResponsesServiceError, key: Key) {
         ) => (Some(*status), *should_retry == Some(false)),
         Some(ResponsesError::Api { event, .. }) => (
             super::session::websocket_error_event(event).and_then(|event| event.status),
-            false,
+            serde_json::from_str::<serde_json::Value>(event)
+                .is_ok_and(|val| sse_error_forbids_retry(&val)),
         ),
         _ => (None, false),
     };
@@ -1493,6 +1544,32 @@ pub(crate) struct AntigravityWireSender {
     pub(crate) inner: Arc<dyn nanocode_http::layer::Sender>,
     pub(crate) gate: Arc<TurnGate>,
     pub(crate) wire: Arc<Wire>,
+    pub(crate) gateway: Option<super::GatewayAuthConfig>,
+}
+
+fn parse_antigravity_gateway_target(url: &str, body: &[u8]) -> (Option<String>, String) {
+    let without_query = url.split('?').next().unwrap_or(url);
+    if let Some((_, rest)) = without_query.rsplit_once("/models/")
+        && let Some((model, action)) = rest.split_once(':')
+        && !model.is_empty()
+        && !action.is_empty()
+    {
+        return (Some(model.to_owned()), action.to_owned());
+    }
+    let body_model = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("model")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    if let Some((_, action)) = without_query.rsplit_once("/v1internal:")
+        && !action.is_empty()
+    {
+        return (body_model, action.to_owned());
+    }
+    (body_model, "streamGenerateContent".to_owned())
 }
 
 impl nanocode_http::layer::Sender for AntigravityWireSender {
@@ -1503,6 +1580,7 @@ impl nanocode_http::layer::Sender for AntigravityWireSender {
         let inner = Arc::clone(&self.inner);
         let gate = Arc::clone(&self.gate);
         let wire = Arc::clone(&self.wire);
+        let gateway = self.gateway.clone();
         Box::pin(async move {
             let admitted = gate
                 .mark_while_open(IssuanceFrame::ModelToken)
@@ -1537,7 +1615,45 @@ impl nanocode_http::layer::Sender for AntigravityWireSender {
                     .interrupted(true)
                     .unsent(true));
             }
-            match inner.send(request).await {
+            let send_result = if let Some(gw) = gateway.as_ref() {
+                let body_slice = request.body.as_bytes().map_or(&[][..], AsRef::as_ref);
+                let (model, action) = parse_antigravity_gateway_target(&request.url, body_slice);
+                request
+                    .headers
+                    .remove(nanocode_http::header::ACCEPT_ENCODING);
+                if let Some(model) = model
+                    && let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&model)
+                {
+                    request.headers.insert(
+                        nanocode_http::header::HeaderName::from_static(
+                            kata_gateway_contract::HEADER_MODEL,
+                        ),
+                        hval,
+                    );
+                }
+                if let Ok(hval) = nanocode_http::header::HeaderValue::from_str(&action) {
+                    request.headers.insert(
+                        nanocode_http::header::HeaderName::from_static(
+                            kata_gateway_contract::HEADER_UPSTREAM_ACTION,
+                        ),
+                        hval,
+                    );
+                }
+                let canonical_path =
+                    kata_gateway_contract::ModelProtocol::GoogleAntigravity.canonical_path();
+                request.url = format!("{}{canonical_path}", gw.base_url.trim_end_matches('/'));
+                send_with_gateway_refill(
+                    &wire,
+                    gw,
+                    canonical_path,
+                    request,
+                    layer::Next::new(&*inner),
+                )
+                .await
+            } else {
+                inner.send(request).await
+            };
+            match send_result {
                 Err(error) => {
                     let charge = if error.is_unsent() {
                         Charge::Nothing
@@ -1557,10 +1673,13 @@ impl nanocode_http::layer::Sender for AntigravityWireSender {
                 }
                 Ok(response) if (200..=299).contains(&response.status.as_u16()) => {
                     let (status, headers, body, events) = response.into_parts();
+                    let no_retry_on_cut = layer::retry::should_retry(&headers) == Some(false);
                     let body = AntigravityStream {
                         body,
                         sse: AntigravitySse::default(),
                         wire,
+                        key,
+                        no_retry_on_cut,
                         ended: false,
                     };
                     Ok(with_events(
@@ -1690,6 +1809,8 @@ struct AntigravityStream {
     body: layer::Body,
     sse: AntigravitySse,
     wire: Arc<Wire>,
+    key: Key,
+    no_retry_on_cut: bool,
     ended: bool,
 }
 
@@ -1710,8 +1831,13 @@ impl AntigravityStream {
         let class = cut
             .is_none_or(|err| !err.is_interrupted())
             .then(|| (ProviderFailureClass::Transient, account.clone()));
-        self.wire
-            .failed(Failure::Classified(class, account), Charge::Unknown, None);
+        let do_not_retry =
+            (self.no_retry_on_cut || self.sse.said_do_not_retry).then(|| self.key.clone());
+        self.wire.failed(
+            Failure::Classified(class, account),
+            Charge::Unknown,
+            do_not_retry,
+        );
     }
 }
 
@@ -1757,6 +1883,7 @@ struct AntigravitySse {
     finished: bool,
     interaction_completed: bool,
     stream_error: Option<String>,
+    said_do_not_retry: bool,
 }
 
 impl AntigravitySse {
@@ -1788,6 +1915,20 @@ impl AntigravitySse {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
             return;
         };
+        // In-band gateway stream-cut sentinel (M0 F3).
+        if event.get("type").and_then(serde_json::Value::as_str) == Some("error")
+            && event.get("error").is_some()
+        {
+            self.stream_error = Some(
+                event
+                    .get("error")
+                    .map_or_else(String::new, ToString::to_string),
+            );
+            if sse_error_forbids_retry(&event) {
+                self.said_do_not_retry = true;
+            }
+            return;
+        }
         // Google AI Plan Interactions API SSE events.
         if let Some(event_type) = event.get("event_type").and_then(serde_json::Value::as_str) {
             match event_type {
@@ -2359,6 +2500,7 @@ mod tests {
             node_signing_key: kata_crypto::SigningKey::from_seed([11u8; 32]),
             refill_requester: Some(refiller),
             cf_access: None,
+            use_websocket: false,
         };
         let mut ok_headers = nanocode_http::header::HeaderMap::new();
         ok_headers.insert(
@@ -2435,6 +2577,7 @@ mod tests {
             node_signing_key: kata_crypto::SigningKey::from_seed([12u8; 32]),
             refill_requester: Some(refiller),
             cf_access: None,
+            use_websocket: false,
         };
         let sender = QueuedSender(Mutex::new(std::collections::VecDeque::from([
             slice_exhausted_429(),
@@ -2479,6 +2622,7 @@ mod tests {
             node_signing_key: kata_crypto::SigningKey::from_seed([13u8; 32]),
             refill_requester: Some(refiller),
             cf_access: None,
+            use_websocket: false,
         };
         let mut ok_headers = nanocode_http::header::HeaderMap::new();
         ok_headers.insert(
@@ -2558,6 +2702,7 @@ mod tests {
             cf_access: Some(
                 kata_gateway_contract::CfAccessAuth::new("cf-id-worker", "cf-sec-worker").unwrap(),
             ),
+            use_websocket: false,
         };
         let plain_json =
             br#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"messages":[]}"#;
@@ -2671,6 +2816,7 @@ mod tests {
             node_signing_key: kata_crypto::SigningKey::from_seed([22u8; 32]),
             refill_requester: Some(refiller),
             cf_access: None,
+            use_websocket: false,
         };
         let make_ok = || {
             let mut h = nanocode_http::header::HeaderMap::new();

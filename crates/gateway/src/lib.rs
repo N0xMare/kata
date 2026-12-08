@@ -16,24 +16,39 @@
 pub mod client;
 pub mod journal;
 pub mod mirror;
+pub mod oauth;
 pub mod server;
 pub mod sse;
+pub mod ws;
 
 pub use client::{GatewayControlClient, GatewayNodeClient, NodeProxyResponse};
-pub use journal::{AdmittedMark, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayJournal, OpenMarkRequest};
+pub use journal::{
+    AdmittedMark, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayJournal, OpenMarkRequest,
+    WsAuthorizedSlice,
+};
 pub use kata_gateway_contract::{
     ALLOWED_CLIENT_FORWARD_HEADERS, AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest,
     AdmissionMirrorSyncResponse, CfAccessAuth, DEFAULT_GATEWAY_SETTLEMENT_GRACE_MS,
-    GATEWAY_NODE_AUTH_DOMAIN, GATEWAY_PROTOCOL_VERSION, GatewayContractError, GatewayErrorBody,
-    GatewayRefusalCode, HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET,
-    HEADER_SHOULD_RETRY, HEADER_SLICE_LOW_WATER, LoginMode, MAX_AUTH_SKEW_MS, MarkRecord,
+    EMPTY_BODY_SHA256_HEX, GATEWAY_NODE_AUTH_DOMAIN, GATEWAY_PROTOCOL_VERSION,
+    GATEWAY_WS_BEARER_PREFIX, GatewayContractError, GatewayErrorBody, GatewayRefusalCode,
+    HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET, HEADER_MODEL, HEADER_SHOULD_RETRY,
+    HEADER_SLICE_LOW_WATER, HEADER_UPSTREAM_ACTION, LoginMode, MAX_AUTH_SKEW_MS, MarkRecord,
     MarkTerminal, MarkUsage, MirroredAdmittedNode, MirroredRevocation, ModelPricingRate,
-    ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthRefreshLockRequest,
-    OAuthRefreshLockResponse, ScopeBound, SliceClosedResponse, SliceEffectVerdict,
-    SliceGrantRequest, SliceGrantResponse, SliceRefillRequest, SliceRevokeRequest,
-    evaluate_slice_effect_verdict, export_gateway_schemas, node_request_signing_bytes,
+    ModelProtocol, NodeRevocationSyncRequest, NodeRevocationSyncResponse, OAuthCredentialStatus,
+    OAuthCredentialUpsertRequest, OAuthRefreshLockRequest, OAuthRefreshLockResponse, ScopeBound,
+    SliceClosedResponse, SliceEffectVerdict, SliceGrantRequest, SliceGrantResponse,
+    SliceRefillRequest, SliceRevokeRequest, WsAuthEnvelope, evaluate_slice_effect_verdict,
+    export_gateway_schemas, node_request_signing_bytes,
 };
 pub use mirror::{ADMISSION_MIRROR_SCHEMA_VERSION, AdmissionMirror};
+pub use oauth::{
+    DEFAULT_ANTIGRAVITY_BASE_URL, DEFAULT_CHATGPT_BACKEND_BASE_URL, DEFAULT_GOOGLE_GEMINI_BASE_URL,
+    DeviceCodePrompt, GatewayLoginFile, GatewayLoginFileState, GatewayLoginStatusEntry,
+    GatewayOAuthStore, OAuthIssuerConfig, OAuthProvider, ResolvedOAuthToken, ensure_owner_only_dir,
+    import_login_dir, import_login_file, inspect_login_dir, login_chatgpt_device_code,
+    login_claude_manual, logout_provider, merge_claude_oauth_beta_header, read_api_key_file,
+    store_api_key, verify_owner_only_dir, verify_owner_only_file,
+};
 pub use server::{GatewayServerConfig, GatewayServerState, UpstreamProvider, gateway_router};
 pub use sse::{SseStreamObserver, apply_model_rate, extract_usage_from_json, sse_cut_sentinel};
 

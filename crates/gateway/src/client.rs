@@ -13,9 +13,9 @@ use kata_gateway_contract::{
     HEADER_CF_ACCESS_CLIENT_SECRET, HEADER_LOGIN_MODE, HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY,
     HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP, HEADER_SHOULD_RETRY, HEADER_SLICE_ID,
     HEADER_SLICE_LOW_WATER, LoginMode, MarkRecord, ModelProtocol, NodeRevocationSyncRequest,
-    NodeRevocationSyncResponse, OAuthRefreshLockRequest, OAuthRefreshLockResponse,
-    SliceClosedResponse, SliceGrantRequest, SliceGrantResponse, SliceRefillRequest,
-    SliceRevokeRequest, node_request_signing_bytes,
+    NodeRevocationSyncResponse, OAuthCredentialStatus, OAuthCredentialUpsertRequest,
+    OAuthRefreshLockRequest, OAuthRefreshLockResponse, SliceClosedResponse, SliceGrantRequest,
+    SliceGrantResponse, SliceRefillRequest, SliceRevokeRequest, node_request_signing_bytes,
 };
 use reqwest::header;
 use sha2::{Digest as _, Sha256};
@@ -420,6 +420,41 @@ impl GatewayControlClient {
         req: &OAuthRefreshLockRequest,
     ) -> Result<OAuthRefreshLockResponse, GatewayContractError> {
         self.post_json("/control/v1/oauth/lock", req).await
+    }
+
+    /// Upsert a gateway-hosted OAuth credential (`POST /control/v1/oauth/credentials`).
+    pub async fn upsert_oauth_credential(
+        &self,
+        req: &OAuthCredentialUpsertRequest,
+    ) -> Result<OAuthCredentialStatus, GatewayContractError> {
+        self.post_json("/control/v1/oauth/credentials", req).await
+    }
+
+    /// List safe metadata-only status for gateway-hosted OAuth credentials
+    /// (`GET /control/v1/oauth/credentials`).
+    pub async fn list_oauth_credentials(
+        &self,
+    ) -> Result<Vec<OAuthCredentialStatus>, GatewayContractError> {
+        let url = format!("{}/control/v1/oauth/credentials", self.base_url);
+        let resp = self
+            .apply_cf_access(
+                self.client
+                    .get(&url)
+                    .header(header::AUTHORIZATION, self.auth_header()),
+            )
+            .send()
+            .await
+            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(decode_control_error(resp).await);
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GatewayContractError::Unavailable(format!("decode oauth statuses: {err}"))
+        })
     }
 
     async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(

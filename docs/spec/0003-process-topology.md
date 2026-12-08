@@ -2,9 +2,9 @@
 
 - Status: Accepted (in progress) — refined by ADR 0005 (two-topology protocol seams,
   SHA-256 content plane, NixOS modules, Cloudflare Gateway) and ADR 0006 (microVM
-  execution nodes). Stages M0, V0, E1, A1–A2, A4, S1, C1 and X1 have landed; A3, S2, S3
-  and R have substantially landed with named residuals; S4 (`kata-harness` inside the
-  capsule) remains open ("Stages").
+  execution nodes). Stages M0, V0, E1, A1–A4, S1–S3, C1 and X1 have landed; R has
+  partially landed with named residuals; S4 (`kata-harness` inside the capsule) remains
+  open ("Stages").
 - Date: 2026-11-03 (status audited at `5ad37eab3`)
 - Scope: the processes kata runs, what each holds and refuses, the links between them,
   how they are built and installed, and where kata records the intent of an effect it
@@ -510,24 +510,31 @@ usage, not only each slice's grant). An `Unknown` closes both bounds of every en
 scope for the run (today `loop_bounds_trip` lets an uncounted member trip only a token
 bound); a sibling's unspent grant returns only when it closes.
 
-**Metering.** Usage is read from the wire (Responses `response.completed.usage`; Messages
-`message_start` and `message_delta`; Chat Completions the usage trailer with OpenRouter's
-cost); harness-reported usage is evidence only. Prices move to kata-control, keyed on
-protocol and model. On subscription logins `cost_bound` stays refused, and `token_bound`
-until a live capture shows usage on responses-lite.
+**Metering.** Usage is read from the wire (Responses `response.completed.usage` over HTTP
+SSE or authenticated WebSocket; Messages `message_start` and `message_delta`; Chat
+Completions the usage trailer with OpenRouter's cost; Google Antigravity / Gemini
+`usageMetadata` and `interaction.usage`); harness-reported usage is evidence only. Prices
+move to kata-control, keyed on protocol and model. On subscription logins `cost_bound`
+stays refused, and `token_bound` until a live capture shows usage on responses-lite.
 
 **Credentials.** The gateway forwards only allowlisted client headers, drops and records
 any authentication header the client sent, injects the credential, and never writes a
-credential byte toward a node. **`kata_login`** moves from `~/.config/kata/logins` into
-the gateway's identity directory with today's owner-only checks. `kata login openai` runs
-the device-code flow only, relayed by the API to the gateway, so neither the CLI nor
-kata-control sees a token byte; a rotated refresh token is committed before use (a death
-in between burns the login, stated). A stored API key is entered with `kata-gateway login
-<provider> --api-key` on the gateway's host; the CLI form is refused by name.
-**`env:<VAR>`**, the host's answer, is read only by the gateway, only for names some
-agent declares, from the environment file its installation copied. Deleted: the browser
-loopback flow, the cross-process login lock, every node-side credential load, and (V0)
-the vendor harnesses with their credential lifts, consent and refresh paths.
+credential byte toward a node. **`kata_login`** lives in the gateway's owner-only
+(`0700`/`0600`) login store (`--login-dir` on `kata-gateway`, or `GatewayDO` SQLite
+`oauth_credentials` on Cloudflare), managed by a single-flight serialized OAuth refresher
+that re-reads disk under a per-provider async mutex plus OS `flock` and commits each
+rotated refresh token with a monotonically incremented revision before use (a death in
+between burns the login, stated). Operators populate the gateway store with
+`kata-gateway login <openai|anthropic|google|import|status>` (covering OpenAI device-code
+login, Anthropic PKCE manual login, non-destructive `import --from` / `--file`, and
+`--api-key`) or via authenticated `POST /control/v1/oauth/credentials`, so neither
+kata-control nor any execution node holds or sees a model credential byte on request
+paths. When an execution node runs with a gateway URL configured (`--gateway-url` /
+`KATA_GATEWAY_URL`), it strictly refuses to read any local provider login file or
+credential environment variable from disk or environment, even if `~/.config/kata/logins/`
+exists on the host. **`env:<VAR>`**, the host's answer, is read only by the gateway, only
+for names some agent declares, from the environment file its installation copied.
+(V0 deleted the vendor harnesses with their credential lifts, consent and refresh paths.)
 
 ### 6. Capsule: tool host and harness
 
@@ -796,7 +803,7 @@ not judge. Current stage status (at `v0.0.2`, including ADR 0005's protocol refi
 | V0 | **Landed** | Vendor adapters deleted; `AdapterKind` admits only embedded nanocode variants (`NanocodeOpenai`, `NanocodeAnthropic`, `NanocodeAntigravity`) and refuses retired vendor labels. |
 | S1 | **Landed** | `in_process` and legacy `workers.transports` configuration removed; dedicated `kata-control` binary (`bin/kata-control`, guarded by `cargo tree`) and separate node daemon (`bin/kata-worker`, packaged as systemd service/user `kata-node`). |
 | S2 | **Landed** | `kata-node-session` protocol v2 (Ed25519 enrollment/revocation in separated `<identity_dir>/admission.db` with `IDENTITY_FORMAT = 1` + gateway `admission_mirror.db` restore adoption per §2, `kata-control node token-create/admit/list/set-slots/revoke`, `NodeIntakeJournal`, `CLOCK_BOOTTIME` `NodeLeaseWindow`/`ControlLeaseTracker`, signed outbound WebSocket `NodeHello`/`Resume`/`ControlWelcome` per ADR 0005); live `Resume` reconnect across control restarts with restart hold `W`, post-restore dispatch hold `W` (M0 F5), `SessionAuthorityHook` pre-Welcome settlement, and durable `node_lapsed_incarnations`; `AttemptFence` v2 removing F8's NULL-placement exemption and enforcing `StaleIncarnation`/`StaleControlPlane`; deterministic BLAKE3 release digest (`kata-release-digest`, §9) across all daemons and `/api/v1/version`; provider-side `CLOCK_BOOTTIME` `AssignStage`/`LeaseUntil` enforcement in `kata-provider-youki` and `kata-provider-firecracker`; slot-clamped unsaturated-first placement (`DispatchScheduler`). |
-| S3 | **Core landed** | **Landed:** `kata-gateway-contract` protocol v2, All-Linux `bin/kata-gateway` (`gateway.db` v2, `admission_mirror.db` v1, pre-first-byte `OPEN`/`CLOSED`/`UNKNOWN` marks, `gateway_lost` restart settlement, M0 F2 cross-slice bounds, streaming M0 F3 post-head cut refusal with `SseStreamObserver` + HTTP 200 `x-should-retry: false` + active `SliceRevoke` abort, header stripping/credential injection, `--*-api-key-file`), Cloudflare edge `cloudflare/gateway/` (`GatewayDO` + schema lock + streaming SSE parity), authoritative pricing table in `kata-types::pricing`, pre-settlement blocking slice close up to `G` (default 60 s) feeding `evaluate_slice_effect_verdict` directly into attempt verdicts & wire-measured `StageUsage` across all settlement legs (`operational.db` v52), control-plane bounded-scope escrow (`exec`/`stage`/`loop` scopes, `model_rates`, sibling `WaitForSibling` wakeup, frozen-scope refusal) + automatic `SliceRefill` over the node-session WebSocket (Anthropic Messages & OpenAI Responses/Chat Completions + proactive `x-kata-slice-low-water`), live revocation mirroring (`kata-control node revoke --gateway-url`), and OpenRouter Responses/Chat Completions support. **Deferred post-0.0.2:** gateway-hosted ChatGPT device-code login, WebSocket Responses, and `nanocode_antigravity` (`kata-worker login` and local wire issuance marks remain for those paths). |
+| S3 | **Landed** | `kata-gateway-contract` protocol v2 (27 exported schemas, `ModelProtocol::GoogleAntigravity`, `LoginMode::{ApiKey, ChatGptOAuth, ClaudeOAuth, GoogleOAuth}`, `OAuthCredentialUpsertRequest`/`OAuthCredentialStatus`, `WsAuthEnvelope`), All-Linux `bin/kata-gateway` (`gateway.db` v2, `admission_mirror.db` v1, pre-first-byte `OPEN`/`CLOSED`/`UNKNOWN` marks, `gateway_lost` restart settlement, M0 F2 cross-slice bounds, streaming M0 F3 post-head cut refusal with `SseStreamObserver` + HTTP 200 `x-should-retry: false` + active `SliceRevoke` abort, header stripping/credential injection, `--*-api-key-file`, `--login-dir` owner-only `0700`/`0600` `GatewayOAuthStore` with per-provider async mutex + OS `flock` single-flight serialized refresh committing `revision + 1` before use, `kata-gateway login {status,import,openai,anthropic,google}` / `logout`, `/control/v1/oauth/credentials`, Claude subscription OAuth `oauth-2025-04-20` + `?beta=true` & ChatGPT subscription OAuth with `ChatGPT-Account-ID` & reactive 401 refresh under a new mark, authenticated WebSocket Responses upgrade proxying on `GET /v1/responses` with `kata-ws-v1.` Ed25519 bearer/header auth, per-`response.create` marks, unknown-message termination, and live `SliceRevoke` WS close with `should_retry: false`, plus `GoogleAntigravity` `/v1/antigravity` `ApiKey` and `GoogleOAuth` proxying), Cloudflare edge `cloudflare/gateway/` (`GatewayDO` SQLite marks/slices/revocations + `oauth_credentials` single-flight coalesced refresh parity + 27-schema lock + streaming SSE & `/v1/antigravity` parity), credential-free `kata-agent-nanocode` across all three backends (`NanocodeAnthropic` API key + Claude OAuth, `NanocodeOpenai` HTTPS + WebSocket Responses + ChatGPT OAuth, `NanocodeAntigravity` API key + Google OAuth) with strict zero-credential execution-node enforcement in `kata-worker` whenever `--gateway-url` / `KATA_GATEWAY_URL` is configured (refusing local login files and provider env keys fail-closed), authoritative pricing table in `kata-types::pricing`, pre-settlement blocking slice close up to `G` (default 60 s) feeding `evaluate_slice_effect_verdict` directly into attempt verdicts & wire-measured `StageUsage` across all settlement legs (`operational.db` v52), control-plane bounded-scope escrow (`exec`/`stage`/`loop` scopes, `model_rates`, sibling `WaitForSibling` wakeup, frozen-scope refusal) + automatic `SliceRefill` over the node-session WebSocket (proactive `x-kata-slice-low-water`), live revocation mirroring (`kata-control node revoke --gateway-url`), and OpenRouter Responses/Chat Completions support. |
 | E1 | **Landed** | Forge intents (`forge_intents`), remote-head read & lease, `Forge::confirm_repository`, open-PR lookup, marked PR observer, bounded unanswered-read sweep and `kata run forge-reconcile` ("Effects"). |
 | C1 | **Landed (ADR 0005)** | `kata-content-contract` + `kata-content-plane` (SHA-256 `CAS_SCHEMA_VERSION = 1`, Topology A HTTP local CAS + Topology B 100%-Rust Cloudflare R2 SigV4 presigning + bounded `NodeContentCache` with live pins), zero-shared-FS remote node execution (`kata-worker connect --content-plane-url`), and dedicated `kata-node` UID in `nix/modules/kata-node.nix` and `deploy/install-linux.sh --mode system`. |
 | X1 | **Landed** | `kata-effects-contract` (X1a), `kata-effects-rpc` (Ed25519-authenticated Unix/TCP RPC, protocol v2 multi-repo, per-RPC socket timeout), standalone `bin/kata-effects` daemon and `nix/modules/kata-effects.nix` (`User=kata-effects`, optional idle exit); `kata-control` links zero `kata-vcs`/`jj-lib`/`gix`/`gix-pack`. (`kata-eval-child` runs from `kata-control`, not `kata-effects`, and the unit is service-managed rather than `kata-effects.socket`.) |

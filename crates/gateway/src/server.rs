@@ -26,11 +26,12 @@ use axum::routing::{get, post};
 use kata_crypto::{Signature, VerifyingKey};
 use kata_gateway_contract::{
     ALLOWED_CLIENT_FORWARD_HEADERS, AdmissionMirrorSyncRequest, GatewayContractError,
-    GatewayErrorBody, GatewayRefusalCode, HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE,
+    GatewayErrorBody, GatewayRefusalCode, HEADER_ATTEMPT_ID, HEADER_LOGIN_MODE, HEADER_MODEL,
     HEADER_NODE_INCARNATION, HEADER_NODE_PUBKEY, HEADER_NODE_SIG, HEADER_NODE_TIMESTAMP,
-    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, LoginMode, MAX_AUTH_SKEW_MS,
-    MarkTerminal, MarkUsage, ModelProtocol, NodeRevocationSyncRequest, OAuthRefreshLockRequest,
-    SliceGrantRequest, SliceRefillRequest, SliceRevokeRequest, node_request_signing_bytes,
+    HEADER_SHOULD_RETRY, HEADER_SLICE_ID, HEADER_SLICE_LOW_WATER, HEADER_UPSTREAM_ACTION,
+    LoginMode, MAX_AUTH_SKEW_MS, MarkTerminal, MarkUsage, ModelProtocol, NodeRevocationSyncRequest,
+    OAuthCredentialUpsertRequest, OAuthRefreshLockRequest, SliceGrantRequest, SliceRefillRequest,
+    SliceRevokeRequest, node_request_signing_bytes,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -39,6 +40,10 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::journal::{GatewayJournal, OpenMarkRequest};
+use crate::oauth::{
+    DEFAULT_ANTIGRAVITY_BASE_URL, DEFAULT_CHATGPT_BACKEND_BASE_URL, DEFAULT_GOOGLE_GEMINI_BASE_URL,
+    GatewayOAuthStore, OAuthProvider, merge_claude_oauth_beta_header,
+};
 use crate::sse::{
     SseStreamObserver, apply_model_rate, extract_usage_from_json, is_json_error_payload,
     sse_cut_sentinel,
@@ -92,6 +97,17 @@ impl UpstreamProvider {
             auth_header_prefix: String::new(),
         }
     }
+
+    /// Configure a Google Gemini / Antigravity upstream using `x-goog-api-key`.
+    #[must_use]
+    pub fn google_api_key(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            credential: api_key.into(),
+            auth_header_name: "x-goog-api-key".to_owned(),
+            auth_header_prefix: String::new(),
+        }
+    }
 }
 
 /// Server configuration for [`GatewayServerState`].
@@ -120,6 +136,17 @@ pub struct GatewayServerState {
     journal: Arc<GatewayJournal>,
     config: GatewayServerConfig,
     client: reqwest::Client,
+    /// Optional gateway-hosted owner-only OAuth credential store + single-flight refresher.
+    oauth_store: Option<Arc<GatewayOAuthStore>>,
+    /// Base URL for ChatGPT subscription OAuth Responses requests.
+    chatgpt_base_url: String,
+    /// Base URL for Anthropic Messages requests under `ClaudeOAuth` when no API-key
+    /// upstream entry is present.
+    anthropic_base_url: String,
+    /// Base URL for Google Antigravity subscription OAuth requests.
+    antigravity_base_url: String,
+    /// Base URL for Google Gemini API key requests when configured separately.
+    google_base_url: String,
     /// Active in-flight upstream requests keyed by `slice_id` so `SliceRevoke`
     /// immediately cuts active streams (`(active_count, revoke_tx)`).
     active_slices: Mutex<HashMap<String, (usize, watch::Sender<bool>)>>,
@@ -130,6 +157,11 @@ impl std::fmt::Debug for GatewayServerState {
         f.debug_struct("GatewayServerState")
             .field("journal", &self.journal)
             .field("config", &self.config)
+            .field("has_oauth_store", &self.oauth_store.is_some())
+            .field("chatgpt_base_url", &self.chatgpt_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("antigravity_base_url", &self.antigravity_base_url)
+            .field("google_base_url", &self.google_base_url)
             .finish_non_exhaustive()
     }
 }
@@ -144,12 +176,77 @@ impl GatewayServerState {
         let client = reqwest::Client::builder().build().map_err(|err| {
             GatewayContractError::Unavailable(format!("gateway http client init: {err}"))
         })?;
+        let anthropic_base_url = config
+            .upstreams
+            .get(&ModelProtocol::AnthropicMessages)
+            .map_or_else(
+                || "https://api.anthropic.com".to_owned(),
+                |u| u.base_url.clone(),
+            );
+        let google_base_url = config
+            .upstreams
+            .get(&ModelProtocol::GoogleAntigravity)
+            .map_or_else(
+                || DEFAULT_GOOGLE_GEMINI_BASE_URL.to_owned(),
+                |u| u.base_url.clone(),
+            );
         Ok(Self {
             journal,
             config,
             client,
+            oauth_store: None,
+            chatgpt_base_url: DEFAULT_CHATGPT_BACKEND_BASE_URL.to_owned(),
+            anthropic_base_url,
+            antigravity_base_url: DEFAULT_ANTIGRAVITY_BASE_URL.to_owned(),
+            google_base_url,
             active_slices: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Attach a gateway-hosted owner-only OAuth credential store + single-flight refresher.
+    #[must_use]
+    pub fn with_oauth_store(mut self, store: Arc<GatewayOAuthStore>) -> Self {
+        self.oauth_store = Some(store);
+        self
+    }
+
+    /// Override the ChatGPT subscription backend base URL (defaults to
+    /// `https://chatgpt.com/backend-api/codex`).
+    #[must_use]
+    pub fn with_chatgpt_base_url(mut self, url: impl Into<String>) -> Self {
+        url.into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.chatgpt_base_url);
+        self
+    }
+
+    /// Override the Anthropic Messages base URL used by `ClaudeOAuth` turns.
+    #[must_use]
+    pub fn with_anthropic_base_url(mut self, url: impl Into<String>) -> Self {
+        url.into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.anthropic_base_url);
+        self
+    }
+
+    /// Override the Google Antigravity subscription upstream base URL (defaults
+    /// to `https://daily-cloudcode-pa.googleapis.com`).
+    #[must_use]
+    pub fn with_antigravity_base_url(mut self, url: impl Into<String>) -> Self {
+        url.into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.antigravity_base_url);
+        self
+    }
+
+    /// Override the Google Gemini API base URL (defaults to
+    /// `https://generativelanguage.googleapis.com`).
+    #[must_use]
+    pub fn with_google_base_url(mut self, url: impl Into<String>) -> Self {
+        url.into()
+            .trim_end_matches('/')
+            .clone_into(&mut self.google_base_url);
+        self
     }
 
     /// Access the durable SQLite journal.
@@ -158,7 +255,25 @@ impl GatewayServerState {
         &self.journal
     }
 
-    fn register_active_slice(
+    /// Access the optional gateway-hosted OAuth store.
+    #[must_use]
+    pub fn oauth_store(&self) -> Option<&Arc<GatewayOAuthStore>> {
+        self.oauth_store.as_ref()
+    }
+
+    pub(crate) fn upstream_for(&self, protocol: ModelProtocol) -> Option<&UpstreamProvider> {
+        self.config.upstreams.get(&protocol)
+    }
+
+    pub(crate) fn chatgpt_base_url(&self) -> &str {
+        &self.chatgpt_base_url
+    }
+
+    pub(crate) const fn max_auth_skew_ms(&self) -> u64 {
+        self.config.max_auth_skew_ms
+    }
+
+    pub(crate) fn register_active_slice(
         self: &Arc<Self>,
         slice_id: &str,
     ) -> (watch::Receiver<bool>, ActiveSliceGuard) {
@@ -185,7 +300,7 @@ impl GatewayServerState {
     }
 }
 
-struct ActiveSliceGuard {
+pub(crate) struct ActiveSliceGuard {
     state: Arc<GatewayServerState>,
     slice_id: String,
 }
@@ -223,10 +338,18 @@ pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
         )
         .route("/control/v1/marks", get(handle_list_marks))
         .route("/control/v1/oauth/lock", post(handle_oauth_lock))
+        .route(
+            "/control/v1/oauth/credentials",
+            get(handle_list_oauth_credentials).post(handle_upsert_oauth_credential),
+        )
         // Node model proxy endpoints (exact protocols nanocode speaks)
-        .route("/v1/responses", post(handle_proxy_responses))
+        .route(
+            "/v1/responses",
+            post(handle_proxy_responses).get(crate::ws::handle_proxy_responses_ws),
+        )
         .route("/v1/messages", post(handle_proxy_messages))
         .route("/v1/chat/completions", post(handle_proxy_chat_completions))
+        .route("/v1/antigravity", post(handle_proxy_antigravity))
         .with_state(state)
 }
 
@@ -241,7 +364,7 @@ async fn handle_healthz(State(state): State<Arc<GatewayServerState>>) -> impl In
     )
 }
 
-fn json_error_response(
+pub(crate) fn json_error_response(
     status: StatusCode,
     code: GatewayRefusalCode,
     message: String,
@@ -265,7 +388,7 @@ fn json_error_response(
     (status, headers, body).into_response()
 }
 
-fn contract_error_to_response(err: &GatewayContractError) -> Response {
+pub(crate) fn contract_error_to_response(err: &GatewayContractError) -> Response {
     match err {
         GatewayContractError::Refused {
             code,
@@ -598,6 +721,71 @@ async fn handle_oauth_lock(
     }
 }
 
+async fn handle_list_oauth_credentials(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, msg)) = verify_control_bearer(&headers, &state.config.control_bearer_token)
+    {
+        return json_error_response(status, GatewayRefusalCode::InvalidSignature, msg, false);
+    }
+    let statuses = state
+        .oauth_store
+        .as_ref()
+        .map_or_else(Vec::new, |store| store.list_statuses());
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        serde_json::to_vec(&statuses).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+async fn handle_upsert_oauth_credential(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err((status, msg)) = verify_control_bearer(&headers, &state.config.control_bearer_token)
+    {
+        return json_error_response(status, GatewayRefusalCode::InvalidSignature, msg, false);
+    }
+    let Some(store) = state.oauth_store.as_ref() else {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            GatewayRefusalCode::InvalidRequest,
+            "gateway OAuth login store is not enabled (--login-dir not configured)".to_owned(),
+            false,
+        );
+    };
+    let req: OAuthCredentialUpsertRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                GatewayRefusalCode::InvalidRequest,
+                format!("decode OAuthCredentialUpsertRequest: {err}"),
+                false,
+            );
+        }
+    };
+    match store.upsert_credential(&req).await {
+        Ok(status) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&status).unwrap_or_default(),
+        )
+            .into_response(),
+        Err(err) => contract_error_to_response(&err),
+    }
+}
+
 // ── Node model proxy handlers ────────────────────────────────────────────────
 
 async fn handle_proxy_responses(
@@ -622,6 +810,14 @@ async fn handle_proxy_chat_completions(
     body: Bytes,
 ) -> Response {
     proxy_model_request(state, ModelProtocol::OpenAiChatCompletions, headers, body).await
+}
+
+async fn handle_proxy_antigravity(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_model_request(state, ModelProtocol::GoogleAntigravity, headers, body).await
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, GatewayContractError> {
@@ -744,16 +940,250 @@ fn verify_node_ed25519_request(
     Ok((pubkey_hex, slice_id, attempt_id, inc, login_mode))
 }
 
-#[allow(clippy::too_many_lines)]
 /// Wait until `rx` observes `*revoked == true`, dropping the non-`Send`
 /// `watch::Ref` guard before returning so `tokio::select!` inside `tokio::spawn`
 /// remains `Send`.
-async fn wait_until_revoked(rx: &mut watch::Receiver<bool>) -> bool {
+pub(crate) async fn wait_until_revoked(rx: &mut watch::Receiver<bool>) -> bool {
     rx.wait_for(|revoked| *revoked).await.is_ok()
+}
+
+fn is_safe_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && !model.contains("..")
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+struct PreparedUpstream {
+    target_url: String,
+    injected_headers: Vec<(String, String)>,
+    override_anthropic_beta: Option<String>,
+    body: Bytes,
+    used_oauth_token: Option<(OAuthProvider, String)>,
+}
+
+async fn prepare_upstream_call(
+    state: &GatewayServerState,
+    protocol: ModelProtocol,
+    login_mode: LoginMode,
+    model: &str,
+    antigravity_action: &str,
+    client_headers: &HeaderMap,
+    raw_body: &Bytes,
+    refreshed_token: Option<crate::oauth::ResolvedOAuthToken>,
+) -> Result<PreparedUpstream, GatewayContractError> {
+    match (protocol, login_mode) {
+        (
+            ModelProtocol::OpenAiResponses
+            | ModelProtocol::OpenAiChatCompletions
+            | ModelProtocol::AnthropicMessages,
+            LoginMode::ApiKey,
+        ) => {
+            let Some(upstream) = state.config.upstreams.get(&protocol) else {
+                return Err(GatewayContractError::Refused {
+                    code: GatewayRefusalCode::EndpointOutsideProtocol,
+                    message: format!(
+                        "gateway has no configured API-key upstream for protocol {protocol:?}"
+                    ),
+                    should_retry: false,
+                });
+            };
+            let target_url = format!("{}{}", upstream.base_url, protocol.canonical_path());
+            let injected = format!("{}{}", upstream.auth_header_prefix, upstream.credential);
+            Ok(PreparedUpstream {
+                target_url,
+                injected_headers: vec![(upstream.auth_header_name.clone(), injected)],
+                override_anthropic_beta: None,
+                body: raw_body.clone(),
+                used_oauth_token: None,
+            })
+        }
+        (ModelProtocol::AnthropicMessages, LoginMode::ClaudeOAuth) => {
+            let tok = if let Some(t) = refreshed_token {
+                t
+            } else {
+                let Some(store) = state.oauth_store.as_ref() else {
+                    return Err(GatewayContractError::Unavailable(
+                        "gateway OAuth store not configured for ClaudeOAuth".to_owned(),
+                    ));
+                };
+                store.resolve_token(OAuthProvider::Claude).await?
+            };
+            let client_beta = client_headers
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok());
+            let merged_beta = merge_claude_oauth_beta_header(client_beta);
+            let target_url = format!("{}/v1/messages?beta=true", state.anthropic_base_url);
+            Ok(PreparedUpstream {
+                target_url,
+                injected_headers: vec![(
+                    "authorization".to_owned(),
+                    format!("Bearer {}", tok.access_token),
+                )],
+                override_anthropic_beta: Some(merged_beta),
+                body: raw_body.clone(),
+                used_oauth_token: Some((OAuthProvider::Claude, tok.access_token)),
+            })
+        }
+        (ModelProtocol::OpenAiResponses, LoginMode::ChatGptOAuth) => {
+            let tok = if let Some(t) = refreshed_token {
+                t
+            } else {
+                let Some(store) = state.oauth_store.as_ref() else {
+                    return Err(GatewayContractError::Unavailable(
+                        "gateway OAuth store not configured for ChatGptOAuth".to_owned(),
+                    ));
+                };
+                store.resolve_token(OAuthProvider::ChatGpt).await?
+            };
+            let target_url = format!("{}/responses", state.chatgpt_base_url);
+            let mut hdrs = vec![(
+                "authorization".to_owned(),
+                format!("Bearer {}", tok.access_token),
+            )];
+            if let Some(acct) = tok.account_id.as_deref().filter(|s| !s.is_empty()) {
+                hdrs.push(("chatgpt-account-id".to_owned(), acct.to_owned()));
+            }
+            if tok.fedramp {
+                hdrs.push(("x-openai-fedramp".to_owned(), "true".to_owned()));
+            }
+            Ok(PreparedUpstream {
+                target_url,
+                injected_headers: hdrs,
+                override_anthropic_beta: None,
+                body: raw_body.clone(),
+                used_oauth_token: Some((OAuthProvider::ChatGpt, tok.access_token)),
+            })
+        }
+        (ModelProtocol::GoogleAntigravity, LoginMode::ApiKey) => {
+            let Some(upstream) = state
+                .config
+                .upstreams
+                .get(&ModelProtocol::GoogleAntigravity)
+            else {
+                return Err(GatewayContractError::Refused {
+                    code: GatewayRefusalCode::EndpointOutsideProtocol,
+                    message:
+                        "gateway has no configured Google API-key upstream for GoogleAntigravity"
+                            .to_owned(),
+                    should_retry: false,
+                });
+            };
+            let query = if antigravity_action == "streamGenerateContent" {
+                "?alt=sse"
+            } else {
+                ""
+            };
+            let base = if upstream.base_url.is_empty() {
+                state.google_base_url.as_str()
+            } else {
+                upstream.base_url.as_str()
+            };
+            let target_url = format!("{base}/v1beta/models/{model}:{antigravity_action}{query}");
+            let injected = format!("{}{}", upstream.auth_header_prefix, upstream.credential);
+            Ok(PreparedUpstream {
+                target_url,
+                injected_headers: vec![(upstream.auth_header_name.clone(), injected)],
+                override_anthropic_beta: None,
+                body: raw_body.clone(),
+                used_oauth_token: None,
+            })
+        }
+        (ModelProtocol::GoogleAntigravity, LoginMode::GoogleOAuth) => {
+            let tok = if let Some(t) = refreshed_token {
+                t
+            } else {
+                let Some(store) = state.oauth_store.as_ref() else {
+                    return Err(GatewayContractError::Unavailable(
+                        "gateway OAuth store not configured for GoogleOAuth".to_owned(),
+                    ));
+                };
+                store.resolve_token(OAuthProvider::Google).await?
+            };
+            let query = if antigravity_action == "streamGenerateContent" {
+                "?alt=sse"
+            } else {
+                ""
+            };
+            let target_url = format!(
+                "{}/v1internal:{antigravity_action}{query}",
+                state.antigravity_base_url
+            );
+            let out_body = prepare_antigravity_oauth_body(raw_body, model, tok.project.as_deref())?;
+            Ok(PreparedUpstream {
+                target_url,
+                injected_headers: vec![(
+                    "authorization".to_owned(),
+                    format!("Bearer {}", tok.access_token),
+                )],
+                override_anthropic_beta: None,
+                body: out_body,
+                used_oauth_token: Some((OAuthProvider::Google, tok.access_token)),
+            })
+        }
+        (proto, mode) => Err(GatewayContractError::Refused {
+            code: GatewayRefusalCode::LoginModeMismatch,
+            message: format!("protocol {proto:?} does not support login_mode {mode:?}"),
+            should_retry: false,
+        }),
+    }
+}
+
+fn prepare_antigravity_oauth_body(
+    raw_body: &Bytes,
+    model: &str,
+    project: Option<&str>,
+) -> Result<Bytes, GatewayContractError> {
+    let mut parsed: serde_json::Value =
+        serde_json::from_slice(raw_body).map_err(|err| GatewayContractError::Refused {
+            code: GatewayRefusalCode::InvalidRequest,
+            message: format!("invalid JSON body for GoogleAntigravity: {err}"),
+            should_retry: false,
+        })?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Err(GatewayContractError::Refused {
+            code: GatewayRefusalCode::InvalidRequest,
+            message: "GoogleAntigravity request body must be a JSON object".to_owned(),
+            should_retry: false,
+        });
+    };
+    if obj.get("request").is_some_and(serde_json::Value::is_object) {
+        if let Some(proj) = project.filter(|p| !p.is_empty()) {
+            let needs_proj = obj
+                .get("project")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty);
+            if needs_proj {
+                obj.insert(
+                    "project".to_owned(),
+                    serde_json::Value::String(proj.to_owned()),
+                );
+            }
+        }
+        return serde_json::to_vec(&parsed)
+            .map(Bytes::from)
+            .map_err(|err| GatewayContractError::Unavailable(err.to_string()));
+    }
+    let mut wrapped = serde_json::json!({
+        "model": model,
+        "request": parsed,
+        "userAgent": "antigravity",
+        "requestType": "agent",
+        "requestId": format!("agent/{}", unix_now_ms()),
+    });
+    if let Some(proj) = project.filter(|p| !p.is_empty()) {
+        wrapped["project"] = serde_json::Value::String(proj.to_owned());
+    }
+    serde_json::to_vec(&wrapped)
+        .map(Bytes::from)
+        .map_err(|err| GatewayContractError::Unavailable(err.to_string()))
 }
 
 /// Read the remaining upstream response body while racing slice revocation and
 /// deadline.
+#[allow(clippy::too_many_lines)]
 async fn proxy_model_request(
     state: Arc<GatewayServerState>,
     protocol: ModelProtocol,
@@ -776,63 +1206,116 @@ async fn proxy_model_request(
             Err(err) => return contract_error_to_response(&err),
         };
 
-    // 2. Extract model ID from request JSON before opening a mark.
-    let Some(model) = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| {
-            v.get("model")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .filter(|m| !m.is_empty())
-    else {
+    // 2. Extract model ID (and Antigravity action allowlist) before opening a mark.
+    let antigravity_action = if protocol == ModelProtocol::GoogleAntigravity {
+        let raw_action = headers
+            .get(HEADER_UPSTREAM_ACTION)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("streamGenerateContent");
+        if !matches!(raw_action, "streamGenerateContent" | "generateContent") {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                GatewayRefusalCode::EndpointOutsideProtocol,
+                format!(
+                    "unsupported GoogleAntigravity action {raw_action:?}; expected streamGenerateContent or generateContent"
+                ),
+                false,
+            );
+        }
+        raw_action.to_owned()
+    } else {
+        String::new()
+    };
+
+    let model_from_header = if protocol == ModelProtocol::GoogleAntigravity {
+        headers
+            .get(HEADER_MODEL)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let Some(model) = model_from_header.or_else(|| {
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .filter(|m| !m.is_empty())
+    }) else {
         return json_error_response(
             StatusCode::BAD_REQUEST,
             GatewayRefusalCode::InvalidRequest,
-            "request JSON must declare a non-empty `model` field".to_owned(),
+            "request must declare a non-empty `model` field".to_owned(),
             false,
         );
     };
-
-    // 3. Look up configured upstream provider BEFORE opening a mark.
-    let Some(upstream) = state.config.upstreams.get(&protocol) else {
+    if protocol == ModelProtocol::GoogleAntigravity && !is_safe_model_id(&model) {
         return json_error_response(
             StatusCode::BAD_REQUEST,
-            GatewayRefusalCode::EndpointOutsideProtocol,
-            format!("gateway has no configured upstream for protocol {protocol:?}"),
+            GatewayRefusalCode::InvalidRequest,
+            format!("invalid GoogleAntigravity model identifier {model:?}"),
             false,
         );
+    }
+
+    // 3. Pre-flight check that the gateway actually holds a credential source
+    //    for the target slice's login mode BEFORE opening a mark (when the slice
+    //    exists and is open; unknown/closed slices still flow through
+    //    `admit_and_open_mark` to emit the canonical `AttemptFenced` refusal).
+    let expected_mode = match login_mode {
+        Some(m) => Some(m),
+        None => state
+            .journal
+            .peek_slice_login_mode(&slice_id)
+            .ok()
+            .flatten(),
     };
+    if let Some(mode) = expected_mode {
+        match (protocol, mode) {
+            (_, LoginMode::ApiKey) if !state.config.upstreams.contains_key(&protocol) => {
+                return json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    GatewayRefusalCode::EndpointOutsideProtocol,
+                    format!("gateway has no configured upstream for protocol {protocol:?}"),
+                    false,
+                );
+            }
+            (ModelProtocol::AnthropicMessages, LoginMode::ClaudeOAuth)
+            | (ModelProtocol::OpenAiResponses, LoginMode::ChatGptOAuth)
+            | (ModelProtocol::GoogleAntigravity, LoginMode::GoogleOAuth) => {
+                let provider = OAuthProvider::from_login_mode(mode)
+                    .expect("OAuth login mode maps to OAuthProvider");
+                if state
+                    .oauth_store
+                    .as_ref()
+                    .is_none_or(|s| !s.has_provider(provider))
+                {
+                    return json_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        GatewayRefusalCode::InvalidRequest,
+                        format!(
+                            "gateway has no stored OAuth login for {}; run `kata-gateway login`",
+                            provider.as_str()
+                        ),
+                        false,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 
-    // 4. Register active slice cancellation handle BEFORE admitting & opening
-    //    the mark so a concurrent `SliceRevoke` can NEVER slip between DB open
-    //    and cancellation registration.
-    let (mut revoke_rx, active_guard) = state.register_active_slice(&slice_id);
-
-    // Enforce all ADR 0003 §5 slice/scope/revocation checks and fsync `Open` mark.
-    let admitted = match state.journal.admit_and_open_mark(&OpenMarkRequest {
-        slice_id: &slice_id,
-        attempt_id: &attempt_id,
-        node_public_key_hex: &node_pubkey_hex,
-        node_incarnation,
-        protocol,
-        login_mode,
-        model: &model,
-        now_unix_ms: now_ms,
-    }) {
-        Ok(res) => res,
-        Err(err) => return contract_error_to_response(&err),
-    };
-    let mark = admitted.mark;
-    let model_rate = admitted.model_rate;
-    let deadline_unix_ms = admitted.deadline_unix_ms;
-    let is_cost_bounded = admitted.is_cost_bounded;
-
-    // 5. Build upstream request: drop & log any client credential headers,
-    //    forward ONLY `ALLOWED_CLIENT_FORWARD_HEADERS`, and inject gateway credential.
+    // Drop & log any client credential headers unconditionally.
     for forbidden in [
         "authorization",
         "x-api-key",
+        "x-goog-api-key",
+        "chatgpt-account-id",
         "cookie",
         "proxy-authorization",
     ] {
@@ -846,66 +1329,85 @@ async fn proxy_model_request(
         }
     }
 
-    let target_url = format!("{}{canonical_path}", upstream.base_url);
-    let mut req_builder = state.client.post(&target_url);
-    for allowed_name in ALLOWED_CLIENT_FORWARD_HEADERS {
-        if let Some(val) = headers.get(*allowed_name) {
-            req_builder = req_builder.header(*allowed_name, val.as_bytes());
-        }
-    }
-    if !headers.contains_key(header::CONTENT_TYPE) {
-        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    let injected_cred = format!("{}{}", upstream.auth_header_prefix, upstream.credential);
-    req_builder = req_builder.header(&upstream.auth_header_name, injected_cred);
+    // 4. Register active slice cancellation handle BEFORE admitting & opening
+    //    the mark so a concurrent `SliceRevoke` can NEVER slip between DB open
+    //    and cancellation registration.
+    let (mut revoke_rx, active_guard) = state.register_active_slice(&slice_id);
 
-    // 6. Send upstream while respecting slice revocation and deadline.
-    let remaining_ms = deadline_unix_ms.saturating_sub(unix_now_ms());
-    let send_fut = req_builder.body(body).send();
-    let upstream_resp = tokio::select! {
-        biased;
-        true = wait_until_revoked(&mut revoke_rx) => {
-            let terminal = MarkTerminal::Unknown {
-                reason: "slice_revoked_cut".to_owned(),
-                delivered: false,
-            };
-            let _ = state.journal.close_mark(
-                mark.gateway_generation,
-                mark.mark_seq,
-                &terminal,
-                unix_now_ms(),
-            );
-            return json_error_response(
-                StatusCode::FORBIDDEN,
-                GatewayRefusalCode::AttemptFenced,
-                "slice revoked while connecting upstream".to_owned(),
-                false,
-            );
-        }
-        () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
-            let terminal = MarkTerminal::Unknown {
-                reason: "deadline_passed".to_owned(),
-                delivered: false,
-            };
-            let _ = state.journal.close_mark(
-                mark.gateway_generation,
-                mark.mark_seq,
-                &terminal,
-                unix_now_ms(),
-            );
-            return json_error_response(
-                StatusCode::FORBIDDEN,
-                GatewayRefusalCode::DeadlinePassed,
-                "slice deadline passed while awaiting upstream response".to_owned(),
-                false,
-            );
-        }
-        res = send_fut => match res {
-            Ok(resp) => resp,
+    // 5. Admit, prepare credentials, and issue upstream (with one reactive
+    //    single-flight OAuth refresh under a NEW mark if upstream returns 401).
+    let mut attempt = 0u8;
+    let mut refreshed_token: Option<crate::oauth::ResolvedOAuthToken> = None;
+    let (mark, model_rate, deadline_unix_ms, is_cost_bounded, upstream_resp) = loop {
+        let admitted = match state.journal.admit_and_open_mark(&OpenMarkRequest {
+            slice_id: &slice_id,
+            attempt_id: &attempt_id,
+            node_public_key_hex: &node_pubkey_hex,
+            node_incarnation,
+            protocol,
+            login_mode,
+            model: &model,
+            now_unix_ms: unix_now_ms(),
+        }) {
+            Ok(res) => res,
+            Err(err) => return contract_error_to_response(&err),
+        };
+        let mark = admitted.mark;
+
+        let prepared = match prepare_upstream_call(
+            &state,
+            protocol,
+            admitted.login_mode,
+            &model,
+            &antigravity_action,
+            &headers,
+            &body,
+            refreshed_token.take(),
+        )
+        .await
+        {
+            Ok(p) => p,
             Err(err) => {
-                let reason = format!("upstream transport failed: {err}");
+                // Zero bytes sent upstream -> close as `NotForwarded` (never poisons bounded scopes).
+                let _ = state.journal.close_mark(
+                    mark.gateway_generation,
+                    mark.mark_seq,
+                    &MarkTerminal::NotForwarded {
+                        reason: err.to_string(),
+                    },
+                    unix_now_ms(),
+                );
+                return contract_error_to_response(&err);
+            }
+        };
+
+        let mut req_builder = state.client.post(&prepared.target_url);
+        for allowed_name in ALLOWED_CLIENT_FORWARD_HEADERS {
+            if *allowed_name == "anthropic-beta" && prepared.override_anthropic_beta.is_some() {
+                continue;
+            }
+            if let Some(val) = headers.get(*allowed_name) {
+                req_builder = req_builder.header(*allowed_name, val.as_bytes());
+            }
+        }
+        if let Some(merged_beta) = &prepared.override_anthropic_beta {
+            req_builder = req_builder.header("anthropic-beta", merged_beta);
+        }
+        if !headers.contains_key(header::CONTENT_TYPE) {
+            req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        for (h_name, h_val) in &prepared.injected_headers {
+            req_builder = req_builder.header(h_name, h_val);
+        }
+
+        // 6. Send upstream while respecting slice revocation and deadline.
+        let remaining_ms = admitted.deadline_unix_ms.saturating_sub(unix_now_ms());
+        let send_fut = req_builder.body(prepared.body).send();
+        let upstream_resp = tokio::select! {
+            biased;
+            true = wait_until_revoked(&mut revoke_rx) => {
                 let terminal = MarkTerminal::Unknown {
-                    reason: reason.clone(),
+                    reason: "slice_revoked_cut".to_owned(),
                     delivered: false,
                 };
                 let _ = state.journal.close_mark(
@@ -915,13 +1417,91 @@ async fn proxy_model_request(
                     unix_now_ms(),
                 );
                 return json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    GatewayRefusalCode::InvalidRequest,
-                    reason,
+                    StatusCode::FORBIDDEN,
+                    GatewayRefusalCode::AttemptFenced,
+                    "slice revoked while connecting upstream".to_owned(),
                     false,
                 );
             }
+            () = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
+                let terminal = MarkTerminal::Unknown {
+                    reason: "deadline_passed".to_owned(),
+                    delivered: false,
+                };
+                let _ = state.journal.close_mark(
+                    mark.gateway_generation,
+                    mark.mark_seq,
+                    &terminal,
+                    unix_now_ms(),
+                );
+                return json_error_response(
+                    StatusCode::FORBIDDEN,
+                    GatewayRefusalCode::DeadlinePassed,
+                    "slice deadline passed while awaiting upstream response".to_owned(),
+                    false,
+                );
+            }
+            res = send_fut => match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let reason = format!("upstream transport failed: {err}");
+                    let terminal = MarkTerminal::Unknown {
+                        reason: reason.clone(),
+                        delivered: false,
+                    };
+                    let _ = state.journal.close_mark(
+                        mark.gateway_generation,
+                        mark.mark_seq,
+                        &terminal,
+                        unix_now_ms(),
+                    );
+                    return json_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        GatewayRefusalCode::InvalidRequest,
+                        reason,
+                        false,
+                    );
+                }
+            }
+        };
+
+        // Reactive single-flight OAuth refresh on HTTP 401: close Mark 1 as
+        // `Rejected(401)`, rotate the token under lock, and retry ONCE under a
+        // freshly opened Mark 2.
+        if upstream_resp.status().as_u16() == 401
+            && attempt == 0
+            && let Some((provider, rejected_token)) = prepared.used_oauth_token
+            && let Some(store) = state.oauth_store.as_ref()
+        {
+            let _ = state.journal.close_mark(
+                mark.gateway_generation,
+                mark.mark_seq,
+                &MarkTerminal::Rejected {
+                    status_code: 401,
+                    reason: "upstream returned HTTP 401; refreshing OAuth token".to_owned(),
+                },
+                unix_now_ms(),
+            );
+            match store
+                .refresh_after_unauthorized(provider, &rejected_token)
+                .await
+            {
+                Ok(fresh) => {
+                    attempt = 1;
+                    refreshed_token = Some(fresh);
+                    continue;
+                }
+                Err(err) => return contract_error_to_response(&err),
+            }
         }
+
+        break (
+            mark,
+            admitted.model_rate,
+            admitted.deadline_unix_ms,
+            admitted.is_cost_bounded,
+            upstream_resp,
+        );
     };
 
     let status_u16 = upstream_resp.status().as_u16();

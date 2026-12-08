@@ -37,6 +37,22 @@ pub const HEADER_SLICE_ID: &str = "x-kata-slice-id";
 pub const HEADER_ATTEMPT_ID: &str = "x-kata-attempt-id";
 pub const HEADER_NODE_INCARNATION: &str = "x-kata-node-incarnation";
 pub const HEADER_LOGIN_MODE: &str = "x-kata-login-mode";
+/// Optional model declaration header used for `ModelProtocol::GoogleAntigravity`
+/// where standard Gemini request bodies carry the model name in the URL path
+/// rather than a top-level JSON field. Validated against `slice.allowed_models`.
+pub const HEADER_MODEL: &str = "x-kata-model";
+/// Optional upstream action header for `ModelProtocol::GoogleAntigravity`
+/// (strictly `"streamGenerateContent"` or `"generateContent"`).
+pub const HEADER_UPSTREAM_ACTION: &str = "x-kata-upstream-action";
+
+/// Prefix for Ed25519-signed WebSocket upgrade bearer envelopes carrying ZERO
+/// provider credentials (`Authorization: Bearer kata-ws-v1.<base64url(json)>`).
+pub const GATEWAY_WS_BEARER_PREFIX: &str = "kata-ws-v1.";
+
+/// SHA-256 hex digest of an empty byte slice (`""`), used when signing
+/// body-less `GET` WebSocket upgrade handshakes.
+pub const EMPTY_BODY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Retry-suppression header stamped `false` on every `Unknown` gateway error
 /// and on every streaming HTTP 200 head so `nanocode` / `kata-agent-nanocode`
@@ -177,26 +193,35 @@ impl CfAccessAuth {
 }
 
 /// Strict allowlist of client headers forwarded upstream by the gateway.
-/// Every credential header (`authorization`, `x-api-key`, `cookie`, etc.) is
-/// dropped before forwarding and replaced with the gateway's own credential.
+/// Every credential header (`authorization`, `x-api-key`, `x-goog-api-key`,
+/// `chatgpt-account-id`, `cookie`, `proxy-authorization`, etc.) is dropped
+/// before forwarding and replaced with the gateway's own credential.
 pub const ALLOWED_CLIENT_FORWARD_HEADERS: &[&str] = &[
     "content-type",
     "accept",
     "anthropic-version",
     "anthropic-beta",
     "openai-beta",
+    "x-openai-internal-codex-responses-lite",
+    "session-id",
+    "thread-id",
+    "x-client-request-id",
+    "x-codex-turn-state",
+    "x-responsesapi-include-timing-metrics",
 ];
 
 /// Supported model wire protocols spoken by `nanocode` (ADR 0003 §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelProtocol {
-    /// OpenAI Responses API (`/v1/responses`).
+    /// OpenAI Responses API (`/v1/responses`, HTTP/SSE and WebSocket).
     OpenAiResponses,
     /// Anthropic Messages API (`/v1/messages`).
     AnthropicMessages,
     /// OpenAI-compatible Chat Completions (`/v1/chat/completions`).
     OpenAiChatCompletions,
+    /// Google Gemini / Antigravity generateContent API (`/v1/antigravity`).
+    GoogleAntigravity,
 }
 
 impl ModelProtocol {
@@ -207,6 +232,7 @@ impl ModelProtocol {
             Self::OpenAiResponses => "/v1/responses",
             Self::AnthropicMessages => "/v1/messages",
             Self::OpenAiChatCompletions => "/v1/chat/completions",
+            Self::GoogleAntigravity => "/v1/antigravity",
         }
     }
 
@@ -217,6 +243,7 @@ impl ModelProtocol {
             "/v1/responses" => Some(Self::OpenAiResponses),
             "/v1/messages" => Some(Self::AnthropicMessages),
             "/v1/chat/completions" => Some(Self::OpenAiChatCompletions),
+            "/v1/antigravity" => Some(Self::GoogleAntigravity),
             _ => None,
         }
     }
@@ -228,6 +255,7 @@ impl ModelProtocol {
             Self::OpenAiResponses => "open_ai_responses",
             Self::AnthropicMessages => "anthropic_messages",
             Self::OpenAiChatCompletions => "open_ai_chat_completions",
+            Self::GoogleAntigravity => "google_antigravity",
         }
     }
 
@@ -238,6 +266,7 @@ impl ModelProtocol {
             "open_ai_responses" => Some(Self::OpenAiResponses),
             "anthropic_messages" => Some(Self::AnthropicMessages),
             "open_ai_chat_completions" => Some(Self::OpenAiChatCompletions),
+            "google_antigravity" => Some(Self::GoogleAntigravity),
             _ => None,
         }
     }
@@ -249,8 +278,15 @@ impl ModelProtocol {
 pub enum LoginMode {
     /// Provider API key held by the gateway.
     ApiKey,
-    /// Rotating OAuth subscription credential managed by the gateway's single refresher.
+    /// Rotating ChatGPT subscription OAuth credential managed by the gateway's single refresher.
+    #[serde(rename = "chat_gpt_oauth")]
     ChatGptOAuth,
+    /// Rotating Claude subscription OAuth credential managed by the gateway's single refresher.
+    #[serde(rename = "claude_oauth")]
+    ClaudeOAuth,
+    /// Rotating Google Antigravity / AI Plan OAuth credential managed by the gateway's single refresher.
+    #[serde(rename = "google_oauth")]
+    GoogleOAuth,
 }
 
 impl LoginMode {
@@ -260,6 +296,8 @@ impl LoginMode {
         match self {
             Self::ApiKey => "api_key",
             Self::ChatGptOAuth => "chat_gpt_oauth",
+            Self::ClaudeOAuth => "claude_oauth",
+            Self::GoogleOAuth => "google_oauth",
         }
     }
 
@@ -269,8 +307,19 @@ impl LoginMode {
         match raw {
             "api_key" => Some(Self::ApiKey),
             "chat_gpt_oauth" => Some(Self::ChatGptOAuth),
+            "claude_oauth" => Some(Self::ClaudeOAuth),
+            "google_oauth" => Some(Self::GoogleOAuth),
             _ => None,
         }
+    }
+
+    /// Whether this login mode uses a gateway-managed rotating OAuth subscription.
+    #[must_use]
+    pub const fn is_oauth(self) -> bool {
+        matches!(
+            self,
+            Self::ChatGptOAuth | Self::ClaudeOAuth | Self::GoogleOAuth
+        )
     }
 }
 
@@ -713,6 +762,97 @@ pub struct OAuthRefreshLockResponse {
     pub expires_at_unix_ms: u64,
 }
 
+/// Control-plane OAuth credential upsert request (`POST /control/v1/oauth/credentials`).
+/// Never logged or returned in status responses.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OAuthCredentialUpsertRequest {
+    /// OAuth provider mode (`"claude_oauth"`, `"chat_gpt_oauth"`, or `"google_oauth"`).
+    pub provider: String,
+    /// Current OAuth access token.
+    pub access_token: String,
+    /// Rotating OAuth refresh token.
+    pub refresh_token: String,
+    /// Optional Unix epoch ms when `access_token` expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Optional provider account UUID / ChatGPT account ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Optional provider organization UUID (Claude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    /// Granted OAuth scopes.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Whether the ChatGPT account uses FedRAMP routing.
+    #[serde(default)]
+    pub fedramp: bool,
+    /// Optional Google Cloud / Antigravity project ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthCredentialUpsertRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthCredentialUpsertRequest")
+            .field("provider", &self.provider)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field("account_id", &self.account_id)
+            .field("organization_id", &self.organization_id)
+            .field("scopes", &self.scopes)
+            .field("fedramp", &self.fedramp)
+            .field("project", &self.project)
+            .finish()
+    }
+}
+
+/// Safe metadata-only OAuth credential status returned by
+/// `GET /control/v1/oauth/credentials` (never exposes token material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OAuthCredentialStatus {
+    /// OAuth provider mode (`"claude_oauth"`, `"chat_gpt_oauth"`, or `"google_oauth"`).
+    pub provider: String,
+    /// Monotonic revision counter bumped on every upsert or token rotation.
+    pub revision: u64,
+    /// Optional Unix epoch ms when the current access token expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Whether a non-empty refresh token is stored.
+    pub has_refresh_token: bool,
+    /// Optional account ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Optional organization ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    /// Unix epoch ms when this credential row was last updated.
+    pub updated_at_unix_ms: u64,
+}
+
+/// Signed WebSocket upgrade envelope encoded inside
+/// `Authorization: Bearer kata-ws-v1.<base64url(json)>` when a WebSocket client
+/// cannot attach custom `x-kata-node-*` headers directly (zero provider secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WsAuthEnvelope {
+    /// Admitted node's Ed25519 verifying key (64 lowercase hex chars).
+    pub node_public_key_hex: String,
+    /// Ed25519 signature hex over `node_request_signing_bytes("GET", "/v1/responses", ..., EMPTY_BODY_SHA256_HEX)`.
+    pub signature_hex: String,
+    /// Unix epoch ms timestamp covered by the signature.
+    pub timestamp_ms: u64,
+    /// Control-granted spend slice ID.
+    pub slice_id: String,
+    /// Attempt ID bound to `slice_id`.
+    pub attempt_id: String,
+    /// Active node incarnation bound to `slice_id`.
+    pub node_incarnation: u64,
+    /// Optional login mode asserted by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_mode: Option<LoginMode>,
+}
+
 /// Effect verdict for a closed slice per ADR 0003 §5's settlement table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -807,6 +947,8 @@ pub fn export_gateway_schemas() -> serde_json::Value {
     add_schema!(ModelProtocol);
     add_schema!(NodeRevocationSyncRequest);
     add_schema!(NodeRevocationSyncResponse);
+    add_schema!(OAuthCredentialStatus);
+    add_schema!(OAuthCredentialUpsertRequest);
     add_schema!(OAuthRefreshLockRequest);
     add_schema!(OAuthRefreshLockResponse);
     add_schema!(ScopeBound);
@@ -816,6 +958,7 @@ pub fn export_gateway_schemas() -> serde_json::Value {
     add_schema!(SliceGrantResponse);
     add_schema!(SliceRefillRequest);
     add_schema!(SliceRevokeRequest);
+    add_schema!(WsAuthEnvelope);
 
     serde_json::json!({
         "protocol_version": GATEWAY_PROTOCOL_VERSION,
@@ -905,12 +1048,15 @@ mod tests {
         let bundle = export_gateway_schemas();
         assert_eq!(bundle["protocol_version"], GATEWAY_PROTOCOL_VERSION);
         let schemas = bundle["schemas"].as_object().unwrap();
-        assert_eq!(schemas.len(), 24);
+        assert_eq!(schemas.len(), 27);
         assert!(schemas.contains_key("SliceGrantRequest"));
         assert!(schemas.contains_key("MarkRecord"));
         assert!(schemas.contains_key("GatewayRefusalCode"));
         assert!(schemas.contains_key("AdmissionMirrorSnapshot"));
         assert!(schemas.contains_key("ModelPricingRate"));
+        assert!(schemas.contains_key("OAuthCredentialUpsertRequest"));
+        assert!(schemas.contains_key("OAuthCredentialStatus"));
+        assert!(schemas.contains_key("WsAuthEnvelope"));
     }
 
     #[test]

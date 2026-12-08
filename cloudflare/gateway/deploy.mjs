@@ -455,6 +455,21 @@ const bindings = [
   },
   {
     type: "plain_text",
+    name: "CHATGPT_BASE_URL",
+    text: env.CHATGPT_BASE_URL || "https://chatgpt.com/backend-api/codex",
+  },
+  {
+    type: "plain_text",
+    name: "GOOGLE_BASE_URL",
+    text: env.GOOGLE_BASE_URL || "https://generativelanguage.googleapis.com",
+  },
+  {
+    type: "plain_text",
+    name: "ANTIGRAVITY_BASE_URL",
+    text: env.ANTIGRAVITY_BASE_URL || "https://daily-cloudcode-pa.googleapis.com",
+  },
+  {
+    type: "plain_text",
     name: "ORPHAN_MARK_TIMEOUT_MS",
     text: env.ORPHAN_MARK_TIMEOUT_MS || "90000",
   },
@@ -465,6 +480,24 @@ if (env.ANTHROPIC_API_KEY) {
 }
 if (env.OPENAI_API_KEY) {
   bindings.push({ type: "secret_text", name: "OPENAI_API_KEY", text: env.OPENAI_API_KEY });
+}
+if (env.GOOGLE_API_KEY || env.GEMINI_API_KEY) {
+  bindings.push({
+    type: "secret_text",
+    name: "GOOGLE_API_KEY",
+    text: env.GOOGLE_API_KEY || env.GEMINI_API_KEY,
+  });
+}
+for (const secretName of [
+  "CLAUDE_OAUTH_JSON",
+  "CHATGPT_OAUTH_JSON",
+  "GOOGLE_OAUTH_JSON",
+  "GOOGLE_OAUTH_CLIENT_ID",
+  "GOOGLE_OAUTH_CLIENT_SECRET",
+]) {
+  if (env[secretName]) {
+    bindings.push({ type: "secret_text", name: secretName, text: env[secretName] });
+  }
 }
 
 const metadata = {

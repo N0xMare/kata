@@ -14,6 +14,7 @@ import {
   GATEWAY_PROTOCOL_VERSION,
   HEADER_ATTEMPT_ID,
   HEADER_LOGIN_MODE,
+  HEADER_MODEL,
   HEADER_NODE_INCARNATION,
   HEADER_NODE_PUBKEY,
   HEADER_NODE_SIG,
@@ -21,10 +22,12 @@ import {
   HEADER_SHOULD_RETRY,
   HEADER_SLICE_ID,
   HEADER_SLICE_LOW_WATER,
+  HEADER_UPSTREAM_ACTION,
   nodeRequestSigningBytes,
   type AdmissionMirrorSnapshot,
   type AdmissionMirrorSyncResponse,
   type GatewayErrorBody,
+  type OAuthCredentialStatus,
   type SliceClosedResponse,
   type SliceGrantRequest,
 } from "../../generated/types.ts";
@@ -116,19 +119,22 @@ async function signProxyRequest(opts: {
   });
 }
 
-test("generated gateway-schemas.json matches protocol version and exports all 24 schemas", () => {
+test("generated gateway-schemas.json matches protocol version and exports all 27 schemas", () => {
   const raw = readFileSync(new URL("../../generated/gateway-schemas.json", import.meta.url), "utf8");
   const parsed = JSON.parse(raw) as {
     protocol_version: number;
     schemas: Record<string, unknown>;
   };
   assert.equal(parsed.protocol_version, GATEWAY_PROTOCOL_VERSION);
-  assert.equal(Object.keys(parsed.schemas).length, 24);
+  assert.equal(Object.keys(parsed.schemas).length, 27);
   assert.ok("SliceGrantRequest" in parsed.schemas);
   assert.ok("MarkRecord" in parsed.schemas);
   assert.ok("GatewayRefusalCode" in parsed.schemas);
   assert.ok("AdmissionMirrorSnapshot" in parsed.schemas);
   assert.ok("ModelPricingRate" in parsed.schemas);
+  assert.ok("OAuthCredentialUpsertRequest" in parsed.schemas);
+  assert.ok("OAuthCredentialStatus" in parsed.schemas);
+  assert.ok("WsAuthEnvelope" in parsed.schemas);
 });
 
 test("Cloudflare Worker + GatewayDO enforces Ed25519 auth, credential injection, M0 F2 cross-slice bounds, M0 F3 no-retry, revocations, and alarm() orphan settlement", async () => {
@@ -1248,5 +1254,435 @@ test("Cloudflare L3 hardening: DO eviction preserves open mark & generation, ala
     kind: "unknown",
     reason: "deadline_passed",
     delivered: false,
+  });
+});
+
+test("Cloudflare GatewayDO S3 parity: single-flight OAuth refresh coalescing, Claude/ChatGPT OAuth, 401 new-mark refresh, and Google Antigravity", async () => {
+  const { adapter } = makeNodeSqliteAdapter();
+  const clockMs = 1_750_000_000_000;
+  const engine = new GatewayDOEngine(adapter, null, 90_000, clockMs);
+  const node = await generateEd25519NodeKeypair();
+
+  const env: GatewayWorkerEnv = {
+    KATA_GATEWAY_CONTROL_TOKEN: "cf-s3-control-token",
+    ANTHROPIC_BASE_URL: "https://mock-anthropic.test",
+    CHATGPT_BASE_URL: "https://mock-chatgpt.test/backend-api/codex",
+    GOOGLE_BASE_URL: "https://mock-google.test",
+    GOOGLE_API_KEY: "real-google-api-key-cf",
+    ANTIGRAVITY_BASE_URL: "https://mock-antigravity.test",
+    CLAUDE_OAUTH_URL: "https://mock-claude-oauth.test/token",
+    CHATGPT_ISSUER_URL: "https://mock-chatgpt-issuer.test",
+    GOOGLE_TOKEN_URL: "https://mock-google-oauth.test/token",
+  };
+
+  let claudeRefreshCalls = 0;
+  let chatgptRefreshCalls = 0;
+  let claudeRefreshRound = 0;
+  let forceNextClaude401 = false;
+  const seenUpstreamCalls: Array<{ url: string; headers: Headers; body: string }> = [];
+  const waitUntilPromises: Promise<unknown>[] = [];
+  const execCtx = {
+    waitUntil: (p: Promise<unknown>) => {
+      waitUntilPromises.push(p);
+    },
+  };
+
+  const mockFetch: FetchLike = async (input, init) => {
+    const hdrs = new Headers(init?.headers);
+    const bodyStr =
+      typeof init?.body === "string"
+        ? init.body
+        : init?.body instanceof Uint8Array
+          ? new TextDecoder().decode(init.body)
+          : "";
+    seenUpstreamCalls.push({ url: input, headers: hdrs, body: bodyStr });
+
+    if (input === "https://mock-claude-oauth.test/token") {
+      claudeRefreshCalls += 1;
+      claudeRefreshRound += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return Response.json({
+        access_token: `claude-access-r${claudeRefreshRound}`,
+        refresh_token: `claude-refresh-r${claudeRefreshRound}`,
+        expires_in: 3600,
+        account: { uuid: "acct-claude-1" },
+        organization: { uuid: "org-claude-1" },
+      });
+    }
+    if (input === "https://mock-chatgpt-issuer.test/oauth/token") {
+      chatgptRefreshCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return Response.json({
+        access_token: "chatgpt-access-rotated",
+        refresh_token: "chatgpt-refresh-rotated",
+        expires_in: 3600,
+      });
+    }
+    if (input.startsWith("https://mock-anthropic.test/v1/messages")) {
+      if (forceNextClaude401) {
+        forceNextClaude401 = false;
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      return Response.json({
+        id: "msg_oauth_ok",
+        type: "message",
+        usage: { input_tokens: 20, output_tokens: 10 },
+      });
+    }
+    if (input === "https://mock-chatgpt.test/backend-api/codex/responses") {
+      return Response.json({
+        id: "resp_chatgpt_ok",
+        status: "completed",
+        usage: { input_tokens: 15, output_tokens: 7 },
+      });
+    }
+    if (input.startsWith("https://mock-google.test/v1beta/models/gemini-2.5-pro:streamGenerateContent")) {
+      const enc = new TextEncoder();
+      const sse =
+        'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n\n' +
+        'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":12,"thoughtsTokenCount":3,"cachedContentTokenCount":5}}\n\n';
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode(sse));
+            c.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    if (input.startsWith("https://mock-antigravity.test/v1internal:generateContent")) {
+      return Response.json({
+        response: {
+          candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+          usageMetadata: { promptTokenCount: 18, candidatesTokenCount: 6 },
+        },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const handler = createGatewayFetchHandler(engine, env, mockFetch, () => clockMs, execCtx);
+
+  // 1. Control upsert of expired Claude & ChatGPT OAuth credentials + fresh Google OAuth.
+  for (const req of [
+    {
+      provider: "claude_oauth",
+      access_token: "claude-access-stale",
+      refresh_token: "claude-refresh-0",
+      expires_at_unix_ms: clockMs - 10_000,
+      account_id: "acct-claude-1",
+      organization_id: "org-claude-1",
+      scopes: ["user:profile", "user:inference"],
+      fedramp: false,
+      project: null,
+    },
+    {
+      provider: "chat_gpt_oauth",
+      access_token: "chatgpt-access-stale",
+      refresh_token: "chatgpt-refresh-0",
+      expires_at_unix_ms: clockMs - 10_000,
+      account_id: "acct-chatgpt-42",
+      organization_id: null,
+      scopes: [],
+      fedramp: false,
+      project: null,
+    },
+    {
+      provider: "google_oauth",
+      access_token: "google-access-fresh",
+      refresh_token: "google-refresh-0",
+      expires_at_unix_ms: clockMs + 3_600_000,
+      account_id: null,
+      organization_id: null,
+      scopes: [],
+      fedramp: false,
+      project: "proj-antigravity-9",
+    },
+  ]) {
+    const r = await handler(
+      new Request("https://gw.example.test/control/v1/oauth/credentials", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer cf-s3-control-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(req),
+      }),
+    );
+    assert.equal(r.status, 200);
+  }
+
+  // Metadata-only GET /control/v1/oauth/credentials NEVER exposes secret token values.
+  const listResp = await handler(
+    new Request("https://gw.example.test/control/v1/oauth/credentials", {
+      method: "GET",
+      headers: { authorization: "Bearer cf-s3-control-token" },
+    }),
+  );
+  assert.equal(listResp.status, 200);
+  const listText = await listResp.text();
+  assert.ok(!listText.includes("claude-access-stale"));
+  assert.ok(!listText.includes("claude-refresh-0"));
+  assert.ok(!listText.includes("chatgpt-refresh-0"));
+  const statuses = JSON.parse(listText) as OAuthCredentialStatus[];
+  assert.equal(statuses.length, 3);
+
+  // 2. Concurrent single-flight coalescing: 20 simultaneous calls -> EXACTLY 1 issuer refresh per provider!
+  const [claudeTokens, chatgptTokens] = await Promise.all([
+    Promise.all(
+      Array.from({ length: 20 }, () =>
+        engine.resolveOAuthCredential("claude_oauth", {
+          nowUnixMs: clockMs,
+          issuer: { claudeTokenUrl: env.CLAUDE_OAUTH_URL },
+          refreshFetch: mockFetch,
+        }),
+      ),
+    ),
+    Promise.all(
+      Array.from({ length: 20 }, () =>
+        engine.resolveOAuthCredential("chat_gpt_oauth", {
+          nowUnixMs: clockMs,
+          issuer: { chatgptIssuerUrl: env.CHATGPT_ISSUER_URL },
+          refreshFetch: mockFetch,
+        }),
+      ),
+    ),
+  ]);
+  assert.equal(claudeRefreshCalls, 1, "20 concurrent Claude refreshes must coalesce to 1");
+  assert.equal(chatgptRefreshCalls, 1, "20 concurrent ChatGPT refreshes must coalesce to 1");
+  assert.ok(claudeTokens.every((t) => t.access_token === "claude-access-r1" && t.revision === 2));
+  assert.ok(chatgptTokens.every((t) => t.access_token === "chatgpt-access-rotated" && t.revision === 2));
+
+  // 3. Claude OAuth proxy + reactive 401 refresh under NEW Mark 2!
+  engine.grantSlice(
+    {
+      slice_id: "sl-claude-oauth",
+      attempt_id: "att-claude-oauth",
+      lease_epoch: 1,
+      node_id: "node-s3",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "anthropic_messages",
+      login_mode: "claude_oauth",
+      allowed_models: ["claude-sonnet-4"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    clockMs,
+  );
+  forceNextClaude401 = true;
+  const claudeResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/messages",
+      sliceId: "sl-claude-oauth",
+      attemptId: "att-claude-oauth",
+      nodeIncarnation: 1,
+      loginMode: "claude_oauth",
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        authorization: "Bearer decoy-node-token",
+        "anthropic-beta": "prompt-caching-2024-07-31",
+      },
+      body: { model: "claude-sonnet-4", max_tokens: 64 },
+    }),
+  );
+  assert.equal(claudeResp.status, 200);
+  assert.equal(claudeRefreshCalls, 2, "401 must trigger exactly one reactive refresh");
+  const claudeMarks = engine.listMarks("sl-claude-oauth");
+  assert.equal(claudeMarks.length, 2, "401 refresh must open a new Mark 2");
+  assert.equal(claudeMarks[0].terminal.kind, "rejected");
+  assert.equal(claudeMarks[1].terminal.kind, "completed");
+  const lastClaudeUpstream = seenUpstreamCalls
+    .filter((c) => c.url.startsWith("https://mock-anthropic.test"))
+    .at(-1)!;
+  assert.equal(lastClaudeUpstream.url, "https://mock-anthropic.test/v1/messages?beta=true");
+  assert.equal(lastClaudeUpstream.headers.get("authorization"), "Bearer claude-access-r2");
+  assert.equal(
+    lastClaudeUpstream.headers.get("anthropic-beta"),
+    "prompt-caching-2024-07-31,oauth-2025-04-20",
+  );
+
+  // 4. ChatGPT OAuth proxy -> ChatGPT backend URL + ChatGPT-Account-ID header!
+  engine.grantSlice(
+    {
+      slice_id: "sl-chatgpt-oauth",
+      attempt_id: "att-chatgpt-oauth",
+      lease_epoch: 1,
+      node_id: "node-s3",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "open_ai_responses",
+      login_mode: "chat_gpt_oauth",
+      allowed_models: ["gpt-5.4"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    clockMs,
+  );
+  const chatgptResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/responses",
+      sliceId: "sl-chatgpt-oauth",
+      attemptId: "att-chatgpt-oauth",
+      nodeIncarnation: 1,
+      loginMode: "chat_gpt_oauth",
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: { "chatgpt-account-id": "decoy-acct" },
+      body: { model: "gpt-5.4", input: "hi" },
+    }),
+  );
+  assert.equal(chatgptResp.status, 200);
+  const lastChatGptUpstream = seenUpstreamCalls
+    .filter((c) => c.url.includes("mock-chatgpt.test"))
+    .at(-1)!;
+  assert.equal(
+    lastChatGptUpstream.headers.get("authorization"),
+    "Bearer chatgpt-access-rotated",
+  );
+  assert.equal(lastChatGptUpstream.headers.get("chatgpt-account-id"), "acct-chatgpt-42");
+
+  // 5. Google Antigravity proxy (`api_key` SSE + `google_oauth` JSON + invalid action refusal).
+  engine.grantSlice(
+    {
+      slice_id: "sl-ag-apikey",
+      attempt_id: "att-ag-apikey",
+      lease_epoch: 1,
+      node_id: "node-s3",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "google_antigravity",
+      login_mode: "api_key",
+      allowed_models: ["gemini-2.5-pro"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    clockMs,
+  );
+  const badActionResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/antigravity",
+      sliceId: "sl-ag-apikey",
+      attemptId: "att-ag-apikey",
+      nodeIncarnation: 1,
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        [HEADER_MODEL]: "gemini-2.5-pro",
+        [HEADER_UPSTREAM_ACTION]: "deleteModel",
+      },
+      body: { contents: [] },
+    }),
+  );
+  assert.equal(badActionResp.status, 403);
+
+  const agStreamResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/antigravity",
+      sliceId: "sl-ag-apikey",
+      attemptId: "att-ag-apikey",
+      nodeIncarnation: 1,
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        "x-goog-api-key": "decoy-google-key",
+        [HEADER_MODEL]: "gemini-2.5-pro",
+        [HEADER_UPSTREAM_ACTION]: "streamGenerateContent",
+      },
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    }),
+    execCtx,
+  );
+  assert.equal(agStreamResp.status, 200);
+  await agStreamResp.text();
+  await Promise.all(waitUntilPromises);
+  const agApiCall = seenUpstreamCalls
+    .filter((c) => c.url.includes("mock-google.test"))
+    .at(-1)!;
+  assert.equal(agApiCall.headers.get("x-goog-api-key"), "real-google-api-key-cf");
+  assert.deepEqual(engine.listMarks("sl-ag-apikey")[0].terminal, {
+    kind: "completed",
+    usage: {
+      input_tokens: 30,
+      output_tokens: 15,
+      cache_read_tokens: 5,
+      cache_creation_tokens: 0,
+      cost_micros: null,
+    },
+    delivered: true,
+  });
+
+  engine.grantSlice(
+    {
+      slice_id: "sl-ag-oauth",
+      attempt_id: "att-ag-oauth",
+      lease_epoch: 1,
+      node_id: "node-s3",
+      node_public_key_hex: node.publicKeyHex,
+      node_incarnation: 1,
+      node_generation: 1,
+      protocol: "google_antigravity",
+      login_mode: "google_oauth",
+      allowed_models: ["gemini-2.5-pro"],
+      deadline_unix_ms: clockMs + 60_000,
+      scopes: [],
+      grant_tokens: 1_000,
+      grant_cost_micros: null,
+    },
+    clockMs,
+  );
+  const agOAuthResp = await handler(
+    await signProxyRequest({
+      url: "https://gw.example.test",
+      path: "/v1/antigravity",
+      sliceId: "sl-ag-oauth",
+      attemptId: "att-ag-oauth",
+      nodeIncarnation: 1,
+      loginMode: "google_oauth",
+      nowMs: clockMs,
+      nodePublicKeyHex: node.publicKeyHex,
+      nodePrivateKey: node.privateKey,
+      extraHeaders: {
+        [HEADER_MODEL]: "gemini-2.5-pro",
+        [HEADER_UPSTREAM_ACTION]: "generateContent",
+      },
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+    }),
+  );
+  assert.equal(agOAuthResp.status, 200);
+  const agOAuthCall = seenUpstreamCalls
+    .filter((c) => c.url.includes("mock-antigravity.test"))
+    .at(-1)!;
+  assert.equal(agOAuthCall.headers.get("authorization"), "Bearer google-access-fresh");
+  assert.equal(JSON.parse(agOAuthCall.body).project, "proj-antigravity-9");
+  assert.deepEqual(engine.listMarks("sl-ag-oauth")[0].terminal, {
+    kind: "completed",
+    usage: {
+      input_tokens: 18,
+      output_tokens: 6,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      cost_micros: null,
+    },
+    delivered: true,
   });
 });

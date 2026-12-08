@@ -171,20 +171,23 @@ pub(super) async fn execute_agent_turn(
 
     // THE CREDENTIAL — on a remote node with a control-granted Model Gateway
     // slice, authenticate solely via the node's Ed25519 key (zero vendor keys
-    // on the worker). Otherwise perform the local worker's credential lift.
-    let credential = if let Some(gw_cred) = execution
+    // on the worker). When a gateway URL is configured on the node, missing
+    // slices refuse fail-closed without ever touching local login files or env.
+    let credential = match execution
         .credentials
         .resolve_remote_gateway(&frame.attempt_id.to_string())
     {
-        gw_cred
-    } else {
-        resolve_agent_credential_off_runtime(turn, execution.credentials)
+        Ok(Some(gw_cred)) => gw_cred,
+        Err(error) => {
+            return Err(CapsuleAttemptRefusal::before_the_container(error));
+        }
+        Ok(None) => resolve_agent_credential_off_runtime(turn, execution.credentials)
             .await
             .map_err(|error| {
                 CapsuleAttemptRefusal::before_the_container(KataError::Validation(format!(
                     "{error}"
                 )))
-            })?
+            })?,
     };
     // THE SCRUB LIST — every loaded VALUE the attempt carries. A provider
     // can echo a key into an error, and the refusal reason quoting that error

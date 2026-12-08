@@ -4530,6 +4530,7 @@ async fn a_post_head_stream_cut_marked_not_to_retry_is_sent_once() {
             node_signing_key: gw_sk,
             refill_requester: None,
             cf_access: None,
+            use_websocket: false,
         },
     ))));
     let (mut session, _witness) = open(&NanocodeAdapter::openai(), DoubleConfig::default());

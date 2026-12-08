@@ -43,7 +43,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use kata_crypto::SigningKey;
@@ -101,6 +101,29 @@ pub struct AgentCredentialSource {
     /// Optional credential-free Model Gateway binding populated by
     /// `kata-worker connect` after mutual Ed25519 handshake with `kata-control`.
     remote_gateway: Arc<OnceLock<RemoteGatewayContext>>,
+    /// Configured Model Gateway URL (`--gateway-url` / `KATA_GATEWAY_URL`).
+    /// When set, this execution node operates in strict zero-credential mode:
+    /// it REFUSES to read or load ANY local provider API key or login file from
+    /// disk or environment (even if `~/.config/kata/logins/` exists).
+    strict_gateway_url: Arc<OnceLock<String>>,
+    /// Latched once a remote Model Gateway slice grant is delivered on this
+    /// worker so no subsequent attempt can silently fall back to local files.
+    gateway_mode_latched: Arc<AtomicBool>,
+}
+
+/// Environment variable that pins a worker to strict zero-credential Model Gateway mode.
+pub const ENV_GATEWAY_URL: &str = "KATA_GATEWAY_URL";
+
+/// Optional environment toggle enabling authenticated WebSocket Responses
+/// (`GET /v1/responses`) for gateway-routed OpenAI turns.
+pub const ENV_GATEWAY_USE_WEBSOCKET: &str = "KATA_GATEWAY_USE_WEBSOCKET";
+
+fn extract_gateway_url_from_env(env: &BTreeMap<OsString, OsString>) -> Option<String> {
+    env.get(OsStr::new(ENV_GATEWAY_URL))
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned())
 }
 
 impl AgentCredentialSource {
@@ -113,13 +136,24 @@ impl AgentCredentialSource {
     /// a variable that is not UTF-8 — an `env:` key's or any other — neither
     /// panics the worker nor reaches a message;
     /// [`resolve_agent_credential`] refuses such a key by the variable's name.
+    ///
+    /// When `KATA_GATEWAY_URL` is set in the environment, strict zero-credential
+    /// gateway mode is automatically latched at construction so local login
+    /// files and vendor API keys are never read.
     #[must_use]
     pub fn ambient() -> Self {
+        let env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let strict_gateway_url = Arc::new(OnceLock::new());
+        if let Some(url) = extract_gateway_url_from_env(&env) {
+            let _ = strict_gateway_url.set(url);
+        }
         Self {
-            env: std::env::vars_os().collect(),
+            env,
             logins_dir: None,
             login_issuer: kata_agent_nanocode::credential::Issuer::default(),
             remote_gateway: Arc::new(OnceLock::new()),
+            strict_gateway_url,
+            gateway_mode_latched: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -135,25 +169,124 @@ impl AgentCredentialSource {
         self
     }
 
+    /// Configure a Model Gateway URL on this execution node, enforcing strict
+    /// zero-credential posture (ADR 0003 §5 S3): this node will REFUSE to read
+    /// or load any local provider API key or login file from disk or env, even
+    /// if `~/.config/kata/logins/` exists.
+    #[must_use]
+    pub fn with_gateway_url(self, gateway_url: impl Into<String>) -> Self {
+        self.enforce_gateway_url(gateway_url);
+        self
+    }
+
+    /// Enforce strict zero-credential Model Gateway mode at runtime (e.g. from
+    /// `--gateway-url`).
+    pub fn enforce_gateway_url(&self, gateway_url: impl Into<String>) {
+        let trimmed = gateway_url.into().trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() {
+            let _ = self.strict_gateway_url.set(trimmed);
+            self.gateway_mode_latched.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether this execution node is locked to zero-credential Model Gateway
+    /// posture and MUST refuse every local provider credential or login file.
+    #[must_use]
+    pub fn is_zero_credential_gateway_enforced(&self) -> bool {
+        self.strict_gateway_url.get().is_some()
+            || self.gateway_mode_latched.load(Ordering::Acquire)
+            || self
+                .remote_gateway
+                .get()
+                .is_some_and(|ctx| ctx.cf_access.is_some())
+    }
+
+    /// Configured strict Model Gateway URL, if set.
+    #[must_use]
+    pub fn strict_gateway_url(&self) -> Option<&str> {
+        self.strict_gateway_url.get().map(String::as_str)
+    }
+
     /// Bind a remote Model Gateway context after `RemoteNodeClient::connect`
     /// succeeds. Calling once attaches the node's Ed25519 signing identity and
     /// live slice map without requiring any vendor credentials on the worker.
     pub fn bind_remote_gateway(&self, ctx: RemoteGatewayContext) {
+        if ctx.cf_access.is_some() {
+            self.gateway_mode_latched.store(true, Ordering::Release);
+        }
         let _ = self.remote_gateway.set(ctx);
     }
 
-    /// If `kata-control` delivered a credential-free Model Gateway slice grant
-    /// for `attempt_id`, resolve it into a signed [`kata_agent_nanocode::HarnessAuth::Gateway`]
-    /// carrier holding zero vendor credentials.
-    #[must_use]
-    pub fn resolve_remote_gateway(&self, attempt_id: &str) -> Option<ResolvedAgentCredential> {
-        let ctx = self.remote_gateway.get()?;
-        let grant = ctx.slices.lock().remove(attempt_id)?;
+    /// Resolve a credential-free Model Gateway slice grant for `attempt_id`.
+    ///
+    /// * Returns `Ok(Some(_))` when a control-granted slice exists for
+    ///   `attempt_id` (zero local credential files or env keys touched).
+    /// * Returns `Err(KataError::Validation("credential_unavailable: zero_credential_gateway_node: ..."))`
+    ///   when strict zero-credential gateway mode is enforced (`--gateway-url` /
+    ///   `KATA_GATEWAY_URL` / prior gateway slice) and no valid slice grant
+    ///   exists or the grant's URL does not match the configured gateway.
+    /// * Returns `Ok(None)` ONLY on standalone local workers with no gateway
+    ///   configured.
+    pub fn resolve_remote_gateway(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Option<ResolvedAgentCredential>, KataError> {
+        let grant_opt = self
+            .remote_gateway
+            .get()
+            .and_then(|ctx| ctx.slices.lock().remove(attempt_id).map(|g| (ctx, g)));
+        let Some((ctx, grant)) = grant_opt else {
+            if self.is_zero_credential_gateway_enforced() {
+                return Err(KataError::Validation(format!(
+                    "credential_unavailable: zero_credential_gateway_node: this execution node \
+                     is configured with a Model Gateway URL ({}) and refuses to read any local \
+                     provider API key or login file from disk or environment; attempt \
+                     {attempt_id:?} arrived without a control-granted Model Gateway slice",
+                    self.strict_gateway_url().unwrap_or("<gateway-mode>"),
+                )));
+            }
+            return Ok(None);
+        };
+
+        self.gateway_mode_latched.store(true, Ordering::Release);
+        let grant_url = grant.gateway_url.trim().trim_end_matches('/').to_owned();
+        if grant_url.is_empty() {
+            return Err(KataError::Validation(format!(
+                "credential_unavailable: zero_credential_gateway_node: slice {:?} carries an \
+                 empty gateway_url",
+                grant.slice_id
+            )));
+        }
+        if let Some(expected) = self.strict_gateway_url()
+            && !gateway_urls_equivalent(&grant_url, expected)
+        {
+            return Err(KataError::Validation(format!(
+                "credential_unavailable: zero_credential_gateway_node: slice {:?} targets \
+                 gateway {grant_url:?}, which does not match this node's configured gateway \
+                 {expected:?}",
+                grant.slice_id
+            )));
+        }
+
         let login_mode = kata_gateway_contract::LoginMode::parse_str(&grant.login_mode)
-            .unwrap_or(kata_gateway_contract::LoginMode::ApiKey);
+            .ok_or_else(|| {
+                KataError::Validation(format!(
+                    "credential_unavailable: zero_credential_gateway_node: slice {:?} declared \
+                     unknown gateway login_mode {:?}",
+                    grant.slice_id, grant.login_mode
+                ))
+            })?;
+        let use_websocket = grant_url.starts_with("ws://")
+            || grant_url.starts_with("wss://")
+            || self
+                .env_value(ENV_GATEWAY_USE_WEBSOCKET)
+                .and_then(OsStr::to_str)
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
         let auth =
             kata_agent_nanocode::HarnessAuth::gateway(kata_agent_nanocode::GatewayAuthConfig {
-                base_url: grant.gateway_url,
+                base_url: grant_url,
                 slice_id: grant.slice_id,
                 attempt_id: grant.attempt_id,
                 node_incarnation: ctx.node_incarnation.load(Ordering::Acquire),
@@ -161,11 +294,12 @@ impl AgentCredentialSource {
                 node_signing_key: ctx.node_signing_key.clone(),
                 refill_requester: ctx.refill_requester.clone(),
                 cf_access: ctx.cf_access.clone(),
+                use_websocket,
             });
-        Some(ResolvedAgentCredential {
+        Ok(Some(ResolvedAgentCredential {
             turn_credential: Some(kata_types::agent::HarnessCredential::new(auth)),
             lifted: Vec::new(),
-        })
+        }))
     }
 
     /// A source with `env` as its whole lookup table — the cell constructor; an
@@ -174,14 +308,21 @@ impl AgentCredentialSource {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_test(env: BTreeMap<String, String>) -> Self {
+        let raw_env: BTreeMap<OsString, OsString> = env
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        let strict_gateway_url = Arc::new(OnceLock::new());
+        if let Some(url) = extract_gateway_url_from_env(&raw_env) {
+            let _ = strict_gateway_url.set(url);
+        }
         Self {
-            env: env
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect(),
+            env: raw_env,
             logins_dir: None,
             login_issuer: kata_agent_nanocode::credential::Issuer::default(),
             remote_gateway: Arc::new(OnceLock::new()),
+            strict_gateway_url,
+            gateway_mode_latched: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -244,6 +385,17 @@ pub fn resolve_agent_credential(
     turn: &AgentTurnSpec,
     source: &AgentCredentialSource,
 ) -> Result<ResolvedAgentCredential, KataError> {
+    // ADR 0003 §5 S3: when a gateway URL is configured on this execution node,
+    // strictly refuse to read ANY local provider API key or login file from disk
+    // or environment — even if `~/.config/kata/logins/` or `env:<VAR>` exists!
+    if source.is_zero_credential_gateway_enforced() {
+        return Err(KataError::Validation(format!(
+            "credential_unavailable: zero_credential_gateway_node: this execution node is \
+             configured with a Model Gateway URL ({}) and refuses to load any local provider \
+             credential or login file from disk or environment",
+            source.strict_gateway_url().unwrap_or("<gateway-mode>"),
+        )));
+    }
     // The harness is served by the credential its turn names and nothing
     // else: a turn deserialized off the wire skipped the CHECK and the
     // assembly that refuse one naming none, so it is refused here, before the
@@ -281,6 +433,22 @@ pub fn resolve_agent_credential(
             source,
         ),
     }
+}
+
+/// Compare two gateway base URLs allowing `http://`<->`ws://` and
+/// `https://`<->`wss://` scheme equivalence for the same host/path.
+fn gateway_urls_equivalent(a: &str, b: &str) -> bool {
+    fn normalize(url: &str) -> String {
+        let trimmed = url.trim().trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            trimmed.to_owned()
+        }
+    }
+    normalize(a) == normalize(b)
 }
 
 /// An `env:<VAR>` API key's value, with the name and the mode judged first.
@@ -985,5 +1153,327 @@ mod tests {
             .expect_err("a key that is not UTF-8 refuses");
             println!("refusal: {error}");
         }
+    }
+
+    /// **Strict zero-credential execution node posture (ADR 0003 §5 S3):**
+    /// plants decoy login files under a temp `XDG_CONFIG_HOME/kata/logins` AND
+    /// decoy env API keys, configures `AgentCredentialSource` with a gateway URL
+    /// (`with_gateway_url` and `KATA_GATEWAY_URL`), and proves:
+    /// 1. Without a slice grant, both `resolve_remote_gateway` and
+    ///    `resolve_agent_credential` refuse `zero_credential_gateway_node`
+    ///    WITHOUT ever reading or leaking any decoy login file or env key.
+    /// 2. With a mismatched slice `gateway_url`, `resolve_remote_gateway`
+    ///    refuses `zero_credential_gateway_node`.
+    /// 3. With a valid slice grant, runs a gateway-routed model call through a
+    ///    real local Ed25519-verifying gateway proxy + mock upstream + SQLite
+    ///    mark DB, asserting the decoy login file was NEVER used/modified AND
+    ///    the gateway injected the real upstream credential + recorded the mark!
+    #[tokio::test]
+    async fn strict_zero_credential_gateway_node_refuses_decoy_logins_and_routes_via_gateway() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let xdg_dir = tmp.path().join("xdg");
+        let decoy_logins_dir = xdg_dir.join("kata").join("logins");
+        let decoy_anth_content = "sk-ant-DECOY-LOCAL-LOGIN-NEVER-USE\n";
+        let decoy_oai_content = "sk-oai-DECOY-LOCAL-LOGIN-NEVER-USE\n";
+        write_kata_login(&decoy_logins_dir, "anthropic-api-key", decoy_anth_content);
+        write_kata_login(&decoy_logins_dir, "openai-api-key", decoy_oai_content);
+        let decoy_anth_path = decoy_logins_dir.join("anthropic-api-key");
+        let decoy_mtime_before = std::fs::metadata(&decoy_anth_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // Start mock upstream server capturing injected headers.
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_seen_key = Arc::new(Mutex::new(String::new()));
+        let up_key_cap = Arc::clone(&upstream_seen_key);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for line in text.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("x-api-key")
+                    {
+                        *up_key_cap.lock() = v.trim().to_owned();
+                    }
+                }
+                let body = r#"{"id":"msg_real","type":"message","usage":{"input_tokens":14,"output_tokens":6}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Start local Ed25519-verifying gateway server writing durable marks to SQLite.
+        let gw_db_path = tmp.path().join("gateway-marks.db");
+        {
+            let conn = rusqlite::Connection::open(&gw_db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE marks (slice_id TEXT NOT NULL, attempt_id TEXT NOT NULL, status TEXT NOT NULL, tokens INTEGER NOT NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_url = format!("http://{gw_addr}");
+        let node_sk = SigningKey::from_seed([91u8; 32]);
+        let expected_vk = node_sk.verifying_key();
+        let gw_db_for_srv = gw_db_path.clone();
+        let gw_saw_client_auth = Arc::new(AtomicBool::new(false));
+        let gw_auth_flag = Arc::clone(&gw_saw_client_auth);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = gw_listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let split = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    assert!(n > 0, "eof before http headers");
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+                let mut hdrs = HashMap::<String, String>::new();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let content_len: usize = hdrs
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                while raw.len() < split + 4 + content_len {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    assert!(n > 0, "eof before full http body");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let body = &raw[split + 4..split + 4 + content_len];
+                if hdrs.contains_key("x-api-key") || hdrs.contains_key("authorization") {
+                    gw_auth_flag.store(true, Ordering::SeqCst);
+                }
+                // Verify Ed25519 node signature over canonical preimage.
+                let slice_id = hdrs.get(kata_gateway_contract::HEADER_SLICE_ID).unwrap();
+                let attempt_id = hdrs.get(kata_gateway_contract::HEADER_ATTEMPT_ID).unwrap();
+                let inc: u64 = hdrs
+                    .get(kata_gateway_contract::HEADER_NODE_INCARNATION)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let ts: u64 = hdrs
+                    .get(kata_gateway_contract::HEADER_NODE_TIMESTAMP)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let sig_hex = hdrs.get(kata_gateway_contract::HEADER_NODE_SIG).unwrap();
+                let sig_arr: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
+                let body_sha = {
+                    use sha2::Digest as _;
+                    hex::encode(sha2::Sha256::digest(body))
+                };
+                let preimage = kata_gateway_contract::node_request_signing_bytes(
+                    "POST",
+                    "/v1/messages",
+                    slice_id,
+                    attempt_id,
+                    inc,
+                    ts,
+                    &body_sha,
+                );
+                expected_vk
+                    .verify(&preimage, &kata_crypto::Signature::from_bytes(sig_arr))
+                    .expect("gateway verifies node Ed25519 signature");
+
+                // Forward to mock upstream injecting the REAL gateway-held API key!
+                let mut up = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+                let up_req = format!(
+                    "POST /v1/messages HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Type: application/json\r\nx-api-key: sk-ant-REAL-GATEWAY-INJECTED-KEY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                up.write_all(up_req.as_bytes()).await.unwrap();
+                up.write_all(body).await.unwrap();
+                let mut up_resp = Vec::new();
+                let _ = up.read_to_end(&mut up_resp).await;
+
+                // Record durable mark in SQLite.
+                let conn = rusqlite::Connection::open(&gw_db_for_srv).unwrap();
+                conn.execute(
+                    "INSERT INTO marks (slice_id, attempt_id, status, tokens) VALUES (?1, ?2, 'completed', 20)",
+                    rusqlite::params![slice_id, attempt_id],
+                )
+                .unwrap();
+
+                let _ = sock.write_all(&up_resp).await;
+            }
+        });
+
+        // Build AgentCredentialSource with BOTH decoy env keys, decoy XDG_CONFIG_HOME,
+        // decoy logins_dir, AND `KATA_GATEWAY_URL` enforcing strict zero-credential posture!
+        let env = BTreeMap::from([
+            ("XDG_CONFIG_HOME".to_owned(), xdg_dir.display().to_string()),
+            (
+                "ANTHROPIC_API_KEY".to_owned(),
+                "sk-ant-DECOY-ENV-NEVER-USE".to_owned(),
+            ),
+            (
+                "OPENAI_API_KEY".to_owned(),
+                "sk-oai-DECOY-ENV-NEVER-USE".to_owned(),
+            ),
+            (ENV_GATEWAY_URL.to_owned(), gw_url.clone()),
+        ]);
+        let source = AgentCredentialSource::for_test(env).with_logins_dir(
+            crate::owner_home::KataLoginsDir::Resolved(decoy_logins_dir.clone()),
+        );
+        assert!(source.is_zero_credential_gateway_enforced());
+
+        // 1. Direct `resolve_agent_credential` MUST refuse BOTH `kata_login` and `env:`!
+        for src in [
+            CredentialSource::KataLogin,
+            CredentialSource::EnvVar {
+                var: SmolStr::new("ANTHROPIC_API_KEY"),
+            },
+        ] {
+            let err = resolve_agent_credential(
+                &turn(AdapterKind::NanocodeAnthropic, CredentialMode::ApiKey, src),
+                &source,
+            )
+            .err()
+            .expect("strict gateway node must refuse local credential resolution")
+            .to_string();
+            assert!(err.contains("zero_credential_gateway_node"), "{err}");
+            assert!(
+                !err.contains("DECOY"),
+                "error must never leak decoy secret: {err}"
+            );
+        }
+
+        // 2. `resolve_remote_gateway` with NO slice grant MUST refuse fail-closed!
+        let missing_err = source
+            .resolve_remote_gateway("att-missing")
+            .err()
+            .expect("missing slice on strict gateway node must refuse")
+            .to_string();
+        assert!(
+            missing_err.contains("zero_credential_gateway_node"),
+            "{missing_err}"
+        );
+
+        // 3. Bind remote gateway context with a mismatched-URL slice -> refused!
+        let slices = Arc::new(Mutex::new(HashMap::new()));
+        slices.lock().insert(
+            "att-wrong-url".to_owned(),
+            GatewaySliceGrant {
+                slice_id: "sl-wrong".to_owned(),
+                attempt_id: "att-wrong-url".to_owned(),
+                gateway_url: "http://127.0.0.1:9".to_owned(),
+                login_mode: "api_key".to_owned(),
+            },
+        );
+        slices.lock().insert(
+            "att-real".to_owned(),
+            GatewaySliceGrant {
+                slice_id: "sl-real".to_owned(),
+                attempt_id: "att-real".to_owned(),
+                gateway_url: gw_url.clone(),
+                login_mode: "api_key".to_owned(),
+            },
+        );
+        source.bind_remote_gateway(RemoteGatewayContext {
+            node_signing_key: node_sk,
+            node_incarnation: Arc::new(AtomicU64::new(4)),
+            slices,
+            refill_requester: None,
+            cf_access: None,
+        });
+
+        let mismatch_err = source
+            .resolve_remote_gateway("att-wrong-url")
+            .err()
+            .expect("mismatched gateway_url must refuse")
+            .to_string();
+        assert!(
+            mismatch_err.contains("zero_credential_gateway_node"),
+            "{mismatch_err}"
+        );
+
+        // 4. Valid slice grant resolves credential-free `HarnessAuth::Gateway`, signs & sends
+        //    through the local gateway -> upstream sees ONLY real gateway key, mark recorded,
+        //    and decoy login file was NEVER used or touched!
+        let resolved = source
+            .resolve_remote_gateway("att-real")
+            .expect("valid slice resolves")
+            .expect("returns gateway credential");
+        assert!(
+            resolved.lifted_values().is_empty(),
+            "credential-free node must lift ZERO vendor secrets"
+        );
+        let harness = resolved
+            .turn_credential
+            .as_ref()
+            .expect("harness credential");
+        let Some(kata_agent_nanocode::HarnessAuth::Gateway(gw_cfg)) =
+            harness.downcast_ref::<kata_agent_nanocode::HarnessAuth>()
+        else {
+            panic!("expected HarnessAuth::Gateway");
+        };
+        let req_body = br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[]}"#;
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        let signed_hdrs = gw_cfg.sign_request_headers("/v1/messages", req_body, now_ms);
+        let client = reqwest::Client::new();
+        let mut req = client
+            .post(format!("{}/v1/messages", gw_cfg.base_url))
+            .header("content-type", "application/json");
+        for (k, v) in signed_hdrs {
+            req = req.header(k, v);
+        }
+        let resp = req.body(req_body.to_vec()).send().await.expect("send");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // Assert against independent witnesses: upstream header, gateway auth check,
+        // read-only SQLite mark DB, and untouched decoy login file!
+        assert!(
+            !gw_saw_client_auth.load(Ordering::SeqCst),
+            "node must send ZERO client credential headers"
+        );
+        assert_eq!(
+            *upstream_seen_key.lock(),
+            "sk-ant-REAL-GATEWAY-INJECTED-KEY",
+            "gateway must inject the real credential, never the decoy"
+        );
+        let ro = rusqlite::Connection::open_with_flags(
+            &gw_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (status, tokens): (String, i64) = ro
+            .query_row(
+                "SELECT status, tokens FROM marks WHERE slice_id = 'sl-real' AND attempt_id = 'att-real'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("gateway recorded durable mark");
+        assert_eq!(status, "completed");
+        assert_eq!(tokens, 20);
+        assert_eq!(
+            std::fs::read_to_string(&decoy_anth_path).unwrap(),
+            decoy_anth_content
+        );
+        assert_eq!(
+            std::fs::metadata(&decoy_anth_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            decoy_mtime_before
+        );
     }
 }

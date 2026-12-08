@@ -68,15 +68,49 @@ pub fn is_json_error_payload(protocol: ModelProtocol, val: &serde_json::Value) -
                 return Some(extract_error_message(val, "openai_chat_json_error"));
             }
         }
+        ModelProtocol::GoogleAntigravity => {
+            if val.get("error").is_some_and(|e| !e.is_null())
+                || val
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .is_some_and(|e| !e.is_null())
+                || matches!(
+                    val.get("status").and_then(serde_json::Value::as_str),
+                    Some("failed")
+                )
+            {
+                return Some(extract_error_message(val, "google_antigravity_json_error"));
+            }
+        }
     }
     None
 }
 
 /// Extract 4-bucket wire usage from a single JSON object (plain JSON response
-/// or one SSE `data:` frame) across Anthropic Messages, OpenAI Responses, and
-/// OpenAI-compatible Chat Completions (including OpenRouter USD `usage.cost`).
+/// or one SSE `data:` frame) across Anthropic Messages, OpenAI Responses,
+/// OpenAI-compatible Chat Completions (including OpenRouter USD `usage.cost`),
+/// and Google Gemini / Antigravity (`usageMetadata` & `interaction.usage`).
 #[must_use]
 pub fn extract_usage_from_json(val: &serde_json::Value) -> MarkUsage {
+    if let Some(meta) = val
+        .get("usageMetadata")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("usageMetadata"))
+                .filter(|v| v.is_object())
+        })
+    {
+        return extract_gemini_usage_metadata(meta);
+    }
+    if let Some(i_usage) = val
+        .get("interaction")
+        .and_then(|i| i.get("usage"))
+        .filter(|v| v.is_object())
+    {
+        return extract_google_interaction_usage(i_usage);
+    }
+
     let usage = val
         .get("usage")
         .filter(|v| v.is_object())
@@ -250,6 +284,12 @@ impl SseStreamObserver {
         }
     }
 
+    /// Feed one complete JSON event payload (e.g. a WebSocket text frame) into
+    /// the protocol-aware observer without SSE line framing.
+    pub fn feed_json_event(&mut self, data: &str) {
+        self.dispatch_event(None, data.trim());
+    }
+
     /// Flush any final partial line / event upon upstream EOF.
     pub fn finish(&mut self) {
         if !self.line_buf.is_empty() {
@@ -364,6 +404,7 @@ impl SseStreamObserver {
             ModelProtocol::AnthropicMessages => self.classify_anthropic(event_name, &val),
             ModelProtocol::OpenAiResponses => self.classify_openai_responses(event_name, &val),
             ModelProtocol::OpenAiChatCompletions => self.classify_openai_chat(&val),
+            ModelProtocol::GoogleAntigravity => self.classify_google_antigravity(&val),
         }
     }
 
@@ -474,6 +515,127 @@ impl SseStreamObserver {
                 }
             }
         }
+    }
+
+    fn classify_google_antigravity(&mut self, val: &serde_json::Value) {
+        let inner = val.get("response").filter(|v| v.is_object()).unwrap_or(val);
+
+        if val.get("error").is_some_and(|e| !e.is_null())
+            || inner.get("error").is_some_and(|e| !e.is_null())
+        {
+            if self.stream_error.is_none() {
+                self.stream_error = Some(extract_error_message(val, "google_antigravity_error"));
+            }
+            return;
+        }
+
+        if let Some(ev) = val.get("event_type").and_then(serde_json::Value::as_str) {
+            match ev {
+                "interaction.start" => return,
+                "interaction.completed" => {
+                    if self.stream_error.is_none() {
+                        self.completed = true;
+                    }
+                    return;
+                }
+                "interaction.failed" | "error" => {
+                    if self.stream_error.is_none() {
+                        self.stream_error = Some(extract_error_message(val, ev));
+                    }
+                    return;
+                }
+                _ => {
+                    self.delivered = true;
+                    return;
+                }
+            }
+        }
+
+        if let Some(candidates) = inner
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+        {
+            for cand in candidates {
+                if cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|parts| !parts.is_empty())
+                {
+                    self.delivered = true;
+                }
+                if cand
+                    .get("finishReason")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| !r.is_empty())
+                {
+                    self.delivered = true;
+                    if self.stream_error.is_none() {
+                        self.completed = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Pure usage-metadata chunk without candidates is non-output; anything else
+        // is unclassifiable and counts as output (ADR 0003 §5).
+        if inner.get("usageMetadata").is_none() {
+            self.delivered = true;
+        }
+    }
+}
+
+fn extract_gemini_usage_metadata(meta: &serde_json::Value) -> MarkUsage {
+    let input_tokens = meta
+        .get("promptTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let candidates = meta
+        .get("candidatesTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let thoughts = meta
+        .get("thoughtsTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cached = meta
+        .get("cachedContentTokenCount")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cost_micros = meta.get("cost_micros").and_then(serde_json::Value::as_u64);
+    MarkUsage {
+        input_tokens,
+        output_tokens: candidates.saturating_add(thoughts),
+        cache_read_tokens: cached.min(input_tokens),
+        cache_creation_tokens: 0,
+        cost_micros,
+    }
+}
+
+fn extract_google_interaction_usage(u: &serde_json::Value) -> MarkUsage {
+    let input_tokens = u
+        .get("total_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output = u
+        .get("total_output_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let thought = u
+        .get("total_thought_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cached = u
+        .get("total_cached_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    MarkUsage {
+        input_tokens,
+        output_tokens: output.saturating_add(thought),
+        cache_read_tokens: cached.min(input_tokens),
+        cache_creation_tokens: 0,
+        cost_micros: None,
     }
 }
 

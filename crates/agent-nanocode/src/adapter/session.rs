@@ -591,24 +591,40 @@ impl NanocodeSession {
                 .await
             }
             (AdapterKind::NanocodeOpenai, HarnessAuth::Gateway(gw)) => {
-                let placeholder = nanocode_backend_codex::client::OpenAiAuth::api_key(
-                    "kata-gateway-credential-free".to_owned(),
-                );
-                self.run_openai(
-                    placeholder,
-                    Some(*gw),
-                    prompt,
-                    text,
-                    instructions,
-                    seam,
-                    cancel,
-                )
-                .await
+                use kata_gateway_contract::LoginMode;
+                use nanocode_backend_codex::client::{OpenAiAuth, OpenAiAuthMode};
+                let auth = if gw.wants_websocket() {
+                    let mode = if gw.login_mode == LoginMode::ChatGptOAuth {
+                        OpenAiAuthMode::ChatGpt
+                    } else {
+                        OpenAiAuthMode::ApiKey
+                    };
+                    let source = Arc::new(GatewayWsAuthSource::new((*gw).clone(), mode));
+                    if mode == OpenAiAuthMode::ChatGpt {
+                        OpenAiAuth::managed_chatgpt(source)
+                    } else {
+                        OpenAiAuth::managed_api_key(source)
+                    }
+                } else if gw.login_mode == LoginMode::ChatGptOAuth {
+                    OpenAiAuth::host_managed_chatgpt()
+                } else {
+                    OpenAiAuth::gateway_managed()
+                };
+                self.run_openai(auth, Some(*gw), prompt, text, instructions, seam, cancel)
+                    .await
             }
             (AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(gw)) => {
-                self.run_anthropic(
-                    AnthropicAuth::ApiKey("kata-gateway-credential-free".to_owned()),
-                    Some(*gw),
+                let auth = if gw.login_mode == kata_gateway_contract::LoginMode::ClaudeOAuth {
+                    AnthropicAuth::Subscription(Arc::new(PlaceholderClaudeGatewayAuth))
+                } else {
+                    AnthropicAuth::ApiKey("kata-gateway-credential-free".to_owned())
+                };
+                self.run_anthropic(auth, Some(*gw), prompt, text, instructions, seam, cancel)
+                    .await
+            }
+            (AdapterKind::NanocodeAntigravity, HarnessAuth::Gateway(gw)) => {
+                self.run_antigravity(
+                    AntigravityAuth::Gateway(gw),
                     prompt,
                     text,
                     instructions,
@@ -815,7 +831,10 @@ impl NanocodeSession {
                 ClaudeClient::with_api_key(url, key)
             }
             AnthropicAuth::Subscription(provider) => {
-                let url = subscription_messages_url(&self.endpoint);
+                let url = match gateway.as_ref() {
+                    Some(gw) => format!("{}/v1/messages", gw.base_url.trim_end_matches('/')),
+                    None => subscription_messages_url(&self.endpoint),
+                };
                 ClaudeClient::with_auth_provider(ClaudeClient::http_client(), url, provider)
                     .subscription_compatibility()
             }
@@ -893,6 +912,10 @@ impl NanocodeSession {
             Ok(sender) => sender,
             Err(error) => return refused(&format!("harness_build_failed: {error}")),
         };
+        let gateway = match &auth {
+            AntigravityAuth::Gateway(gw) => Some((**gw).clone()),
+            _ => None,
+        };
         let endpoint = match build_antigravity_endpoint(
             auth,
             prompt.provider.as_ref(),
@@ -909,6 +932,7 @@ impl NanocodeSession {
             inner: native_sender,
             gate: Arc::clone(&self.gate),
             wire: Arc::clone(&self.wire),
+            gateway,
         });
         let retry = RetryPolicy {
             max_retries: super::wire::ATTEMPTS.saturating_sub(1),
@@ -1655,6 +1679,94 @@ fn refused(reason: &str) -> TurnOutcome {
     }
 }
 
+/// Credential-free placeholder `ClaudeAuthProvider` for gateway-routed
+/// `LoginMode::ClaudeOAuth` turns. Emits zero provider tokens; `MessagesMark`
+/// strips client auth headers and signs the request with the node's Ed25519 key
+/// while the Model Gateway injects the real rotating Claude OAuth bearer token.
+struct PlaceholderClaudeGatewayAuth;
+
+impl nanocode_backend_claude::ClaudeAuthProvider for PlaceholderClaudeGatewayAuth {
+    fn headers(
+        &self,
+    ) -> nanocode_backend_claude::ClaudeAuthFuture<
+        '_,
+        Result<
+            nanocode_http::types::header::HeaderMap,
+            nanocode_backend_claude::ClaudeAuthUnavailable,
+        >,
+    > {
+        Box::pin(async { Ok(nanocode_http::types::header::HeaderMap::new()) })
+    }
+}
+
+/// Credential-free `OpenAiAuthSource` for gateway-routed WebSocket Responses
+/// (`GET /v1/responses`) turns. Holds ZERO OpenAI or ChatGPT secrets; each
+/// `snapshot()` mints a fresh Ed25519-signed `kata-ws-v1.<...>` bearer envelope.
+struct GatewayWsAuthSource {
+    gw: super::GatewayAuthConfig,
+    mode: nanocode_backend_codex::client::OpenAiAuthMode,
+    revision: std::sync::atomic::AtomicU64,
+}
+
+impl GatewayWsAuthSource {
+    const fn new(
+        gw: super::GatewayAuthConfig,
+        mode: nanocode_backend_codex::client::OpenAiAuthMode,
+    ) -> Self {
+        Self {
+            gw,
+            mode,
+            revision: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+}
+
+impl nanocode_backend_codex::client::auth::OpenAiAuthSource for GatewayWsAuthSource {
+    fn validate(&self) -> Result<(), nanocode_backend_codex::client::OpenAiAuthError> {
+        Ok(())
+    }
+
+    fn snapshot(
+        &self,
+    ) -> nanocode_backend_codex::client::auth::OpenAiAuthFuture<
+        '_,
+        Result<
+            nanocode_backend_codex::client::OpenAiAuthSnapshot,
+            nanocode_backend_codex::client::OpenAiAuthError,
+        >,
+    > {
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        let bearer = self.gw.sign_ws_upgrade_bearer(now_ms);
+        let rev = self
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snapshot = nanocode_backend_codex::client::OpenAiAuthSnapshot::new(
+            self.mode,
+            bearer,
+            Option::<&str>::None,
+            false,
+            rev,
+        );
+        Box::pin(async move { Ok(snapshot) })
+    }
+
+    fn recover_unauthorized(
+        &self,
+        _rejected: &nanocode_backend_codex::client::OpenAiAuthSnapshot,
+    ) -> nanocode_backend_codex::client::auth::OpenAiAuthFuture<
+        '_,
+        Result<(), nanocode_backend_codex::client::OpenAiAuthError>,
+    > {
+        Box::pin(async {
+            Err(
+                nanocode_backend_codex::client::OpenAiAuthError::Unavailable(
+                    "gateway rejected Ed25519 WebSocket upgrade authorization".into(),
+                ),
+            )
+        })
+    }
+}
+
 enum AnthropicAuth {
     ApiKey(String),
     Subscription(Arc<dyn nanocode_backend_claude::ClaudeAuthProvider>),
@@ -1664,6 +1776,7 @@ enum AntigravityAuth {
     ApiKey(String),
     Subscription(nanocode_backend_antigravity::SubscriptionAuth),
     Plan(nanocode_backend_antigravity::PlanAuth),
+    Gateway(Box<super::GatewayAuthConfig>),
 }
 
 /// The harness credential for `kind`'s provider, out of the prompt.
@@ -1681,9 +1794,12 @@ fn harness_auth(kind: AdapterKind, prompt: &Prompt) -> Option<HarnessAuth> {
             | HarnessAuth::GoogleAntigravity(_)
             | HarnessAuth::GoogleAiPlan(_),
         )
-        | (AdapterKind::NanocodeOpenai | AdapterKind::NanocodeAnthropic, HarnessAuth::Gateway(_)) => {
-            Some(auth.clone())
-        }
+        | (
+            AdapterKind::NanocodeOpenai
+            | AdapterKind::NanocodeAnthropic
+            | AdapterKind::NanocodeAntigravity,
+            HarnessAuth::Gateway(_),
+        ) => Some(auth.clone()),
         _ => None,
     }
 }
@@ -1751,8 +1867,23 @@ async fn build_openai_client(
         let model = model_str
             .parse::<Model>()
             .map_err(|error| format!("harness_build_failed: {error}"))?;
+        let base = gw.base_url.trim_end_matches('/');
+        if gw.wants_websocket() {
+            let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = base.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                base.to_owned()
+            };
+            let client = OpenAi::builder(auth)
+                .websocket_url(format!("{ws_base}/v1/responses"))
+                .transport(ResponsesTransport::WebSocket)
+                .websocket_warmup(false);
+            return Ok((client, model, false));
+        }
         let client = OpenAi::builder(auth)
-            .api_base_url(format!("{}/v1", gw.base_url.trim_end_matches('/')))
+            .api_base_url(format!("{base}/v1"))
             .transport(ResponsesTransport::Https)
             .websocket_warmup(false);
         return Ok((client, model, true));
@@ -1968,6 +2099,29 @@ async fn build_antigravity_endpoint(
     let test_url = test_endpoint_url(endpoint);
 
     match (auth, provider) {
+        (AntigravityAuth::Gateway(gw), _) => {
+            use nanocode_backend_antigravity::{
+                Auth as AgyAuth, Route as AgyRoute, USER_AGENT_SUBSCRIPTION,
+            };
+            let (route, user_agent) =
+                if gw.login_mode == kata_gateway_contract::LoginMode::GoogleOAuth {
+                    (
+                        AgyRoute::Antigravity {
+                            project: String::new(),
+                        },
+                        USER_AGENT_SUBSCRIPTION.to_owned(),
+                    )
+                } else {
+                    (AgyRoute::GeminiApi, "kata-gateway/1".to_owned())
+                };
+            Ok(AgyEndpoint {
+                base_url: gw.base_url.trim_end_matches('/').to_owned(),
+                auth: AgyAuth::None,
+                user_agent,
+                route,
+                notice: None,
+            })
+        }
         (AntigravityAuth::ApiKey(key), None) => {
             let base = test_url.map(str::to_owned);
             AgyEndpoint::from_env(|name| match name {

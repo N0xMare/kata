@@ -103,6 +103,18 @@ export function isJsonErrorPayload(protocol: ModelProtocol, parsed: unknown): st
     if (rec.error !== undefined && rec.error !== null) {
       return extractErrorMessage(rec, "openai_chat_json_error");
     }
+  } else if (protocol === "google_antigravity") {
+    const respObj =
+      rec.response && typeof rec.response === "object"
+        ? (rec.response as Record<string, unknown>)
+        : null;
+    if (
+      (rec.error !== undefined && rec.error !== null) ||
+      (respObj !== null && respObj.error !== undefined && respObj.error !== null) ||
+      rec.status === "failed"
+    ) {
+      return extractErrorMessage(rec, "google_antigravity_json_error");
+    }
   }
   return null;
 }
@@ -125,9 +137,48 @@ export function extractUsageFromJson(parsed: unknown): MarkUsage {
   }
   const rec = parsed as {
     usage?: Record<string, unknown>;
+    usageMetadata?: Record<string, unknown>;
     message?: { usage?: Record<string, unknown> };
-    response?: { usage?: Record<string, unknown> };
+    response?: { usage?: Record<string, unknown>; usageMetadata?: Record<string, unknown> };
+    interaction?: { usage?: Record<string, unknown> };
   };
+  const geminiMeta = rec.usageMetadata ?? rec.response?.usageMetadata;
+  if (geminiMeta && typeof geminiMeta === "object") {
+    const inputTokens = finiteNonNeg(geminiMeta.promptTokenCount);
+    const candidates = finiteNonNeg(geminiMeta.candidatesTokenCount);
+    const thoughts = finiteNonNeg(geminiMeta.thoughtsTokenCount);
+    const cached = finiteNonNeg(geminiMeta.cachedContentTokenCount);
+    let costMicros: number | null = null;
+    if (
+      typeof geminiMeta.cost_micros === "number" &&
+      Number.isFinite(geminiMeta.cost_micros) &&
+      geminiMeta.cost_micros >= 0
+    ) {
+      costMicros = Math.trunc(geminiMeta.cost_micros);
+    }
+    return {
+      input_tokens: inputTokens,
+      output_tokens: candidates + thoughts,
+      cache_read_tokens: Math.min(inputTokens, cached),
+      cache_creation_tokens: 0,
+      cost_micros: costMicros,
+    };
+  }
+  const interactionUsage = rec.interaction?.usage;
+  if (interactionUsage && typeof interactionUsage === "object") {
+    const inputTokens = finiteNonNeg(interactionUsage.total_input_tokens);
+    const outputTokens =
+      finiteNonNeg(interactionUsage.total_output_tokens) +
+      finiteNonNeg(interactionUsage.total_thought_tokens);
+    const cached = finiteNonNeg(interactionUsage.total_cached_tokens);
+    return {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: Math.min(inputTokens, cached),
+      cache_creation_tokens: 0,
+      cost_micros: null,
+    };
+  }
   const u = rec.usage ?? rec.message?.usage ?? rec.response?.usage;
   if (!u || typeof u !== "object") {
     return empty;
@@ -222,6 +273,10 @@ export class SseStreamObserver {
       this.processLine(line);
       idx = this.textBuf.indexOf("\n");
     }
+  }
+
+  feedJsonEvent(data: string): void {
+    this.dispatchEvent(null, data.trim());
   }
 
   finish(): void {
@@ -389,6 +444,55 @@ export class SseStreamObserver {
         return;
       }
       this._delivered = true;
+    } else if (this.protocol === "google_antigravity") {
+      const inner =
+        rec.response && typeof rec.response === "object"
+          ? (rec.response as Record<string, unknown>)
+          : rec;
+      if (
+        (rec.error !== undefined && rec.error !== null) ||
+        (inner.error !== undefined && inner.error !== null)
+      ) {
+        if (this._streamError === null) {
+          this._streamError = extractErrorMessage(rec, "google_antigravity_error");
+        }
+        return;
+      }
+      if (typeof rec.event_type === "string") {
+        if (rec.event_type === "interaction.start") return;
+        if (rec.event_type === "interaction.completed") {
+          if (this._streamError === null) this._completed = true;
+          return;
+        }
+        if (rec.event_type === "interaction.failed" || rec.event_type === "error") {
+          if (this._streamError === null) {
+            this._streamError = extractErrorMessage(rec, rec.event_type);
+          }
+          return;
+        }
+        this._delivered = true;
+        return;
+      }
+      if (Array.isArray(inner.candidates)) {
+        for (const cand of inner.candidates) {
+          if (!cand || typeof cand !== "object") continue;
+          const c = cand as Record<string, unknown>;
+          const content = c.content as { parts?: unknown[] } | undefined;
+          if (content && Array.isArray(content.parts) && content.parts.length > 0) {
+            this._delivered = true;
+          }
+          if (typeof c.finishReason === "string" && c.finishReason.length > 0) {
+            this._delivered = true;
+            if (this._streamError === null) {
+              this._completed = true;
+            }
+          }
+        }
+        return;
+      }
+      if (inner.usageMetadata === undefined) {
+        this._delivered = true;
+      }
     } else {
       // open_ai_chat_completions
       this.sawNonDoneChunk = true;

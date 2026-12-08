@@ -272,27 +272,51 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      (`crates/gateway-contract/src/lib.rs`) defining `SliceGrant`, `SliceRefill`,
      `SliceRevoke`, `SliceClosed`, `MarkRecord` (`Open`/`Closed`/`Unknown`), ADR 0003 §5
      refusal codes, M0 F2 cross-slice bounded scope ceilings, immediate node revocation
-     mirror (`RevokeNodeRequest`), single-refresher OAuth lock (`OAuthRefreshClaim`),
-     canonical Ed25519 request-signing preimage, and `export_gateway_schemas()`.
+     mirror (`RevokeNodeRequest`), `ModelProtocol::GoogleAntigravity` (`/v1/antigravity`),
+     `LoginMode::{ApiKey, ChatGptOAuth, ClaudeOAuth, GoogleOAuth}`,
+     single-refresher OAuth types (`OAuthRefreshClaim`, `OAuthCredentialUpsertRequest`,
+     `OAuthCredentialStatus`), signed WebSocket upgrade envelope (`WsAuthEnvelope` /
+     `kata-ws-v1.`), canonical Ed25519 request-signing preimage, and
+     `export_gateway_schemas()` (27 schemas).
    - **4B (All-Linux `kata-gateway` + `bin/kata-gateway`):** 100%-Rust Model Gateway
-     (`crates/gateway/src/{journal,server,client}.rs`) with durable SQLite `gateway.db`
-     (`PRAGMA user_version = 1`, WAL, `SYNCHRONOUS = FULL`, crash-restart `gateway_lost`
-     settlement of orphaned `OPEN` marks), strict header allowlist stripping client
-     credentials, M0 F3 `x-should-retry: false`, direct upstream or Cloudflare AI Gateway
-     URL forwarding, `GatewayControlClient`, `--print-schemas` CLI flag, `cargo tree`
-     dependency closure guard (`bin/kata-gateway/tests/dependency_closure_guard.rs`),
-     live end-to-end conformance suite (`crates/gateway/tests/gateway_conformance.rs`),
+     (`crates/gateway/src/{journal,mirror,oauth,sse,ws,server,client}.rs`) with durable
+     SQLite `gateway.db` (`PRAGMA user_version = 2`, WAL, `SYNCHRONOUS = FULL`,
+     crash-restart `gateway_lost` settlement of orphaned `OPEN` marks) and
+     `admission_mirror.db` (`PRAGMA user_version = 1`), owner-only (`0700`/`0600`)
+     single-flight `GatewayOAuthStore` (per-provider async mutex + OS `flock` + disk
+     re-read double-check + atomic `revision + 1` commit-before-use),
+     `kata-gateway login {status,import,openai,anthropic,google}` / `logout` and
+     `/control/v1/oauth/credentials`, Claude subscription OAuth (`oauth-2025-04-20` +
+     `?beta=true`) and ChatGPT subscription OAuth (`ChatGPT-Account-ID`) routing with
+     reactive 401 refresh under a new mark, authenticated WebSocket Responses upgrade
+     proxying (`GET /v1/responses`, per-`response.create` marks, unknown-message
+     termination, live `SliceRevoke` WS close with `should_retry: false`),
+     `GoogleAntigravity` (`/v1/antigravity`, `ApiKey` + `GoogleOAuth`) proxying, strict
+     header allowlist stripping client credentials, M0 F3 `x-should-retry: false`, direct
+     upstream or Cloudflare AI Gateway URL forwarding, `GatewayControlClient`,
+     `--print-schemas` CLI flag, `cargo tree` dependency closure guard
+     (`bin/kata-gateway/tests/dependency_closure_guard.rs`), live end-to-end conformance
+     suites (`crates/gateway/tests/{gateway_conformance,s3_oauth_ws_antigravity}.rs`),
      and NixOS module `nix/modules/kata-gateway.nix` (`nixosModules.kata-gateway`).
    - **4C (`cloudflare/gateway/`):** bounded zero-runtime-dependency TypeScript edge
-     Model Gateway (`cloudflare/gateway/src/{crypto,gateway-do,worker,gateway.test}.ts`,
-     `wrangler.jsonc`) with `cloudflare/generated/gateway-schemas.json` checked byte-for-byte
-     against Rust `schemars` export, SQLite `GatewayDO` + `alarm()` orphan settlement,
-     Web Crypto Ed25519 verification, and streaming relay tested natively via
-     `just cloudflare-gateway-test`.
-   - **4D (Credential-free `agent-nanocode`):** `GatewayAuthConfig` +
-     `HarnessAuth::Gateway` in `crates/agent-nanocode/src/adapter/{mod,session,wire}.rs`
-     stripping placeholder provider auth headers and attaching Ed25519 `x-kata-node-*`
-     headers so `kata-node` holds zero LLM provider credentials (ADR 0003 S3).
+     Model Gateway (`cloudflare/gateway/src/{crypto,sse,gateway-do,worker,gateway.test}.ts`,
+     `wrangler.jsonc`, `deploy.mjs`) with `cloudflare/generated/gateway-schemas.json`
+     checked byte-for-byte against Rust `schemars` export (27 schemas), SQLite
+     `GatewayDO` marks/slices/revocations + `alarm()` orphan settlement +
+     `oauth_credentials` single-flight coalesced refresh parity, Claude/ChatGPT/Google
+     OAuth + `/v1/antigravity` parity, Web Crypto Ed25519 verification, and streaming
+     relay tested natively via `just cloudflare-gateway-test`.
+   - **4D (Credential-free `agent-nanocode` + zero-credential `kata-worker`):**
+     `GatewayAuthConfig`, `HarnessAuth::Gateway`, `PlaceholderClaudeGatewayAuth`,
+     `GatewayWsAuthSource`, and `AntigravityAuth::Gateway` in
+     `crates/agent-nanocode/src/adapter/{mod,session,wire}.rs` strip placeholder provider
+     auth headers, decompress `gzip`/`zstd`/`deflate` request bodies before signing, and
+     attach Ed25519 `x-kata-node-*` headers or `kata-ws-v1.` WebSocket upgrade envelopes
+     across all three backends (`NanocodeAnthropic`, `NanocodeOpenai` HTTPS + WebSocket
+     Responses, `NanocodeAntigravity`); `crates/worker/src/agent_credential.rs` strictly
+     refuses local login files and provider credential env vars fail-closed whenever
+     `--gateway-url` / `KATA_GATEWAY_URL` is configured so `kata-node` holds zero LLM
+     provider credentials (ADR 0003 S3).
 5. **Layer 5 (Isolated `kata-effects` & Repo Nix Environments — landed):**
    - **5A (VCS decoupling of control plane):** pure VCS contract constants, bounded
      revset types (`RevsetQueryResult`), and `.gitattributes` checkout-conversion

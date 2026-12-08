@@ -16,6 +16,7 @@ import {
   GATEWAY_PROTOCOL_VERSION,
   HEADER_ATTEMPT_ID,
   HEADER_LOGIN_MODE,
+  HEADER_MODEL,
   HEADER_NODE_INCARNATION,
   HEADER_NODE_PUBKEY,
   HEADER_NODE_SIG,
@@ -23,6 +24,7 @@ import {
   HEADER_SHOULD_RETRY,
   HEADER_SLICE_ID,
   HEADER_SLICE_LOW_WATER,
+  HEADER_UPSTREAM_ACTION,
   MAX_AUTH_SKEW_MS,
   nodeRequestSigningBytes,
   protocolFromCanonicalPath,
@@ -38,6 +40,8 @@ import {
   type ModelProtocol,
   type NodeRevocationSyncRequest,
   type NodeRevocationSyncResponse,
+  type OAuthCredentialStatus,
+  type OAuthCredentialUpsertRequest,
   type OAuthRefreshLockRequest,
   type OAuthRefreshLockResponse,
   type SliceClosedResponse,
@@ -50,8 +54,11 @@ import { constantTimeEqual, sha256Hex, verifyEd25519Signature } from "./crypto.t
 import {
   GatewayDO,
   GatewayRefusalError,
+  type OAuthIssuerEndpoints,
   type OpenMarkInput,
   type OpenMarkResult,
+  type ResolveOAuthOptions,
+  type ResolvedOAuthCredential,
 } from "./gateway-do.ts";
 import {
   SseStreamObserver,
@@ -80,8 +87,20 @@ export interface GatewayWorkerEnv {
   KATA_GATEWAY_CONTROL_TOKEN: string;
   OPENAI_BASE_URL?: string;
   OPENAI_API_KEY?: string;
+  CHATGPT_BASE_URL?: string;
   ANTHROPIC_BASE_URL?: string;
   ANTHROPIC_API_KEY?: string;
+  GOOGLE_BASE_URL?: string;
+  GOOGLE_API_KEY?: string;
+  ANTIGRAVITY_BASE_URL?: string;
+  CLAUDE_OAUTH_URL?: string;
+  CHATGPT_ISSUER_URL?: string;
+  GOOGLE_TOKEN_URL?: string;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  CLAUDE_OAUTH_JSON?: string;
+  CHATGPT_OAUTH_JSON?: string;
+  GOOGLE_OAUTH_JSON?: string;
   ORPHAN_MARK_TIMEOUT_MS?: string;
   GATEWAY_DO?: DurableObjectNamespaceLike;
 }
@@ -113,6 +132,15 @@ export interface GatewayEngineClient {
     req: OAuthRefreshLockRequest,
     nowUnixMs?: number,
   ): OAuthRefreshLockResponse | Promise<OAuthRefreshLockResponse>;
+  upsertOAuthCredential(
+    req: OAuthCredentialUpsertRequest,
+    nowUnixMs?: number,
+  ): OAuthCredentialStatus | Promise<OAuthCredentialStatus>;
+  listOAuthCredentialStatuses(): OAuthCredentialStatus[] | Promise<OAuthCredentialStatus[]>;
+  resolveOAuthCredential(
+    provider: string,
+    opts?: ResolveOAuthOptions,
+  ): Promise<ResolvedOAuthCredential>;
   admitAndOpenMark(req: OpenMarkInput): Promise<OpenMarkResult>;
   closeMark(
     gatewayGeneration: number,
@@ -178,6 +206,19 @@ export function createDurableObjectEngineClient(stub: DurableObjectStubLike): Ga
     listMarks: (sliceId) => callDoRpc<MarkRecord[]>(stub, "/_do/list-marks", { slice_id: sliceId }),
     acquireOAuthRefreshLock: (req, nowUnixMs = Date.now()) =>
       callDoRpc<OAuthRefreshLockResponse>(stub, "/_do/oauth-lock", { req, now_unix_ms: nowUnixMs }),
+    upsertOAuthCredential: (req, nowUnixMs = Date.now()) =>
+      callDoRpc<OAuthCredentialStatus>(stub, "/_do/oauth-credentials-upsert", {
+        req,
+        now_unix_ms: nowUnixMs,
+      }),
+    listOAuthCredentialStatuses: () =>
+      callDoRpc<OAuthCredentialStatus[]>(stub, "/_do/oauth-credentials-list", {}),
+    resolveOAuthCredential: (provider, opts = {}) =>
+      callDoRpc<ResolvedOAuthCredential>(stub, "/_do/oauth-resolve", {
+        provider,
+        rejected_access_token: opts.rejectedAccessToken ?? null,
+        now_unix_ms: opts.nowUnixMs,
+      }),
     admitAndOpenMark: (req) => callDoRpc<OpenMarkResult>(stub, "/_do/admit-and-open-mark", req),
     closeMark: (gatewayGeneration, markSeq, terminal, nowUnixMs = Date.now()) =>
       callDoRpc<void>(stub, "/_do/close-mark", {
@@ -278,24 +319,213 @@ export function extractWireUsage(bodyText: string): MarkUsage {
   };
 }
 
-function resolveUpstream(
-  protocol: ModelProtocol,
+const CLAUDE_OAUTH_BETA = "oauth-2025-04-20";
+
+function mergeClaudeOAuthBetaHeader(existing: string | null): string {
+  const trimmed = existing?.trim() ?? "";
+  if (!trimmed) return CLAUDE_OAUTH_BETA;
+  const parts = trimmed.split(",").map((p) => p.trim().toLowerCase());
+  return parts.includes(CLAUDE_OAUTH_BETA) ? trimmed : `${trimmed},${CLAUDE_OAUTH_BETA}`;
+}
+
+function isSafeModelId(model: string): boolean {
+  return (
+    model.length > 0 &&
+    model.length <= 128 &&
+    !model.includes("..") &&
+    /^[A-Za-z0-9._-]+$/.test(model)
+  );
+}
+
+function issuerFromEnv(env: GatewayWorkerEnv): OAuthIssuerEndpoints {
+  return {
+    claudeTokenUrl: env.CLAUDE_OAUTH_URL,
+    chatgptIssuerUrl: env.CHATGPT_ISSUER_URL,
+    googleTokenUrl: env.GOOGLE_TOKEN_URL,
+    googleClientId: env.GOOGLE_OAUTH_CLIENT_ID,
+    googleClientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET,
+  };
+}
+
+function prepareAntigravityOAuthBody(
+  bodyBytes: Uint8Array,
+  model: string,
+  project: string | null,
+  nowMs: number,
+): Uint8Array {
+  const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new GatewayRefusalError(
+      "invalid_request",
+      "GoogleAntigravity request body must be a JSON object",
+    );
+  }
+  if (parsed.request && typeof parsed.request === "object") {
+    if (project && (!parsed.project || typeof parsed.project !== "string")) {
+      parsed.project = project;
+    }
+    return new TextEncoder().encode(JSON.stringify(parsed));
+  }
+  const wrapped: Record<string, unknown> = {
+    model,
+    request: parsed,
+    userAgent: "antigravity",
+    requestType: "agent",
+    requestId: `agent/${nowMs}`,
+  };
+  if (project) {
+    wrapped.project = project;
+  }
+  return new TextEncoder().encode(JSON.stringify(wrapped));
+}
+
+interface PreparedUpstreamCall {
+  targetUrl: string;
+  injectedHeaders: Array<[string, string]>;
+  overrideAnthropicBeta: string | null;
+  bodyBytes: Uint8Array;
+  usedOAuth: { provider: string; accessToken: string } | null;
+}
+
+async function prepareUpstreamCall(
+  engine: GatewayEngineClient,
   env: GatewayWorkerEnv,
-): { baseUrl: string; authHeader: string; authValue: string } | null {
-  if (protocol === "anthropic_messages") {
-    if (!env.ANTHROPIC_API_KEY) return null;
+  upstreamFetch: FetchLike,
+  nowFn: () => number,
+  protocol: ModelProtocol,
+  loginMode: LoginMode,
+  path: string,
+  model: string,
+  antigravityAction: string,
+  requestHeaders: Headers,
+  bodyBytes: Uint8Array,
+  preResolvedToken: ResolvedOAuthCredential | null,
+): Promise<PreparedUpstreamCall> {
+  if (loginMode === "api_key") {
+    if (protocol === "anthropic_messages") {
+      if (!env.ANTHROPIC_API_KEY) {
+        throw new GatewayRefusalError(
+          "endpoint_outside_protocol",
+          "gateway has no configured Anthropic API key upstream",
+        );
+      }
+      const base = (env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/+$/, "");
+      return {
+        targetUrl: `${base}${path}`,
+        injectedHeaders: [["x-api-key", env.ANTHROPIC_API_KEY]],
+        overrideAnthropicBeta: null,
+        bodyBytes,
+        usedOAuth: null,
+      };
+    }
+    if (protocol === "google_antigravity") {
+      if (!env.GOOGLE_API_KEY) {
+        throw new GatewayRefusalError(
+          "endpoint_outside_protocol",
+          "gateway has no configured Google API key upstream",
+        );
+      }
+      const base = (env.GOOGLE_BASE_URL ?? "https://generativelanguage.googleapis.com").replace(
+        /\/+$/,
+        "",
+      );
+      const query = antigravityAction === "streamGenerateContent" ? "?alt=sse" : "";
+      return {
+        targetUrl: `${base}/v1beta/models/${model}:${antigravityAction}${query}`,
+        injectedHeaders: [["x-goog-api-key", env.GOOGLE_API_KEY]],
+        overrideAnthropicBeta: null,
+        bodyBytes,
+        usedOAuth: null,
+      };
+    }
+    if (!env.OPENAI_API_KEY) {
+      throw new GatewayRefusalError(
+        "endpoint_outside_protocol",
+        `gateway has no configured OpenAI API key upstream for ${protocol}`,
+      );
+    }
+    const base = (env.OPENAI_BASE_URL ?? "https://api.openai.com").replace(/\/+$/, "");
     return {
-      baseUrl: (env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/+$/, ""),
-      authHeader: "x-api-key",
-      authValue: env.ANTHROPIC_API_KEY,
+      targetUrl: `${base}${path}`,
+      injectedHeaders: [["authorization", `Bearer ${env.OPENAI_API_KEY}`]],
+      overrideAnthropicBeta: null,
+      bodyBytes,
+      usedOAuth: null,
     };
   }
-  if (!env.OPENAI_API_KEY) return null;
-  return {
-    baseUrl: (env.OPENAI_BASE_URL ?? "https://api.openai.com").replace(/\/+$/, ""),
-    authHeader: "authorization",
-    authValue: `Bearer ${env.OPENAI_API_KEY}`,
-  };
+
+  if (protocol === "anthropic_messages" && loginMode === "claude_oauth") {
+    const tok =
+      preResolvedToken ??
+      (await engine.resolveOAuthCredential("claude_oauth", {
+        nowUnixMs: nowFn(),
+        issuer: issuerFromEnv(env),
+        refreshFetch: upstreamFetch,
+      }));
+    const base = (env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/+$/, "");
+    return {
+      targetUrl: `${base}/v1/messages?beta=true`,
+      injectedHeaders: [["authorization", `Bearer ${tok.access_token}`]],
+      overrideAnthropicBeta: mergeClaudeOAuthBetaHeader(requestHeaders.get("anthropic-beta")),
+      bodyBytes,
+      usedOAuth: { provider: "claude_oauth", accessToken: tok.access_token },
+    };
+  }
+
+  if (protocol === "open_ai_responses" && loginMode === "chat_gpt_oauth") {
+    const tok =
+      preResolvedToken ??
+      (await engine.resolveOAuthCredential("chat_gpt_oauth", {
+        nowUnixMs: nowFn(),
+        issuer: issuerFromEnv(env),
+        refreshFetch: upstreamFetch,
+      }));
+    const base = (env.CHATGPT_BASE_URL ?? "https://chatgpt.com/backend-api/codex").replace(
+      /\/+$/,
+      "",
+    );
+    const hdrs: Array<[string, string]> = [["authorization", `Bearer ${tok.access_token}`]];
+    if (tok.account_id) {
+      hdrs.push(["chatgpt-account-id", tok.account_id]);
+    }
+    if (tok.fedramp) {
+      hdrs.push(["x-openai-fedramp", "true"]);
+    }
+    return {
+      targetUrl: `${base}/responses`,
+      injectedHeaders: hdrs,
+      overrideAnthropicBeta: null,
+      bodyBytes,
+      usedOAuth: { provider: "chat_gpt_oauth", accessToken: tok.access_token },
+    };
+  }
+
+  if (protocol === "google_antigravity" && loginMode === "google_oauth") {
+    const tok =
+      preResolvedToken ??
+      (await engine.resolveOAuthCredential("google_oauth", {
+        nowUnixMs: nowFn(),
+        issuer: issuerFromEnv(env),
+        refreshFetch: upstreamFetch,
+      }));
+    const base = (
+      env.ANTIGRAVITY_BASE_URL ?? "https://daily-cloudcode-pa.googleapis.com"
+    ).replace(/\/+$/, "");
+    const query = antigravityAction === "streamGenerateContent" ? "?alt=sse" : "";
+    const outBody = prepareAntigravityOAuthBody(bodyBytes, model, tok.project, nowFn());
+    return {
+      targetUrl: `${base}/v1internal:${antigravityAction}${query}`,
+      injectedHeaders: [["authorization", `Bearer ${tok.access_token}`]],
+      overrideAnthropicBeta: null,
+      bodyBytes: outBody,
+      usedOAuth: { provider: "google_oauth", accessToken: tok.access_token },
+    };
+  }
+
+  throw new GatewayRefusalError(
+    "login_mode_mismatch",
+    `protocol ${protocol} does not support login_mode ${loginMode}`,
+  );
 }
 
 /**
@@ -380,6 +610,16 @@ export function createGatewayFetchHandler(
           return Response.json(resp, { status: 200 });
         }
 
+        if (request.method === "GET" && path === "/control/v1/oauth/credentials") {
+          return Response.json(await engine.listOAuthCredentialStatuses(), { status: 200 });
+        }
+
+        if (request.method === "POST" && path === "/control/v1/oauth/credentials") {
+          const body = (await request.json()) as OAuthCredentialUpsertRequest;
+          const status = await engine.upsertOAuthCredential(body, nowFn());
+          return Response.json(status, { status: 200 });
+        }
+
         return jsonError(404, "invalid_request", `unknown control route ${path}`, false);
       }
 
@@ -434,7 +674,10 @@ export function createGatewayFetchHandler(
       const loginMode: LoginMode | null =
         loginModeRaw === null || loginModeRaw === ""
           ? null
-          : loginModeRaw === "api_key" || loginModeRaw === "chat_gpt_oauth"
+          : loginModeRaw === "api_key" ||
+              loginModeRaw === "chat_gpt_oauth" ||
+              loginModeRaw === "claude_oauth" ||
+              loginModeRaw === "google_oauth"
             ? loginModeRaw
             : (() => {
                 throw new GatewayRefusalError(
@@ -443,89 +686,117 @@ export function createGatewayFetchHandler(
                 );
               })();
 
-      let model = "";
-      try {
-        const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as { model?: unknown };
-        if (typeof parsed.model === "string") {
-          model = parsed.model;
+      let antigravityAction = "";
+      if (protocol === "google_antigravity") {
+        antigravityAction =
+          request.headers.get(HEADER_UPSTREAM_ACTION)?.trim() || "streamGenerateContent";
+        if (
+          antigravityAction !== "streamGenerateContent" &&
+          antigravityAction !== "generateContent"
+        ) {
+          return jsonError(
+            403,
+            "endpoint_outside_protocol",
+            `unsupported GoogleAntigravity action ${antigravityAction}`,
+          );
         }
-      } catch {
-        // handled below
+      }
+
+      let model =
+        protocol === "google_antigravity"
+          ? (request.headers.get(HEADER_MODEL)?.trim() ?? "")
+          : "";
+      if (!model) {
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as { model?: unknown };
+          if (typeof parsed.model === "string") {
+            model = parsed.model;
+          }
+        } catch {
+          // handled below
+        }
       }
       if (!model) {
         return jsonError(400, "invalid_request", "request JSON must declare non-empty `model`");
       }
-
-      const upstream = resolveUpstream(protocol, env);
-      if (!upstream) {
-        return jsonError(
-          400,
-          "endpoint_outside_protocol",
-          `gateway has no configured upstream for ${protocol}`,
-        );
+      if (protocol === "google_antigravity" && !isSafeModelId(model)) {
+        return jsonError(400, "invalid_request", `invalid GoogleAntigravity model ${model}`);
       }
 
-      const admitted = await engine.admitAndOpenMark({
-        slice_id: sliceId,
-        attempt_id: attemptId,
-        node_public_key_hex: pubkey,
-        node_incarnation: inc,
-        protocol,
-        login_mode: loginMode,
-        model,
-        now_unix_ms: nowMs,
-      });
-      const { mark } = admitted;
+      let attempt = 0;
+      let preResolvedOAuth: ResolvedOAuthCredential | null = null;
+      let admitted!: OpenMarkResult;
+      let mark!: MarkRecord;
+      let upstreamResp!: Response;
 
-      // Strictly forward allowlisted headers ONLY; drop any client credential headers.
-      const outHeaders = new Headers();
-      for (const name of ALLOWED_CLIENT_FORWARD_HEADERS) {
-        const val = request.headers.get(name);
-        if (val !== null) {
-          outHeaders.set(name, val);
-        }
-      }
-      if (!outHeaders.has("content-type")) {
-        outHeaders.set("content-type", "application/json");
-      }
-      outHeaders.set(upstream.authHeader, upstream.authValue);
-
-      // Enforce slice `deadline_unix_ms` across upstream connect, SSE streaming,
-      // and non-SSE body reads (parity with Rust `crates/gateway/src/server.rs`).
-      const connectRemainingMs = Math.max(0, admitted.deadline_unix_ms - nowFn());
-      if (connectRemainingMs === 0) {
-        await engine.closeMark(
-          mark.gateway_generation,
-          mark.mark_seq,
-          { kind: "unknown", reason: "deadline_passed", delivered: false },
-          nowFn(),
-        );
-        return jsonError(
-          403,
-          "deadline_passed",
-          "slice deadline passed before connecting upstream",
-          false,
-        );
-      }
-
-      const fetchAbort = new AbortController();
-      let connectTimedOut = false;
-      const connectTimer = setTimeout(() => {
-        connectTimedOut = true;
-        fetchAbort.abort();
-      }, connectRemainingMs);
-
-      let upstreamResp: Response;
-      try {
-        upstreamResp = await upstreamFetch(`${upstream.baseUrl}${path}`, {
-          method: "POST",
-          headers: outHeaders,
-          body: bodyBytes,
-          signal: fetchAbort.signal,
+      for (;;) {
+        admitted = await engine.admitAndOpenMark({
+          slice_id: sliceId,
+          attempt_id: attemptId,
+          node_public_key_hex: pubkey,
+          node_incarnation: inc,
+          protocol,
+          login_mode: loginMode,
+          model,
+          now_unix_ms: nowFn(),
         });
-      } catch (err) {
-        clearTimeout(connectTimer);
-        if (connectTimedOut || nowFn() >= admitted.deadline_unix_ms) {
+        mark = admitted.mark;
+
+        let prepared: PreparedUpstreamCall;
+        try {
+          prepared = await prepareUpstreamCall(
+            engine,
+            env,
+            upstreamFetch,
+            nowFn,
+            protocol,
+            admitted.resolved_login_mode,
+            path,
+            model,
+            antigravityAction,
+            request.headers,
+            bodyBytes,
+            preResolvedOAuth,
+          );
+          preResolvedOAuth = null;
+        } catch (err) {
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "not_forwarded", reason: String(err) },
+            nowFn(),
+          );
+          if (err instanceof GatewayRefusalError) {
+            return jsonError(refusalStatus(err.code), err.code, err.message, err.shouldRetry);
+          }
+          return jsonError(503, "invalid_request", String(err), false);
+        }
+
+        // Strictly forward allowlisted headers ONLY; drop any client credential headers.
+        const outHeaders = new Headers();
+        for (const name of ALLOWED_CLIENT_FORWARD_HEADERS) {
+          if (name === "anthropic-beta" && prepared.overrideAnthropicBeta !== null) {
+            continue;
+          }
+          const val = request.headers.get(name);
+          if (val !== null) {
+            outHeaders.set(name, val);
+          }
+        }
+        if (prepared.overrideAnthropicBeta !== null) {
+          outHeaders.set("anthropic-beta", prepared.overrideAnthropicBeta);
+        }
+        if (!outHeaders.has("content-type")) {
+          outHeaders.set("content-type", "application/json");
+        }
+        for (const [k, v] of prepared.injectedHeaders) {
+          outHeaders.set(k, v);
+        }
+
+        // Enforce slice `deadline_unix_ms` across upstream connect, SSE streaming,
+        // and non-SSE body reads (parity with Rust `crates/gateway/src/server.rs`).
+        const connectRemainingMs = Math.max(0, admitted.deadline_unix_ms - nowFn());
+        if (connectRemainingMs === 0) {
           await engine.closeMark(
             mark.gateway_generation,
             mark.mark_seq,
@@ -535,20 +806,81 @@ export function createGatewayFetchHandler(
           return jsonError(
             403,
             "deadline_passed",
-            "slice deadline passed while awaiting upstream response",
+            "slice deadline passed before connecting upstream",
             false,
           );
         }
-        const reason = `upstream transport failed: ${String(err)}`;
-        await engine.closeMark(
-          mark.gateway_generation,
-          mark.mark_seq,
-          { kind: "unknown", reason, delivered: false },
-          nowFn(),
-        );
-        return jsonError(502, "invalid_request", reason, false);
+
+        const fetchAbort = new AbortController();
+        let connectTimedOut = false;
+        const connectTimer = setTimeout(() => {
+          connectTimedOut = true;
+          fetchAbort.abort();
+        }, connectRemainingMs);
+
+        try {
+          upstreamResp = await upstreamFetch(prepared.targetUrl, {
+            method: "POST",
+            headers: outHeaders,
+            body: prepared.bodyBytes,
+            signal: fetchAbort.signal,
+          });
+        } catch (err) {
+          clearTimeout(connectTimer);
+          if (connectTimedOut || nowFn() >= admitted.deadline_unix_ms) {
+            await engine.closeMark(
+              mark.gateway_generation,
+              mark.mark_seq,
+              { kind: "unknown", reason: "deadline_passed", delivered: false },
+              nowFn(),
+            );
+            return jsonError(
+              403,
+              "deadline_passed",
+              "slice deadline passed while awaiting upstream response",
+              false,
+            );
+          }
+          const reason = `upstream transport failed: ${String(err)}`;
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            { kind: "unknown", reason, delivered: false },
+            nowFn(),
+          );
+          return jsonError(502, "invalid_request", reason, false);
+        }
+        clearTimeout(connectTimer);
+
+        // Reactive single-flight OAuth refresh on HTTP 401: close Mark 1 as
+        // `rejected(401)`, rotate token under GatewayDO lock, and retry ONCE
+        // under a freshly opened Mark 2.
+        if (upstreamResp.status === 401 && attempt === 0 && prepared.usedOAuth !== null) {
+          await engine.closeMark(
+            mark.gateway_generation,
+            mark.mark_seq,
+            {
+              kind: "rejected",
+              status_code: 401,
+              reason: "upstream HTTP 401; refreshing OAuth token",
+            },
+            nowFn(),
+          );
+          try {
+            preResolvedOAuth = await engine.resolveOAuthCredential(prepared.usedOAuth.provider, {
+              rejectedAccessToken: prepared.usedOAuth.accessToken,
+              nowUnixMs: nowFn(),
+              issuer: issuerFromEnv(env),
+              refreshFetch: upstreamFetch,
+            });
+            attempt = 1;
+            continue;
+          } catch (err) {
+            return jsonError(503, "invalid_request", String(err), false);
+          }
+        }
+        break;
       }
-      clearTimeout(connectTimer);
 
       const ct = upstreamResp.headers.get("content-type") ?? "application/json";
 

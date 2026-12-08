@@ -75,6 +75,27 @@ pub struct AdmittedMark {
     pub is_cost_bounded: bool,
 }
 
+/// Verified slice metadata authorizing a persistent WebSocket Responses upgrade.
+///
+/// Opening the WebSocket does not open a mark on its own; each `response.create`
+/// message sent over the socket subsequently opens its own durable mark via
+/// [`GatewayJournal::admit_and_open_mark`].
+#[derive(Clone, Debug)]
+pub struct WsAuthorizedSlice {
+    /// Target slice ID.
+    pub slice_id: String,
+    /// Attempt ID bound to the slice.
+    pub attempt_id: String,
+    /// Authenticated Ed25519 verifying key hex of the calling node.
+    pub node_public_key_hex: String,
+    /// Node incarnation bound to the slice.
+    pub node_incarnation: u64,
+    /// Credential mode bound to the slice (`ApiKey` or `ChatGptOAuth`).
+    pub login_mode: LoginMode,
+    /// Slice deadline (Unix ms).
+    pub deadline_unix_ms: u64,
+}
+
 /// One `slice_scopes` row `(scope_id, max_tokens, max_cost_micros)`.
 type ScopeBoundRow = (String, Option<i64>, Option<i64>);
 
@@ -535,6 +556,147 @@ impl GatewayJournal {
     ) -> Result<AdmissionMirrorSyncResponse, GatewayContractError> {
         self.mirror
             .sync_mirror(req, self.gateway_generation, now_unix_ms)
+    }
+
+    /// Inspect the bound [`LoginMode`] of an open slice without opening a mark.
+    pub fn peek_slice_login_mode(
+        &self,
+        slice_id: &str,
+    ) -> Result<Option<LoginMode>, GatewayContractError> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT login_mode FROM slices WHERE slice_id = ?1 AND closed = 0",
+                params![slice_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| GatewayContractError::Unavailable(format!("peek slice: {err}")))?;
+        match raw {
+            None => Ok(None),
+            Some(s) => Ok(Some(LoginMode::parse_str(&s).ok_or_else(|| {
+                GatewayContractError::Unavailable(format!("corrupt login_mode {s:?}"))
+            })?)),
+        }
+    }
+
+    /// Authorize an authenticated WebSocket Responses upgrade (`GET /v1/responses`)
+    /// without opening a mark yet (each `response.create` frame opens its own mark).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_slice_for_ws(
+        &self,
+        slice_id: &str,
+        attempt_id: &str,
+        node_public_key_hex: &str,
+        node_incarnation: u64,
+        requested_login_mode: Option<LoginMode>,
+        now_unix_ms: u64,
+    ) -> Result<WsAuthorizedSlice, GatewayContractError> {
+        let key_hex = node_public_key_hex.to_ascii_lowercase();
+        if self.mirror.is_node_revoked(&key_hex)? {
+            return Err(refusal(
+                GatewayRefusalCode::NodeRevoked,
+                format!("node key {key_hex} is revoked in gateway mirror"),
+                false,
+            ));
+        }
+        let conn = self.conn.lock();
+        type WsSliceRow = (String, String, i64, String, String, i64, i64);
+        let row: Option<WsSliceRow> = conn
+            .query_row(
+                "SELECT attempt_id, node_public_key_hex, node_incarnation, protocol,
+                        login_mode, deadline_unix_ms, closed
+                 FROM slices WHERE slice_id = ?1",
+                params![slice_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| GatewayContractError::Unavailable(format!("select ws slice: {err}")))?;
+
+        let Some((
+            slice_attempt_id,
+            slice_node_key,
+            slice_incarnation,
+            slice_protocol_raw,
+            slice_login_raw,
+            deadline_i64,
+            closed,
+        )) = row
+        else {
+            return Err(refusal(
+                GatewayRefusalCode::AttemptFenced,
+                format!("unknown slice {slice_id:?}"),
+                false,
+            ));
+        };
+
+        if closed != 0
+            || slice_attempt_id != attempt_id
+            || slice_node_key != key_hex
+            || u64::try_from(slice_incarnation).unwrap_or(0) != node_incarnation
+        {
+            return Err(refusal(
+                GatewayRefusalCode::AttemptFenced,
+                format!(
+                    "slice {slice_id:?} is closed or does not match (attempt={attempt_id:?}, node={key_hex}, inc={node_incarnation})"
+                ),
+                false,
+            ));
+        }
+
+        let slice_protocol = ModelProtocol::parse_str(&slice_protocol_raw).ok_or_else(|| {
+            GatewayContractError::Unavailable(format!("corrupt protocol {slice_protocol_raw:?}"))
+        })?;
+        if slice_protocol != ModelProtocol::OpenAiResponses {
+            return Err(refusal(
+                GatewayRefusalCode::EndpointOutsideProtocol,
+                format!(
+                    "WebSocket /v1/responses requires OpenAiResponses slice, got {slice_protocol:?}"
+                ),
+                false,
+            ));
+        }
+
+        let slice_login_mode = LoginMode::parse_str(&slice_login_raw).ok_or_else(|| {
+            GatewayContractError::Unavailable(format!("corrupt login_mode {slice_login_raw:?}"))
+        })?;
+        if let Some(req_mode) = requested_login_mode
+            && req_mode != slice_login_mode
+        {
+            return Err(refusal(
+                GatewayRefusalCode::LoginModeMismatch,
+                format!("requested login_mode {req_mode:?} != slice {slice_login_mode:?}"),
+                false,
+            ));
+        }
+
+        let deadline_unix_ms = u64::try_from(deadline_i64).unwrap_or(0);
+        if now_unix_ms >= deadline_unix_ms {
+            return Err(refusal(
+                GatewayRefusalCode::DeadlinePassed,
+                format!("slice {slice_id:?} deadline {deadline_unix_ms} passed at {now_unix_ms}"),
+                false,
+            ));
+        }
+
+        Ok(WsAuthorizedSlice {
+            slice_id: slice_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            node_public_key_hex: key_hex,
+            node_incarnation,
+            login_mode: slice_login_mode,
+            deadline_unix_ms,
+        })
     }
 
     /// Enforce EVERY ADR 0003 §5 pre-forward check and atomically fsync an `Open`
