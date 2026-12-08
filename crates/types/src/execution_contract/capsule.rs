@@ -10,10 +10,10 @@ use crate::{KataError, KataResult};
 
 use super::action::{ShellCaptureSpec, hash_shell_capture, refuse_unrunnable_argv};
 use super::{
-    CapsuleBudgets, CapsuleGitView, CapsuleId, CapsuleNetwork, CapsuleProcess, CapsuleReuseKey,
-    CapsuleWorkView, EXECUTION_CONTRACT_SCHEMA_VERSION, EnvironmentId, GuestMapping, OccurrenceId,
-    PlatformId, PreparedActionId, current_schema_version, domain, kata_rendered_env,
-    refuse_declared_agent_env,
+    BuildCachePolicy, CapsuleBudgets, CapsuleGitView, CapsuleId, CapsuleNetwork, CapsuleProcess,
+    CapsuleReuseKey, CapsuleWorkView, EXECUTION_CONTRACT_SCHEMA_VERSION, EnvironmentId,
+    GuestMapping, OccurrenceId, PlatformId, PreparedActionId, current_schema_version, domain,
+    kata_rendered_env, refuse_declared_agent_env,
 };
 
 #[cfg(doc)]
@@ -159,6 +159,8 @@ pub struct Capsule {
     inputs: Vec<GuestMapping>,
     process: CapsuleProcess,
     network: CapsuleNetwork,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_cache: Option<BuildCachePolicy>,
     git_view: Option<CapsuleGitView>,
     work_view: Option<CapsuleWorkView>,
     budgets: CapsuleBudgets,
@@ -233,6 +235,7 @@ impl Capsule {
             inputs,
             process,
             network,
+            None,
             git_view,
             budgets,
             work_view,
@@ -247,20 +250,18 @@ impl Capsule {
     ///
     /// Refuses `shell_capture_requires_command` if this capsule runs an `Agent`
     /// turn, and whatever [`ShellCaptureSpec::validate`] refuses.
-    pub fn with_shell_capture(self, spec: ShellCaptureSpec) -> KataResult<Self> {
-        Self::new_inner(
-            self.occurrence,
-            self.action,
-            self.environment,
-            self.platform,
-            self.inputs,
-            self.process,
-            self.network,
-            self.git_view,
-            self.budgets,
-            self.work_view,
-            Some(spec),
-        )
+    pub fn with_shell_capture(mut self, spec: ShellCaptureSpec) -> KataResult<Self> {
+        spec.validate()?;
+        if !matches!(self.process, CapsuleProcess::Command { .. }) {
+            return Err(KataError::Validation(
+                "shell_capture_requires_command: structured shell capture is admitted only on \
+                 a `Command` capsule, never on an `Agent` turn"
+                    .to_owned(),
+            ));
+        }
+        self.shell_capture = Some(spec);
+        self.id = self.compute_id();
+        Ok(self)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +273,7 @@ impl Capsule {
         mut inputs: Vec<GuestMapping>,
         process: CapsuleProcess,
         network: CapsuleNetwork,
+        build_cache: Option<BuildCachePolicy>,
         git_view: Option<CapsuleGitView>,
         budgets: CapsuleBudgets,
         mut work_view: Option<CapsuleWorkView>,
@@ -372,14 +374,54 @@ impl Capsule {
             view.include.sort();
             view.include.dedup();
         }
+        let mut capsule = Self {
+            schema_version: EXECUTION_CONTRACT_SCHEMA_VERSION,
+            id: CapsuleId(FixedBytes([0u8; 32])),
+            occurrence,
+            action,
+            environment,
+            platform,
+            inputs,
+            process,
+            network,
+            build_cache,
+            git_view,
+            work_view,
+            budgets,
+            shell_capture,
+        };
+        capsule.id = capsule.compute_id();
+        Ok(capsule)
+    }
+
+    /// Attach a validated scoped [`BuildCachePolicy`] permit to this capsule,
+    /// recomputing its canonical [`CapsuleId`] (ADR 0005 Layer 6B / ADR 0007).
+    ///
+    /// When `build_cache` is `None`, neither serialized bytes nor the canonical
+    /// hash include any build-cache field; attaching `Some(policy)` folds every
+    /// permit field deterministically into both [`Self::id`] and
+    /// [`Self::reuse_key`].
+    #[must_use]
+    pub fn with_build_cache(mut self, policy: BuildCachePolicy) -> Self {
+        self.build_cache = Some(policy);
+        self.id = self.compute_id();
+        self
+    }
+
+    /// Recompute the capsule's canonical [`CapsuleId`] over every semantic field.
+    fn compute_id(&self) -> CapsuleId {
         let mut hasher = blake3::Hasher::new();
         hash_field(&mut hasher, &domain("capsule"), &[]);
-        hash_field(&mut hasher, "occurrence", occurrence.0.as_bytes());
-        hash_field(&mut hasher, "action", action.0.as_bytes());
-        hash_field(&mut hasher, "environment", environment.0.as_bytes());
-        hash_field(&mut hasher, "platform", platform.0.as_bytes());
-        hash_field(&mut hasher, "inputs", &(inputs.len() as u64).to_le_bytes());
-        for input in &inputs {
+        hash_field(&mut hasher, "occurrence", self.occurrence.0.as_bytes());
+        hash_field(&mut hasher, "action", self.action.0.as_bytes());
+        hash_field(&mut hasher, "environment", self.environment.0.as_bytes());
+        hash_field(&mut hasher, "platform", self.platform.0.as_bytes());
+        hash_field(
+            &mut hasher,
+            "inputs",
+            &(self.inputs.len() as u64).to_le_bytes(),
+        );
+        for input in &self.inputs {
             hash_field(&mut hasher, "artifact", input.artifact.0.as_bytes());
             hash_field(
                 &mut hasher,
@@ -388,66 +430,55 @@ impl Capsule {
             );
             hash_field(&mut hasher, "access", input.access.as_tag().as_bytes());
         }
-        hash_capsule_process(&mut hasher, &process);
-        hash_capsule_network(&mut hasher, &network);
-        hash_capsule_git_view(&mut hasher, git_view.as_ref());
-        hash_capsule_work_view(&mut hasher, work_view.as_ref());
+        hash_capsule_process(&mut hasher, &self.process);
+        hash_capsule_network(&mut hasher, &self.network);
+        if let Some(policy) = &self.build_cache {
+            policy.fold_into_hash(&mut hasher);
+        }
+        hash_capsule_git_view(&mut hasher, self.git_view.as_ref());
+        hash_capsule_work_view(&mut hasher, self.work_view.as_ref());
         hash_field(
             &mut hasher,
             "wall_time_ms",
-            &budgets.wall_time_ms.to_le_bytes(),
+            &self.budgets.wall_time_ms.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "output_bytes",
-            &budgets.output_bytes.to_le_bytes(),
+            &self.budgets.output_bytes.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "memory_bytes",
-            &budgets.memory_bytes.to_le_bytes(),
+            &self.budgets.memory_bytes.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "process_count",
-            &budgets.process_count.to_le_bytes(),
+            &self.budgets.process_count.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "result_bytes",
-            &budgets.result_bytes.to_le_bytes(),
+            &self.budgets.result_bytes.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "result_entries",
-            &budgets.result_entries.to_le_bytes(),
+            &self.budgets.result_entries.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "work_delta_bytes",
-            &budgets.work_delta_bytes.to_le_bytes(),
+            &self.budgets.work_delta_bytes.to_le_bytes(),
         );
         hash_field(
             &mut hasher,
             "work_delta_entries",
-            &budgets.work_delta_entries.to_le_bytes(),
+            &self.budgets.work_delta_entries.to_le_bytes(),
         );
-        hash_shell_capture(&mut hasher, shell_capture.as_ref());
-        Ok(Self {
-            schema_version: EXECUTION_CONTRACT_SCHEMA_VERSION,
-            id: CapsuleId(FixedBytes(*hasher.finalize().as_bytes())),
-            occurrence,
-            action,
-            environment,
-            platform,
-            inputs,
-            process,
-            network,
-            git_view,
-            work_view,
-            budgets,
-            shell_capture,
-        })
+        hash_shell_capture(&mut hasher, self.shell_capture.as_ref());
+        CapsuleId(FixedBytes(*hasher.finalize().as_bytes()))
     }
 
     #[must_use]
@@ -513,6 +544,15 @@ impl Capsule {
         &self.network
     }
 
+    /// Optional scoped build-cache permit granted to this capsule (ADR 0005 Layer 6B).
+    ///
+    /// When `None`, the worker spawns no build-cache proxy and passes no
+    /// `KATA_BUILD_CACHE_URL` or `SCCACHE_WEBDAV_ENDPOINT` environment variables.
+    #[must_use]
+    pub const fn build_cache(&self) -> Option<&BuildCachePolicy> {
+        self.build_cache.as_ref()
+    }
+
     /// The capsule's git view, when it declares one — contract v10's
     /// [`CapsuleGitView`]. `Some` only on a capsule that maps `/work` (the
     /// `git_view_requires_work` refusal in [`Capsule::new`]); the
@@ -566,6 +606,7 @@ impl Capsule {
             inputs,
             process,
             network,
+            build_cache,
             git_view,
             work_view,
             budgets,
@@ -581,6 +622,7 @@ impl Capsule {
             inputs,
             process,
             network,
+            build_cache: build_cache.as_ref(),
             git_view: git_view.as_ref(),
             work_view: work_view.as_ref(),
             budgets: *budgets,
@@ -657,6 +699,7 @@ impl Capsule {
             inputs,
             process,
             network,
+            build_cache,
             git_view,
             work_view,
             budgets,
@@ -688,6 +731,9 @@ impl Capsule {
         }
         hash_capsule_process(hasher, process);
         hash_capsule_network(hasher, network);
+        if let Some(policy) = build_cache {
+            policy.fold_into_hash(hasher);
+        }
         hash_capsule_git_view(hasher, git_view);
         hash_capsule_work_view(hasher, work_view);
         hash_field(hasher, "wall_time_ms", &wall_time_ms.to_le_bytes());
@@ -727,6 +773,8 @@ pub struct CapsuleFields<'a> {
     pub process: &'a CapsuleProcess,
     /// Its declared network posture; see [`Capsule::network`].
     pub network: &'a CapsuleNetwork,
+    /// Its scoped build-cache permit, when declared; see [`Capsule::build_cache`].
+    pub build_cache: Option<&'a BuildCachePolicy>,
     /// Its git view, when it declares one; see [`Capsule::git_view`].
     pub git_view: Option<&'a CapsuleGitView>,
     /// Its `/work` confinement view, when it declares one; see
@@ -753,6 +801,8 @@ struct CapsuleRaw {
     inputs: Vec<GuestMapping>,
     process: CapsuleProcess,
     network: CapsuleNetwork,
+    #[serde(default)]
+    build_cache: Option<BuildCachePolicy>,
     git_view: Option<CapsuleGitView>,
     work_view: Option<CapsuleWorkView>,
     budgets: CapsuleBudgets,
@@ -774,6 +824,7 @@ impl<'de> Deserialize<'de> for Capsule {
             raw.inputs,
             raw.process,
             raw.network,
+            raw.build_cache,
             raw.git_view,
             raw.budgets,
             raw.work_view,

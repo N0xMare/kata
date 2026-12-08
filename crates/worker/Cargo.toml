@@ -17,6 +17,7 @@ kata-types.workspace = true
 kata-crypto.workspace = true
 kata-content-contract.workspace = true
 kata-content-plane.workspace = true
+kata-build-cache-proxy.workspace = true
 kata-gateway-contract.workspace = true
 kata-node-session.workspace = true
 kata-transport = { path = "../transport" }
@@ -157,6 +158,7 @@ nanocode-code-mode-engine.workspace = true
 kata-agent-nanocode = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
 futures.workspace = true
+axum.workspace = true
 
 [lints]
 workspace = true

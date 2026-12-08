@@ -192,6 +192,9 @@ pub struct BundleMounts {
     /// all — which is what keeps the committed golden a test of production
     /// rather than of a default.
     egress: Option<EgressPlumbing>,
+    /// Optional scoped build-cache proxy plumbing (ADR 0005 Layer 6B). `None`
+    /// from [`Self::under`] so capsules without `build_cache` remain byte-identical.
+    build_cache: Option<crate::build_cache_bridge::BuildCachePlumbing>,
     /// The agent capsule's disposable git view: the materialized
     /// history tree (bound `ro` at `/git-history`) and the writable scratch
     /// gitdir (bound `rw` at `/git`). `None` from [`Self::under`] —
@@ -290,6 +293,7 @@ impl BundleMounts {
             out,
             tmp_bytes,
             egress: None,
+            build_cache: None,
             git_view: None,
             toolhost: None,
             work_overlay: None,
@@ -377,6 +381,25 @@ impl BundleMounts {
     #[must_use]
     pub const fn egress(&self) -> Option<&EgressPlumbing> {
         self.egress.as_ref()
+    }
+
+    /// Attach scoped build-cache proxy environment plumbing (ADR 0005 Layer 6B).
+    ///
+    /// Refused in [`spec_for`] unless the capsule itself declares a matching
+    /// `build_cache` permit.
+    #[must_use]
+    pub fn with_build_cache(
+        mut self,
+        plumbing: crate::build_cache_bridge::BuildCachePlumbing,
+    ) -> Self {
+        self.build_cache = Some(plumbing);
+        self
+    }
+
+    /// The scoped build-cache proxy plumbing for this attempt, if any.
+    #[must_use]
+    pub const fn build_cache(&self) -> Option<&crate::build_cache_bridge::BuildCachePlumbing> {
+        self.build_cache.as_ref()
     }
 
     /// Give this attempt's container the git view's two mounts — the
@@ -603,6 +626,9 @@ pub fn spec_for_as(
         // (2 hooks + 8 proxy env entries), and any disagreement with
         // `mounts.egress()` is refused.
         network: declared_network,
+        // Scoped build-cache permit (ADR 0005 Layer 6B): must agree exactly
+        // with `mounts.build_cache()` (including ReadOnly/ReadWrite mode).
+        build_cache: declared_build_cache,
         git_view,
         // The confinement view is the MATERIALIZER's input, not the renderer's:
         // what the container sees of /work is decided by which members are
@@ -759,6 +785,40 @@ pub fn spec_for_as(
             ));
         }
     };
+
+    // Scoped build-cache permit agreement check (ADR 0005 Layer 6B):
+    // `Capsule::build_cache` and `mounts.build_cache()` must agree exactly —
+    // an unpermitted capsule never receives build-cache env vars, and a
+    // permitted capsule's mode must match its rendered plumbing.
+    match (declared_build_cache, mounts.build_cache()) {
+        (None, None) => {}
+        (Some(policy), Some(plumbing)) => {
+            if policy.mode() != plumbing.mode() {
+                return refuse(format!(
+                    "the capsule declares build_cache mode `{}` but the mounts carry plumbing for \
+                     mode `{}` — permit and plumbing must agree exactly",
+                    policy.mode().as_tag(),
+                    plumbing.mode().as_tag(),
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            return refuse(
+                "the capsule declares no build_cache permit (`None`) but arrives with \
+                 build-cache proxy plumbing env — an unpermitted capsule must never receive a \
+                 build-cache endpoint"
+                    .to_owned(),
+            );
+        }
+        (Some(policy), None) => {
+            return refuse(format!(
+                "the capsule declares build_cache scope `{}` ({}) but arrives without \
+                 build-cache plumbing env",
+                policy.scope(),
+                policy.mode().as_tag(),
+            ));
+        }
+    }
 
     // Contract v10's GIT VIEW — the same agreement shape the egress check
     // states: the capsule's `git_view` field, the materialized mounts and the
@@ -1823,6 +1883,9 @@ fn build_spec(
             // sequence is a pure function of the plan. `None` appends nothing, which
             // is what makes the no-egress bytes identical to the committed golden.
             if let Some(plumbing) = mounts.egress() {
+                env.extend(plumbing.guest_env());
+            }
+            if let Some(plumbing) = mounts.build_cache() {
                 env.extend(plumbing.guest_env());
             }
             // THE DECLARED ENV — kata's `HOME=/tmp`, then `AgentTurnSpec.env` in

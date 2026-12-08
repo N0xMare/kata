@@ -2201,3 +2201,167 @@ fn shell_capture_refuses_raw_spec_invalid_tail_and_agent_capsules() {
             .contains("shell_capture_requires_command")
     );
 }
+
+#[test]
+fn build_cache_policy_validates_scope_and_bounds_on_construct_and_deserialize() {
+    let rw = BuildCachePolicy::read_write("kata.rust-ci_01").unwrap();
+    assert_eq!(rw.scope(), "kata.rust-ci_01");
+    assert_eq!(rw.mode(), BuildCacheMode::ReadWrite);
+    assert_eq!(rw.max_object_bytes(), DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES);
+    assert_eq!(rw.max_write_bytes(), DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES);
+    json_roundtrip(rw);
+
+    let ro = BuildCachePolicy::read_only("a").unwrap();
+    assert_eq!(ro.mode(), BuildCacheMode::ReadOnly);
+    assert_eq!(ro.max_write_bytes(), 0);
+    json_roundtrip(ro);
+
+    // Omitted optional ceilings default cleanly on deserialize.
+    let minimal: BuildCachePolicy =
+        serde_json::from_str(r#"{"scope":"proj-1","mode":"read_write"}"#).unwrap();
+    assert_eq!(
+        minimal.max_object_bytes(),
+        DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES
+    );
+    assert_eq!(
+        minimal.max_write_bytes(),
+        DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES
+    );
+
+    // Scope refused set.
+    let bad_scopes = [
+        "",
+        "Upper",
+        "-leading-dash",
+        ".leading-dot",
+        "_leading_underscore",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "proj with space",
+        "proj\0nul",
+        &"a".repeat(65),
+    ];
+    for bad in bad_scopes {
+        assert!(
+            BuildCachePolicy::read_only(bad).is_err(),
+            "scope {bad:?} must be refused"
+        );
+        let raw = serde_json::json!({
+            "scope": bad,
+            "mode": "read_only",
+            "max_object_bytes": 1024,
+            "max_write_bytes": 0,
+        });
+        assert!(
+            serde_json::from_value::<BuildCachePolicy>(raw).is_err(),
+            "deserializing bad scope {bad:?} must be refused"
+        );
+    }
+
+    // Object and write ceiling bounds.
+    assert!(
+        BuildCachePolicy::new("ok", BuildCacheMode::ReadWrite, 0, 1024).is_err(),
+        "zero max_object_bytes must be refused"
+    );
+    assert!(
+        BuildCachePolicy::new(
+            "ok",
+            BuildCacheMode::ReadWrite,
+            HARD_MAX_BUILD_CACHE_OBJECT_BYTES + 1,
+            1024,
+        )
+        .is_err(),
+        "max_object_bytes above hard ceiling must be refused"
+    );
+    assert!(
+        BuildCachePolicy::new(
+            "ok",
+            BuildCacheMode::ReadWrite,
+            1024,
+            HARD_MAX_BUILD_CACHE_WRITE_BYTES + 1,
+        )
+        .is_err(),
+        "max_write_bytes above hard ceiling must be refused"
+    );
+}
+
+#[test]
+fn capsule_build_cache_is_omitted_when_none_and_deterministically_hashed_when_some() {
+    let base = capsule(vec![mapping(5, "/work")]).unwrap();
+    let base_json = serde_json::to_value(&base).unwrap();
+    assert!(
+        base_json.get("build_cache").is_none(),
+        "serialized capsule must omit build_cache when None"
+    );
+    json_roundtrip(base.clone());
+
+    let read_only_policy = BuildCachePolicy::read_only("repo-a").unwrap();
+    let read_write_policy = BuildCachePolicy::read_write("repo-a").unwrap();
+    let other_scope = BuildCachePolicy::read_only("repo-b").unwrap();
+    let smaller_obj = BuildCachePolicy::read_write("repo-a")
+        .unwrap()
+        .with_max_object_bytes(1024 * 1024)
+        .unwrap();
+
+    let cap_reader = base.clone().with_build_cache(read_only_policy.clone());
+    let cap_reader_again = base.clone().with_build_cache(read_only_policy);
+    let cap_writer = base.clone().with_build_cache(read_write_policy);
+    let cap_other = base.clone().with_build_cache(other_scope);
+    let cap_smaller = base.clone().with_build_cache(smaller_obj);
+
+    // Deterministic id and reuse key.
+    assert_eq!(cap_reader.id(), cap_reader_again.id());
+    assert_eq!(
+        cap_reader.reuse_key(&test_executor()),
+        cap_reader_again.reuse_key(&test_executor())
+    );
+
+    // Every policy axis moves both CapsuleId and CapsuleReuseKey.
+    for (label, other) in [
+        ("none vs ro", &base),
+        ("ro vs rw", &cap_writer),
+        ("scope", &cap_other),
+        ("max_object_bytes", &cap_smaller),
+    ] {
+        assert_ne!(cap_reader.id(), other.id(), "{label} must move CapsuleId");
+        assert_ne!(
+            cap_reader.reuse_key(&test_executor()),
+            other.reuse_key(&test_executor()),
+            "{label} must move CapsuleReuseKey"
+        );
+    }
+
+    // Roundtrip succeeds and preserves build_cache.
+    let raw_writer = serde_json::to_string(&cap_writer).unwrap();
+    let roundtripped: Capsule = serde_json::from_str(&raw_writer).unwrap();
+    assert_eq!(roundtripped, cap_writer);
+    assert_eq!(roundtripped.build_cache(), cap_writer.build_cache());
+
+    // Combining build_cache and shell_capture preserves both in either builder order.
+    let spec = ShellCaptureSpec::structured(4096).unwrap();
+    let policy = BuildCachePolicy::read_write("repo-a").unwrap();
+    let bc_then_sc = base
+        .clone()
+        .with_build_cache(policy.clone())
+        .with_shell_capture(spec.clone())
+        .unwrap();
+    let sc_then_bc = base
+        .clone()
+        .with_shell_capture(spec)
+        .unwrap()
+        .with_build_cache(policy);
+    assert_eq!(bc_then_sc, sc_then_bc);
+    json_roundtrip(bc_then_sc);
+
+    // Tampering with build_cache without updating capsule id is refused on deserialize.
+    let mut tampered = serde_json::to_value(&cap_reader).unwrap();
+    tampered["build_cache"]["mode"] = serde_json::json!("read_write");
+    let err = serde_json::from_value::<Capsule>(tampered)
+        .expect_err("tampered build_cache mode must fail capsule id check")
+        .to_string();
+    assert!(
+        err.contains("does not match its body"),
+        "unexpected error: {err}"
+    );
+}

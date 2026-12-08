@@ -157,12 +157,49 @@ pub async fn execute_capsule_frame(
     cancel: tokio::sync::oneshot::Receiver<String>,
     progress: Option<&crate::capsule_progress::CapsuleProgress>,
 ) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
+    execute_capsule_frame_with_build_cache(execution, frame, started, cancel, progress, None).await
+}
+
+/// [`execute_capsule_frame`] with an optional backing [`kata_content_plane::build_cache::BuildCacheStore`]
+/// used to spawn a scoped per-attempt [`crate::build_cache_bridge::BuildCacheBridge`]
+/// ONLY when the resolved capsule declares `build_cache: Some(policy)`.
+///
+/// When `capsule.build_cache()` is `None`, ZERO proxy listeners are spawned and
+/// ZERO build-cache environment variables are exposed. When `Some(policy)` is
+/// declared without a configured store, the attempt fails closed before any
+/// container starts (`ProvenNotPerformed`).
+pub async fn execute_capsule_frame_with_build_cache(
+    execution: &CapsuleExecution<'_>,
+    frame: &CapsuleAssignment,
+    started: std::time::Instant,
+    cancel: tokio::sync::oneshot::Receiver<String>,
+    progress: Option<&crate::capsule_progress::CapsuleProgress>,
+    build_cache_store: Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+) -> Result<WorkerMessage, CapsuleAttemptRefusal> {
     let capsule = crate::capsule_frame::resolve(execution.source, frame)
         .map_err(CapsuleAttemptRefusal::before_the_container)?;
+    let bridge =
+        crate::build_cache_bridge::BuildCacheBridge::for_capsule(&capsule, build_cache_store)
+            .await
+            .map_err(CapsuleAttemptRefusal::before_the_container)?;
     let unreported = kata_types::metering::unreported_capsule_usage(capsule.process());
-    execute_resolved_capsule(execution, frame, capsule, started, cancel, progress)
+    let outcome = execute_resolved_capsule(execution, frame, capsule, started, cancel, progress)
         .await
-        .map_err(|refusal| refusal.charged_unless_reported(unreported))
+        .map_err(|refusal| refusal.charged_unless_reported(unreported));
+    if let Some(metrics) = bridge.shutdown().await {
+        tracing::info!(
+            attempt = %frame.attempt_id,
+            hits = metrics.hits,
+            misses = metrics.misses,
+            puts = metrics.puts,
+            bytes_read = metrics.bytes_read,
+            bytes_written = metrics.bytes_written,
+            refused_writes = metrics.refused_writes,
+            corrupt_reads = metrics.corrupt_reads,
+            "capsule execution: scoped build-cache proxy shut down"
+        );
+    }
+    outcome
 }
 
 /// [`execute_capsule_frame`] past the capsule's resolution — the agent arm or the

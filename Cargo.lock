@@ -3615,6 +3615,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-build-cache-proxy"
+version = "0.0.2"
+dependencies = [
+ "axum 0.8.9",
+ "futures",
+ "hex",
+ "kata-content-plane",
+ "kata-types",
+ "reqwest",
+ "rustls",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kata-client"
 version = "0.0.2"
 dependencies = [
@@ -4218,6 +4237,7 @@ version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum 0.8.9",
  "base64 0.22.1",
  "blake3",
  "bstr",
@@ -4229,6 +4249,7 @@ dependencies = [
  "hex",
  "kata-agent",
  "kata-agent-nanocode",
+ "kata-build-cache-proxy",
  "kata-code-mode-host",
  "kata-content-contract",
  "kata-content-plane",

@@ -352,3 +352,19 @@ pub fn into_tokio_listener(handoff: Handoff) -> Result<tokio::net::TcpListener, 
         ))
     })
 }
+
+/// Bind a host-side `SCM_RIGHTS` handoff endpoint beneath `attempt_root` for a
+/// capsule's scoped build-cache proxy listener (`<attempt_root>/build-cache/handoff.sock`),
+/// reusing the exact same [`Receiver`] protocol as egress listener handoffs.
+pub fn bind_build_cache_handoff(
+    attempt_root: &Path,
+    guest_port: u16,
+) -> Result<Receiver, HandoffRefusal> {
+    let socket_path = attempt_root
+        .join(crate::build_cache_bridge::ATTEMPT_BUILD_CACHE_DIRECTORY)
+        .join(crate::build_cache_bridge::BUILD_CACHE_HANDOFF_SOCKET_FILE);
+    Receiver::bind(
+        &socket_path,
+        SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, guest_port),
+    )
+}

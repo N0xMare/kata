@@ -57,7 +57,12 @@ pub use budget::{
 };
 pub use capsule::{Capsule, CapsuleFields};
 pub use guest::{GuestAccess, GuestMapping, GuestPath};
-pub use network::{CapsuleNetwork, CapsuleNetworkPosture, EgressAuthority};
+pub use network::{
+    BuildCacheMode, BuildCachePolicy, CapsuleNetwork, CapsuleNetworkPosture,
+    DEFAULT_BUILD_CACHE_MAX_OBJECT_BYTES, DEFAULT_BUILD_CACHE_MAX_WRITE_BYTES, EgressAuthority,
+    HARD_MAX_BUILD_CACHE_OBJECT_BYTES, HARD_MAX_BUILD_CACHE_WRITE_BYTES,
+    validate_build_cache_scope,
+};
 pub use operation::{
     ActionExecutor, CHILD_INVOCATION_MARKER, ExecuteOperation, InputRequestFields, OccurrenceRef,
     OperationContract, OperationPath, OperationSourceMap, RuntimeOperation,

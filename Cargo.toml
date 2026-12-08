@@ -89,6 +89,9 @@ members = [
     # native CasStore over authenticated HTTP/h2, Topology B 100%-Rust
     # Cloudflare R2 via AWS S3 SigV4, and the bounded node NVMe cache.
     "crates/content-plane",
+    # Scoped Hermetic Capsule Build-Cache Proxy over kata's Content Plane
+    # (ADR 0005 Layer 6B / ADR 0007): CAS/AC/WebDAV/KV with per-stage permits.
+    "crates/build-cache-proxy",
     # Remote Node Session protocol (ADR 0003 S2, ADR 0005 Layer 3): Ed25519
     # node enrollment & immediate revocation, durable intake journal,
     # CLOCK_BOOTTIME lease windows, and outbound WebSocket WorkerTransport.
@@ -457,6 +460,7 @@ kata-effects-contract = { path = "crates/effects-contract" }
 kata-effects-rpc = { path = "crates/effects-rpc" }
 kata-content-contract = { path = "crates/content-contract" }
 kata-content-plane = { path = "crates/content-plane" }
+kata-build-cache-proxy = { path = "crates/build-cache-proxy" }
 kata-node-session = { path = "crates/node-session" }
 kata-gateway-contract = { path = "crates/gateway-contract" }
 kata-gateway = { path = "crates/gateway" }

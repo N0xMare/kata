@@ -31,6 +31,8 @@ mod agent_turn;
 /// The OCI route's per-attempt directory as an owned, `flock`ed value, and the
 /// worker-start sweep of the ones nobody owns.
 pub mod attempt_root;
+/// Scoped per-attempt build-cache proxy bridge and guest plumbing (ADR 0005 Layer 6B).
+pub mod build_cache_bridge;
 /// RESOLVE, DRIVE, PUBLISH, REPORT: one capsule dispatch frame executed end to
 /// end on this worker.
 pub mod capsule_execution;
