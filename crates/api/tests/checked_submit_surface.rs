@@ -879,7 +879,10 @@ fn forbidden_patterns(path: &Path, line: &str) -> Vec<&'static str> {
     if path.ends_with("crates/api/src/rest/workflows.rs") && line.contains("\"definition\"") {
         patterns.push("workflow inspect exposes normalized WorkflowDefinition");
     }
-    if path.ends_with("crates/api/src/executor/mod.rs")
+    if path
+        .ancestors()
+        .any(|ancestor| ancestor.ends_with("crates/api/src/executor"))
+        && path.extension().is_some_and(|ext| ext == "rs")
         && line.contains("pub fn persist_workflow_level_failure(")
     {
         patterns.push("workflow-level failure helper without ExecutionProgram authority");

@@ -385,7 +385,7 @@ fn set_stored_schema_version(rig: &Rig, execution_id: Ulid, version: i64) {
 ///    nucleus with `put_current_program` first.
 ///
 /// It routes through `dispatcher_for_test()` rather than widening
-/// `executor/mod.rs`'s private `execution_chain_history_is_empty`: a test does
+/// `executor/chain.rs`'s `pub(super)` `execution_chain_history_is_empty`: a test does
 /// not get to expand production visibility to observe itself.
 fn dispatched_nothing(rig: &Rig, execution_id: Ulid) -> bool {
     rig.executor
