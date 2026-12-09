@@ -202,6 +202,8 @@ async fn kata_control_node_join_token_enrolls_and_handshakes_against_live_server
         release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "cc".repeat(32),
         isolation_class: NodeIsolationClass::Oci,
+        availability: kata_node_session::NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: 2,

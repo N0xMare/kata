@@ -150,6 +150,21 @@ in
       description = "Containment provider class advertised by this node (`oci` for rootless youki, `microvm` for KVM Firecracker per ADR 0006).";
     };
 
+    availability = lib.mkOption {
+      type = lib.types.enum [
+        "always-on"
+        "intermittent"
+      ];
+      default = "always-on";
+      description = "Availability class advertised to `kata-control` (`always-on` server or `intermittent` sleeping/preemptible host restricted to offline shell capsules per ADR 0008).";
+    };
+
+    suspendWindowSecs = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Bounded CLOCK_BOOTTIME suspend window in seconds for `availability = \"intermittent\"` (defaults to 1800 when intermittent, 0 when always-on; max 86400; ADR 0008).";
+    };
+
     firecrackerEnvManifest = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -407,6 +422,20 @@ in
           );
         message = "services.kata.node.firecracker.r2Sync and services.kata.node.buildCache.r2 must use the same R2 endpoint, bucket, and region when both are enabled.";
       }
+      {
+        assertion =
+          cfg.availability != "always-on"
+          || cfg.suspendWindowSecs == null
+          || cfg.suspendWindowSecs == 0;
+        message = "services.kata.node.suspendWindowSecs must be null or 0 when services.kata.node.availability = \"always-on\" (ADR 0008).";
+      }
+      {
+        assertion =
+          cfg.availability != "intermittent"
+          || cfg.suspendWindowSecs == null
+          || (cfg.suspendWindowSecs >= 1 && cfg.suspendWindowSecs <= 86400);
+        message = "services.kata.node.suspendWindowSecs must be between 1 and 86400 when services.kata.node.availability = \"intermittent\" (ADR 0008).";
+      }
     ];
 
     systemd.tmpfiles.rules = lib.optionals cfg.firecracker.jailer.enable [
@@ -548,6 +577,10 @@ in
             "KATA_CONTROL_URL=${cfg.controlUrl}"
             "KATA_CONTROL_PUBKEY=${cfg.controlPubkeyFile}"
             "KATA_NODE_SLOTS=${toString cfg.slots}"
+            "KATA_NODE_AVAILABILITY=${cfg.availability}"
+          ]
+          ++ lib.optionals (cfg.suspendWindowSecs != null) [
+            "KATA_NODE_SUSPEND_WINDOW_SECS=${toString cfg.suspendWindowSecs}"
           ]
           ++ lib.optionals (cfg.isolationClass == "oci") [
             "KATA_EXTERNAL_PROVIDER_STORE=${cfg.stateDir}/providers"

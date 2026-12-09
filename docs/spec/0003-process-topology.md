@@ -377,11 +377,19 @@ capsule's PID-namespace init (`kata-toolhost`, whose one handler is `SIGCHLD`) i
 default `SIGABRT` from an ancestor namespace until `TimeoutAbortSec` (30 s today). Without
 a service manager neither backstop exists, and the capsule runs on.
 
-**Suspend.** Supported nodes are always-on servers. One that suspends anyway thaws in no
-fixed order, so its capsules (a `net = "host"` one's network included) can run for an
-unmeasured window after settlement, every model request and result refused. Both of
-`capsule_timing`'s exceptions close: the node side moves to `CLOCK_BOOTTIME`, and
-kata-control anchors the capsule wall as `(boot_id, CLOCK_BOOTTIME)` of its own host.
+**Suspend.** Always-on nodes (`availability = always_on`, the default) remain servers that
+do not suspend; one that suspends anyway thaws in no fixed order, so its capsules (a
+`net = "host"` one's network included) can run for an unmeasured window after settlement,
+every model request and result refused. Both of `capsule_timing`'s exceptions close: the
+node side moves to `CLOCK_BOOTTIME`, and kata-control anchors the capsule wall as
+`(boot_id, CLOCK_BOOTTIME)` of its own host. Nodes that intentionally sleep or disconnect
+intermittently (laptops, workstations, preemptible hosts) opt into
+`availability = intermittent` with a bounded `CLOCK_BOOTTIME` suspend window under
+[ADR 0008](0008-intermittent-nodes.md) (Protocol v3): they are restricted fail-closed to
+`NetPolicy::Offline` non-agent shell capsules, freeze active capsule cgroups via kernel
+`cgroup.freeze = 1` on disconnect, kill frozen cgroups via `cgroup.kill = 1` on suspend
+window expiry before control-plane settlement, and settle lost offline attempts as
+`LostWithoutExternalEffect` without freezing budgets.
 
 **Resume and restart.** A node whose session drops while its lease is valid keeps its
 capsules and sends `Resume{incarnation, generation, held, intake}`, accepted unless

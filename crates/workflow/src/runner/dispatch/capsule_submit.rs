@@ -450,10 +450,11 @@ impl WorkflowRunner {
             checked_stage,
             &self.execution_program.sandbox_profiles,
         );
-        let has_build_cache = capsule.build_cache().is_some();
+        let placement_policy =
+            crate::dispatcher::CapsulePlacementPolicy::for_capsule(isolation, &capsule);
         let place = || {
             self.dispatcher
-                .select_capsule_worker_for_policy(isolation, has_build_cache)
+                .select_capsule_worker_for_capsule(placement_policy)
         };
         // The stage's authored `requires`, judged against the bound
         // environment before anything is claimed or published.

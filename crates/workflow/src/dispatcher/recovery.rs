@@ -309,8 +309,8 @@ impl Dispatcher {
                     "capsule attempt {attempt_id}'s stored frame does not decode: {error}"
                 ))
             })?;
-        let has_build_cache = self.capsule_has_build_cache(&frame)?;
-        let worker = self.select_capsule_worker_for_policy(frame.isolation, has_build_cache)?;
+        let placement_policy = self.capsule_placement_policy(&frame)?;
+        let worker = self.select_capsule_worker_for_capsule(placement_policy)?;
         let worker_incarnation = self.supervisor.worker_incarnation(worker.as_str());
         self.execution_lifecycle()
             .db()

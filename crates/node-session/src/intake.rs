@@ -5,16 +5,19 @@
 //! `Started(attempt, lease_epoch)`.
 //!
 //! When a node returns with `Hello`, open attempts from its previous
-//! incarnation settle strictly by ADR 0003 §4's TLA+-checked table:
+//! incarnation settle strictly by ADR 0003 §4's TLA+-checked table and
+//! ADR 0008's `LostWithoutExternalEffect` rule for offline non-agent capsules:
 //!
 //! | Condition / Intake | Verdict |
 //! | --- | --- |
 //! | New generation (wiped journal) & no frame written | `ProvenNotPerformed` |
 //! | New generation (wiped journal) & frame written (gateway marks) | `DeferToMarks` |
-//! | New generation (wiped journal) & frame written (otherwise) | `ProvenAmbiguous` |
+//! | New generation (wiped journal) & frame written (zero external effects) | `LostWithoutExternalEffect` |
+//! | New generation (wiped journal) & frame written (external effects) | `ProvenAmbiguous` |
 //! | Same generation, absent or `Accepted` without `Started` | `ProvenNotPerformed` |
 //! | Same generation, `Started` (embedded harness with gateway marks) | `DeferToMarks` |
-//! | Same generation, `Started` (otherwise) | `ProvenAmbiguous` |
+//! | Same generation, `Started` (zero external effects) | `LostWithoutExternalEffect` |
+//! | Same generation, `Started` (external effects) | `ProvenAmbiguous` |
 
 use std::path::Path;
 
@@ -57,6 +60,12 @@ pub struct IntakeEntry {
     pub state: IntakeRecordState,
     /// Node `CLOCK_BOOTTIME` ms when this phase was fsync'd.
     pub updated_at_ms: u64,
+    /// Whether this intake entry recorded external effects (e.g. `Egress`,
+    /// gateway slice, or forge intent; ADR 0008). Control-plane authority
+    /// always ORs this with its own authoritative `has_external_effects` bit so
+    /// a lying node can never downgrade an external-effect attempt.
+    #[serde(default)]
+    pub has_external_effects: bool,
 }
 
 /// Settlement verdict computed by `kata-control` for an open prior-incarnation attempt.
@@ -69,29 +78,76 @@ pub enum SettlementVerdict {
     ProvenAmbiguous,
     /// Embedded harness with gateway marks (Layer 4 / S3): settle after `Welcome` when marks/slices close.
     DeferToMarks,
+    /// Attempt was lost on a disconnected/expired node with zero external effects
+    /// (`NetPolicy::Offline` non-agent shell capsule, zero gateway slices, zero
+    /// forge intents; ADR 0008): settles without freezing budgets and permits
+    /// automatic re-dispatch on another eligible worker.
+    LostWithoutExternalEffect,
 }
 
-/// Pure settlement function implementing ADR 0003 §4's TLA+-checked verdict table.
+/// Whether an open attempt could have produced external effects (network egress,
+/// Model Gateway slices, or forge intents) versus being a pure
+/// `NetPolicy::Offline` non-agent shell capsule (ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptEffectClass {
+    /// Pure `NetPolicy::Offline` non-agent shell capsule with zero gateway
+    /// slices and zero forge intents.
+    OfflineNoExternalEffect,
+    /// Attempt may have produced external effects and must follow ADR 0003 §4
+    /// fail-closed settlement.
+    ExternalEffects,
+}
+
+impl AttemptEffectClass {
+    /// Convert a boolean `has_external_effects` flag to its typed enum class.
+    #[must_use]
+    pub const fn from_has_external_effects(has_external_effects: bool) -> Self {
+        if has_external_effects {
+            Self::ExternalEffects
+        } else {
+            Self::OfflineNoExternalEffect
+        }
+    }
+}
+
+/// Pure settlement function implementing ADR 0003 §4's TLA+-checked verdict table
+/// and ADR 0008's `LostWithoutExternalEffect` rule.
 ///
 /// Crucially (`lease-order-mutant-trust-wiped-intake` in M0): when
 /// `generation_changed` is `true` (the node wiped or replaced its local data
 /// directory), `kata-control` NEVER trusts the node's intake table — it settles
-/// strictly from `kata-control`'s own `frame_written` record.
+/// strictly from `kata-control`'s own `frame_written`, `uses_gateway_marks`, and
+/// `effect_class` records.
+///
+/// Any attempt with `uses_gateway_marks == true`,
+/// `effect_class == AttemptEffectClass::ExternalEffects`, or
+/// `intake_entry.has_external_effects == true` strictly follows ADR 0003 §4's
+/// fail-closed settlement and NEVER settles as [`SettlementVerdict::LostWithoutExternalEffect`].
 #[must_use]
 pub const fn settle_open_attempt(
     intake_entry: Option<&IntakeEntry>,
     uses_gateway_marks: bool,
+    effect_class: AttemptEffectClass,
     generation_changed: bool,
     frame_written: bool,
 ) -> SettlementVerdict {
+    let external = matches!(effect_class, AttemptEffectClass::ExternalEffects)
+        || match intake_entry {
+            Some(entry) => entry.has_external_effects,
+            None => false,
+        };
+
     if generation_changed {
         if !frame_written {
             return SettlementVerdict::ProvenNotPerformed;
         }
-        return if uses_gateway_marks {
-            SettlementVerdict::DeferToMarks
-        } else {
+        if uses_gateway_marks {
+            return SettlementVerdict::DeferToMarks;
+        }
+        return if external {
             SettlementVerdict::ProvenAmbiguous
+        } else {
+            SettlementVerdict::LostWithoutExternalEffect
         };
     }
 
@@ -107,8 +163,10 @@ pub const fn settle_open_attempt(
         }) => {
             if uses_gateway_marks {
                 SettlementVerdict::DeferToMarks
-            } else {
+            } else if external {
                 SettlementVerdict::ProvenAmbiguous
+            } else {
+                SettlementVerdict::LostWithoutExternalEffect
             }
         }
     }
@@ -351,6 +409,7 @@ impl NodeIntakeJournal {
                 generation: u64::try_from(generation).unwrap_or(0),
                 state,
                 updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
+                has_external_effects: false,
             });
         }
         Ok(out)
@@ -469,36 +528,113 @@ mod tests {
         assert_eq!(snap[1].attempt_id, "att-2");
         assert_eq!(snap[1].state, IntakeRecordState::Started { lease_epoch: 8 });
 
-        // Verify settlement verdict matrix (ADR 0003 §4).
+        // Verify settlement verdict matrix (ADR 0003 §4 + ADR 0008).
         assert_eq!(
-            settle_open_attempt(None, false, false, true),
+            settle_open_attempt(
+                None,
+                false,
+                AttemptEffectClass::ExternalEffects,
+                false,
+                true
+            ),
             SettlementVerdict::ProvenNotPerformed
         );
         assert_eq!(
-            settle_open_attempt(Some(&snap[0]), false, false, true),
+            settle_open_attempt(
+                Some(&snap[0]),
+                false,
+                AttemptEffectClass::ExternalEffects,
+                false,
+                true
+            ),
             SettlementVerdict::ProvenNotPerformed
         );
         assert_eq!(
-            settle_open_attempt(Some(&snap[1]), false, false, true),
+            settle_open_attempt(
+                Some(&snap[1]),
+                false,
+                AttemptEffectClass::ExternalEffects,
+                false,
+                true
+            ),
             SettlementVerdict::ProvenAmbiguous
         );
         assert_eq!(
-            settle_open_attempt(Some(&snap[1]), true, false, true),
+            settle_open_attempt(
+                Some(&snap[1]),
+                true,
+                AttemptEffectClass::OfflineNoExternalEffect,
+                false,
+                true
+            ),
             SettlementVerdict::DeferToMarks
+        );
+        // ADR 0008: started offline non-agent attempt with zero external effects ->
+        // LostWithoutExternalEffect (zero budget freeze, auto-retryable).
+        assert_eq!(
+            settle_open_attempt(
+                Some(&snap[1]),
+                false,
+                AttemptEffectClass::OfflineNoExternalEffect,
+                false,
+                true
+            ),
+            SettlementVerdict::LostWithoutExternalEffect
+        );
+        // If intake entry itself records external effects, fail closed to ProvenAmbiguous.
+        let mut started_with_effect = snap[1].clone();
+        started_with_effect.has_external_effects = true;
+        assert_eq!(
+            settle_open_attempt(
+                Some(&started_with_effect),
+                false,
+                AttemptEffectClass::OfflineNoExternalEffect,
+                false,
+                true
+            ),
+            SettlementVerdict::ProvenAmbiguous
         );
 
         // Wiped/changed generation NEVER trusts an empty or Accepted intake table
         // if kata-control already wrote the dispatch frame!
         assert_eq!(
-            settle_open_attempt(Some(&snap[0]), false, true, true),
+            settle_open_attempt(
+                Some(&snap[0]),
+                false,
+                AttemptEffectClass::ExternalEffects,
+                true,
+                true
+            ),
             SettlementVerdict::ProvenAmbiguous
         );
         assert_eq!(
-            settle_open_attempt(None, true, true, true),
+            settle_open_attempt(
+                Some(&snap[0]),
+                false,
+                AttemptEffectClass::OfflineNoExternalEffect,
+                true,
+                true
+            ),
+            SettlementVerdict::LostWithoutExternalEffect
+        );
+        assert_eq!(
+            settle_open_attempt(
+                None,
+                true,
+                AttemptEffectClass::OfflineNoExternalEffect,
+                true,
+                true
+            ),
             SettlementVerdict::DeferToMarks
         );
         assert_eq!(
-            settle_open_attempt(None, false, true, false),
+            settle_open_attempt(
+                None,
+                false,
+                AttemptEffectClass::ExternalEffects,
+                true,
+                false
+            ),
             SettlementVerdict::ProvenNotPerformed
         );
     }

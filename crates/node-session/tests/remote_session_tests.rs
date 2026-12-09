@@ -10,7 +10,9 @@ use kata_node_session::enrollment::{JOIN_TOKEN_TTL_SECS, NodeRegistry, SessionEr
 use kata_node_session::intake::{
     IntakeEntry, IntakeRecordState, NodeIntakeJournal, SettlementVerdict,
 };
-use kata_node_session::protocol::{HelloMode, SettledAttempt};
+use kata_node_session::protocol::{
+    HelloMode, MAX_SUSPEND_WINDOW_MS, NodeAvailability, SettledAttempt,
+};
 use kata_node_session::ws_transport::{
     ControlSessionConfig, NodeSessionClientConfig, PriorOpenAttempt, RemoteNodeClient,
     RemoteNodeSessionServer,
@@ -50,6 +52,8 @@ fn base_client_config(
         release: "0.0.1".to_owned(),
         executor_term_hex: "ab".repeat(32),
         isolation_class: kata_node_session::NodeIsolationClass::Oci,
+        availability: NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: 4,
@@ -264,34 +268,52 @@ async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncert
     assert!(t2.await.unwrap().is_err());
 
     // 3. Valid Hello settles att-acc (ProvenNotPerformed), att-run (ProvenAmbiguous),
-    //    and att-mark (DeferToMarks) atomically!
+    //    att-offline (LostWithoutExternalEffect), and att-mark (DeferToMarks) atomically!
     server.set_prior_open_attempts(
         &admitted.node_id,
         vec![
             PriorOpenAttempt {
                 attempt_id: "att-acc".to_owned(),
                 uses_gateway_marks: false,
+                has_external_effects: true,
                 frame_written: true,
             },
             PriorOpenAttempt {
                 attempt_id: "att-run".to_owned(),
                 uses_gateway_marks: false,
+                has_external_effects: true,
+                frame_written: true,
+            },
+            PriorOpenAttempt {
+                attempt_id: "att-offline".to_owned(),
+                uses_gateway_marks: false,
+                has_external_effects: false,
                 frame_written: true,
             },
             PriorOpenAttempt {
                 attempt_id: "att-mark".to_owned(),
                 uses_gateway_marks: true,
+                has_external_effects: true,
                 frame_written: true,
             },
         ],
     );
     let mut full_intake = snap;
     full_intake.push(IntakeEntry {
-        attempt_id: "att-mark".to_owned(),
+        attempt_id: "att-offline".to_owned(),
         incarnation: 1,
         generation: 1,
         state: IntakeRecordState::Started { lease_epoch: 3 },
         updated_at_ms: 1003,
+        has_external_effects: false,
+    });
+    full_intake.push(IntakeEntry {
+        attempt_id: "att-mark".to_owned(),
+        incarnation: 1,
+        generation: 1,
+        state: IntakeRecordState::Started { lease_epoch: 4 },
+        updated_at_ms: 1004,
+        has_external_effects: true,
     });
 
     let srv = Arc::clone(&server);
@@ -315,6 +337,10 @@ async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncert
             SettledAttempt {
                 attempt_id: "att-run".to_owned(),
                 verdict: SettlementVerdict::ProvenAmbiguous,
+            },
+            SettledAttempt {
+                attempt_id: "att-offline".to_owned(),
+                verdict: SettlementVerdict::LostWithoutExternalEffect,
             },
             SettledAttempt {
                 attempt_id: "att-mark".to_owned(),
@@ -385,6 +411,7 @@ async fn hello_settles_prior_intake_and_refuses_resume_across_restore_and_uncert
         vec![PriorOpenAttempt {
             attempt_id: "att-wiped-node".to_owned(),
             uses_gateway_marks: false,
+            has_external_effects: true,
             frame_written: true,
         }],
     );
@@ -713,6 +740,7 @@ async fn resume_succeeds_across_control_restart_and_refuses_lapsed_incarnation()
     hook.open.lock().push(PriorOpenAttempt {
         attempt_id: "att-prior-1".to_owned(),
         uses_gateway_marks: false,
+        has_external_effects: true,
         frame_written: true,
     });
     let a4 = tokio::spawn({
@@ -1029,4 +1057,99 @@ async fn failed_hello_settlement_does_not_advance_admission_incarnation() {
     assert_eq!(s2.node.current_incarnation, 1);
     second.shutdown().await.unwrap();
     s2.transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn handshake_validates_availability_and_suspend_window_fail_closed_and_propagates_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([91u8; 32]);
+    let node_sk = SigningKey::from_seed([92u8; 32]);
+
+    let token = registry
+        .create_join_token(
+            "laptop-node",
+            2,
+            &control_sk.verifying_key(),
+            None,
+            None,
+            1_700_000_000,
+            JOIN_TOKEN_TTL_SECS,
+        )
+        .unwrap();
+    registry
+        .admit_node(
+            &token.token_id,
+            &token.secret_hex,
+            &node_sk.verifying_key(),
+            1_700_000_001,
+        )
+        .unwrap();
+
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 1. AlwaysOn with suspend_window_ms > 0 -> refused invalid_availability.
+    for (label, availability, suspend_window_ms) in [
+        (
+            "always_on with nonzero window",
+            NodeAvailability::AlwaysOn,
+            1_000,
+        ),
+        (
+            "intermittent with zero window",
+            NodeAvailability::Intermittent,
+            0,
+        ),
+        (
+            "intermittent above 24h cap",
+            NodeAvailability::Intermittent,
+            MAX_SUSPEND_WINDOW_MS + 1,
+        ),
+    ] {
+        let srv = Arc::clone(&server);
+        let accept = tokio::spawn(async move { srv.accept_one().await });
+        let mut cfg =
+            base_client_config(server.ws_url(), node_sk.clone(), control_sk.verifying_key());
+        cfg.availability = availability;
+        cfg.suspend_window_ms = suspend_window_ms;
+        let err = RemoteNodeClient::connect(cfg)
+            .await
+            .expect_err("invalid availability must be refused");
+        assert!(
+            matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "invalid_availability"),
+            "{label}: expected invalid_availability, got {err:?}"
+        );
+        assert!(accept.await.unwrap().is_err());
+    }
+
+    // 2. Valid Intermittent node propagates availability & suspend_window_ms and extends
+    //    ControlLeaseTracker settle_after_ns by the suspend window.
+    let srv = Arc::clone(&server);
+    let accept = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut valid_cfg = base_client_config(server.ws_url(), node_sk, control_sk.verifying_key());
+    valid_cfg.availability = NodeAvailability::Intermittent;
+    valid_cfg.suspend_window_ms = 60_000;
+    let before_ns = kata_node_session::boottime_ns();
+    let client = RemoteNodeClient::connect(valid_cfg)
+        .await
+        .expect("valid intermittent node must connect");
+    let connected = accept.await.unwrap();
+    assert_eq!(connected.availability, NodeAvailability::Intermittent);
+    assert_eq!(connected.suspend_window_ms, 60_000);
+    let settle_after = connected.transport.lease_tracker().settle_after_ns();
+    // Base L=4_000ms + S=60_000ms + drift + K=200ms + slack=500ms >= 64_700ms.
+    assert!(
+        settle_after >= before_ns + 64_700 * 1_000_000,
+        "intermittent ControlLeaseTracker must include suspend_window_ms: settle_after={settle_after}, before={before_ns}"
+    );
+    client.shutdown().await.unwrap();
+    connected.transport.shutdown().await.unwrap();
 }

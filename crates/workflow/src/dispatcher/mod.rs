@@ -200,6 +200,10 @@ pub struct Dispatcher {
     /// hold `W` registry (`Some` when `kata-control serve --node-session-listen`
     /// is active; `None` for legacy/in-process unit tests).
     remote_lease_hold: Option<Arc<remote_lease::RemoteLeaseHold>>,
+    /// Attempts settled as [`capsule_settlement::SettlementVerdict::LostWithoutExternalEffect`]
+    /// in this boot so `WorkflowRunner` immediately re-dispatches offline shell
+    /// stages without waiting or freezing budgets (ADR 0008).
+    lost_without_external_effect_attempts: Arc<parking_lot::Mutex<std::collections::HashSet<Ulid>>>,
 }
 
 /// RAII per-attempt single-flight settlement guard returned by
@@ -480,6 +484,57 @@ pub const BUILD_CACHE_CAPABILITY: &str = "build_cache";
 /// requested isolation class.
 pub const BUILD_CACHE_WORKER_UNAVAILABLE: &str = "build_cache_worker_unavailable";
 
+/// Scheduler capability advertised by an intermittent / sleeping execution node
+/// (ADR 0008). Eligible **ONLY** for `NetPolicy::Offline` non-agent shell
+/// capsules (zero `Egress`, zero `Agent`/gateway stages, zero workspace effects).
+pub const AVAILABILITY_INTERMITTENT_CAPABILITY: &str = "availability:intermittent";
+
+/// Named refusal when an `Agent` stage or `NetPolicy::Egress` stage cannot be
+/// placed because every otherwise-eligible certified worker advertises
+/// [`AVAILABILITY_INTERMITTENT_CAPABILITY`] (ADR 0008).
+pub const ALWAYS_ON_WORKER_UNAVAILABLE: &str = "always_on_worker_unavailable";
+
+/// Placement eligibility policy derived from an assembled
+/// [`Capsule`](kata_types::execution_contract::Capsule) (ADR 0006, ADR 0007, ADR 0008).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapsulePlacementPolicy {
+    /// Optional explicit isolation class (`oci` or `microvm`).
+    pub isolation: Option<kata_types::sandbox::IsolationClass>,
+    /// Whether the capsule declares a scoped `build_cache(...)` permit (ADR 0007).
+    pub has_build_cache: bool,
+    /// Whether this capsule is eligible to run on an intermittent / sleeping node
+    /// (`availability:intermittent`, ADR 0008).
+    ///
+    /// `true` **ONLY** for `NetPolicy::Offline` (`CapsuleNetwork::Offline`)
+    /// non-agent shell (`CapsuleProcess::Command`) capsules; `false` for every
+    /// `Agent` stage and every `NetPolicy::Egress` stage.
+    pub allow_intermittent: bool,
+}
+
+impl CapsulePlacementPolicy {
+    /// Derive placement eligibility from an assembled
+    /// [`Capsule`](kata_types::execution_contract::Capsule) and its optional
+    /// explicit [`IsolationClass`](kata_types::sandbox::IsolationClass).
+    #[must_use]
+    pub fn for_capsule(
+        isolation: Option<kata_types::sandbox::IsolationClass>,
+        capsule: &kata_types::execution_contract::Capsule,
+    ) -> Self {
+        let is_offline_shell = matches!(
+            capsule.process(),
+            kata_types::execution_contract::CapsuleProcess::Command { .. }
+        ) && matches!(
+            capsule.network(),
+            kata_types::execution_contract::CapsuleNetwork::Offline
+        );
+        Self {
+            isolation,
+            has_build_cache: capsule.build_cache().is_some(),
+            allow_intermittent: is_offline_shell,
+        }
+    }
+}
+
 /// What a capsule asks of the worker it is placed on, as the scheduler's two arguments: NO
 /// capability, and a CERTIFIED container.
 ///
@@ -612,6 +667,7 @@ impl Dispatcher {
             attempt_settlement_locks: Arc::default(),
             gateway_slice_settler: None,
             remote_lease_hold: None,
+            lost_without_external_effect_attempts: Arc::default(),
         }
     }
 
@@ -873,75 +929,139 @@ impl Dispatcher {
 
     /// SELECT a worker satisfying an optional explicit
     /// [`IsolationClass`](kata_types::sandbox::IsolationClass) and the capsule's
-    /// policy constraints (ADR 0006, ADR 0007).
+    /// policy constraints (ADR 0006, ADR 0007, ADR 0008).
     ///
-    /// Both rootless OCI (`isolation:oci`) and Firecracker microVM
-    /// (`isolation:microvm`, over `virtio-vsock`) workers support scoped
-    /// `build_cache(...)` stages.
-    ///
-    /// - When `has_build_cache` is `false`, delegates directly to
-    ///   [`Self::select_capsule_worker_for`].
-    /// - When `has_build_cache` is `true`, always requires
-    ///   [`BUILD_CACHE_CAPABILITY`] alongside any requested `isolation`
-    ///   capability — failing closed with [`BUILD_CACHE_WORKER_UNAVAILABLE`]
-    ///   (and [`ISOLATION_CLASS_UNAVAILABLE`] when `isolation` is pinned, or
-    ///   [`NO_OCI_WORKER_AVAILABLE`] when unpinned) if no live certified worker
-    ///   advertises the required capabilities (zero weaker or fail-open fallback).
+    /// Legacy 2-argument entry point (used by approval-gate placement): fails
+    /// closed by requiring an always-on worker (`allow_intermittent = false`) so
+    /// no caller omitting network/process classification can ever place an
+    /// `Agent` or `Egress` capsule onto an intermittent node. Callers holding an
+    /// assembled [`Capsule`](kata_types::execution_contract::Capsule) should use
+    /// [`Self::select_capsule_worker_for_capsule`].
     pub fn select_capsule_worker_for_policy(
         &self,
         isolation: Option<kata_types::sandbox::IsolationClass>,
         has_build_cache: bool,
     ) -> KataResult<SmolStr> {
-        if !has_build_cache {
-            return self.select_capsule_worker_for(isolation);
-        }
+        self.select_capsule_worker_for_capsule(CapsulePlacementPolicy {
+            isolation,
+            has_build_cache,
+            allow_intermittent: false,
+        })
+    }
 
-        // Fail closed (ADR 0007 §4): every `build_cache(...)` capsule MUST
-        // land on a live certified worker advertising `BUILD_CACHE_CAPABILITY`
-        // (and the requested `isolation:*` capability when specified). Never
-        // fall open onto non-build-cache workers when zero workers advertise
-        // `build_cache`.
-        let mut requirements = vec![BUILD_CACHE_CAPABILITY.to_owned()];
-        if let Some(class) = isolation {
+    /// SELECT a worker satisfying a full [`CapsulePlacementPolicy`] (isolation
+    /// class, scoped `build_cache`, and ADR 0008 offline-only intermittent-node
+    /// placement boundary).
+    ///
+    /// * When `policy.allow_intermittent == false` (`Agent` stages and
+    ///   `NetPolicy::Egress` stages): excludes every worker advertising
+    ///   [`AVAILABILITY_INTERMITTENT_CAPABILITY`]. If at least one intermittent
+    ///   worker would otherwise have satisfied `isolation` + `build_cache` but
+    ///   zero always-on workers do, refuses fail-closed with
+    ///   [`ALWAYS_ON_WORKER_UNAVAILABLE`].
+    /// * When `policy.allow_intermittent == true` (`NetPolicy::Offline` non-agent
+    ///   shell capsules): both always-on and intermittent certified workers are
+    ///   eligible.
+    pub fn select_capsule_worker_for_capsule(
+        &self,
+        policy: CapsulePlacementPolicy,
+    ) -> KataResult<SmolStr> {
+        let mut requirements = Vec::new();
+        if policy.has_build_cache {
+            requirements.push(BUILD_CACHE_CAPABILITY.to_owned());
+        }
+        if let Some(class) = policy.isolation {
             let cap = match class {
                 kata_types::sandbox::IsolationClass::Oci => ISOLATION_OCI_CAPABILITY,
                 kata_types::sandbox::IsolationClass::MicroVm => ISOLATION_MICROVM_CAPABILITY,
             };
             requirements.push(cap.to_owned());
         }
-        self.scheduler
-            .select_worker_excluding(
-                &requirements,
-                &[],
-                kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired,
-            )
-            .map_err(|refusal| match isolation {
-                Some(class) => KataError::Validation(format!(
-                    "{ISOLATION_CLASS_UNAVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: stage \
-                     requires isolation class `{}` with `{BUILD_CACHE_CAPABILITY}`, and no live \
-                     certified worker advertises both (zero weaker fallback). The scheduler's \
-                     refusal: {refusal}",
-                    class.as_str()
-                )),
-                None => KataError::Validation(format!(
-                    "{NO_OCI_WORKER_AVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: stage requires \
-                     a live certified worker advertising `{BUILD_CACHE_CAPABILITY}`, and none \
-                     matches. The scheduler's refusal: {refusal}"
-                )),
-            })
+        let excluded: Vec<SmolStr> = if policy.allow_intermittent {
+            Vec::new()
+        } else {
+            self.supervisor
+                .iter_workers()
+                .filter(|entry| {
+                    entry
+                        .value()
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap == AVAILABILITY_INTERMITTENT_CAPABILITY)
+                })
+                .map(|entry| entry.key().clone())
+                .collect()
+        };
+        let containment =
+            kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired;
+        match self
+            .scheduler
+            .select_worker_excluding(&requirements, &excluded, containment)
+        {
+            Ok(worker) => Ok(worker),
+            Err(refusal) => {
+                if !policy.allow_intermittent
+                    && !excluded.is_empty()
+                    && self
+                        .scheduler
+                        .select_worker_excluding(&requirements, &[], containment)
+                        .is_ok()
+                {
+                    return Err(KataError::Validation(format!(
+                        "{ALWAYS_ON_WORKER_UNAVAILABLE}: stage requires an always-on worker \
+                         (`Agent` and `NetPolicy::Egress` capsules cannot be placed on \
+                         `{AVAILABILITY_INTERMITTENT_CAPABILITY}` nodes; ADR 0008), and only \
+                         intermittent workers match. The scheduler's refusal: {refusal}"
+                    )));
+                }
+                if policy.has_build_cache {
+                    return Err(match policy.isolation {
+                        Some(class) => KataError::Validation(format!(
+                            "{ISOLATION_CLASS_UNAVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: \
+                             stage requires isolation class `{}` with `{BUILD_CACHE_CAPABILITY}`, \
+                             and no live certified worker advertises both (zero weaker fallback). \
+                             The scheduler's refusal: {refusal}",
+                            class.as_str()
+                        )),
+                        None => KataError::Validation(format!(
+                            "{NO_OCI_WORKER_AVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: stage \
+                             requires a live certified worker advertising \
+                             `{BUILD_CACHE_CAPABILITY}`, and none matches. The scheduler's \
+                             refusal: {refusal}"
+                        )),
+                    });
+                }
+                Err(match policy.isolation {
+                    Some(class) => {
+                        let cap = match class {
+                            kata_types::sandbox::IsolationClass::Oci => ISOLATION_OCI_CAPABILITY,
+                            kata_types::sandbox::IsolationClass::MicroVm => {
+                                ISOLATION_MICROVM_CAPABILITY
+                            }
+                        };
+                        KataError::Validation(format!(
+                            "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `{}` \
+                             (capability `{cap}`), and no live certified worker advertises it \
+                             (zero weaker fallback). The scheduler's refusal: {refusal}",
+                            class.as_str(),
+                        ))
+                    }
+                    None => KataError::Validation(format!(
+                        "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with certified \
+                         containment, and none is registered. The scheduler's refusal: {refusal}"
+                    )),
+                })
+            }
+        }
     }
 
     /// Inspect the stored [`Capsule`](kata_types::execution_contract::Capsule) in CAS
-    /// for `frame` and report whether it declares a scoped `build_cache` permit.
-    ///
-    /// Used by placement doors that hold only a durable
-    /// [`CapsuleAssignment`](kata_transport::types::CapsuleAssignment) frame
-    /// (approval-gate dispatch and crash-recovery dispatch) so they enforce the exact
-    /// same isolation + `build_cache` capability rule as direct submission.
-    pub(crate) fn capsule_has_build_cache(
+    /// for `frame` and derive its full [`CapsulePlacementPolicy`] (isolation,
+    /// `build_cache`, and ADR 0008 offline-only intermittent-node eligibility).
+    pub(crate) fn capsule_placement_policy(
         &self,
         frame: &kata_transport::types::CapsuleAssignment,
-    ) -> KataResult<bool> {
+    ) -> KataResult<CapsulePlacementPolicy> {
         let lifecycle = self.execution_lifecycle();
         let cas = lifecycle.db().output_cas().ok_or_else(|| {
             KataError::Storage(
@@ -968,7 +1088,19 @@ impl Dispatcher {
                 frame.capsule.id.0
             )));
         }
-        Ok(capsule.build_cache().is_some())
+        Ok(CapsulePlacementPolicy::for_capsule(
+            frame.isolation,
+            &capsule,
+        ))
+    }
+
+    /// Inspect the stored [`Capsule`](kata_types::execution_contract::Capsule) in CAS
+    /// for `frame` and report whether it declares a scoped `build_cache` permit.
+    pub(crate) fn capsule_has_build_cache(
+        &self,
+        frame: &kata_transport::types::CapsuleAssignment,
+    ) -> KataResult<bool> {
+        Ok(self.capsule_placement_policy(frame)?.has_build_cache)
     }
 
     /// DELIVER one authorized capsule attempt's frame to `worker_id`.

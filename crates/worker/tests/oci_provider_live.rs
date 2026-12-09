@@ -3529,7 +3529,8 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
     use std::sync::Arc;
 
     use kata_node_session::{
-        IntakeRecordState, NodeIntakeJournal, SettlementVerdict, boottime_ns, settle_open_attempt,
+        AttemptEffectClass, IntakeRecordState, NodeIntakeJournal, SettlementVerdict, boottime_ns,
+        settle_open_attempt,
     };
     use kata_types::execution_contract::ArtifactRef;
     use kata_worker::execution_route::{ExternalProviderAddress, OciRoute};
@@ -3866,7 +3867,13 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
             IntakeRecordState::Started { lease_epoch: 1 }
         ));
         assert_eq!(
-            settle_open_attempt(Some(entry), false, false, true),
+            settle_open_attempt(
+                Some(entry),
+                false,
+                AttemptEffectClass::ExternalEffects,
+                false,
+                true
+            ),
             SettlementVerdict::ProvenAmbiguous
         );
     }
@@ -3876,7 +3883,13 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
         IntakeRecordState::Accepted { lease_epoch: 1 }
     ));
     assert_eq!(
-        settle_open_attempt(Some(entry), false, false, true),
+        settle_open_attempt(
+            Some(entry),
+            false,
+            AttemptEffectClass::ExternalEffects,
+            false,
+            true
+        ),
         SettlementVerdict::ProvenNotPerformed
     );
     assert_eq!(journal_rows(&journal_path).len(), 3);
@@ -3890,5 +3903,321 @@ async fn remote_lease_renews_live_container_and_kills_on_partition_with_intake_s
         "REMOTE-LEASE-OCI renewed-past-d0=1 partition-kill={} attempt-roots=0 cgroup-residue=0 \
          settled=3",
         refusal.label()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0008: live rootless-youki kernel cgroup.freeze / thaw proof
+// ---------------------------------------------------------------------------
+
+/// **Freezing a live rootless-`youki` container's `kata.oci.<id>/` cgroup halts
+/// all container execution at the kernel freeze barrier (`cgroup.events`
+/// `frozen 1`) without pausing the provider, and thawing resumes the exact same
+/// container to a clean exit 0 (ADR 0008).**
+///
+/// * Launches a real rootless `youki` `Offline` container via `OciStageDriver`
+///   that appends a monotonic tick counter to `/out/ticks` every 50 ms until
+///   `/out/release` appears.
+/// * Once the container's cgroup is registered in `ActiveCapsuleCgroups` and at
+///   least 2 ticks are observed on disk, calls
+///   `kata_worker::oci_cgroup::freeze_cgroup`.
+/// * Independently reads `/sys/fs/cgroup/.../cgroup.events` asserting `frozen 1`
+///   and verifies the on-disk tick count does NOT advance across 350 ms.
+/// * Calls `kata_worker::oci_cgroup::thaw_cgroup`, independently reads
+///   `cgroup.events` asserting `frozen 0`, verifies the tick count resumes
+///   advancing by at least 3 ticks, signals `/out/release`, and asserts exit 0,
+///   clean `ActiveCapsuleCgroups`, and zero cgroup residue.
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki certified, its installed AppArmor profile, a \
+            delegated user scope, the fixture closure's store path realised) AND \
+            instrument-dependent (`cargo build -p kata-provider-youki`). Runs in the \
+            containment lane's `oci-live-smoke` step. Run it with `cargo build -p \
+            kata-provider-youki --bin kata-provider-youki && cargo nextest run -p kata-worker -P \
+            live-smoke -E 'binary(oci_provider_live) and test(oci_cgroup_freeze_and_thaw)' \
+            --run-ignored all`."]
+fn oci_cgroup_freeze_and_thaw_pauses_and_resumes_running_youki_container_live() {
+    delegated(
+        "oci_cgroup_freeze_and_thaw_pauses_and_resumes_running_youki_container_live",
+        oci_cgroup_freeze_and_thaw_pauses_and_resumes_running_youki_container_body(),
+    );
+}
+
+async fn oci_cgroup_freeze_and_thaw_pauses_and_resumes_running_youki_container_body() {
+    use kata_types::execution_contract::ArtifactRef;
+    use kata_worker::execution_route::{ExternalProviderAddress, OciRoute};
+    use kata_worker::oci_bundle::BundleMounts;
+    use kata_worker::oci_cgroup::{ActiveCapsuleCgroups, freeze_cgroup, thaw_cgroup};
+    use kata_worker::oci_driver::{
+        OCI_PROVIDER_NAME, OciProviderInstallation, OciStageDriver, OciStageRequest,
+    };
+
+    const TEST: &str = "oci_cgroup_freeze_and_thaw_pauses_and_resumes_running_youki_container_live";
+    const ATTEMPT_TAG: &str = "oci-cgroup-freeze-thaw-live";
+
+    struct EmptyTrees;
+    impl kata_worker::materialize::TreeResolver for EmptyTrees {
+        fn tree_manifest(
+            &self,
+            _artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<kata_types::tree_artifact::TreeManifest> {
+            kata_types::tree_artifact::TreeManifest::new(vec![])
+        }
+
+        fn tree_reference(
+            &self,
+            artifact: ArtifactId,
+        ) -> kata_types::error::KataResult<ArtifactRef> {
+            panic!("the driver looked up the reference for tree artifact {artifact:?}")
+        }
+    }
+    struct BytesForbidden;
+    impl kata_worker::materialize::BlobSource for BytesForbidden {
+        fn read_verified(
+            &self,
+            object: kata_types::primitives::ObjectId,
+            _expected: u64,
+            _maximum: u64,
+        ) -> kata_types::error::KataResult<Vec<u8>> {
+            panic!("every mapped tree is empty; no member's bytes are read ({object:?})")
+        }
+    }
+    struct RealStore;
+    impl kata_worker::materialize::StorePathProbe for RealStore {
+        fn inspect(
+            &self,
+            path: &StorePath,
+        ) -> kata_types::error::KataResult<Option<kata_worker::materialize::StorePathKind>>
+        {
+            Ok(Path::new(path.as_str())
+                .is_dir()
+                .then_some(kata_worker::materialize::StorePathKind::Directory))
+        }
+    }
+
+    fn count_ticks(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |contents| {
+            contents
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
+    }
+
+    assert!(
+        Path::new(BUSYBOX).join("bin/busybox").is_file(),
+        "{TEST}: the closure's only store object is not realised at {BUSYBOX}"
+    );
+    let root = tempfile::tempdir().expect("a temporary worker state root");
+    let _unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let binary = workspace_bin("kata-provider-youki");
+    let hook = workspace_bin("kata-oci-hook");
+    let source = root.path().join("provider-src");
+    std::fs::create_dir_all(&source).expect("the provider source directory");
+    std::fs::copy(
+        &binary,
+        source.join(format!("kata-provider-{OCI_PROVIDER_NAME}")),
+    )
+    .expect("the provider bytes copy");
+    std::fs::copy(&hook, source.join("kata-oci-hook")).expect("the hook bytes copy");
+    let store_root = root.path().join("provider-store");
+    let provisioned = kata_worker::ProviderStore::new(&store_root)
+        .provision(OCI_PROVIDER_NAME, &source)
+        .expect("the provider provisions into a by-hash store");
+    let worker_state = root.path().join("worker-state");
+
+    let active_cgroups = ActiveCapsuleCgroups::new();
+    let certification = certify_youki(YoukiPin::embedded()).unwrap_or_else(|refusal| {
+        panic!("{TEST}: this host cannot deliver the rootless-OCI prerequisite: {refusal}")
+    });
+    let driver = OciStageDriver::new(
+        OciRoute::new(certification),
+        worker_state.clone(),
+        OciProviderInstallation::new(
+            store_root.clone(),
+            ExternalProviderAddress::parse(&provisioned.address.to_string())
+                .expect("a minted address parses"),
+        ),
+    )
+    .with_active_cgroups(active_cgroups.clone());
+
+    let attempt_root = driver.attempt_root(ATTEMPT_TAG);
+    let out_dir = BundleMounts::under(&attempt_root, 1)
+        .expect("bundle mounts derive cleanly")
+        .out()
+        .to_path_buf();
+    let tick_path = out_dir.join("ticks");
+    let release_path = out_dir.join("release");
+
+    let script = format!(
+        "i=0; while [ \"$i\" -lt 300 ]; do i=$((i+1)); echo \"$i\" >> /out/ticks; \
+         if [ -e /out/release ]; then break; fi; \
+         {BUSYBOX}/bin/busybox sleep 0.05; done; echo \"final-ticks=$i\""
+    );
+    let capsule = Capsule::new(
+        OccurrenceId(hash(0x8A)),
+        PreparedActionId(hash(2)),
+        EnvironmentId(hash(3)),
+        PlatformRef::new("x86_64-linux", hash(11)).id(),
+        vec![
+            mapping("/work", GuestAccess::ReadWrite, 20),
+            mapping("/out", GuestAccess::ReadWrite, 21),
+            mapping("/tmp", GuestAccess::ReadWrite, 22),
+        ],
+        CapsuleProcess::Command {
+            argv: vec![
+                smol_str::SmolStr::new(format!("{BUSYBOX}/bin/busybox")),
+                smol_str::SmolStr::new("sh"),
+                smol_str::SmolStr::new("-c"),
+                smol_str::SmolStr::new(script),
+            ],
+        },
+        CapsuleNetwork::Offline,
+        None,
+        CapsuleBudgets {
+            wall_time_ms: 45_000,
+            output_bytes: 1 << 20,
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 64,
+            result_bytes: 4 * 1024 * 1024,
+            result_entries: 128,
+            work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+            work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+        },
+        None,
+    )
+    .expect("the ticker capsule is well formed");
+    let env = environment();
+
+    let drive_handle = tokio::spawn(async move {
+        driver
+            .drive(
+                ATTEMPT_TAG,
+                &OciStageRequest {
+                    capsule: &capsule,
+                    environment: &env,
+                    network: NetPolicy::Offline,
+                    trees: &EmptyTrees,
+                    source: &BytesForbidden,
+                    probe: &RealStore,
+                    execution_id: ulid::Ulid::new(),
+                    intake: None,
+                },
+            )
+            .await
+    });
+
+    // 1. Wait for the running container's cgroup to register and initial ticks to hit disk.
+    let cg_dir = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            assert!(
+                !drive_handle.is_finished(),
+                "{TEST}: container exited before freeze could run"
+            );
+            if let Some(dir) = active_cgroups.get(ATTEMPT_TAG)
+                && count_ticks(&tick_path) >= 2
+            {
+                return dir;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("container must register active cgroup and write >= 2 ticks within 20s");
+
+    // 2. Freeze the container's cgroup via kernel cgroup.freeze = 1.
+    freeze_cgroup(&cg_dir)
+        .unwrap_or_else(|err| panic!("{TEST}: freeze_cgroup({}) failed: {err}", cg_dir.display()));
+
+    // Independently inspect /sys/fs/cgroup/.../cgroup.events directly.
+    let frozen_events = std::fs::read_to_string(cg_dir.join("cgroup.events"))
+        .expect("read cgroup.events after freeze");
+    assert!(
+        frozen_events.lines().any(|line| line.trim() == "frozen 1"),
+        "{TEST}: expected `frozen 1` in {}, got:\n{frozen_events}",
+        cg_dir.join("cgroup.events").display()
+    );
+
+    // 3. Verify the tick counter is completely halted across 350 ms (~7 missed ticks).
+    let ticks_at_freeze = count_ticks(&tick_path);
+    assert!(
+        ticks_at_freeze >= 2,
+        "{TEST}: non-vacuity — expected >= 2 ticks before freeze, got {ticks_at_freeze}"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let ticks_after_hold = count_ticks(&tick_path);
+    assert_eq!(
+        ticks_after_hold, ticks_at_freeze,
+        "{TEST}: frozen container MUST NOT advance ticks during 350ms hold \
+         (before={ticks_at_freeze}, after={ticks_after_hold})"
+    );
+
+    // 4. Thaw the container's cgroup via kernel cgroup.freeze = 0.
+    thaw_cgroup(&cg_dir)
+        .unwrap_or_else(|err| panic!("{TEST}: thaw_cgroup({}) failed: {err}", cg_dir.display()));
+
+    let thawed_events = std::fs::read_to_string(cg_dir.join("cgroup.events"))
+        .expect("read cgroup.events after thaw");
+    assert!(
+        thawed_events.lines().any(|line| line.trim() == "frozen 0"),
+        "{TEST}: expected `frozen 0` in {}, got:\n{thawed_events}",
+        cg_dir.join("cgroup.events").display()
+    );
+
+    // 5. Verify the exact same container resumes ticking past the frozen count,
+    //    then release it to exit cleanly with status 0.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if count_ticks(&tick_path) >= ticks_after_hold + 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("thawed container must resume ticking past ticks_after_hold + 3");
+
+    std::fs::write(&release_path, b"go\n").expect("write /out/release marker");
+
+    let output = tokio::time::timeout(Duration::from_secs(15), drive_handle)
+        .await
+        .expect("released container must finish within 15s")
+        .expect("drive task did not panic")
+        .unwrap_or_else(|refusal| {
+            panic!(
+                "{TEST}: thawed container was refused ({}): {refusal}",
+                refusal.label()
+            )
+        });
+
+    assert_eq!(
+        output.exit_code,
+        Some(0),
+        "{TEST}: thawed container exited non-zero"
+    );
+    let final_ticks = count_ticks(&tick_path);
+    assert!(
+        final_ticks >= ticks_after_hold + 3,
+        "{TEST}: expected final_ticks ({final_ticks}) >= ticks_after_hold + 3 ({})",
+        ticks_after_hold + 3
+    );
+    let stdout = std::fs::read_to_string(output.attempt_root.join("capture").join("stdout"))
+        .expect("read stdout spool");
+    assert!(
+        stdout.contains("final-ticks="),
+        "{TEST}: expected final-ticks marker in stdout, got: {stdout:?}"
+    );
+    output
+        .attempt_root
+        .remove(ATTEMPT_TAG, "live freeze/thaw test read its spools");
+
+    assert!(
+        active_cgroups.get(ATTEMPT_TAG).is_none(),
+        "{TEST}: ActiveCapsuleCgroups must clean up entry after container exits"
+    );
+    let residue = kata_cgroup_residue(&kata_cgroup_scope());
+    assert!(residue.is_empty(), "{TEST}: cgroup residue: {residue:?}");
+    println!(
+        "CGROUP-FREEZE-THAW-OCI frozen-at={ticks_at_freeze} held-350ms={ticks_after_hold} \
+         resumed-final={final_ticks} exit=0 residue=0"
     );
 }

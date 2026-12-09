@@ -30,6 +30,8 @@ fn connect_cmd(state_dir: &Path, extra: &[&str]) -> Command {
         "http://127.0.0.1:9",
     ])
     .args(extra)
+    .env_remove("KATA_NODE_AVAILABILITY")
+    .env_remove("KATA_NODE_SUSPEND_WINDOW_SECS")
     .env_remove("KATA_GATEWAY_URL")
     .env_remove("KATA_FIRECRACKER_WARM_SNAPSHOTS")
     .env_remove("KATA_FIRECRACKER_SNAPSHOT_DIR")
@@ -69,6 +71,10 @@ fn kata_worker_connect_help_advertises_gateway_warm_snapshots_and_build_cache_fl
         "KATA_BUILD_CACHE_DIR",
         "--build-cache-r2",
         "KATA_BUILD_CACHE_R2",
+        "--availability",
+        "KATA_NODE_AVAILABILITY",
+        "--suspend-window-secs",
+        "KATA_NODE_SUSPEND_WINDOW_SECS",
     ] {
         assert!(
             stdout.contains(expected),
@@ -256,6 +262,49 @@ fn kata_worker_connect_refuses_invalid_gateway_warm_snapshot_and_build_cache_fla
                 ("R2_SECRET_ACCESS_KEY", "test-sk"),
             ],
             expected: "build_cache_r2_incomplete",
+        },
+        RefusalCase {
+            label: "always-on with nonzero suspend-window-secs",
+            args: vec!["--availability", "always-on", "--suspend-window-secs", "60"],
+            envs: vec![],
+            expected: "invalid_availability",
+        },
+        RefusalCase {
+            label: "default always-on with env KATA_NODE_SUSPEND_WINDOW_SECS > 0",
+            args: vec![],
+            envs: vec![("KATA_NODE_SUSPEND_WINDOW_SECS", "120")],
+            expected: "invalid_availability",
+        },
+        RefusalCase {
+            label: "intermittent with suspend-window-secs = 0",
+            args: vec![
+                "--availability",
+                "intermittent",
+                "--suspend-window-secs",
+                "0",
+            ],
+            envs: vec![],
+            expected: "invalid_availability",
+        },
+        RefusalCase {
+            label: "intermittent with suspend-window-secs > 86400",
+            args: vec![
+                "--availability",
+                "intermittent",
+                "--suspend-window-secs",
+                "86401",
+            ],
+            envs: vec![],
+            expected: "invalid_availability",
+        },
+        RefusalCase {
+            label: "intermittent env with suspend-window-secs > 86400",
+            args: vec![],
+            envs: vec![
+                ("KATA_NODE_AVAILABILITY", "intermittent"),
+                ("KATA_NODE_SUSPEND_WINDOW_SECS", "90000"),
+            ],
+            expected: "invalid_availability",
         },
     ];
 

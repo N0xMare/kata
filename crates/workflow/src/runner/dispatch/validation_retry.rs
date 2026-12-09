@@ -47,6 +47,12 @@ pub(in crate::runner) enum FailureRetryDecision {
 /// due [`TRANSIENT_PROVIDER_RERUN_BACKOFF_MS`] after the failed seat's terminal.
 pub(in crate::runner) const TRANSIENT_PROVIDER_RERUNS: u32 = 2;
 
+/// Automatic re-runs of a `NetPolicy::Offline` non-agent shell capsule whose
+/// prior attempt was settled as `LostWithoutExternalEffect` (ADR 0008):
+/// bounded, immediate (zero backoff), and re-derived strictly from durable
+/// authority so a crash mid-retry produces the identical chain walk.
+pub(in crate::runner) const OFFLINE_NODE_LOSS_RERUNS: u32 = 2;
+
 /// THE BACKOFF before each transient re-run, in milliseconds: the first re-run
 /// is due 30 s after the failed seat's terminal frame, the second 120 s after
 /// the second failed seat's. Each is measured from that frame's RECORDED instant
@@ -94,6 +100,7 @@ struct PanelWalk<'a> {
     panel: &'a [SmolStr],
     member: usize,
     transient_reruns: u32,
+    offline_loss_reruns: u32,
     refused: Vec<&'a SmolStr>,
 }
 
@@ -103,6 +110,10 @@ enum ChainStep {
     /// The next seat re-runs the same member: a transient provider failure, the
     /// chain's re-run `n` (0-based), due after backoff `n`.
     Rerun(u32),
+    /// The next seat immediately re-dispatches an offline non-agent shell
+    /// capsule lost on a disconnected/expired node (`LostWithoutExternalEffect`,
+    /// ADR 0008), the chain's re-run `n` (0-based), due at once.
+    OfflineNodeLossRerun(u32),
     /// The next seat runs this panel member.
     Fallback(usize),
     /// No member is left for a next seat.
@@ -115,17 +126,24 @@ impl<'a> PanelWalk<'a> {
             panel,
             member: 0,
             transient_reruns: 0,
+            offline_loss_reruns: 0,
             refused: Vec::new(),
         }
     }
 
     /// The seat on the current member failed, with the model provider's
-    /// failure `class` when its terminal recorded one.
+    /// failure `class` when its terminal recorded one, or `offline_node_loss`
+    /// when it settled as `LostWithoutExternalEffect` (ADR 0008).
     fn after_failure(
         &mut self,
         class: Option<kata_types::effect::ProviderFailureClass>,
+        offline_node_loss: bool,
     ) -> ChainStep {
         use kata_types::effect::ProviderFailureClass;
+        if offline_node_loss && self.offline_loss_reruns < OFFLINE_NODE_LOSS_RERUNS {
+            self.offline_loss_reruns += 1;
+            return ChainStep::OfflineNodeLossRerun(self.offline_loss_reruns - 1);
+        }
         if class == Some(ProviderFailureClass::Transient)
             && self.transient_reruns < TRANSIENT_PROVIDER_RERUNS
         {
@@ -829,10 +847,36 @@ impl WorkflowRunner {
                 let class = db
                     .occurrence_provider_failure(row.occurrence_id)?
                     .map(|terminal| terminal.class);
-                history.last_failure = Some((class, history.walk.after_failure(class)));
+                let offline_node_loss =
+                    self.occurrence_is_lost_without_external_effect(row.occurrence_id)?;
+                history.last_failure =
+                    Some((class, history.walk.after_failure(class, offline_node_loss)));
             }
         }
         Ok(history)
+    }
+
+    /// Return `true` iff unaccepted occurrence `occurrence_id`'s latest settled
+    /// attempt was settled as `LostWithoutExternalEffect` (ADR 0008).
+    fn occurrence_is_lost_without_external_effect(
+        &self,
+        occurrence_id: [u8; 32],
+    ) -> KataResult<bool> {
+        let db = std::sync::Arc::clone(self.dispatcher.execution_lifecycle().db());
+        let Some(kata_core::operational::OccurrenceSettlement::Unaccepted { attempts, .. }) =
+            db.occurrence_settlement(occurrence_id)?
+        else {
+            return Ok(false);
+        };
+        let Some(last_settled) = attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.terminal_reason.is_some())
+        else {
+            return Ok(false);
+        };
+        self.dispatcher
+            .is_attempt_lost_without_external_effect(last_settled.attempt_id)
     }
 
     /// What plain capsule stage `stage_name`'s FAILED attempt
@@ -930,7 +974,9 @@ impl WorkflowRunner {
                 ChainStep::Rerun(rerun) => {
                     transient_rerun_due_ms(&self.transient_rerun_backoff_ms, rerun, failed_at_ms)
                 }
-                ChainStep::Fallback(_) | ChainStep::Spent => failed_at_ms,
+                ChainStep::OfflineNodeLossRerun(_) | ChainStep::Fallback(_) | ChainStep::Spent => {
+                    failed_at_ms
+                }
             };
             self.pending_failure_retries
                 .write()
@@ -1328,6 +1374,11 @@ fn spent_chain_reason(
             format!(
                 "stage failed after {TRANSIENT_PROVIDER_RERUNS} re-run(s) of a transient model \
                  provider failure: {reason}"
+            )
+        } else if walk.offline_loss_reruns >= OFFLINE_NODE_LOSS_RERUNS {
+            format!(
+                "stage failed after {OFFLINE_NODE_LOSS_RERUNS} automatic re-dispatch(es) of an \
+                 offline capsule lost on disconnected/expired nodes: {reason}"
             )
         } else {
             reason.to_owned()

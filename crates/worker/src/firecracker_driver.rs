@@ -1520,6 +1520,9 @@ impl CapsuleDriver for FirecrackerStageDriver {
             None => None,
         };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
+        let _active_cgroup_guard = vm_cgroup.as_ref().map(|dir| {
+            crate::oci_cgroup::process_active_capsule_cgroups().register(attempt_tag, dir.clone())
+        });
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
         let mut shell_env = if request.capsule.shell_capture().is_some() {
@@ -1946,6 +1949,9 @@ impl CapsuleDriver for FirecrackerStageDriver {
             None => None,
         };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
+        let _active_cgroup_guard = vm_cgroup.as_ref().map(|dir| {
+            crate::oci_cgroup::process_active_capsule_cgroups().register(attempt_tag, dir.clone())
+        });
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let mut plan = self.build_plan(
             attempt_tag,

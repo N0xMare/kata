@@ -20,8 +20,8 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use kata_crypto::{SigningKey, VerifyingKey};
 use kata_node_session::{
-    GatewaySliceGrant, HelloMode, NodeIntakeJournal, NodeSessionClientConfig, RemoteNodeClient,
-    SessionError, boottime_ns,
+    GatewaySliceGrant, HelloMode, NodeAvailability, NodeIntakeJournal, NodeSessionClientConfig,
+    RemoteNodeClient, SessionError, boottime_ns, validate_node_availability,
 };
 use kata_transport::WorkerSideTransport;
 use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
@@ -104,6 +104,13 @@ pub struct RemoteNodeConnectConfig {
     /// Optional Cloudflare Access Service Token headers attached when dialing
     /// a Model Gateway behind Cloudflare Access Service Auth.
     pub gateway_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
+    /// Availability class advertised to `kata-control` (`always_on` or
+    /// `intermittent`, ADR 0008).
+    pub availability: NodeAvailability,
+    /// Bounded `CLOCK_BOOTTIME` suspend window (ADR 0008). Must be
+    /// `Duration::ZERO` for `AlwaysOn` and `1ms..=MAX_SUSPEND_WINDOW_MS` for
+    /// `Intermittent`.
+    pub suspend_window: Duration,
 }
 
 impl std::fmt::Debug for RemoteNodeConnectConfig {
@@ -115,6 +122,8 @@ impl std::fmt::Debug for RemoteNodeConnectConfig {
             .field("planes", &self.planes)
             .field("slots", &self.slots)
             .field("isolation_class", &self.isolation_class)
+            .field("availability", &self.availability)
+            .field("suspend_window", &self.suspend_window)
             .field(
                 "firecracker_warm_snapshots",
                 &self.firecracker_warm_snapshots,
@@ -522,10 +531,91 @@ impl kata_login_store::SliceRefillRequester for ResumableSliceRefiller {
     }
 }
 
+/// Compute the local `CLOCK_BOOTTIME` suspend-window deadline for an
+/// `Intermittent` node that disconnected at `disconnect_boottime_ns` while its
+/// normal live lease deadline was `live_lease_deadline_ns` (ADR 0008).
+///
+/// Returns `None` if the live lease had already expired before disconnect.
+/// Otherwise returns `min(disconnect_boottime_ns + suspend_window, live_lease_deadline_ns + suspend_window)`,
+/// which is strictly `< control.settle_after_ns()` under `L_eff = L + suspend_window`.
+#[must_use]
+pub fn compute_intermittent_suspend_deadline_ns(
+    disconnect_boottime_ns: u64,
+    live_lease_deadline_ns: u64,
+    suspend_window: Duration,
+) -> Option<u64> {
+    if disconnect_boottime_ns >= live_lease_deadline_ns {
+        return None;
+    }
+    let suspend_ns = u64::try_from(suspend_window.as_nanos()).unwrap_or(u64::MAX);
+    let max_allowed = live_lease_deadline_ns.saturating_add(suspend_ns);
+    Some(
+        disconnect_boottime_ns
+            .saturating_add(suspend_ns)
+            .min(max_allowed),
+    )
+}
+
+/// RAII guard over held capsule cgroups frozen during an `Intermittent` node's
+/// disconnect window (ADR 0008).
+///
+/// * On successful `Resume` + `Welcome`, [`Self::thaw_all`] writes `0` to
+///   `cgroup.freeze`, awaits `frozen 0`, and disarms the guard.
+/// * On every other exit path (`LeaseLapsed`, `Revoked`, `Shutdown`, thaw
+///   failure, or panic), `Drop` writes `1` to `cgroup.kill`, terminating frozen
+///   tasks directly in the kernel without ever thawing them.
+struct FrozenCgroupGuard {
+    cgroups: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+impl FrozenCgroupGuard {
+    fn new(cgroups: Vec<PathBuf>) -> Self {
+        Self {
+            cgroups,
+            disarmed: false,
+        }
+    }
+
+    fn thaw_all(mut self) -> std::result::Result<(), (PathBuf, std::io::Error)> {
+        for dir in &self.cgroups {
+            match crate::oci_cgroup::thaw_cgroup(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err((dir.clone(), err)),
+            }
+        }
+        self.disarmed = true;
+        Ok(())
+    }
+}
+
+impl Drop for FrozenCgroupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        for dir in &self.cgroups {
+            if let Err(err) = crate::oci_cgroup::kill_cgroup(dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    cgroup = %dir.display(),
+                    error = %err,
+                    "failed to write cgroup.kill on frozen held capsule cgroup during teardown"
+                );
+            }
+        }
+    }
+}
+
 struct ResumableSupervisorArgs {
     initial_client: RemoteNodeClient,
     base_client_cfg: NodeSessionClientConfig,
     build_cache_available: bool,
+    availability: NodeAvailability,
+    suspend_window: Duration,
+    active_cgroups: crate::oci_cgroup::ActiveCapsuleCgroups,
     intake_journal: Arc<NodeIntakeJournal>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     refiller: Arc<ResumableSliceRefiller>,
@@ -588,6 +678,9 @@ impl ResumableNodeTransport {
             initial_client,
             base_client_cfg,
             build_cache_available,
+            availability,
+            suspend_window,
+            active_cgroups,
             intake_journal,
             gateway_slices,
             refiller,
@@ -603,8 +696,9 @@ impl ResumableNodeTransport {
         refiller.set_handle(Some(active_client.slice_refill_handle()));
         let control_generation = active_client.welcome().payload.control_generation;
         let mut last_control_incarnation = active_client.welcome().payload.control_incarnation;
-        let mut current_deadline_ns = active_client.current_lease_deadline_ns();
-        let _ = lease_deadline_tx.send(current_deadline_ns);
+        let mut live_lease_deadline_ns = active_client.current_lease_deadline_ns();
+        let mut published_lease_deadline_ns = live_lease_deadline_ns;
+        let _ = lease_deadline_tx.send(published_lease_deadline_ns);
         let _ = control_identity_tx.send((control_generation, last_control_incarnation));
         let mut retry_buffer: VecDeque<WorkerMessage> = VecDeque::new();
         let mut already_disconnected = false;
@@ -645,9 +739,12 @@ impl ResumableNodeTransport {
                                 match changed {
                                     Ok(()) => {
                                         let next_d = *lease_rx.borrow_and_update();
-                                        if next_d > current_deadline_ns {
-                                            current_deadline_ns = next_d;
-                                            let _ = lease_deadline_tx.send(current_deadline_ns);
+                                        if next_d > live_lease_deadline_ns {
+                                            live_lease_deadline_ns = next_d;
+                                        }
+                                        if next_d > published_lease_deadline_ns {
+                                            published_lease_deadline_ns = next_d;
+                                            let _ = lease_deadline_tx.send(published_lease_deadline_ns);
                                         }
                                     }
                                     Err(_) => break,
@@ -767,33 +864,99 @@ impl ResumableNodeTransport {
 
             if was_revoked {
                 warn!("remote node session revoked by kata-control; terminating fail-closed");
+                let held_tags: Vec<String> =
+                    active_attempts.lock().iter().map(Ulid::to_string).collect();
+                for dir in active_cgroups.cgroups_for_attempts(&held_tags) {
+                    let _ = crate::oci_cgroup::kill_cgroup(&dir);
+                }
                 return ReconnectOutcome::Revoked;
             }
+
+            let disconnect_boottime_ns = boottime_ns();
+            let (reconnect_deadline_ns, frozen_guard) = match availability {
+                NodeAvailability::AlwaysOn => (live_lease_deadline_ns, None),
+                NodeAvailability::Intermittent => {
+                    let held_tags: Vec<String> =
+                        active_attempts.lock().iter().map(Ulid::to_string).collect();
+                    let held_cgroups = active_cgroups.cgroups_for_attempts(&held_tags);
+                    let Some(suspend_deadline_ns) = compute_intermittent_suspend_deadline_ns(
+                        disconnect_boottime_ns,
+                        live_lease_deadline_ns,
+                        suspend_window,
+                    ) else {
+                        warn!(
+                            incarnation = base_client_cfg.incarnation,
+                            "Intermittent node lease already expired before disconnect; killing \
+                             held capsule cgroups for fresh Hello"
+                        );
+                        for dir in &held_cgroups {
+                            let _ = crate::oci_cgroup::kill_cgroup(dir);
+                        }
+                        return ReconnectOutcome::LeaseLapsed;
+                    };
+                    let mut frozen = Vec::with_capacity(held_cgroups.len());
+                    for dir in &held_cgroups {
+                        match crate::oci_cgroup::freeze_cgroup(dir) {
+                            Ok(()) => frozen.push(dir.clone()),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                warn!(
+                                    cgroup = %dir.display(),
+                                    error = %err,
+                                    "failed to freeze held capsule cgroup on Intermittent \
+                                     disconnect; failing closed to LeaseLapsed"
+                                );
+                                for kill_dir in &held_cgroups {
+                                    let _ = crate::oci_cgroup::kill_cgroup(kill_dir);
+                                }
+                                return ReconnectOutcome::LeaseLapsed;
+                            }
+                        }
+                    }
+                    if suspend_deadline_ns > published_lease_deadline_ns {
+                        published_lease_deadline_ns = suspend_deadline_ns;
+                        let _ = lease_deadline_tx.send(published_lease_deadline_ns);
+                    }
+                    info!(
+                        incarnation = base_client_cfg.incarnation,
+                        frozen_cgroups = frozen.len(),
+                        suspend_window_ms = suspend_window.as_millis(),
+                        disconnect_boottime_ns,
+                        suspend_deadline_ns,
+                        "Intermittent node disconnected; froze active capsule cgroups and armed \
+                         CLOCK_BOOTTIME suspend window"
+                    );
+                    (suspend_deadline_ns, Some(FrozenCgroupGuard::new(frozen)))
+                }
+            };
 
             warn!(
                 incarnation = base_client_cfg.incarnation,
                 control_generation,
                 last_control_incarnation,
+                availability = availability.as_str(),
                 buffered_messages = retry_buffer.len(),
                 "WebSocket to kata-control dropped; attempting Resume while lease remains valid"
             );
 
-            // Reconnect loop with `HelloMode::Resume` while `boottime_ns() < current_deadline_ns`.
+            // Reconnect loop with `HelloMode::Resume` while `boottime_ns() < reconnect_deadline_ns`.
+            // Any early return drops `frozen_guard`, which kills every frozen cgroup via `cgroup.kill = 1`.
             let mut backoff_ms = 100u64;
             let resumed = loop {
                 if *process_shutdown_rx.borrow() || *local_shutdown_rx.borrow() {
                     return ReconnectOutcome::Shutdown;
                 }
                 let now_ns = boottime_ns();
-                if now_ns >= current_deadline_ns {
+                if now_ns >= reconnect_deadline_ns {
                     warn!(
                         incarnation = base_client_cfg.incarnation,
-                        "local CLOCK_BOOTTIME lease deadline expired before Resume succeeded; \
-                         draining containers for fresh Hello"
+                        availability = availability.as_str(),
+                        "local CLOCK_BOOTTIME lease/suspend deadline expired before Resume \
+                         succeeded; killing frozen cgroups and draining for fresh Hello"
                     );
                     return ReconnectOutcome::LeaseLapsed;
                 }
-                let remaining = Duration::from_nanos(current_deadline_ns.saturating_sub(now_ns));
+                let remaining = Duration::from_nanos(reconnect_deadline_ns.saturating_sub(now_ns));
                 let wait = Duration::from_millis(backoff_ms).min(remaining);
                 let sleep = tokio::time::sleep(wait);
                 tokio::pin!(sleep);
@@ -825,10 +988,11 @@ impl ResumableNodeTransport {
                     }
                 }
                 let dial_now_ns = boottime_ns();
-                if dial_now_ns >= current_deadline_ns {
+                if dial_now_ns >= reconnect_deadline_ns {
                     warn!(
                         incarnation = base_client_cfg.incarnation,
-                        "local CLOCK_BOOTTIME lease deadline expired during Resume backoff"
+                        availability = availability.as_str(),
+                        "local CLOCK_BOOTTIME lease/suspend deadline expired during Resume backoff"
                     );
                     return ReconnectOutcome::LeaseLapsed;
                 }
@@ -858,10 +1022,10 @@ impl ResumableNodeTransport {
                     expected_control_generation: control_generation,
                 };
 
-                // Bound dial/handshake strictly by the remaining local lease deadline
+                // Bound dial/handshake strictly by the remaining local lease/suspend deadline
                 // while continuing to drain `outbound_rx` and honour shutdown watches.
                 let dial_remaining =
-                    Duration::from_nanos(current_deadline_ns.saturating_sub(dial_now_ns));
+                    Duration::from_nanos(reconnect_deadline_ns.saturating_sub(dial_now_ns));
                 let dial_deadline = tokio::time::sleep(dial_remaining);
                 tokio::pin!(dial_deadline);
                 let connect_fut = RemoteNodeClient::connect_with_shared_slices(
@@ -894,7 +1058,8 @@ impl ResumableNodeTransport {
                         () = &mut dial_deadline => {
                             warn!(
                                 incarnation = base_client_cfg.incarnation,
-                                "local CLOCK_BOOTTIME lease deadline expired during Resume dial/handshake"
+                                availability = availability.as_str(),
+                                "local CLOCK_BOOTTIME lease/suspend deadline expired during Resume dial/handshake"
                             );
                             return ReconnectOutcome::LeaseLapsed;
                         }
@@ -939,6 +1104,20 @@ impl ResumableNodeTransport {
                 }
             };
 
+            // Resume + Welcome verified within the lease/suspend window: thaw
+            // frozen held capsule cgroups BEFORE resuming message pumping.
+            if let Some(guard) = frozen_guard
+                && let Err((dir, err)) = guard.thaw_all()
+            {
+                warn!(
+                    cgroup = %dir.display(),
+                    error = %err,
+                    "failed to thaw frozen capsule cgroup after Resume; forcing LeaseLapsed"
+                );
+                let _ = resumed.shutdown().await;
+                return ReconnectOutcome::LeaseLapsed;
+            }
+
             let wp = resumed.welcome().payload.clone();
             {
                 let mut settled = settled_attempts.lock();
@@ -951,9 +1130,10 @@ impl ResumableNodeTransport {
             last_control_incarnation = wp.control_incarnation;
             let _ = control_identity_tx.send((control_generation, last_control_incarnation));
             let next_deadline = resumed.current_lease_deadline_ns();
-            if next_deadline > current_deadline_ns {
-                current_deadline_ns = next_deadline;
-                let _ = lease_deadline_tx.send(current_deadline_ns);
+            live_lease_deadline_ns = next_deadline;
+            if next_deadline > published_lease_deadline_ns {
+                published_lease_deadline_ns = next_deadline;
+                let _ = lease_deadline_tx.send(published_lease_deadline_ns);
             }
             eprintln!("KATA_WORKER_RESUMED={}:{}", wp.node_id, wp.node_name);
             info!(
@@ -1048,6 +1228,9 @@ pub fn run_remote_node_daemon(cfg: RemoteNodeConnectConfig) -> Result<()> {
 /// `LeaseLapsed` via teardown + cgroup sweep + incremented `Hello`.
 #[allow(clippy::too_many_lines)]
 pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
+    let suspend_window_ms = u64::try_from(cfg.suspend_window.as_millis()).unwrap_or(u64::MAX);
+    validate_node_availability(cfg.availability, suspend_window_ms)
+        .map_err(|reason| anyhow::anyhow!("invalid_availability: {reason}"))?;
     let gateway_url = cfg
         .gateway_url
         .as_deref()
@@ -1250,6 +1433,8 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             release: cfg.release.clone(),
             executor_term_hex: executor_term_hex.clone(),
             isolation_class: cfg.isolation_class.into(),
+            availability: cfg.availability,
+            suspend_window_ms,
             containment_certified: true,
             subtree_clean: true,
             slots: cfg.slots.max(1),
@@ -1351,6 +1536,9 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 initial_client: client,
                 base_client_cfg,
                 build_cache_available,
+                availability: cfg.availability,
+                suspend_window: cfg.suspend_window,
+                active_cgroups: crate::oci_cgroup::process_active_capsule_cgroups().clone(),
                 intake_journal: Arc::clone(&intake_journal),
                 gateway_slices: Arc::clone(&gateway_slices),
                 refiller: Arc::clone(&slice_refiller),
@@ -1443,4 +1631,255 @@ fn break_with_err(
         handle.abort();
     }
     signal_task.abort();
+}
+
+#[cfg(test)]
+mod intermittent_suspend_tests {
+    use super::*;
+    use kata_node_session::{
+        ControlSessionConfig, JOIN_TOKEN_TTL_SECS, NodeIsolationClass, NodeRegistry,
+        RemoteNodeSessionServer,
+    };
+
+    #[test]
+    fn compute_intermittent_suspend_deadline_clamps_and_refuses_already_expired() {
+        let live = 10_000_000_000u64;
+        let win = Duration::from_secs(30);
+        let win_ns = 30_000_000_000u64;
+
+        // Disconnected before live expiry -> extends from t_disc by suspend_window.
+        assert_eq!(
+            compute_intermittent_suspend_deadline_ns(8_000_000_000, live, win),
+            Some(8_000_000_000 + win_ns)
+        );
+        // Already expired before disconnect -> None (immediate LeaseLapsed).
+        assert_eq!(
+            compute_intermittent_suspend_deadline_ns(live, live, win),
+            None
+        );
+        assert_eq!(
+            compute_intermittent_suspend_deadline_ns(live + 1, live, win),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn intermittent_disconnect_freezes_and_resumes_then_kills_on_suspend_window_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+        let intake = Arc::new(NodeIntakeJournal::open_in_memory().unwrap());
+        let control_sk = SigningKey::from_seed([51u8; 32]);
+        let node_sk = SigningKey::from_seed([52u8; 32]);
+
+        let token = registry
+            .create_join_token(
+                "laptop-test",
+                2,
+                &control_sk.verifying_key(),
+                None,
+                None,
+                1_700_000_000,
+                JOIN_TOKEN_TTL_SECS,
+            )
+            .unwrap();
+        registry
+            .admit_node(
+                &token.token_id,
+                &token.secret_hex,
+                &node_sk.verifying_key(),
+                1_700_000_001,
+            )
+            .unwrap();
+
+        let server = Arc::new(
+            RemoteNodeSessionServer::bind(
+                "127.0.0.1:0",
+                Arc::clone(&registry),
+                ControlSessionConfig {
+                    control_signing_key: control_sk.clone(),
+                    control_incarnation: 1,
+                    control_generation: 1,
+                    expected_release: "0.0.1-test".to_owned(),
+                    expected_executor_term_hex: None,
+                    lease_ttl_ms: 4_000,
+                    renew_interval_ms: 500,
+                    kill_bound_ms: 200,
+                    settlement_slack_ms: 200,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Create a mock cgroup dir with a background watcher syncing `cgroup.events`
+        // to `cgroup.freeze` just like the Linux kernel cgroup v2 freezer.
+        let cg_dir = dir.path().join("kata.oci.held-1");
+        std::fs::create_dir(&cg_dir).unwrap();
+        std::fs::write(cg_dir.join("cgroup.freeze"), "0").unwrap();
+        std::fs::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(cg_dir.join("cgroup.kill"), "0").unwrap();
+
+        let sync_cg = cg_dir.clone();
+        let sync_stop = Arc::new(AtomicBool::new(false));
+        let sync_stop_flag = Arc::clone(&sync_stop);
+        let sync_thread = std::thread::spawn(move || {
+            while !sync_stop_flag.load(Ordering::Acquire) {
+                if let Ok(raw) = std::fs::read_to_string(sync_cg.join("cgroup.freeze")) {
+                    let expected = if raw.trim() == "1" {
+                        "populated 1\nfrozen 1\n"
+                    } else {
+                        "populated 1\nfrozen 0\n"
+                    };
+                    let _ = std::fs::write(sync_cg.join("cgroup.events"), expected);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let attempt_id = Ulid::new();
+        let active_cgroups = crate::oci_cgroup::ActiveCapsuleCgroups::new();
+        let _cg_guard = active_cgroups.register(attempt_id.to_string(), cg_dir.clone());
+        let active_attempts = Arc::new(Mutex::new(HashSet::from([attempt_id])));
+
+        let base_cfg = NodeSessionClientConfig {
+            control_ws_url: server.ws_url(),
+            node_signing_key: node_sk,
+            pinned_control_key: control_sk.verifying_key(),
+            generation: 1,
+            incarnation: 1,
+            release: "0.0.1-test".to_owned(),
+            executor_term_hex: "aa".repeat(32),
+            isolation_class: NodeIsolationClass::Oci,
+            availability: NodeAvailability::Intermittent,
+            suspend_window_ms: 450,
+            containment_certified: true,
+            subtree_clean: true,
+            slots: 2,
+            prior_intake: Vec::new(),
+            mode: HelloMode::Hello,
+        };
+
+        // 1. Initial Hello + spawn ResumableNodeTransport.
+        let accept1 = tokio::spawn({
+            let s = Arc::clone(&server);
+            async move { s.accept_one().await.unwrap() }
+        });
+        let gateway_slices = Arc::new(Mutex::new(HashMap::new()));
+        let initial_client = RemoteNodeClient::connect_with_shared_slices(
+            base_cfg.clone(),
+            Arc::clone(&gateway_slices),
+            false,
+        )
+        .await
+        .unwrap();
+        let sess1 = accept1.await.unwrap();
+        let (lease_tx, lease_rx) = watch::channel(0u64);
+        let (ctrl_tx, _ctrl_rx) = watch::channel((0u64, 0u64));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let (_transport, sup_handle) = ResumableNodeTransport::spawn(ResumableSupervisorArgs {
+            initial_client,
+            base_client_cfg: base_cfg,
+            build_cache_available: false,
+            availability: NodeAvailability::Intermittent,
+            suspend_window: Duration::from_millis(450),
+            active_cgroups,
+            intake_journal: intake,
+            gateway_slices,
+            refiller: Arc::new(ResumableSliceRefiller::new()),
+            active_attempts,
+            queued_attempts: Arc::new(Mutex::new(HashSet::new())),
+            settled_attempts: Arc::new(Mutex::new(HashSet::new())),
+            lease_deadline_tx: lease_tx,
+            control_identity_tx: ctrl_tx,
+            process_shutdown_rx: shutdown_rx,
+        });
+
+        // 2. Drop transport -> Intermittent node MUST freeze cgroup immediately,
+        //    then Resume within the 450ms suspend window and thaw cgroup back to "0".
+        let accept2 = tokio::spawn({
+            let s = Arc::clone(&server);
+            async move {
+                // Delay acceptance briefly so freeze_cgroup is clearly observable on disk.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                s.accept_one().await.unwrap()
+            }
+        });
+        let before_drop_lease = *lease_rx.borrow();
+        let _ = kata_transport::WorkerTransport::shutdown(sess1.transport.as_ref()).await;
+
+        // Observe `cgroup.freeze == "1"` while disconnected!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::fs::read_to_string(cg_dir.join("cgroup.freeze"))
+                    .unwrap_or_default()
+                    .trim()
+                    == "1"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Intermittent disconnect must write 1 to cgroup.freeze");
+        assert!(
+            *lease_rx.borrow() >= before_drop_lease,
+            "suspend window must keep local lease alive during Resume"
+        );
+
+        let sess2 = accept2.await.unwrap();
+        assert!(sess2.is_resume);
+
+        // Observe `cgroup.freeze == "0"` (thawed) right after Resume + Welcome!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::fs::read_to_string(cg_dir.join("cgroup.freeze"))
+                    .unwrap_or_default()
+                    .trim()
+                    == "0"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Resume + Welcome within suspend window must thaw cgroup.freeze back to 0");
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("cgroup.kill"))
+                .unwrap()
+                .trim(),
+            "0",
+            "cgroup.kill must remain untouched when Resume succeeds within suspend window"
+        );
+
+        // 3. Drop transport again and stop accepting connections -> suspend window (450ms)
+        //    expires -> MUST write cgroup.kill = 1 WITHOUT thawing and return LeaseLapsed!
+        let _ = kata_transport::WorkerTransport::shutdown(sess2.transport.as_ref()).await;
+        drop(server);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), sup_handle)
+            .await
+            .expect("supervisor must exit promptly when suspend window expires")
+            .unwrap();
+        assert_eq!(outcome, ReconnectOutcome::LeaseLapsed);
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "1",
+            "expired suspend window must NOT thaw frozen cgroup before killing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cg_dir.join("cgroup.kill"))
+                .unwrap()
+                .trim(),
+            "1",
+            "expired suspend window must write 1 to cgroup.kill"
+        );
+
+        sync_stop.store(true, Ordering::Release);
+        let _ = sync_thread.join();
+    }
 }

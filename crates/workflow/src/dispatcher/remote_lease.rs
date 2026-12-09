@@ -82,6 +82,10 @@ pub enum RemoteHelloVerdict {
     ProvenAmbiguous,
     /// Agent turn covered by Model Gateway marks (deferred to slice close).
     DeferToMarks,
+    /// Pure `NetPolicy::Offline` non-agent shell capsule lost on a disconnected
+    /// or expired node with zero external effects (ADR 0008): settles without
+    /// freezing budgets and allows automatic re-dispatch on another eligible worker.
+    LostWithoutExternalEffect,
 }
 
 /// Prior admitted node identity seeded from `admission.db` before recovery so
@@ -421,13 +425,25 @@ impl Dispatcher {
                 continue;
             }
             let (verdict, cause) = match prior_intake.get(&id_str) {
-                Some(RemoteIntakePhase::Started) => (
-                    SettlementVerdict::ProvenAmbiguous,
-                    format!(
-                        "remote node {worker_id} resumed incarnation {node_incarnation} without \
-                         holding previously started attempt {attempt_id}"
-                    ),
-                ),
+                Some(RemoteIntakePhase::Started) => {
+                    if self.attempt_is_offline_without_external_effects(attempt_id) {
+                        (
+                            SettlementVerdict::LostWithoutExternalEffect,
+                            format!(
+                                "remote node {worker_id} resumed incarnation {node_incarnation} \
+                                 without holding previously started offline attempt {attempt_id}"
+                            ),
+                        )
+                    } else {
+                        (
+                            SettlementVerdict::ProvenAmbiguous,
+                            format!(
+                                "remote node {worker_id} resumed incarnation {node_incarnation} \
+                                 without holding previously started attempt {attempt_id}"
+                            ),
+                        )
+                    }
+                }
                 None | Some(RemoteIntakePhase::Accepted) => (
                     SettlementVerdict::ProvenNotPerformed,
                     format!(
@@ -522,6 +538,26 @@ impl Dispatcher {
                          proved attempt {attempt_id} never started"
                     ),
                 ),
+                RemoteHelloVerdict::LostWithoutExternalEffect => {
+                    if self.attempt_is_offline_without_external_effects(attempt_id) {
+                        (
+                            SettlementVerdict::LostWithoutExternalEffect,
+                            format!(
+                                "remote node {worker_id} reconnected with fresh Hello after prior \
+                                 incarnation lost offline attempt {attempt_id} without external \
+                                 effects"
+                            ),
+                        )
+                    } else {
+                        (
+                            SettlementVerdict::ProvenAmbiguous,
+                            format!(
+                                "remote node {worker_id} reconnected with fresh Hello after prior \
+                                 incarnation lost sight of attempt {attempt_id}"
+                            ),
+                        )
+                    }
+                }
                 RemoteHelloVerdict::ProvenAmbiguous => (
                     SettlementVerdict::ProvenAmbiguous,
                     format!(
@@ -677,6 +713,8 @@ impl Dispatcher {
                 let was_unsent = hold.known_unsent_in_this_boot.lock().remove(&attempt_id);
                 let verdict = if was_unsent {
                     SettlementVerdict::ProvenNotPerformed
+                } else if self.attempt_is_offline_without_external_effects(attempt_id) {
+                    SettlementVerdict::LostWithoutExternalEffect
                 } else {
                     SettlementVerdict::ProvenAmbiguous
                 };

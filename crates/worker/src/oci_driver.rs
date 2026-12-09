@@ -945,6 +945,9 @@ pub struct OciStageDriver {
     /// Optional default Content-Plane build-cache store for `Offline` capsules
     /// declaring `build_cache: Some(policy)` (ADR 0005 Layer 6B / ADR 0007).
     build_cache_store: Option<std::sync::Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+    /// Optional active capsule cgroup registry override (defaults to
+    /// [`crate::oci_cgroup::process_active_capsule_cgroups`], ADR 0008).
+    active_cgroups: Option<crate::oci_cgroup::ActiveCapsuleCgroups>,
 }
 
 impl OciStageDriver {
@@ -962,7 +965,19 @@ impl OciStageDriver {
             upstream_dial: None,
             lease_deadlines: std::sync::Arc::default(),
             build_cache_store: None,
+            active_cgroups: None,
         }
+    }
+
+    /// Override the active-cgroup registry this driver registers running
+    /// capsule parent cgroups (`kata.oci.<id>/`) into (ADR 0008).
+    #[must_use]
+    pub fn with_active_cgroups(
+        mut self,
+        registry: crate::oci_cgroup::ActiveCapsuleCgroups,
+    ) -> Self {
+        self.active_cgroups = Some(registry);
+        self
     }
 
     /// Configure the worker's backing [`kata_content_plane::build_cache::BuildCacheStore`]
@@ -1586,6 +1601,16 @@ impl OciStageDriver {
         // gate on the handoff's listener fd (the create cannot complete without
         // this side's ack), then await the terminal frame — all inside the same
         // cancel race, so a stop lands identically on every arm.
+        // Register the kata-owned parent cgroup (`kata.oci.<id>/`, excluding
+        // sibling `provider/`) while the container runs so an Intermittent node
+        // can kernel-freeze (`cgroup.freeze = 1`), thaw, or kill it on disconnect
+        // (ADR 0008). Dropped automatically before teardown.
+        let active_cgroup_guard = self
+            .active_cgroups
+            .as_ref()
+            .unwrap_or_else(|| crate::oci_cgroup::process_active_capsule_cgroups())
+            .register(attempt_tag, parent.path().to_path_buf());
+
         let raced = if let Some(staged_listener) = staged_listener {
             let staged = async {
                 let accepted = supervisor
@@ -1680,6 +1705,7 @@ impl OciStageDriver {
                 reason = cancellation => Err(reason),
             }
         };
+        drop(active_cgroup_guard);
         let (outcome, proxy) = match raced {
             Ok(Ok(done)) => done,
             Ok(Err(StagePhase::Gate(reason))) => {

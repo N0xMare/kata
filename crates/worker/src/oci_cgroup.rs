@@ -60,9 +60,14 @@
 //! [`TeardownProbe::CgroupPopulation`]: kata_agent::resource_bounds::TeardownProbe::CgroupPopulation
 //! [`TeardownOutcome::Confirmed`]: kata_agent::resource_bounds::TeardownOutcome::Confirmed
 
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use kata_types::{KataError, KataResult, execution_contract::CapsuleBudgets};
+use parking_lot::Mutex;
 
 use crate::sandbox_bounds::{
     CGROUP_ROOT, CgroupController, CgroupDelegation, SWAP_MAX_KNOB, capsule_cgroup_knobs,
@@ -670,6 +675,219 @@ impl Drop for OciParentCgroup {
     }
 }
 
+/// Maximum time [`freeze_cgroup`] / [`thaw_cgroup`] poll `cgroup.events`
+/// waiting for the Linux kernel to report the requested `frozen` state.
+const CGROUP_FREEZE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll cadence while awaiting `cgroup.events` `frozen 1` / `frozen 0`.
+const CGROUP_FREEZE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn verify_non_symlink_cgroup_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing cgroup control on non-directory or symlink path `{}`",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn open_non_symlink_cgroup_file(
+    dir: &Path,
+    file_name: &str,
+    write: bool,
+) -> std::io::Result<std::fs::File> {
+    verify_non_symlink_cgroup_dir(dir)?;
+    let path = dir.join(file_name);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing cgroup control file `{}`: must be a regular non-symlink file",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(&path)
+}
+
+fn write_cgroup_control_file(dir: &Path, file_name: &str, value: &str) -> std::io::Result<()> {
+    let mut file = open_non_symlink_cgroup_file(dir, file_name, true)?;
+    file.write_all(value.as_bytes())
+}
+
+fn parse_cgroup_events_frozen(raw: &str) -> Option<bool> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("frozen") {
+            return match parts.next() {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Read the `frozen` state (`frozen 1` -> `Some(true)`, `frozen 0` -> `Some(false)`)
+/// from `<dir>/cgroup.events`, refusing symlinks fail-closed.
+pub fn read_cgroup_frozen_state(dir: &Path) -> std::io::Result<Option<bool>> {
+    let mut file = open_non_symlink_cgroup_file(dir, "cgroup.events", false)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(parse_cgroup_events_frozen(&raw))
+}
+
+fn wait_for_cgroup_frozen_state(
+    dir: &Path,
+    expected_frozen: bool,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if read_cgroup_frozen_state(dir)? == Some(expected_frozen) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for `{}` cgroup.events to report `frozen {}`",
+                    dir.display(),
+                    u8::from(expected_frozen),
+                ),
+            ));
+        }
+        std::thread::sleep(CGROUP_FREEZE_POLL_INTERVAL);
+    }
+}
+
+/// Freeze every task inside cgroup v2 directory `dir` (`cgroup.freeze = 1`) and
+/// wait (bounded) for `cgroup.events` to report `frozen 1` (ADR 0008).
+///
+/// Refuses symlinked directories or control files fail-closed (`O_NOFOLLOW` +
+/// `symlink_metadata`).
+pub fn freeze_cgroup(dir: &Path) -> std::io::Result<()> {
+    write_cgroup_control_file(dir, "cgroup.freeze", "1")?;
+    wait_for_cgroup_frozen_state(dir, true, CGROUP_FREEZE_POLL_TIMEOUT)
+}
+
+/// Thaw a previously frozen cgroup v2 directory `dir` (`cgroup.freeze = 0`) and
+/// wait (bounded) for `cgroup.events` to report `frozen 0` (ADR 0008).
+///
+/// Refuses symlinked directories or control files fail-closed (`O_NOFOLLOW` +
+/// `symlink_metadata`).
+pub fn thaw_cgroup(dir: &Path) -> std::io::Result<()> {
+    write_cgroup_control_file(dir, "cgroup.freeze", "0")?;
+    wait_for_cgroup_frozen_state(dir, false, CGROUP_FREEZE_POLL_TIMEOUT)
+}
+
+/// Immediately SIGKILL every task inside cgroup v2 directory `dir` via
+/// `cgroup.kill = 1` (killing frozen tasks directly in the kernel without
+/// thawing them; ADR 0008).
+///
+/// Refuses symlinked directories or control files fail-closed (`O_NOFOLLOW` +
+/// `symlink_metadata`).
+pub fn kill_cgroup(dir: &Path) -> std::io::Result<()> {
+    write_cgroup_control_file(dir, "cgroup.kill", "1")
+}
+
+/// Live registry mapping active capsule `attempt_tag`s to their kata-owned
+/// cgroup v2 directories (`kata.oci.<container_id>/` or `kata-fc-<tag>/`) so an
+/// `Intermittent` node can freeze, thaw, or kill held capsules on disconnect
+/// without touching sibling `provider/` cgroups (ADR 0008).
+#[derive(Clone, Debug, Default)]
+pub struct ActiveCapsuleCgroups {
+    inner: Arc<Mutex<HashMap<String, PathBuf>>>,
+}
+
+/// RAII guard unregistering an active capsule cgroup on drop.
+#[derive(Debug)]
+pub struct ActiveCapsuleCgroupGuard {
+    registry: ActiveCapsuleCgroups,
+    attempt_tag: String,
+    cgroup_dir: PathBuf,
+}
+
+impl Drop for ActiveCapsuleCgroupGuard {
+    fn drop(&mut self) {
+        let mut guard = self.registry.inner.lock();
+        if guard.get(&self.attempt_tag) == Some(&self.cgroup_dir) {
+            guard.remove(&self.attempt_tag);
+        }
+    }
+}
+
+impl ActiveCapsuleCgroups {
+    /// Create a fresh isolated active-cgroup registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register `cgroup_dir` for `attempt_tag` until the returned RAII guard drops.
+    #[must_use]
+    pub fn register(
+        &self,
+        attempt_tag: impl Into<String>,
+        cgroup_dir: PathBuf,
+    ) -> ActiveCapsuleCgroupGuard {
+        let attempt_tag = attempt_tag.into();
+        self.inner
+            .lock()
+            .insert(attempt_tag.clone(), cgroup_dir.clone());
+        ActiveCapsuleCgroupGuard {
+            registry: self.clone(),
+            attempt_tag,
+            cgroup_dir,
+        }
+    }
+
+    /// Snapshot the registered cgroup path for `attempt_tag`, if currently active.
+    #[must_use]
+    pub fn get(&self, attempt_tag: &str) -> Option<PathBuf> {
+        self.inner.lock().get(attempt_tag).cloned()
+    }
+
+    /// Snapshot registered cgroup paths for the given `attempt_tags` in sorted order.
+    #[must_use]
+    pub fn cgroups_for_attempts(&self, attempt_tags: &[String]) -> Vec<PathBuf> {
+        let map = self.inner.lock();
+        let mut paths: Vec<PathBuf> = attempt_tags
+            .iter()
+            .filter_map(|tag| map.get(tag).cloned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
+/// Process-wide active capsule cgroup registry shared between stage drivers
+/// (`OciStageDriver`, `FirecrackerStageDriver`) and `remote_node`.
+#[must_use]
+pub fn process_active_capsule_cgroups() -> &'static ActiveCapsuleCgroups {
+    static REGISTRY: OnceLock<ActiveCapsuleCgroups> = OnceLock::new();
+    REGISTRY.get_or_init(ActiveCapsuleCgroups::new)
+}
+
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
@@ -751,5 +969,98 @@ mod accounting_tests {
 
         let snap = read_cgroup_accounting(dir.path());
         assert_eq!(snap, CgroupResourceSnapshot::default());
+    }
+
+    #[test]
+    fn freeze_thaw_kill_cgroup_updates_control_files_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cg = dir.path().join("kata.oci.test");
+        std::fs::create_dir(&cg).unwrap();
+        std::fs::write(cg.join("cgroup.freeze"), "0\n").unwrap();
+        std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+        std::fs::write(cg.join("cgroup.kill"), "0\n").unwrap();
+
+        freeze_cgroup(&cg).expect("freeze_cgroup observes frozen 1");
+        assert_eq!(
+            std::fs::read_to_string(cg.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        std::fs::write(cg.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        thaw_cgroup(&cg).expect("thaw_cgroup observes frozen 0");
+        assert_eq!(
+            std::fs::read_to_string(cg.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+
+        kill_cgroup(&cg).expect("kill_cgroup writes 1");
+        assert_eq!(
+            std::fs::read_to_string(cg.join("cgroup.kill"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        // Symlinked cgroup directory MUST be refused fail-closed.
+        let sym_dir = dir.path().join("sym-cg");
+        symlink(&cg, &sym_dir).unwrap();
+        assert_eq!(
+            freeze_cgroup(&sym_dir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            thaw_cgroup(&sym_dir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kill_cgroup(&sym_dir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Symlinked control file inside a real directory MUST also be refused fail-closed.
+        let target = dir.path().join("victim");
+        std::fs::write(&target, "untouched").unwrap();
+        let bad_cg = dir.path().join("bad-cg");
+        std::fs::create_dir(&bad_cg).unwrap();
+        symlink(&target, bad_cg.join("cgroup.kill")).unwrap();
+        symlink(&target, bad_cg.join("cgroup.freeze")).unwrap();
+        std::fs::write(bad_cg.join("cgroup.events"), "frozen 1\n").unwrap();
+        assert_eq!(
+            kill_cgroup(&bad_cg).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            freeze_cgroup(&bad_cg).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn active_capsule_cgroups_registers_and_cleans_up_via_raii_guard() {
+        let reg = ActiveCapsuleCgroups::new();
+        let p1 = PathBuf::from("/sys/fs/cgroup/kata.oci.one");
+        let p2 = PathBuf::from("/sys/fs/cgroup/kata.oci.two");
+        let g1 = reg.register("att-1", p1.clone());
+        let g2 = reg.register("att-2", p2.clone());
+        assert_eq!(reg.get("att-1"), Some(p1.clone()));
+        assert_eq!(
+            reg.cgroups_for_attempts(&["att-2".to_owned(), "att-1".to_owned()]),
+            vec![p1.clone(), p2.clone()]
+        );
+        drop(g1);
+        assert_eq!(reg.get("att-1"), None);
+        assert_eq!(
+            reg.cgroups_for_attempts(&["att-1".to_owned(), "att-2".to_owned()]),
+            vec![p2]
+        );
+        drop(g2);
+        assert_eq!(reg.get("att-2"), None);
     }
 }

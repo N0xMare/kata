@@ -431,6 +431,8 @@ async fn kata_control_serve_webhooks_admit_deduplicate_report_and_shutdown_clean
         release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "bb".repeat(32),
         isolation_class: NodeIsolationClass::Oci,
+        availability: kata_node_session::NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: 2,

@@ -3077,11 +3077,15 @@ impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
                 .ok()
                 .flatten()
                 .is_some();
+            let has_external_effects = !self
+                .dispatcher
+                .attempt_is_offline_without_external_effects(attempt_id);
             open.push(kata_node_session::PriorOpenAttempt {
                 attempt_id: attempt_id.to_string(),
                 uses_gateway_marks: has_slice
                     || (self.gateway_enabled
                         && is_agent_capsule_attempt(&self.operational, &self.cas, attempt_id)),
+                has_external_effects,
                 frame_written: !self.dispatcher.is_attempt_known_unsent(attempt_id),
             });
         }
@@ -3111,6 +3115,9 @@ impl kata_node_session::SessionAuthorityHook for ControlSessionAuthorityHook {
                 }
                 kata_node_session::SettlementVerdict::DeferToMarks => {
                     kata_workflow::dispatcher::RemoteHelloVerdict::DeferToMarks
+                }
+                kata_node_session::SettlementVerdict::LostWithoutExternalEffect => {
+                    kata_workflow::dispatcher::RemoteHelloVerdict::LostWithoutExternalEffect
                 }
             };
             verdicts.push((attempt_id, v));
@@ -4116,6 +4123,12 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                         capabilities
                             .push(kata_workflow::dispatcher::BUILD_CACHE_CAPABILITY.to_owned());
                     }
+                    if connected.availability == kata_node_session::NodeAvailability::Intermittent {
+                        capabilities.push(
+                            kata_workflow::dispatcher::AVAILABILITY_INTERMITTENT_CAPABILITY
+                                .to_owned(),
+                        );
+                    }
                     let recovery_peer = conn_supervisor
                         .register_worker_with_effect_domain_and_incarnation(
                             worker_id.clone(),
@@ -4184,6 +4197,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                         node_generation,
                         node_incarnation,
                         is_resume = connected.is_resume,
+                        availability = ?connected.availability,
+                        suspend_window_ms = connected.suspend_window_ms,
                         slots = initial_slots,
                         "remote kata-node authenticated and registered in worker pool"
                     );

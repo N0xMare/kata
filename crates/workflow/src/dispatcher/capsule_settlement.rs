@@ -137,6 +137,14 @@ const PERFORMED_BUT_FAILED: &str = "PERFORMED BUT FAILED: the capsule's process 
      and the occurrence accepts no outcome. The attempt is settled terminal and NOT \
      re-delivered (capsule re-delivery is not implemented)";
 
+/// The recorded reason's verdict clause when a pure `NetPolicy::Offline` non-agent
+/// shell capsule was lost on a disconnected/expired node with zero external effects
+/// (ADR 0008).
+pub(crate) const LOST_WITHOUT_EXTERNAL_EFFECT: &str = "LOST WITHOUT EXTERNAL EFFECT: this \
+     offline non-agent capsule had zero external network egress, model gateway slices, or \
+     forge intents when its node disconnected or expired. The attempt is settled terminal \
+     with zero budget charge and is eligible for automatic re-dispatch on another worker";
+
 /// The recorded reason `settle_capsule_attempts_after_restart` names.
 pub const CAPSULE_MAIN_RESTARTED: &str = "the main restarted";
 
@@ -152,6 +160,10 @@ pub(crate) enum SettlementVerdict {
     /// `DeliveryFailureProvenance::PerformedButFailed` shape: nothing about the effect is
     /// unknown, and it did happen.
     PerformedButFailed,
+    /// Pure `NetPolicy::Offline` non-agent shell capsule lost on a disconnected
+    /// or expired node with zero external effects (ADR 0008): settles without
+    /// freezing execution/principal budgets and permits clean automatic re-dispatch.
+    LostWithoutExternalEffect,
 }
 
 impl SettlementVerdict {
@@ -160,6 +172,7 @@ impl SettlementVerdict {
             Self::ProvenNotPerformed => PROVEN_NOT_PERFORMED,
             Self::ProvenAmbiguous => PROVEN_AMBIGUOUS,
             Self::PerformedButFailed => PERFORMED_BUT_FAILED,
+            Self::LostWithoutExternalEffect => LOST_WITHOUT_EXTERNAL_EFFECT,
         }
     }
 
@@ -167,7 +180,7 @@ impl SettlementVerdict {
     fn provenance(self) -> kata_types::effect::DeliveryFailureProvenance {
         use kata_types::effect::DeliveryFailureProvenance as P;
         match self {
-            Self::ProvenNotPerformed => P::ProvenNotPerformed,
+            Self::ProvenNotPerformed | Self::LostWithoutExternalEffect => P::ProvenNotPerformed,
             Self::ProvenAmbiguous => P::ProvenAmbiguous,
             Self::PerformedButFailed => P::PerformedButFailed,
         }
@@ -419,6 +432,11 @@ impl Dispatcher {
             return Ok(None);
         }
         warn!(%attempt_id, state, %reason, "dispatcher: settled a capsule attempt main-side");
+        if verdict == SettlementVerdict::LostWithoutExternalEffect {
+            self.lost_without_external_effect_attempts
+                .lock()
+                .insert(attempt_id);
+        }
         self.refresh_worker_result_mirror(attempt_id);
         Ok(Some(Settled {
             lease_epoch: recovered.row.lease_epoch,
@@ -526,7 +544,10 @@ impl Dispatcher {
         report: SettlementReport<'_>,
     ) -> kata_types::metering::TerminalCharge {
         use kata_types::metering::{StageUsage, TerminalCharge};
-        if verdict == SettlementVerdict::ProvenNotPerformed {
+        if matches!(
+            verdict,
+            SettlementVerdict::ProvenNotPerformed | SettlementVerdict::LostWithoutExternalEffect
+        ) {
             return TerminalCharge::of_usage(StageUsage::unbilled());
         }
         if let SettlementReport::Completion(Some(agent)) = report {
@@ -556,6 +577,84 @@ impl Dispatcher {
             }
         };
         TerminalCharge::of_usage(usage)
+    }
+
+    /// Return `true` iff `attempt_id` is proven from durable authority to be a
+    /// `NetPolicy::Offline` non-agent shell capsule (`CapsuleProcess::Command` +
+    /// `CapsuleNetwork::Offline`) with ZERO Model Gateway slices and ZERO forge
+    /// intents (ADR 0008).
+    ///
+    /// Fails closed (`false`) if the attempt, occurrence, authorized capsule,
+    /// gateway slice, or forge-intent lookup is missing or unreadable.
+    #[must_use]
+    pub fn attempt_is_offline_without_external_effects(&self, attempt_id: Ulid) -> bool {
+        let face = self.execution_lifecycle();
+        let db = face.db();
+        let Ok(Some(recovered)) = db.recovered_attempt(attempt_id) else {
+            return false;
+        };
+        let Ok(AttemptArm::Capsule(occurrence)) = recovered.arm() else {
+            return false;
+        };
+        if self.has_gateway_slice_for_attempt(attempt_id) {
+            return false;
+        }
+        if !matches!(db.gateway_slice_for_attempt(attempt_id), Ok(None)) {
+            return false;
+        }
+        if !matches!(db.forge_intents(attempt_id), Ok(intents) if intents.is_empty()) {
+            return false;
+        }
+        let Ok(capsule) = db.authorized_capsule(occurrence) else {
+            return false;
+        };
+        matches!(
+            capsule.process(),
+            kata_types::execution_contract::CapsuleProcess::Command { .. }
+        ) && matches!(
+            capsule.network(),
+            kata_types::execution_contract::CapsuleNetwork::Offline
+        )
+    }
+
+    /// Return `true` iff `attempt_id` was settled as
+    /// [`SettlementVerdict::LostWithoutExternalEffect`] on a dispatched offline
+    /// non-agent shell capsule (eligible for zero-budget-freeze automatic
+    /// re-dispatch, ADR 0008).
+    ///
+    /// Verifies durable authority (typed `ProvenNotPerformed` verdict, dispatched
+    /// placement, zero external effects) so a restart replay re-derives the exact
+    /// same decision without relying solely on in-memory state.
+    pub(crate) fn is_attempt_lost_without_external_effect(
+        &self,
+        attempt_id: Ulid,
+    ) -> KataResult<bool> {
+        use kata_types::effect::DeliveryFailureProvenance as P;
+        let face = self.execution_lifecycle();
+        let db = face.db();
+        if db.attempt_terminal_verdict(attempt_id)? != Some(P::ProvenNotPerformed) {
+            return Ok(false);
+        }
+        let Some(recovered) = db.recovered_attempt(attempt_id)? else {
+            return Ok(false);
+        };
+        if recovered.row.dispatched_at_ms.is_none() {
+            return Ok(false);
+        }
+        if !self.attempt_is_offline_without_external_effects(attempt_id) {
+            return Ok(false);
+        }
+        if self
+            .lost_without_external_effect_attempts
+            .lock()
+            .contains(&attempt_id)
+        {
+            return Ok(true);
+        }
+        // Crash-recovery replay fallback: verify the durable terminal transition
+        // payload recorded the exact `LOST_WITHOUT_EXTERNAL_EFFECT` marker.
+        let reason = db.attempt_terminal_reason(attempt_id)?;
+        Ok(reason.is_some_and(|r| r.contains(LOST_WITHOUT_EXTERNAL_EFFECT)))
     }
 
     /// Send the worker a FENCED `Stop` for a settled generation, best-effort, so a

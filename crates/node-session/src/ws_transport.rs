@@ -37,13 +37,16 @@ use crate::clock::{
     ControlLeaseTracker, LEASE_RENEW_INTERVAL_MS, LEASE_TTL_MS, NodeLeaseWindow, boottime_ns,
 };
 use crate::enrollment::{AdmittedNode, NodeRegistry, SessionError};
-use crate::intake::{INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, settle_open_attempt};
+use crate::intake::{
+    AttemptEffectClass, INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, settle_open_attempt,
+};
 use crate::protocol::{
     ControlHandshakeResponse, ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse,
     ControlRefusalCode, ControlToNodeFrame, ControlWelcome, ControlWelcomePayload,
-    GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG, NODE_SESSION_PROTOCOL_VERSION, NodeHello,
-    NodeHelloPayload, NodeIsolationClass, NodeJoinPayload, NodeJoinRequest, NodeToControlFrame,
-    SettledAttempt, SliceRefillOutcome,
+    GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG, NODE_SESSION_PROTOCOL_VERSION,
+    NodeAvailability, NodeHello, NodeHelloPayload, NodeIsolationClass, NodeJoinPayload,
+    NodeJoinRequest, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
+    validate_node_availability,
 };
 
 /// Optional control-plane hook that mints a per-attempt credential-free
@@ -187,6 +190,11 @@ pub struct PriorOpenAttempt {
     pub attempt_id: String,
     /// Whether this attempt uses gateway marks (embedded harness from Layer 4).
     pub uses_gateway_marks: bool,
+    /// Whether this attempt may produce external effects (`NetPolicy::Egress`,
+    /// `Agent` stage, gateway slices, or forge intents). `false` ONLY for proven
+    /// `NetPolicy::Offline` non-agent shell capsules with zero gateway slices
+    /// and zero forge intents (ADR 0008).
+    pub has_external_effects: bool,
     /// Whether `kata-control` already wrote the dispatch frame to the wire.
     pub frame_written: bool,
 }
@@ -212,6 +220,13 @@ pub struct ConnectedNodeSession {
     /// Whether this node attested a configured build-cache store (`--build-cache-dir`
     /// or `--build-cache-r2`) in its signed `NodeHello` (ADR 0007).
     pub build_cache_available: bool,
+    /// Availability class attested in the node's signed `NodeHello`
+    /// (`always_on` or `intermittent`, ADR 0008).
+    pub availability: NodeAvailability,
+    /// Bounded `CLOCK_BOOTTIME` suspend window in milliseconds attested in the
+    /// node's signed `NodeHello` (`0` for `always_on`; `1..=MAX_SUSPEND_WINDOW_MS`
+    /// for `intermittent`, ADR 0008).
+    pub suspend_window_ms: u64,
     /// Concurrent-assignment slots the node is registered with: its advertised
     /// `NodeHello` slots clamped to the enrolled grant (see [`effective_session_slots`]).
     pub slots: u32,
@@ -715,9 +730,16 @@ impl RemoteNodeSessionServer {
                 .map_err(|err| SessionError::Transport(format!("send Welcome: {err}")))?;
 
                 let t_recv_ns = boottime_ns();
+                let effective_lease_ttl_ms = match hello.payload.availability {
+                    NodeAvailability::AlwaysOn => self.config.lease_ttl_ms,
+                    NodeAvailability::Intermittent => self
+                        .config
+                        .lease_ttl_ms
+                        .saturating_add(hello.payload.suspend_window_ms),
+                };
                 let lease_tracker = Arc::new(Mutex::new(ControlLeaseTracker::new(
                     t_recv_ns,
-                    self.config.lease_ttl_ms,
+                    effective_lease_ttl_ms,
                     self.config.kill_bound_ms,
                     self.config.settlement_slack_ms,
                 )));
@@ -884,6 +906,8 @@ impl RemoteNodeSessionServer {
                     executor_term_hex: hello.payload.executor_term_hex,
                     isolation_class: hello.payload.isolation_class,
                     build_cache_available: hello.payload.build_cache_available,
+                    availability: hello.payload.availability,
+                    suspend_window_ms: hello.payload.suspend_window_ms,
                     slots,
                     settled_attempts,
                     is_resume,
@@ -996,6 +1020,13 @@ impl RemoteNodeSessionServer {
                 ControlRefusalCode::ContainmentUncertified,
                 "node containment is not certified (a SKIP is a FAILURE)".to_owned(),
             ));
+        }
+
+        // ADR 0008: validate availability class & bounded suspend window fail-closed.
+        if let Err(reason) =
+            validate_node_availability(hello.payload.availability, hello.payload.suspend_window_ms)
+        {
+            return Err((ControlRefusalCode::InvalidAvailability, reason));
         }
 
         // Serialize this node's handshake against `sweep_expired_remote_leases_once`
@@ -1136,6 +1167,7 @@ impl RemoteNodeSessionServer {
                 let verdict = settle_open_attempt(
                     intake_map.get(open.attempt_id.as_str()).copied(),
                     open.uses_gateway_marks,
+                    AttemptEffectClass::from_has_external_effects(open.has_external_effects),
                     generation_changed,
                     open.frame_written,
                 );
@@ -1220,6 +1252,11 @@ pub struct NodeSessionClientConfig {
     pub executor_term_hex: String,
     /// Isolation class provided by this node (`oci` or `microvm`).
     pub isolation_class: NodeIsolationClass,
+    /// Availability class advertised by this node (`always_on` or `intermittent`, ADR 0008).
+    pub availability: NodeAvailability,
+    /// Bounded `CLOCK_BOOTTIME` suspend window in milliseconds (`0` for `always_on`;
+    /// `1..=MAX_SUSPEND_WINDOW_MS` for `intermittent`, ADR 0008).
+    pub suspend_window_ms: u64,
     /// Whether host containment self-check passed with zero skips.
     pub containment_certified: bool,
     /// Whether the node confirmed its kata cgroup subtree empty before dialing.
@@ -1395,6 +1432,8 @@ impl RemoteNodeClient {
             executor_term_hex: config.executor_term_hex,
             isolation_class: config.isolation_class,
             build_cache_available,
+            availability: config.availability,
+            suspend_window_ms: config.suspend_window_ms,
             containment_certified: config.containment_certified,
             subtree_clean: config.subtree_clean,
             slots: config.slots,
@@ -2030,6 +2069,8 @@ mod tests {
             release: "0.0.2-test".to_owned(),
             executor_term_hex: "aa".repeat(32),
             isolation_class: NodeIsolationClass::Oci,
+            availability: crate::protocol::NodeAvailability::AlwaysOn,
+            suspend_window_ms: 0,
             containment_certified: true,
             subtree_clean: true,
             slots: 3,

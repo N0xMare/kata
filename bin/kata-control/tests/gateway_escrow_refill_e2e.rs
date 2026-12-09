@@ -360,6 +360,8 @@ async fn chunked_escrow_ws_slice_refill_wait_for_sibling_and_cost_rates_e2e() {
         release: "test-rel".to_owned(),
         executor_term_hex: "00".repeat(32),
         isolation_class: NodeIsolationClass::Oci,
+        availability: kata_node_session::NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: 2,

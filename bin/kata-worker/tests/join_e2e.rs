@@ -376,6 +376,8 @@ async fn kata_worker_join_cli_refuses_bad_tokens_enrolls_live_and_completes_hand
         release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "bb".repeat(32),
         isolation_class: NodeIsolationClass::Oci,
+        availability: kata_node_session::NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: persisted_cfg.slots,

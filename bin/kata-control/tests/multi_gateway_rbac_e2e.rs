@@ -479,6 +479,8 @@ async fn hybrid_multi_gateway_boot_revocation_four_tier_rbac_and_durable_audit_e
         release: kata_release_digest::RELEASE_ID.to_owned(),
         executor_term_hex: "cc".repeat(32),
         isolation_class: NodeIsolationClass::Oci,
+        availability: kata_node_session::NodeAvailability::AlwaysOn,
+        suspend_window_ms: 0,
         containment_certified: true,
         subtree_clean: true,
         slots: 4,

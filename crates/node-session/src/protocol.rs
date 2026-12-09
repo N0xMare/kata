@@ -13,11 +13,18 @@ use serde::{Deserialize, Serialize};
 use crate::enrollment::SessionError;
 use crate::intake::{INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, SettlementVerdict};
 
-/// Wire version of the Remote Node Session protocol.
-pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 2;
+/// Wire version of the Remote Node Session protocol (ADR 0008).
+pub const NODE_SESSION_PROTOCOL_VERSION: u32 = 3;
 
-/// Domain separation prefix for Ed25519 session handshake signatures.
-pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v2\0";
+/// Domain separation prefix for Ed25519 session handshake signatures (ADR 0008).
+pub const NODE_SESSION_DOMAIN: &[u8] = b"kata.node.session.v3\0";
+
+/// Hard upper bound for an intermittent node's `CLOCK_BOOTTIME` suspend window
+/// (24 hours = `86_400_000` ms, ADR 0008).
+pub const MAX_SUSPEND_WINDOW_MS: u64 = 86_400_000;
+
+/// Default suspend window (seconds) for `--availability intermittent` nodes (30 minutes).
+pub const DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS: u64 = 1_800;
 
 /// Discriminator tag in [`NodeJoinRequest::frame`] distinguishing one-shot
 /// node enrollment from a [`NodeHello`] session handshake on `--node-session-listen`.
@@ -75,6 +82,67 @@ impl From<NodeIsolationClass> for kata_types::sandbox::IsolationClass {
     }
 }
 
+/// Availability class advertised by a remote execution node in
+/// [`NodeHelloPayload`] (ADR 0008).
+///
+/// * [`Self::AlwaysOn`] — dedicated always-on execution server (default); must
+///   advertise `suspend_window_ms == 0`.
+/// * [`Self::Intermittent`] — laptop, workstation, or preemptible host that may
+///   sleep/disconnect; must advertise `suspend_window_ms` in
+///   `1..=MAX_SUSPEND_WINDOW_MS`, freezes active capsules via `cgroup.freeze`
+///   on disconnect, and is restricted fail-closed to `NetPolicy::Offline`
+///   non-agent shell capsules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeAvailability {
+    /// Dedicated always-on server (default).
+    #[default]
+    AlwaysOn,
+    /// Sleeping or intermittently connected host (ADR 0008).
+    Intermittent,
+}
+
+impl NodeAvailability {
+    /// Canonical snake_case label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysOn => "always_on",
+            Self::Intermittent => "intermittent",
+        }
+    }
+}
+
+/// Validate the `(availability, suspend_window_ms)` handshake contract
+/// fail-closed (ADR 0008).
+///
+/// * `AlwaysOn` MUST send `suspend_window_ms == 0`.
+/// * `Intermittent` MUST send `1..=MAX_SUSPEND_WINDOW_MS` (24 h).
+pub fn validate_node_availability(
+    availability: NodeAvailability,
+    suspend_window_ms: u64,
+) -> Result<(), String> {
+    match availability {
+        NodeAvailability::AlwaysOn => {
+            if suspend_window_ms != 0 {
+                return Err(format!(
+                    "always_on node must advertise suspend_window_ms == 0, got {suspend_window_ms}"
+                ));
+            }
+            Ok(())
+        }
+        NodeAvailability::Intermittent => {
+            if suspend_window_ms == 0 || suspend_window_ms > MAX_SUSPEND_WINDOW_MS {
+                return Err(format!(
+                    "intermittent node suspend_window_ms must be in 1..={MAX_SUSPEND_WINDOW_MS}, \
+                     got {suspend_window_ms}"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Unsigned payload signed by the node's Ed25519 key in [`NodeHello`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeHelloPayload {
@@ -100,6 +168,13 @@ pub struct NodeHelloPayload {
     /// (ADR 0007). Typed boolean so a remote node cannot spoof `isolation:*`.
     #[serde(default)]
     pub build_cache_available: bool,
+    /// Node availability class (`always_on` or `intermittent`, ADR 0008).
+    #[serde(default)]
+    pub availability: NodeAvailability,
+    /// Bounded `CLOCK_BOOTTIME` suspend window in milliseconds (`0` for
+    /// `always_on`; `1..=MAX_SUSPEND_WINDOW_MS` for `intermittent`, ADR 0008).
+    #[serde(default)]
+    pub suspend_window_ms: u64,
     /// Whether host containment self-check passed with zero skips (a SKIP is a FAILURE).
     pub containment_certified: bool,
     /// Whether the node confirmed its kata cgroup subtree empty before dialing (`Hello`).
@@ -181,6 +256,8 @@ pub enum ControlRefusalCode {
     StaleIncarnation,
     /// Control plane is restoring from backup and awaiting gateway revocation mirror adoption (M0 F6).
     RestoreAdoptionPending,
+    /// Invalid `(availability, suspend_window_ms)` combination advertised in `NodeHello` (ADR 0008).
+    InvalidAvailability,
 }
 
 impl ControlRefusalCode {
@@ -199,6 +276,7 @@ impl ControlRefusalCode {
             Self::LeaseLapsed => "lease_lapsed",
             Self::StaleIncarnation => "stale_incarnation",
             Self::RestoreAdoptionPending => "restore_adoption_pending",
+            Self::InvalidAvailability => "invalid_availability",
         }
     }
 }
@@ -711,6 +789,8 @@ mod tests {
             executor_term_hex: "aa".repeat(32),
             isolation_class: NodeIsolationClass::Oci,
             build_cache_available: false,
+            availability: NodeAvailability::AlwaysOn,
+            suspend_window_ms: 0,
             containment_certified: true,
             subtree_clean: true,
             slots: 4,
@@ -720,6 +800,8 @@ mod tests {
         };
         let hello = NodeHello::sign(hello_payload, &node_sk).unwrap();
         assert_eq!(hello.verify_signature().unwrap(), node_sk.verifying_key());
+        assert_eq!(NODE_SESSION_PROTOCOL_VERSION, 3);
+        assert_eq!(NODE_SESSION_DOMAIN, b"kata.node.session.v3\0");
 
         let mut tampered_hello = hello.clone();
         tampered_hello.payload.slots = 999;
@@ -748,6 +830,36 @@ mod tests {
         let mut tampered_bc = bc_hello;
         tampered_bc.payload.build_cache_available = false;
         assert!(tampered_bc.verify_signature().is_err());
+
+        // Switching availability or suspend_window_ms must break the Ed25519 signature (ADR 0008).
+        let mut intermittent_payload = hello.payload.clone();
+        intermittent_payload.availability = NodeAvailability::Intermittent;
+        intermittent_payload.suspend_window_ms = 1_800_000;
+        let intermittent_hello = NodeHello::sign(intermittent_payload, &node_sk).unwrap();
+        assert_eq!(
+            intermittent_hello.verify_signature().unwrap(),
+            node_sk.verifying_key()
+        );
+        let mut tampered_avail = intermittent_hello.clone();
+        tampered_avail.payload.availability = NodeAvailability::AlwaysOn;
+        assert!(tampered_avail.verify_signature().is_err());
+        let mut tampered_window = intermittent_hello;
+        tampered_window.payload.suspend_window_ms = 1_800_001;
+        assert!(tampered_window.verify_signature().is_err());
+
+        // Availability validation boundaries (ADR 0008).
+        assert!(validate_node_availability(NodeAvailability::AlwaysOn, 0).is_ok());
+        assert!(validate_node_availability(NodeAvailability::AlwaysOn, 1).is_err());
+        assert!(validate_node_availability(NodeAvailability::Intermittent, 0).is_err());
+        assert!(validate_node_availability(NodeAvailability::Intermittent, 1).is_ok());
+        assert!(
+            validate_node_availability(NodeAvailability::Intermittent, MAX_SUSPEND_WINDOW_MS)
+                .is_ok()
+        );
+        assert!(
+            validate_node_availability(NodeAvailability::Intermittent, MAX_SUSPEND_WINDOW_MS + 1)
+                .is_err()
+        );
 
         let welcome_payload = ControlWelcomePayload {
             protocol_version: NODE_SESSION_PROTOCOL_VERSION,
@@ -786,6 +898,8 @@ mod tests {
         let schema_json = serde_json::to_string(&schema).unwrap();
         assert!(schema_json.contains("containment_certified"));
         assert!(schema_json.contains("prior_intake"));
+        assert!(schema_json.contains("availability"));
+        assert!(schema_json.contains("suspend_window_ms"));
     }
 
     #[test]

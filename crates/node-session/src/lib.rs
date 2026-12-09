@@ -39,8 +39,8 @@ pub use enrollment::{
     SessionError,
 };
 pub use intake::{
-    INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, IntakeRecordState, NodeIntakeJournal,
-    SettlementVerdict, settle_open_attempt,
+    AttemptEffectClass, INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, IntakeRecordState,
+    NodeIntakeJournal, SettlementVerdict, settle_open_attempt,
 };
 pub use join_token::{
     MAX_SIGNED_JOIN_TOKEN_BYTES, SIGNED_JOIN_TOKEN_DOMAIN, SIGNED_JOIN_TOKEN_PREFIX,
@@ -49,9 +49,11 @@ pub use join_token::{
 pub use kata_types::identity_dir;
 pub use protocol::{
     ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode,
-    ControlToNodeFrame, ControlWelcome, GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG,
-    NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeHello, NodeIsolationClass,
+    ControlToNodeFrame, ControlWelcome, DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS,
+    GatewaySliceGrant, HelloMode, MAX_SUSPEND_WINDOW_MS, NODE_JOIN_FRAME_TAG, NODE_SESSION_DOMAIN,
+    NODE_SESSION_PROTOCOL_VERSION, NodeAvailability, NodeHello, NodeIsolationClass,
     NodeJoinPayload, NodeJoinRequest, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
+    validate_node_availability,
 };
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, GatewaySliceRefiller,

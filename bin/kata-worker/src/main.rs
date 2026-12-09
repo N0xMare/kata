@@ -178,6 +178,49 @@ enum IsolationClassArg {
     Microvm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AvailabilityArg {
+    AlwaysOn,
+    Intermittent,
+}
+
+fn resolve_availability_config(
+    availability: AvailabilityArg,
+    suspend_window_secs: Option<u64>,
+) -> Result<(kata_node_session::NodeAvailability, std::time::Duration)> {
+    const MAX_SUSPEND_WINDOW_SECS: u64 = kata_node_session::MAX_SUSPEND_WINDOW_MS / 1_000;
+    match availability {
+        AvailabilityArg::AlwaysOn => {
+            let secs = suspend_window_secs.unwrap_or(0);
+            if secs > 0 {
+                bail!(
+                    "invalid_availability: --availability always-on refuses \
+                     --suspend-window-secs > 0 (got {secs}); set --availability intermittent or \
+                     omit --suspend-window-secs"
+                );
+            }
+            Ok((
+                kata_node_session::NodeAvailability::AlwaysOn,
+                std::time::Duration::ZERO,
+            ))
+        }
+        AvailabilityArg::Intermittent => {
+            let secs = suspend_window_secs
+                .unwrap_or(kata_node_session::DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS);
+            if secs == 0 || secs > MAX_SUSPEND_WINDOW_SECS {
+                bail!(
+                    "invalid_availability: --availability intermittent requires \
+                     --suspend-window-secs in 1..={MAX_SUSPEND_WINDOW_SECS} (got {secs})"
+                );
+            }
+            Ok((
+                kata_node_session::NodeAvailability::Intermittent,
+                std::time::Duration::from_secs(secs),
+            ))
+        }
+    }
+}
+
 impl From<IsolationClassArg> for kata_types::sandbox::IsolationClass {
     fn from(value: IsolationClassArg) -> Self {
         match value {
@@ -232,6 +275,18 @@ struct ConnectArgs {
         default_value_t = IsolationClassArg::Oci
     )]
     isolation: IsolationClassArg,
+    /// Availability class advertised to `kata-control` (`always-on` or `intermittent`, ADR 0008).
+    #[arg(
+        long,
+        env = "KATA_NODE_AVAILABILITY",
+        value_enum,
+        default_value_t = AvailabilityArg::AlwaysOn
+    )]
+    availability: AvailabilityArg,
+    /// Bounded `CLOCK_BOOTTIME` suspend window in seconds for `--availability intermittent`
+    /// (default `1800` when `intermittent`, `0` when `always-on`; max `86400`, ADR 0008).
+    #[arg(long, env = "KATA_NODE_SUSPEND_WINDOW_SECS")]
+    suspend_window_secs: Option<u64>,
     /// Optional path to `kata-provider-firecracker` (for `--isolation microvm`).
     #[arg(long, env = "KATA_FIRECRACKER_PROVIDER_BIN")]
     firecracker_provider_bin: Option<PathBuf>,
@@ -492,6 +547,8 @@ fn main() -> Result<()> {
                 slots,
                 heartbeat_ms,
                 isolation,
+                availability,
+                suspend_window_secs,
                 firecracker_provider_bin,
                 firecracker_init_bin,
                 firecracker_toolhost_bin,
@@ -520,6 +577,8 @@ fn main() -> Result<()> {
                 build_cache_dir,
                 build_cache_r2,
             } = *args;
+            let (availability, suspend_window) =
+                resolve_availability_config(availability, suspend_window_secs)?;
             let gateway_url = gateway_url
                 .as_deref()
                 .map(kata_worker::remote_node::validate_gateway_url)
@@ -650,6 +709,8 @@ fn main() -> Result<()> {
                 build_cache_store,
                 gateway_url,
                 gateway_cf_access,
+                availability,
+                suspend_window,
             };
             kata_worker::remote_node::run_remote_node_daemon(cfg)
         }
