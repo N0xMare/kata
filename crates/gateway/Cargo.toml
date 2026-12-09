@@ -32,7 +32,9 @@ tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
+tower.workspace = true
 tracing.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -69,6 +69,48 @@ in
       description = "Upstream Anthropic base URL (direct or Cloudflare AI Gateway URL).";
     };
 
+    controlUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional outbound WSS control-plane URL (`wss://.../internal/gateway-ws`, ADR 0009) so `/control/v1/*` requests arrive over a mutually authenticated reverse tunnel.";
+    };
+
+    controlPublicKey = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Pinned 64-hex Ed25519 verifying key of `kata-control` / `ControlDO` required when `controlUrl` is set.";
+    };
+
+    gatewayId = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Canonical gateway identifier announced in `TunnelHello` and targeted by `tunnel://<gatewayId>` routes (required when `controlUrl` is set).";
+    };
+
+    keyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional absolute host path to an owner-only (`0600`) Ed25519 signing seed file for `controlUrl` mode (defaults to `<identityDir>/gateway.ed25519.key`; typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    cfAccessClientIdFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional absolute host path to an owner-only (`0600`) file holding `CF-Access-Client-Id` for outbound `controlUrl` dials (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    cfAccessClientSecretFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional absolute host path to an owner-only (`0600`) file holding `CF-Access-Client-Secret` for outbound `controlUrl` dials (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    noControlListen = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "When true (requires `controlUrl`), strip `/control/v1/*` from `listenAddress` so inbound TCP serves only worker `/v1/*` proxy routes and `/healthz`.";
+    };
+
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -83,6 +125,21 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.controlUrl == null || (cfg.controlPublicKey != null && cfg.gatewayId != null);
+        message = "services.kata.gateway.{controlPublicKey,gatewayId} must both be set when services.kata.gateway.controlUrl is configured.";
+      }
+      {
+        assertion = !cfg.noControlListen || cfg.controlUrl != null;
+        message = "services.kata.gateway.noControlListen = true requires services.kata.gateway.controlUrl.";
+      }
+      {
+        assertion = (cfg.cfAccessClientIdFile == null) == (cfg.cfAccessClientSecretFile == null);
+        message = "services.kata.gateway.cfAccessClientIdFile and cfAccessClientSecretFile must either both be set or both be null.";
+      }
+    ];
+
     users.groups.${cfg.group} = { };
 
     users.users.${cfg.user} = {
@@ -129,7 +186,20 @@ in
           "KATA_GATEWAY_IDENTITY_DIR=${cfg.identityDir}"
           "KATA_OPENAI_BASE_URL=${cfg.openaiBaseUrl}"
           "KATA_ANTHROPIC_BASE_URL=${cfg.anthropicBaseUrl}"
-        ];
+        ]
+        ++ lib.optional (cfg.controlUrl != null) "KATA_GATEWAY_CONTROL_URL=${cfg.controlUrl}"
+        ++ lib.optional (
+          cfg.controlPublicKey != null
+        ) "KATA_GATEWAY_CONTROL_PUBLIC_KEY=${cfg.controlPublicKey}"
+        ++ lib.optional (cfg.gatewayId != null) "KATA_GATEWAY_ID=${cfg.gatewayId}"
+        ++ lib.optional (cfg.keyFile != null) "KATA_GATEWAY_KEY_FILE=${cfg.keyFile}"
+        ++ lib.optional (
+          cfg.cfAccessClientIdFile != null
+        ) "KATA_GATEWAY_CF_ACCESS_CLIENT_ID_FILE=${cfg.cfAccessClientIdFile}"
+        ++ lib.optional (
+          cfg.cfAccessClientSecretFile != null
+        ) "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE=${cfg.cfAccessClientSecretFile}"
+        ++ lib.optional cfg.noControlListen "KATA_GATEWAY_NO_CONTROL_LISTEN=true";
 
         ExecStart = "${cfg.package}/bin/kata-gateway ${lib.escapeShellArgs cfg.extraArgs}";
       };

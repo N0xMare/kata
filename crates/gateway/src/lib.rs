@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod control_tunnel;
 pub mod journal;
 pub mod mirror;
 pub mod oauth;
@@ -22,6 +23,16 @@ pub mod sse;
 pub mod ws;
 
 pub use client::{GatewayControlClient, GatewayNodeClient, NodeProxyResponse};
+pub use control_tunnel::{
+    DEFAULT_GATEWAY_TUNNEL_REQUEST_TIMEOUT, GATEWAY_TUNNEL_DOMAIN, GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+    GATEWAY_TUNNEL_MAX_BODY_BYTES, GATEWAY_TUNNEL_MAX_FRAME_BYTES, GATEWAY_TUNNEL_MAX_INFLIGHT,
+    GATEWAY_TUNNEL_PATH, GATEWAY_TUNNEL_PROTOCOL_VERSION, GATEWAY_TUNNEL_ROLE,
+    GatewayControlTunnelClient, GatewayControlTunnelClientConfig, GatewayControlTunnelRegistry,
+    GatewayControlTunnelRegistryConfig, GatewayTunnelFrame, GatewayTunnelHelloPayload,
+    GatewayTunnelWelcomePayload, TunneledHttpResponse, VerifiedGatewayTunnelHello,
+    load_or_create_gateway_key, resolve_tunnel_cf_access, validate_canonical_gateway_id,
+    validate_control_method, validate_control_path_and_query,
+};
 pub use journal::{
     AdmittedMark, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayJournal, OpenMarkRequest,
     WsAuthorizedSlice,
@@ -49,7 +60,10 @@ pub use oauth::{
     login_claude_manual, logout_provider, merge_claude_oauth_beta_header, read_api_key_file,
     store_api_key, verify_owner_only_dir, verify_owner_only_file,
 };
-pub use server::{GatewayServerConfig, GatewayServerState, UpstreamProvider, gateway_router};
+pub use server::{
+    GatewayServerConfig, GatewayServerState, UpstreamProvider, gateway_control_router,
+    gateway_data_router, gateway_router,
+};
 pub use sse::{SseStreamObserver, apply_model_rate, extract_usage_from_json, sse_cut_sentinel};
 
 /// Install the workspace's `rustls` ring crypto provider (idempotent).

@@ -11,6 +11,7 @@
 pub mod client;
 pub mod protocol;
 pub mod server;
+pub mod ws_tunnel;
 
 pub use client::{
     DEFAULT_EFFECTS_IO_TIMEOUT, DEFAULT_EFFECTS_IO_TIMEOUT_SECS, EffectsEndpoint,
@@ -18,6 +19,14 @@ pub use client::{
 };
 pub use protocol::{
     DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS, EFFECTS_RPC_PROTOCOL_VERSION, MAX_FRAME_BYTES,
-    SignedRequestEnvelope, build_signing_preimage,
+    SignedRequestEnvelope, SignedResponseEnvelope, build_response_signing_preimage,
+    build_signing_preimage,
 };
 pub use server::{EffectsRepoTarget, EffectsRpcServer, EffectsRpcServerConfig};
+pub use ws_tunnel::{
+    EFFECTS_TUNNEL_DOMAIN, EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS, EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+    EFFECTS_TUNNEL_MAX_INFLIGHT, EFFECTS_TUNNEL_PATH, EFFECTS_TUNNEL_PROTOCOL_VERSION,
+    EFFECTS_TUNNEL_ROLE, EffectsTunnelAcceptor, EffectsTunnelAcceptorConfig, EffectsTunnelClient,
+    EffectsTunnelClientConfig, EffectsTunnelFrame, EffectsTunnelHandle, TunnelCfAccess,
+    TunnelHelloPayload, TunnelWelcomePayload, load_or_create_ed25519_key,
+};

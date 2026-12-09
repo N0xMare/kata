@@ -171,6 +171,102 @@ impl SignedRequestEnvelope {
     }
 }
 
+/// Canonical Ed25519 signing preimage for [`SignedResponseEnvelope`] returned
+/// by `kata-effects` over an outbound WSS reverse tunnel (ADR 0009).
+#[must_use]
+pub fn build_response_signing_preimage(
+    protocol_version: u32,
+    timestamp_unix_ms: u64,
+    response_json: &[u8],
+) -> Vec<u8> {
+    let body_sha = hex::encode(Sha256::digest(response_json));
+    format!("kata-effects-rpc-resp-v{protocol_version}\n{timestamp_unix_ms}\n{body_sha}")
+        .into_bytes()
+}
+
+/// Top-level Ed25519-authenticated response frame returned by `kata-effects`
+/// over an outbound WSS reverse tunnel (ADR 0009).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedResponseEnvelope {
+    pub protocol_version: u32,
+    pub effects_pubkey_hex: String,
+    pub timestamp_unix_ms: u64,
+    pub signature_hex: String,
+    pub response_json: String,
+}
+
+impl SignedResponseEnvelope {
+    /// Sign `frame` (`ServerFrame::FinalOk` or `ServerFrame::FinalErr`) using
+    /// `kata-effects`'s Ed25519 signing key.
+    pub fn sign(
+        frame: &ServerFrame,
+        signing_key: &SigningKey,
+        timestamp_unix_ms: u64,
+    ) -> Result<Self, KataError> {
+        let response_json = serde_json::to_string(frame).map_err(|err| {
+            KataError::Serialization(format!("encode effects rpc response: {err}"))
+        })?;
+        let preimage = build_response_signing_preimage(
+            EFFECTS_RPC_PROTOCOL_VERSION,
+            timestamp_unix_ms,
+            response_json.as_bytes(),
+        );
+        let signature = signing_key.sign(&preimage);
+        Ok(Self {
+            protocol_version: EFFECTS_RPC_PROTOCOL_VERSION,
+            effects_pubkey_hex: hex::encode(signing_key.verifying_key().to_bytes()),
+            timestamp_unix_ms,
+            signature_hex: hex::encode(signature.to_bytes()),
+            response_json,
+        })
+    }
+
+    /// Verify protocol version, clock skew, Ed25519 signature, and decode the
+    /// inner [`ServerFrame`]. Returns `(effects_pubkey_hex_lower, frame)`.
+    pub fn verify_and_decode(
+        &self,
+        now_ms: u64,
+        max_auth_skew_ms: u64,
+    ) -> Result<(String, ServerFrame), KataError> {
+        if self.protocol_version != EFFECTS_RPC_PROTOCOL_VERSION {
+            return Err(KataError::Protocol(format!(
+                "unsupported effects rpc response protocol version {}; expected {}",
+                self.protocol_version, EFFECTS_RPC_PROTOCOL_VERSION
+            )));
+        }
+        let skew = now_ms.abs_diff(self.timestamp_unix_ms);
+        if skew > max_auth_skew_ms {
+            return Err(KataError::Authentication(format!(
+                "effects rpc response timestamp skew {skew}ms exceeds max {max_auth_skew_ms}ms"
+            )));
+        }
+        let pub_bytes: [u8; 32] = hex::decode(&self.effects_pubkey_hex)
+            .map_err(|err| KataError::Authentication(format!("invalid effects pubkey hex: {err}")))?
+            .try_into()
+            .map_err(|_| KataError::Authentication("effects pubkey must be 32 bytes".to_owned()))?;
+        let sig_bytes: [u8; 64] = hex::decode(&self.signature_hex)
+            .map_err(|err| KataError::Authentication(format!("invalid signature hex: {err}")))?
+            .try_into()
+            .map_err(|_| KataError::Authentication("signature must be 64 bytes".to_owned()))?;
+        let verifying_key = VerifyingKey::from_bytes(pub_bytes)
+            .map_err(|err| KataError::Authentication(format!("invalid ed25519 pubkey: {err}")))?;
+        let signature = Signature::from_bytes(sig_bytes);
+        let preimage = build_response_signing_preimage(
+            self.protocol_version,
+            self.timestamp_unix_ms,
+            self.response_json.as_bytes(),
+        );
+        verifying_key.verify(&preimage, &signature).map_err(|err| {
+            KataError::Authentication(format!(
+                "effects response ed25519 verification failed: {err}"
+            ))
+        })?;
+        let frame: ServerFrame = serde_json::from_str(&self.response_json)
+            .map_err(|err| KataError::Protocol(format!("decode effects rpc response: {err}")))?;
+        Ok((self.effects_pubkey_hex.to_ascii_lowercase(), frame))
+    }
+}
+
 /// Lossless wire representation of [`KataError`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireKataError {

@@ -357,11 +357,14 @@ impl Drop for PreForwardMarkGuard {
     }
 }
 
-/// Build the full Model Gateway `axum::Router`.
-pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
+/// Build ONLY the control-plane `axum::Router` (`/control/v1/*`).
+///
+/// Used directly by [`crate::control_tunnel::GatewayControlTunnelClient`] so the
+/// outbound WSS reverse tunnel can never reach worker `/v1/*` proxy routes even
+/// behind its own strict `/control/v1/*` path validator.
+pub fn gateway_control_router(state: Arc<GatewayServerState>) -> Router {
     Router::new()
-        .route("/healthz", get(handle_healthz))
-        // Control plane endpoints
+        .route("/control/v1/healthz", get(handle_control_healthz))
         .route("/control/v1/slices", post(handle_grant_slice))
         .route(
             "/control/v1/slices/{slice_id}/refill",
@@ -382,6 +385,16 @@ pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
             "/control/v1/oauth/credentials",
             get(handle_list_oauth_credentials).post(handle_upsert_oauth_credential),
         )
+        .with_state(state)
+}
+
+/// Build ONLY the worker data-plane `axum::Router` (`/healthz` + `/v1/*`).
+///
+/// Bound on `--listen` when `kata-gateway --no-control-listen` is active so zero
+/// `/control/v1/*` endpoints are exposed on any inbound TCP port (ADR 0009).
+pub fn gateway_data_router(state: Arc<GatewayServerState>) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_healthz))
         // Node model proxy endpoints (exact protocols nanocode speaks)
         .route(
             "/v1/responses",
@@ -393,6 +406,11 @@ pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
         .with_state(state)
 }
 
+/// Build the full Model Gateway `axum::Router` (data plane + control plane).
+pub fn gateway_router(state: Arc<GatewayServerState>) -> Router {
+    gateway_data_router(Arc::clone(&state)).merge(gateway_control_router(state))
+}
+
 async fn handle_healthz(State(state): State<Arc<GatewayServerState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -402,6 +420,17 @@ async fn handle_healthz(State(state): State<Arc<GatewayServerState>>) -> impl In
             "gateway_generation": state.journal.gateway_generation(),
         })),
     )
+}
+
+async fn handle_control_healthz(
+    State(state): State<Arc<GatewayServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, msg)) = verify_control_bearer(&headers, &state.config.control_bearer_token)
+    {
+        return json_error_response(status, GatewayRefusalCode::InvalidSignature, msg, false);
+    }
+    handle_healthz(State(state)).await.into_response()
 }
 
 pub(crate) fn json_error_response(

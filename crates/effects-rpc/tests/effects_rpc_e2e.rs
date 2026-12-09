@@ -1357,12 +1357,24 @@ async fn park_completing_after_client_timeout_is_reconciled_by_lookup_and_extern
         );
 
         // Reconciliation at the normal timeout observes the same park.
+        // `jj`'s `export_refs` writes the colocated git ref before `tx.commit`
+        // publishes the new op-head, so poll `lookup_parked_workspace` until the
+        // in-flight `park_workspace_effect` transaction finishes committing.
         let ref_name = client.parked_ref_name(&key, None);
         assert_eq!(format!("refs/heads/{ref_name}"), parked_ref);
-        let observed = client
-            .lookup_parked_workspace(&key, &ref_name)
-            .expect("lookup parked workspace")
-            .expect("the park that outlived its client is observable");
+        let observed = loop {
+            if let Some(parked) = client
+                .lookup_parked_workspace(&key, &ref_name)
+                .expect("lookup parked workspace")
+            {
+                break parked;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the park that outlived its client is observable"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
         assert_eq!(observed.commit_sha, landed);
     })
     .await

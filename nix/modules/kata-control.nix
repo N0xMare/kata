@@ -69,7 +69,19 @@ in
     effectsSocket = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional Unix domain socket path of the isolated `kata-effects` worker.";
+      description = "Optional Unix domain socket path of the isolated `kata-effects` worker (mutually exclusive with `effectsTunnelPublicKeys`).";
+    };
+
+    effectsTunnelPublicKeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Authorized 64-hex Ed25519 public keys of outbound-dialing `kata-effects` peers connecting to `/internal/effects-ws` (ADR 0009; mutually exclusive with `effectsSocket`).";
+    };
+
+    gatewayTunnelPublicKeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Authorized 64-hex Ed25519 public keys of outbound-dialing `kata-gateway` peers connecting to `/internal/gateway-ws` (ADR 0009; required for `tunnel://<gatewayId>` routes).";
     };
 
     effectsRepoName = lib.mkOption {
@@ -239,6 +251,10 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = cfg.effectsTunnelPublicKeys == [ ] || cfg.effectsSocket == null;
+        message = "services.kata.control.effectsTunnelPublicKeys and services.kata.control.effectsSocket are mutually exclusive.";
+      }
+      {
         assertion =
           cfg.contentPlane != "r2"
           || (cfg.r2.endpoint != null && cfg.r2.bucket != null && cfg.r2.credentialsFile != null);
@@ -310,6 +326,12 @@ in
           cfg.contentPlaneListenAddress != null
         ) "KATA_CONTENT_PLANE_LISTEN=${cfg.contentPlaneListenAddress}"
         ++ lib.optional (cfg.effectsSocket != null) "KATA_EFFECTS_SOCKET=${cfg.effectsSocket}"
+        ++ lib.optional (
+          cfg.effectsTunnelPublicKeys != [ ]
+        ) "KATA_EFFECTS_TUNNEL_PUBLIC_KEYS=${lib.concatStringsSep "," cfg.effectsTunnelPublicKeys}"
+        ++ lib.optional (
+          cfg.gatewayTunnelPublicKeys != [ ]
+        ) "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS=${lib.concatStringsSep "," cfg.gatewayTunnelPublicKeys}"
         ++ lib.optional (cfg.effectsRepoName != null) "KATA_EFFECTS_REPO_NAME=${cfg.effectsRepoName}"
         ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
         ++ lib.optional (

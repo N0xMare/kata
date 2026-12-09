@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -32,6 +33,7 @@ use crate::protocol::{
     ServerFrame, SignedRequestEnvelope, WireKataError, WireRpcError, duration_to_ms,
     read_frame_sync, unix_now_ms, write_frame_sync,
 };
+use crate::ws_tunnel::EffectsTunnelHandle;
 
 /// Default per-RPC socket read/write timeout, in seconds: one RPC — the
 /// durability barrier's `syncfs` included — must answer within it.
@@ -42,19 +44,38 @@ pub const DEFAULT_EFFECTS_IO_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_EFFECTS_IO_TIMEOUT_SECS);
 
 /// Where [`RemoteEffectsClient`] dials `kata-effects`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum EffectsEndpoint {
     /// Local Unix domain socket (production default on Linux, `0660` / socket-activated).
     Unix(PathBuf),
     /// TCP socket address (loopback or mTLS tunnel).
     Tcp(SocketAddr),
+    /// Live outbound Ed25519 WSS reverse tunnel accepted on `/internal/effects-ws` (ADR 0009).
+    Tunnel(Arc<EffectsTunnelHandle>),
 }
+
+impl PartialEq for EffectsEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unix(a), Self::Unix(b)) => a == b,
+            (Self::Tcp(a), Self::Tcp(b)) => a == b,
+            (Self::Tunnel(a), Self::Tunnel(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for EffectsEndpoint {}
 
 impl std::fmt::Display for EffectsEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unix(path) => write!(f, "unix:{}", path.display()),
             Self::Tcp(addr) => write!(f, "tcp:{addr}"),
+            Self::Tunnel(handle) => match handle.connected_peer_id() {
+                Some(peer) => write!(f, "tunnel:{peer}"),
+                None => write!(f, "tunnel:disconnected"),
+            },
         }
     }
 }
@@ -228,6 +249,10 @@ impl RemoteEffectsClient {
                     .map_err(|err| socket_option("write", err))?;
                 Ok(SyncStream::Tcp(stream))
             }
+            EffectsEndpoint::Tunnel(_) => Err(KataError::Internal(
+                "tunnel effects endpoint dispatches directly without sync socket connect"
+                    .to_owned(),
+            )),
         }
     }
 
@@ -274,6 +299,18 @@ impl RemoteEffectsClient {
     where
         F: FnMut(CallbackRequest) -> CallbackResponse,
     {
+        if let EffectsEndpoint::Tunnel(handle) = &self.endpoint {
+            let envelope = SignedRequestEnvelope::sign_for_repo(
+                request,
+                self.repo.as_deref(),
+                &self.signing_key,
+                unix_now_ms(),
+            )
+            .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
+            return handle
+                .call_envelope_blocking(envelope, self.io_timeout, on_callback)
+                .map_err(|e| WireRpcError::Kata(WireKataError::from(&e)))?;
+        }
         let method = request.method_name();
         let mut stream = self
             .connect()

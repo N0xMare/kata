@@ -320,6 +320,8 @@ fn system_manager_modules_wrap_nixos_modules_and_expose_all_flake_outputs() {
         for rel in [
             "flake.nix",
             "nix/modules/kata-control.nix",
+            "nix/modules/kata-effects.nix",
+            "nix/modules/kata-gateway.nix",
             "nix/system-manager/lib.nix",
             "nix/system-manager/kata-control.nix",
             "nix/system-manager/kata-gateway.nix",
@@ -471,4 +473,82 @@ fn kata_control_nixos_module_wires_per_login_mode_gateway_routes_without_inlinin
         !control_nix.contains("KATA_GATEWAY_CONTROL_TOKEN_OAUTH=${cfg."),
         "nix/modules/kata-control.nix must pass OAuth token file path, never inline token bytes into /nix/store"
     );
+}
+
+#[test]
+fn nixos_modules_wire_adr_0009_outbound_wss_tunnels_without_inlining_secrets() {
+    let root = workspace_root();
+    let effects_nix = std::fs::read_to_string(root.join("nix/modules/kata-effects.nix"))
+        .expect("read kata-effects.nix");
+    let gateway_nix = std::fs::read_to_string(root.join("nix/modules/kata-gateway.nix"))
+        .expect("read kata-gateway.nix");
+    let control_nix = std::fs::read_to_string(root.join("nix/modules/kata-control.nix"))
+        .expect("read kata-control.nix");
+
+    for required in [
+        "controlUrl =",
+        "controlPublicKey =",
+        "peerId =",
+        "keyFile =",
+        "cfAccessClientIdFile =",
+        "cfAccessClientSecretFile =",
+        "KATA_EFFECTS_CONTROL_URL=",
+        "KATA_EFFECTS_CONTROL_PUBLIC_KEY=",
+        "KATA_EFFECTS_PEER_ID=",
+        "KATA_EFFECTS_KEY_FILE=",
+        "KATA_EFFECTS_CF_ACCESS_CLIENT_ID_FILE=",
+        "KATA_EFFECTS_CF_ACCESS_CLIENT_SECRET_FILE=",
+        "(cfg.controlUrl == null) \"KATA_EFFECTS_SOCKET=",
+    ] {
+        assert!(
+            effects_nix.contains(required),
+            "nix/modules/kata-effects.nix missing outbound WSS tunnel directive `{required}`"
+        );
+    }
+    for forbidden in ["CF_ACCESS_CLIENT_SECRET=${cfg.", "KATA_EFFECTS_KEY=${cfg."] {
+        assert!(
+            !effects_nix.contains(forbidden),
+            "nix/modules/kata-effects.nix must never inline `{forbidden}` into /nix/store"
+        );
+    }
+
+    for required in [
+        "controlUrl =",
+        "controlPublicKey =",
+        "gatewayId =",
+        "keyFile =",
+        "cfAccessClientIdFile =",
+        "cfAccessClientSecretFile =",
+        "noControlListen =",
+        "KATA_GATEWAY_CONTROL_URL=",
+        "KATA_GATEWAY_CONTROL_PUBLIC_KEY=",
+        "KATA_GATEWAY_ID=",
+        "KATA_GATEWAY_KEY_FILE=",
+        "KATA_GATEWAY_CF_ACCESS_CLIENT_ID_FILE=",
+        "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE=",
+        "KATA_GATEWAY_NO_CONTROL_LISTEN=true",
+    ] {
+        assert!(
+            gateway_nix.contains(required),
+            "nix/modules/kata-gateway.nix missing outbound WSS tunnel directive `{required}`"
+        );
+    }
+    for forbidden in ["CF_ACCESS_CLIENT_SECRET=${cfg.", "KATA_GATEWAY_KEY=${cfg."] {
+        assert!(
+            !gateway_nix.contains(forbidden),
+            "nix/modules/kata-gateway.nix must never inline `{forbidden}` into /nix/store"
+        );
+    }
+
+    for required in [
+        "effectsTunnelPublicKeys =",
+        "gatewayTunnelPublicKeys =",
+        "KATA_EFFECTS_TUNNEL_PUBLIC_KEYS=",
+        "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS=",
+    ] {
+        assert!(
+            control_nix.contains(required),
+            "nix/modules/kata-control.nix missing outbound WSS tunnel acceptor directive `{required}`"
+        );
+    }
 }

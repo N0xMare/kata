@@ -6,6 +6,9 @@
 //! * Topology A: All-Linux `bin/kata-gateway` (Rust + SQLite)
 //! * Topology B: `cloudflare/gateway/` (TypeScript Worker + `GatewayDO`)
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use kata_crypto::SigningKey;
 use kata_gateway_contract::{
     AdmissionMirrorSnapshot, AdmissionMirrorSyncRequest, AdmissionMirrorSyncResponse, CfAccessAuth,
@@ -20,6 +23,10 @@ use kata_gateway_contract::{
 use reqwest::header;
 use sha2::{Digest as _, Sha256};
 
+use crate::control_tunnel::{
+    DEFAULT_GATEWAY_TUNNEL_REQUEST_TIMEOUT, GatewayControlTunnelRegistry,
+    validate_canonical_gateway_id,
+};
 use crate::{ensure_rustls_provider, unix_now_ms};
 
 /// Response returned to a credential-free node from a gateway model call.
@@ -186,27 +193,58 @@ impl GatewayNodeClient {
     }
 }
 
+enum ControlTransport {
+    Http {
+        base_url: String,
+        cf_access: Option<CfAccessAuth>,
+        client: reqwest::Client,
+    },
+    Tunnel {
+        gateway_id: String,
+        registry: Arc<GatewayControlTunnelRegistry>,
+        timeout: Duration,
+    },
+}
+
 /// Control-plane client managing slices, revocations, marks, and OAuth locks on
-/// either Linux `bin/kata-gateway` or `cloudflare/gateway/`.
+/// either Linux `bin/kata-gateway` (direct HTTP or outbound WSS tunnel) or
+/// `cloudflare/gateway/`.
 pub struct GatewayControlClient {
-    base_url: String,
+    transport: ControlTransport,
     bearer_token: String,
-    cf_access: Option<CfAccessAuth>,
-    client: reqwest::Client,
 }
 
 impl std::fmt::Debug for GatewayControlClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayControlClient")
-            .field("base_url", &self.base_url)
-            .field("bearer_token", &"<redacted>")
-            .field("has_cf_access", &self.cf_access.is_some())
-            .finish_non_exhaustive()
+        match &self.transport {
+            ControlTransport::Http {
+                base_url,
+                cf_access,
+                ..
+            } => f
+                .debug_struct("GatewayControlClient")
+                .field("transport", &"http")
+                .field("base_url", base_url)
+                .field("bearer_token", &"<redacted>")
+                .field("has_cf_access", &cf_access.is_some())
+                .finish_non_exhaustive(),
+            ControlTransport::Tunnel {
+                gateway_id,
+                timeout,
+                ..
+            } => f
+                .debug_struct("GatewayControlClient")
+                .field("transport", &"tunnel")
+                .field("gateway_id", gateway_id)
+                .field("bearer_token", &"<redacted>")
+                .field("timeout_ms", &timeout.as_millis())
+                .finish_non_exhaustive(),
+        }
     }
 }
 
 impl GatewayControlClient {
-    /// Construct a control-plane client targeting `base_url`.
+    /// Construct a direct HTTP/HTTPS control-plane client targeting `base_url`.
     pub fn new(
         base_url: impl Into<String>,
         bearer_token: impl Into<String>,
@@ -219,64 +257,160 @@ impl GatewayControlClient {
                 GatewayContractError::Unavailable(format!("gateway control client init: {err}"))
             })?;
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            transport: ControlTransport::Http {
+                base_url: base_url.into().trim_end_matches('/').to_owned(),
+                cf_access: None,
+                client,
+            },
             bearer_token: bearer_token.into(),
-            cf_access: None,
-            client,
         })
     }
 
-    /// Attach Cloudflare Access Service Token headers to every outbound control request.
+    /// Construct a control-plane client speaking `/control/v1/*` over an
+    /// outbound Ed25519 WSS reverse tunnel registered under `gateway_id`
+    /// (`tunnel://<gateway_id>`, ADR 0009).
+    pub fn via_tunnel(
+        gateway_id: impl Into<String>,
+        bearer_token: impl Into<String>,
+        registry: Arc<GatewayControlTunnelRegistry>,
+    ) -> Result<Self, GatewayContractError> {
+        let canonical = validate_canonical_gateway_id(&gateway_id.into()).map_err(|msg| {
+            GatewayContractError::Refused {
+                code: kata_gateway_contract::GatewayRefusalCode::InvalidRequest,
+                message: msg,
+                should_retry: false,
+            }
+        })?;
+        Ok(Self {
+            transport: ControlTransport::Tunnel {
+                gateway_id: canonical,
+                registry,
+                timeout: DEFAULT_GATEWAY_TUNNEL_REQUEST_TIMEOUT,
+            },
+            bearer_token: bearer_token.into(),
+        })
+    }
+
+    /// Attach Cloudflare Access Service Token headers to every outbound HTTP control request.
     #[must_use]
     pub fn with_cf_access(mut self, auth: CfAccessAuth) -> Self {
-        self.cf_access = Some(auth);
+        if let ControlTransport::Http { cf_access, .. } = &mut self.transport {
+            *cf_access = Some(auth);
+        }
         self
     }
 
-    /// Conditionally attach Cloudflare Access Service Token headers.
+    /// Conditionally attach Cloudflare Access Service Token headers (HTTP transport).
     #[must_use]
     pub fn with_optional_cf_access(mut self, auth: Option<CfAccessAuth>) -> Self {
-        self.cf_access = auth;
-        self
-    }
-
-    fn apply_cf_access(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(cf) = &self.cf_access {
-            req.header(HEADER_CF_ACCESS_CLIENT_ID, &cf.client_id)
-                .header(HEADER_CF_ACCESS_CLIENT_SECRET, &cf.client_secret)
-        } else {
-            req
+        if let ControlTransport::Http { cf_access, .. } = &mut self.transport {
+            *cf_access = auth;
         }
+        self
     }
 
     fn auth_header(&self) -> String {
         format!("Bearer {}", self.bearer_token)
     }
 
-    /// Probe the Model Gateway liveness endpoint (`GET /healthz`).
-    /// Works identically against Linux `bin/kata-gateway` and `cloudflare/gateway/`.
+    async fn send_control(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<Vec<u8>>,
+        include_auth: bool,
+    ) -> Result<(u16, Vec<u8>), GatewayContractError> {
+        match &self.transport {
+            ControlTransport::Http {
+                base_url,
+                cf_access,
+                client,
+            } => {
+                let url = format!("{base_url}{path_and_query}");
+                let mut req = match method {
+                    "GET" => client.get(&url),
+                    "POST" => client.post(&url),
+                    "DELETE" => client.delete(&url),
+                    other => {
+                        return Err(GatewayContractError::Unavailable(format!(
+                            "unsupported control HTTP method {other:?}"
+                        )));
+                    }
+                };
+                if include_auth {
+                    req = req.header(header::AUTHORIZATION, self.auth_header());
+                }
+                if let Some(cf) = cf_access {
+                    req = req
+                        .header(HEADER_CF_ACCESS_CLIENT_ID, &cf.client_id)
+                        .header(HEADER_CF_ACCESS_CLIENT_SECRET, &cf.client_secret);
+                }
+                if let Some(bytes) = body {
+                    req = req
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(bytes);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+                let status = resp.status().as_u16();
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
+                Ok((status, bytes.to_vec()))
+            }
+            ControlTransport::Tunnel {
+                gateway_id,
+                registry,
+                timeout,
+            } => {
+                let mut headers = Vec::new();
+                if include_auth {
+                    headers.push(("authorization".to_owned(), self.auth_header()));
+                }
+                let raw_body = match body {
+                    Some(bytes) => {
+                        headers.push(("content-type".to_owned(), "application/json".to_owned()));
+                        bytes
+                    }
+                    None => Vec::new(),
+                };
+                let resp = registry
+                    .request(
+                        gateway_id,
+                        method,
+                        path_and_query,
+                        headers,
+                        raw_body,
+                        *timeout,
+                    )
+                    .await?;
+                Ok((resp.status, resp.body))
+            }
+        }
+    }
+
+    /// Probe the Model Gateway liveness endpoint (`GET /healthz` over HTTP, or
+    /// `GET /control/v1/healthz` over an outbound WSS tunnel).
     pub async fn healthz(&self) -> Result<(), GatewayContractError> {
         self.healthz_generation().await.map(|_| ())
     }
 
-    /// Probe `GET /healthz` and return the gateway's reported `gateway_generation`
+    /// Probe liveness and return the gateway's reported `gateway_generation`
     /// when included in the JSON payload.
     pub async fn healthz_generation(&self) -> Result<Option<u64>, GatewayContractError> {
-        let url = format!("{}/healthz", self.base_url);
-        let resp = self
-            .apply_cf_access(self.client.get(&url))
-            .send()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(format!("gateway healthz: {err}")))?;
-        if !resp.status().is_success() {
+        let (path, include_auth) = match &self.transport {
+            ControlTransport::Http { .. } => ("/healthz", false),
+            ControlTransport::Tunnel { .. } => ("/control/v1/healthz", true),
+        };
+        let (status, bytes) = self.send_control("GET", path, None, include_auth).await?;
+        if !(200..300).contains(&status) {
             return Err(GatewayContractError::Unavailable(format!(
-                "gateway healthz returned HTTP {}",
-                resp.status().as_u16()
+                "gateway healthz returned HTTP {status}"
             )));
         }
-        let bytes = resp.bytes().await.map_err(|err| {
-            GatewayContractError::Unavailable(format!("read gateway healthz body: {err}"))
-        })?;
         let payload: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
             GatewayContractError::Unavailable(format!(
                 "gateway healthz returned non-JSON payload: {err}"
@@ -307,24 +441,14 @@ impl GatewayControlClient {
         slice_id: &str,
         req: &SliceRefillRequest,
     ) -> Result<(), GatewayContractError> {
-        let url = format!("{}/control/v1/slices/{slice_id}/refill", self.base_url);
+        let path = format!("/control/v1/slices/{slice_id}/refill");
         let body = serde_json::to_vec(req)
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        let resp = self
-            .apply_cf_access(
-                self.client
-                    .post(&url)
-                    .header(header::AUTHORIZATION, self.auth_header())
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(body),
-            )
-            .send()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        if resp.status().is_success() {
+        let (status, bytes) = self.send_control("POST", &path, Some(body), true).await?;
+        if (200..300).contains(&status) {
             return Ok(());
         }
-        Err(decode_control_error(resp).await)
+        Err(decode_control_error_bytes(status, &bytes))
     }
 
     /// Revoke a slice and collect `SliceClosed` with every mark (`POST /control/v1/slices/{id}/revoke`).
@@ -354,26 +478,8 @@ impl GatewayControlClient {
     pub async fn get_admission_mirror(
         &self,
     ) -> Result<AdmissionMirrorSnapshot, GatewayContractError> {
-        let url = format!("{}/control/v1/admission-mirror", self.base_url);
-        let resp = self
-            .apply_cf_access(
-                self.client
-                    .get(&url)
-                    .header(header::AUTHORIZATION, self.auth_header()),
-            )
-            .send()
+        self.get_json("/control/v1/admission-mirror", "admission mirror")
             .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(decode_control_error(resp).await);
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|err| {
-            GatewayContractError::Unavailable(format!("decode admission mirror: {err}"))
-        })
     }
 
     /// Push `kata-control`'s full admission state to the gateway mirror
@@ -390,28 +496,11 @@ impl GatewayControlClient {
         &self,
         slice_id: Option<&str>,
     ) -> Result<Vec<MarkRecord>, GatewayContractError> {
-        let url = match slice_id {
-            Some(sid) => format!("{}/control/v1/marks?slice_id={sid}", self.base_url),
-            None => format!("{}/control/v1/marks", self.base_url),
+        let path = match slice_id {
+            Some(sid) => format!("/control/v1/marks?slice_id={sid}"),
+            None => "/control/v1/marks".to_owned(),
         };
-        let resp = self
-            .apply_cf_access(
-                self.client
-                    .get(&url)
-                    .header(header::AUTHORIZATION, self.auth_header()),
-            )
-            .send()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(decode_control_error(resp).await);
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|err| GatewayContractError::Unavailable(format!("decode marks: {err}")))
+        self.get_json(&path, "marks").await
     }
 
     /// Acquire the single-refresher OAuth lease (`POST /control/v1/oauth/lock`).
@@ -435,26 +524,21 @@ impl GatewayControlClient {
     pub async fn list_oauth_credentials(
         &self,
     ) -> Result<Vec<OAuthCredentialStatus>, GatewayContractError> {
-        let url = format!("{}/control/v1/oauth/credentials", self.base_url);
-        let resp = self
-            .apply_cf_access(
-                self.client
-                    .get(&url)
-                    .header(header::AUTHORIZATION, self.auth_header()),
-            )
-            .send()
+        self.get_json("/control/v1/oauth/credentials", "oauth statuses")
             .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(decode_control_error(resp).await);
+    }
+
+    async fn get_json<Resp: serde::de::DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        label: &str,
+    ) -> Result<Resp, GatewayContractError> {
+        let (status, bytes) = self.send_control("GET", path_and_query, None, true).await?;
+        if !(200..300).contains(&status) {
+            return Err(decode_control_error_bytes(status, &bytes));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|err| {
-            GatewayContractError::Unavailable(format!("decode oauth statuses: {err}"))
-        })
+        serde_json::from_slice(&bytes)
+            .map_err(|err| GatewayContractError::Unavailable(format!("decode {label}: {err}")))
     }
 
     async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -462,36 +546,19 @@ impl GatewayControlClient {
         path: &str,
         payload: &Req,
     ) -> Result<Resp, GatewayContractError> {
-        let url = format!("{}{path}", self.base_url);
         let body = serde_json::to_vec(payload)
             .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        let resp = self
-            .apply_cf_access(
-                self.client
-                    .post(&url)
-                    .header(header::AUTHORIZATION, self.auth_header())
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(body),
-            )
-            .send()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(decode_control_error(resp).await);
+        let (status, bytes) = self.send_control("POST", path, Some(body), true).await?;
+        if !(200..300).contains(&status) {
+            return Err(decode_control_error_bytes(status, &bytes));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| GatewayContractError::Unavailable(err.to_string()))?;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayContractError::Unavailable(format!("decode response: {err}")))
     }
 }
 
-async fn decode_control_error(resp: reqwest::Response) -> GatewayContractError {
-    let status = resp.status();
-    let bytes = resp.bytes().await.unwrap_or_default();
-    if let Ok(body) = serde_json::from_slice::<GatewayErrorBody>(&bytes) {
+fn decode_control_error_bytes(status: u16, bytes: &[u8]) -> GatewayContractError {
+    if let Ok(body) = serde_json::from_slice::<GatewayErrorBody>(bytes) {
         GatewayContractError::Refused {
             code: body.code,
             message: body.message,
@@ -500,7 +567,7 @@ async fn decode_control_error(resp: reqwest::Response) -> GatewayContractError {
     } else {
         GatewayContractError::Unavailable(format!(
             "HTTP {status}: {}",
-            String::from_utf8_lossy(&bytes)
+            String::from_utf8_lossy(bytes)
         ))
     }
 }

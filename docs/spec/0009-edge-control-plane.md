@@ -1,0 +1,277 @@
+# ADR 0009: Edge Control Plane (`ControlDO`) & Zero-Inbound-Port Outbound WSS Reverse Tunnels
+
+- Status: Accepted
+- Date: 2026-12-09
+- Scope: zero-inbound-port outbound Ed25519 WSS reverse tunnels for `kata-effects`
+  (`/internal/effects-ws`) and `kata-gateway` (`/internal/gateway-ws`); native
+  `kata-control` tunnel acceptors and `tunnel://<gateway_id>` routing; shared
+  `#![forbid(unsafe_code)]` sans-IO Rust core (`crates/control-core`) compiled to both
+  native Linux and `wasm32-wasip1` (`crates/control-wasm`); digest-verified Starlark
+  evaluation offload (`CompileBundle` / `BundleCompiled`); and Cloudflare Edge
+  `ControlDO` (`cloudflare/control/`) with WebSocket Hibernation and Durable Object
+  Alarms.
+- Companion to / refines: [ADR 0003](0003-process-topology.md),
+  [ADR 0005](0005-two-topology-protocols.md), and
+  [ADR 0008](0008-intermittent-nodes.md).
+
+## Context
+
+ADR 0003 and ADR 0005 split `kata` into narrow, single-responsibility processes:
+`kata-control` (durable authority + REST/SSE API), `kata-node` (stateless Linux OCI /
+Firecracker capsule execution), `kata-effects` (isolated jj/git & forge worker), and
+`kata-gateway` (credential-holding Model Gateway). ADR 0005 established outbound
+WebSocket dialing for `kata-node` so execution hosts require zero inbound firewall ports,
+while leaving two open operational gaps:
+
+1. **Inbound control ports on residential/private Linux hosts:** `kata-effects` and
+   residential Linux `kata-gateway` (needed for subscription OAuth modes such as
+   `claude_oauth`, `chat_gpt_oauth`, and `google_oauth` that cannot run cleanly on
+   shared cloud egress IPs) still expected `kata-control` to dial *inbound* to a Unix
+   socket or TCP port. When `kata-control` runs in a different network or at the edge
+   (`ControlDO`), exposing inbound ports on a developer workstation or home server
+   violates zero-trust posture and requires reverse proxies or NAT pinholes.
+2. **Always-on control-plane VM cost and semantic drift:** Hosting a solo-developer or
+   team control plane on Cloudflare Workers + Durable Objects (`ControlDO`) with
+   WebSocket Hibernation eliminates idle VM cost, but re-implementing kata's Ed25519
+   authentication, 4-tier RBAC, ADR 0008 intermittent-node placement, escrow accounting,
+   and DAG transitions in TypeScript would risk semantic drift from Rust `kata-control`.
+
+## Decision
+
+### 1. Hybrid Edge + Zero-Inbound-Port Topology
+
+All Linux daemons behind NAT or residential firewalls dial **outbound** over `wss://`
+(with optional Cloudflare Access Service Auth headers) to either native Linux
+`kata-control` or Cloudflare Edge `ControlDO`:
+
+```text
+                      ┌──────────────────────────────────────────┐
+   kata CLI / UI ────►│  Control Plane (kata-control OR          │
+   REST + SSE         │  Cloudflare Worker + ControlDO + WASM)   │
+                      │   ├─ /internal/node-ws     (NodeHello v3)│
+                      │   ├─ /internal/effects-ws  (Tunnel v1)   │
+                      │   └─ /internal/gateway-ws  (Tunnel v1)   │
+                      └──────▲─────────────▲──────────────▲──────┘
+                             │ outbound    │ outbound     │ outbound
+                             │ WSS         │ WSS          │ WSS
+               ┌─────────────┘             │              └──────────────┐
+               │                           │                             │
+   ┌───────────┴──────────┐    ┌───────────┴──────────┐     ┌────────────┴───────────┐
+   │ Linux kata-node      │    │ Linux kata-effects   │     │ Residential Linux      │
+   │ (zero inbound ports) │    │ (zero inbound ports) │     │ kata-gateway           │
+   │ OCI / Firecracker    │    │ jj/git + gh creds    │     │ (--no-control-listen)  │
+   │ + CompileBundle eval │    │                      │     │ /v1/* worker data plane│
+   └───────────┬──────────┘    └──────────────────────┘     └────────────▲───────────┘
+               │                                                         │
+               ├──► Cloudflare R2 (presigned SHA-256 CAS transfers)      │
+               └──► Worker model calls (/v1/*, Ed25519 signed, no creds)─┘
+```
+
+Operators may freely mix native `kata-control` with tunneled `kata-effects` /
+`kata-gateway`, or deploy `ControlDO + R2 + residential Linux kata-gateway + outbound
+Linux workers/effects` using the exact same wire contracts.
+
+### 2. Canonical Outbound WSS Reverse Tunnel Wire Contract (v1)
+
+Both `/internal/effects-ws` and `/internal/gateway-ws` share one mutual Ed25519
+challenge-response handshake implemented identically by native `kata-control`,
+`crates/control-core` (`wasm32-wasip1`), `kata-effects`, and `kata-gateway`.
+
+#### 2.1 Domain Separation & Canonical Signing Bytes
+
+- **Effects tunnel (`/internal/effects-ws`):**
+  - `EFFECTS_TUNNEL_DOMAIN = b"kata.effects.tunnel.v1\0"`
+  - `protocol_version = 1`, `role = "effects"`
+- **Gateway control tunnel (`/internal/gateway-ws`):**
+  - `GATEWAY_TUNNEL_DOMAIN = b"kata.gateway.tunnel.v1\0"`
+  - `protocol_version = 1`, `role = "gateway"`
+- **Canonical signing preimage:** `DOMAIN || label || canonical_json(payload)`, where:
+  - `label` is `b"hello\0"` for `TunnelHello` and `b"welcome\0"` for `TunnelWelcome`.
+  - `canonical_json(payload)` recursively sorts every JSON object's keys
+    lexicographically and serializes compact JSON with zero insignificant whitespace
+    (invariant under serializer map ordering).
+- **Clock skew bound:** `|now_ms - timestamp_unix_ms| <= 300_000` (5 minutes) on both
+  sides.
+- **Optional Cloudflare Access Service Auth:** outbound dialers accept
+  `--cf-access-client-id-file` / `--cf-access-client-secret-file` (owner-only `0600`
+  regular files) or `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`, attaching
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` to the HTTP Upgrade request and
+  failing closed if only one of the pair is provided.
+
+#### 2.2 Mutual Ed25519 Handshake Frames
+
+1. **Frame 1 — `TunnelHello` (Client → Control, JSON text frame):**
+   ```json
+   {
+     "kind": "tunnel_hello",
+     "payload": {
+       "gateway_id": "home-gw",
+       "nonce_hex": "<64 lowercase hex>",
+       "peer_id": "<non-empty peer identifier>",
+       "protocol_version": 1,
+       "public_key_hex": "<64 lowercase hex>",
+       "role": "effects",
+       "timestamp_unix_ms": 1733700000000
+     },
+     "signature_hex": "<128 lowercase hex>"
+   }
+   ```
+   `gateway_id` is omitted (`None`) for `role = "effects"` and MUST be a canonical
+   non-empty `[a-z0-9._-]` identifier (`<= 128` chars, no `..`) for `role = "gateway"`.
+   Control verifies `protocol_version == 1`, expected `role`, non-empty `peer_id`,
+   `gateway_id` rules, 32-byte `nonce_hex`, 32-byte `public_key_hex` present in the
+   pinned authorized key set (fail-closed if empty), clock skew `<= 300_000` ms, and
+   the Ed25519 signature. On refusal Control sends:
+   ```json
+   {"kind":"tunnel_refuse","code":"<snake_case>","reason":"..."}
+   ```
+   and closes the socket.
+
+2. **Frame 2 — `TunnelWelcome` (Control → Client, JSON text frame):**
+   ```json
+   {
+     "kind": "tunnel_welcome",
+     "payload": {
+       "control_nonce_hex": "<64 lowercase hex>",
+       "control_public_key_hex": "<64 lowercase hex>",
+       "peer_nonce_hex": "<echoed 64 hex>",
+       "protocol_version": 1,
+       "role": "effects",
+       "timestamp_unix_ms": 1733700000050
+     },
+     "signature_hex": "<128 lowercase hex>"
+   }
+   ```
+   The client verifies `protocol_version == 1`, expected `role`, exact match of
+   `control_public_key_hex` against pinned `--control-public-key`, exact match of
+   `peer_nonce_hex` against its freshly generated nonce, clock skew `<= 300_000` ms,
+   and the Ed25519 signature before accepting any control frames.
+
+#### 2.3 Multiplexed Post-Welcome Frames
+
+- **Heartbeat (both tunnels):** `{"kind":"ping","ts_ms":<u64>}` ↔
+  `{"kind":"pong","ts_ms":<u64>}`.
+- **Effects tunnel (`/internal/effects-ws`):**
+  - Control → Effects: `{"kind":"effects_rpc_request","stream_id":"<ulid>","envelope":<SignedRequestEnvelope>}`
+  - Effects → Control: `{"kind":"effects_rpc_response","stream_id":"<ulid>","envelope":<SignedResponseEnvelope>}`
+  - Closure-bearing VCS callbacks on the same `stream_id`:
+    `{"kind":"effects_rpc_callback","stream_id":"<ulid>","callback":<CallbackRequest>}` ↔
+    `{"kind":"effects_rpc_callback_reply","stream_id":"<ulid>","reply":<CallbackResponse>}`.
+  - Bounds: max frame size `16 MiB`, max `64` concurrent in-flight streams, exponential
+    reconnect backoff, clean superseding of stale connections on reconnect, and graceful
+    `SIGTERM` shutdown.
+  - `kata-effects --control-url` is mutually exclusive with `--socket` and `--listen`
+    and binds **zero** inbound TCP or Unix domain sockets.
+- **Gateway control tunnel (`/internal/gateway-ws`):**
+  - Control → Gateway:
+    `{"kind":"gateway_http_request","request_id":"<ulid>","method":"GET"|"POST"|"DELETE","path_and_query":"/control/v1/...","headers":[["k","v"],...],"body_b64":"<base64>"}`
+  - Gateway → Control:
+    `{"kind":"gateway_http_response","request_id":"<ulid>","status":200,"headers":[["k","v"],...],"body_b64":"<base64>"}`
+  - **Fail-closed control surface boundary:** `kata-gateway`'s tunnel dispatcher MUST
+    enforce BEFORE calling `tower::ServiceExt::oneshot`:
+    1. Method strictly in `{"GET", "POST", "DELETE"}`.
+    2. Both raw and percent-decoded path strictly starts with `"/control/v1/"` (non-empty
+       suffix), with zero `..` / `.` segments, zero `//`, zero backslashes, zero
+       control/NUL characters, and zero `#` fragments — refusing everything else (including
+       `/v1/*` and `/healthz`) with `403 Forbidden`.
+    3. Decoded request and response bodies bounded to `<= 4 MiB` (WS frame cap `8 MiB`),
+       concurrent in-flight requests bounded to `<= 64`, and all hop-by-hop + Cloudflare
+       Access headers stripped.
+    4. Dispatched exclusively against `gateway_control_router` (containing only
+       `/control/v1/*` routes, including `/control/v1/healthz`).
+  - `kata-gateway --no-control-listen` strips `/control/v1/*` from its TCP listener so
+    inbound TCP exposes only worker `/v1/*` data-plane proxy routes and `/healthz`,
+    while all control calls arrive exclusively over the outbound WSS tunnel.
+  - Native `kata-control` mounts `/internal/effects-ws` and `/internal/gateway-ws` on
+    its `--node-session-listen` port (authorized by `--effects-tunnel-public-key` and
+    `--gateway-tunnel-public-key`) and supports `tunnel://<gateway_id>` route URLs in
+    `GatewayRouteTable`, triggering admission-mirror and `gateway_generation`
+    reconciliation automatically when a tunneled gateway connects.
+
+### 3. Dual-Target Native + Rust→WASM `ControlDO` Architecture
+
+To eliminate semantic drift between native Linux `kata-control` and Cloudflare Edge
+`ControlDO`, all pure control-plane decision logic lives in one `#![forbid(unsafe_code)]`
+sans-IO crate compiled to both `x86_64-unknown-linux-gnu` and `wasm32-wasip1`:
+
+- **`crates/control-core`:** Reuses `kata-types` and `kata-crypto` directly with zero
+  ambient clock, RNG, env, or I/O. Exposes a single deterministic entry point
+  `dispatch(ControlCoreCommand) -> ControlCoreResponse` parameterized by explicit
+  `now_ms`, `now_boottime_ns`, and `rng_hex`, covering:
+  - Canonical `CONTROL_DO_SCHEMA_VERSION = 1` SQLite DDL (`executions`,
+    `execution_transitions`, `execution_approvals`, `execution_steering`, `nodes`,
+    `node_leases`, `gateway_slices`, `adopted_gateway_marks`, `gateway_budget_scopes`,
+    `api_audit_log`, `compile_requests`).
+  - `kata.v2.api.token` Ed25519 verification and 4-tier RBAC (`Viewer < Submitter <
+    Operator < Admin`) + repo/workflow allowlists + per-principal spend caps.
+  - `NodeHello` v3 verification (`kata.node.session.v3\0`), ADR 0008 availability &
+    suspend-window fencing, `ControlWelcome` signing, and intake settlement
+    (`LostWithoutExternalEffect`, `DeferToMarks`, `UncertainStop`).
+  - ADR 0009 `TunnelHello` / `TunnelWelcome` verification & signing for
+    `/internal/effects-ws` and `/internal/gateway-ws`.
+  - Deterministic placement (`Oci` / `MicroVm`, `BUILD_CACHE_CAPABILITY`, fail-closed
+    `always_on_worker_unavailable` on intermittent nodes), per-`gateway_id` escrow
+    accounting, approval guidance (`<= 16 KiB`), live steering, and DAG lifecycle.
+- **`crates/control-wasm` (`wasm32-wasip1`):** Thin `#![forbid(unsafe_code)]` WASI
+  Preview 1 binary reading bounded JSON commands from `stdin` (8 MiB cap) and writing
+  responses to `stdout`. Its compiled import table is verified in CI to contain ONLY
+  `wasi_snapshot_preview1` stdio/args/env/exit imports (zero `clock_time_get`, zero
+  `random_get`, zero socket/path I/O).
+- **`cloudflare/control/` (`ControlDO` + Worker):**
+  - Thin ~80-line zero-dependency WASI Preview 1 `wasm-bridge.ts` executing
+    `control_wasm.wasm` identically in Node 26 and Cloudflare `workerd`, refusing any
+    non-stdio import.
+  - `ControlDO` owns Durable Object SQLite (`ctx.storage.sql`) with `control-core`'s
+    canonical DDL, accepts WebSockets via **WebSocket Hibernation**
+    (`ctx.acceptWebSocket(ws, [tag])` for `node:<id>`, `effects:<id>`, `gateway:<id>`)
+    for zero idle wall-clock billing, and drives lease expiry sweeps via **DO Alarms**
+    (`alarm()`).
+  - Native-vs-WASM differential parity tests run identical vectors through native
+    `kata-control-wasm` and `wasm-bridge.ts`, asserting byte-for-byte identical JSON.
+
+### 4. Digest-Verified Starlark Evaluation Offload
+
+Because Cloudflare Workers disallow spawning `kata-eval-child` (and Starlark execution
+in untrusted bundles belongs inside a Linux seccomp sandbox), `ControlDO` offloads
+bundle compilation to a connected `kata-node` over `/internal/node-ws`:
+
+- `ControlToNodeFrame::CompileBundle { request_id, bundle_digest_hex, source_files, entry_file, inputs_json }`
+- `NodeToControlFrame::BundleCompiled { request_id, bundle_digest_hex, program_digest_hex, program_json, error }`
+- `kata-node` recomputes the canonical sorted BLAKE3 `bundle_digest_hex` fail-closed
+  before touching `kata-eval-child`, enforces bounded source size (`<= 4 MiB`) and clean
+  relative paths (zero `..`, absolute paths, or NUL bytes), runs sandboxed
+  `kata-eval-child`, and returns `BundleCompiled` with deterministic `program_digest_hex`.
+
+## Consequences
+
+- **Zero inbound ports for private hosts:** `kata-effects`, `kata-node`, and the control
+  plane of residential Linux `kata-gateway` all dial outbound over mutually
+  authenticated Ed25519 WSS, eliminating NAT pinholes and inbound control listeners.
+- **Single source of truth for control semantics:** Native Linux `kata-control` and
+  Cloudflare `ControlDO` share one Rust crypto/policy/protocol core and one outbound WSS
+  wire contract, verified by native-vs-WASM byte-for-byte differential tests and real
+  spawned-daemon end-to-end tests.
+- **Operational trade-off:** `kata-control` with `tunnel://<gateway_id>` endpoints waits
+  for tunneled gateways to dial in before running per-gateway admission-mirror
+  reconciliation (while preserving immediate boot-time reconciliation for direct
+  `http://`/`https://` gateways and holding post-restore node `Hello` until mirror
+  adoption completes).
+
+## Verification
+
+- Unit and transport tests for canonical sorted-key signing, mutual Ed25519 handshake
+  refusals, bounded concurrency, reconnect superseding, and strict `/control/v1/*` path
+  enforcement in `crates/effects-rpc` and `crates/gateway`.
+- Real spawned-daemon E2E proof in `bin/kata-control/tests/outbound_wss_tunnels_e2e.rs`
+  spawning real `kata-control`, `kata-effects --control-url`, and `kata-gateway
+  --control-url --no-control-listen` processes, independently asserting zero listening
+  sockets on `kata-effects` via `/proc`, real VCS workspace RPCs on disk/git, real
+  slice mint/settle + admission mirror reconciliation via second read-only SQLite
+  handles on `gateway.db` and `admission_mirror.db`, fail-closed `403` path traversal
+  refusal, reconnect recovery, and clean `SIGTERM` exit.
+- Declarative NixOS module option and env-var parity tests in
+  `bin/kata-control/tests/nixos_module_contract.rs`.
+- Seeded deterministic simulation in `crates/control-core/tests/simulation.rs`, WASI
+  import-table sans-IO guard in `crates/control-wasm/tests/wasm_contract.rs`,
+  digest-verified `CompileBundle` tests in `crates/node-session` / `crates/worker`, and
+  native-vs-WASM differential + `ControlDO` tests in `cloudflare/control/src/control.test.ts`.

@@ -16,13 +16,16 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use kata_effects_rpc::{
-    DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS, EffectsRepoTarget, EffectsRpcServer,
-    EffectsRpcServerConfig,
+    DEFAULT_EFFECTS_REPO, DEFAULT_MAX_AUTH_SKEW_MS, EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+    EFFECTS_TUNNEL_MAX_FRAME_BYTES, EFFECTS_TUNNEL_MAX_INFLIGHT, EffectsRepoTarget,
+    EffectsRpcServer, EffectsRpcServerConfig, EffectsTunnelClient, EffectsTunnelClientConfig,
+    TunnelCfAccess, load_or_create_ed25519_key,
 };
 use kata_types::commit_identity::CommitIdentity;
 use kata_vcs::{GhCliForge, JjBackend, VcsBackend};
@@ -65,16 +68,46 @@ struct Args {
     #[arg(long, env = "KATA_EFFECTS_COMMIT_EMAIL")]
     commit_email: Option<String>,
 
-    /// Unix domain socket path to bind (mutually exclusive with `--listen`).
+    /// Unix domain socket path to bind (mutually exclusive with `--listen` and `--control-url`).
     #[arg(long, env = "KATA_EFFECTS_SOCKET")]
     socket: Option<PathBuf>,
 
-    /// TCP listen address (mutually exclusive with `--socket`).
+    /// TCP listen address (mutually exclusive with `--socket` and `--control-url`).
     #[arg(long, env = "KATA_EFFECTS_LISTEN")]
     listen: Option<SocketAddr>,
 
+    /// Outbound WSS control-plane URL (`ws://...` or `wss://.../internal/effects-ws`)
+    /// for zero-inbound-port reverse-tunnel mode (ADR 0009; mutually exclusive with
+    /// `--socket` and `--listen`).
+    #[arg(long, env = "KATA_EFFECTS_CONTROL_URL")]
+    control_url: Option<String>,
+
+    /// Pinned 64-hex Ed25519 verifying key of `kata-control` / `ControlDO` for
+    /// mutual authentication in `--control-url` mode.
+    #[arg(long, env = "KATA_EFFECTS_CONTROL_PUBLIC_KEY")]
+    control_public_key: Option<String>,
+
+    /// Stable peer identifier announced in `TunnelHello` in `--control-url` mode.
+    #[arg(long, env = "KATA_EFFECTS_PEER_ID", default_value = "kata-effects")]
+    effects_peer_id: String,
+
+    /// Owner-only (`0600`) Ed25519 signing seed file identifying this `kata-effects`
+    /// daemon in `--control-url` mode (created with `0600` if absent).
+    #[arg(long, env = "KATA_EFFECTS_KEY_FILE")]
+    effects_key_file: Option<PathBuf>,
+
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Id` for outbound
+    /// `--control-url` WebSocket dials (fallback: `CF_ACCESS_CLIENT_ID`).
+    #[arg(long, env = "KATA_EFFECTS_CF_ACCESS_CLIENT_ID_FILE")]
+    cf_access_client_id_file: Option<PathBuf>,
+
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Secret` for outbound
+    /// `--control-url` WebSocket dials (fallback: `CF_ACCESS_CLIENT_SECRET`).
+    #[arg(long, env = "KATA_EFFECTS_CF_ACCESS_CLIENT_SECRET_FILE")]
+    cf_access_client_secret_file: Option<PathBuf>,
+
     /// Authorized `kata-control` Ed25519 verifying key(s) in lowercase hex
-    /// (comma-separated or repeated). Fail closed if empty.
+    /// (comma-separated or repeated). Fail closed if empty in socket/listen mode.
     #[arg(
         long = "control-pubkey",
         env = "KATA_EFFECTS_CONTROL_PUBKEYS",
@@ -138,12 +171,42 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let allowed: BTreeSet<String> = args
+    let control_url = args
+        .control_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let control_public_key = args
+        .control_public_key
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mode_count = usize::from(args.socket.is_some())
+        + usize::from(args.listen.is_some())
+        + usize::from(control_url.is_some());
+    if mode_count == 0 {
+        bail!(
+            "specify exactly one of --socket <path>, --listen <addr>, or --control-url <ws(s)://...>"
+        );
+    }
+    if mode_count > 1 {
+        bail!("--socket, --listen, and --control-url are mutually exclusive");
+    }
+
+    let mut allowed: BTreeSet<String> = args
         .control_pubkeys
         .into_iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    if let Some(pinned) = control_public_key.as_ref() {
+        allowed.insert(pinned.clone());
+    }
+    if control_url.is_some() && control_public_key.is_none() {
+        bail!(
+            "--control-url requires --control-public-key (or KATA_EFFECTS_CONTROL_PUBLIC_KEY) \
+             for mutual Ed25519 authentication"
+        );
+    }
     if allowed.is_empty() {
         bail!(
             "refusing to start kata-effects without at least one --control-pubkey \
@@ -243,8 +306,8 @@ async fn main() -> anyhow::Result<()> {
         })
     });
 
-    match (args.socket, args.listen) {
-        (Some(socket_path), None) => {
+    match (args.socket, args.listen, control_url) {
+        (Some(socket_path), None, None) => {
             if let Some(parent) = socket_path.parent() {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!(
@@ -280,7 +343,7 @@ async fn main() -> anyhow::Result<()> {
             }
             let _ = std::fs::remove_file(&socket_path);
         }
-        (None, Some(addr)) => {
+        (None, Some(addr), None) => {
             let listener = TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("bind kata-effects tcp listener at {addr}"))?;
@@ -303,17 +366,79 @@ async fn main() -> anyhow::Result<()> {
                 task.abort();
             }
         }
-        (Some(_), Some(_)) => {
+        (None, None, Some(url)) => {
+            let key_path = args
+                .effects_key_file
+                .unwrap_or_else(|| PathBuf::from("/var/lib/kata-effects/effects.ed25519.key"));
+            let effects_signing_key = load_or_create_ed25519_key(&key_path).with_context(|| {
+                format!("load/create effects tunnel key at {}", key_path.display())
+            })?;
+            let effects_pubkey_hex = hex::encode(effects_signing_key.verifying_key().to_bytes());
+            eprintln!("KATA_EFFECTS_PUBKEY={effects_pubkey_hex}");
+
+            let env_cf_id = std::env::var("CF_ACCESS_CLIENT_ID").ok();
+            let env_cf_secret = std::env::var("CF_ACCESS_CLIENT_SECRET").ok();
+            let cf_access = TunnelCfAccess::resolve_optional(
+                args.cf_access_client_id_file.as_deref(),
+                args.cf_access_client_secret_file.as_deref(),
+                env_cf_id.as_deref(),
+                env_cf_secret.as_deref(),
+            )
+            .context("resolve Cloudflare Access headers for outbound effects tunnel")?;
+
+            let notified_ready = Arc::new(AtomicBool::new(false));
+            let ready_flag = Arc::clone(&notified_ready);
+            let tunnel_client = EffectsTunnelClient::new(
+                server,
+                EffectsTunnelClientConfig {
+                    control_url: url.clone(),
+                    control_public_key_hex: control_public_key
+                        .expect("validated control_public_key above"),
+                    peer_id: args.effects_peer_id.clone(),
+                    effects_signing_key,
+                    cf_access,
+                    max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+                    max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+                    max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+                    on_connected: Some(Arc::new(move |peer_id| {
+                        eprintln!("KATA_EFFECTS_TUNNEL_CONNECTED={peer_id}");
+                        if !ready_flag.swap(true, Ordering::SeqCst)
+                            && let Err(err) = kata_types::systemd_notify::notify_ready()
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to deliver systemd READY=1 notification"
+                            );
+                        }
+                    })),
+                },
+            )
+            .context("configure kata-effects outbound WSS tunnel client")?;
+
+            tracing::info!(
+                control_url = %url,
+                peer_id = %args.effects_peer_id,
+                pubkey = %effects_pubkey_hex,
+                repos = ?mounted_names,
+                default_repo = ?default_repo,
+                explicit_identity = explicit_identity.is_some(),
+                release_id = kata_release_digest::RELEASE_ID,
+                "kata-effects starting in zero-inbound-port outbound WSS tunnel mode"
+            );
+            tunnel_client
+                .run(shutdown_rx)
+                .await
+                .context("run kata-effects outbound WSS tunnel")?;
+            let _ = kata_types::systemd_notify::notify_stopping();
             if let Some(task) = watchdog_task {
                 task.abort();
             }
-            bail!("specify either --socket or --listen, not both");
         }
-        (None, None) => {
+        _ => {
             if let Some(task) = watchdog_task {
                 task.abort();
             }
-            bail!("specify either --socket <path> or --listen <addr>");
+            bail!("--socket, --listen, and --control-url are mutually exclusive");
         }
     }
 

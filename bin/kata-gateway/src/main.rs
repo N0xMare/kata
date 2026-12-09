@@ -17,13 +17,17 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use kata_gateway::{
     AdmissionMirror, DEFAULT_ANTIGRAVITY_BASE_URL, DEFAULT_CHATGPT_BACKEND_BASE_URL,
-    DEFAULT_GOOGLE_GEMINI_BASE_URL, GatewayJournal, GatewayLoginFile, GatewayLoginFileState,
+    DEFAULT_GOOGLE_GEMINI_BASE_URL, GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+    GATEWAY_TUNNEL_MAX_FRAME_BYTES, GATEWAY_TUNNEL_MAX_INFLIGHT, GatewayControlTunnelClient,
+    GatewayControlTunnelClientConfig, GatewayJournal, GatewayLoginFile, GatewayLoginFileState,
     GatewayOAuthStore, GatewayServerConfig, GatewayServerState, ModelProtocol, OAuthIssuerConfig,
-    UpstreamProvider, ensure_owner_only_dir, gateway_router, import_login_dir, import_login_file,
-    inspect_login_dir, login_chatgpt_device_code, login_claude_manual, logout_provider,
-    read_api_key_file, store_api_key, unix_now_ms,
+    UpstreamProvider, ensure_owner_only_dir, gateway_control_router, gateway_data_router,
+    gateway_router, import_login_dir, import_login_file, inspect_login_dir,
+    load_or_create_gateway_key, login_chatgpt_device_code, login_claude_manual, logout_provider,
+    read_api_key_file, resolve_tunnel_cf_access, store_api_key, unix_now_ms,
 };
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -130,6 +134,47 @@ struct Cli {
         default_value = DEFAULT_ANTIGRAVITY_BASE_URL
     )]
     antigravity_base_url: String,
+
+    /// Outbound WSS control-plane URL (`ws://...` or `wss://.../internal/gateway-ws`)
+    /// so `/control/v1/*` requests arrive over a mutually authenticated reverse tunnel
+    /// without exposing an inbound control port (ADR 0009).
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_URL")]
+    control_url: Option<String>,
+
+    /// Pinned 64-hex Ed25519 verifying key of `kata-control` / `ControlDO` for
+    /// mutual authentication in `--control-url` mode.
+    #[arg(long, env = "KATA_GATEWAY_CONTROL_PUBLIC_KEY")]
+    control_public_key: Option<String>,
+
+    /// Canonical gateway identifier announced in `TunnelHello` and targeted by
+    /// `tunnel://<gateway_id>` routes on `kata-control` / `ControlDO`.
+    #[arg(long, env = "KATA_GATEWAY_ID")]
+    gateway_id: Option<String>,
+
+    /// Optional owner-only (`0600`) Ed25519 signing seed file identifying this
+    /// gateway on `--control-url` (defaults to `<identity_dir>/gateway.ed25519.key`).
+    #[arg(long, env = "KATA_GATEWAY_KEY_FILE")]
+    gateway_key_file: Option<PathBuf>,
+
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Id` for outbound
+    /// `--control-url` WebSocket dials (fallback: `CF_ACCESS_CLIENT_ID`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID_FILE")]
+    cf_access_client_id_file: Option<PathBuf>,
+
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Secret` for outbound
+    /// `--control-url` WebSocket dials (fallback: `CF_ACCESS_CLIENT_SECRET`).
+    #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
+    cf_access_client_secret_file: Option<PathBuf>,
+
+    /// Strip `/control/v1/*` from `--listen` so the TCP listener serves ONLY worker
+    /// `/v1/*` data-plane proxy routes and `/healthz`, forcing all control-plane
+    /// traffic exclusively over `--control-url` (requires `--control-url`).
+    #[arg(
+        long,
+        env = "KATA_GATEWAY_NO_CONTROL_LISTEN",
+        action = clap::ArgAction::SetTrue
+    )]
+    no_control_listen: bool,
 
     /// Optional credential management subcommand (omit to run the Model Gateway server).
     #[command(subcommand)]
@@ -555,6 +600,79 @@ async fn main() -> anyhow::Result<()> {
         .with_google_base_url(cli.google_base_url),
     );
 
+    let control_url = cli
+        .control_url
+        .clone()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let control_public_key = cli
+        .control_public_key
+        .clone()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let gateway_id = cli
+        .gateway_id
+        .clone()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if cli.no_control_listen && control_url.is_none() {
+        anyhow::bail!(
+            "--no-control-listen requires --control-url (KATA_GATEWAY_CONTROL_URL) so \
+             control-plane calls remain reachable over the outbound WSS tunnel"
+        );
+    }
+
+    let tunnel_client = if let Some(url) = control_url.as_ref() {
+        let pinned_key = control_public_key.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "--control-url requires --control-public-key (KATA_GATEWAY_CONTROL_PUBLIC_KEY)"
+            )
+        })?;
+        let gw_id = gateway_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("--control-url requires --gateway-id (KATA_GATEWAY_ID)")
+        })?;
+        let key_path = cli
+            .gateway_key_file
+            .clone()
+            .unwrap_or_else(|| identity_dir.join("gateway.ed25519.key"));
+        let gateway_signing_key = load_or_create_gateway_key(&key_path)
+            .with_context(|| format!("load/create gateway tunnel key at {}", key_path.display()))?;
+        let gateway_pubkey_hex = hex::encode(gateway_signing_key.verifying_key().to_bytes());
+        eprintln!("KATA_GATEWAY_PUBKEY={gateway_pubkey_hex}");
+
+        let env_cf_id = std::env::var("CF_ACCESS_CLIENT_ID").ok();
+        let env_cf_secret = std::env::var("CF_ACCESS_CLIENT_SECRET").ok();
+        let cf_access = resolve_tunnel_cf_access(
+            cli.cf_access_client_id_file.as_deref(),
+            cli.cf_access_client_secret_file.as_deref(),
+            env_cf_id.as_deref(),
+            env_cf_secret.as_deref(),
+        )
+        .context("resolve Cloudflare Access headers for outbound gateway tunnel")?;
+
+        let client = GatewayControlTunnelClient::new(
+            gateway_control_router(Arc::clone(&state)),
+            GatewayControlTunnelClientConfig {
+                control_url: url.clone(),
+                control_public_key_hex: pinned_key.to_owned(),
+                gateway_id: gw_id.to_owned(),
+                peer_id: gw_id.to_owned(),
+                gateway_signing_key,
+                cf_access,
+                max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
+                on_connected: Some(Arc::new(|connected_gw_id| {
+                    eprintln!("KATA_GATEWAY_TUNNEL_CONNECTED={connected_gw_id}");
+                })),
+            },
+        )
+        .context("configure kata-gateway outbound WSS control tunnel")?;
+        Some((url.clone(), gw_id.to_owned(), client))
+    } else {
+        None
+    };
+
     let listener = TcpListener::bind(&cli.listen)
         .await
         .with_context(|| format!("bind kata-gateway on {}", cli.listen))?;
@@ -563,6 +681,27 @@ async fn main() -> anyhow::Result<()> {
     // immediate shutdown signal after `KATA_GATEWAY_LISTENING=` / `READY=1`
     // is buffered by Tokio and exits gracefully (exit 0).
     let shutdown_signals = ShutdownSignals::install()?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signals.wait().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let tunnel_task = tunnel_client.map(|(url, gw_id, client)| {
+        let rx = shutdown_rx.clone();
+        tracing::info!(
+            control_url = %url,
+            gateway_id = %gw_id,
+            no_control_listen = cli.no_control_listen,
+            "starting kata-gateway outbound WSS control tunnel"
+        );
+        tokio::spawn(async move {
+            if let Err(err) = client.run(rx).await {
+                tracing::warn!(error = %err, "kata-gateway outbound control tunnel exited with error");
+            }
+        })
+    });
+
     eprintln!("KATA_GATEWAY_LISTENING={bound_addr}");
     if let Err(err) = kata_types::systemd_notify::notify_ready() {
         tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
@@ -587,16 +726,30 @@ async fn main() -> anyhow::Result<()> {
         listen = %bound_addr,
         login_dir = %login_dir.display(),
         gateway_generation = journal.gateway_generation(),
+        no_control_listen = cli.no_control_listen,
         release_id = kata_release_digest::RELEASE_ID,
         "kata-gateway listening"
     );
-    axum::serve(listener, gateway_router(state))
+    let http_router = if cli.no_control_listen {
+        gateway_data_router(state)
+    } else {
+        gateway_router(state)
+    };
+    let mut http_shutdown = shutdown_rx;
+    axum::serve(listener, http_router)
         .with_graceful_shutdown(async move {
-            shutdown_signals.wait().await;
+            while !*http_shutdown.borrow() {
+                if http_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
             let _ = kata_types::systemd_notify::notify_stopping();
         })
         .await
         .context("serve kata-gateway")?;
+    if let Some(task) = tunnel_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    }
     if let Some(task) = watchdog_task {
         task.abort();
     }

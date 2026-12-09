@@ -3858,6 +3858,8 @@ version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
+ "kata-crypto",
  "kata-effects-contract",
  "kata-effects-rpc",
  "kata-release-digest",
@@ -3883,18 +3885,29 @@ dependencies = [
 name = "kata-effects-rpc"
 version = "0.0.2"
 dependencies = [
+ "axum 0.8.9",
  "base64 0.22.1",
+ "futures",
  "hex",
+ "hyper",
+ "hyper-util",
  "kata-crypto",
  "kata-effects-contract",
  "kata-types",
  "kata-vcs",
+ "parking_lot",
+ "rand 0.8.5",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tower 0.5.3",
  "tracing",
  "ulid",
 ]
@@ -3968,7 +3981,9 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite",
+ "tower 0.5.3",
  "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -3980,6 +3995,7 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "hex",
  "kata-gateway",
  "kata-release-digest",
  "kata-types",

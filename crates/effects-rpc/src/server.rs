@@ -59,6 +59,27 @@ pub struct EffectsRepoTarget {
     pub forge: Option<Arc<dyn Forge>>,
 }
 
+/// Async bridge delivering closure-bearing RPC callbacks over either a raw
+/// socket stream or a multiplexed outbound WSS tunnel stream.
+pub(crate) trait CallbackBridge {
+    async fn exchange(&mut self, req: CallbackRequest) -> Result<CallbackResponse, KataError>;
+}
+
+struct StreamCallbackBridge<'a, S> {
+    stream: &'a mut S,
+}
+
+impl<S> CallbackBridge for StreamCallbackBridge<'_, S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    async fn exchange(&mut self, req: CallbackRequest) -> Result<CallbackResponse, KataError> {
+        write_frame_async(&mut *self.stream, &ServerFrame::Callback(req)).await?;
+        let ClientFrame::CallbackReply(reply) = read_frame_async(&mut *self.stream).await?;
+        Ok(reply)
+    }
+}
+
 /// RPC server wrapping one or more named [`EffectsRepoTarget`] repositories.
 pub struct EffectsRpcServer {
     repos: BTreeMap<String, EffectsRepoTarget>,
@@ -248,11 +269,17 @@ impl EffectsRpcServer {
         Ok(())
     }
 
-    async fn handle_stream<S>(&self, mut stream: S) -> Result<(), KataError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        let envelope: SignedRequestEnvelope = read_frame_async(&mut stream).await?;
+    /// Verify and execute one signed RPC envelope, invoking `callbacks` for
+    /// any closure-bearing trait callback (`PutMember`, `LoadMember`, etc.) and
+    /// returning the final [`ServerFrame`] (`FinalOk` or `FinalErr`).
+    ///
+    /// Shared by both Unix/TCP socket listeners (`handle_stream`) and the
+    /// outbound WSS reverse tunnel client (`ws_tunnel::EffectsTunnelClient`).
+    pub(crate) async fn execute_signed_envelope<B: CallbackBridge>(
+        &self,
+        envelope: SignedRequestEnvelope,
+        callbacks: &mut B,
+    ) -> Result<(ServerFrame, Option<&'static str>, Option<String>), KataError> {
         let now_ms = unix_now_ms();
         let (repo_name, request) =
             match envelope.verify_and_decode(now_ms, self.config.max_auth_skew_ms) {
@@ -265,44 +292,40 @@ impl EffectsRpcServer {
                         let err = KataError::Authentication(format!(
                             "control pubkey {pubkey_hex} is not authorized for kata-effects"
                         ));
-                        write_frame_async(
-                            &mut stream,
-                            &ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
-                        )
-                        .await?;
-                        return Ok(());
+                        return Ok((
+                            ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
+                            None,
+                            None,
+                        ));
                     }
                     (repo_name, req)
                 }
                 Err(err) => {
-                    write_frame_async(
-                        &mut stream,
-                        &ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
-                    )
-                    .await?;
-                    return Ok(());
+                    return Ok((
+                        ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
+                        None,
+                        None,
+                    ));
                 }
             };
 
         if matches!(request, EffectsRpcRequest::ListRepos) {
             let repos = self.repos.keys().cloned().collect();
-            write_frame_async(
-                &mut stream,
-                &ServerFrame::FinalOk(Box::new(EffectsRpcResponse::Repos { repos })),
-            )
-            .await?;
-            return Ok(());
+            return Ok((
+                ServerFrame::FinalOk(Box::new(EffectsRpcResponse::Repos { repos })),
+                Some("list_repos"),
+                repo_name,
+            ));
         }
 
         let target = match self.resolve_target_repo(repo_name.as_deref()) {
             Ok(target) => target,
             Err(err) => {
-                write_frame_async(
-                    &mut stream,
-                    &ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
-                )
-                .await?;
-                return Ok(());
+                return Ok((
+                    ServerFrame::FinalErr(WireRpcError::Kata(WireKataError::from(&err))),
+                    Some(request.method_name()),
+                    repo_name,
+                ));
             }
         };
 
@@ -312,7 +335,6 @@ impl EffectsRpcServer {
         let forge = target.forge.clone();
 
         let method = request.method_name();
-        let started = std::time::Instant::now();
         let mut exec_handle = tokio::task::spawn_blocking(move || {
             dispatch_blocking(provider.as_ref(), forge.as_deref(), request, &cb_req_tx)
         });
@@ -327,8 +349,7 @@ impl EffectsRpcServer {
                         // Channel closed — wait for exec_handle to finish.
                         break exec_handle.await.map_err(|err| KataError::Internal(format!("effects rpc worker join: {err}")))?;
                     };
-                    write_frame_async(&mut stream, &ServerFrame::Callback(cb_req)).await?;
-                    let ClientFrame::CallbackReply(cb_reply) = read_frame_async(&mut stream).await?;
+                    let cb_reply = callbacks.exchange(cb_req).await?;
                     let _ = reply_tx.send(cb_reply);
                 }
             }
@@ -338,6 +359,21 @@ impl EffectsRpcServer {
             Ok(resp) => ServerFrame::FinalOk(Box::new(resp)),
             Err(err) => ServerFrame::FinalErr(err),
         };
+        Ok((final_frame, Some(method), repo_name))
+    }
+
+    async fn handle_stream<S>(&self, mut stream: S) -> Result<(), KataError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let envelope: SignedRequestEnvelope = read_frame_async(&mut stream).await?;
+        let started = std::time::Instant::now();
+        let mut bridge = StreamCallbackBridge {
+            stream: &mut stream,
+        };
+        let (final_frame, method, repo_name) =
+            self.execute_signed_envelope(envelope, &mut bridge).await?;
+
         // The effect has run; a client that timed out (or vanished) never
         // learns its outcome, and must reconcile it (ADR 0002).
         if let Err(err) = write_frame_async(&mut stream, &final_frame).await {
@@ -348,7 +384,7 @@ impl EffectsRpcServer {
             };
             if matches!(err, KataError::Io(_)) {
                 tracing::warn!(
-                    method,
+                    method = method.unwrap_or("auth"),
                     repo = ?repo_name,
                     outcome,
                     elapsed_ms = started.elapsed().as_millis(),
@@ -357,7 +393,7 @@ impl EffectsRpcServer {
                 );
             } else {
                 tracing::warn!(
-                    method,
+                    method = method.unwrap_or("auth"),
                     repo = ?repo_name,
                     outcome,
                     elapsed_ms = started.elapsed().as_millis(),

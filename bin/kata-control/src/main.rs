@@ -42,9 +42,13 @@ use kata_core::store::{SqliteNativeMemoryStore, SqliteWorkflowStore};
 use kata_core::{SubsystemHealth, SubsystemId, SystemHealth};
 use kata_crypto::{SigningKey, VerifyingKey};
 use kata_effects_contract::{ExecutionWorkspaceProvider, Forge};
-use kata_effects_rpc::{EffectsEndpoint, RemoteEffectsClient};
+use kata_effects_rpc::{
+    EffectsEndpoint, EffectsTunnelAcceptor, EffectsTunnelAcceptorConfig, RemoteEffectsClient,
+};
 use kata_eval_child::EvalChildProgram;
-use kata_gateway::GatewayControlClient;
+use kata_gateway::{
+    GatewayControlClient, GatewayControlTunnelRegistry, GatewayControlTunnelRegistryConfig,
+};
 use kata_gateway_contract::{
     LoginMode, ModelProtocol, NodeRevocationSyncRequest, SliceGrantRequest,
 };
@@ -192,6 +196,26 @@ struct ServeArgs {
     /// Optional TCP address of an isolated `kata-effects` worker.
     #[arg(long, env = "KATA_EFFECTS_ADDR")]
     effects_addr: Option<SocketAddr>,
+
+    /// Authorized Ed25519 verifying key(s) (64 hex chars, comma-separated or repeated)
+    /// of outbound-dialing `kata-effects` peer(s) on `/internal/effects-ws` (ADR 0009;
+    /// mutually exclusive with `--effects-socket` and `--effects-addr`).
+    #[arg(
+        long = "effects-tunnel-public-key",
+        env = "KATA_EFFECTS_TUNNEL_PUBLIC_KEYS",
+        value_delimiter = ','
+    )]
+    effects_tunnel_public_keys: Vec<String>,
+
+    /// Authorized Ed25519 verifying key(s) (64 hex chars, comma-separated or repeated)
+    /// of outbound-dialing `kata-gateway` peer(s) on `/internal/gateway-ws` (ADR 0009;
+    /// required for `tunnel://<gateway_id>` gateway routes).
+    #[arg(
+        long = "gateway-tunnel-public-key",
+        env = "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS",
+        value_delimiter = ','
+    )]
+    gateway_tunnel_public_keys: Vec<String>,
 
     /// Optional named repository on a multi-repo `kata-effects` daemon.
     #[arg(long, env = "KATA_EFFECTS_REPO_NAME")]
@@ -736,6 +760,8 @@ async fn run(cli: Cli) -> Result<()> {
                 control_key_file,
                 effects_socket,
                 effects_addr,
+                effects_tunnel_public_keys,
+                gateway_tunnel_public_keys,
                 effects_repo,
                 effects_io_timeout_secs,
                 gateway,
@@ -764,16 +790,17 @@ async fn run(cli: Cli) -> Result<()> {
                 github_api_base,
                 webhook_sweep_interval_secs,
             } = *args;
-            let gateway_routes = GatewayRouteTable::from_args(&gateway)?;
             serve(ServeOpts {
                 config_path: config,
                 identity_dir,
                 control_key_file,
                 effects_socket,
                 effects_addr,
+                effects_tunnel_public_keys,
+                gateway_tunnel_public_keys,
                 effects_repo,
                 effects_io_timeout_secs,
-                gateway_routes,
+                gateway_args: gateway,
                 gateway_slice_max_tokens,
                 gateway_slice_chunk_tokens,
                 gateway_slice_chunk_cost_micros,
@@ -1511,11 +1538,30 @@ struct GatewayEndpoint {
     gateway_id: String,
     url: String,
     client: Arc<GatewayControlClient>,
+    is_tunnel: bool,
+    tunnel_gateway_id: Option<String>,
+}
+
+impl GatewayRouteArgs {
+    fn has_any_route(&self) -> bool {
+        [
+            self.gateway_url.as_deref(),
+            self.gateway_url_api_key.as_deref(),
+            self.gateway_url_oauth.as_deref(),
+            self.gateway_url_claude_oauth.as_deref(),
+            self.gateway_url_chatgpt_oauth.as_deref(),
+            self.gateway_url_google_oauth.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|u| !u.trim().is_empty())
+    }
 }
 
 /// Per-`LoginMode` Model Gateway routing table supporting hybrid deployments
 /// (e.g. Cloudflare `GatewayDO` for `api_key` alongside a residential Linux
-/// `kata-gateway` for `claude_oauth`/`chat_gpt_oauth`/`google_oauth`).
+/// `kata-gateway` for `claude_oauth`/`chat_gpt_oauth`/`google_oauth` over
+/// direct HTTP or an outbound WSS `tunnel://<gateway_id>`).
 #[derive(Clone, Default)]
 struct GatewayRouteTable {
     default: Option<GatewayEndpoint>,
@@ -1526,11 +1572,14 @@ struct GatewayRouteTable {
 /// endpoint deduplication are invariant under case, trailing slashes, and
 /// default ports (`:80` for `http`, `:443` for `https`).
 ///
+/// Accepts `http://`, `https://`, and `tunnel://<gateway_id>` (ADR 0009).
+///
 /// Refused set (fail-closed):
-/// * Non-`http`/`https` schemes (`ws://`, `ftp://`, `file://`, missing scheme).
+/// * Any scheme other than `http`, `https`, or `tunnel` (`ws://`, `ftp://`, `file://`, missing scheme).
 /// * Embedded userinfo (`https://user:pass@host`), query strings (`?k=v`), or
 ///   fragments (`#frag`) — never persisted into `gateway_id` or forwarded.
-/// * Missing host, internal whitespace, or trailing empty port (`https://host:`).
+/// * Missing host, internal whitespace, trailing empty port (`https://host:`),
+///   or `tunnel://` URLs with a port, non-empty path, or non-canonical gateway ID.
 fn canonicalize_gateway_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1550,11 +1599,10 @@ fn canonicalize_gateway_url(raw: &str) -> Result<String> {
         .with_context(|| format!("invalid gateway URL {trimmed:?}"))?;
     let scheme = uri
         .scheme_str()
-        .ok_or_else(|| anyhow::anyhow!("gateway URL {trimmed:?} must use http:// or https://"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("gateway URL {trimmed:?} must use http://, https://, or tunnel://")
+        })?
         .to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        bail!("gateway URL {trimmed:?} must use http:// or https:// scheme, got {scheme:?}");
-    }
     if uri.query().is_some() {
         bail!("gateway URL {trimmed:?} must not contain a query string");
     }
@@ -1566,6 +1614,23 @@ fn canonicalize_gateway_url(raw: &str) -> Result<String> {
     }
     if authority.as_str().ends_with(':') {
         bail!("gateway URL {trimmed:?} has an empty port");
+    }
+    if scheme == "tunnel" {
+        if authority.port_u16().is_some() {
+            bail!("tunnel gateway URL {trimmed:?} must not specify a port");
+        }
+        let path = uri.path();
+        if !path.is_empty() && path != "/" {
+            bail!("tunnel gateway URL {trimmed:?} must not include a path");
+        }
+        let canonical_id = kata_gateway::validate_canonical_gateway_id(authority.host())
+            .map_err(|msg| anyhow::anyhow!("invalid tunnel gateway URL {trimmed:?}: {msg}"))?;
+        return Ok(format!("tunnel://{canonical_id}"));
+    }
+    if scheme != "http" && scheme != "https" {
+        bail!(
+            "gateway URL {trimmed:?} must use http://, https://, or tunnel:// scheme, got {scheme:?}"
+        );
     }
     let host = authority.host().to_ascii_lowercase();
     if host.is_empty() {
@@ -1596,6 +1661,13 @@ struct RegisteredGatewayEndpoint {
 
 impl GatewayRouteTable {
     fn from_args(args: &GatewayRouteArgs) -> Result<Self> {
+        Self::from_args_with_tunnels(args, None)
+    }
+
+    fn from_args_with_tunnels(
+        args: &GatewayRouteArgs,
+        tunnel_registry: Option<&Arc<GatewayControlTunnelRegistry>>,
+    ) -> Result<Self> {
         let gateway_cf_access = kata_gateway::CfAccessAuth::resolve_optional(
             args.gateway_cf_access_client_id.as_deref(),
             args.gateway_cf_access_client_secret_file.as_deref(),
@@ -1643,15 +1715,38 @@ impl GatewayRouteTable {
                 }
                 return Ok(existing.endpoint.clone());
             }
-            let client = Arc::new(
-                GatewayControlClient::new(&canonical, token.to_owned())
-                    .map_err(|err| anyhow::anyhow!("init gateway client for {canonical}: {err}"))?
-                    .with_optional_cf_access(cf_access.clone()),
-            );
+            let (client, is_tunnel, tunnel_gateway_id) = if let Some(gw_id) =
+                canonical.strip_prefix("tunnel://")
+            {
+                let registry = tunnel_registry.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "gateway route {route_label} uses {canonical}, which requires \
+                             --gateway-tunnel-public-key and --node-session-listen"
+                    )
+                })?;
+                let client = Arc::new(
+                    GatewayControlClient::via_tunnel(gw_id, token.to_owned(), Arc::clone(registry))
+                        .map_err(|err| {
+                            anyhow::anyhow!("init tunneled gateway client for {canonical}: {err}")
+                        })?,
+                );
+                (client, true, Some(gw_id.to_owned()))
+            } else {
+                let client = Arc::new(
+                    GatewayControlClient::new(&canonical, token.to_owned())
+                        .map_err(|err| {
+                            anyhow::anyhow!("init gateway client for {canonical}: {err}")
+                        })?
+                        .with_optional_cf_access(cf_access.clone()),
+                );
+                (client, false, None)
+            };
             let ep = GatewayEndpoint {
                 gateway_id: canonical.clone(),
                 url: canonical.clone(),
                 client,
+                is_tunnel,
+                tunnel_gateway_id,
             };
             endpoints_by_key.insert(
                 canonical,
@@ -1762,6 +1857,24 @@ impl GatewayRouteTable {
             }
         }
         out
+    }
+
+    fn direct_unique_endpoints(&self) -> Vec<&GatewayEndpoint> {
+        self.unique_endpoints()
+            .into_iter()
+            .filter(|ep| !ep.is_tunnel)
+            .collect()
+    }
+
+    fn by_tunnel_gateway_id(&self, gateway_id: &str) -> Option<&GatewayEndpoint> {
+        let target = gateway_id.trim().to_ascii_lowercase();
+        self.unique_endpoints().into_iter().find(|ep| {
+            ep.is_tunnel
+                && ep
+                    .tunnel_gateway_id
+                    .as_deref()
+                    .is_some_and(|id| id == target)
+        })
     }
 }
 
@@ -2907,9 +3020,11 @@ struct ServeOpts {
     control_key_file: Option<PathBuf>,
     effects_socket: Option<PathBuf>,
     effects_addr: Option<SocketAddr>,
+    effects_tunnel_public_keys: Vec<String>,
+    gateway_tunnel_public_keys: Vec<String>,
     effects_repo: Option<String>,
     effects_io_timeout_secs: u64,
-    gateway_routes: GatewayRouteTable,
+    gateway_args: GatewayRouteArgs,
     gateway_slice_max_tokens: u64,
     gateway_slice_chunk_tokens: u64,
     gateway_slice_chunk_cost_micros: u64,
@@ -3592,7 +3707,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         NodeRegistry::open(identity_dir.join("admission.db"))
             .map_err(|err| anyhow::anyhow!("open admission.db: {err}"))?,
     );
-    let has_gateway_url = !opts.gateway_routes.is_empty();
+    let has_gateway_url = opts.gateway_args.has_any_route();
     if !has_gateway_url
         && admission_registry
             .is_restore_adoption_pending()
@@ -3664,7 +3779,33 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     let control_pubkey_hex = hex::encode(control_signing_key.verifying_key().to_bytes());
     eprintln!("KATA_CONTROL_PUBKEY={control_pubkey_hex}");
 
-    // 1. Optional isolated `kata-effects` worker (fail closed if unreachable/unauthorized).
+    let effects_tunnel_pubkeys = parse_tunnel_pubkeys(
+        &opts.effects_tunnel_public_keys,
+        "--effects-tunnel-public-key",
+    )?;
+    let gateway_tunnel_pubkeys = parse_tunnel_pubkeys(
+        &opts.gateway_tunnel_public_keys,
+        "--gateway-tunnel-public-key",
+    )?;
+    if (!effects_tunnel_pubkeys.is_empty() || !gateway_tunnel_pubkeys.is_empty())
+        && opts.node_session_listen.is_none()
+    {
+        bail!(
+            "--effects-tunnel-public-key and --gateway-tunnel-public-key require \
+             --node-session-listen (KATA_NODE_SESSION_LISTEN) to mount /internal/*-ws"
+        );
+    }
+
+    // 1. Optional isolated `kata-effects` worker: direct Unix/TCP OR outbound WSS reverse tunnel.
+    let effects_mode_count = usize::from(opts.effects_socket.is_some())
+        + usize::from(opts.effects_addr.is_some())
+        + usize::from(!effects_tunnel_pubkeys.is_empty());
+    if effects_mode_count > 1 {
+        bail!(
+            "--effects-socket, --effects-addr, and --effects-tunnel-public-key are mutually exclusive"
+        );
+    }
+    let mut effects_tunnel_acceptor: Option<Arc<EffectsTunnelAcceptor>> = None;
     let remote_effects: Option<Arc<RemoteEffectsClient>> =
         match (opts.effects_socket, opts.effects_addr) {
             (Some(sock), None) => {
@@ -3718,16 +3859,70 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 );
                 Some(client)
             }
+            (None, None) if !effects_tunnel_pubkeys.is_empty() => {
+                let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
+                    control_signing_key: control_signing_key.clone(),
+                    allowed_peer_pubkeys_hex: effects_tunnel_pubkeys,
+                    max_auth_skew_ms: kata_effects_rpc::EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+                    max_frame_bytes: kata_effects_rpc::EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+                    max_inflight: kata_effects_rpc::EFFECTS_TUNNEL_MAX_INFLIGHT,
+                    on_connected: Some(Arc::new(|peer_id, _pubkey| {
+                        eprintln!("KATA_EFFECTS_TUNNEL_CONNECTED={peer_id}");
+                    })),
+                });
+                let mut client = RemoteEffectsClient::new(
+                    EffectsEndpoint::Tunnel(acceptor.handle()),
+                    control_signing_key.clone(),
+                )
+                .with_io_timeout(effects_io_timeout);
+                if let Some(repo) = opts.effects_repo.as_deref() {
+                    client = client.with_repo(repo);
+                }
+                tracing::info!(
+                    repo = ?opts.effects_repo,
+                    io_timeout_secs = opts.effects_io_timeout_secs,
+                    "armed outbound WSS effects tunnel acceptor on /internal/effects-ws"
+                );
+                effects_tunnel_acceptor = Some(acceptor);
+                Some(Arc::new(client))
+            }
+            (None, None) => None,
             (Some(_), Some(_)) => {
                 bail!("specify either --effects-socket or --effects-addr, not both")
             }
-            (None, None) => None,
         };
 
-    // 2. Optional Model Gateway liveness checks across all unique configured endpoints
-    //    (works for Linux `kata-gateway`, `cloudflare/gateway/`, or hybrid pairs).
-    let gateway_routes = Arc::new(opts.gateway_routes);
-    for ep in gateway_routes.unique_endpoints() {
+    // 2. Optional outbound WSS Model Gateway control-tunnel registry + route table.
+    let (gateway_tunnel_registry, gateway_tunnel_connected_rx) =
+        if gateway_tunnel_pubkeys.is_empty() {
+            (None, None)
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
+                control_signing_key: control_signing_key.clone(),
+                allowed_gateway_pubkeys_hex: gateway_tunnel_pubkeys,
+                max_auth_skew_ms: kata_gateway::GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: kata_gateway::GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: kata_gateway::GATEWAY_TUNNEL_MAX_INFLIGHT,
+                on_connected: Some(Arc::new(move |gateway_id, _peer_id, _pubkey| {
+                    eprintln!("KATA_GATEWAY_TUNNEL_CONNECTED={gateway_id}");
+                    let _ = tx.send(gateway_id);
+                })),
+            });
+            tracing::info!(
+                "armed outbound WSS gateway control tunnel acceptor on /internal/gateway-ws"
+            );
+            (Some(registry), Some(rx))
+        };
+
+    let gateway_routes = Arc::new(GatewayRouteTable::from_args_with_tunnels(
+        &opts.gateway_args,
+        gateway_tunnel_registry.as_ref(),
+    )?);
+    // Verify direct HTTP/HTTPS Model Gateway endpoints immediately at boot;
+    // `tunnel://<gateway_id>` endpoints dial in after `--node-session-listen` binds
+    // and reconcile their admission mirror & generation on connect.
+    for ep in gateway_routes.direct_unique_endpoints() {
         ep.client
             .healthz()
             .await
@@ -3739,7 +3934,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         );
     }
 
-    // 2b. Reconcile `<identity_dir>/admission.db` with every configured gateway's
+    // 2b. Reconcile `<identity_dir>/admission.db` with every configured direct gateway's
     //     revocation mirror BEFORE accepting any node `Hello` or opening the API
     //     (ADR 0003 §2, `Restore.tla` M0 F4/F6).
     let boot_gateway_generations =
@@ -3783,6 +3978,40 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             );
         }
     }
+    let gateway_tunnel_reconcile_task = gateway_tunnel_connected_rx.map(|mut rx| {
+        let reconcile_registry = Arc::clone(&admission_registry);
+        let reconcile_routes = Arc::clone(&gateway_routes);
+        let reconcile_operational = Arc::clone(&operational);
+        tokio::spawn(async move {
+            while let Some(gw_id) = rx.recv().await {
+                let Some(ep) = reconcile_routes.by_tunnel_gateway_id(&gw_id) else {
+                    tracing::debug!(
+                        gateway_id = %gw_id,
+                        "connected gateway tunnel has no configured tunnel:// route; skipping auto-reconcile"
+                    );
+                    continue;
+                };
+                match reconcile_single_gateway_mirror(&reconcile_registry, ep, &reconcile_operational).await {
+                    Ok(gw_gen) => {
+                        eprintln!("KATA_GATEWAY_TUNNEL_RECONCILED={gw_id}");
+                        tracing::info!(
+                            gateway_id = %ep.gateway_id,
+                            gateway_generation = gw_gen,
+                            "reconciled admission mirror and gateway generation over outbound WSS tunnel"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            gateway_id = %ep.gateway_id,
+                            error = %err,
+                            "failed to reconcile admission mirror over outbound gateway WSS tunnel"
+                        );
+                    }
+                }
+            }
+        })
+    });
+
     // ADR 0003 §4: advance durable `control_incarnation` on every boot inside
     // the current `control_generation` so live nodes can `Resume` across a
     // normal restart while pre-restore nodes are refused `LeaseLapsed`.
@@ -4040,8 +4269,14 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     chunk_cost_micros: effective_chunk_cost_micros,
                 }) as Arc<dyn kata_node_session::GatewaySliceRefiller>
             });
+        let effects_ws_router = effects_tunnel_acceptor
+            .as_ref()
+            .map(|acc| Arc::clone(acc).router());
+        let gateway_ws_router = gateway_tunnel_registry
+            .as_ref()
+            .map(|reg| Arc::clone(reg).router());
+        let accept_admission_registry = Arc::clone(&admission_registry);
         Some(tokio::spawn(async move {
-            accept_dispatcher.wait_for_startup_recovery_dispatch().await;
             loop {
                 let stream = match node_server.accept_tcp().await {
                     Ok(stream) => stream,
@@ -4057,9 +4292,50 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 let conn_dispatcher = Arc::clone(&accept_dispatcher);
                 let conn_heartbeat = Arc::clone(&accept_heartbeat);
                 let conn_source_main_id = source_main_id.clone();
+                let conn_effects_router = effects_ws_router.clone();
+                let conn_gateway_router = gateway_ws_router.clone();
+                let conn_admission_registry = Arc::clone(&accept_admission_registry);
                 // Spawn per-connection handshake & reconciliation so one slow
                 // node handshake never stalls cluster-wide accepts or renewals.
                 tokio::spawn(async move {
+                    match peek_http_request_path(&stream, Duration::from_secs(5))
+                        .await
+                        .as_deref()
+                    {
+                        Some(kata_effects_rpc::EFFECTS_TUNNEL_PATH) => {
+                            if let Some(router) = conn_effects_router {
+                                kata_effects_rpc::ws_tunnel::serve_http1_ws_connection(
+                                    stream, router,
+                                )
+                                .await;
+                            } else {
+                                write_http_not_found(stream).await;
+                            }
+                            return;
+                        }
+                        Some(kata_gateway::GATEWAY_TUNNEL_PATH) => {
+                            if let Some(router) = conn_gateway_router {
+                                kata_gateway::control_tunnel::serve_http1_ws_connection(
+                                    stream, router,
+                                )
+                                .await;
+                            } else {
+                                write_http_not_found(stream).await;
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                    conn_dispatcher.wait_for_startup_recovery_dispatch().await;
+                    if conn_admission_registry
+                        .is_restore_adoption_pending()
+                        .unwrap_or(true)
+                    {
+                        tracing::warn!(
+                            "refusing remote kata-node session while post-restore gateway mirror adoption is still pending"
+                        );
+                        return;
+                    }
                     let connected = match conn_server.accept_or_enroll_stream(stream).await {
                         Ok(IncomingNodeStream::Session(connected)) => connected,
                         Ok(IncomingNodeStream::Enrolled(admitted)) => {
@@ -4410,7 +4686,16 @@ async fn serve(opts: ServeOpts) -> Result<()> {
     if let Some(task) = content_plane_task {
         task.abort();
     }
+    if let Some(acceptor) = effects_tunnel_acceptor {
+        acceptor.handle().disconnect_active();
+    }
+    if let Some(registry) = gateway_tunnel_registry {
+        registry.disconnect_all();
+    }
     if let Some(task) = node_session_task {
+        task.abort();
+    }
+    if let Some(task) = gateway_tunnel_reconcile_task {
         task.abort();
     }
     delivery_task.abort();
@@ -4495,9 +4780,9 @@ async fn reconcile_admission_mirror_on_boot(
     let pending = registry
         .is_restore_adoption_pending()
         .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?;
-    let endpoints = routes.unique_endpoints();
+    let endpoints = routes.direct_unique_endpoints();
     if endpoints.is_empty() {
-        if pending {
+        if pending && routes.is_empty() {
             bail!(
                 "control-plane startup refused: admission.db is pending post-restore gateway \
                  mirror adoption (pass --gateway-url / KATA_GATEWAY_URL so kata-control can \
@@ -4604,6 +4889,166 @@ async fn reconcile_admission_mirror_on_boot(
         }
     }
     Ok(generations)
+}
+
+async fn reconcile_single_gateway_mirror(
+    registry: &NodeRegistry,
+    ep: &GatewayEndpoint,
+    operational: &OperationalDb,
+) -> Result<u64> {
+    let pending = registry
+        .is_restore_adoption_pending()
+        .map_err(|err| anyhow::anyhow!("read restore_adoption_pending: {err}"))?;
+    let mirror =
+        ep.client.get_admission_mirror().await.map_err(|err| {
+            anyhow::anyhow!("fetch gateway admission mirror from {}: {err}", ep.url)
+        })?;
+    let (local_seq, local_nodes) = registry
+        .snapshot_for_mirror()
+        .map_err(|err| anyhow::anyhow!("read local admission snapshot: {err}"))?;
+    let local_revoked_keys: std::collections::BTreeSet<String> = local_nodes
+        .iter()
+        .filter(|n| n.state == kata_node_session::NodeState::Revoked)
+        .map(|n| n.public_key_hex.to_ascii_lowercase())
+        .collect();
+    let mirror_has_unadopted_revocation = mirror
+        .revoked_nodes
+        .iter()
+        .any(|r| !local_revoked_keys.contains(&r.public_key_hex.to_ascii_lowercase()));
+
+    if pending || mirror.admission_seq > local_seq || mirror_has_unadopted_revocation {
+        let rev_inputs = mirror_revocations_to_inputs(&mirror.revoked_nodes);
+        let outcome = registry
+            .adopt_gateway_mirror(mirror.admission_seq, &rev_inputs, unix_now_secs())
+            .map_err(|err| {
+                anyhow::anyhow!("adopt gateway admission mirror from {}: {err}", ep.url)
+            })?;
+        tracing::info!(
+            gateway_id = %ep.gateway_id,
+            previous_seq = outcome.previous_seq,
+            adopted_seq = outcome.adopted_seq,
+            added_revocations = outcome.added_revocations,
+            was_pending_restore = pending,
+            "adopted gateway admission/revocation mirror over outbound WSS tunnel"
+        );
+    }
+
+    let mut gateway_generation = None;
+    for attempt in 0..2 {
+        let req = build_admission_mirror_sync_request(registry)?;
+        match ep
+            .client
+            .sync_admission_mirror(&req)
+            .await
+            .map_err(|err| anyhow::anyhow!("sync admission mirror to gateway {}: {err}", ep.url))?
+        {
+            kata_gateway_contract::AdmissionMirrorSyncResponse::Accepted {
+                gateway_generation: gw_gen,
+                ..
+            } => {
+                gateway_generation = Some(gw_gen);
+                break;
+            }
+            kata_gateway_contract::AdmissionMirrorSyncResponse::AdmissionRolledBack {
+                mirror: newer,
+            } => {
+                if attempt == 1 {
+                    bail!(
+                        "gateway {} admission mirror stayed ahead of control plane after adoption (mirror_seq={})",
+                        ep.url,
+                        newer.admission_seq
+                    );
+                }
+                let rev_inputs = mirror_revocations_to_inputs(&newer.revoked_nodes);
+                let _ = registry
+                    .adopt_gateway_mirror(newer.admission_seq, &rev_inputs, unix_now_secs())
+                    .map_err(|err| anyhow::anyhow!("adopt rolled-back gateway mirror: {err}"))?;
+            }
+        }
+    }
+    let gw_gen = gateway_generation.unwrap_or(1);
+    let lost = operational
+        .reconcile_gateway_generation(&ep.gateway_id, gw_gen)
+        .with_context(|| {
+            format!(
+                "reconcile persisted gateway slices for {} against gateway_generation",
+                ep.gateway_id
+            )
+        })?;
+    if lost > 0 {
+        tracing::warn!(
+            gateway_id = %ep.gateway_id,
+            gateway_generation = gw_gen,
+            lost_slices = lost,
+            "tunneled gateway generation changed; marked stale slices lost and froze enclosing scopes"
+        );
+    }
+    Ok(gw_gen)
+}
+
+fn parse_tunnel_pubkeys(
+    raw: &[String],
+    flag_name: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in raw {
+        let trimmed = entry.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bytes: [u8; 32] = hex::decode(&trimmed)
+            .with_context(|| format!("invalid hex in {flag_name}"))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{flag_name} key must be 32 bytes (64 hex chars)"))?;
+        VerifyingKey::from_bytes(bytes).map_err(|err| {
+            anyhow::anyhow!("invalid Ed25519 verifying key in {flag_name}: {err}")
+        })?;
+        keys.insert(trimmed);
+    }
+    Ok(keys)
+}
+
+async fn peek_http_request_path(
+    stream: &tokio::net::TcpStream,
+    timeout: Duration,
+) -> Option<String> {
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let n = tokio::time::timeout(remaining, stream.peek(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(line_end) = buf[..n].iter().position(|&b| b == b'\n') {
+            let line = std::str::from_utf8(&buf[..line_end])
+                .ok()?
+                .trim_end_matches('\r');
+            let mut parts = line.split_whitespace();
+            let _method = parts.next()?;
+            let target = parts.next()?;
+            let path = target.split('?').next().unwrap_or(target);
+            return Some(path.to_owned());
+        }
+        if n == buf.len() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn write_http_not_found(mut stream: tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt as _;
+    let _ = stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+    let _ = stream.shutdown().await;
 }
 
 struct ShutdownSignals {
@@ -5127,6 +5572,14 @@ mod tests {
             canonicalize_gateway_url("https://[::1]:443/").unwrap(),
             "https://[::1]"
         );
+        assert_eq!(
+            canonicalize_gateway_url("TUNNEL://Home-GW.01/").unwrap(),
+            "tunnel://home-gw.01"
+        );
+        assert_eq!(
+            canonicalize_gateway_url("tunnel://res_gw-1").unwrap(),
+            "tunnel://res_gw-1"
+        );
 
         // 2. Malformed or unsafe URLs are refused fail-closed.
         for bad in [
@@ -5140,12 +5593,50 @@ mod tests {
             "https://gw.example#frag",
             "https://gw.example:",
             "https://",
+            "tunnel://",
+            "tunnel://gw:8080",
+            "tunnel://user@gw",
+            "tunnel://gw/extra",
+            "tunnel://bad..id",
+            "tunnel://-leading-dash",
         ] {
             assert!(
                 canonicalize_gateway_url(bad).is_err(),
                 "expected invalid gateway URL {bad:?} to be refused"
             );
         }
+
+        // 2b. `tunnel://` route without a tunnel registry refuses fail-closed;
+        //     with a registry it builds a tunnel-backed GatewayControlClient.
+        let tunnel_only = serve_args(&[
+            "--gateway-url",
+            "tunnel://Home-GW",
+            "--gateway-control-token",
+            "tok-tun",
+        ])
+        .unwrap();
+        assert!(
+            GatewayRouteTable::from_args(&tunnel_only.gateway).is_err(),
+            "tunnel:// without tunnel registry must refuse fail-closed"
+        );
+        let dummy_registry =
+            GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
+                control_signing_key: SigningKey::from_seed([77u8; 32]),
+                allowed_gateway_pubkeys_hex: std::collections::BTreeSet::new(),
+                max_auth_skew_ms: kata_gateway::GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: kata_gateway::GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: kata_gateway::GATEWAY_TUNNEL_MAX_INFLIGHT,
+                on_connected: None,
+            });
+        let tunnel_table =
+            GatewayRouteTable::from_args_with_tunnels(&tunnel_only.gateway, Some(&dummy_registry))
+                .expect("tunnel:// route builds with registry");
+        let ep = tunnel_table.resolve(LoginMode::ApiKey).unwrap();
+        assert!(ep.is_tunnel);
+        assert_eq!(ep.gateway_id, "tunnel://home-gw");
+        assert_eq!(ep.tunnel_gateway_id.as_deref(), Some("home-gw"));
+        assert!(tunnel_table.direct_unique_endpoints().is_empty());
+        assert!(tunnel_table.by_tunnel_gateway_id("home-gw").is_some());
 
         // 3. Equivalent URLs with identical credentials collapse to one canonical gateway_id.
         let same_creds = serve_args(&[
@@ -5803,5 +6294,320 @@ mod tests {
 
         gw_api_task.abort();
         gw_oauth_task.abort();
+    }
+
+    #[tokio::test]
+    async fn control_gateway_slice_minter_and_settler_drive_tunneled_gateway_over_wss() {
+        use kata_gateway::control_tunnel::{
+            GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS, GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+            GATEWAY_TUNNEL_MAX_INFLIGHT, GATEWAY_TUNNEL_PATH, GatewayControlTunnelClient,
+            GatewayControlTunnelClientConfig, GatewayControlTunnelRegistry,
+            GatewayControlTunnelRegistryConfig,
+        };
+        use kata_gateway::{
+            GatewayJournal, GatewayServerConfig, GatewayServerState, gateway_control_router,
+        };
+        use kata_types::execution_contract::{
+            AgentTurnSpec, ArtifactId, Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess,
+            CredentialSource, EnvironmentId, OccurrenceId, OccurrenceRef, OperationContractId,
+            OperationPath, PlatformId, PreparedActionId, TurnCredentialRef,
+        };
+        use kata_workflow::dispatcher::GatewaySliceSettler as _;
+        use rusqlite::{Connection, OpenFlags};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("operational.db");
+        let db = Arc::new(OperationalDb::open(&db_path).unwrap());
+        let cas = Arc::new(
+            kata_core::store::CasStore::open(dir.path().join("cas.db"), dir.path().join("cas"))
+                .unwrap(),
+        );
+
+        let gw_db = dir.path().join("gw/data/gateway.db");
+        let journal =
+            Arc::new(GatewayJournal::open(&gw_db, 1_700_000_000_000).expect("open GatewayJournal"));
+        let gw_state = Arc::new(
+            GatewayServerState::new(
+                journal,
+                GatewayServerConfig {
+                    control_bearer_token: "tunnel-ctrl-secret".to_owned(),
+                    upstreams: std::collections::HashMap::new(),
+                    max_auth_skew_ms: 300_000,
+                },
+            )
+            .expect("GatewayServerState"),
+        );
+        let control_router = gateway_control_router(gw_state);
+
+        let control_sk = kata_crypto::SigningKey::from_seed([0x71; 32]);
+        let control_pub_hex = hex::encode(control_sk.verifying_key().to_bytes());
+        let gw_sk = kata_crypto::SigningKey::from_seed([0x72; 32]);
+        let gw_pub_hex = hex::encode(gw_sk.verifying_key().to_bytes());
+
+        let mut allowed_gw = std::collections::BTreeSet::new();
+        allowed_gw.insert(gw_pub_hex);
+        let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
+            control_signing_key: control_sk,
+            allowed_gateway_pubkeys_hex: allowed_gw,
+            max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_router = Arc::clone(&registry).router();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, srv_router).await;
+        });
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let tunnel_client = GatewayControlTunnelClient::new(
+            control_router,
+            GatewayControlTunnelClientConfig {
+                control_url: format!("ws://{addr}{GATEWAY_TUNNEL_PATH}"),
+                control_public_key_hex: control_pub_hex,
+                gateway_id: "home-gw".to_owned(),
+                peer_id: "home-gw".to_owned(),
+                gateway_signing_key: gw_sk,
+                cf_access: None,
+                max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
+                on_connected: None,
+            },
+        )
+        .expect("GatewayControlTunnelClient");
+        let client_task = tokio::spawn(async move { tunnel_client.run(stop_rx).await });
+        registry
+            .wait_connected("home-gw", Duration::from_secs(10))
+            .await
+            .expect("home-gw tunnel connected");
+
+        let route_args = GatewayRouteArgs {
+            gateway_url: Some("tunnel://home-gw".to_owned()),
+            gateway_url_api_key: None,
+            gateway_url_oauth: None,
+            gateway_url_claude_oauth: None,
+            gateway_url_chatgpt_oauth: None,
+            gateway_url_google_oauth: None,
+            gateway_control_token: "tunnel-ctrl-secret".to_owned(),
+            gateway_control_token_oauth: None,
+            gateway_control_token_oauth_file: None,
+            gateway_cf_access_client_id: None,
+            gateway_cf_access_client_secret: None,
+            gateway_cf_access_client_secret_file: None,
+            gateway_oauth_no_cf_access: false,
+            gateway_cf_access_only_default: false,
+        };
+        let routes = Arc::new(
+            GatewayRouteTable::from_args_with_tunnels(&route_args, Some(&registry)).unwrap(),
+        );
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let settler = Arc::new(ControlGatewaySliceSettler {
+            routes: Arc::clone(&routes),
+            operational: Arc::clone(&db),
+            grace: Duration::from_secs(5),
+            escrow_returned_notify: Arc::clone(&notify),
+        });
+        let minter = ControlGatewaySliceMinter {
+            routes: Arc::clone(&routes),
+            operational: Arc::clone(&db),
+            cas: Arc::clone(&cas),
+            settler: Arc::clone(&settler),
+            chunk_tokens: 50_000,
+            chunk_cost_micros: 10_000,
+        };
+
+        let node = AdmittedNode {
+            node_id: "node-tun-1".to_owned(),
+            node_name: "tun-1".to_owned(),
+            public_key_hex: "aa".repeat(32),
+            slots: 2,
+            state: kata_node_session::NodeState::Admitted,
+            generation: 1,
+            current_incarnation: 1,
+            admitted_at_unix: 1_700_000_000,
+            revoked_at_unix: None,
+            gateway_mirrored_at_unix: None,
+        };
+
+        let exec_id = Ulid::new();
+        let prog = kata_program::execution_program::compile_starlark_execution_program(
+            "s = stage(id = \"s\", agent = \"default\", prompt = \"hi\")\nworkflow(\"w\", root = [s])\n",
+            "w.star",
+            &[],
+        )
+        .unwrap();
+        db.submit_execution(
+            exec_id,
+            &kata_core::operational::ProgramRecord {
+                program_hash: prog.program_hash,
+                schema_version: i64::from(prog.schema_version),
+                program_json: serde_json::to_vec(&prog).unwrap(),
+            },
+            &kata_core::operational::InvocationRecord {
+                schema_version: 3,
+                kind: kata_core::operational::InvocationKind::Workflow,
+                admission_digest: kata_types::identity_algebra::AdmissionDigest(
+                    kata_types::primitives::ContentHash::new([0x51; 32]),
+                ),
+                invocation_json: br#"{"schema_version":3}"#.to_vec(),
+            },
+        )
+        .unwrap();
+        db.mark_running(exec_id).unwrap();
+        let attempt_id = Ulid::new();
+        db.dispatch_attempt(
+            exec_id,
+            attempt_id,
+            Ulid::new(),
+            &kata_core::operational::AttemptClaimSpec {
+                stage_id: "s".to_owned(),
+                run_ordinal: 0,
+                worker_id: Some("node-tun-1".to_owned()),
+                initial_state: kata_core::operational::AttemptLifecycle::Pending
+                    .as_str()
+                    .to_owned(),
+                assignment_json: br#"{"capsule":{"stage":"s"}}"#.to_vec(),
+                occurrence: kata_core::operational::OccurrenceBinding::new(
+                    OccurrenceRef::new(
+                        kata_types::workflow::ExecutionId(exec_id),
+                        prog.program_hash,
+                        OperationContractId(kata_types::primitives::ContentHash::new([0x52; 32])),
+                        OperationPath(vec![1]),
+                    ),
+                    None,
+                    None,
+                ),
+            },
+            &kata_core::operational::CommandSpec {
+                command_json: br#"{"dispatch":"capsule"}"#.to_vec(),
+            },
+        )
+        .unwrap();
+
+        let capsule = Capsule::new(
+            OccurrenceId(kata_types::primitives::ContentHash::new([0x53; 32])),
+            PreparedActionId(kata_types::primitives::ContentHash::new([0x54; 32])),
+            EnvironmentId(kata_types::primitives::ContentHash::new([0x55; 32])),
+            PlatformId(kata_types::primitives::ContentHash::new([0x56; 32])),
+            Vec::new(),
+            CapsuleProcess::Agent(AgentTurnSpec {
+                adapter: AdapterKind::NanocodeAnthropic,
+                provider: None,
+                model: Some(SmolStr::new("claude-sonnet-4")),
+                reasoning_effort: None,
+                output_schema: None,
+                prompt: ArtifactId(kata_types::primitives::ContentHash::new([0x57; 32])),
+                credential: Some(TurnCredentialRef {
+                    mode: CredentialMode::ApiKey,
+                    source: CredentialSource::EnvVar {
+                        var: SmolStr::new("ANTHROPIC_API_KEY"),
+                    },
+                }),
+                env: std::collections::BTreeMap::new(),
+            }),
+            CapsuleNetwork::Offline,
+            None,
+            CapsuleBudgets {
+                wall_time_ms: 60_000,
+                output_bytes: 64 * 1024,
+                result_bytes: 64 * 1024,
+                result_entries: 64,
+                work_delta_bytes: 64 * 1024,
+                work_delta_entries: 64,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 64,
+            },
+            None,
+        )
+        .unwrap();
+        let cap_bytes = serde_json::to_vec(&capsule).unwrap();
+        let obj = cas.put_durable(&cap_bytes).unwrap();
+        let frame = DispatchFrame::Capsule(Box::new(kata_transport::types::CapsuleAssignment {
+            attempt_id,
+            execution_id: exec_id,
+            occurrence_id: OccurrenceId(kata_types::primitives::ContentHash::new([0x53; 32])),
+            capsule: kata_transport::types::CapsuleRef {
+                id: capsule.id(),
+                object: obj.object_id(),
+                size_bytes: u64::try_from(cap_bytes.len()).unwrap(),
+            },
+            lease_epoch: 1,
+            placed_on: SmolStr::new("node-tun-1"),
+            command_id: Some(Ulid::new()),
+            effect_domain: Some(kata_types::identity::WorkerEffectDomain {
+                source_main: "ctrl".to_owned(),
+                membrane: kata_types::identity::WorkerMembraneId(Ulid::new()),
+                enrollment: Ulid::new(),
+            }),
+            start_deadline_ms: Some(60_000),
+            progress_visibility: kata_types::workflow::ProgressVisibility::Off,
+            trace: kata_transport::types::TraceContext::default(),
+            isolation: Some(kata_types::sandbox::IsolationClass::Oci),
+            worker_incarnation: 1,
+            control_generation: 1,
+            control_incarnation: 1,
+        }));
+
+        // Mint over `/internal/gateway-ws` and verify via independent read-only `gateway.db` handle!
+        let grant = minter
+            .mint_for_dispatch(&node, &frame)
+            .await
+            .expect("mint via tunnel://home-gw")
+            .expect("agent capsule gets slice");
+        assert_eq!(grant.gateway_url, "tunnel://home-gw");
+        assert!(settler.may_have_slice(attempt_id));
+
+        let gw_ro = Connection::open_with_flags(&gw_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let closed_before: i64 = gw_ro
+            .query_row(
+                "SELECT closed FROM slices WHERE slice_id = ?1",
+                [&grant.slice_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed_before, 0, "freshly minted slice must be open");
+
+        // Settle/close over `/internal/gateway-ws` and verify via BOTH read-only DB handles!
+        let settled = settler
+            .close_before_settlement(attempt_id, true, "done")
+            .await;
+        assert!(matches!(
+            settled,
+            kata_workflow::dispatcher::GatewaySliceCloseOutcome::Closed {
+                has_unknown_usage: false,
+                ..
+            }
+        ));
+        let closed_after: i64 = gw_ro
+            .query_row(
+                "SELECT closed FROM slices WHERE slice_id = ?1",
+                [&grant.slice_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            closed_after, 1,
+            "settled slice must be closed in gateway.db"
+        );
+
+        let op_ro =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (gw_id_in_op, status_in_op): (String, String) = op_ro
+            .query_row(
+                "SELECT gateway_id, status FROM gateway_slices WHERE slice_id = ?1",
+                [&grant.slice_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gw_id_in_op, "tunnel://home-gw");
+        assert_eq!(status_in_op, "closed");
+
+        let _ = stop_tx.send(true);
+        registry.disconnect_all();
+        let _ = client_task.await;
+        srv_task.abort();
     }
 }

@@ -77,7 +77,43 @@ in
     socketPath = lib.mkOption {
       type = lib.types.str;
       default = "/run/kata-effects/effects.sock";
-      description = "Unix domain socket path bound by `kata-effects`.";
+      description = "Unix domain socket path bound by `kata-effects` (ignored when `controlUrl` is set for zero-inbound-port outbound WSS mode).";
+    };
+
+    controlUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional outbound WSS control-plane URL (`wss://.../internal/effects-ws`, ADR 0009). When set, `kata-effects` binds zero inbound sockets.";
+    };
+
+    controlPublicKey = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Pinned 64-hex Ed25519 verifying key of `kata-control` / `ControlDO` required when `controlUrl` is set.";
+    };
+
+    peerId = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional stable peer identifier announced in `TunnelHello` when `controlUrl` is set.";
+    };
+
+    keyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Absolute host path to an owner-only (`0600`) Ed25519 signing seed file for `controlUrl` mode (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    cfAccessClientIdFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional absolute host path to an owner-only (`0600`) file holding `CF-Access-Client-Id` for outbound `controlUrl` dials (typed `str` so Nix never copies secrets into `/nix/store`).";
+    };
+
+    cfAccessClientSecretFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional absolute host path to an owner-only (`0600`) file holding `CF-Access-Client-Secret` for outbound `controlUrl` dials (typed `str` so Nix never copies secrets into `/nix/store`).";
     };
 
     controlPubkeys = lib.mkOption {
@@ -106,6 +142,17 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.controlUrl == null || cfg.controlPublicKey != null;
+        message = "services.kata.effects.controlPublicKey must be set when services.kata.effects.controlUrl is configured.";
+      }
+      {
+        assertion = (cfg.cfAccessClientIdFile == null) == (cfg.cfAccessClientSecretFile == null);
+        message = "services.kata.effects.cfAccessClientIdFile and cfAccessClientSecretFile must either both be set or both be null.";
+      }
+    ];
+
     users.groups.${cfg.group} = { };
 
     users.users.${cfg.user} = {
@@ -151,9 +198,21 @@ in
         EnvironmentFile = lib.optional (cfg.environmentFile != null) cfg.environmentFile;
 
         Environment = [
-          "KATA_EFFECTS_SOCKET=${cfg.socketPath}"
           "KATA_EFFECTS_IDLE_TIMEOUT_SECS=${toString cfg.idleTimeoutSecs}"
         ]
+        ++ lib.optional (cfg.controlUrl == null) "KATA_EFFECTS_SOCKET=${cfg.socketPath}"
+        ++ lib.optional (cfg.controlUrl != null) "KATA_EFFECTS_CONTROL_URL=${cfg.controlUrl}"
+        ++ lib.optional (
+          cfg.controlPublicKey != null
+        ) "KATA_EFFECTS_CONTROL_PUBLIC_KEY=${cfg.controlPublicKey}"
+        ++ lib.optional (cfg.peerId != null) "KATA_EFFECTS_PEER_ID=${cfg.peerId}"
+        ++ lib.optional (cfg.keyFile != null) "KATA_EFFECTS_KEY_FILE=${cfg.keyFile}"
+        ++ lib.optional (
+          cfg.cfAccessClientIdFile != null
+        ) "KATA_EFFECTS_CF_ACCESS_CLIENT_ID_FILE=${cfg.cfAccessClientIdFile}"
+        ++ lib.optional (
+          cfg.cfAccessClientSecretFile != null
+        ) "KATA_EFFECTS_CF_ACCESS_CLIENT_SECRET_FILE=${cfg.cfAccessClientSecretFile}"
         ++ lib.optional (cfg.repoPath != null && cfg.repoPath != "") "KATA_EFFECTS_REPO=${cfg.repoPath}"
         ++ lib.optional (namedRepoSpecs != [ ]) "KATA_EFFECTS_REPOS=${lib.concatStringsSep "," namedRepoSpecs}"
         ++ lib.optional (cfg.defaultRepo != null) "KATA_EFFECTS_DEFAULT_REPO=${cfg.defaultRepo}"

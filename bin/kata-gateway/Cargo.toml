@@ -17,6 +17,7 @@ axum.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 dotenvy.workspace = true
+hex.workspace = true
 kata-gateway.workspace = true
 kata-release-digest.workspace = true
 kata-types.workspace = true
