@@ -458,6 +458,11 @@ mod tests {
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+        // Exact 64-byte block-size key MUST NOT be pre-hashed (RFC 2104 boundary: `> 64`, not `>= 64`).
+        assert_eq!(
+            hex::encode(hmac_sha256(&[0x42; 64], b"exact-block-key")),
+            "0f1b685e5fbaed3503b63d406ebf968748ed9d67dfb665d152e96adaa6fc09fc"
+        );
     }
 
     #[test]
@@ -509,18 +514,39 @@ mod tests {
         // Uppercase hex is still the same MAC.
         let upper = format!("sha256={}", good["sha256=".len()..].to_uppercase());
         assert_eq!(verify_signature(&secret, Some(&upper), body), Ok(()));
+        // Two bytes flipped with the identical XOR mask must NOT cancel out in constant_time_eq.
+        let mut mac = hmac_sha256(b"s3cret", body);
+        mac[0] ^= 0x55;
+        mac[1] ^= 0x55;
+        let cancelled = format!("sha256={}", hex::encode(mac));
+        assert_eq!(
+            verify_signature(&secret, Some(&cancelled), body),
+            Err(SignatureRefusal::Mismatch)
+        );
+        // Stable non-empty refusal reason strings for every variant.
+        assert!(SignatureRefusal::Missing.reason().contains("missing"));
+        assert!(SignatureRefusal::Malformed.reason().contains("malformed"));
+        assert!(
+            SignatureRefusal::Mismatch
+                .reason()
+                .contains("does not match")
+        );
     }
 
     #[test]
     fn empty_secret_is_refused_and_debug_redacts() {
         assert!(WebhookSecret::new(Vec::new()).is_err());
         let secret = WebhookSecret::new("hunter2").unwrap();
-        assert!(!format!("{secret:?}").contains("hunter2"));
+        assert_eq!(format!("{secret:?}"), "WebhookSecret(<redacted>)");
     }
 
     #[test]
     fn delivery_id_validation() {
         assert!(validate_delivery_id("72d3162e-cc78-11e3-81ab-4c9367dc0958").is_ok());
+        assert_eq!(
+            validate_delivery_id(&"x".repeat(MAX_DELIVERY_ID_LEN)),
+            Ok("x".repeat(MAX_DELIVERY_ID_LEN).as_str())
+        );
         for bad in ["", "a b", "a/b", "a\nb", &"x".repeat(129)] {
             assert!(validate_delivery_id(bad).is_err(), "{bad:?}");
         }

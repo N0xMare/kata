@@ -2515,3 +2515,342 @@ async fn unconfirmed_cancel_drops_toolhost_stdin_before_close() {
 
     assert!(session.close().await.teardown().is_confirmed());
 }
+
+// ---------------------------------------------------------------------------
+// 17. Unrequested `acknowledged_cancel: true`, output_schema, bound fields,
+//     response_exceeded trailing fragment stripping, and clean Shutdown/Bye
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn adapter_enforces_unrequested_cancel_override_output_schema_bound_fields_and_fragment_strip()
+ {
+    // 17a. Compromised harness lies `acknowledged_cancel: true` after issuance when kata NEVER
+    //      cancelled (`cancel_sent == false`) -> host MUST override to Ambiguous.
+    let server = MiniHttpServer::start(vec![ScriptedHttpResponse::ok_json(r#"{"ok":1}"#)]).await;
+    let (process, _) = mock_harness::start(|mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        let _ = peer
+            .http_request(
+                1,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                Vec::new(),
+                b"{}",
+            )
+            .await;
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Cancelled { usage: None },
+                acknowledged_cancel: true,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+    let mut session = CapsuleHarnessAdapter::openai()
+        .with_endpoint(TestEndpoint {
+            url: server.url.clone(),
+            websocket_url: None,
+        })
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    let outcome = session
+        .prompt(
+            &make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey("sk-forged".into())),
+            &CancelToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Ambiguous {
+                issued: MayHaveIssued::ModelTokens,
+                ..
+            }
+        ),
+        "unrequested acknowledged_cancel=true after issuance MUST override to Ambiguous, got {outcome:?}"
+    );
+    assert!(session.close().await.teardown().is_confirmed());
+
+    // 17b. Completed with `response_exceeded: true` strips trailing truncated secret fragment,
+    //      preserves non-empty bounded `model`/`stop_reason`, sends Shutdown on close, and leaves
+    //      CleanupReport::turn_end empty on normal finished turns.
+    const SECRET: &str = "sk-fragment-tail-secret-999";
+    let (process, witness) = mock_harness::start(|mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Completed {
+                    response: "prefix-ok sk-fragment-tail".into(),
+                    usage: None,
+                    model: Some("gpt-6-luna".into()),
+                    response_exceeded: true,
+                    stop_reason: Some("max_tokens".into()),
+                },
+                acknowledged_cancel: false,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+    let mut session = CapsuleHarnessAdapter::openai()
+        .open(
+            make_scope(LiftedSecrets::new(vec![SECRET.to_owned()]), None),
+            process,
+        )
+        .expect("open");
+    let outcome = session
+        .prompt(
+            &make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey(SECRET.to_owned())),
+            &CancelToken::new(),
+        )
+        .await;
+    let TurnOutcome::Completed {
+        response,
+        model,
+        stop_reason,
+        response_exceeded,
+        ..
+    } = outcome
+    else {
+        panic!("expected Completed, got {outcome:?}");
+    };
+    assert!(response_exceeded);
+    assert_eq!(response, "prefix-ok ");
+    assert_eq!(model.as_deref(), Some("gpt-6-luna"));
+    assert_eq!(stop_reason.as_deref(), Some("max_tokens"));
+    let report = session.close().await;
+    assert!(report.teardown().is_confirmed());
+    assert!(
+        report.turn_end().is_empty(),
+        "normal finished close must not emit kill_all:unconfirmed"
+    );
+    assert!(
+        witness.shutdown_received(),
+        "clean close must send WorkerFrame::Shutdown"
+    );
+
+    // 17c. `output_schema` refused on ChatCompletions and Antigravity, allowed on OpenAI Responses.
+    let schema = serde_json::json!({"type": "object", "properties": {}});
+    for (adapter, provider, auth) in [
+        (
+            CapsuleHarnessAdapter::openai(),
+            Some(kata_types::agent::AgentProviderConfig::Openrouter {
+                api: Some(kata_types::agent::OpenAiGatewayApi::Chat),
+                base_url: None,
+                app_title: None,
+                app_url: None,
+            }),
+            WorkerAuth::OpenAiApiKey("sk-s".into()),
+        ),
+        (
+            CapsuleHarnessAdapter::antigravity(),
+            None,
+            WorkerAuth::GoogleApiKey("goog-s".into()),
+        ),
+    ] {
+        let (proc_refuse, _) = mock_harness::start(|_| async {});
+        let mut sess = adapter
+            .open(make_scope(LiftedSecrets::none(), None), proc_refuse)
+            .expect("open");
+        let mut p = make_prompt("m", auth);
+        p.provider = provider;
+        p.output_schema = Some(schema.clone());
+        let out = sess.prompt(&p, &CancelToken::new()).await;
+        assert!(
+            matches!(out, TurnOutcome::Refused { ref reason } if reason.contains("output_schema")),
+            "expected output_schema refusal, got {out:?}"
+        );
+        assert!(sess.close().await.teardown().is_confirmed());
+    }
+    let (proc_allow, _) = mock_harness::start(|mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { output_schema, .. }) =
+            peer.handshake_and_recv_run_turn().await
+        else {
+            return;
+        };
+        assert!(output_schema.is_some());
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Completed {
+                    response: "{}".into(),
+                    usage: None,
+                    model: None,
+                    response_exceeded: false,
+                    stop_reason: None,
+                },
+                acknowledged_cancel: false,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+    let mut sess = CapsuleHarnessAdapter::openai()
+        .open(make_scope(LiftedSecrets::none(), None), proc_allow)
+        .expect("open");
+    let mut p = make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey("sk-ok".into()));
+    p.output_schema = Some(schema);
+    assert!(matches!(
+        sess.prompt(&p, &CancelToken::new()).await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(sess.close().await.teardown().is_confirmed());
+}
+
+// ---------------------------------------------------------------------------
+// 18. RequestId matching on StartHarness and Shutdown/Bye frames
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn adapter_matches_request_ids_on_start_harness_and_shutdown_bye() {
+    // 18a. Mismatched HarnessStarted id and mismatched HarnessSpawnFailed id both fail as unexpected.
+    for frame in [
+        ToolhostFrame::HarnessStarted {
+            id: kata_toolhost_protocol::RequestId(999),
+            pid: 1,
+        },
+        ToolhostFrame::HarnessSpawnFailed {
+            id: kata_toolhost_protocol::RequestId(999),
+            errno: 13,
+            message: "wrong-id".into(),
+        },
+    ] {
+        let (process, _) = mock_harness::start(move |mut peer| async move {
+            let _ = peer
+                .send_toolhost(&ToolhostFrame::Hello(Hello::current()))
+                .await;
+            let _ = peer.recv_toolhost().await;
+            let _ = peer.send_toolhost(&frame).await;
+            peer.finish_with_code(0);
+        });
+        let mut sess = CapsuleHarnessAdapter::openai()
+            .open(make_scope(LiftedSecrets::none(), None), process)
+            .expect("open");
+        let out = sess
+            .prompt(
+                &make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey("sk-id".into())),
+                &CancelToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(out, TurnOutcome::Refused { ref reason } if reason.contains("unexpected toolhost frame")),
+            "mismatched id must be refused as unexpected frame, got {out:?}"
+        );
+        assert!(sess.close().await.teardown().is_confirmed());
+    }
+
+    // 18b. Matching HarnessSpawnFailed id reports exact errno/message (and keeps streams for Shutdown).
+    let (process, witness) = mock_harness::start(|mut peer| async move {
+        let _ = peer
+            .send_toolhost(&ToolhostFrame::Hello(Hello::current()))
+            .await;
+        let Some(WorkerFrame::StartHarness { id }) = peer.recv_toolhost().await else {
+            return;
+        };
+        let _ = peer
+            .send_toolhost(&ToolhostFrame::HarnessSpawnFailed {
+                id,
+                errno: 13,
+                message: "perm-denied".into(),
+            })
+            .await;
+        peer.drain_until_shutdown().await;
+    });
+    let mut sess = CapsuleHarnessAdapter::openai()
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    let out = sess
+        .prompt(
+            &make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey("sk-id".into())),
+            &CancelToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(out, TurnOutcome::Refused { ref reason } if reason.contains("errno=13") && reason.contains("perm-denied")),
+        "matching HarnessSpawnFailed must report exact errno/message, got {out:?}"
+    );
+    assert!(sess.close().await.teardown().is_confirmed());
+    assert!(witness.shutdown_received());
+
+    // 18c. Shutdown/Bye must ignore mismatched Bye id and wait for exact matching shutdown_id
+    //      without hitting the 5s CLOSE_GRACE timeout.
+    let saw_premature_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_premature_peer = Arc::clone(&saw_premature_eof);
+    let (process, _) = mock_harness::start(move |mut peer| async move {
+        let Some(WorkerToHarness::RunTurn { .. }) = peer.handshake_and_recv_run_turn().await else {
+            return;
+        };
+        let _ = peer
+            .send_harness(&HarnessToWorker::TurnFinished {
+                outcome: WireTurnOutcome::Completed {
+                    response: "done".into(),
+                    usage: None,
+                    model: None,
+                    response_exceeded: false,
+                    stop_reason: None,
+                },
+                acknowledged_cancel: false,
+                evidence_events: Vec::new(),
+                evidence_dropped: 0,
+            })
+            .await;
+        let Some(WorkerFrame::Shutdown { id }) = peer.recv_toolhost().await else {
+            return;
+        };
+        // Send wrong-id Bye first; worker MUST keep waiting and NOT drop stdin yet.
+        let _ = peer
+            .send_toolhost(&ToolhostFrame::Bye {
+                id: kata_toolhost_protocol::RequestId(id.0 + 99),
+                reaped: 0,
+            })
+            .await;
+        // Race stdin EOF against a 50ms window: accepting the wrong-id Bye drops
+        // stdin immediately (before the 50ms timer fires).
+        let early_eof = tokio::time::timeout(Duration::from_millis(50), peer.recv_toolhost())
+            .await
+            .is_ok();
+        if early_eof {
+            saw_premature_peer.store(true, Ordering::Release);
+        }
+        // Now send the matching Bye; worker should complete Shutdown promptly (< 1s).
+        let _ = peer
+            .send_toolhost(&ToolhostFrame::Bye { id, reaped: 0 })
+            .await;
+        // Wait for worker to drop stdin, then exit cleanly.
+        if !early_eof {
+            while peer.recv_toolhost().await.is_some() {}
+        }
+        peer.finish_with_code(0);
+    });
+    let mut sess = CapsuleHarnessAdapter::openai()
+        .open(make_scope(LiftedSecrets::none(), None), process)
+        .expect("open");
+    assert!(matches!(
+        sess.prompt(
+            &make_prompt("gpt-6-luna", WorkerAuth::OpenAiApiKey("sk-bye".into())),
+            &CancelToken::new(),
+        )
+        .await,
+        TurnOutcome::Completed { .. }
+    ));
+    let start = tokio::time::Instant::now();
+    let report = sess.close().await;
+    let elapsed = start.elapsed();
+    assert!(report.teardown().is_confirmed());
+    assert!(
+        !saw_premature_eof.load(Ordering::Acquire),
+        "stop_toolhost must ignore Bye with mismatched id"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "matching Bye should finish stop_toolhost before CLOSE_GRACE (5s), took {elapsed:?}"
+    );
+}

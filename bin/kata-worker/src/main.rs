@@ -550,21 +550,32 @@ fn main() -> Result<()> {
                 firecracker_jailer_new_pid_ns,
                 firecracker_jailer_cgroup_version,
             )?;
+            let firecracker_snapshot_dir_check = firecracker_snapshot_dir.clone();
+            let reserved_dirs = WorkerReservedDirs {
+                state: &state_dir,
+                identity: &identity_dir,
+                firecracker_cache: firecracker_cache_dir.as_deref(),
+                main_data: main_data_dir_check.as_deref(),
+                firecracker_snapshot: None,
+            };
             let firecracker_warm_snapshots = resolve_firecracker_warm_snapshots_config(
                 isolation_class,
                 firecracker_jailer.is_some(),
-                &WarmSnapshotCollisionDirs {
-                    state: &state_dir,
-                    identity: &identity_dir,
-                    firecracker_cache: firecracker_cache_dir.as_deref(),
-                    main_data: main_data_dir_check.as_deref(),
-                },
+                &reserved_dirs,
                 firecracker_warm_snapshots,
                 firecracker_snapshot_dir,
                 firecracker_snapshot_max_entries,
             )?;
+            let build_cache_reserved = WorkerReservedDirs {
+                firecracker_snapshot: firecracker_warm_snapshots
+                    .as_ref()
+                    .and_then(|opts| opts.snapshot_dir.as_deref())
+                    .or(firecracker_snapshot_dir_check.as_deref()),
+                ..reserved_dirs
+            };
             let build_cache_store = resolve_build_cache_store(
                 isolation_class,
+                &build_cache_reserved,
                 build_cache_dir,
                 build_cache_r2,
                 r2_endpoint.as_deref(),
@@ -1499,11 +1510,12 @@ fn resolve_firecracker_jailer_config(
     Ok(Some(cfg))
 }
 
-struct WarmSnapshotCollisionDirs<'a> {
+struct WorkerReservedDirs<'a> {
     state: &'a Path,
     identity: &'a Path,
     firecracker_cache: Option<&'a Path>,
     main_data: Option<&'a Path>,
+    firecracker_snapshot: Option<&'a Path>,
 }
 
 fn lexical_normalize_abs(path: &Path) -> PathBuf {
@@ -1578,10 +1590,66 @@ fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Validate that `candidate` is a dedicated, non-empty, owner-only (`0700`)
+/// directory distinct from every reserved worker directory and free of leaf or
+/// ancestor symlinks / non-directories. When `create_if_absent` is `true`, an
+/// absent directory with clean ancestors is created `0700` (existing loose
+/// directories are still refused untouched).
+fn validate_dedicated_worker_dir(
+    candidate: &Path,
+    flag_name: &str,
+    collision_code: &str,
+    invalid_code: &str,
+    dirs: &WorkerReservedDirs<'_>,
+    extra_forbidden: &[(&str, &Path)],
+    create_if_absent: bool,
+) -> Result<()> {
+    if candidate.as_os_str().is_empty() {
+        bail!("{invalid_code}: {flag_name} must not be empty");
+    }
+    let oci_worker_state = dirs.state.join("oci-worker-state");
+    let default_fc_cache = dirs.state.join("firecracker-erofs-cache");
+    let mut forbidden: Vec<(&str, &Path)> = vec![
+        ("--state-dir", dirs.state),
+        ("--identity-dir", dirs.identity),
+        ("<state_dir>/oci-worker-state", oci_worker_state.as_path()),
+        (
+            "<state_dir>/firecracker-erofs-cache",
+            default_fc_cache.as_path(),
+        ),
+    ];
+    if let Some(fc_cache) = dirs.firecracker_cache {
+        forbidden.push(("--firecracker-cache-dir", fc_cache));
+    }
+    if let Some(main_data) = dirs.main_data {
+        forbidden.push(("--main-data-dir", main_data));
+    }
+    if let Some(fc_snap) = dirs.firecracker_snapshot {
+        forbidden.push(("--firecracker-snapshot-dir", fc_snap));
+    }
+    forbidden.extend_from_slice(extra_forbidden);
+    for (label, reserved) in forbidden {
+        if paths_refer_to_same_dir(candidate, reserved) {
+            bail!(
+                "{collision_code}: {flag_name} ({}) must be a dedicated directory distinct from \
+                 {label} ({})",
+                candidate.display(),
+                reserved.display()
+            );
+        }
+    }
+    let check = if create_if_absent {
+        kata_worker::firecracker_snapshot::ensure_owner_only_dir(flag_name, candidate)
+    } else {
+        kata_worker::firecracker_snapshot::verify_owner_only_dir_if_exists(flag_name, candidate)
+    };
+    check.map_err(|err| anyhow::anyhow!("{invalid_code}: {err}"))
+}
+
 fn resolve_firecracker_warm_snapshots_config(
     isolation_class: kata_types::sandbox::IsolationClass,
     jailer_enabled: bool,
-    dirs: &WarmSnapshotCollisionDirs<'_>,
+    dirs: &WorkerReservedDirs<'_>,
     enabled: bool,
     snapshot_dir: Option<PathBuf>,
     max_entries: Option<usize>,
@@ -1620,48 +1688,16 @@ fn resolve_firecracker_warm_snapshots_config(
             "firecracker_warm_snapshots_invalid: --firecracker-snapshot-max-entries must be >= 1"
         );
     }
-    let resolved_dir = match snapshot_dir {
-        Some(dir) => {
-            if dir.as_os_str().is_empty() {
-                bail!(
-                    "firecracker_warm_snapshots_invalid: --firecracker-snapshot-dir must not be \
-                     empty"
-                );
-            }
-            dir
-        }
-        None => dirs.state.join("fc-snapshots"),
-    };
-
-    let oci_worker_state = dirs.state.join("oci-worker-state");
-    let default_fc_cache = dirs.state.join("firecracker-erofs-cache");
-    let mut forbidden: Vec<(&str, &Path)> = vec![
-        ("--state-dir", dirs.state),
-        ("--identity-dir", dirs.identity),
-        ("<state_dir>/oci-worker-state", oci_worker_state.as_path()),
-        (
-            "<state_dir>/firecracker-erofs-cache",
-            default_fc_cache.as_path(),
-        ),
-    ];
-    if let Some(fc_cache) = dirs.firecracker_cache {
-        forbidden.push(("--firecracker-cache-dir", fc_cache));
-    }
-    if let Some(main_data) = dirs.main_data {
-        forbidden.push(("--main-data-dir", main_data));
-    }
-    for (label, reserved) in forbidden {
-        if paths_refer_to_same_dir(&resolved_dir, reserved) {
-            bail!(
-                "firecracker_warm_snapshots_dir_collision: --firecracker-snapshot-dir ({}) must \
-                 be a dedicated directory distinct from {label} ({})",
-                resolved_dir.display(),
-                reserved.display()
-            );
-        }
-    }
-    kata_worker::firecracker_snapshot::verify_warm_snapshot_root_if_exists(&resolved_dir)
-        .map_err(|err| anyhow::anyhow!("firecracker_warm_snapshots_invalid: {err}"))?;
+    let resolved_dir = snapshot_dir.unwrap_or_else(|| dirs.state.join("fc-snapshots"));
+    validate_dedicated_worker_dir(
+        &resolved_dir,
+        "--firecracker-snapshot-dir",
+        "firecracker_warm_snapshots_dir_collision",
+        "firecracker_warm_snapshots_invalid",
+        dirs,
+        &[],
+        false,
+    )?;
 
     Ok(Some(
         kata_worker::capsule_route::FirecrackerWarmSnapshotsOptions {
@@ -1678,6 +1714,7 @@ fn resolve_firecracker_warm_snapshots_config(
 
 fn resolve_build_cache_store(
     isolation_class: kata_types::sandbox::IsolationClass,
+    dirs: &WorkerReservedDirs<'_>,
     build_cache_dir: Option<PathBuf>,
     build_cache_r2: bool,
     r2_endpoint: Option<&str>,
@@ -1700,13 +1737,21 @@ fn resolve_build_cache_store(
         );
     }
     if let Some(dir) = build_cache_dir {
-        if dir.as_os_str().is_empty() {
-            bail!("build_cache_invalid: --build-cache-dir must not be empty");
-        }
+        let default_fc_snaps = dirs.state.join("fc-snapshots");
+        validate_dedicated_worker_dir(
+            &dir,
+            "--build-cache-dir",
+            "build_cache_dir_collision",
+            "build_cache_invalid",
+            dirs,
+            &[("<state_dir>/fc-snapshots", default_fc_snaps.as_path())],
+            true,
+        )?;
         let store =
-            kata_content_plane::build_cache::LocalBuildCacheStore::new(&dir).map_err(|err| {
-                anyhow::anyhow!("init local build-cache store {}: {err}", dir.display())
-            })?;
+            kata_content_plane::build_cache::LocalBuildCacheStore::new(lexical_normalize_abs(&dir))
+                .map_err(|err| {
+                    anyhow::anyhow!("init local build-cache store {}: {err}", dir.display())
+                })?;
         return Ok(Some(std::sync::Arc::new(store)));
     }
     let endpoint = r2_endpoint
@@ -2129,11 +2174,12 @@ mod tests {
         );
         assert_eq!(args.firecracker_snapshot_max_entries, Some(4));
 
-        let test_dirs = WarmSnapshotCollisionDirs {
+        let test_dirs = WorkerReservedDirs {
             state: Path::new("/tmp/state"),
             identity: Path::new("/tmp/state-identity"),
             firecracker_cache: None,
             main_data: None,
+            firecracker_snapshot: None,
         };
         let ws_cfg = resolve_firecracker_warm_snapshots_config(
             kata_types::sandbox::IsolationClass::MicroVm,
@@ -2225,6 +2271,14 @@ mod tests {
         // 2. Build-cache proxy local & R2 flags parse and validate fail-closed.
         let tmp = tempfile::tempdir().unwrap();
         let bc_dir = tmp.path().join("bc");
+        let custom_snap_dir = tmp.path().join("custom-snaps");
+        let bc_reserved = WorkerReservedDirs {
+            state: Path::new("/tmp/state"),
+            identity: Path::new("/tmp/state-identity"),
+            firecracker_cache: None,
+            main_data: None,
+            firecracker_snapshot: Some(custom_snap_dir.as_path()),
+        };
         let parsed_oci = Cli::try_parse_from(base_connect.into_iter().chain([
             "--isolation",
             "oci",
@@ -2237,6 +2291,7 @@ mod tests {
         };
         let store = resolve_build_cache_store(
             kata_types::sandbox::IsolationClass::Oci,
+            &bc_reserved,
             oci_args.build_cache_dir,
             oci_args.build_cache_r2,
             None,
@@ -2249,11 +2304,52 @@ mod tests {
             store.backend_name(),
             kata_content_plane::build_cache::LOCAL_BUILD_CACHE_BACKEND
         );
+        // Freshly created --build-cache-dir must be 0700 so restart re-opens cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(&bc_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        resolve_build_cache_store(
+            kata_types::sandbox::IsolationClass::Oci,
+            &bc_reserved,
+            Some(bc_dir.clone()),
+            false,
+            None,
+            None,
+            "auto",
+        )
+        .expect("idempotent re-open of 0700 build cache");
+
+        // Collision with explicit --firecracker-snapshot-dir refused fail-closed.
+        assert!(
+            resolve_build_cache_store(
+                kata_types::sandbox::IsolationClass::Oci,
+                &bc_reserved,
+                Some(custom_snap_dir.clone()),
+                false,
+                None,
+                None,
+                "auto",
+            )
+            .map(|_| ())
+            .expect_err("build cache colliding with --firecracker-snapshot-dir must refuse")
+            .to_string()
+            .contains("build_cache_dir_collision")
+        );
 
         // Ambiguous local + R2 refused.
         assert!(
             resolve_build_cache_store(
                 kata_types::sandbox::IsolationClass::Oci,
+                &bc_reserved,
                 Some(bc_dir.clone()),
                 true,
                 Some("https://acct.r2.cloudflarestorage.com"),
@@ -2269,6 +2365,7 @@ mod tests {
         assert!(
             resolve_build_cache_store(
                 kata_types::sandbox::IsolationClass::MicroVm,
+                &bc_reserved,
                 Some(bc_dir),
                 false,
                 None,
@@ -2284,6 +2381,7 @@ mod tests {
         assert!(
             resolve_build_cache_store(
                 kata_types::sandbox::IsolationClass::Oci,
+                &bc_reserved,
                 None,
                 true,
                 None,

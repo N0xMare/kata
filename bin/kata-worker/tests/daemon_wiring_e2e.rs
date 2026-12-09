@@ -392,6 +392,34 @@ fn kata_worker_connect_refuses_snapshot_dir_collisions_symlinks_and_loose_perms_
         "target dir permissions must remain untouched"
     );
 
+    // 2b. Existing ancestor symlink in --firecracker-snapshot-dir must also be refused fail-closed.
+    let ancestor_nested = link.join("nested/snaps");
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "microvm",
+            "--firecracker-warm-snapshots",
+            "--firecracker-snapshot-dir",
+            ancestor_nested.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with symlink ancestor snapshot dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "symlink ancestor snapshot dir must fail"
+    );
+    assert!(
+        stderr.contains("symlink") || stderr.contains("not a real directory"),
+        "expected symlink refusal, got:\n{stderr}"
+    );
+    assert!(
+        !target.join("nested").exists(),
+        "symlink target must remain untouched"
+    );
+
     // 3. Loose existing 0755 --firecracker-snapshot-dir must be refused without chmodding it.
     let loose = tmp.path().join("loose-snaps");
     std::fs::create_dir(&loose).unwrap();
@@ -418,5 +446,293 @@ fn kata_worker_connect_refuses_snapshot_dir_collisions_symlinks_and_loose_perms_
         std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
         0o755,
         "loose dir permissions must remain untouched (0755)"
+    );
+}
+
+#[test]
+fn kata_worker_connect_refuses_build_cache_dir_collisions_symlinks_and_loose_perms_fail_closed() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("node-state");
+    let identity_dir = tmp.path().join("node-identity");
+    let fc_cache_dir = tmp.path().join("fc-cache");
+    let main_data_dir = tmp.path().join("main-data");
+    let oci_worker_state = state_dir.join("oci-worker-state");
+    let default_fc_snaps = state_dir.join("fc-snapshots");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&fc_cache_dir).unwrap();
+    std::fs::create_dir_all(&main_data_dir).unwrap();
+
+    // 1. Collisions with --state-dir (direct, lexical `sub/..`, and via env),
+    //    --identity-dir, --firecracker-cache-dir, --main-data-dir,
+    //    <state_dir>/oci-worker-state, and <state_dir>/fc-snapshots.
+    type CollisionCase<'a> = (&'a str, Vec<String>, Vec<(&'a str, String)>);
+    let state_dotdot = state_dir.join("sub/..");
+    let collision_cases: [CollisionCase<'_>; 8] = [
+        (
+            "collides with --state-dir",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--build-cache-dir".into(),
+                state_dir.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with --state-dir via sub/..",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--build-cache-dir".into(),
+                state_dotdot.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with --state-dir via KATA_BUILD_CACHE_DIR env",
+            vec!["--isolation".into(), "oci".into()],
+            vec![(
+                "KATA_BUILD_CACHE_DIR",
+                state_dir.to_string_lossy().into_owned(),
+            )],
+        ),
+        (
+            "collides with --identity-dir",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--identity-dir".into(),
+                identity_dir.to_string_lossy().into_owned(),
+                "--build-cache-dir".into(),
+                identity_dir.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with --firecracker-cache-dir",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--firecracker-cache-dir".into(),
+                fc_cache_dir.to_string_lossy().into_owned(),
+                "--build-cache-dir".into(),
+                fc_cache_dir.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with --main-data-dir",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--main-data-dir".into(),
+                main_data_dir.to_string_lossy().into_owned(),
+                "--build-cache-dir".into(),
+                main_data_dir.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with <state_dir>/oci-worker-state",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--build-cache-dir".into(),
+                oci_worker_state.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+        (
+            "collides with <state_dir>/fc-snapshots",
+            vec![
+                "--isolation".into(),
+                "oci".into(),
+                "--build-cache-dir".into(),
+                default_fc_snaps.to_string_lossy().into_owned(),
+            ],
+            vec![],
+        ),
+    ];
+
+    for (label, args, envs) in &collision_cases {
+        let mut cmd = Command::new(worker_bin());
+        cmd.args([
+            "connect",
+            "--control-url",
+            "ws://127.0.0.1:9",
+            "--control-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]);
+        if !args.iter().any(|a| a == "--main-data-dir") {
+            cmd.args(["--content-plane-url", "http://127.0.0.1:9"]);
+        }
+        cmd.args(args)
+            .env_remove("KATA_BUILD_CACHE_DIR")
+            .env_remove("KATA_BUILD_CACHE_R2")
+            .env(kata_types::KATA_NO_DOTENV, "1");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn kata-worker connect");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{label}: expected fail-closed exit\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("build_cache_dir_collision"),
+            "{label}: expected build_cache_dir_collision in stderr, got:\n{stderr}"
+        );
+    }
+    for dir in [&state_dir, &fc_cache_dir, &main_data_dir] {
+        assert!(
+            !dir.join("build-cache").exists(),
+            "refused collision must never create build-cache/ inside {}",
+            dir.display()
+        );
+    }
+
+    // 2. Symlinked leaf AND symlinked existing ancestor must fail closed without touching target.
+    let target = tmp.path().join("bc-symlink-target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let existing_0700 = target.join("existing");
+    std::fs::create_dir(&existing_0700).unwrap();
+    std::fs::set_permissions(&existing_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = tmp.path().join("bc-link");
+    symlink(&target, &link).unwrap();
+
+    for (label, path) in [
+        ("leaf symlink", link.clone()),
+        ("symlinked ancestor (absent leaf)", link.join("nested/bc")),
+        (
+            "symlinked ancestor (existing 0700 leaf)",
+            link.join("existing"),
+        ),
+    ] {
+        let out = connect_cmd(
+            &state_dir,
+            &[
+                "--isolation",
+                "oci",
+                "--build-cache-dir",
+                path.to_str().unwrap(),
+            ],
+        )
+        .output()
+        .expect("spawn kata-worker connect with symlink build-cache dir");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{label}: must fail closed");
+        assert!(
+            stderr.contains("symlink") || stderr.contains("not a real directory"),
+            "{label}: expected symlink refusal, got:\n{stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "symlink target mode must remain untouched"
+    );
+    assert!(
+        !target.join("nested").exists(),
+        "must not create inside symlink target"
+    );
+    assert!(
+        !target.join("build-cache").exists(),
+        "must not create build-cache inside target"
+    );
+    assert!(
+        !existing_0700.join("build-cache").exists(),
+        "must not create build-cache inside symlinked existing leaf"
+    );
+
+    // 3. Regular file as --build-cache-dir must fail closed.
+    let regular_file = tmp.path().join("bc-regular-file");
+    std::fs::write(&regular_file, b"not-a-dir").unwrap();
+    std::fs::set_permissions(&regular_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "oci",
+            "--build-cache-dir",
+            regular_file.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with regular file build-cache dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "regular file build-cache dir must fail"
+    );
+    assert!(
+        stderr.contains("not a real directory"),
+        "expected non-directory refusal, got:\n{stderr}"
+    );
+
+    // 4. Existing loose 0755 --build-cache-dir must fail closed without chmodding or creating subdirs.
+    let loose = tmp.path().join("loose-bc");
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "oci",
+            "--build-cache-dir",
+            loose.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with loose build-cache dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "loose 0755 build-cache dir must fail"
+    );
+    assert!(
+        stderr.contains("0700") || stderr.contains("owner-only"),
+        "expected 0700 owner-only refusal, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "loose build-cache dir must NEVER be silently chmod'ed"
+    );
+    assert!(
+        !loose.join("build-cache").exists(),
+        "refused loose build-cache dir must remain untouched"
+    );
+
+    // 4b. Unnormalized `loose/ghost/..` collapsing onto an existing loose 0755 dir must also refuse.
+    let loose_dotdot = loose.join("ghost/..");
+    let out = connect_cmd(
+        &state_dir,
+        &[
+            "--isolation",
+            "oci",
+            "--build-cache-dir",
+            loose_dotdot.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .expect("spawn kata-worker connect with loose/ghost/.. build-cache dir");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "loose/ghost/.. build-cache dir must fail closed"
+    );
+    assert!(
+        stderr.contains("0700") || stderr.contains("owner-only"),
+        "expected 0700 owner-only refusal for loose/ghost/.., got:\n{stderr}"
+    );
+    assert!(
+        !loose.join("ghost").exists(),
+        "refused loose/ghost/.. must never create ghost/"
     );
 }

@@ -639,43 +639,168 @@ impl Drop for StagedSnapshotDir {
     }
 }
 
-/// Verify that an existing warm snapshot root directory is a real, non-symlink
-/// directory owned by the current effective UID with no group or world
-/// permissions (`mode & 0o077 == 0`). Never follows symlinks and never silently
-/// `chmod`s a loose directory.
-fn verify_warm_snapshot_root_meta(root_dir: &Path, meta: &fs::Metadata) -> KataResult<()> {
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Walk every existing component prefix of `path` and refuse any symlink or
+/// non-directory component (including leaf symlinks, trailing slashes, and
+/// symlinked ancestors beneath non-existent leaves).
+fn verify_no_symlink_or_nondir_components(label: &str, path: &Path) -> KataResult<()> {
+    let check_walk = |walk_path: &Path| -> KataResult<()> {
+        let mut cur = PathBuf::new();
+        for comp in walk_path.components() {
+            cur.push(comp.as_os_str());
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() {
+                        return Err(KataError::Validation(format!(
+                            "{label} `{}` has symlink or non-directory component `{}` \
+                             (not a real directory)",
+                            path.display(),
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(KataError::Internal(format!(
+                        "stat {label} component `{}`: {err}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    check_walk(path)?;
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        check_walk(&lexical_normalize_path(path))?;
+    }
+    Ok(())
+}
+
+/// Verify that an existing directory is a real, non-symlink directory owned by
+/// the current effective UID with no group or world permissions (`mode & 0o077
+/// == 0`). Never follows symlinks and never silently `chmod`s a loose directory.
+fn verify_owner_only_dir_meta(label: &str, dir: &Path, meta: &fs::Metadata) -> KataResult<()> {
+    if !meta.file_type().is_dir() {
         return Err(KataError::Validation(format!(
-            "warm snapshot root `{}` is not a real directory (symlink or non-directory refused)",
-            root_dir.display()
+            "{label} `{}` is not a real directory (symlink or non-directory refused)",
+            dir.display()
         )));
     }
     let euid = rustix::process::geteuid().as_raw();
     let mode = meta.mode() & 0o7777;
     if meta.uid() != euid || (mode & 0o077) != 0 {
         return Err(KataError::Validation(format!(
-            "warm snapshot root `{}` must be an owner-only (0700) directory owned by uid {euid}; \
+            "{label} `{}` must be an owner-only (0700) directory owned by uid {euid}; \
              got uid {} mode {mode:04o} (refusing to silently chmod)",
-            root_dir.display(),
+            dir.display(),
             meta.uid()
         )));
     }
     Ok(())
 }
 
-/// Fail-closed pre-flight check for a warm snapshot root path: if it already
-/// exists on disk, verify it is a real owner-only (`0700`) directory without
-/// following symlinks or modifying permissions. Absent paths return `Ok(())`
-/// and will be created `0700` by [`WarmSnapshotStore::open`].
-pub fn verify_warm_snapshot_root_if_exists(root_dir: &Path) -> KataResult<()> {
-    match fs::symlink_metadata(root_dir) {
-        Ok(meta) => verify_warm_snapshot_root_meta(root_dir, &meta),
+/// Fail-closed pre-flight check for a dedicated owner-only directory: refuses
+/// empty paths, symlinks (leaf or existing ancestor), non-directories, wrong
+/// owner UID, or group/world permissions (`mode & 0o077 != 0`), never following
+/// symlinks or modifying permissions. Absent paths with clean existing
+/// ancestors return `Ok(())`.
+pub fn verify_owner_only_dir_if_exists(label: &str, dir: &Path) -> KataResult<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(KataError::Validation(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    verify_no_symlink_or_nondir_components(label, dir)?;
+    let target = lexical_normalize_path(dir);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => verify_owner_only_dir_meta(label, dir, &meta),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(KataError::Internal(format!(
-            "stat warm snapshot root `{}`: {err}",
-            root_dir.display()
+            "stat {label} `{}`: {err}",
+            dir.display()
         ))),
     }
+}
+
+/// Fail-closed check + `0700` creation for a dedicated owner-only directory:
+/// refuses empty paths, symlinks (leaf or existing ancestor), non-directories,
+/// wrong owner UID, or group/world permissions (`mode & 0o077 != 0`), never
+/// following symlinks or silently `chmod`ing an existing directory.
+pub fn ensure_owner_only_dir(label: &str, dir: &Path) -> KataResult<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    if dir.as_os_str().is_empty() {
+        return Err(KataError::Validation(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    verify_no_symlink_or_nondir_components(label, dir)?;
+    let target = lexical_normalize_path(dir);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Err(create_err) = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&target)
+                && create_err.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(KataError::Internal(format!(
+                    "create {label} `{}`: {create_err}",
+                    dir.display()
+                )));
+            }
+            fs::symlink_metadata(&target).map_err(|e| {
+                KataError::Internal(format!(
+                    "stat {label} `{}` after create: {e}",
+                    dir.display()
+                ))
+            })?
+        }
+        Err(e) => {
+            return Err(KataError::Internal(format!(
+                "stat {label} `{}`: {e}",
+                dir.display()
+            )));
+        }
+    };
+    verify_owner_only_dir_meta(label, dir, &meta)
+}
+
+/// Fail-closed pre-flight check for a warm snapshot root path: refuses symlinks
+/// (leaf or existing ancestor), non-directories, wrong owner UID, or loose
+/// permissions (`mode & 0o077 != 0`), never following symlinks or modifying
+/// permissions. Absent paths with clean ancestors return `Ok(())` and will be
+/// created `0700` by [`WarmSnapshotStore::open`].
+pub fn verify_warm_snapshot_root_if_exists(root_dir: &Path) -> KataResult<()> {
+    verify_owner_only_dir_if_exists("warm snapshot root", root_dir)
 }
 
 /// Atomic, fail-closed, bounded-LRU Firecracker warm snapshot store rooted at
@@ -690,41 +815,13 @@ impl WarmSnapshotStore {
     /// sweeping abandoned `.stage-*` directories and indexing any valid committed
     /// snapshots already on disk.
     ///
-    /// Fails closed if `root_dir` already exists as a symlink, non-directory,
-    /// wrong owner, or group/world-accessible directory (`mode & 0o077 != 0`),
-    /// without following symlinks, mutating permissions, or sweeping entries.
+    /// Fails closed if `root_dir` (or any existing ancestor) is a symlink,
+    /// non-directory, wrong owner, or group/world-accessible directory
+    /// (`mode & 0o077 != 0`), without following symlinks, mutating permissions,
+    /// or sweeping entries.
     pub fn open(root_dir: PathBuf, config: WarmSnapshotConfig) -> KataResult<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
-
-        let meta = match fs::symlink_metadata(&root_dir) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Err(create_err) = fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&root_dir)
-                    && create_err.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(KataError::Internal(format!(
-                        "create warm snapshot root `{}`: {create_err}",
-                        root_dir.display()
-                    )));
-                }
-                fs::symlink_metadata(&root_dir).map_err(|e| {
-                    KataError::Internal(format!(
-                        "stat warm snapshot root `{}` after create: {e}",
-                        root_dir.display()
-                    ))
-                })?
-            }
-            Err(e) => {
-                return Err(KataError::Internal(format!(
-                    "stat warm snapshot root `{}`: {e}",
-                    root_dir.display()
-                )));
-            }
-        };
-        verify_warm_snapshot_root_meta(&root_dir, &meta)?;
+        ensure_owner_only_dir("warm snapshot root", &root_dir)?;
+        let root_dir = lexical_normalize_path(&root_dir);
 
         let mut inner = StoreInner {
             root_dir: root_dir.clone(),
@@ -1394,7 +1491,7 @@ fn seal_staged_artifact(label: &'static str, path: &Path) -> KataResult<(String,
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return Err(KataError::Validation(format!(
             "warm snapshot `{label}` at `{}` must be a regular non-symlink file",
             path.display()
@@ -1716,5 +1813,265 @@ mod tests {
             err.contains("directory"),
             "expected non-directory refusal error, got: {err}"
         );
+    }
+
+    #[test]
+    fn open_and_preflight_refuse_symlinked_ancestor_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("ancestor-link");
+        symlink(&target, &link).unwrap();
+
+        let nested = link.join("nested/snaps");
+        let err = verify_warm_snapshot_root_if_exists(&nested)
+            .expect_err("preflight must refuse symlinked ancestor")
+            .to_string();
+        assert!(err.contains("symlink"), "got: {err}");
+
+        let err = WarmSnapshotStore::open(nested, WarmSnapshotConfig::default())
+            .expect_err("open must refuse symlinked ancestor")
+            .to_string();
+        assert!(err.contains("symlink"), "got: {err}");
+        assert!(!target.join("nested").exists());
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+
+        let via_parent_dir = dir.path().join("absent/../ancestor-link");
+        let err = verify_warm_snapshot_root_if_exists(&via_parent_dir)
+            .expect_err("preflight must refuse symlink reached via `..`")
+            .to_string();
+        assert!(err.contains("symlink"), "got: {err}");
+
+        // Missing intermediate segment collapsing onto an existing loose 0755 dir must still refuse.
+        let loose_via_dotdot = target.join("ghost/..");
+        let err = verify_warm_snapshot_root_if_exists(&loose_via_dotdot)
+            .expect_err("preflight must refuse loose 0755 dir reached via ghost/..")
+            .to_string();
+        assert!(err.contains("0700"), "got: {err}");
+        let err = WarmSnapshotStore::open(loose_via_dotdot, WarmSnapshotConfig::default())
+            .expect_err("open must refuse loose 0755 dir reached via ghost/..")
+            .to_string();
+        assert!(err.contains("0700"), "got: {err}");
+        assert!(!target.join("ghost").exists());
+
+        // Valid absent path passes preflight; regular-file ancestor fails; 0000 parent fails;
+        // read-only (0500) parent fails ensure_owner_only_dir on create.
+        assert!(verify_warm_snapshot_root_if_exists(&dir.path().join("fresh-absent")).is_ok());
+
+        let file = dir.path().join("plain-ancestor");
+        fs::write(&file, b"f").unwrap();
+        assert!(verify_warm_snapshot_root_if_exists(&file.join("nested")).is_err());
+
+        let blocked = dir.path().join("blocked-parent");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked_walk_res =
+            verify_no_symlink_or_nondir_components("warm snapshot root", &blocked.join("child"));
+        let blocked_res = verify_warm_snapshot_root_if_exists(&blocked.join("child"));
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(blocked_walk_res.is_err());
+        assert!(blocked_res.is_err());
+
+        let ro_parent = dir.path().join("ro-parent");
+        fs::create_dir(&ro_parent).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_err = ensure_owner_only_dir("warm snapshot root", &ro_parent.join("child"))
+            .expect_err("read-only parent must fail dir creation")
+            .to_string();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ro_err.contains("create "), "got: {ro_err}");
+    }
+
+    fn test_inputs(tag: &str, rootfs_sha: &str, env_sha: &str) -> WarmSnapshotKeyInputs {
+        WarmSnapshotKeyInputs {
+            executor_term_digest: format!("term-{tag}"),
+            environment_id: format!("env-{tag}"),
+            env_erofs_sha256: env_sha.to_owned(),
+            kernel_sha256: "k".repeat(64),
+            rootfs_erofs_sha256: rootfs_sha.to_owned(),
+            guest_init_sha256: "i".repeat(64),
+            boot_args_sha256: "b".repeat(64),
+            firecracker_sha256: "f".repeat(64),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            host_arch: "x86_64".to_owned(),
+            cpu_template: None,
+            kvm_api_version: 12,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
+        }
+    }
+
+    fn commit_dummy(
+        store: &WarmSnapshotStore,
+        inputs: WarmSnapshotKeyInputs,
+        rootfs: &Path,
+        env: &Path,
+        payload_len: usize,
+    ) -> PinnedWarmSnapshot {
+        let key = inputs.derive_key();
+        let staged = store.prepare_staging_dir(&key).unwrap();
+        fs::write(staged.path().join("vmstate.bin"), vec![0x11; payload_len]).unwrap();
+        fs::write(staged.path().join("mem.bin"), vec![0x22; payload_len]).unwrap();
+        store.commit_staged(staged, inputs, rootfs, env).unwrap()
+    }
+
+    #[test]
+    fn byte_budget_lru_eviction_and_open_sweep_and_unpinned_replacement_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("rootfs.erofs");
+        let env = dir.path().join("env.erofs");
+        fs::write(&rootfs, b"rootfs-bytes").unwrap();
+        fs::write(&env, b"env-bytes").unwrap();
+        let rootfs_sha = sha256_file(&rootfs).unwrap();
+        let env_sha = sha256_file(&env).unwrap();
+
+        // 1. max_entries = 0 (unlimited count) + max_total_bytes = exact size of 1 entry (128 B):
+        //    1st entry stays at exact boundary; 2nd entry evicts 1st.
+        let byte_root = dir.path().join("byte-lru");
+        let store = WarmSnapshotStore::open(
+            byte_root.clone(),
+            WarmSnapshotConfig {
+                max_entries: 0,
+                max_total_bytes: 128,
+                capture_on_miss: false,
+            },
+        )
+        .unwrap();
+        let in1 = test_inputs("a", &rootfs_sha, &env_sha);
+        let in2 = test_inputs("b", &rootfs_sha, &env_sha);
+        let p1 = commit_dummy(&store, in1.clone(), &rootfs, &env, 64);
+        drop(p1);
+        assert!(store.contains_key(&in1.derive_key()));
+        let p2 = commit_dummy(&store, in2.clone(), &rootfs, &env, 64);
+        drop(p2);
+        assert!(!store.contains_key(&in1.derive_key()));
+        assert!(store.contains_key(&in2.derive_key()));
+
+        // 2. max_total_bytes = 0 (disabled byte cap) retains multiple entries under max_entries.
+        let nobyte_store = WarmSnapshotStore::open(
+            dir.path().join("no-byte-cap"),
+            WarmSnapshotConfig {
+                max_entries: 4,
+                max_total_bytes: 0,
+                capture_on_miss: false,
+            },
+        )
+        .unwrap();
+        drop(commit_dummy(&nobyte_store, in1.clone(), &rootfs, &env, 64));
+        drop(commit_dummy(&nobyte_store, in2.clone(), &rootfs, &env, 64));
+        assert_eq!(nobyte_store.stats().entry_count, 2);
+
+        // 3. commit_staged cleanly replaces an existing UNPINNED corrupt entry (active_pins == 0).
+        let k2 = in2.derive_key();
+        let k2_vmstate = byte_root.join(k2.as_hex()).join("vmstate.bin");
+        fs::set_permissions(&k2_vmstate, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&k2_vmstate, b"corrupt-unpinned").unwrap();
+        let replaced = commit_dummy(&store, in2.clone(), &rootfs, &env, 64);
+        drop(replaced);
+        assert!(store.acquire_verified(&in2).unwrap().is_some());
+
+        // 4. WarmSnapshotStore::open ignores non-64-hex dirs (never deletes them) and sweeps
+        //    both wrong-schema (matching key_hex) and wrong-key_hex (matching schema) entries.
+        let short_hex = byte_root.join("deadbeef");
+        let non_hex_64 = byte_root.join("z".repeat(64));
+        fs::create_dir(&short_hex).unwrap();
+        fs::create_dir(&non_hex_64).unwrap();
+
+        let bad_schema_hex = "a".repeat(64);
+        let bad_schema_dir = byte_root.join(&bad_schema_hex);
+        fs::create_dir(&bad_schema_dir).unwrap();
+        let bad_schema_manifest = WarmSnapshotManifest {
+            schema: WARM_SNAPSHOT_MANIFEST_SCHEMA + 1,
+            key_hex: bad_schema_hex.clone(),
+            inputs: in1.clone(),
+            vmstate_sha256: "0".repeat(64),
+            vmstate_size_bytes: 1,
+            mem_sha256: "0".repeat(64),
+            mem_size_bytes: 1,
+            rootfs_erofs_path: rootfs.to_string_lossy().into_owned(),
+            env_erofs_path: env.to_string_lossy().into_owned(),
+            created_at_unix_ms: 1,
+        };
+        write_manifest_atomic(&bad_schema_dir, &bad_schema_manifest).unwrap();
+
+        let bad_key_hex = "b".repeat(64);
+        let bad_key_dir = byte_root.join(&bad_key_hex);
+        fs::create_dir(&bad_key_dir).unwrap();
+        let bad_key_manifest = WarmSnapshotManifest {
+            schema: WARM_SNAPSHOT_MANIFEST_SCHEMA,
+            key_hex: "c".repeat(64),
+            ..bad_schema_manifest
+        };
+        write_manifest_atomic(&bad_key_dir, &bad_key_manifest).unwrap();
+
+        let reopened = WarmSnapshotStore::open(byte_root, WarmSnapshotConfig::default()).unwrap();
+        assert!(short_hex.is_dir(), "short hex dir must not be deleted");
+        assert!(
+            non_hex_64.is_dir(),
+            "non-hex 64-char dir must not be deleted"
+        );
+        assert!(!bad_schema_dir.exists(), "wrong-schema entry must be swept");
+        assert!(
+            !bad_key_dir.exists(),
+            "mismatched key_hex entry must be swept"
+        );
+        assert!(reopened.contains_key(&k2));
+    }
+
+    #[test]
+    fn non_file_and_non_dir_substitutions_refused_in_seal_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("rootfs.erofs");
+        let env = dir.path().join("env.erofs");
+        fs::write(&rootfs, b"r").unwrap();
+        fs::write(&env, b"e").unwrap();
+        let inputs = test_inputs(
+            "sub",
+            &sha256_file(&rootfs).unwrap(),
+            &sha256_file(&env).unwrap(),
+        );
+        let key = inputs.derive_key();
+
+        // 1. seal_staged_artifact refuses a directory named `vmstate.bin`.
+        let store =
+            WarmSnapshotStore::open(dir.path().join("store"), WarmSnapshotConfig::default())
+                .unwrap();
+        let staged = store.prepare_staging_dir(&key).unwrap();
+        fs::create_dir(staged.path().join("vmstate.bin")).unwrap();
+        fs::write(staged.path().join("mem.bin"), b"m").unwrap();
+        assert!(
+            store
+                .commit_staged(staged, inputs.clone(), &rootfs, &env)
+                .is_err()
+        );
+
+        // 2. verify_entry_on_disk refuses a regular file where `<root>/<key_hex>` dir is expected.
+        let fake_entry = dir.path().join("file-not-dir");
+        fs::write(&fake_entry, b"x").unwrap();
+        assert!(matches!(
+            verify_entry_on_disk(&fake_entry, key, &inputs, None),
+            Err(WarmSnapshotRefusal::SymlinkRefused { .. })
+        ));
+
+        // 3. verify_entry_on_disk refuses a directory where `manifest.json` is expected.
+        let dir_manifest_entry = dir.path().join("dir-manifest");
+        fs::create_dir(&dir_manifest_entry).unwrap();
+        fs::create_dir(dir_manifest_entry.join("manifest.json")).unwrap();
+        assert!(matches!(
+            verify_entry_on_disk(&dir_manifest_entry, key, &inputs, None),
+            Err(WarmSnapshotRefusal::SymlinkRefused { .. })
+        ));
+
+        // 4. verify_backing_file refuses a directory where `vmstate.bin` is expected.
+        let dir_backing = dir.path().join("backing-dir");
+        fs::create_dir(&dir_backing).unwrap();
+        assert!(matches!(
+            verify_backing_file("vmstate.bin", &dir_backing, 0, &"0".repeat(64)),
+            Err(WarmSnapshotRefusal::SymlinkRefused { .. })
+        ));
     }
 }

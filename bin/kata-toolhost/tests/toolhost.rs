@@ -2333,27 +2333,37 @@ fn start_harness_refuses_missing_symlink_non_exec_and_dir_fail_closed() {
         other => panic!("expected ELOOP HarnessSpawnFailed, got {other:?}"),
     }
 
-    // Non-executable regular file (0644) -> EACCES.
-    let mut non_exec = StagedToolhost::start(
-        |dir| {
-            let p = dir.join("kata-harness");
-            std::fs::copy(&real_harness, &p).expect("copy");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        },
-        &[],
-    );
-    let id = non_exec.toolhost.id();
-    non_exec.toolhost.send(&WorkerFrame::StartHarness { id });
-    match non_exec.toolhost.next() {
-        Some(ToolhostFrame::HarnessSpawnFailed {
-            id: answered,
-            errno,
-            ..
-        }) => {
-            assert_eq!(answered, id);
-            assert_eq!(errno, libc::EACCES);
+    // Non-executable regular file (0644 and 0611: group/other exec without owner 0o100) -> EACCES
+    // refused pre-flight by `resolve_harness_binary` (NOT merely kernel `execve`).
+    for bad_mode in [0o644, 0o611] {
+        let mut non_exec = StagedToolhost::start(
+            |dir| {
+                let p = dir.join("kata-harness");
+                std::fs::copy(&real_harness, &p).expect("copy");
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(bad_mode))
+                    .expect("chmod");
+            },
+            &[],
+        );
+        let id = non_exec.toolhost.id();
+        non_exec.toolhost.send(&WorkerFrame::StartHarness { id });
+        match non_exec.toolhost.next() {
+            Some(ToolhostFrame::HarnessSpawnFailed {
+                id: answered,
+                errno,
+                message,
+            }) => {
+                assert_eq!(answered, id);
+                assert_eq!(errno, libc::EACCES);
+                assert!(
+                    message.contains("refusing non-executable harness binary"),
+                    "mode {bad_mode:04o} must fail pre-flight in resolve_harness_binary, got: {message}"
+                );
+            }
+            other => {
+                panic!("expected EACCES HarnessSpawnFailed for mode {bad_mode:04o}, got {other:?}")
+            }
         }
-        other => panic!("expected EACCES HarnessSpawnFailed for non-exec, got {other:?}"),
     }
 
     // Directory named `kata-harness` -> EACCES.
@@ -2877,5 +2887,78 @@ fn harness_flooding_relay_while_worker_pauses_stdout_is_killed_by_shutdown() {
     assert!(
         process_is_gone_esrch(harness_pid),
         "harness {harness_pid} survived Shutdown"
+    );
+}
+
+#[test]
+fn harness_socketpair_distinguishes_clean_eof_from_truncated_header() {
+    use std::io::Read as _;
+
+    let run_case = |script: &str| -> String {
+        let bin_dir = tempfile::tempdir().expect("staged bin dir");
+        let staged_toolhost = bin_dir.path().join("kata-toolhost");
+        std::fs::copy(env!("CARGO_BIN_EXE_kata-toolhost"), &staged_toolhost)
+            .expect("copy kata-toolhost");
+        let harness = bin_dir.path().join("kata-harness");
+        std::fs::write(&harness, script).expect("write mock harness script");
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let home = tempfile::tempdir().expect("toolhost HOME");
+        let mut child = Command::new(&staged_toolhost)
+            .env("HOME", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn staged toolhost");
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut stderr = child.stderr.take().expect("stderr");
+
+        let hello: ToolhostFrame = read_frame(&mut stdout).expect("Hello");
+        assert!(matches!(hello, ToolhostFrame::Hello(_)));
+
+        let send = |stdin: &mut ChildStdin, frame: &WorkerFrame| {
+            let bytes = encode_frame(frame).expect("encode");
+            stdin.write_all(&bytes).expect("write");
+            stdin.flush().expect("flush");
+        };
+        send(&mut stdin, &WorkerFrame::StartHarness { id: RequestId(1) });
+        let mut saw_started = false;
+        let mut saw_exited = false;
+        while !(saw_started && saw_exited) {
+            match read_frame::<_, ToolhostFrame>(&mut stdout).expect("frame") {
+                ToolhostFrame::HarnessStarted { id, .. } => {
+                    assert_eq!(id, RequestId(1));
+                    saw_started = true;
+                }
+                ToolhostFrame::HarnessExited { .. } => {
+                    saw_exited = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        send(&mut stdin, &WorkerFrame::Shutdown { id: RequestId(2) });
+        let bye: ToolhostFrame = read_frame(&mut stdout).expect("Bye");
+        assert!(matches!(bye, ToolhostFrame::Bye { id, .. } if id == RequestId(2)));
+        drop(stdin);
+        let status = child.wait().expect("wait toolhost");
+        assert!(status.success(), "toolhost status: {status}");
+        let mut err_buf = String::new();
+        stderr.read_to_string(&mut err_buf).expect("read stderr");
+        err_buf
+    };
+
+    let clean_stderr = run_case("#!/bin/sh\nexit 0\n");
+    assert!(
+        !clean_stderr.contains("ended inside a frame header"),
+        "clean 0-byte socketpair EOF must not log truncated header: {clean_stderr:?}"
+    );
+
+    let partial_stderr = run_case("#!/bin/sh\nprintf 'AB' >&0\nexit 0\n");
+    assert!(
+        partial_stderr.contains("ended inside a frame header"),
+        "mid-header 2-byte EOF must log truncated header: {partial_stderr:?}"
     );
 }

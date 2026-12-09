@@ -1252,3 +1252,75 @@ async fn await_harness_hello(
         )
     })?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kata_agent::adapter::scope::SessionSeed;
+    use kata_types::execution_contract::{CapsuleBudgets, CapsuleId};
+    use kata_types::primitives::ContentHash;
+
+    #[test]
+    fn session_uuid_sets_version_7_and_rfc4122_variant_across_all_nibble_patterns() {
+        let mut seen_high_version_bits = false;
+        let mut seen_high_variant_bits = false;
+        for nibble in 0_u8..16 {
+            let byte = (nibble << 4) | nibble;
+            let seed = SessionSeed::new(ContentHash::new([byte; 32]));
+            let digest = seed.hash();
+            if digest.as_bytes()[6] & 0xf0 != 0 {
+                seen_high_version_bits = true;
+            }
+            if digest.as_bytes()[8] & 0xc0 != 0 {
+                seen_high_variant_bits = true;
+            }
+            let scope = AttemptScope::new(
+                ulid::Ulid::new(),
+                seed,
+                Vec::new(),
+                CapsuleBudgets {
+                    wall_time_ms: 30_000,
+                    output_bytes: 1 << 20,
+                    memory_bytes: 512 * 1024 * 1024,
+                    process_count: 64,
+                    result_bytes: 4 * 1024 * 1024,
+                    result_entries: 128,
+                    work_delta_bytes: kata_types::execution_contract::CAPSULE_WORK_DELTA_BYTES,
+                    work_delta_entries: kata_types::execution_contract::CAPSULE_WORK_DELTA_ENTRIES,
+                },
+                CapsuleId(ContentHash::new([0; 32])),
+                LiftedSecrets::none(),
+            );
+            let id = session_uuid(&scope);
+            assert_eq!(id.len(), 36, "{id}");
+            assert_eq!(id.as_bytes()[14] as char, '7', "seed {byte}: {id}");
+            assert!(
+                matches!(id.as_bytes()[19] as char, '8' | '9' | 'a' | 'b'),
+                "seed {byte}: {id}"
+            );
+            // Low nibbles of byte 6 and byte 8 must come from the seed digest, never clobbered.
+            let b6 = u8::from_str_radix(&id[14..16], 16).unwrap();
+            let b8 = u8::from_str_radix(&id[19..21], 16).unwrap();
+            assert_eq!(b6, (digest.as_bytes()[6] & 0x0f) | 0x70);
+            assert_eq!(b8, (digest.as_bytes()[8] & 0x3f) | 0x80);
+        }
+        assert!(seen_high_version_bits && seen_high_variant_bits);
+    }
+
+    #[tokio::test]
+    async fn read_toolhost_frame_distinguishes_clean_eof_from_mid_header_eof() {
+        let (tx, rx) = tokio::io::duplex(64);
+        drop(tx);
+        let mut reader: ToolhostReader = Box::new(rx);
+        assert!(read_toolhost_frame(&mut reader).await.unwrap().is_none());
+
+        let (mut tx2, rx2) = tokio::io::duplex(64);
+        tx2.write_all(&[0x00, 0x01]).await.unwrap();
+        drop(tx2);
+        let mut reader2: ToolhostReader = Box::new(rx2);
+        let err = read_toolhost_frame(&mut reader2)
+            .await
+            .expect_err("truncated 2-byte header must error");
+        assert!(err.contains("EOF mid-header"), "got: {err}");
+    }
+}

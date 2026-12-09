@@ -223,8 +223,8 @@ impl WebhookStore {
     /// [`WebhookError::Config`] for each refusal above (naming the recourse), and
     /// any SQLite failure.
     pub fn open(state_dir: &Path) -> Result<Self, WebhookError> {
-        prepare_state_dir(state_dir)?;
-        let path = state_dir.join(DB_FILE);
+        let target_dir = prepare_state_dir(state_dir)?;
+        let path = target_dir.join(DB_FILE);
         let fresh = prepare_db_file(&path)? || refuse_foreign_header(&path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -610,24 +610,94 @@ fn require_owner_only(
     Ok(())
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Refuse any existing symlink or non-directory component (leaf or ancestor)
+/// along `state_dir` before creating or opening anything beneath it.
+fn reject_symlink_or_nondir_ancestors(state_dir: &Path) -> Result<(), WebhookError> {
+    let check_walk = |walk_path: &Path| -> Result<(), WebhookError> {
+        let mut cur = PathBuf::new();
+        for comp in walk_path.components() {
+            cur.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(WebhookError::Config(format!(
+                            "webhook state path {} component {} is not a real directory (a \
+                             symlink or a file)",
+                            state_dir.display(),
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(WebhookError::Config(format!(
+                        "webhook state path {}: {error}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    check_walk(state_dir)?;
+    if state_dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        check_walk(&lexical_normalize_path(state_dir))?;
+    }
+    Ok(())
+}
+
 /// Create `state_dir` `0700` when absent; otherwise require a real, owner-only
-/// directory.
-fn prepare_state_dir(state_dir: &Path) -> Result<(), WebhookError> {
+/// directory (with zero symlink or non-directory ancestors).
+fn prepare_state_dir(state_dir: &Path) -> Result<PathBuf, WebhookError> {
     use std::os::unix::fs::DirBuilderExt;
-    let meta = match std::fs::symlink_metadata(state_dir) {
+    if state_dir.as_os_str().is_empty() {
+        return Err(WebhookError::Config(
+            "webhook state path must not be empty".to_owned(),
+        ));
+    }
+    reject_symlink_or_nondir_ancestors(state_dir)?;
+    let target = lexical_normalize_path(state_dir);
+    let meta = match std::fs::symlink_metadata(&target) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(state_dir)
+                .create(&target)
                 .map_err(|error| {
                     WebhookError::Config(format!(
                         "create webhook state directory {}: {error}",
                         state_dir.display()
                     ))
                 })?;
-            std::fs::symlink_metadata(state_dir).map_err(|error| {
+            std::fs::symlink_metadata(&target).map_err(|error| {
                 WebhookError::Config(format!(
                     "webhook state path {}: {error}",
                     state_dir.display()
@@ -641,13 +711,14 @@ fn prepare_state_dir(state_dir: &Path) -> Result<(), WebhookError> {
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !meta.file_type().is_dir() {
         return Err(WebhookError::Config(format!(
             "webhook state path {} is not a real directory (a symlink or a file)",
             state_dir.display()
         )));
     }
-    require_owner_only(state_dir, &meta, "0700")
+    require_owner_only(state_dir, &meta, "0700")?;
+    Ok(target)
 }
 
 /// Create `webhooks.db` `0600` when absent (returning `true`); otherwise require
@@ -883,5 +954,142 @@ mod tests {
             let err = WebhookStore::open(&fresh).unwrap_err().to_string();
             assert!(err.contains("not a regular file"), "{err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_ancestor_state_dir_is_refused_without_touching_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing_0700 = target.join("existing");
+        std::fs::create_dir(&existing_0700).unwrap();
+        std::fs::set_permissions(&existing_0700, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link = dir.path().join("ancestor-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Non-existent nested leaf beneath a symlinked ancestor must be refused
+        // before DirBuilder creates anything inside the symlink target.
+        let err = WebhookStore::open(&link.join("nested/state"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(!target.join("nested").exists());
+        assert_eq!(mode(&target), 0o755);
+
+        // Existing 0700 leaf reached through a symlinked ancestor must also be refused.
+        let err = WebhookStore::open(&link.join("existing"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(!existing_0700.join(DB_FILE).exists());
+
+        // Trailing slash on a leaf symlink must still be refused (not followed).
+        let trailing = PathBuf::from(format!("{}/", link.display()));
+        let err = WebhookStore::open(&trailing).unwrap_err().to_string();
+        assert!(err.contains("not a real directory"), "{err}");
+        assert!(!target.join(DB_FILE).exists());
+
+        // Dangling symlink ancestor must be refused cleanly.
+        let dangling = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+        let err = WebhookStore::open(&dangling.join("state"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a real directory"), "{err}");
+
+        // Regular file ancestor must be refused cleanly.
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        let err = WebhookStore::open(&file.join("state"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a real directory"), "{err}");
+
+        // Missing intermediate segment collapsing onto an existing loose 0755 dir must refuse.
+        let err = WebhookStore::open(&target.join("ghost/.."))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("0700"), "{err}");
+        assert!(!target.join("ghost").exists());
+        assert_eq!(mode(&target), 0o755);
+
+        // Unreadable (0000) ancestor must surface a config error rather than treating EACCES as absent.
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked_anc = reject_symlink_or_nondir_ancestors(&blocked.join("child"));
+        let blocked_err = WebhookStore::open(&blocked.join("child"));
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(blocked_anc.is_err(), "ancestor check must fail on EACCES");
+        assert!(blocked_err.is_err(), "unreadable ancestor must fail closed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopen_crash_empty_db_foreign_v0_truncated_header_and_wal_sidecar_checks() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Re-opening a valid v1 store while its `-wal`/`-shm` sidecars exist must succeed.
+        let live_state = dir.path().join("live-state");
+        {
+            let store = WebhookStore::open(&live_state).unwrap();
+            store
+                .claim("d-reopen", "ping", "h", &["t".to_owned()])
+                .unwrap();
+            // Open a second handle while the first still holds WAL/SHM sidecars on disk.
+            let reopened = WebhookStore::open(&live_state).unwrap();
+            assert_eq!(reopened.deliveries("d-reopen").unwrap().len(), 1);
+        }
+
+        // 2. A symlinked `-wal` sidecar alongside an existing db must be refused.
+        let wal_target = dir.path().join("wal-target");
+        std::fs::write(&wal_target, b"").unwrap();
+        let wal_path = live_state.join("webhooks.db-wal");
+        let _ = std::fs::remove_file(&wal_path);
+        std::os::unix::fs::symlink(&wal_target, &wal_path).unwrap();
+        let err = WebhookStore::open(&live_state).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        // 3. A 0-byte 0600 `webhooks.db` (crash before first write) initializes cleanly.
+        let empty_state = dir.path().join("empty-db-state");
+        std::fs::create_dir(&empty_state).unwrap();
+        std::fs::set_permissions(&empty_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let empty_db = empty_state.join(DB_FILE);
+        std::fs::write(&empty_db, b"").unwrap();
+        std::fs::set_permissions(&empty_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let store = WebhookStore::open(&empty_state).expect("0-byte db recovers as fresh");
+        assert!(store.claim("d0", "ping", "h", &["t".to_owned()]).is_ok());
+
+        // 4. A foreign SQLite DB with user_version = 0 must be refused untouched.
+        let v0_state = dir.path().join("v0-state");
+        std::fs::create_dir(&v0_state).unwrap();
+        std::fs::set_permissions(&v0_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let v0_db = v0_state.join(DB_FILE);
+        let conn = Connection::open(&v0_db).unwrap();
+        conn.execute_batch("CREATE TABLE foreign_t (x);").unwrap();
+        drop(conn);
+        std::fs::set_permissions(&v0_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = Sha256::digest(std::fs::read(&v0_db).unwrap());
+        let err = WebhookStore::open(&v0_state).unwrap_err().to_string();
+        assert!(err.contains("version 0"), "{err}");
+        assert_eq!(Sha256::digest(std::fs::read(&v0_db).unwrap()), before);
+
+        // 5. A truncated (< 100 byte) SQLite magic header must be refused cleanly without panic.
+        let trunc_state = dir.path().join("trunc-state");
+        std::fs::create_dir(&trunc_state).unwrap();
+        std::fs::set_permissions(&trunc_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trunc_db = trunc_state.join(DB_FILE);
+        std::fs::write(&trunc_db, b"SQLite format 3\0short-truncated!").unwrap();
+        std::fs::set_permissions(&trunc_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = WebhookStore::open(&trunc_state).unwrap_err().to_string();
+        assert!(err.contains("not a SQLite database"), "{err}");
     }
 }

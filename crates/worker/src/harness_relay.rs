@@ -2941,6 +2941,11 @@ mod tests {
             "/v1/responses?redirect=https://evil.example",
             "/v1/responses#frag",
             "/v1/responses\r\nX-Injected: 1",
+            "/v1/responses\x01",
+            "/v1/./responses",
+            "/v1/responses?a=%00",
+            "/v1/responses?a=%0d",
+            "/v1/responses?a=%0a",
             "/v1\\responses",
             "responses",
         ] {
@@ -3019,5 +3024,753 @@ mod tests {
             err.contains("unsupported request content-encoding"),
             "{err}"
         );
+
+        // Exact max_bytes boundary passes for both plain and gzip bodies.
+        let (_, eq_plain) = decode_gateway_request_body_capped(plain, None, plain.len())
+            .expect("plain body at exact max_bytes must pass");
+        assert_eq!(eq_plain, plain);
+        let (_, eq_gz) = decode_gateway_request_body_capped(&gz, Some("gzip"), plain.len())
+            .expect("gzip body at exact max_bytes must pass");
+        assert_eq!(eq_gz, plain);
+
+        // Multi-chunk gzip payload (> 16 KiB scratch buffer) under cap decodes completely.
+        let multi = vec![b'Z'; 40_000];
+        let multi_gz = compress(&multi, 15 + 16);
+        let (_, decoded_multi) =
+            decode_gateway_request_body_capped(&multi_gz, Some("gzip"), 65_536)
+                .expect("multi-chunk gzip under cap must decode");
+        assert_eq!(decoded_multi, multi);
+
+        // Truncated gzip stream fails closed instead of returning partial plaintext.
+        let truncated_gz = &gz[..gz.len().saturating_sub(10)];
+        let err = decode_gateway_request_body_capped(truncated_gz, Some("gzip"), 4096)
+            .expect_err("truncated gzip stream must fail");
+        assert!(err.contains("invalid gzip body"), "{err}");
+    }
+
+    fn test_gateway_auth(login_mode: LoginMode, use_websocket: bool) -> WorkerAuth {
+        WorkerAuth::Gateway(Box::new(GatewayAuthConfig {
+            base_url: "https://gw.example.test".to_owned(),
+            slice_id: "s".to_owned(),
+            attempt_id: "a".to_owned(),
+            node_signing_key: kata_crypto::SigningKey::from_seed([0x11; 32]),
+            node_incarnation: 1,
+            login_mode,
+            cf_access: None,
+            refill_requester: None,
+            use_websocket,
+        }))
+    }
+
+    fn seed_oauth_logins() -> (tempfile::TempDir, WorkerAuth, WorkerAuth, WorkerAuth) {
+        use base64::Engine as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let logins = kata_login_store::logins_dir(dir.path());
+        std::fs::create_dir_all(&logins).unwrap();
+        std::fs::set_permissions(&logins, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let far_secs = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap() + 7200;
+        let far_ms = far_secs * 1000;
+
+        let write_json = |file: kata_login_store::LoginFile, value: serde_json::Value| {
+            let p = file.path(&logins);
+            std::fs::write(&p, value.to_string()).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write_json(
+            kata_login_store::LoginFile::OpenAiChatGpt,
+            serde_json::json!({
+                "revision": 1,
+                "state": {
+                    "credential": {
+                        "access_token": "chatgpt-tok",
+                        "refresh_token": "chatgpt-ref",
+                        "account_id": "acct-1",
+                        "expires_at": far_ms
+                    }
+                }
+            }),
+        );
+        write_json(
+            kata_login_store::LoginFile::AnthropicClaude,
+            serde_json::json!({
+                "revision": 1,
+                "state": {
+                    "state": {
+                        "kind": "Ready",
+                        "token": {
+                            "access": "claude-tok",
+                            "refresh": "claude-ref",
+                            "expires_at": far_ms
+                        }
+                    }
+                }
+            }),
+        );
+        write_json(
+            kata_login_store::LoginFile::GoogleAiPlan,
+            serde_json::json!({
+                "client": {
+                    "client_id": "plan-client",
+                    "client_secret": "plan-secret"
+                },
+                "access_token": "plan-tok",
+                "refresh_token": "plan-ref",
+                "expires_at": far_secs,
+                "dpop_key": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1_u8; 32])
+            }),
+        );
+
+        let issuer = kata_login_store::Issuer::default();
+        let chatgpt = kata_login_store::load_for_provider(
+            &logins,
+            AdapterKind::NanocodeOpenai,
+            kata_types::metering::CredentialMode::Subscription,
+            None,
+            &issuer,
+        )
+        .unwrap()
+        .auth;
+        let claude = kata_login_store::load_for_provider(
+            &logins,
+            AdapterKind::NanocodeAnthropic,
+            kata_types::metering::CredentialMode::Subscription,
+            None,
+            &issuer,
+        )
+        .unwrap()
+        .auth;
+        let ai_plan = kata_login_store::load_for_provider(
+            &logins,
+            AdapterKind::NanocodeAntigravity,
+            kata_types::metering::CredentialMode::Subscription,
+            Some(&AgentProviderConfig::GoogleAiPlan { base_url: None }),
+            &issuer,
+        )
+        .unwrap()
+        .auth;
+        (dir, chatgpt, claude, ai_plan)
+    }
+
+    #[test]
+    fn transport_mode_url_helpers_and_upstream_resolution_cover_all_providers_and_rewrites() {
+        let (_dir, chatgpt, claude, ai_plan) = seed_oauth_logins();
+        let ep = Endpoint::default();
+        let openai_key = WorkerAuth::OpenAiApiKey("sk-oai".into());
+        let anth_key = WorkerAuth::AnthropicApiKey("sk-ant".into());
+        let goog_key = WorkerAuth::GoogleApiKey("goog-k".into());
+
+        // URL helpers.
+        assert_eq!(
+            custom_anthropic_messages_url("https://a.test/"),
+            "https://a.test/v1/messages"
+        );
+        assert_eq!(
+            custom_anthropic_messages_url("https://a.test/v1/"),
+            "https://a.test/v1/messages"
+        );
+        assert_eq!(
+            custom_anthropic_messages_url("https://a.test/v1/messages"),
+            "https://a.test/v1/messages"
+        );
+        assert_eq!(ws_base_from_url("ws://a.test/").unwrap(), "ws://a.test");
+        assert_eq!(ws_base_from_url("wss://a.test/").unwrap(), "wss://a.test");
+        assert_eq!(vertex_base_url("global"), VERTEX_GLOBAL_BASE_URL);
+        assert_eq!(
+            vertex_base_url("us-central1"),
+            "https://us-central1-aiplatform.googleapis.com"
+        );
+
+        // derive_transport_mode across Gateway WS, Anthropic Gateway/OAuth, and Google AI Plan.
+        assert_eq!(
+            derive_transport_mode(
+                AdapterKind::NanocodeOpenai,
+                None,
+                &test_gateway_auth(LoginMode::ChatGptOAuth, true),
+                &ep,
+            )
+            .unwrap(),
+            ModelTransportMode::ChatGptSubscriptionWebSocket
+        );
+        assert_eq!(
+            derive_transport_mode(
+                AdapterKind::NanocodeOpenai,
+                None,
+                &test_gateway_auth(LoginMode::ApiKey, true),
+                &ep,
+            )
+            .unwrap(),
+            ModelTransportMode::OpenAiResponsesWebSocket
+        );
+        assert_eq!(
+            derive_transport_mode(
+                AdapterKind::NanocodeAnthropic,
+                None,
+                &test_gateway_auth(LoginMode::ClaudeOAuth, false),
+                &ep,
+            )
+            .unwrap(),
+            ModelTransportMode::AnthropicMessagesSubscription
+        );
+        assert_eq!(
+            derive_transport_mode(
+                AdapterKind::NanocodeAnthropic,
+                None,
+                &test_gateway_auth(LoginMode::ApiKey, false),
+                &ep,
+            )
+            .unwrap(),
+            ModelTransportMode::AnthropicMessagesApiKey
+        );
+        assert_eq!(
+            derive_transport_mode(AdapterKind::NanocodeAnthropic, None, &claude, &ep).unwrap(),
+            ModelTransportMode::AnthropicMessagesSubscription
+        );
+        assert_eq!(
+            derive_transport_mode(
+                AdapterKind::NanocodeAntigravity,
+                Some(&AgentProviderConfig::GoogleAiPlan { base_url: None }),
+                &ai_plan,
+                &ep,
+            )
+            .unwrap(),
+            ModelTransportMode::GoogleAiPlan
+        );
+
+        // OpenAI provider routing: OpenRouter, Cloudflare, CloudflareGateway, OpencodeGo, ChatGPT.
+        let or_chat = AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+            app_title: Some("kata".into()),
+            app_url: Some("https://kata.test".into()),
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&or_chat),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiChatCompletions,
+            "POST",
+            "/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(r.url, format!("{OPENROUTER_API_BASE_URL}/chat/completions"));
+        assert!(
+            r.extra_headers
+                .contains(&("x-openrouter-title".into(), "kata".into()))
+        );
+        assert!(
+            r.extra_headers
+                .contains(&("http-referer".into(), "https://kata.test".into()))
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                Some(&or_chat),
+                &openai_key,
+                &ep,
+                RelayedProtocol::OpenAiChatCompletions,
+                "POST",
+                "/v1/chat/completions",
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                Some(&or_chat),
+                &openai_key,
+                &ep,
+                RelayedProtocol::OpenAiChatCompletions,
+                "POST",
+                "/responses",
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                Some(&or_chat),
+                &openai_key,
+                &ep,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/responses",
+            )
+            .is_err()
+        );
+
+        let or_resp = AgentProviderConfig::Openrouter {
+            api: Some(OpenAiGatewayApi::Responses),
+            base_url: None,
+            app_title: Some("   ".into()),
+            app_url: Some(String::new()),
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&or_resp),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiResponses,
+            "POST",
+            "/responses",
+        )
+        .unwrap();
+        assert_eq!(r.url, format!("{OPENROUTER_API_BASE_URL}/responses"));
+        assert!(r.extra_headers.is_empty());
+
+        let cf_resp = AgentProviderConfig::Cloudflare {
+            account_id: "acct".into(),
+            gateway_id: Some("gw1".into()),
+            api: None,
+            base_url: None,
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&cf_resp),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiResponses,
+            "POST",
+            "/v1/responses",
+        )
+        .unwrap();
+        assert_eq!(
+            r.url,
+            format!("{CLOUDFLARE_API_BASE_URL}/acct/ai/v1/responses")
+        );
+        assert_eq!(
+            r.extra_headers,
+            vec![("cf-aig-gateway-id".into(), "gw1".into())]
+        );
+
+        let cf_chat = AgentProviderConfig::Cloudflare {
+            account_id: "acct".into(),
+            gateway_id: Some("gw1".into()),
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&cf_chat),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiChatCompletions,
+            "POST",
+            "/v1/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(
+            r.url,
+            format!("{CLOUDFLARE_API_BASE_URL}/acct/ai/v1/chat/completions")
+        );
+        assert!(r.extra_headers.is_empty());
+
+        let cf_gw_byok = AgentProviderConfig::CloudflareGateway {
+            account_id: "acct".into(),
+            gateway_id: "gw".into(),
+            byok_alias: Some("alias1".into()),
+            base_url: None,
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&cf_gw_byok),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiResponses,
+            "POST",
+            "/responses",
+        )
+        .unwrap();
+        assert_eq!(
+            r.direct_auth_override,
+            DirectAuthOverride::CloudflareGatewayByok
+        );
+        assert_eq!(
+            r.extra_headers,
+            vec![("cf-aig-byok-alias".into(), "alias1".into())]
+        );
+
+        let cf_gw_plain = AgentProviderConfig::CloudflareGateway {
+            account_id: "acct".into(),
+            gateway_id: "gw".into(),
+            byok_alias: Some("  ".into()),
+            base_url: None,
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeOpenai,
+            Some(&cf_gw_plain),
+            &openai_key,
+            &ep,
+            RelayedProtocol::OpenAiResponses,
+            "POST",
+            "/responses",
+        )
+        .unwrap();
+        assert_eq!(r.direct_auth_override, DirectAuthOverride::Standard);
+        assert!(r.extra_headers.is_empty());
+
+        let go_chat = AgentProviderConfig::OpencodeGo {
+            api: Some(OpenAiGatewayApi::Chat),
+            base_url: None,
+        };
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                Some(&go_chat),
+                &openai_key,
+                &ep,
+                RelayedProtocol::OpenAiChatCompletions,
+                "POST",
+                "/chat/completions",
+            )
+            .unwrap()
+            .url,
+            format!("{OPENCODE_GO_API_BASE_URL}/chat/completions")
+        );
+        let go_resp = AgentProviderConfig::OpencodeGo {
+            api: None,
+            base_url: None,
+        };
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                Some(&go_resp),
+                &openai_key,
+                &ep,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/responses",
+            )
+            .unwrap()
+            .url,
+            format!("{OPENCODE_GO_API_BASE_URL}/responses")
+        );
+
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeOpenai,
+                None,
+                &chatgpt,
+                &ep,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/responses",
+            )
+            .unwrap()
+            .url,
+            format!("{CHATGPT_API_BASE_URL}/responses")
+        );
+        assert_eq!(
+            resolve_upstream_ws_url(AdapterKind::NanocodeOpenai, None, &openai_key, &ep).unwrap(),
+            OPENAI_WS_URL
+        );
+
+        // Anthropic paths, query preservation, and ClaudeOAuth beta query.
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeAnthropic,
+            None,
+            &anth_key,
+            &ep,
+            RelayedProtocol::AnthropicMessages,
+            "POST",
+            "/messages?foo=1",
+        )
+        .unwrap();
+        assert_eq!(r.url, format!("{ANTHROPIC_MESSAGES_URL}?foo=1"));
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAnthropic,
+                None,
+                &anth_key,
+                &ep,
+                RelayedProtocol::AnthropicMessages,
+                "POST",
+                "/v1/other",
+            )
+            .is_err()
+        );
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeAnthropic,
+            None,
+            &claude,
+            &ep,
+            RelayedProtocol::AnthropicMessages,
+            "POST",
+            "/v1/messages?extra=2",
+        )
+        .unwrap();
+        assert_eq!(r.url, ANTHROPIC_SUBSCRIPTION_MESSAGES_URL);
+
+        // Antigravity / Google AI Plan / AntigravityGateway / Vertex / VertexExpress / Gemini.
+        let plan_cfg = AgentProviderConfig::GoogleAiPlan { base_url: None };
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&plan_cfg),
+                &ai_plan,
+                &ep,
+                RelayedProtocol::GoogleAiPlan,
+                "GET",
+                "/v1beta/interactions/123",
+            )
+            .unwrap()
+            .url,
+            format!("{GEMINI_DEFAULT_BASE_URL}/v1beta/interactions/123")
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&plan_cfg),
+                &ai_plan,
+                &ep,
+                RelayedProtocol::GoogleAiPlan,
+                "POST",
+                "/v1beta/models/gemini:generateContent",
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&plan_cfg),
+                &ai_plan,
+                &ep,
+                RelayedProtocol::GoogleGemini,
+                "POST",
+                "/v1beta/interactions/123",
+            )
+            .is_err()
+        );
+
+        let agy_gw = AgentProviderConfig::AntigravityGateway {
+            base_url: "https://agy.test".into(),
+        };
+        for ok_path in [
+            "/v1beta/models/m:generateContent",
+            "/v1beta/cachedContents/c1",
+        ] {
+            let r = resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&agy_gw),
+                &goog_key,
+                &ep,
+                RelayedProtocol::GoogleAntigravity,
+                "POST",
+                ok_path,
+            )
+            .unwrap();
+            assert_eq!(r.url, format!("https://agy.test{ok_path}"));
+            assert_eq!(
+                r.direct_auth_override,
+                DirectAuthOverride::GoogleBearerToken
+            );
+        }
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&agy_gw),
+                &goog_key,
+                &ep,
+                RelayedProtocol::GoogleAntigravity,
+                "POST",
+                "/v1/evil",
+            )
+            .is_err()
+        );
+
+        let vertex = AgentProviderConfig::Vertex {
+            project: "host-proj".into(),
+            location: Some("us-central1".into()),
+            base_url: None,
+        };
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeAntigravity,
+            Some(&vertex),
+            &goog_key,
+            &ep,
+            RelayedProtocol::GoogleGemini,
+            "POST",
+            "/v1/projects/evil/locations/bad/publishers/google/models/g:generateContent",
+        )
+        .unwrap();
+        assert_eq!(
+            r.url,
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/host-proj/locations/us-central1/publishers/google/models/g:generateContent"
+        );
+        assert_eq!(
+            r.extra_headers,
+            vec![("x-goog-user-project".into(), "host-proj".into())]
+        );
+        let r = resolve_upstream_http(
+            AdapterKind::NanocodeAntigravity,
+            Some(&vertex),
+            &goog_key,
+            &ep,
+            RelayedProtocol::GoogleGemini,
+            "DELETE",
+            "/v1/projects/evil/locations/bad/cachedContents/c1",
+        )
+        .unwrap();
+        assert_eq!(
+            r.url,
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/host-proj/locations/us-central1/cachedContents/c1"
+        );
+        for bad_vertex in [
+            "/v1/projects/evil/notlocations/bad/publishers/google/models/g",
+            "/v1/projects/evil/locations/bad",
+            "/v1/projects/evil/locations/bad/secrets/x",
+            "/v1beta/models/g:generateContent",
+        ] {
+            assert!(
+                resolve_upstream_http(
+                    AdapterKind::NanocodeAntigravity,
+                    Some(&vertex),
+                    &goog_key,
+                    &ep,
+                    RelayedProtocol::GoogleGemini,
+                    "POST",
+                    bad_vertex,
+                )
+                .is_err(),
+                "bad vertex path must refuse: {bad_vertex}"
+            );
+        }
+
+        let vex = AgentProviderConfig::VertexExpress { base_url: None };
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&vex),
+                &goog_key,
+                &ep,
+                RelayedProtocol::GoogleGemini,
+                "POST",
+                "/v1/publishers/google/models/g:generateContent",
+            )
+            .unwrap()
+            .url,
+            format!("{VERTEX_GLOBAL_BASE_URL}/v1/publishers/google/models/g:generateContent")
+        );
+        assert!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&vex),
+                &goog_key,
+                &ep,
+                RelayedProtocol::GoogleGemini,
+                "POST",
+                "/v1beta/models/g:generateContent",
+            )
+            .is_err()
+        );
+
+        let custom_gem = AgentProviderConfig::CustomEndpoint {
+            base_url: "https://gem.custom.test".into(),
+        };
+        assert_eq!(
+            resolve_upstream_http(
+                AdapterKind::NanocodeAntigravity,
+                Some(&custom_gem),
+                &goog_key,
+                &ep,
+                RelayedProtocol::GoogleGemini,
+                "GET",
+                "/v1beta/cachedContents/c1",
+            )
+            .unwrap()
+            .url,
+            "https://gem.custom.test/v1beta/cachedContents/c1"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_refuses_duplicate_pending_stream_and_oversize_chunk_silently_drops_tail() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut relay = HarnessModelRelay::new(
+            AdapterKind::NanocodeOpenai,
+            None,
+            WorkerAuth::OpenAiApiKey("sk-test".into()),
+            Endpoint::default(),
+            tx,
+            Arc::new(Mutex::new(IssuanceWatermark::clean())),
+            Arc::new(RwLock::new(Vec::new())),
+        )
+        .unwrap();
+
+        // 1. Duplicate stream_id while still pending in `pending_http` must be refused unsent.
+        relay
+            .handle_http_head(
+                1,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                &[],
+            )
+            .await;
+        relay
+            .handle_http_head(
+                1,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                &[],
+            )
+            .await;
+        let dup_err = rx.try_recv().expect("duplicate stream error");
+        assert!(
+            matches!(dup_err, WorkerToHarness::HttpError { stream_id: 1, ref detail, unsent: true, .. } if detail.contains("relay_duplicate_stream")),
+            "{dup_err:?}"
+        );
+        relay.pending_http.remove(&1);
+        relay.rejected_http.remove(&1);
+
+        // 2. Exact MAX_GATEWAY_DECODED_BODY_BYTES is accepted; +1 byte with end=false emits
+        //    relay_body_too_large and inserts stream_id into rejected_http so tail end=true is
+        //    silently dropped instead of emitting relay_unknown_stream.
+        relay
+            .handle_http_head(
+                2,
+                RelayedProtocol::OpenAiResponses,
+                "POST",
+                "/v1/responses",
+                &[],
+            )
+            .await;
+        relay
+            .pending_http
+            .get_mut(&2)
+            .unwrap()
+            .body
+            .resize(MAX_GATEWAY_DECODED_BODY_BYTES - 1, b'a');
+        relay
+            .handle_http_chunk(2, Chunk::new(vec![b'b']).unwrap(), false)
+            .await;
+        assert!(rx.try_recv().is_err(), "exact max_bytes must not error");
+        assert_eq!(
+            relay.pending_http.get(&2).unwrap().body.len(),
+            MAX_GATEWAY_DECODED_BODY_BYTES
+        );
+
+        // One more byte overflows MAX_GATEWAY_DECODED_BODY_BYTES.
+        relay
+            .handle_http_chunk(2, Chunk::new(vec![b'c']).unwrap(), false)
+            .await;
+        let big_err = rx.try_recv().expect("oversize error");
+        assert!(
+            matches!(big_err, WorkerToHarness::HttpError { stream_id: 2, ref detail, unsent: true, .. } if detail.contains("relay_body_too_large")),
+            "{big_err:?}"
+        );
+        // Follow-up chunk with end=true must be silently ignored via rejected_http.
+        relay
+            .handle_http_chunk(2, Chunk::new(vec![b'd']).unwrap(), true)
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "trailing chunk after rejected overflow must not emit relay_unknown_stream"
+        );
+        assert!(!relay.rejected_http.contains(&2));
     }
 }
