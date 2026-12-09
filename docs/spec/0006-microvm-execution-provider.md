@@ -304,10 +304,13 @@ mode; `jailer` mode stays on cold boot fail-closed):
   string equality).
 - **Cross-node Cloudflare R2 warm snapshot & EROFS sync (`crates/content-plane/src/firecracker_r2.rs`):**
   - `R2WarmSnapshotSync` stores portable snapshots under
-    `fc-snapshots/v1/<key_hex>/{vmstate.bin,mem.bin,manifest.json}` using
-    streamed uploads/downloads (bounded RSS, SHA-256 verified) with
-    `manifest.json` written **LAST** as the atomic commit point and idempotent
-    `HEAD manifest.json` deduplication.
+    `fc-snapshots/v2/<key_hex>/{vmstate.bin,mem.bin.zst,manifest.json}`
+    (`FC_SNAPSHOTS_PREFIX = "fc-snapshots/v2"`, `WARM_SNAPSHOT_MANIFEST_SCHEMA = 3`)
+    using streaming zstd compression (`zstd`, bounded RSS, dual compressed +
+    uncompressed SHA-256 verification, and a fail-closed decompression-bomb cap
+    refusing any stream where `written > expected_mem_bytes`), with `manifest.json`
+    written **LAST** as the atomic commit point and idempotent `HEAD manifest.json`
+    deduplication.
   - `R2ErofsEnvIndex` stores deterministic environment indexes at
     `fc-envs/v1/<environment_id>.json` (`ErofsEnvManifest`) referencing CAS
     blobs at `cas/<aa>/<sha256>.sha256`.
@@ -315,13 +318,14 @@ mode; `jailer` mode stays on cold boot fail-closed):
     1. Ensure deterministic local `runtime.erofs` & `env.erofs` exist (fetching
        `env.erofs` via `R2ErofsEnvIndex` when configured),
     2. Local `WarmSnapshotStore` hit (SHA-256 + `host_cpu_compat` verified),
-    3. R2 `R2WarmSnapshotSync::fetch_to_store` hit (verifies `schema == 2`,
+    3. R2 `R2WarmSnapshotSync::fetch_to_store` hit (verifies `schema == 3`,
        `key_hex`, `WarmSnapshotKeyInputs` including `host_cpu_compat` BEFORE
-       downloading `mem.bin`, streams + SHA-256-verifies into `StagedSnapshotDir`,
-       commits atomically `0444`/`0600`),
+       downloading `mem.bin.zst`, streams zstd decompression with
+       `written <= expected_mem_bytes` + dual compressed/uncompressed SHA-256
+       verification into `StagedSnapshotDir`, commits atomically `0444`/`0600`),
     4. Cold capture (stripped of `build_cache_socket` and `egress_allow`) +
        asynchronous background R2 publish (`env.erofs` + `vmstate.bin` ->
-       `mem.bin` -> `manifest.json` last).
+       `mem.bin.zst` -> `manifest.json` last).
 - **Atomic on-disk store & pinned LRU (`<state_dir>/fc-snapshots/<key_hex>/`, or `<worker_state>/fc-snapshots/<key_hex>/` via `with_default_warm_snapshots`):**
   - Root and entry directories are owner-only (`0700`); `WarmSnapshotStore::open`
     fails closed if an existing root path is a symlink, non-directory, wrong UID,

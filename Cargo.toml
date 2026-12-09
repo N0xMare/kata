@@ -582,6 +582,17 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
+# Dedicated size-optimized profile for `kata-control-wasm` (`wasm32-wasip1`),
+# leaving native Linux `release` builds untouched while cutting Cloudflare
+# ControlDO isolate cold-start size cleanly.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"
+
 # MEASURED: four cold `cargo build --tests --workspace` runs into a scratch
 # `CARGO_TARGET_DIR`, ONE AT A TIME on an otherwise idle 128-core, single-NVMe
 # host, varying only the debuginfo settings:

@@ -419,7 +419,7 @@ async function serveStaticCockpitAsset(
     const headers: Record<string, string> = {
       ...baseHeaders,
       "content-type": "application/javascript; charset=utf-8",
-      "cache-control": "public, max-age=31536000, immutable",
+      "cache-control": "public, no-cache",
       etag,
     };
     if (ifNoneMatchMatches(ifNoneMatch, etag)) {
@@ -438,7 +438,7 @@ async function serveStaticCockpitAsset(
     const headers: Record<string, string> = {
       ...baseHeaders,
       "content-type": "text/css; charset=utf-8",
-      "cache-control": "public, max-age=31536000, immutable",
+      "cache-control": "public, no-cache",
       etag,
     };
     if (ifNoneMatchMatches(ifNoneMatch, etag)) {

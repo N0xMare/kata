@@ -6367,9 +6367,22 @@ cloudflare-gateway-deploy *args:
     node cloudflare/gateway/deploy.mjs {{args}}
 
 # Build the pure-Rust `wasm32-wasip1` control-plane engine (`kata-control-wasm.wasm`)
-# loaded by Cloudflare `ControlDO` (ADR 0009 Part 2).
+# loaded by Cloudflare `ControlDO` (ADR 0009 Part 2) under the dedicated size-optimized
+# `wasm-release` profile, optionally running `wasm-opt -Oz` when installed.
 control-wasm-build:
-    cargo build -p kata-control-wasm --target wasm32-wasip1 --release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p kata-control-wasm --target wasm32-wasip1 --profile wasm-release
+    wasm="target/wasm32-wasip1/wasm-release/kata-control-wasm.wasm"
+    if command -v wasm-opt >/dev/null 2>&1; then
+        wasm-opt -Oz \
+            --enable-bulk-memory \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            --enable-nontrapping-float-to-int \
+            -o "${wasm}.opt" "$wasm"
+        mv "${wasm}.opt" "$wasm"
+    fi
 
 # Run the zero-dependency Node TypeScript Native-vs-WASM differential parity
 # and full `ControlDO` suite (`cloudflare/control/`), plus deploy dry-run.

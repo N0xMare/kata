@@ -241,7 +241,7 @@ async fn embedded_cockpit_html_and_assets_serve_exact_bytes_headers_and_304() {
             resp.headers()
                 .get(CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("public, max-age=31536000, immutable"),
+            Some("public, no-cache"),
             "GET {uri} Cache-Control"
         );
         assert_eq!(

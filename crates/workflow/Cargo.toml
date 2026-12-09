@@ -67,6 +67,7 @@ kata-test-utils = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+kata-control-core.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 kata-test-utils.workspace = true
 # `deterministic` and `stage_stalled_tests` run bodies under `run_seeded`.

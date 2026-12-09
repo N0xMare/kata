@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use kata_program::schedule::CronSchedule;
+use kata_control_core::cron::CronSchedule;
 use kata_types::bundle::SourceBundle;
 use kata_types::target::TargetSpec;
 use serde::{Deserialize, Serialize};

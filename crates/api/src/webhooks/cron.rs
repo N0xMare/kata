@@ -1,9 +1,9 @@
 //! The cron bridge: 5-field UTC cron triggers feeding the delivery ledger.
 //!
-//! The expression grammar and evaluator are the engine's own
-//! [`kata_program::schedule::CronSchedule`] (the one `schedule(cron=..)` packs
-//! use): `min hour dom month dow` in UTC, each field `*`, `N`, `A-B`, `*/S`,
-//! `A-B/S` or a comma list of those.
+//! Expression grammar, next-fire evaluation, due-slot matching, and slot keys
+//! delegate directly to the shared sans-IO [`kata_control_core::cron`] engine
+//! so native `kata-control` and Cloudflare `ControlDO` evaluate identical UTC
+//! schedules.
 //!
 //! # At most one admission per slot
 //!
@@ -16,15 +16,13 @@
 //! `MissedPolicy::Skip`'s.
 
 use chrono::{DateTime, TimeZone, Utc};
-use kata_program::schedule::CronSchedule;
-
-const MINUTE_MS: u64 = 60_000;
+pub use kata_control_core::cron::{CronSchedule, due_slot, slot_key, slot_label};
 
 /// The first matching minute strictly after `after`.
 ///
 /// # Errors
 ///
-/// Returns a message when the expression matches no minute within a year.
+/// Returns a message when the expression matches no minute within the search horizon.
 pub fn next_fire_after(
     schedule: &CronSchedule,
     after: DateTime<Utc>,
@@ -35,34 +33,6 @@ pub fn next_fire_after(
     Utc.timestamp_millis_opt(next_ms)
         .single()
         .ok_or_else(|| format!("cron instant {next_ms} is out of range"))
-}
-
-/// The slot due at `now_ms`: the start of the minute containing `now_ms`, when
-/// that minute matches `schedule`.
-#[must_use]
-pub fn due_slot(schedule: &CronSchedule, now_ms: u64) -> Option<u64> {
-    let minute_start = now_ms - now_ms % MINUTE_MS;
-    // `next_after` is strictly-after, so ask from one millisecond before.
-    let candidate = schedule.next_after(minute_start.checked_sub(1)?).ok()?;
-    (candidate == minute_start).then_some(minute_start)
-}
-
-/// The ledger key of `trigger_id`'s slot at `minute_ms`.
-#[must_use]
-pub fn slot_key(trigger_id: &str, minute_ms: u64) -> String {
-    format!("cron:{trigger_id}:{}", slot_label(minute_ms))
-}
-
-/// `YYYY-MM-DDTHH:MMZ` for a minute instant.
-#[must_use]
-pub fn slot_label(minute_ms: u64) -> String {
-    i64::try_from(minute_ms)
-        .ok()
-        .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-        .map_or_else(
-            || minute_ms.to_string(),
-            |at| at.format("%Y-%m-%dT%H:%MZ").to_string(),
-        )
 }
 
 #[cfg(test)]

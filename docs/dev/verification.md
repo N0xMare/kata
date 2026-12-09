@@ -292,7 +292,8 @@ those flushes past 5 s and the gate went red on rotating TIMEOUTs and `database 
 locked`; the same disk at 40% flushes at p99 1.3 ms. The persistent target dirs are
 bounded by age, not by a number: after every snapshot (`scripts/gate-snapshot.sh`) and
 nightly run (`scripts/nightly.sh`, its own worktree) `scripts/prune-target.sh` deletes every
-artifact no build has read in 3 days (snapshot) or 7 (nightly) — where `cargo-sweep` is on
+artifact no build has read in 1 day (snapshot, `GATE_SNAPSHOT_SWEEP_DAYS`, with
+`CARGO_INCREMENTAL=0` exported by default for detached snapshots) or 7 (nightly) — where `cargo-sweep` is on
 PATH (`nix develop` carries it) and the target is not on a `noatime` mount; otherwise the
 prune line says SKIPPED and nothing bounds the dir. The snapshot's `summary.txt` records
 that line, the target's size and its `target/debug/deps` entry count before and after, so

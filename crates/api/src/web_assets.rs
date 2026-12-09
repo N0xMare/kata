@@ -29,7 +29,7 @@ const APP_JS: &[u8] = include_bytes!("../web-dist/assets/app.js");
 const APP_CSS: &[u8] = include_bytes!("../web-dist/assets/app.css");
 
 const CACHE_NO_CACHE: &str = "no-cache";
-const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const CACHE_REVALIDATE: &str = "public, no-cache";
 
 struct EmbeddedAsset {
     bytes: &'static [u8],
@@ -69,11 +69,11 @@ static INDEX_ASSET: EmbeddedAsset =
 static APP_JS_ASSET: EmbeddedAsset = EmbeddedAsset::new(
     APP_JS,
     "application/javascript; charset=utf-8",
-    CACHE_IMMUTABLE,
+    CACHE_REVALIDATE,
     false,
 );
 static APP_CSS_ASSET: EmbeddedAsset =
-    EmbeddedAsset::new(APP_CSS, "text/css; charset=utf-8", CACHE_IMMUTABLE, false);
+    EmbeddedAsset::new(APP_CSS, "text/css; charset=utf-8", CACHE_REVALIDATE, false);
 
 fn matches_if_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     let Ok(expected) = etag.to_str() else {

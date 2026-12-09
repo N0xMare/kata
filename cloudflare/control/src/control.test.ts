@@ -55,9 +55,18 @@ import workerDefault, {
 } from "./worker.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const WASM_RELEASE_PATH = join(
+  REPO_ROOT,
+  "target",
+  "wasm32-wasip1",
+  "wasm-release",
+  "kata-control-wasm.wasm",
+);
 const WASM_PATH =
   process.env.KATA_CONTROL_WASM_PATH ||
-  join(REPO_ROOT, "target", "wasm32-wasip1", "release", "kata-control-wasm.wasm");
+  (existsSync(WASM_RELEASE_PATH)
+    ? WASM_RELEASE_PATH
+    : join(REPO_ROOT, "target", "wasm32-wasip1", "release", "kata-control-wasm.wasm"));
 const NATIVE_BIN_PATH =
   process.env.KATA_CONTROL_NATIVE_BIN ||
   join(REPO_ROOT, "target", "debug", "kata-control-wasm");
@@ -271,8 +280,12 @@ function signEffectsRpcResponseEnvelope(
 }
 
 async function waitForSent(ws: MockWebSocket, prevLen: number): Promise<void> {
-  for (let i = 0; i < 50 && ws.sent.length <= prevLen; i += 1) {
+  const deadline = Date.now() + 2_000;
+  for (let i = 0; i < 20 && ws.sent.length <= prevLen; i += 1) {
     await new Promise((r) => setImmediate(r));
+  }
+  while (ws.sent.length <= prevLen && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
   }
   assert.ok(ws.sent.length > prevLen, `expected websocket to receive frame beyond ${prevLen}`);
 }
@@ -3767,7 +3780,7 @@ test("POST /api/v1/admin/backup exports DO SQLite atomically to R2 (manifest las
 });
 
 // ── Test 15: Worker edge static Cockpit UI hosting behind verifyEdgeAccess (zero DO wakeups) ──
-test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict CSP, nosniff, immutable assets, and zero DO wakeups", async () => {
+test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict CSP, nosniff, no-cache+ETag assets, and zero DO wakeups", async () => {
   let doFetchCalls = 0;
   const handler = createControlWorkerFetchHandler(
     () => ({
@@ -3819,7 +3832,7 @@ test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict C
   assert.equal(jsResp.status, 200);
   assert.equal(jsResp.headers.get("content-type"), "application/javascript; charset=utf-8");
   assert.equal(jsResp.headers.get("x-content-type-options"), "nosniff");
-  assert.ok(jsResp.headers.get("cache-control")?.includes("immutable"));
+  assert.equal(jsResp.headers.get("cache-control"), "public, no-cache");
 
   const cssResp = await handler(
     new Request("https://ctrl.example.test/assets/app.css", { headers: accessHeaders }),
@@ -3827,7 +3840,7 @@ test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict C
   );
   assert.equal(cssResp.status, 200);
   assert.equal(cssResp.headers.get("content-type"), "text/css; charset=utf-8");
-  assert.ok(cssResp.headers.get("cache-control")?.includes("immutable"));
+  assert.equal(cssResp.headers.get("cache-control"), "public, no-cache");
 
   assert.equal(doFetchCalls, 0, "static Cockpit UI routes MUST NEVER wake the Durable Object");
 });

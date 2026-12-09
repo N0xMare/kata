@@ -197,59 +197,89 @@ challenge-response handshake implemented identically by native `kata-control`,
     trigger admission-mirror and `gateway_generation` reconciliation automatically on
     connect.
 
-### 3. Dual-Target Native + Rust→WASM `ControlDO` Architecture
+### 3. Dual-Target Native + Rust→WASM `ControlDO` Architecture (Full Option A DAG Runner)
 
 To eliminate semantic drift between native Linux `kata-control` and Cloudflare Edge
-`ControlDO`, all pure control-plane decision logic lives in one `#![forbid(unsafe_code)]`
-sans-IO crate compiled to both `x86_64-unknown-linux-gnu` and `wasm32-wasip1`:
+`ControlDO`, all pure IR, template rendering, cron evaluation, capsule assembly, and
+12-construct DAG stepping logic lives in two `#![forbid(unsafe_code)]`, WASM-clean
+crates compiled identically to `x86_64-unknown-linux-gnu` and `wasm32-wasip1`:
 
-- **`crates/control-core`:** Reuses `kata-types` and `kata-crypto` directly with zero
-  ambient clock, RNG, env, or I/O. Exposes a single deterministic entry point
-  `dispatch(ControlCoreCommand) -> ControlCoreResponse` parameterized by explicit
-  `now_ms`, `now_boottime_ns`, and `rng_hex`, covering:
-  - Canonical `CONTROL_DO_SCHEMA_VERSION = 1` SQLite DDL (`executions`,
-    `execution_transitions`, `execution_approvals`, `execution_steering`, `nodes`,
-    `node_leases`, `gateway_slices`, `adopted_gateway_marks`, `gateway_budget_scopes`,
-    `api_audit_log`, `compile_requests`).
+- **`crates/program-ir` (`kata-program-ir`):** Zero-`starlark`, zero-filesystem
+  `ExecutionProgram` IR, canonical deterministic `kahns_sort` (`BTreeMap`/`IndexMap`),
+  and fuel-bounded `minijinja` template rendering shared by `kata-program` and
+  `kata-control-core`.
+- **`crates/control-core` (`kata-control-core`):** Reuses `kata-types`, `kata-crypto`,
+  `kata-program-ir`, and `ulid` directly with zero ambient clock, RNG, env, or I/O.
+  Exposes a single deterministic entry point `dispatch(ControlCoreCommand) ->
+  ControlCoreResponse` parameterized by explicit `now_ms`, `now_boottime_ns`, and
+  `rng_hex`, covering:
+  - Canonical `CONTROL_DO_SCHEMA_VERSION = 2` (`control-v2`) SQLite DDL with fail-closed
+    `v1` refusal (`executions` with `stepper_snapshot_json`, `execution_transitions`,
+    `execution_approvals`, `execution_steering`, `execution_stepper_events`,
+    `execution_timers`, `execution_input_waits`, `execution_children`, `cas_objects`,
+    `triggers`, `webhook_deliveries`, `nodes`, `node_leases`, `gateway_slices`,
+    `adopted_gateway_marks`, `gateway_budget_scopes`, `api_audit_log`,
+    `compile_requests`).
+  - Complete 12-construct sans-IO DAG stepper (`crates/control-core/src/stepper/`:
+    `init_dag`, `step_dag`, `replay_dag`, `verify_compiled_program`, `next_cron_fire`)
+    supporting parallel fan-out/fan-in, conditionals, approval gates with guidance,
+    timers, human input waits, loops with `max_iterations`/quorum/`OnMaxAction`/rollover,
+    `OwnedPaths`, subworkflows, budget halts, and byte-exact deterministic replay.
+  - Pure sans-IO canonical capsule & wire frame builder
+    (`crates/control-core/src/capsule.rs::assemble_capsule_dispatch`) producing
+    canonical `Capsule` bytes, empty `TreeManifest` bytes, real ULIDs, and exact
+    `ControlToNodeFrame::Dispatch(DispatchFrame::Capsule(CapsuleAssignment))`
+    (`#[serde(deny_unknown_fields)]`) verified against real Rust wire decoders.
+  - Shared 5-field UTC cron engine (`crates/control-core/src/cron.rs`, also delegated
+    to by native `crates/api/src/webhooks/{cron,trigger}.rs`).
   - `kata.v2.api.token` Ed25519 verification and 4-tier RBAC (`Viewer < Submitter <
     Operator < Admin`) + repo/workflow allowlists + per-principal spend caps.
   - `NodeHello` v3 verification (`kata.node.session.v3\0`), ADR 0008 availability &
-    suspend-window fencing, `ControlWelcome` signing, and intake settlement
-    (`LostWithoutExternalEffect`, `DeferToMarks`, `UncertainStop`).
-  - ADR 0009 `TunnelHello` / `TunnelWelcome` verification & signing for
-    `/internal/effects-ws` and `/internal/gateway-ws`.
-  - Deterministic placement (`Oci` / `MicroVm`, `BUILD_CACHE_CAPABILITY`, fail-closed
-    `always_on_worker_unavailable` on intermittent nodes), per-`gateway_id` escrow
-    accounting, approval guidance (`<= 16 KiB`), live steering, and DAG lifecycle.
-- **`crates/control-wasm` (`wasm32-wasip1`):** Thin `#![forbid(unsafe_code)]` WASI
-  Preview 1 binary reading bounded JSON commands from `stdin` (8 MiB cap) and writing
-  responses to `stdout`. Its compiled import table is verified in CI to contain ONLY
-  `wasi_snapshot_preview1` stdio/args/env/exit imports (zero `clock_time_get`, zero
-  `random_get`, zero socket/path I/O).
-- **`cloudflare/control/` (`ControlDO` + Worker):**
-  - Thin ~80-line zero-dependency WASI Preview 1 `wasm-bridge.ts` executing
-    `control_wasm.wasm` identically in Node 26 and Cloudflare `workerd`, refusing any
-    non-stdio import.
-  - `ControlDO` owns Durable Object SQLite (`ctx.storage.sql`) with `control-core`'s
-    canonical DDL, accepts WebSockets via **WebSocket Hibernation**
-    (`ctx.acceptWebSocket(ws, [tag])` for `node:<id>`, `effects:<id>`, `gateway:<id>`)
-    for zero idle wall-clock billing, and drives lease expiry sweeps via **DO Alarms**
-    (`alarm()`).
-  - Native-vs-WASM differential parity tests run identical vectors through native
-    `kata-control-wasm` and `wasm-bridge.ts`, asserting byte-for-byte identical JSON.
+    suspend-window fencing, `ControlWelcome` signing, intake settlement, and ADR 0009
+    `TunnelHello` / `TunnelWelcome` verification & signing (including signed
+    `member_transfer_mode = "presigned_r2"` for zero-RAM effects callbacks).
+- **`crates/control-wasm` (`wasm32-wasip1`, `[profile.wasm-release]` + optional `wasm-opt -Oz`):**
+  Thin `#![forbid(unsafe_code)]` WASI Preview 1 binary reading bounded JSON commands
+  from `stdin` (16 MiB cap) and writing responses to `stdout`. Its compiled import table
+  is verified in CI (`crates/control-wasm/tests/wasm_contract.rs`) to contain ONLY the
+  closed allowlist `fd_read`, `fd_write`, `environ_get`, `environ_sizes_get`,
+  `proc_exit`, and `random_get` (from `libstd` SipHash `RandomState` initialization;
+  stubbed in `wasm-bridge.ts` with a fixed deterministic `0x5a` fill — NEVER
+  `crypto.getRandomValues` — with zero `clock_time_get`, `poll_oneoff`, `path_*`, or
+  `sock_*`).
+- **`cloudflare/control/` (`ControlDO` + Worker, modularized ESM):**
+  - Clean ESM modules (`types.ts`, `crypto-utils.ts`, `r2-presign.ts`, `wasm-bridge.ts`,
+    `control-do.ts`, `worker.ts`) plus bundled `crates/api/web-dist/` Cockpit UI assets
+    served from the Worker edge behind `verifyEdgeAccess` (`public, no-cache` + strong
+    SHA-256 `ETag` → `304`, strict CSP, `nosniff`, zero DO wakeups; `deploy.mjs` fails
+    closed on non-`--dry-run` deploys if `web-dist` is absent).
+  - Single-transaction atomic stepper/gate/timer/effect persistence across DO
+    hibernation, durable `dispatch_retry` alarm wakes, fail-closed `410` on
+    `/content/v1/blobs/*` & `/objects/*`, dual-auth `/content/v1/presign/*`
+    (`KATA_CONTENT_PLANE_TOKEN` or Ed25519 `kata.v2.api.token`), Ed25519-signed
+    `EffectsRpcRequest`/`ServerFrame` interop with zero-RAM presigned R2 callbacks,
+    Hibernatable `/api/v1/events/ws` (auth frame, zero query-string tokens, monotonic
+    `rowid` global replay), GitHub HMAC-SHA256 webhooks (`github:<delivery_id>`, `503`
+    retry release) + durable cron DO Alarms, and atomic `POST /api/v1/admin/backup`
+    exporting non-secret SQLite tables to R2 (`manifest.json` last, zero private keys).
 
-### 4. Digest-Verified Starlark Evaluation Offload
+### 4. Digest-Verified & Ed25519-Signed Starlark Evaluation Offload
 
 Because Cloudflare Workers disallow spawning `kata-eval-child` (and Starlark execution
 in untrusted bundles belongs inside a Linux seccomp sandbox), `ControlDO` offloads
 bundle compilation to a connected `kata-node` over `/internal/node-ws`:
 
-- `ControlToNodeFrame::CompileBundle { request_id, bundle_digest_hex, source_files, entry_file, inputs_json }`
-- `NodeToControlFrame::BundleCompiled { request_id, bundle_digest_hex, program_digest_hex, program_json, error }`
+- `ControlToNodeFrame::CompileBundle { request_id, bundle_digest_hex, source_files, entry_file, inputs_json, subworkflows, expected_program_hash, deployment_facts_json }`
+- `NodeToControlFrame::BundleCompiled { request_id, bundle_digest_hex, program_digest_hex, program_json, error, signature_hex }` (bounded at `MAX_WS_COMPILE_BUNDLE_RESULT_BYTES = 900 KiB`)
 - `kata-node` recomputes the canonical sorted BLAKE3 `bundle_digest_hex` fail-closed
   before touching `kata-eval-child`, enforces bounded source size (`<= 4 MiB`) and clean
   relative paths (zero `..`, absolute paths, or NUL bytes), runs sandboxed
-  `kata-eval-child`, and returns `BundleCompiled` with deterministic `program_digest_hex`.
+  `kata-eval-child`, and signs `BundleCompiled` with its Ed25519 node key under domain
+  `COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN = b"kata-compile-bundle-result-v1\0"`.
+- `ControlDO` runs WASM `verify_compiled_program` (verifying the node Ed25519 signature
+  against `nodes.public_key_hex`, `EXECUTION_PROGRAM_SCHEMA_VERSION`, carried
+  seven-axis execution classes, and re-derived `program_hash`) **before** writing
+  `compile_requests.status = 'compiled'`, preventing compile-cache poisoning.
 
 ## Consequences
 

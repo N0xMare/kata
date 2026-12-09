@@ -253,11 +253,18 @@ fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
 }
 
 fn prebuilt_release_wasm_if_fresh(root: &Path) -> Option<PathBuf> {
-    let candidate = root
-        .join("target")
-        .join("wasm32-wasip1")
-        .join("release")
-        .join("kata-control-wasm.wasm");
+    let candidate = [
+        root.join("target")
+            .join("wasm32-wasip1")
+            .join("wasm-release")
+            .join("kata-control-wasm.wasm"),
+        root.join("target")
+            .join("wasm32-wasip1")
+            .join("release")
+            .join("kata-control-wasm.wasm"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
     let wasm_mtime = std::fs::metadata(&candidate).ok()?.modified().ok()?;
     for rel in [
         "crates/control-core/src",
@@ -312,7 +319,8 @@ fn ensure_release_wasm() -> PathBuf {
             "kata-control-wasm",
             "--target",
             "wasm32-wasip1",
-            "--release",
+            "--profile",
+            "wasm-release",
             "--target-dir",
         ])
         .arg(&target_dir)
@@ -326,7 +334,7 @@ fn ensure_release_wasm() -> PathBuf {
     );
     let wasm_path = target_dir
         .join("wasm32-wasip1")
-        .join("release")
+        .join("wasm-release")
         .join("kata-control-wasm.wasm");
     assert!(
         wasm_path.is_file(),

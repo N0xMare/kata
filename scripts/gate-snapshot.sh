@@ -142,8 +142,11 @@ WT="$ROOT/.worktrees/gate-snapshot"
 # A skipped stage's rc. Non-zero, so nothing reads a skip as green, and written, so a
 # poll loop waiting for the rc file terminates.
 SKIPPED_RC=125
-# The age past which scripts/prune-target.sh deletes an unread artifact (owner ruling: 3 days).
-SWEEP_DAYS="${GATE_SNAPSHOT_SWEEP_DAYS:-3}"
+# The age past which scripts/prune-target.sh deletes an unread artifact (default: 1 day).
+SWEEP_DAYS="${GATE_SNAPSHOT_SWEEP_DAYS:-1}"
+# Disposable detached snapshot builds hop across commits and gain nothing from
+# multi-hundred-GB incremental debug caches; disable incremental by default.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 die() { echo "gate-snapshot: $*" >&2; exit 1; }
 

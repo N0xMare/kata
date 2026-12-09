@@ -383,23 +383,32 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      loading (`--openai-api-key-file` / `--anthropic-api-key-file`). Shipped binaries in
      `flake.nix` are now strictly the 5 split-plane binaries: `kata`, `kata-control`,
      `kata-gateway`, `kata-effects`, `kata-worker`.
-   - **6B (Build-cache proxy & ADR 0003 S4 landed; remaining future work):** Scoped hermetic capsule
+   - **6B (Build-cache proxy, ADR 0003 S4, and ADR 0009 `ControlDO` landed):** Scoped hermetic capsule
      build-cache proxy (`crates/build-cache-proxy`, `crates/content-plane/src/build_cache.rs`,
      `crates/worker/src/build_cache_bridge.rs` — `sccache` WebDAV + Bazel/REAPI `/cas` & `/ac`
      + `/kv` over Local CAS and R2 SigV4 with per-stage permits and OCI `SCM_RIGHTS` handoff;
-     see [`docs/spec/0007-capsule-build-cache-proxy.md`](0007-capsule-build-cache-proxy.md))
-     and in-capsule `kata-harness` (ADR 0003 S4: `bin/kata-harness`, `kata-toolhost` v3,
-     `kata-harness-protocol` v2, host-side `HarnessModelRelay` + `CapsuleHarnessAdapter`,
-     and zero-nanocode `kata-worker`) have landed. Remaining future work: optional
-     Durable Object `ControlDO`.
+     see [`docs/spec/0007-capsule-build-cache-proxy.md`](0007-capsule-build-cache-proxy.md)),
+     in-capsule `kata-harness` (ADR 0003 S4: `bin/kata-harness`, `kata-toolhost` v3,
+     `kata-harness-protocol` v2, host-side `HarnessModelRelay` + cancel-safe
+     `CapsuleHarnessAdapter`, and zero-nanocode `kata-worker`), and full Option A
+     Cloudflare Edge `ControlDO` (`crates/program-ir`, `crates/control-core` + `crates/control-wasm`,
+     `cloudflare/control/`, signed `TunnelWelcome.member_transfer_mode = "presigned_r2"`
+     for zero-RAM `PresignedR2CallbackMemberStore` callbacks, dual-auth `/content/v1/presign/*`
+     accepting `KATA_CONTENT_PLANE_TOKEN` or Ed25519 `kata.v2.api.token`, Ed25519-signed
+     `CompileBundle`/`BundleCompiled`, and embedded Cockpit UI in both native
+     `crates/api/src/web_assets.rs` and `cloudflare/control/src/worker.ts`; see
+     [`docs/spec/0009-edge-control-plane.md`](0009-edge-control-plane.md)) have landed.
 
 ## Alternatives considered
 
-- **`workers-rs` (Rust → WASM) for Cloudflare Workers/DOs.** Rejected for v1. `workers-rs`
-  cannot link `tokio`, `rusqlite`, `axum`, or `reqwest`, lags native Cloudflare DO
-  SQLite / WebSocket Hibernation / streaming APIs, and copies streamed LLM/blob chunks
-  across the JS↔WASM boundary. Thin TypeScript under `cloudflare/` locked to Rust
-  `schemars` contracts is simpler and zero-copy for streaming.
+- **Full-runtime `workers-rs` (Rust → WASM) for I/O in Cloudflare Workers/DOs.** Rejected.
+  `workers-rs` cannot link `tokio`, `rusqlite`, `axum`, or `reqwest`, lags native
+  Cloudflare DO SQLite / WebSocket Hibernation / streaming APIs, and copies streamed
+  LLM/blob chunks across the JS↔WASM boundary. Instead, `cloudflare/gateway/` stays thin
+  TypeScript over streaming I/O, while `cloudflare/control/` combines a thin TypeScript
+  I/O shell (`DO SQLite`, Hibernatable WS, Alarms, WebCrypto SigV4 R2 presigning) with
+  one shared pure-Rust sans-IO `kata-control-wasm` (`wasm32-wasip1`) decision core
+  compiled from `crates/program-ir` + `crates/control-core` (see ADR 0009).
 - **Keep BLAKE3 for CAS and run a Cloudflare CAS Worker.** Rejected. Hashing every
   uploaded blob in Worker JS/WASM CPU adds a Worker to deploy, burns CPU quota, and adds
   a third-party hash dependency; `sha2::Sha256` unlocks native R2 storage-layer

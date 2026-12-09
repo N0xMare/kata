@@ -51,13 +51,16 @@ import { assertSansIoWasmImports } from "./src/wasm-bridge.ts";
 import { parsePinnedGatewayPubkeys } from "./src/control-do.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const DEFAULT_WASM_PATH = join(
+const WASM_RELEASE_PATH = join(
   REPO_ROOT,
   "target",
   "wasm32-wasip1",
-  "release",
+  "wasm-release",
   "kata-control-wasm.wasm",
 );
+const DEFAULT_WASM_PATH = existsSync(WASM_RELEASE_PATH)
+  ? WASM_RELEASE_PATH
+  : join(REPO_ROOT, "target", "wasm32-wasip1", "release", "kata-control-wasm.wasm");
 
 function isHex64(value) {
   return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value.trim());
@@ -420,12 +423,19 @@ const workerPlaceholder = "const BUNDLED_CONTROL_WASM";
 const webAssetsPlaceholder = "const BUNDLED_WEB_ASSETS";
 const webAssetsBundle = loadBundledWebAssetsModule(opts.dryRun);
 const modules = {
+  "types.js": compileModule("cloudflare/control/src/types.ts", []),
   "wasm-bridge.js": compileModule("cloudflare/control/src/wasm-bridge.ts", []),
   "r2-presign.js": compileModule("cloudflare/control/src/r2-presign.ts", []),
+  "crypto-utils.js": compileModule("cloudflare/control/src/crypto-utils.ts", [
+    ["./r2-presign.ts", "./r2-presign.js"],
+    ["./types.ts", "./types.js"],
+  ]),
   "web-assets.js": webAssetsBundle.code,
   "control-do.js": compileModule("cloudflare/control/src/control-do.ts", [
     ["./wasm-bridge.ts", "./wasm-bridge.js"],
     ["./r2-presign.ts", "./r2-presign.js"],
+    ["./types.ts", "./types.js"],
+    ["./crypto-utils.ts", "./crypto-utils.js"],
   ]),
   "worker.js": compileModule("cloudflare/control/src/worker.ts", [
     ["./control-do.ts", "./control-do.js"],
