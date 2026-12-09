@@ -7,11 +7,13 @@
 //! # Layout & crash-window invariants
 //!
 //! * **Warm snapshots (`R2WarmSnapshotSync`):**
-//!   - `<prefix/>fc-snapshots/v1/<key_hex>/vmstate.bin` (streamed upload/download)
-//!   - `<prefix/>fc-snapshots/v1/<key_hex>/mem.bin` (streamed upload/download;
-//!     never buffered into RAM so worker RSS stays bounded on large guest RAM)
-//!   - `<prefix/>fc-snapshots/v1/<key_hex>/manifest.json` (**written LAST** as
-//!     the atomic commit point; an interrupted upload leaves no visible snapshot)
+//!   - `<prefix/>fc-snapshots/v2/<key_hex>/vmstate.bin` (streamed upload/download)
+//!   - `<prefix/>fc-snapshots/v2/<key_hex>/mem.bin.zst` (streamed zstd upload/download;
+//!     never buffered into RAM so worker RSS stays bounded on large guest RAM, and
+//!     decompressed to `mem.bin` locally for `O_RDONLY` + `MAP_PRIVATE` CoW)
+//!   - `<prefix/>fc-snapshots/v2/<key_hex>/manifest.json` (**written LAST** as
+//!     the atomic commit point with `mem_zstd_sha256` + `mem_zstd_size_bytes`
+//!     stamped; an interrupted upload leaves no visible snapshot)
 //! * **EROFS environments (`R2ErofsEnvIndex`):**
 //!   - `<prefix/>cas/<aa>/<sha256>.sha256` (immutable content-addressed EROFS blob)
 //!   - `<prefix/>fc-envs/v1/<environment_id>.json` (`ErofsEnvManifest`, written
@@ -22,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
-use std::io::Read as _;
+use std::io::{BufWriter, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,7 +45,7 @@ use crate::r2_sigv4::{
 };
 
 /// Default key prefix segment for Firecracker warm snapshots in R2.
-pub const FC_SNAPSHOTS_PREFIX: &str = "fc-snapshots/v1";
+pub const FC_SNAPSHOTS_PREFIX: &str = "fc-snapshots/v2";
 
 /// Default key prefix segment for Firecracker EROFS environment manifests in R2.
 pub const FC_ENVS_PREFIX: &str = "fc-envs/v1";
@@ -54,8 +56,24 @@ pub const FC_SNAPSHOT_MANIFEST_NAME: &str = "manifest.json";
 /// Firecracker serialized VM device/CPU state filename.
 pub const FC_SNAPSHOT_VMSTATE_NAME: &str = "vmstate.bin";
 
-/// Firecracker guest memory snapshot filename.
+/// Local uncompressed Firecracker guest memory snapshot filename (`O_RDONLY` + `MAP_PRIVATE`).
 pub const FC_SNAPSHOT_MEM_NAME: &str = "mem.bin";
+
+/// Zstd-compressed Firecracker guest memory snapshot filename stored in R2.
+pub const FC_SNAPSHOT_MEM_ZST_NAME: &str = "mem.bin.zst";
+
+/// Zstd compression level used when streaming `mem.bin` to R2 as `mem.bin.zst`.
+pub const FC_MEM_ZSTD_LEVEL: i32 = 3;
+
+/// Required `WarmSnapshotManifest.schema` version for `fc-snapshots/v2/`.
+const FC_SNAPSHOT_MANIFEST_SCHEMA: u64 = 3;
+
+/// Streaming chunk size (64 KiB) for hashing, zstd I/O, and bounded channel handoff.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Bounded in-flight chunk slots between HTTP download and blocking zstd decoder
+/// (~256 KiB max in flight).
+const ZSTD_STREAM_CHANNEL_CAPACITY: usize = 4;
 
 const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const S3_SERVICE: &str = "s3";
@@ -509,6 +527,202 @@ impl R2StreamTransport {
         .await
     }
 
+    /// Stream a zstd-compressed R2 object (`mem.bin.zst`) directly into an
+    /// uncompressed local `dest_path` (`mem.bin`) without buffering either the
+    /// compressed or decompressed blob in RAM.
+    ///
+    /// Enforces exact compressed `Content-Length` and compressed SHA-256 on the
+    /// HTTP stream, feeds a bounded 4-slot (~256 KiB) channel into a blocking
+    /// single-frame `zstd::stream::read::Decoder` with a hard per-chunk
+    /// decompression-bomb cap (`written <= expected_uncompressed_bytes`),
+    /// refuses trailing bytes after the frame, verifies exact uncompressed
+    /// length and uncompressed SHA-256, and removes partial `dest_path` on any
+    /// error. Returns `Ok(None)` on HTTP 404.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_zstd_file_streamed_verified(
+        &self,
+        object_key: &str,
+        dest_path: &Path,
+        expected_compressed_sha256: &str,
+        expected_compressed_bytes: u64,
+        expected_uncompressed_sha256: &str,
+        expected_uncompressed_bytes: u64,
+    ) -> Result<Option<u64>, ContentError> {
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "GET",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: None,
+            })?;
+            let mut resp = self.client.get(&signed.url).send().await.map_err(|err| {
+                ContentError::BackendUnavailable(format!(
+                    "R2 streamed GET `{object_key}` transport: {}",
+                    err.without_url()
+                ))
+            })?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let body = read_error_body_snippet(resp).await;
+                return Err(classify_http_status_error(
+                    "streamed GET",
+                    object_key,
+                    status,
+                    body,
+                ));
+            }
+
+            // Reject mismatched compressed `Content-Length` upfront before
+            // creating `dest_path` or spawning the decoder thread.
+            if let Some(declared_len) = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                && declared_len != expected_compressed_bytes
+            {
+                return Err(ContentError::InvalidRequest(format!(
+                    "R2 object `{object_key}` Content-Length {declared_len} != expected {expected_compressed_bytes}"
+                )));
+            }
+
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "create parent dir `{}`: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+
+            // Bounded 4-slot channel (~256 KiB in flight with 64 KiB slices)
+            // bridging async HTTP chunks into the blocking zstd decoder with
+            // cooperative backpressure and zero Tokio worker blocking.
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<axum::body::Bytes>(ZSTD_STREAM_CHANNEL_CAPACITY);
+            let decode_dest = dest_path.to_path_buf();
+            let decode_key = object_key.to_owned();
+            let expected_raw_sha = expected_uncompressed_sha256.to_owned();
+            let decode_task = tokio::task::spawn_blocking(move || {
+                decode_zstd_stream_to_file(
+                    rx,
+                    &decode_dest,
+                    &decode_key,
+                    &expected_raw_sha,
+                    expected_uncompressed_bytes,
+                )
+            });
+
+            let mut compressed_hasher = Sha256::new();
+            let mut compressed_read: u64 = 0;
+            let mut producer_err: Option<ContentError> = None;
+            let mut producer_reached_eof = false;
+
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(mut chunk)) => {
+                        compressed_read = compressed_read.saturating_add(chunk.len() as u64);
+                        if compressed_read > expected_compressed_bytes {
+                            producer_err = Some(ContentError::InvalidRequest(format!(
+                                "R2 object `{object_key}` exceeded expected compressed length \
+                                 {expected_compressed_bytes} bytes"
+                            )));
+                            break;
+                        }
+                        compressed_hasher.update(&chunk);
+                        let mut channel_closed = false;
+                        while !chunk.is_empty() {
+                            let take = chunk.len().min(STREAM_CHUNK_BYTES);
+                            let slice = chunk.split_to(take);
+                            if tx.send(slice).await.is_err() {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                        if channel_closed {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        producer_reached_eof = true;
+                        break;
+                    }
+                    Err(err) => {
+                        producer_err = Some(ContentError::BackendUnavailable(format!(
+                            "R2 streamed GET `{object_key}` chunk read: {}",
+                            err.without_url()
+                        )));
+                        break;
+                    }
+                }
+            }
+            // Drop sender before awaiting decoder so EOF propagates cleanly.
+            drop(tx);
+
+            let decode_join = decode_task.await.map_err(|err| {
+                ContentError::BackendUnavailable(format!("zstd decode task failed: {err}"))
+            });
+
+            if let Some(err) = producer_err {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(err);
+            }
+
+            let decode_res = match decode_join {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(err);
+                }
+            };
+
+            if producer_reached_eof {
+                if compressed_read != expected_compressed_bytes {
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(ContentError::InvalidRequest(format!(
+                        "R2 object `{object_key}` compressed length {compressed_read} != expected \
+                         {expected_compressed_bytes}"
+                    )));
+                }
+                let actual_compressed_sha = hex::encode(compressed_hasher.finalize());
+                if actual_compressed_sha != expected_compressed_sha256 {
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(ContentError::InvalidRequest(format!(
+                        "R2 object `{object_key}` compressed sha256 `{actual_compressed_sha}` != \
+                         expected `{expected_compressed_sha256}`"
+                    )));
+                }
+            }
+
+            let written = match decode_res {
+                Ok(written) => written,
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(dest_path).await;
+                    return Err(err);
+                }
+            };
+
+            if !producer_reached_eof {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(ContentError::InvalidRequest(format!(
+                    "R2 object `{object_key}` zstd stream ended before compressed EOF"
+                )));
+            }
+
+            Ok(Some(written))
+        })
+        .await
+    }
+
     async fn delete_object(&self, object_key: &str) -> Result<bool, ContentError> {
         retry_transient(|| async {
             let signed = presign_s3_request(&PresignParams {
@@ -672,7 +886,7 @@ impl R2StreamTransport {
 }
 
 /// Cross-node Cloudflare R2 synchronization client for portable Firecracker
-/// warm snapshots (`fc-snapshots/v1/<key_hex>/{vmstate.bin,mem.bin,manifest.json}`).
+/// warm snapshots (`fc-snapshots/v2/<key_hex>/{vmstate.bin,mem.bin.zst,manifest.json}`).
 #[derive(Clone, Debug)]
 pub struct R2WarmSnapshotSync {
     transport: R2StreamTransport,
@@ -680,20 +894,20 @@ pub struct R2WarmSnapshotSync {
 
 impl R2WarmSnapshotSync {
     /// Construct a validated [`R2WarmSnapshotSync`] using the canonical root
-    /// layout `fc-snapshots/v1/<key_hex>/...`.
+    /// layout `fc-snapshots/v2/<key_hex>/...`.
     pub fn new(config: R2Config) -> Result<Self, ContentError> {
         Self::with_prefix(config, "")
     }
 
     /// Construct a validated [`R2WarmSnapshotSync`] scoped under an optional
-    /// key prefix (`<prefix>/fc-snapshots/v1/<key_hex>/...`).
+    /// key prefix (`<prefix>/fc-snapshots/v2/<key_hex>/...`).
     pub fn with_prefix(config: R2Config, prefix: &str) -> Result<Self, ContentError> {
         Ok(Self {
             transport: R2StreamTransport::new(config, prefix)?,
         })
     }
 
-    /// Scoped key prefix containing all warm snapshots (`<prefix/>fc-snapshots/v1`).
+    /// Scoped key prefix containing all warm snapshots (`<prefix/>fc-snapshots/v2`).
     #[must_use]
     pub fn snapshots_root_prefix(&self) -> String {
         self.transport.scoped_key(FC_SNAPSHOTS_PREFIX)
@@ -707,11 +921,11 @@ impl R2WarmSnapshotSync {
         ))
     }
 
-    /// Object key for a snapshot's `mem.bin`.
+    /// Object key for a snapshot's zstd-compressed `mem.bin.zst`.
     #[must_use]
-    pub fn mem_key(&self, key_hex: &str) -> String {
+    pub fn mem_zst_key(&self, key_hex: &str) -> String {
         self.transport.scoped_key(&format!(
-            "{FC_SNAPSHOTS_PREFIX}/{key_hex}/{FC_SNAPSHOT_MEM_NAME}"
+            "{FC_SNAPSHOTS_PREFIX}/{key_hex}/{FC_SNAPSHOT_MEM_ZST_NAME}"
         ))
     }
 
@@ -743,23 +957,36 @@ impl R2WarmSnapshotSync {
             .await
     }
 
-    /// Stream `vmstate.bin` and `mem.bin` from R2 into `dest_dir`, verifying
-    /// exact byte sizes and SHA-256 digests without buffering `mem.bin` in RAM.
+    /// Stream `vmstate.bin` and zstd-compressed `mem.bin.zst` from R2 into
+    /// `dest_dir` (decompressing `mem.bin.zst` to uncompressed `mem.bin` on
+    /// the fly), verifying both compressed and uncompressed sizes + SHA-256
+    /// digests and enforcing a hard decompression-bomb cap without buffering
+    /// `mem.bin` in RAM.
     ///
     /// Returns `Ok(true)` if both blobs were downloaded and verified, or
-    /// `Ok(false)` if either blob returned HTTP 404.
+    /// `Ok(false)` if either blob returned HTTP 404. Cleans up any partial
+    /// files in `dest_dir` on error or 404.
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_snapshot_blobs_to_dir(
         &self,
         key_hex: &str,
         dest_dir: &Path,
         expected_vmstate_sha256: &str,
         expected_vmstate_bytes: u64,
+        expected_mem_zstd_sha256: &str,
+        expected_mem_zstd_bytes: u64,
         expected_mem_sha256: &str,
         expected_mem_bytes: u64,
     ) -> Result<bool, ContentError> {
         validate_hex64("snapshot key_hex", key_hex)?;
         validate_hex64("vmstate_sha256", expected_vmstate_sha256)?;
+        validate_hex64("mem_zstd_sha256", expected_mem_zstd_sha256)?;
         validate_hex64("mem_sha256", expected_mem_sha256)?;
+        if expected_mem_zstd_bytes == 0 {
+            return Err(ContentError::InvalidRequest(
+                "expected_mem_zstd_bytes must be > 0".to_owned(),
+            ));
+        }
 
         let vmstate_dst = dest_dir.join(FC_SNAPSHOT_VMSTATE_NAME);
         let mem_dst = dest_dir.join(FC_SNAPSHOT_MEM_NAME);
@@ -777,15 +1004,25 @@ impl R2WarmSnapshotSync {
             return Ok(false);
         }
 
-        let mem_got = self
+        let mem_got = match self
             .transport
-            .download_file_streamed_verified(
-                &self.mem_key(key_hex),
+            .download_zstd_file_streamed_verified(
+                &self.mem_zst_key(key_hex),
                 &mem_dst,
+                expected_mem_zstd_sha256,
+                expected_mem_zstd_bytes,
                 expected_mem_sha256,
-                Some(expected_mem_bytes),
+                expected_mem_bytes,
             )
-            .await?;
+            .await
+        {
+            Ok(got) => got,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&mem_dst).await;
+                let _ = tokio::fs::remove_file(&vmstate_dst).await;
+                return Err(err);
+            }
+        };
         if mem_got.is_none() {
             let _ = tokio::fs::remove_file(&vmstate_dst).await;
             return Ok(false);
@@ -797,8 +1034,11 @@ impl R2WarmSnapshotSync {
     /// `mem.bin`, `manifest.json`) to R2 idempotently.
     ///
     /// Returns `Ok(false)` if `manifest.json` already exists in R2. Otherwise
-    /// streams `vmstate.bin` -> `mem.bin` -> `manifest.json` **LAST** so an
-    /// interrupted upload never exposes a partial snapshot.
+    /// verifies local `schema == 3`, streams `mem.bin` through zstd level 3
+    /// into a sibling temp file in `dir.parent()` (never writing inside the
+    /// sealed `0700`/`0444` `<key_hex>/` directory), uploads `vmstate.bin` ->
+    /// `mem.bin.zst` -> stamped `manifest.json` **LAST** so an interrupted
+    /// upload never exposes a partial snapshot.
     pub async fn publish_from_store(
         &self,
         key_hex: &str,
@@ -819,13 +1059,31 @@ impl R2WarmSnapshotSync {
                 manifest_path.display()
             ))
         })?;
-        let manifest_json: serde_json::Value =
-            serde_json::from_slice(&manifest_bytes).map_err(|err| {
+        let mut manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+            .map_err(|err| {
                 ContentError::InvalidRequest(format!(
                     "parse local snapshot manifest `{}`: {err}",
                     manifest_path.display()
                 ))
             })?;
+        if !manifest_json.is_object() {
+            return Err(ContentError::InvalidRequest(
+                "local snapshot manifest must be a JSON object".to_owned(),
+            ));
+        }
+        let schema = manifest_json
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                ContentError::InvalidRequest(
+                    "local snapshot manifest missing integer `schema`".to_owned(),
+                )
+            })?;
+        if schema != FC_SNAPSHOT_MANIFEST_SCHEMA {
+            return Err(ContentError::InvalidRequest(format!(
+                "local snapshot manifest unsupported schema {schema} (expected {FC_SNAPSHOT_MANIFEST_SCHEMA})"
+            )));
+        }
         let manifest_key_hex = manifest_json
             .get("key_hex")
             .and_then(serde_json::Value::as_str)
@@ -846,6 +1104,16 @@ impl R2WarmSnapshotSync {
                 ContentError::InvalidRequest(
                     "local snapshot manifest missing string `vmstate_sha256`".to_owned(),
                 )
+            })?
+            .to_owned();
+        validate_hex64("vmstate_sha256", &expected_vmstate_sha)?;
+        let expected_vmstate_bytes = manifest_json
+            .get("vmstate_size_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                ContentError::InvalidRequest(
+                    "local snapshot manifest missing integer `vmstate_size_bytes`".to_owned(),
+                )
             })?;
         let expected_mem_sha = manifest_json
             .get("mem_sha256")
@@ -854,28 +1122,106 @@ impl R2WarmSnapshotSync {
                 ContentError::InvalidRequest(
                     "local snapshot manifest missing string `mem_sha256`".to_owned(),
                 )
+            })?
+            .to_owned();
+        validate_hex64("mem_sha256", &expected_mem_sha)?;
+        let expected_mem_bytes = manifest_json
+            .get("mem_size_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                ContentError::InvalidRequest(
+                    "local snapshot manifest missing integer `mem_size_bytes`".to_owned(),
+                )
             })?;
 
+        let temp_parent = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => {
+                return Err(ContentError::InvalidRequest(format!(
+                    "local snapshot dir `{}` has no parent directory for zstd temp file",
+                    dir.display()
+                )));
+            }
+        };
+
+        // Stream-compress `mem.bin` in `spawn_blocking` into an auto-unlinked
+        // temp file in `dir.parent()` while verifying uncompressed SHA-256 and
+        // exact `mem_size_bytes` before uploading anything to R2.
+        let mem_path_owned = mem_path.clone();
+        let expected_mem_sha_owned = expected_mem_sha.clone();
+        let compressed = tokio::task::spawn_blocking(move || {
+            compress_mem_file_to_temp(
+                &mem_path_owned,
+                &temp_parent,
+                &expected_mem_sha_owned,
+                expected_mem_bytes,
+            )
+        })
+        .await
+        .map_err(|err| {
+            ContentError::BackendUnavailable(format!("compress mem.bin task failed: {err}"))
+        })??;
+
         // 1. Stream `vmstate.bin` first.
-        let _ = self
+        let (vmstate_uploaded_bytes, _) = self
             .transport
             .put_file_streamed(
                 &self.vmstate_key(key_hex),
                 &vmstate_path,
-                Some(expected_vmstate_sha),
+                Some(&expected_vmstate_sha),
             )
             .await?;
+        if vmstate_uploaded_bytes != expected_vmstate_bytes {
+            return Err(ContentError::InvalidRequest(format!(
+                "local file `{}` size {vmstate_uploaded_bytes} != manifest vmstate_size_bytes {expected_vmstate_bytes}",
+                vmstate_path.display()
+            )));
+        }
 
-        // 2. Stream `mem.bin` second (bounded RSS).
-        let _ = self
+        // 2. Stream zstd-compressed `mem.bin.zst` second (bounded RSS, signed
+        //    exact Content-Length + x-amz-content-sha256). Temp file is dropped
+        //    and auto-unlinked immediately after upload (or on any error).
+        let (uploaded_zst_bytes, _) = self
             .transport
-            .put_file_streamed(&self.mem_key(key_hex), &mem_path, Some(expected_mem_sha))
+            .put_file_streamed(
+                &self.mem_zst_key(key_hex),
+                compressed.temp_file.path(),
+                Some(&compressed.compressed_sha256),
+            )
             .await?;
+        if uploaded_zst_bytes != compressed.compressed_size_bytes {
+            return Err(ContentError::InvalidRequest(format!(
+                "compressed mem.bin.zst size {uploaded_zst_bytes} != expected {}",
+                compressed.compressed_size_bytes
+            )));
+        }
+        let mem_zstd_sha256 = compressed.compressed_sha256.clone();
+        let mem_zstd_size_bytes = compressed.compressed_size_bytes;
+        drop(compressed);
 
-        // 3. Commit `manifest.json` LAST as the atomic visibility point.
-        let manifest_sha = sha256_hex(&manifest_bytes);
+        // 3. Stamp compressed metadata into the uploaded `manifest.json` copy
+        //    (never modifying local sealed `<key_hex>/manifest.json`) and
+        //    commit `manifest.json` LAST as the atomic visibility point.
+        if let Some(obj) = manifest_json.as_object_mut() {
+            obj.insert(
+                "mem_zstd_sha256".to_owned(),
+                serde_json::Value::String(mem_zstd_sha256),
+            );
+            obj.insert(
+                "mem_zstd_size_bytes".to_owned(),
+                serde_json::Value::from(mem_zstd_size_bytes),
+            );
+        }
+        let uploaded_manifest_bytes = serde_json::to_vec_pretty(&manifest_json).map_err(|err| {
+            ContentError::InvalidRequest(format!("serialize stamped snapshot manifest: {err}"))
+        })?;
+        let manifest_sha = sha256_hex(&uploaded_manifest_bytes);
         self.transport
-            .put_bytes_verified(&self.manifest_key(key_hex), manifest_bytes, &manifest_sha)
+            .put_bytes_verified(
+                &self.manifest_key(key_hex),
+                uploaded_manifest_bytes,
+                &manifest_sha,
+            )
             .await?;
 
         Ok(true)
@@ -1235,7 +1581,7 @@ fn stat_and_sha256_regular_file(path: &Path) -> Result<(u64, String), ContentErr
         ContentError::InvalidRequest(format!("open `{}` for sha256: {err}", path.display()))
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
         let n = f.read(&mut buf).map_err(|err| {
@@ -1248,6 +1594,281 @@ fn stat_and_sha256_regular_file(path: &Path) -> Result<(u64, String), ContentErr
         hasher.update(&buf[..n]);
     }
     Ok((total, hex::encode(hasher.finalize())))
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, String) {
+        (self.bytes_written, hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written = self.bytes_written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct CompressedMemTemp {
+    temp_file: tempfile::NamedTempFile,
+    compressed_size_bytes: u64,
+    compressed_sha256: String,
+}
+
+/// Stream `mem_path` in 64 KiB chunks, verify exact `expected_mem_bytes` and
+/// uncompressed `expected_mem_sha256`, and compress with zstd level 3 into an
+/// auto-unlinked `NamedTempFile` created inside `temp_parent` (never inside the
+/// sealed `0700`/`0444` `<key_hex>/` directory).
+fn compress_mem_file_to_temp(
+    mem_path: &Path,
+    temp_parent: &Path,
+    expected_mem_sha256: &str,
+    expected_mem_bytes: u64,
+) -> Result<CompressedMemTemp, ContentError> {
+    let meta = fs::symlink_metadata(mem_path).map_err(|err| {
+        ContentError::InvalidRequest(format!("lstat `{}`: {err}", mem_path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ContentError::InvalidRequest(format!(
+            "refusing non-regular or symlink file `{}` for zstd R2 upload",
+            mem_path.display()
+        )));
+    }
+    let mut src = File::open(mem_path).map_err(|err| {
+        ContentError::InvalidRequest(format!(
+            "open `{}` for zstd compression: {err}",
+            mem_path.display()
+        ))
+    })?;
+
+    let mut temp_file = tempfile::Builder::new()
+        .prefix(".r2-mem-zst-")
+        .suffix(".tmp")
+        .tempfile_in(temp_parent)
+        .map_err(|err| {
+            ContentError::BackendUnavailable(format!(
+                "create zstd staging temp file in `{}`: {err}",
+                temp_parent.display()
+            ))
+        })?;
+
+    let (compressed_size_bytes, compressed_sha256) = {
+        let buf_writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, temp_file.as_file_mut());
+        let hashing_writer = HashingWriter::new(buf_writer);
+        let mut encoder = zstd::stream::write::Encoder::new(hashing_writer, FC_MEM_ZSTD_LEVEL)
+            .map_err(|err| ContentError::BackendUnavailable(format!("init zstd encoder: {err}")))?;
+
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut raw_hasher = Sha256::new();
+        let mut raw_total: u64 = 0;
+
+        loop {
+            let n = src.read(&mut buf).map_err(|err| {
+                ContentError::InvalidRequest(format!(
+                    "read `{}` for zstd compression: {err}",
+                    mem_path.display()
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            raw_total = raw_total.saturating_add(n as u64);
+            if raw_total > expected_mem_bytes {
+                return Err(ContentError::InvalidRequest(format!(
+                    "local file `{}` exceeded manifest mem_size_bytes {expected_mem_bytes}",
+                    mem_path.display()
+                )));
+            }
+            raw_hasher.update(&buf[..n]);
+            encoder.write_all(&buf[..n]).map_err(|err| {
+                ContentError::BackendUnavailable(format!(
+                    "zstd compress `{}`: {err}",
+                    mem_path.display()
+                ))
+            })?;
+        }
+
+        if raw_total != expected_mem_bytes {
+            return Err(ContentError::InvalidRequest(format!(
+                "local file `{}` size {raw_total} != manifest mem_size_bytes {expected_mem_bytes}",
+                mem_path.display()
+            )));
+        }
+        let actual_raw_sha = hex::encode(raw_hasher.finalize());
+        if actual_raw_sha != expected_mem_sha256 {
+            return Err(ContentError::InvalidRequest(format!(
+                "local file `{}` sha256 `{actual_raw_sha}` != expected `{expected_mem_sha256}`",
+                mem_path.display()
+            )));
+        }
+
+        let mut hashing_writer = encoder.finish().map_err(|err| {
+            ContentError::BackendUnavailable(format!(
+                "finish zstd stream for `{}`: {err}",
+                mem_path.display()
+            ))
+        })?;
+        hashing_writer.flush().map_err(|err| {
+            ContentError::BackendUnavailable(format!(
+                "flush zstd staging file for `{}`: {err}",
+                mem_path.display()
+            ))
+        })?;
+        hashing_writer.finish()
+    };
+
+    if compressed_size_bytes == 0 {
+        return Err(ContentError::BackendUnavailable(format!(
+            "zstd compression of `{}` produced 0 bytes",
+            mem_path.display()
+        )));
+    }
+
+    Ok(CompressedMemTemp {
+        temp_file,
+        compressed_size_bytes,
+        compressed_sha256,
+    })
+}
+
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>,
+    current: axum::body::Bytes,
+}
+
+impl ChannelReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>) -> Self {
+        Self {
+            rx,
+            current: axum::body::Bytes::new(),
+        }
+    }
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.current.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => self.current = chunk,
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.current.len());
+        let head = self.current.split_to(n);
+        buf[..n].copy_from_slice(&head);
+        Ok(n)
+    }
+}
+
+fn decode_zstd_stream_to_file(
+    rx: tokio::sync::mpsc::Receiver<axum::body::Bytes>,
+    dest_path: &Path,
+    object_key: &str,
+    expected_uncompressed_sha256: &str,
+    expected_uncompressed_bytes: u64,
+) -> Result<u64, ContentError> {
+    let mut out_file = BufWriter::with_capacity(
+        STREAM_CHUNK_BYTES,
+        File::create(dest_path).map_err(|err| {
+            ContentError::BackendUnavailable(format!(
+                "create download target `{}`: {err}",
+                dest_path.display()
+            ))
+        })?,
+    );
+    let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))
+        .map_err(|err| {
+            ContentError::BackendUnavailable(format!("init zstd decoder for `{object_key}`: {err}"))
+        })?
+        .single_frame();
+
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    loop {
+        let n = decoder.read(&mut buf).map_err(|err| {
+            ContentError::InvalidRequest(format!("zstd decode `{object_key}` failed: {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let new_written = written.saturating_add(n as u64);
+        if new_written > expected_uncompressed_bytes {
+            return Err(ContentError::InvalidRequest(format!(
+                "R2 object `{object_key}` decompressed size exceeded expected \
+                 {expected_uncompressed_bytes} bytes (decompression bomb refused)"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        out_file.write_all(&buf[..n]).map_err(|err| {
+            ContentError::BackendUnavailable(format!(
+                "write decompressed chunk to `{}`: {err}",
+                dest_path.display()
+            ))
+        })?;
+        written = new_written;
+    }
+
+    // Refuse any trailing bytes after the single zstd frame (raw garbage,
+    // concatenated frames, or skippable frames).
+    let mut inner = decoder.finish();
+    let mut trailing = [0u8; 1];
+    let trailing_n = inner.read(&mut trailing).map_err(|err| {
+        ContentError::InvalidRequest(format!("check trailing bytes on `{object_key}`: {err}"))
+    })?;
+    if trailing_n > 0 {
+        return Err(ContentError::InvalidRequest(format!(
+            "R2 object `{object_key}` contains trailing garbage after zstd frame"
+        )));
+    }
+
+    out_file.flush().map_err(|err| {
+        ContentError::BackendUnavailable(format!(
+            "flush decompressed file `{}`: {err}",
+            dest_path.display()
+        ))
+    })?;
+
+    if written != expected_uncompressed_bytes {
+        return Err(ContentError::InvalidRequest(format!(
+            "R2 object `{object_key}` decompressed length {written} != expected \
+             {expected_uncompressed_bytes}"
+        )));
+    }
+
+    let actual_raw_sha = hex::encode(hasher.finalize());
+    if actual_raw_sha != expected_uncompressed_sha256 {
+        return Err(ContentError::InvalidRequest(format!(
+            "R2 object `{object_key}` uncompressed sha256 `{actual_raw_sha}` != expected \
+             `{expected_uncompressed_sha256}`"
+        )));
+    }
+
+    Ok(written)
 }
 
 fn normalize_prefix(prefix: &str) -> Result<String, ContentError> {
@@ -1345,7 +1966,7 @@ mod tests {
 
     use axum::Router;
     use axum::body::Bytes;
-    use axum::extract::{Path as AxumPath, Query, State};
+    use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
     use parking_lot::Mutex;
@@ -1451,7 +2072,8 @@ mod tests {
                     .head(mock_head)
                     .delete(mock_delete),
             )
-            .with_state(Arc::clone(&state));
+            .with_state(Arc::clone(&state))
+            .layer(DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1479,7 +2101,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = dir.path().join("nodeA-snap");
         fs::create_dir_all(&snap_dir).unwrap();
-        let vmstate = b"firecracker-vmstate-bytes-v2";
+        let vmstate = b"firecracker-vmstate-bytes-v3";
         let mem = vec![0x5a_u8; 256 * 1024];
         let vm_sha = sha256_hex(vmstate);
         let mem_sha = sha256_hex(&mem);
@@ -1487,36 +2109,84 @@ mod tests {
         fs::write(snap_dir.join(FC_SNAPSHOT_VMSTATE_NAME), vmstate).unwrap();
         fs::write(snap_dir.join(FC_SNAPSHOT_MEM_NAME), &mem).unwrap();
         let manifest = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "key_hex": key_hex,
             "vmstate_sha256": vm_sha,
-            "vmstate_bytes": vmstate.len(),
+            "vmstate_size_bytes": vmstate.len(),
             "mem_sha256": mem_sha,
-            "mem_bytes": mem.len(),
+            "mem_size_bytes": mem.len(),
         });
+        let local_manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
         fs::write(
             snap_dir.join(FC_SNAPSHOT_MANIFEST_NAME),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
+            &local_manifest_bytes,
         )
         .unwrap();
+        // Seal backing files 0444 and dir 0500 (strictly non-writable!) to prove
+        // `publish_from_store` NEVER writes temp files into `<key_hex>/`.
+        fs::set_permissions(
+            snap_dir.join(FC_SNAPSHOT_VMSTATE_NAME),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(
+            snap_dir.join(FC_SNAPSHOT_MEM_NAME),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
-        // First publish uploads vmstate -> mem -> manifest LAST.
+        // First publish uploads vmstate -> mem.bin.zst -> manifest LAST.
         assert!(sync.publish_from_store(&key_hex, &snap_dir).await.unwrap());
+        // Restore write bit so tempdir cleanup succeeds cleanly.
+        fs::set_permissions(&snap_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
         let order = state.put_order.lock().clone();
         assert_eq!(
             order,
             vec![
-                format!("e2e-run-1/fc-snapshots/v1/{key_hex}/vmstate.bin"),
-                format!("e2e-run-1/fc-snapshots/v1/{key_hex}/mem.bin"),
-                format!("e2e-run-1/fc-snapshots/v1/{key_hex}/manifest.json"),
+                format!("e2e-run-1/fc-snapshots/v2/{key_hex}/vmstate.bin"),
+                format!("e2e-run-1/fc-snapshots/v2/{key_hex}/mem.bin.zst"),
+                format!("e2e-run-1/fc-snapshots/v2/{key_hex}/manifest.json"),
             ]
         );
+
+        // Local manifest.json must remain untouched (no mem_zstd_* fields) and
+        // zero temp files may leak in `dir.parent()`.
+        assert_eq!(
+            fs::read(snap_dir.join(FC_SNAPSHOT_MANIFEST_NAME)).unwrap(),
+            local_manifest_bytes
+        );
+        let parent_leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".r2-mem-zst-"))
+            .collect();
+        assert!(
+            parent_leftovers.is_empty(),
+            "temp zstd staging files must be auto-unlinked: {parent_leftovers:?}"
+        );
+
+        // Uploaded remote manifest MUST carry stamped `mem_zstd_sha256` & `mem_zstd_size_bytes`.
+        let remote_manifest_bytes = sync.fetch_manifest_bytes(&key_hex).await.unwrap().unwrap();
+        let remote_manifest: serde_json::Value =
+            serde_json::from_slice(&remote_manifest_bytes).unwrap();
+        let mem_zstd_sha = remote_manifest["mem_zstd_sha256"]
+            .as_str()
+            .expect("stamped mem_zstd_sha256")
+            .to_owned();
+        let mem_zstd_size = remote_manifest["mem_zstd_size_bytes"]
+            .as_u64()
+            .expect("stamped mem_zstd_size_bytes");
+        assert!(mem_zstd_size > 0);
+        assert!(mem_zstd_size < mem.len() as u64);
 
         // Second publish is a no-op via HEAD manifest.json.
         assert!(!sync.publish_from_store(&key_hex, &snap_dir).await.unwrap());
         assert_eq!(state.put_order.lock().len(), 3);
 
-        // Fetch into a fresh staging directory verifies exact bytes & SHA-256.
+        // Fetch into a fresh staging directory verifies exact bytes & both SHA-256 digests.
         let fetch_dir = dir.path().join("nodeB-stage");
         fs::create_dir_all(&fetch_dir).unwrap();
         let fetched = sync
@@ -1525,6 +2195,8 @@ mod tests {
                 &fetch_dir,
                 &vm_sha,
                 vmstate.len() as u64,
+                &mem_zstd_sha,
+                mem_zstd_size,
                 &mem_sha,
                 mem.len() as u64,
             )
@@ -1537,11 +2209,11 @@ mod tests {
         );
         assert_eq!(fs::read(fetch_dir.join(FC_SNAPSHOT_MEM_NAME)).unwrap(), mem);
 
-        // Tampered remote mem.bin is refused fail-closed and leaves no partial file behind.
+        // Tampered remote mem.bin.zst is refused fail-closed and leaves no partial files behind.
         state
             .objects
             .lock()
-            .get_mut(&format!("e2e-run-1/fc-snapshots/v1/{key_hex}/mem.bin"))
+            .get_mut(&format!("e2e-run-1/fc-snapshots/v2/{key_hex}/mem.bin.zst"))
             .unwrap()[0] ^= 0xff;
         let corrupt_dir = dir.path().join("nodeC-stage");
         fs::create_dir_all(&corrupt_dir).unwrap();
@@ -1551,13 +2223,19 @@ mod tests {
                 &corrupt_dir,
                 &vm_sha,
                 vmstate.len() as u64,
+                &mem_zstd_sha,
+                mem_zstd_size,
                 &mem_sha,
                 mem.len() as u64,
             )
             .await
-            .expect_err("corrupt remote mem.bin must fail closed");
-        assert!(err.to_string().contains("sha256"));
+            .expect_err("corrupt remote mem.bin.zst must fail closed");
+        assert!(
+            err.to_string().contains("sha256") || err.to_string().contains("zstd decode"),
+            "unexpected error: {err}"
+        );
         assert!(!corrupt_dir.join(FC_SNAPSHOT_MEM_NAME).exists());
+        assert!(!corrupt_dir.join(FC_SNAPSHOT_VMSTATE_NAME).exists());
 
         // Cleanup deletes all objects under prefix leaving 0 leaked keys.
         let deleted = sync.delete_all_under_prefix("e2e-run-1/").await.unwrap();
@@ -1567,6 +2245,310 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_snapshot_sparse_16mib_mem_zstd_roundtrip_exceeds_10x_compression() {
+        let (endpoint, state) = spawn_mock_r2().await;
+        let sync =
+            R2WarmSnapshotSync::with_prefix(test_r2_config(endpoint), "sparse-16mib").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("sparse-snap");
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        // Build a realistic sparse 16 MiB guest RAM snapshot: 15.75 MiB of zero
+        // pages plus 64 scattered 4 KiB pages (256 KiB) of incompressible
+        // deterministic xorshift64 bytes simulating kernel/init/stack memory.
+        let raw_len = 16 * 1024 * 1024;
+        let mut mem = vec![0u8; raw_len];
+        let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for slot in 0usize..64 {
+            let page_idx = slot * 63;
+            let offset = page_idx * 4096;
+            for byte in &mut mem[offset..offset + 4096] {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                *byte = u8::try_from(prng & 0xff).unwrap_or(0);
+            }
+        }
+        let vmstate = b"firecracker-vmstate-16mib-sparse";
+        let vm_sha = sha256_hex(vmstate);
+        let mem_sha = sha256_hex(&mem);
+        let key_hex = "c".repeat(64);
+
+        fs::write(snap_dir.join(FC_SNAPSHOT_VMSTATE_NAME), vmstate).unwrap();
+        fs::write(snap_dir.join(FC_SNAPSHOT_MEM_NAME), &mem).unwrap();
+        let manifest = serde_json::json!({
+            "schema": 3,
+            "key_hex": key_hex,
+            "vmstate_sha256": vm_sha,
+            "vmstate_size_bytes": vmstate.len(),
+            "mem_sha256": mem_sha,
+            "mem_size_bytes": mem.len(),
+        });
+        fs::write(
+            snap_dir.join(FC_SNAPSHOT_MANIFEST_NAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(sync.publish_from_store(&key_hex, &snap_dir).await.unwrap());
+
+        let remote_manifest: serde_json::Value =
+            serde_json::from_slice(&sync.fetch_manifest_bytes(&key_hex).await.unwrap().unwrap())
+                .unwrap();
+        let mem_zstd_sha = remote_manifest["mem_zstd_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mem_zstd_size = remote_manifest["mem_zstd_size_bytes"].as_u64().unwrap();
+        let stored_zst_len = state
+            .objects
+            .lock()
+            .get(&sync.mem_zst_key(&key_hex))
+            .unwrap()
+            .len() as u64;
+        assert_eq!(stored_zst_len, mem_zstd_size);
+
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = (raw_len as f64) / (mem_zstd_size as f64);
+        eprintln!(
+            "SPARSE-16MIB-ZSTD raw_bytes={raw_len} compressed_bytes={mem_zstd_size} ratio={ratio:.2}x"
+        );
+        assert!(
+            mem_zstd_size.saturating_mul(10) < raw_len as u64,
+            "sparse 16 MiB mem.bin MUST achieve >10x compression, got {raw_len} -> {mem_zstd_size} ({ratio:.2}x)"
+        );
+
+        let fetch_dir = dir.path().join("sparse-fetch");
+        fs::create_dir_all(&fetch_dir).unwrap();
+        let ok = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                &fetch_dir,
+                &vm_sha,
+                vmstate.len() as u64,
+                &mem_zstd_sha,
+                mem_zstd_size,
+                &mem_sha,
+                raw_len as u64,
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        let restored = fs::read(fetch_dir.join(FC_SNAPSHOT_MEM_NAME)).unwrap();
+        assert_eq!(restored.len(), mem.len());
+        assert_eq!(sha256_hex(&restored), mem_sha);
+        assert_eq!(restored, mem);
+    }
+
+    #[tokio::test]
+    async fn warm_snapshot_zstd_fetch_refuses_decompression_bomb_and_trailing_garbage_fail_closed()
+    {
+        let (endpoint, state) = spawn_mock_r2().await;
+        let sync = R2WarmSnapshotSync::with_prefix(test_r2_config(endpoint), "bomb-test").unwrap();
+
+        let key_hex = "d".repeat(64);
+        let vmstate = b"vmstate-bomb-check";
+        let vm_sha = sha256_hex(vmstate);
+        state
+            .objects
+            .lock()
+            .insert(sync.vmstate_key(&key_hex), vmstate.to_vec());
+
+        // 1. Decompression bomb: valid zstd frame expanding to 4 MiB of zeros,
+        //    with matching compressed SHA-256 & compressed size, but
+        //    expected_mem_bytes = 4096 -> MUST fail closed immediately!
+        let bomb_raw = vec![0u8; 4 * 1024 * 1024];
+        let bomb_zst = zstd::stream::encode_all(bomb_raw.as_slice(), FC_MEM_ZSTD_LEVEL).unwrap();
+        assert!(
+            bomb_zst.len() < 4096,
+            "bomb compressed payload must be tiny"
+        );
+        let bomb_zst_sha = sha256_hex(&bomb_zst);
+        state
+            .objects
+            .lock()
+            .insert(sync.mem_zst_key(&key_hex), bomb_zst.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let bomb_dir = dir.path().join("bomb-stage");
+        fs::create_dir_all(&bomb_dir).unwrap();
+        let bomb_err = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                &bomb_dir,
+                &vm_sha,
+                vmstate.len() as u64,
+                &bomb_zst_sha,
+                bomb_zst.len() as u64,
+                &sha256_hex(&bomb_raw[..4096]),
+                4096,
+            )
+            .await
+            .expect_err("decompression bomb expanding beyond expected_mem_bytes MUST refuse");
+        assert!(
+            bomb_err.to_string().contains("decompression bomb")
+                || bomb_err.to_string().contains("decompressed size exceeded"),
+            "unexpected error: {bomb_err}"
+        );
+        assert!(!bomb_dir.join(FC_SNAPSHOT_MEM_NAME).exists());
+        assert!(!bomb_dir.join(FC_SNAPSHOT_VMSTATE_NAME).exists());
+
+        // 2. Trailing garbage appended after a valid zstd frame (even with
+        //    matching compressed SHA-256 & length) MUST fail closed!
+        let valid_raw = vec![0x33u8; 8192];
+        let mut with_trailing =
+            zstd::stream::encode_all(valid_raw.as_slice(), FC_MEM_ZSTD_LEVEL).unwrap();
+        with_trailing.extend_from_slice(b"TRAILING-GARBAGE");
+        let trailing_sha = sha256_hex(&with_trailing);
+        state
+            .objects
+            .lock()
+            .insert(sync.mem_zst_key(&key_hex), with_trailing.clone());
+
+        let trail_dir = dir.path().join("trailing-stage");
+        fs::create_dir_all(&trail_dir).unwrap();
+        let trail_err = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                &trail_dir,
+                &vm_sha,
+                vmstate.len() as u64,
+                &trailing_sha,
+                with_trailing.len() as u64,
+                &sha256_hex(&valid_raw),
+                valid_raw.len() as u64,
+            )
+            .await
+            .expect_err("trailing garbage after zstd frame MUST fail closed");
+        assert!(
+            trail_err.to_string().contains("trailing garbage"),
+            "unexpected error: {trail_err}"
+        );
+        assert!(!trail_dir.join(FC_SNAPSHOT_MEM_NAME).exists());
+        assert!(!trail_dir.join(FC_SNAPSHOT_VMSTATE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn warm_snapshot_zstd_fetch_refuses_tampered_compressed_and_uncompressed_sha256_fail_closed()
+     {
+        let (endpoint, state) = spawn_mock_r2().await;
+        let sync =
+            R2WarmSnapshotSync::with_prefix(test_r2_config(endpoint), "tamper-test").unwrap();
+
+        let key_hex = "e".repeat(64);
+        let vmstate = b"vmstate-tamper-check";
+        let vm_sha = sha256_hex(vmstate);
+        state
+            .objects
+            .lock()
+            .insert(sync.vmstate_key(&key_hex), vmstate.to_vec());
+
+        let raw = vec![0x42u8; 32 * 1024];
+        let raw_sha = sha256_hex(&raw);
+        let zst_valid = zstd::stream::encode_all(raw.as_slice(), FC_MEM_ZSTD_LEVEL).unwrap();
+        let zst_valid_sha = sha256_hex(&zst_valid);
+        state
+            .objects
+            .lock()
+            .insert(sync.mem_zst_key(&key_hex), zst_valid.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Tampered compressed SHA-256 (even though the zstd frame is valid
+        //    and decompresses to the exact expected uncompressed `raw` + `raw_sha`!).
+        let bad_zst_sha = "0".repeat(64);
+        let stage1 = dir.path().join("bad-zst-sha");
+        fs::create_dir_all(&stage1).unwrap();
+        let err1 = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                &stage1,
+                &vm_sha,
+                vmstate.len() as u64,
+                &bad_zst_sha,
+                zst_valid.len() as u64,
+                &raw_sha,
+                raw.len() as u64,
+            )
+            .await
+            .expect_err("mismatched compressed mem_zstd_sha256 MUST fail closed");
+        assert!(
+            err1.to_string().contains("compressed sha256"),
+            "unexpected error: {err1}"
+        );
+        assert!(!stage1.join(FC_SNAPSHOT_MEM_NAME).exists());
+        assert!(!stage1.join(FC_SNAPSHOT_VMSTATE_NAME).exists());
+
+        // 2. Uncompressed SHA-256 mismatch (compressed SHA-256 & compressed size
+        //    AND uncompressed size all match, only uncompressed SHA-256 differs).
+        let wrong_raw_sha = "f".repeat(64);
+        let stage2 = dir.path().join("bad-raw-sha");
+        fs::create_dir_all(&stage2).unwrap();
+        let err2 = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                &stage2,
+                &vm_sha,
+                vmstate.len() as u64,
+                &zst_valid_sha,
+                zst_valid.len() as u64,
+                &wrong_raw_sha,
+                raw.len() as u64,
+            )
+            .await
+            .expect_err("mismatched uncompressed mem_sha256 MUST fail closed");
+        assert!(
+            err2.to_string().contains("uncompressed sha256"),
+            "unexpected error: {err2}"
+        );
+        assert!(!stage2.join(FC_SNAPSHOT_MEM_NAME).exists());
+        assert!(!stage2.join(FC_SNAPSHOT_VMSTATE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn warm_snapshot_publish_refuses_schema_v2_manifest_fail_closed() {
+        let (endpoint, state) = spawn_mock_r2().await;
+        let sync =
+            R2WarmSnapshotSync::with_prefix(test_r2_config(endpoint), "schema-v2-test").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = dir.path().join("legacy-v2-snap");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let vmstate = b"legacy-vmstate";
+        let mem = b"legacy-mem-bytes";
+        let key_hex = "f".repeat(64);
+        fs::write(snap_dir.join(FC_SNAPSHOT_VMSTATE_NAME), vmstate).unwrap();
+        fs::write(snap_dir.join(FC_SNAPSHOT_MEM_NAME), mem).unwrap();
+        let manifest_v2 = serde_json::json!({
+            "schema": 2,
+            "key_hex": key_hex,
+            "vmstate_sha256": sha256_hex(vmstate),
+            "vmstate_size_bytes": vmstate.len(),
+            "mem_sha256": sha256_hex(mem),
+            "mem_size_bytes": mem.len(),
+        });
+        fs::write(
+            snap_dir.join(FC_SNAPSHOT_MANIFEST_NAME),
+            serde_json::to_vec_pretty(&manifest_v2).unwrap(),
+        )
+        .unwrap();
+
+        let err = sync
+            .publish_from_store(&key_hex, &snap_dir)
+            .await
+            .expect_err("schema v2 manifest MUST be refused fail-closed");
+        assert!(
+            err.to_string().contains("unsupported schema 2"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            state.objects.lock().is_empty(),
+            "refused schema v2 publish must upload zero objects"
         );
     }
 
@@ -1724,6 +2706,8 @@ mod tests {
                 dir.path(),
                 &sha256_hex(payload),
                 (payload.len() as u64) + 100,
+                &"0".repeat(64),
+                16,
                 &"0".repeat(64),
                 16,
             )

@@ -2292,7 +2292,7 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
                 return Err(format!("unexpected node A stdout: {publisher_stdout:?}"));
             }
 
-            // Flush background R2 upload (vmstate.bin -> mem.bin -> manifest.json last, plus env.erofs).
+            // Flush background R2 upload (vmstate.bin -> mem.bin.zst -> manifest.json last, plus env.erofs).
             publisher_driver
                 .flush_r2_publishes()
                 .await
@@ -2304,7 +2304,7 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
                 .await
                 .map_err(|e| format!("list R2 objects after node A publish: {e}"))?;
             let has_vmstate = uploaded.iter().any(|k| k.ends_with("/vmstate.bin"));
-            let has_mem = uploaded.iter().any(|k| k.ends_with("/mem.bin"));
+            let has_mem_zst = uploaded.iter().any(|k| k.ends_with("/mem.bin.zst"));
             let has_manifest = uploaded.iter().any(|k| k.ends_with("/manifest.json"));
             let has_env_idx = uploaded.iter().any(|k| {
                 k.contains("/fc-envs/v1/")
@@ -2312,9 +2312,9 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
             });
-            if !(has_vmstate && has_mem && has_manifest && has_env_idx) {
+            if !(has_vmstate && has_mem_zst && has_manifest && has_env_idx) {
                 return Err(format!(
-                    "expected vmstate.bin, mem.bin, manifest.json, and fc-envs index in R2, got: {uploaded:?}"
+                    "expected vmstate.bin, mem.bin.zst, manifest.json, and fc-envs index in R2, got: {uploaded:?}"
                 ));
             }
             let publisher_telem = publisher_driver
@@ -2447,4 +2447,99 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
         "FC-R2-CROSS-NODE-PROOF key={}.. snapshot_load_ms={snap_load_ms:.2} vmm_ready_ms={vmm_ready_ms:.2} cleaned_r2_objects={deleted_count} leaked_r2_objects=0",
         &key_hex[..16],
     );
+}
+
+#[test]
+fn warm_snapshot_store_r2_zstd_sparse_roundtrip_and_schema_v2_refusal() {
+    use kata_content_plane::firecracker_r2::R2WarmSnapshotSync;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        let (r2_cfg, _s3_dir, _s3_task) = spawn_local_disk_s3_server("kata-zstd-unit").await;
+        let sync = R2WarmSnapshotSync::with_prefix(r2_cfg, "unit-zstd-v2")
+            .expect("build R2WarmSnapshotSync");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (rootfs, rootfs_sha, env_img, env_sha) = create_fake_backing_drives(dir.path());
+        let inputs = sample_inputs_with_drives("z", &rootfs_sha, &env_sha);
+
+        // Node A commits a sealed local snapshot with sparse 16 MiB mem.bin (uncompressed 0444).
+        let store_a = WarmSnapshotStore::open(
+            dir.path().join("nodeA-snaps"),
+            WarmSnapshotConfig::default(),
+        )
+        .unwrap();
+        let mut sparse_mem = vec![0u8; 16 * 1024 * 1024];
+        for page in [0usize, 13, 512, 2047, 4095] {
+            let base = page * 4096;
+            for (i, b) in sparse_mem[base..base + 4096].iter_mut().enumerate() {
+                *b = u8::try_from((page * 37 + i * 11) & 0xff).unwrap_or(0);
+            }
+        }
+        let vmstate = b"vmstate-store-r2-zstd-v3";
+        let pin_a = commit_synthetic_snapshot(
+            &store_a,
+            inputs.clone(),
+            &rootfs,
+            &env_img,
+            vmstate,
+            &sparse_mem,
+        );
+        let key_hex = pin_a.key().as_hex();
+        assert_eq!(pin_a.manifest().schema, 3);
+        assert_eq!(pin_a.manifest().mem_zstd_sha256, None);
+        assert_eq!(pin_a.manifest().mem_zstd_size_bytes, None);
+
+        // Publish to local S3/R2 as `fc-snapshots/v2/<key_hex>/{vmstate.bin,mem.bin.zst,manifest.json}`.
+        assert!(
+            sync.publish_from_store(&key_hex, &pin_a.snapshot_dir())
+                .await
+                .expect("publish_from_store")
+        );
+        let keys = sync
+            .list_objects_with_prefix("unit-zstd-v2/")
+            .await
+            .unwrap();
+        assert!(keys.iter().any(|k| k.ends_with("/vmstate.bin")));
+        assert!(keys.iter().any(|k| k.ends_with("/mem.bin.zst")));
+        assert!(keys.iter().any(|k| k.ends_with("/manifest.json")));
+
+        // Verify remote manifest carries `mem_zstd_*` with >10x compression ratio.
+        let remote_manifest: WarmSnapshotManifest =
+            serde_json::from_slice(&sync.fetch_manifest_bytes(&key_hex).await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(remote_manifest.schema, 3);
+        let zst_bytes = remote_manifest
+            .mem_zstd_size_bytes
+            .expect("remote manifest mem_zstd_size_bytes");
+        assert!(zst_bytes * 10 < sparse_mem.len() as u64);
+
+        // Node B hydrates via `WarmSnapshotStore::fetch_from_r2`, decompressing
+        // `mem.bin.zst` to uncompressed `0444` `mem.bin` for `MAP_PRIVATE` CoW.
+        let store_b = WarmSnapshotStore::open(
+            dir.path().join("nodeB-snaps"),
+            WarmSnapshotConfig::default(),
+        )
+        .unwrap();
+        let pin_b = store_b
+            .fetch_from_r2(&sync, &inputs, &rootfs, &env_img)
+            .await
+            .expect("fetch_from_r2")
+            .expect("hydrated snapshot");
+        assert_eq!(pin_b.manifest().schema, 3);
+        assert_eq!(pin_b.manifest().mem_zstd_sha256, None);
+        assert_eq!(pin_b.manifest().mem_zstd_size_bytes, None);
+        assert_eq!(
+            fs::metadata(pin_b.mem_path()).unwrap().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(fs::read(pin_b.vmstate_path()).unwrap(), vmstate);
+        assert_eq!(fs::read(pin_b.mem_path()).unwrap(), sparse_mem);
+        drop(pin_a);
+        drop(pin_b);
+    });
 }

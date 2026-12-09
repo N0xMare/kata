@@ -683,7 +683,7 @@ impl FirecrackerStageDriver {
     }
 
     /// Attach a cross-node Cloudflare R2 warm snapshot synchronizer
-    /// (`fc-snapshots/v1/<key_hex>/`, ADR 0006 §7).
+    /// (`fc-snapshots/v2/<key_hex>/`, ADR 0006 §7).
     #[must_use]
     pub fn with_r2_snapshot_sync(mut self, sync: Arc<R2WarmSnapshotSync>) -> Self {
         self.r2_snapshot_sync = Some(sync);
@@ -810,9 +810,9 @@ impl FirecrackerStageDriver {
     /// Resolve a verified [`PinnedWarmSnapshot`] for `plan` following the
     /// cross-node lookup hierarchy:
     /// 1. Local `WarmSnapshotStore` hit (SHA-256 + `host_cpu_compat` verified),
-    /// 2. Cloudflare R2 `fc-snapshots/v1/<key_hex>/` hit + atomic local commit,
+    /// 2. Cloudflare R2 `fc-snapshots/v2/<key_hex>/` hit + atomic local commit,
     /// 3. Cold warm-snapshot capture (when `capture_on_miss` is enabled) +
-    ///    asynchronous R2 publish (`vmstate.bin` -> `mem.bin` -> `manifest.json` LAST).
+    ///    asynchronous R2 publish (`vmstate.bin` -> `mem.bin.zst` -> `manifest.json` LAST).
     ///
     /// Falls back fail-closed to `None` (cold boot) on any mismatch, corruption,
     /// or unsupported mode (such as `jailer`).

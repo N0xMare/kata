@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kata_content_plane::firecracker_r2::R2WarmSnapshotSync;
+use kata_content_plane::firecracker_r2::{FC_SNAPSHOTS_PREFIX, R2WarmSnapshotSync};
 use kata_firecracker_protocol::{
     FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmSnapshotPlan,
     resolve_canonical_guest_shims,
@@ -52,9 +52,10 @@ use crate::firecracker_runtime::{FirecrackerProviderHandle, FirecrackerStageOutc
 /// Domain separator for [`WarmSnapshotKey`] BLAKE3 derivation.
 const WARM_SNAPSHOT_KEY_DOMAIN: &[u8] = b"kata.firecracker.warm-snapshot-key.v2\0";
 
-/// Current on-disk `manifest.json` schema version (v2 adds `host_cpu_compat`
-/// and host-path-independent CWD-relative snapshot drives).
-pub const WARM_SNAPSHOT_MANIFEST_SCHEMA: u16 = 2;
+/// Current on-disk `manifest.json` schema version (v3 adds zstd-compressed
+/// `mem.bin.zst` R2 transport fields under `fc-snapshots/v2/` while keeping
+/// local sealed `mem.bin` uncompressed for `O_RDONLY` + `MAP_PRIVATE` CoW).
+pub const WARM_SNAPSHOT_MANIFEST_SCHEMA: u16 = 3;
 
 /// Default maximum warm snapshot entries retained per worker.
 pub const DEFAULT_WARM_SNAPSHOT_MAX_ENTRIES: usize = 8;
@@ -386,6 +387,17 @@ pub struct WarmSnapshotManifest {
     pub vmstate_size_bytes: u64,
     pub mem_sha256: String,
     pub mem_size_bytes: u64,
+    /// SHA-256 hex digest of zstd-compressed `mem.bin.zst` stored in R2.
+    /// `None` in the local sealed store (where `mem.bin` remains uncompressed
+    /// for `O_RDONLY` + `MAP_PRIVATE` CoW); REQUIRED `Some(...)` in remote R2
+    /// manifest verification ([`verify_remote_manifest_for_inputs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_zstd_sha256: Option<String>,
+    /// Exact compressed byte length of `mem.bin.zst` stored in R2.
+    /// `None` in the local sealed store; REQUIRED `Some(...)` in remote R2
+    /// manifest verification ([`verify_remote_manifest_for_inputs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_zstd_size_bytes: Option<u64>,
     /// Node-local path recorded at capture/hydration time; advisory only
     /// because portable snapshots resolve drives via CWD-relative names and
     /// verify both EROFS images strictly by SHA-256 against `inputs`.
@@ -1106,6 +1118,8 @@ impl WarmSnapshotStore {
             vmstate_size_bytes,
             mem_sha256,
             mem_size_bytes,
+            mem_zstd_sha256: None,
+            mem_zstd_size_bytes: None,
             rootfs_erofs_path: Some(rootfs_erofs_path.to_string_lossy().into_owned()),
             env_erofs_path: Some(env_erofs_path.to_string_lossy().into_owned()),
             created_at_unix_ms,
@@ -1229,11 +1243,12 @@ impl WarmSnapshotStore {
         })
     }
 
-    /// Fetch a portable warm snapshot from Cloudflare R2 (`fc-snapshots/v1/<key_hex>/`),
-    /// fail-closed verifying `schema == 2`, `key_hex`, and `inputs` (including
-    /// `host_cpu_compat` and drive digests) BEFORE streaming `vmstate.bin` and
-    /// `mem.bin` into a private [`StagedSnapshotDir`], sealing `0444`/`0600`,
-    /// and committing atomically into this local store.
+    /// Fetch a portable warm snapshot from Cloudflare R2 (`fc-snapshots/v2/<key_hex>/`),
+    /// fail-closed verifying `schema == 3`, `key_hex`, `inputs` (including
+    /// `host_cpu_compat` and drive digests), and required `mem_zstd_*` fields
+    /// BEFORE streaming `vmstate.bin` and zstd-compressed `mem.bin.zst` (decompressed
+    /// on the fly to uncompressed `mem.bin`) into a private [`StagedSnapshotDir`],
+    /// sealing `0444`/`0600`, and committing atomically into this local store.
     ///
     /// Returns `Ok(None)` when the snapshot does not exist in R2.
     pub async fn fetch_from_r2(
@@ -1254,10 +1269,22 @@ impl WarmSnapshotStore {
             return Ok(None);
         };
 
-        // Fail-closed BEFORE streaming multi-hundred-MiB `mem.bin`: verify
-        // schema == 2, exact key_hex, and every field in `inputs` (including
-        // `host_cpu_compat` and both EROFS digests).
+        // Fail-closed BEFORE streaming compressed `mem.bin.zst`: verify
+        // schema == 3, exact key_hex, required mem_zstd_* fields, and every
+        // field in `inputs` (including `host_cpu_compat` and both EROFS digests).
         let remote_manifest = verify_remote_manifest_for_inputs(&manifest_bytes, expected_inputs)?;
+        let (Some(mem_zstd_sha256), Some(mem_zstd_size_bytes)) = (
+            remote_manifest.mem_zstd_sha256.as_deref(),
+            remote_manifest.mem_zstd_size_bytes,
+        ) else {
+            return Err(WarmSnapshotRefusal::ManifestInvalid {
+                path: PathBuf::from(format!(
+                    "r2://{FC_SNAPSHOTS_PREFIX}/{key_hex}/manifest.json"
+                )),
+                reason: "remote manifest missing required mem_zstd_sha256 / mem_zstd_size_bytes"
+                    .to_owned(),
+            });
+        };
 
         // Verify local node's EROFS drives match the expected SHA-256 digests.
         verify_drive_digest(
@@ -1280,6 +1307,8 @@ impl WarmSnapshotStore {
                 staged.path(),
                 &remote_manifest.vmstate_sha256,
                 remote_manifest.vmstate_size_bytes,
+                mem_zstd_sha256,
+                mem_zstd_size_bytes,
                 &remote_manifest.mem_sha256,
                 remote_manifest.mem_size_bytes,
             )
@@ -1897,15 +1926,18 @@ fn copy_tree_preserving_links(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Fail-closed validation of a remote R2 `manifest.json` against local
-/// `expected_inputs` (schema == 2, exact `key_hex`, and identical `inputs`,
-/// including `host_cpu_compat`) BEFORE downloading `vmstate.bin` or `mem.bin`.
+/// `expected_inputs` (`schema == 3`, exact `key_hex`, identical `inputs`
+/// including `host_cpu_compat`, and required `mem_zstd_sha256` +
+/// `mem_zstd_size_bytes`) BEFORE downloading `vmstate.bin` or `mem.bin.zst`.
 pub fn verify_remote_manifest_for_inputs(
     manifest_bytes: &[u8],
     expected_inputs: &WarmSnapshotKeyInputs,
 ) -> Result<WarmSnapshotManifest, WarmSnapshotRefusal> {
     let expected_key = WarmSnapshotKey::derive(expected_inputs);
     let expected_hex = expected_key.as_hex();
-    let remote_path = PathBuf::from(format!("r2://fc-snapshots/v1/{expected_hex}/manifest.json"));
+    let remote_path = PathBuf::from(format!(
+        "r2://{FC_SNAPSHOTS_PREFIX}/{expected_hex}/manifest.json"
+    ));
     let manifest: WarmSnapshotManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
         WarmSnapshotRefusal::ManifestInvalid {
             path: remote_path.clone(),
@@ -1940,6 +1972,37 @@ pub fn verify_remote_manifest_for_inputs(
             expected,
             actual,
         });
+    }
+    let Some(ref zstd_sha) = manifest.mem_zstd_sha256 else {
+        return Err(WarmSnapshotRefusal::ManifestInvalid {
+            path: remote_path,
+            reason: "remote manifest missing required `mem_zstd_sha256`".to_owned(),
+        });
+    };
+    if zstd_sha.len() != 64
+        || !zstd_sha
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(WarmSnapshotRefusal::ManifestInvalid {
+            path: remote_path,
+            reason: format!("invalid `mem_zstd_sha256` `{zstd_sha}` (must be 64 lowercase hex)"),
+        });
+    }
+    match manifest.mem_zstd_size_bytes {
+        Some(0) => {
+            return Err(WarmSnapshotRefusal::ManifestInvalid {
+                path: remote_path,
+                reason: "remote manifest `mem_zstd_size_bytes` must be > 0".to_owned(),
+            });
+        }
+        Some(_) => {}
+        None => {
+            return Err(WarmSnapshotRefusal::ManifestInvalid {
+                path: remote_path,
+                reason: "remote manifest missing required `mem_zstd_size_bytes`".to_owned(),
+            });
+        }
     }
     Ok(manifest)
 }
@@ -2516,6 +2579,8 @@ mod tests {
             vmstate_size_bytes: 1,
             mem_sha256: "0".repeat(64),
             mem_size_bytes: 1,
+            mem_zstd_sha256: None,
+            mem_zstd_size_bytes: None,
             rootfs_erofs_path: Some(rootfs.to_string_lossy().into_owned()),
             env_erofs_path: Some(env.to_string_lossy().into_owned()),
             created_at_unix_ms: 1,
@@ -2799,5 +2864,89 @@ flags\t\t: avx2 avx512f fpu sse2
             }
             VmSnapshotPlan::Capture { .. } => panic!("expected Restore"),
         }
+    }
+
+    #[test]
+    fn verify_remote_manifest_refuses_schema_v2_and_requires_mem_zstd_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("rootfs.erofs");
+        let env = dir.path().join("env.erofs");
+        fs::write(&rootfs, b"r-v3").unwrap();
+        fs::write(&env, b"e-v3").unwrap();
+        let inputs = test_inputs(
+            "v3",
+            &sha256_file(&rootfs).unwrap(),
+            &sha256_file(&env).unwrap(),
+        );
+        let store =
+            WarmSnapshotStore::open(dir.path().join("snaps"), WarmSnapshotConfig::default())
+                .unwrap();
+        let pinned = commit_dummy(&store, inputs.clone(), &rootfs, &env, 64);
+
+        // Local sealed store manifest MUST be schema 3 and omit `mem_zstd_*`
+        // (local `mem.bin` remains uncompressed for `O_RDONLY` + `MAP_PRIVATE`).
+        let local_bytes = fs::read(pinned.manifest_path()).unwrap();
+        let local_json: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
+        assert_eq!(local_json["schema"], serde_json::json!(3));
+        assert!(local_json.get("mem_zstd_sha256").is_none());
+        assert!(local_json.get("mem_zstd_size_bytes").is_none());
+        assert_eq!(pinned.manifest().mem_zstd_sha256, None);
+        assert_eq!(pinned.manifest().mem_zstd_size_bytes, None);
+
+        // 1. Remote manifest missing `mem_zstd_sha256` / `mem_zstd_size_bytes` MUST refuse.
+        let err_missing = verify_remote_manifest_for_inputs(&local_bytes, &inputs)
+            .expect_err("remote manifest without mem_zstd_* must fail closed");
+        assert!(
+            matches!(err_missing, WarmSnapshotRefusal::ManifestInvalid { .. }),
+            "unexpected refusal: {err_missing:?}"
+        );
+
+        // 2. Schema v2 manifest MUST refuse fail-closed.
+        let mut v2 = pinned.manifest().clone();
+        v2.schema = 2;
+        v2.mem_zstd_sha256 = Some("a".repeat(64));
+        v2.mem_zstd_size_bytes = Some(32);
+        let v2_bytes = serde_json::to_vec(&v2).unwrap();
+        let err_v2 = verify_remote_manifest_for_inputs(&v2_bytes, &inputs)
+            .expect_err("schema v2 manifest must fail closed");
+        assert!(
+            matches!(
+                err_v2,
+                WarmSnapshotRefusal::ManifestInvalid { ref reason, .. }
+                    if reason.contains("unsupported schema 2")
+            ),
+            "unexpected refusal: {err_v2:?}"
+        );
+
+        // 3. Schema v3 manifest with zero `mem_zstd_size_bytes` or invalid hex MUST refuse.
+        let mut bad_sz = pinned.manifest().clone();
+        bad_sz.mem_zstd_sha256 = Some("a".repeat(64));
+        bad_sz.mem_zstd_size_bytes = Some(0);
+        assert!(matches!(
+            verify_remote_manifest_for_inputs(&serde_json::to_vec(&bad_sz).unwrap(), &inputs),
+            Err(WarmSnapshotRefusal::ManifestInvalid { .. })
+        ));
+
+        let mut bad_hex = pinned.manifest().clone();
+        bad_hex.mem_zstd_sha256 = Some("not-hex".to_owned());
+        bad_hex.mem_zstd_size_bytes = Some(32);
+        assert!(matches!(
+            verify_remote_manifest_for_inputs(&serde_json::to_vec(&bad_hex).unwrap(), &inputs),
+            Err(WarmSnapshotRefusal::ManifestInvalid { .. })
+        ));
+
+        // 4. Schema v3 manifest with valid `mem_zstd_sha256` & `mem_zstd_size_bytes` succeeds!
+        let mut valid_remote = pinned.manifest().clone();
+        valid_remote.mem_zstd_sha256 = Some("b".repeat(64));
+        valid_remote.mem_zstd_size_bytes = Some(48);
+        let verified =
+            verify_remote_manifest_for_inputs(&serde_json::to_vec(&valid_remote).unwrap(), &inputs)
+                .expect("valid v3 remote manifest must pass");
+        assert_eq!(verified.schema, 3);
+        assert_eq!(
+            verified.mem_zstd_sha256.as_deref(),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(verified.mem_zstd_size_bytes, Some(48));
     }
 }
