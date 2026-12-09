@@ -3462,6 +3462,11 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         None => None,
     };
 
+    // Install SIGTERM/SIGINT handlers before emitting any `KATA_*_LISTENING=`
+    // marker or `sd_notify(READY=1)` so an immediate signal on readiness is
+    // buffered by Tokio and triggers graceful shutdown (exit 0).
+    let shutdown_signals = ShutdownSignals::install()?;
+
     // 3. Optional Topology A local CAS Content Plane HTTP listener.
     let content_plane_task = if let Some(listen) = opts.content_plane_listen.as_deref() {
         let token = if opts.content_plane_token.is_empty() {
@@ -3992,7 +3997,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
 
     tracing::info!(%bound_addr, node_id = %cfg.node.id, "kata-control listening");
 
-    wait_for_shutdown_signal().await;
+    shutdown_signals.wait().await;
 
     let _ = kata_types::systemd_notify::notify_stopping();
     if let Some(task) = watchdog_task {
@@ -4182,19 +4187,44 @@ async fn reconcile_admission_mirror_on_boot(
     Ok(None)
 }
 
-async fn wait_for_shutdown_signal() {
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+            let sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+            Ok(Self { sigterm, sigint })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            let Self {
+                mut sigterm,
+                mut sigint,
+            } = self;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 

@@ -356,6 +356,7 @@ async fn run_login_command(login_dir: &Path, action: LoginAction) -> anyhow::Res
                 Ok(())
             } else {
                 let issuer = OAuthIssuerConfig::default();
+                let shutdown_signals = ShutdownSignals::install()?;
                 let acct = login_chatgpt_device_code(
                     login_dir,
                     &issuer,
@@ -367,7 +368,7 @@ async fn run_login_command(login_dir: &Path, action: LoginAction) -> anyhow::Res
                             format_unix_ms(prompt.expires_at_unix_ms)
                         );
                     },
-                    wait_for_shutdown_signal(),
+                    shutdown_signals.wait(),
                 )
                 .await
                 .context("ChatGPT device-code login")?;
@@ -558,6 +559,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind kata-gateway on {}", cli.listen))?;
     let bound_addr = listener.local_addr().context("read bound gateway addr")?;
+    // Install SIGTERM/SIGINT handlers before announcing readiness so an
+    // immediate shutdown signal after `KATA_GATEWAY_LISTENING=` / `READY=1`
+    // is buffered by Tokio and exits gracefully (exit 0).
+    let shutdown_signals = ShutdownSignals::install()?;
     eprintln!("KATA_GATEWAY_LISTENING={bound_addr}");
     if let Err(err) = kata_types::systemd_notify::notify_ready() {
         tracing::warn!(error = %err, "failed to deliver systemd READY=1 notification");
@@ -586,8 +591,8 @@ async fn main() -> anyhow::Result<()> {
         "kata-gateway listening"
     );
     axum::serve(listener, gateway_router(state))
-        .with_graceful_shutdown(async {
-            wait_for_shutdown_signal().await;
+        .with_graceful_shutdown(async move {
+            shutdown_signals.wait().await;
             let _ = kata_types::systemd_notify::notify_stopping();
         })
         .await
@@ -598,18 +603,43 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+            let sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+            Ok(Self { sigterm, sigint })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            let Self {
+                mut sigterm,
+                mut sigint,
+            } = self;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }

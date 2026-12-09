@@ -444,19 +444,22 @@ async fn a_wall_hit_after_a_long_text_on_the_messages_kind_is_recorded_though_un
     assert!(close.is_confirmed(), "{close:?}");
 }
 
-/// A cell that waits 1.5 s, inside the 2 s wall, then states that it slept.
-const SLEEPER: &str = "await new Promise((resolve) => setTimeout(resolve, 1500));\n\
+/// A cell that waits 750 ms — well inside the 2 s wall (1.25 s of headroom for
+/// djs startup and timer scheduling under parallel CPU contention while the
+/// first cell spins) — then states that it slept.
+const SLEEPER: &str = "await new Promise((resolve) => setTimeout(resolve, 750));\n\
      text(\"slept\");";
 
 /// **A yielded cell that hits the wall while no `wait` observes it is told to
 /// no one, and recorded when the turn ends.** On each kind the model starts a
-/// cell that spins and yields after 200 ms, then two cells that each sleep
-/// 1.5 s, so the first cell's 2 s wall passes while the third runs, and then
-/// ends the turn. No request carries the wall: the first cell's result says it
-/// is running, and nothing after it names the wall. nanocode ends the turn's
-/// cells before it hands back a completed turn, and delivers the queued report
-/// then, so the evidence records one `CodeModeLimit{wall}`, after the turn's
-/// last model call.
+/// cell that spins and yields after 200 ms, then four cells that each sleep
+/// 750 ms (3 s total), so the first cell's 2 s wall passes while the later
+/// sleepers run without any sleeper risking its own 2 s wall under load, and
+/// then ends the turn. No request carries the wall: the first cell's result
+/// says it is running, and nothing after it names the wall. nanocode ends the
+/// turn's cells before it hands back a completed turn, and delivers the queued
+/// report then, so the evidence records one `CodeModeLimit{wall}`, after the
+/// turn's last model call.
 ///
 /// **Would red if:** the report of a hit no call observed were lost at the
 /// turn's end (nothing recorded), or nanocode began to tell the model of it.
@@ -468,13 +471,17 @@ async fn a_yielded_cell_no_wait_observes_is_recorded_at_the_turn_end_and_told_to
         code_reply("r1", spin, usage(1, 0, 1)),
         code_reply("r2", SLEEPER, usage(1, 0, 1)),
         code_reply("r3", SLEEPER, usage(1, 0, 1)),
-        message_reply("r4", "DONE", usage(1, 0, 1)),
+        code_reply("r4", SLEEPER, usage(1, 0, 1)),
+        code_reply("r5", SLEEPER, usage(1, 0, 1)),
+        message_reply("r6", "DONE", usage(1, 0, 1)),
     ])
     .await;
     let anthropic_mock = MockProvider::start(vec![
         claude_code_reply("r1", spin),
         claude_code_reply("r2", SLEEPER),
         claude_code_reply("r3", SLEEPER),
+        claude_code_reply("r4", SLEEPER),
+        claude_code_reply("r5", SLEEPER),
         claude_text_reply("DONE"),
     ])
     .await;
@@ -483,13 +490,13 @@ async fn a_yielded_cell_no_wait_observes_is_recorded_at_the_turn_end_and_told_to
             "openai",
             &openai_mock,
             openai(&openai_mock.url, None),
-            openai_prompt("spin, then sleep twice"),
+            openai_prompt("spin, then sleep four times"),
         ),
         (
             "anthropic",
             &anthropic_mock,
             anthropic(&anthropic_mock.url),
-            anthropic_prompt("spin, then sleep twice"),
+            anthropic_prompt("spin, then sleep four times"),
         ),
     ] {
         let (mut session, _witness) = open_scoped(&adapter, DoubleConfig::default(), scope());
@@ -497,7 +504,7 @@ async fn a_yielded_cell_no_wait_observes_is_recorded_at_the_turn_end_and_told_to
         let requests = mock.requests();
         assert_eq!(
             requests.len(),
-            4,
+            6,
             "{kind}: one model call per response: {outcome:?}"
         );
         let told = requests

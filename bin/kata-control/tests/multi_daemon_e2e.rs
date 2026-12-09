@@ -1425,3 +1425,188 @@ async fn backup_restore_gateway_mirror_adoption_and_no_mirror_mode() {
     nom_guard.shutdown().await;
     gw_guard.shutdown().await;
 }
+
+/// Regression test for the daemon startup `SIGTERM` race: each of
+/// `kata-gateway`, `kata-effects` (Unix socket + TCP), and `kata-control serve`
+/// must install its `SIGTERM` handler BEFORE printing `KATA_*_LISTENING=` and
+/// calling `sd_notify(READY=1)`. Sending `SIGTERM` the instant the listening
+/// marker appears on stderr must always trigger graceful shutdown (exit 0,
+/// `READY=1` followed by `STOPPING=1` on `$NOTIFY_SOCKET`), never default
+/// signal termination (`SIG_DFL`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_three_daemons_catch_sigterm_immediately_upon_listening_and_exit_zero() {
+    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    async fn assert_immediate_sigterm_exits_cleanly(
+        label: &str,
+        bin: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        marker: &str,
+        notify_sock_path: &Path,
+    ) {
+        let _ = std::fs::remove_file(notify_sock_path);
+        let notify = UnixDatagram::bind(notify_sock_path).expect("bind notify socket");
+        notify
+            .set_nonblocking(true)
+            .expect("set notify socket nonblocking");
+
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env("NOTIFY_SOCKET", notify_sock_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+        let mut lines = BufReader::new(child.stderr.take().expect("stderr")).lines();
+        let mut guard = ChildGuard::new(child);
+
+        let _ = wait_for_stderr_prefix(&mut lines, marker, label).await;
+        let mut running = guard.0.take().expect("running child");
+        let pid = nix::unistd::Pid::from_raw(
+            i32::try_from(running.id().expect("child pid")).expect("pid fits i32"),
+        );
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)
+            .unwrap_or_else(|e| panic!("{label}: send SIGTERM: {e}"));
+
+        let drain = tokio::spawn(async move {
+            let mut rest = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                rest.push_str(&line);
+                rest.push('\n');
+            }
+            rest
+        });
+
+        let status = tokio::time::timeout(Duration::from_secs(10), running.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{label}: timed out waiting for graceful SIGTERM exit"))
+            .unwrap_or_else(|e| panic!("{label}: wait failed: {e}"));
+        let tail = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+
+        assert!(
+            status.success(),
+            "{label}: expected graceful exit 0 on immediate SIGTERM after {marker}, got status={status:?} (signal={:?}); stderr tail:\n{tail}",
+            status.signal()
+        );
+
+        let mut datagrams = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(n) = notify.recv(&mut buf) {
+            datagrams.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        let ready_pos = datagrams.iter().position(|s| s == "READY=1");
+        let stopping_pos = datagrams.iter().position(|s| s == "STOPPING=1");
+        assert!(
+            matches!((ready_pos, stopping_pos), (Some(r), Some(s)) if r < s),
+            "{label}: expected READY=1 before STOPPING=1 on NOTIFY_SOCKET, got {datagrams:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let control_bin = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
+    let effects_bin = sibling_bin("kata-effects");
+    let gateway_bin = sibling_bin("kata-gateway");
+
+    let repo_dir = dir.path().join("repo");
+    init_git_repo(&repo_dir);
+    let dummy_pubkey = "00".repeat(32);
+
+    for i in 0..5 {
+        let gw_db = dir.path().join(format!("gw-{i}/gateway.db"));
+        let gw_notify = dir.path().join(format!("gw-{i}.notify.sock"));
+        assert_immediate_sigterm_exits_cleanly(
+            &format!("kata-gateway[{i}]"),
+            &gateway_bin,
+            &[
+                "--listen",
+                "127.0.0.1:0",
+                "--db",
+                gw_db.to_str().unwrap(),
+                "--control-token",
+                "sigterm-test-token",
+            ],
+            &[],
+            "KATA_GATEWAY_LISTENING=",
+            &gw_notify,
+        )
+        .await;
+
+        let eff_sock = dir.path().join(format!("eff-{i}.sock"));
+        let eff_unix_notify = dir.path().join(format!("eff-unix-{i}.notify.sock"));
+        assert_immediate_sigterm_exits_cleanly(
+            &format!("kata-effects-unix[{i}]"),
+            &effects_bin,
+            &[
+                "--repo",
+                repo_dir.to_str().unwrap(),
+                "--socket",
+                eff_sock.to_str().unwrap(),
+                "--control-pubkey",
+                &dummy_pubkey,
+            ],
+            &[("TOKIO_WORKER_THREADS", "1"), ("RUST_LOG", "info")],
+            "KATA_EFFECTS_LISTENING=",
+            &eff_unix_notify,
+        )
+        .await;
+        assert!(
+            !eff_sock.exists(),
+            "kata-effects-unix[{i}] must remove its unix socket on graceful SIGTERM shutdown"
+        );
+
+        let eff_tcp_notify = dir.path().join(format!("eff-tcp-{i}.notify.sock"));
+        assert_immediate_sigterm_exits_cleanly(
+            &format!("kata-effects-tcp[{i}]"),
+            &effects_bin,
+            &[
+                "--repo",
+                repo_dir.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--control-pubkey",
+                &dummy_pubkey,
+            ],
+            &[("TOKIO_WORKER_THREADS", "1"), ("RUST_LOG", "info")],
+            "KATA_EFFECTS_LISTENING=",
+            &eff_tcp_notify,
+        )
+        .await;
+
+        let ctrl_data = dir.path().join(format!("ctrl-data-{i}"));
+        let ctrl_cfg = dir.path().join(format!("ctrl-{i}.toml"));
+        std::fs::write(
+            &ctrl_cfg,
+            format!(
+                "[node]\nid = \"sigterm-ctrl-{i}\"\ndata_dir = {:?}\n\n\
+                 [workers]\n\
+                 dispatch_deadline_ms = 5000\n\
+                 heartbeat_interval_ms = 2500\n\
+                 heartbeat_grace_ms = 10000\n\
+                 max_workers = 4\n\n\
+                 [api]\nbind = \"127.0.0.1:0\"\n\
+                 [api.auth]\ntype = \"disabled\"\n",
+                ctrl_data.display().to_string(),
+            ),
+        )
+        .expect("write ctrl config");
+        let ctrl_notify = dir.path().join(format!("ctrl-{i}.notify.sock"));
+        assert_immediate_sigterm_exits_cleanly(
+            &format!("kata-control[{i}]"),
+            &control_bin,
+            &["serve", "--config", ctrl_cfg.to_str().unwrap()],
+            &[],
+            "KATA_CONTROL_LISTENING=",
+            &ctrl_notify,
+        )
+        .await;
+    }
+}

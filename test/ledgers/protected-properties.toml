@@ -6499,7 +6499,7 @@ binary = "code_mode_wall_through_adapter"
 test = "a_yielded_cell_no_wait_observes_is_recorded_at_the_turn_end_and_told_to_no_one"
 kind = "host-free"
 layer = "L1"
-pins = "on each kind, a cell that spins and yields after 200 ms hits the 2 s wall while two later 1.5 s cells run and no `wait` observes it: no request names the wall (the model is told only that the cell runs), the turn completes, and the evidence records exactly one `CodeModeLimit{wall}`, after the turn's last model call, delivered when nanocode ends the turn's cells"
+pins = "on each kind, a cell that spins and yields after 200 ms hits the 2 s wall while four later 750 ms cells run and no `wait` observes it: no request names the wall (the model is told only that the cell runs), the turn completes, and the evidence records exactly one `CodeModeLimit{wall}`, after the turn's last model call, delivered when nanocode ends the turn's cells"
 
 [[construct.cell]]
 package = "kata-agent-nanocode"

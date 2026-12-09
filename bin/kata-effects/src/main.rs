@@ -216,9 +216,13 @@ async fn main() -> anyhow::Result<()> {
     );
     let mounted_names: Vec<String> = repo_paths.keys().cloned().collect();
 
+    // Install SIGTERM/SIGINT handlers synchronously on the main task before
+    // binding, emitting `KATA_EFFECTS_LISTENING=`, or calling `notify_ready()`,
+    // so an immediate shutdown signal never races task scheduling.
+    let shutdown_signals = ShutdownSignals::install()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+        shutdown_signals.wait().await;
         let _ = shutdown_tx.send(true);
     });
 
@@ -316,18 +320,43 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
+struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+            let sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+            Ok(Self { sigterm, sigint })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            let Self {
+                mut sigterm,
+                mut sigint,
+            } = self;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sigint.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
