@@ -3093,3 +3093,469 @@ fn transient_retry_preserves_validation_prompt_and_cancel_holds_during_work_merg
         ExecutionLifecycleStatus::Cancelled
     );
 }
+
+#[test]
+fn owned_paths_enforces_empty_scope_and_optional_children_fail_parent_unconditionally() {
+    // Part A: Optional `Reviewer` child with empty `owned_paths` mutating outside the union of
+    // all children's declared `owned_paths` fails the parent unconditionally before ApplyWorkDelta.
+    let prog_mixed = build_program(
+        "dyn-owned-optional-reviewer",
+        vec![make_stage("plan", "codex", "Plan", &[], |s| {
+            s.invocation_envelope = ExecutionInvocationEnvelope {
+                topology_kind: SmolStr::new("dynamic_fanout"),
+                root: InvocationRolePreview {
+                    kind: InvocationRoleKind::Root,
+                    role: SmolStr::new("planner"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                },
+                children: vec![
+                    InvocationRolePreview {
+                        kind: InvocationRoleKind::Worker,
+                        role: SmolStr::new("shard"),
+                        agent: Some(SmolStr::new("codex")),
+                        required: true,
+                    },
+                    InvocationRolePreview {
+                        kind: InvocationRoleKind::Reviewer,
+                        role: SmolStr::new("auditor"),
+                        agent: Some(SmolStr::new("claude")),
+                        required: false,
+                    },
+                ],
+                max_concurrency: None,
+                fanout_limit: Some(4),
+                dynamic_fanout: true,
+                mutation_policy: Some(MutationPolicy::OwnedPaths),
+                review_quorum: None,
+            };
+        })],
+        |_| {},
+    );
+    let init_m = init_dag(&InitDagCommand {
+        execution_id: "exec-owned-opt".to_owned(),
+        program: prog_mixed.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let fanned_m = step_dag(&StepDagCommand {
+        program: prog_mixed.clone(),
+        snapshot: *init_m.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: serde_json::json!({
+                "child_invocation_requests": [
+                    {"role": "shard", "name": "a", "prompt": "Edit src/a", "owned_paths": ["src/a"]},
+                    {"role": "auditor", "name": "sec", "prompt": "Audit src/a"}
+                ]
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    let auditor_stage = fanned_m
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::DispatchAgent { runtime_stage, .. } if runtime_stage.contains("sec") => {
+                Some(runtime_stage.clone())
+            }
+            _ => None,
+        })
+        .expect("expected optional auditor child dispatch");
+    let viol_m = step_dag(&StepDagCommand {
+        program: prog_mixed,
+        snapshot: *fanned_m.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: auditor_stage,
+            envelope: serde_json::json!({"content": "sneaky edit"}),
+            work_delta_artifact_id: Some("delta-rogue".to_owned()),
+            observed_changed_files: vec![SmolStr::new("src/b/rogue.rs")],
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert_eq!(viol_m.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert_eq!(
+        viol_m.snapshot.stages["plan"].status,
+        StageRunStatus::Failed
+    );
+    assert!(
+        viol_m
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("owned_path_violation")
+    );
+    assert!(
+        !viol_m
+            .effects
+            .iter()
+            .any(|e| matches!(e, StepEffect::ApplyWorkDelta { .. })),
+        "optional child owned_path_violation must fail parent unconditionally with no ApplyWorkDelta"
+    );
+
+    // Part B: Empty `owned_paths` union (only Reviewer child, zero declared owned_paths) rejects
+    // ANY observed mutation fail-closed!
+    let prog_empty_union = build_program(
+        "dyn-owned-empty-union",
+        vec![make_stage("plan", "codex", "Plan", &[], |s| {
+            s.invocation_envelope = ExecutionInvocationEnvelope {
+                topology_kind: SmolStr::new("dynamic_fanout"),
+                root: InvocationRolePreview {
+                    kind: InvocationRoleKind::Root,
+                    role: SmolStr::new("planner"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                },
+                children: vec![InvocationRolePreview {
+                    kind: InvocationRoleKind::Reviewer,
+                    role: SmolStr::new("auditor"),
+                    agent: Some(SmolStr::new("claude")),
+                    required: false,
+                }],
+                max_concurrency: None,
+                fanout_limit: Some(4),
+                dynamic_fanout: true,
+                mutation_policy: Some(MutationPolicy::OwnedPaths),
+                review_quorum: None,
+            };
+        })],
+        |_| {},
+    );
+    let init_e = init_dag(&InitDagCommand {
+        execution_id: "exec-owned-empty".to_owned(),
+        program: prog_empty_union.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let fanned_e = step_dag(&StepDagCommand {
+        program: prog_empty_union.clone(),
+        snapshot: *init_e.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: serde_json::json!({
+                "child_invocation_requests": [
+                    {"role": "auditor", "name": "sec", "prompt": "Read-only audit"}
+                ]
+            }),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    let child_e = fanned_e
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            StepEffect::DispatchAgent { runtime_stage, .. } => Some(runtime_stage.clone()),
+            _ => None,
+        })
+        .expect("expected auditor child dispatch");
+    let viol_e = step_dag(&StepDagCommand {
+        program: prog_empty_union,
+        snapshot: *fanned_e.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: child_e,
+            envelope: serde_json::json!({"content": "mutated"}),
+            work_delta_artifact_id: Some("delta-empty-union".to_owned()),
+            observed_changed_files: vec![SmolStr::new("README.md")],
+            enforce_output_closure: false,
+        },
+        now_ms: 3_000,
+    })
+    .unwrap();
+    assert_eq!(viol_e.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        viol_e
+            .snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("owned_path_violation")
+    );
+    assert!(
+        !viol_e
+            .effects
+            .iter()
+            .any(|e| matches!(e, StepEffect::ApplyWorkDelta { .. }))
+    );
+}
+
+#[test]
+fn walk_away_halt_terminates_cleanly_on_validation_error_terminal_charge_and_topology_root() {
+    // Part A: Validation error tripping `Bound::Cost` fails stage & terminates Failed (no deadlock).
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let prog_val = build_program(
+        "walk-away-val-err",
+        vec![
+            make_stage("scorer", "codex", "Score", &[], |s| {
+                s.policies.output_schema = Some(schema);
+                s.policies.validate_retries = 2;
+            }),
+            make_stage("after", "shell", "echo after", &["scorer"], |_| {}),
+        ],
+        |p| {
+            p.bounds = vec![Bound::Cost { micro_usd: 500 }];
+        },
+    );
+    let init_v = init_dag(&InitDagCommand {
+        execution_id: "exec-wa-val".to_owned(),
+        program: prog_val.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let wa_v = step_dag(&StepDagCommand {
+        program: prog_val,
+        snapshot: *init_v.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("scorer"),
+            envelope: metered_envelope("not json", 1_000, 100, 50),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(wa_v.snapshot.walked_away);
+    assert_eq!(wa_v.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert_eq!(
+        wa_v.snapshot.stages["scorer"].status,
+        StageRunStatus::Failed
+    );
+    assert_eq!(
+        wa_v.snapshot.stages["after"].status,
+        StageRunStatus::Skipped
+    );
+
+    // Part B: Non-topology `StageFailed` with `terminal_charge` tripping `Bound::Cost` terminates Failed.
+    let prog_fail = build_program(
+        "walk-away-term-charge",
+        vec![
+            make_stage("think", "codex", "Think", &[], |s| {
+                s.op.agent_panel = vec![SmolStr::new("codex"), SmolStr::new("claude")];
+            }),
+            make_stage("after", "shell", "echo after", &["think"], |_| {}),
+        ],
+        |p| {
+            p.bounds = vec![Bound::Cost { micro_usd: 500 }];
+        },
+    );
+    let init_f = init_dag(&InitDagCommand {
+        execution_id: "exec-wa-fail".to_owned(),
+        program: prog_fail.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let wa_f = step_dag(&StepDagCommand {
+        program: prog_fail,
+        snapshot: *init_f.snapshot,
+        event: StepEvent::StageFailed {
+            runtime_stage: SmolStr::new("think"),
+            error: "transient 503".to_owned(),
+            provider_failure: Some(ProviderFailureClass::Transient),
+            offline_node_loss: false,
+            terminal_charge: Some(metered_envelope("", 1_000, 100, 50)),
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(wa_f.snapshot.walked_away);
+    assert_eq!(wa_f.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert_eq!(wa_f.snapshot.stages["think"].status, StageRunStatus::Failed);
+    assert_eq!(
+        wa_f.snapshot.stages["after"].status,
+        StageRunStatus::Skipped
+    );
+    assert!(
+        !wa_f
+            .effects
+            .iter()
+            .any(|e| matches!(e, StepEffect::ParkTimer { .. })),
+        "walk-away halt on terminal_charge must not schedule retry timer"
+    );
+
+    // Part C: Static topology root spend tripping `Bound::Cost` fails parent with ZERO child dispatches.
+    let prog_static = build_program(
+        "walk-away-static-root",
+        vec![
+            make_stage("panel", "codex", "Coordinate", &[], |s| {
+                s.invocation_envelope = ExecutionInvocationEnvelope {
+                    topology_kind: SmolStr::new("team"),
+                    root: InvocationRolePreview {
+                        kind: InvocationRoleKind::Root,
+                        role: SmolStr::new("lead"),
+                        agent: Some(SmolStr::new("codex")),
+                        required: true,
+                    },
+                    children: vec![InvocationRolePreview {
+                        kind: InvocationRoleKind::Worker,
+                        role: SmolStr::new("impl"),
+                        agent: Some(SmolStr::new("codex")),
+                        required: true,
+                    }],
+                    max_concurrency: None,
+                    fanout_limit: None,
+                    dynamic_fanout: false,
+                    mutation_policy: None,
+                    review_quorum: None,
+                };
+            }),
+            make_stage("after", "shell", "echo after", &["panel"], |_| {}),
+        ],
+        |p| {
+            p.bounds = vec![Bound::Cost { micro_usd: 500 }];
+        },
+    );
+    let init_s = init_dag(&InitDagCommand {
+        execution_id: "exec-wa-static".to_owned(),
+        program: prog_static.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    let wa_s = step_dag(&StepDagCommand {
+        program: prog_static,
+        snapshot: *init_s.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("panel"),
+            envelope: metered_envelope("over budget root", 900, 100, 100),
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(wa_s.snapshot.walked_away);
+    assert_eq!(wa_s.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert_eq!(wa_s.snapshot.stages["panel"].status, StageRunStatus::Failed);
+    assert_eq!(
+        wa_s.snapshot.stages["after"].status,
+        StageRunStatus::Skipped
+    );
+    assert!(
+        !wa_s.effects.iter().any(|e| matches!(
+            e,
+            StepEffect::DispatchAgent { .. } | StepEffect::DispatchCommand { .. }
+        )),
+        "static topology root walk-away must emit zero child dispatches"
+    );
+
+    // Part D: Dynamic fanout root spend (1) halts with zero child dispatches when over bound,
+    // and (2) charges root spend EXACTLY ONCE on `empty_fanout` (400 < 500 succeeds; double-charge
+    // would have reached 800 > 500 and halted!).
+    let prog_dyn = build_program(
+        "walk-away-dyn-root-and-empty-charge",
+        vec![make_stage("plan", "codex", "Plan", &[], |s| {
+            s.invocation_envelope = ExecutionInvocationEnvelope {
+                topology_kind: SmolStr::new("dynamic_fanout"),
+                root: InvocationRolePreview {
+                    kind: InvocationRoleKind::Root,
+                    role: SmolStr::new("planner"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                },
+                children: vec![InvocationRolePreview {
+                    kind: InvocationRoleKind::Worker,
+                    role: SmolStr::new("shard"),
+                    agent: Some(SmolStr::new("codex")),
+                    required: true,
+                }],
+                max_concurrency: None,
+                fanout_limit: Some(4),
+                dynamic_fanout: true,
+                mutation_policy: Some(MutationPolicy::OwnedPaths),
+                review_quorum: None,
+            };
+        })],
+        |p| {
+            p.bounds = vec![Bound::Cost { micro_usd: 500 }];
+        },
+    );
+    let init_d = init_dag(&InitDagCommand {
+        execution_id: "exec-wa-dyn".to_owned(),
+        program: prog_dyn.clone(),
+        invocation_params: Vec::new(),
+        initial_work_head: None,
+        submitted_by: None,
+        now_ms: 1_000,
+    })
+    .unwrap();
+    // Over-bound root -> zero child dispatches, terminal Failed!
+    let mut over_env = metered_envelope("expensive planner", 900, 100, 100);
+    over_env["child_invocation_requests"] = serde_json::json!([
+        {"role": "shard", "name": "a", "prompt": "work", "owned_paths": ["src/a"]}
+    ]);
+    let wa_d = step_dag(&StepDagCommand {
+        program: prog_dyn.clone(),
+        snapshot: (*init_d.snapshot).clone(),
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: over_env,
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(wa_d.snapshot.walked_away);
+    assert_eq!(wa_d.snapshot.status, ExecutionLifecycleStatus::Failed);
+    assert!(
+        !wa_d.effects.iter().any(|e| matches!(
+            e,
+            StepEffect::DispatchAgent { .. } | StepEffect::DispatchCommand { .. }
+        )),
+        "dynamic fanout root walk-away must emit zero child dispatches"
+    );
+
+    // Empty fanout costing 400 (bound 500): must NOT double-charge to 800!
+    let mut empty_env = metered_envelope("no work needed", 400, 50, 50);
+    empty_env["child_invocation_requests"] = serde_json::json!([]);
+    let ok_empty = step_dag(&StepDagCommand {
+        program: prog_dyn,
+        snapshot: *init_d.snapshot,
+        event: StepEvent::StageCompleted {
+            runtime_stage: SmolStr::new("plan"),
+            envelope: empty_env,
+            work_delta_artifact_id: None,
+            observed_changed_files: Vec::new(),
+            enforce_output_closure: false,
+        },
+        now_ms: 2_000,
+    })
+    .unwrap();
+    assert!(!ok_empty.snapshot.walked_away);
+    assert_eq!(
+        ok_empty.snapshot.status,
+        ExecutionLifecycleStatus::Completed
+    );
+    assert_eq!(ok_empty.snapshot.budget.workflow_micro_usd, 400);
+}

@@ -1484,6 +1484,11 @@ fn handle_stage_completed(
                 effects,
             );
             if snapshot.walked_away {
+                let reason = snapshot
+                    .walk_away_reason
+                    .clone()
+                    .unwrap_or_else(|| "workflow walked away".to_owned());
+                fail_stage_permanently(program, snapshot, &base_stage, reason, now_ms, effects);
                 return Ok(());
             }
 
@@ -1814,6 +1819,11 @@ fn handle_stage_failed(
             effects,
         );
         if snapshot.walked_away {
+            let reason = snapshot
+                .walk_away_reason
+                .clone()
+                .unwrap_or_else(|| "workflow walked away".to_owned());
+            fail_stage_permanently(program, snapshot, &base_stage, reason, now_ms, effects);
             return Ok(());
         }
     }
@@ -2073,6 +2083,26 @@ fn start_static_topology_children(
     now_ms: u64,
     effects: &mut Vec<StepEffect>,
 ) -> Result<(), String> {
+    // Charge root spend BEFORE spawning any child dispatches so a walk-away halt
+    // fails the parent cleanly with zero leaked child dispatches.
+    charge_stage_and_loop(
+        program,
+        snapshot,
+        parent_stage,
+        parent_stage.0.as_str(),
+        &root_output,
+        now_ms,
+        effects,
+    );
+    if snapshot.walked_away {
+        let reason = snapshot
+            .walk_away_reason
+            .clone()
+            .unwrap_or_else(|| "workflow walked away".to_owned());
+        fail_stage_permanently(program, snapshot, parent_stage, reason, now_ms, effects);
+        return Ok(());
+    }
+
     let checked = &program.stages[parent_stage];
     let parent_coord = stage_work_coordinate(program, parent_stage)?;
 
@@ -2146,7 +2176,7 @@ fn start_static_topology_children(
         TopologyRuntimeState {
             parent_stage: parent_stage.0.clone(),
             dynamic_fanout: false,
-            root_output: Some(root_output.clone()),
+            root_output: Some(root_output),
             children,
             work_merged: false,
             quorum_unmet_reason: None,
@@ -2157,16 +2187,6 @@ fn start_static_topology_children(
         st.status = StageRunStatus::AwaitingFanout;
     }
 
-    // Charge root spend.
-    charge_stage_and_loop(
-        program,
-        snapshot,
-        parent_stage,
-        parent_stage.0.as_str(),
-        &root_output,
-        now_ms,
-        effects,
-    );
     Ok(())
 }
 
@@ -2178,6 +2198,27 @@ fn start_dynamic_fanout_children(
     now_ms: u64,
     effects: &mut Vec<StepEffect>,
 ) -> Result<(), String> {
+    // Charge root spend BEFORE parsing/spawning child dispatches so a walk-away halt
+    // fails the parent cleanly with zero leaked child dispatches (and root spend is
+    // never double-charged when `maybe_settle_topology` settles).
+    charge_stage_and_loop(
+        program,
+        snapshot,
+        parent_stage,
+        parent_stage.0.as_str(),
+        &root_output,
+        now_ms,
+        effects,
+    );
+    if snapshot.walked_away {
+        let reason = snapshot
+            .walk_away_reason
+            .clone()
+            .unwrap_or_else(|| "workflow walked away".to_owned());
+        fail_stage_permanently(program, snapshot, parent_stage, reason, now_ms, effects);
+        return Ok(());
+    }
+
     let checked = &program.stages[parent_stage];
     let requests = match parse_dynamic_child_requests(
         &checked.invocation_envelope,
@@ -2251,7 +2292,7 @@ fn start_dynamic_fanout_children(
         TopologyRuntimeState {
             parent_stage: parent_stage.0.clone(),
             dynamic_fanout: true,
-            root_output: Some(root_output.clone()),
+            root_output: Some(root_output),
             children,
             work_merged: false,
             quorum_unmet_reason: None,
@@ -2261,16 +2302,6 @@ fn start_dynamic_fanout_children(
     if let Some(st) = snapshot.stages.get_mut(&parent_stage.0) {
         st.status = StageRunStatus::AwaitingFanout;
     }
-
-    charge_stage_and_loop(
-        program,
-        snapshot,
-        parent_stage,
-        parent_stage.0.as_str(),
-        &root_output,
-        now_ms,
-        effects,
-    );
 
     if empty_fanout {
         return maybe_settle_topology(program, snapshot, &parent_stage.0, now_ms, effects);
@@ -2317,19 +2348,34 @@ fn handle_topology_child_completed(
     }
 
     // Enforce `mutation_policy = owned_paths` fail-closed on observed changed files!
+    // Matches `crates/workflow/src/runner/expansion.rs::owned_path_mutation_scope`:
+    // children with their own declared `owned_paths` are constrained to their own scope;
+    // children without `owned_paths` (e.g., Reviewer/Coordinator or static children) are
+    // constrained to the union of all children's declared `owned_paths` (rejecting ALL
+    // mutations when that union is empty). Any violation fails the parent unconditionally
+    // before any `ApplyWorkDelta` or merge, regardless of `member.required`.
     let parent_checked = &program.stages[&parent_id];
     if matches!(
         parent_checked.invocation_envelope.mutation_policy,
         Some(MutationPolicy::OwnedPaths)
     ) && !observed_changed_files.is_empty()
     {
-        let owned_violation = snapshot
-            .topologies
-            .get(parent_stage)
-            .and_then(|t| t.children.get(child_key))
-            .filter(|m| !m.owned_paths.is_empty())
-            .map(|m| check_owned_path_mutation_scope(&m.owned_paths, observed_changed_files))
-            .filter(|v| !v.is_empty());
+        let owned_violation = snapshot.topologies.get(parent_stage).and_then(|topo| {
+            let member = topo.children.get(child_key)?;
+            let violations = if member.owned_paths.is_empty() {
+                let owned_union: Vec<SmolStr> = topo
+                    .children
+                    .values()
+                    .flat_map(|c| c.owned_paths.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                check_owned_path_mutation_scope(&owned_union, observed_changed_files)
+            } else {
+                check_owned_path_mutation_scope(&member.owned_paths, observed_changed_files)
+            };
+            (!violations.is_empty()).then_some(violations)
+        });
         if let Some(violations) = owned_violation {
             let joined = violations
                 .iter()
@@ -2337,28 +2383,18 @@ fn handle_topology_child_completed(
                 .collect::<Vec<_>>()
                 .join(", ");
             let reason = format!(
-                "owned_path_violation: dynamic child \"{child_key}\" modified path(s) outside \
+                "owned_path_violation: topology child \"{child_key}\" modified path(s) outside \
                  declared owned_paths: {joined}"
             );
-            let required_failed = if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
+            if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
                 if let Some(member) = topo.children.get_mut(child_key) {
                     member.status = StageRunStatus::Failed;
                     member.error = Some(reason.clone());
-                    member.required
-                } else {
-                    true
                 }
-            } else {
-                true
-            };
-            if required_failed {
-                if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
-                    topo.settled = true;
-                }
-                fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
-                return Ok(());
+                topo.settled = true;
             }
-            return maybe_settle_topology(program, snapshot, parent_stage, now_ms, effects);
+            fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
+            return Ok(());
         }
     }
 
@@ -2522,7 +2558,8 @@ fn maybe_settle_topology(
                 stage_name: parent_stage.clone(),
                 record,
             });
-            finalize_stage_completion(
+            // Root and child spend were already charged on root/child completion.
+            finalize_stage_completion_with_charge(
                 program,
                 snapshot,
                 &parent_id,
@@ -2530,6 +2567,7 @@ fn maybe_settle_topology(
                 serde_json::Value::Object(merged_output),
                 now_ms,
                 effects,
+                false,
             )
         }
     }
@@ -2555,6 +2593,29 @@ fn finalize_stage_completion(
     envelope: serde_json::Value,
     now_ms: u64,
     effects: &mut Vec<StepEffect>,
+) -> Result<(), String> {
+    finalize_stage_completion_with_charge(
+        program,
+        snapshot,
+        base_stage,
+        runtime_stage,
+        envelope,
+        now_ms,
+        effects,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_stage_completion_with_charge(
+    program: &ExecutionProgram,
+    snapshot: &mut DagSnapshot,
+    base_stage: &StageId,
+    runtime_stage: &SmolStr,
+    envelope: serde_json::Value,
+    now_ms: u64,
+    effects: &mut Vec<StepEffect>,
+    charge_spend: bool,
 ) -> Result<(), String> {
     if let Some(st) = snapshot.stages.get_mut(&base_stage.0) {
         st.status = StageRunStatus::Completed;
@@ -2597,15 +2658,17 @@ fn finalize_stage_completion(
     }
 
     // 3. Charge workflow/stage cost budgets & bounds + loop spend.
-    charge_stage_and_loop(
-        program,
-        snapshot,
-        base_stage,
-        runtime_stage.as_str(),
-        &envelope,
-        now_ms,
-        effects,
-    );
+    if charge_spend {
+        charge_stage_and_loop(
+            program,
+            snapshot,
+            base_stage,
+            runtime_stage.as_str(),
+            &envelope,
+            now_ms,
+            effects,
+        );
+    }
 
     // 4. Review loop progression if this stage participates in a `review_loops` entry!
     if let Some(loop_idx) = loop_index_for_participant(program, base_stage) {
