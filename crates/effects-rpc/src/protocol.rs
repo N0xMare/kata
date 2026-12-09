@@ -763,6 +763,19 @@ pub enum CallbackRequest {
         object_id: ObjectId,
         size_bytes: u64,
     },
+    RequestPresignedPut {
+        object_id: String,
+        size_bytes: u64,
+    },
+    CommitPresignedPut {
+        object_id: String,
+        size_bytes: u64,
+    },
+    RequestPresignedGet {
+        object_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_bytes: Option<u64>,
+    },
     ClassifyLiveness {
         execution_id: Ulid,
     },
@@ -775,11 +788,33 @@ pub enum CallbackRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "cb_reply", rename_all = "snake_case")]
 pub enum CallbackResponse {
-    PutMemberOk { object_id: ObjectId },
-    LoadMemberOk { bytes_b64: String },
-    Liveness { liveness: ExecutionLiveness },
-    TargetPin { claim: TargetPinClaim },
-    Err { error: WireKataError },
+    PutMemberOk {
+        object_id: ObjectId,
+    },
+    LoadMemberOk {
+        bytes_b64: String,
+    },
+    PresignedPut {
+        transfer: kata_content_contract::PresignedTransfer,
+    },
+    AlreadyPresent {
+        object_id: String,
+    },
+    PresignedPutCommitted {
+        object_id: String,
+    },
+    PresignedGet {
+        transfer: kata_content_contract::PresignedTransfer,
+    },
+    Liveness {
+        liveness: ExecutionLiveness,
+    },
+    TargetPin {
+        claim: TargetPinClaim,
+    },
+    Err {
+        error: WireKataError,
+    },
 }
 
 /// Wire frame sent from server to client during one RPC exchange.
@@ -882,4 +917,136 @@ pub async fn read_frame_async<R: AsyncReadExt + Unpin, T: for<'de> Deserialize<'
     reader.read_exact(&mut buf).await?;
     serde_json::from_slice(&buf)
         .map_err(|err| KataError::Protocol(format!("decode effects rpc frame: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kata_content_contract::{CONTENT_PROTOCOL_VERSION, PresignedTransfer, TransferMethod};
+    use kata_types::cache::cas_address_for_canonical_bytes;
+
+    use super::*;
+
+    #[test]
+    fn presigned_r2_callback_variants_round_trip_json() {
+        let addr = cas_address_for_canonical_bytes(b"presigned-callback-test");
+        let oid = addr.hash().to_string();
+        let mut required_headers = BTreeMap::new();
+        required_headers.insert("content-length".to_owned(), "23".to_owned());
+        required_headers.insert("x-amz-content-sha256".to_owned(), oid.clone());
+        let put_transfer = PresignedTransfer {
+            protocol_version: CONTENT_PROTOCOL_VERSION,
+            method: TransferMethod::Put,
+            url: "https://acct.r2.cloudflarestorage.com/bucket/cas/aa/obj?X-Amz-Signature=deadbeef"
+                .to_owned(),
+            required_headers,
+            expected_address: addr,
+            expected_size_bytes: 23,
+            expires_at_unix: 1_900_000_000,
+        };
+        let get_transfer = PresignedTransfer {
+            protocol_version: CONTENT_PROTOCOL_VERSION,
+            method: TransferMethod::Get,
+            url: "https://acct.r2.cloudflarestorage.com/bucket/cas/aa/obj?X-Amz-Signature=cafebabe"
+                .to_owned(),
+            required_headers: BTreeMap::new(),
+            expected_address: addr,
+            expected_size_bytes: 23,
+            expires_at_unix: 1_900_000_000,
+        };
+
+        let req_put = CallbackRequest::RequestPresignedPut {
+            object_id: oid.clone(),
+            size_bytes: 23,
+        };
+        let json = serde_json::to_string(&req_put).unwrap();
+        assert!(json.contains(r#""cb":"request_presigned_put""#), "{json}");
+        assert!(!json.contains("bytes_b64"), "{json}");
+        let decoded: CallbackRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            CallbackRequest::RequestPresignedPut {
+                object_id,
+                size_bytes: 23
+            } if object_id == oid
+        ));
+
+        let req_commit = CallbackRequest::CommitPresignedPut {
+            object_id: oid.clone(),
+            size_bytes: 23,
+        };
+        let json = serde_json::to_string(&req_commit).unwrap();
+        assert!(json.contains(r#""cb":"commit_presigned_put""#), "{json}");
+        let decoded: CallbackRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            CallbackRequest::CommitPresignedPut {
+                object_id,
+                size_bytes: 23
+            } if object_id == oid
+        ));
+
+        let req_get_none = CallbackRequest::RequestPresignedGet {
+            object_id: oid.clone(),
+            size_bytes: None,
+        };
+        let json = serde_json::to_string(&req_get_none).unwrap();
+        assert!(json.contains(r#""cb":"request_presigned_get""#), "{json}");
+        assert!(!json.contains("size_bytes"), "{json}");
+        let decoded: CallbackRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            CallbackRequest::RequestPresignedGet {
+                object_id,
+                size_bytes: None
+            } if object_id == oid
+        ));
+
+        let req_get_some = CallbackRequest::RequestPresignedGet {
+            object_id: oid.clone(),
+            size_bytes: Some(23),
+        };
+        let json = serde_json::to_string(&req_get_some).unwrap();
+        let decoded: CallbackRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            CallbackRequest::RequestPresignedGet {
+                object_id,
+                size_bytes: Some(23)
+            } if object_id == oid
+        ));
+
+        for (resp, expected_tag) in [
+            (
+                CallbackResponse::PresignedPut {
+                    transfer: put_transfer,
+                },
+                r#""cb_reply":"presigned_put""#,
+            ),
+            (
+                CallbackResponse::AlreadyPresent {
+                    object_id: oid.clone(),
+                },
+                r#""cb_reply":"already_present""#,
+            ),
+            (
+                CallbackResponse::PresignedPutCommitted {
+                    object_id: oid.clone(),
+                },
+                r#""cb_reply":"presigned_put_committed""#,
+            ),
+            (
+                CallbackResponse::PresignedGet {
+                    transfer: get_transfer,
+                },
+                r#""cb_reply":"presigned_get""#,
+            ),
+        ] {
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert!(encoded.contains(expected_tag), "{encoded}");
+            assert!(!encoded.contains("bytes_b64"), "{encoded}");
+            let _: CallbackResponse = serde_json::from_str(&encoded).unwrap();
+        }
+    }
 }

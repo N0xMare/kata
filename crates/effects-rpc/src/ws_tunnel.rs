@@ -55,7 +55,7 @@ use crate::protocol::{
     CallbackRequest, CallbackResponse, EffectsRpcResponse, ServerFrame, SignedRequestEnvelope,
     SignedResponseEnvelope, WireKataError, WireRpcError, unix_now_ms,
 };
-use crate::server::{CallbackBridge, EffectsRpcServer};
+use crate::server::{CallbackBridge, EffectsRpcServer, PresignedR2CallbackMemberStore};
 
 /// Canonical domain prefix for `kata-effects` outbound WSS reverse tunnel signatures (ADR 0009).
 pub const EFFECTS_TUNNEL_DOMAIN: &[u8] = b"kata.effects.tunnel.v1\0";
@@ -912,9 +912,14 @@ impl CallbackBridge for TunnelCallbackBridge {
 }
 
 /// Outbound WSS reverse-tunnel runner for `kata-effects` (zero inbound ports).
+///
+/// Unconditionally routes all tree-member transfers (`put_member`, `load_member`)
+/// through [`PresignedR2CallbackMemberStore`] so zero inline `bytes_b64` blobs
+/// ever traverse `/internal/effects-ws`.
 pub struct EffectsTunnelClient {
     server: Arc<EffectsRpcServer>,
     config: EffectsTunnelClientConfig,
+    member_store: Arc<PresignedR2CallbackMemberStore>,
 }
 
 impl EffectsTunnelClient {
@@ -941,7 +946,12 @@ impl EffectsTunnelClient {
                 config.control_url
             )));
         }
-        Ok(Self { server, config })
+        let member_store = Arc::new(PresignedR2CallbackMemberStore::new()?);
+        Ok(Self {
+            server,
+            config,
+            member_store,
+        })
     }
 
     /// Maintain the outbound WSS tunnel with exponential reconnect backoff until
@@ -1190,6 +1200,7 @@ impl EffectsTunnelClient {
                                 continue;
                             };
                             let server = Arc::clone(&self.server);
+                            let member_store = Arc::clone(&self.member_store);
                             let signing_key = self.config.effects_signing_key.clone();
                             let task_out = out_tx.clone();
                             let task_cbs = Arc::clone(&pending_callbacks);
@@ -1203,7 +1214,11 @@ impl EffectsTunnelClient {
                                     max_frame_bytes,
                                 };
                                 let final_frame = match server
-                                    .execute_signed_envelope(envelope, &mut bridge)
+                                    .execute_signed_envelope_with_member_store(
+                                        envelope,
+                                        &mut bridge,
+                                        member_store.as_ref(),
+                                    )
                                     .await
                                 {
                                     Ok((frame, _, _)) => frame,
@@ -2440,5 +2455,512 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("close")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn effects_tunnel_presigned_r2_e2e_zero_inline_blobs_dedup_and_tamper_refusal() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use axum::body::Bytes;
+        use axum::extract::Path as AxumPath;
+        use axum::routing::put;
+        use kata_content_contract::{
+            CONTENT_PROTOCOL_VERSION, HEADER_AMZ_CONTENT_SHA256, PresignedTransfer, TransferMethod,
+        };
+        use kata_effects_contract::{ExecutionWorkspaceKey, ExecutionWorkspaceProvider as _};
+        use kata_types::cache::CasAddress;
+        use kata_types::execution_contract::{ArtifactPrivacy, ArtifactRef};
+        use kata_types::primitives::ObjectId;
+        use kata_types::target::TargetSpec;
+        use kata_types::tree_artifact::{TreeEntryMode, TreeNode, TreePath, WorkTreeInputBounds};
+        use kata_types::tree_delta::{TreeChange, TreeChangeKind, TreeDelta};
+        use sha2::{Digest as _, Sha256};
+
+        use crate::protocol::EffectsRpcRequest;
+
+        #[derive(Default)]
+        struct TunnelMockR2 {
+            blobs: Mutex<HashMap<String, Vec<u8>>>,
+            put_count: AtomicUsize,
+            get_count: AtomicUsize,
+            tamper_get: AtomicBool,
+            saw_cf_access_header: AtomicBool,
+        }
+
+        async fn r2_put(
+            State(r2): State<Arc<TunnelMockR2>>,
+            AxumPath(oid): AxumPath<String>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> StatusCode {
+            r2.put_count.fetch_add(1, Ordering::SeqCst);
+            if headers.contains_key(HEADER_CF_ACCESS_CLIENT_ID)
+                || headers.contains_key(HEADER_CF_ACCESS_CLIENT_SECRET)
+            {
+                r2.saw_cf_access_header.store(true, Ordering::SeqCst);
+            }
+            let Some(cl) = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return StatusCode::LENGTH_REQUIRED;
+            };
+            if cl != body.len() {
+                return StatusCode::BAD_REQUEST;
+            }
+            let sha = hex::encode(Sha256::digest(&body));
+            if headers
+                .get(HEADER_AMZ_CONTENT_SHA256)
+                .and_then(|v| v.to_str().ok())
+                != Some(sha.as_str())
+                || sha != oid
+            {
+                return StatusCode::BAD_REQUEST;
+            }
+            if headers
+                .get("x-r2-signed-token")
+                .and_then(|v| v.to_str().ok())
+                != Some("sigv4-put")
+            {
+                return StatusCode::FORBIDDEN;
+            }
+            r2.blobs.lock().insert(oid, body.to_vec());
+            StatusCode::OK
+        }
+
+        async fn r2_get(
+            State(r2): State<Arc<TunnelMockR2>>,
+            AxumPath(oid): AxumPath<String>,
+            headers: HeaderMap,
+        ) -> Result<Vec<u8>, StatusCode> {
+            r2.get_count.fetch_add(1, Ordering::SeqCst);
+            if headers.contains_key(HEADER_CF_ACCESS_CLIENT_ID)
+                || headers.contains_key(HEADER_CF_ACCESS_CLIENT_SECRET)
+            {
+                r2.saw_cf_access_header.store(true, Ordering::SeqCst);
+            }
+            let Some(mut bytes) = r2.blobs.lock().get(&oid).cloned() else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            if r2.tamper_get.load(Ordering::SeqCst) && !bytes.is_empty() {
+                bytes[0] ^= 0xff;
+            }
+            Ok(bytes)
+        }
+
+        // 1. Initialize a real git + jj repo.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Presigned Tunnel Test"],
+            &["config", "user.email", "presigned@example.invalid"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(["-C", repo_dir.to_str().unwrap()])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success());
+        }
+        std::fs::write(repo_dir.join(".gitignore"), ".jj/\n").unwrap();
+        std::fs::write(repo_dir.join("README.md"), "hello presigned r2 tunnel\n").unwrap();
+        for args in [
+            &["add", ".gitignore", "README.md"][..],
+            &["commit", "-m", "init"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(["-C", repo_dir.to_str().unwrap()])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success());
+        }
+
+        // 2. Spin up in-process mock presigned-R2 HTTP server.
+        let r2_state = Arc::new(TunnelMockR2::default());
+        let r2_app = Router::new()
+            .route("/r2/cas/{oid}", put(r2_put).get(r2_get))
+            .with_state(Arc::clone(&r2_state));
+        let r2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r2_addr = r2_listener.local_addr().unwrap();
+        let r2_base = format!("http://{r2_addr}");
+        let r2_task = tokio::spawn(async move {
+            let _ = axum::serve(r2_listener, r2_app).await;
+        });
+
+        // 3. Spin up EffectsTunnelAcceptor + EffectsTunnelClient (with CF-Access on WS dial!).
+        let backend = Arc::new(
+            <kata_vcs::JjBackend as kata_vcs::VcsBackend>::open(&repo_dir).expect("open jj"),
+        );
+        let control_sk = SigningKey::from_seed([81u8; 32]);
+        let effects_sk = SigningKey::from_seed([82u8; 32]);
+        let control_pub = hex::encode(control_sk.verifying_key().to_bytes());
+        let effects_pub = hex::encode(effects_sk.verifying_key().to_bytes());
+
+        let mut allowed_peers = BTreeSet::new();
+        allowed_peers.insert(effects_pub);
+        let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
+            control_signing_key: control_sk.clone(),
+            allowed_peer_pubkeys_hex: allowed_peers,
+            max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let handle = acceptor.handle();
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_task = tokio::spawn(async move {
+            let _ = axum::serve(ws_listener, acceptor.router()).await;
+        });
+
+        let effects_server = Arc::new(EffectsRpcServer::new(
+            backend,
+            None,
+            EffectsRpcServerConfig::single_control_pubkey(&control_pub),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tunnel_client = EffectsTunnelClient::new(
+            effects_server,
+            EffectsTunnelClientConfig {
+                control_url: format!("ws://{ws_addr}{EFFECTS_TUNNEL_PATH}"),
+                control_public_key_hex: control_pub,
+                peer_id: "effects-presigned-e2e".to_owned(),
+                effects_signing_key: effects_sk,
+                cf_access: Some(TunnelCfAccess::new("ws-cf-id", "ws-cf-secret").unwrap()),
+                max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+                max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+                max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+                on_connected: None,
+            },
+        )
+        .expect("tunnel client");
+        let tunnel_task = tokio::spawn(async move { tunnel_client.run(shutdown_rx).await });
+        handle
+            .wait_connected(Duration::from_secs(5))
+            .await
+            .expect("tunnel connected");
+
+        // Helper callback responder mimicking ControlDO's zero-RAM presigned R2 callbacks.
+        let observed_callback_json = Arc::new(Mutex::new(Vec::<String>::new()));
+        let make_callback_handler =
+            |r2_state: Arc<TunnelMockR2>, r2_base: String, seen_json: Arc<Mutex<Vec<String>>>| {
+                move |cb: CallbackRequest| -> CallbackResponse {
+                    let encoded = serde_json::to_string(&cb).unwrap();
+                    assert!(
+                        !encoded.contains("bytes_b64"),
+                        "ZERO inline bytes_b64 frames may traverse /internal/effects-ws: {encoded}"
+                    );
+                    seen_json.lock().push(encoded);
+                    match cb {
+                        CallbackRequest::RequestPresignedPut {
+                            object_id,
+                            size_bytes,
+                        } => {
+                            if r2_state.blobs.lock().contains_key(&object_id) {
+                                return CallbackResponse::AlreadyPresent { object_id };
+                            }
+                            let oid_bytes: [u8; 32] =
+                                hex::decode(&object_id).unwrap().try_into().unwrap();
+                            let mut required_headers = BTreeMap::new();
+                            required_headers
+                                .insert("content-length".to_owned(), size_bytes.to_string());
+                            required_headers
+                                .insert(HEADER_AMZ_CONTENT_SHA256.to_owned(), object_id.clone());
+                            required_headers
+                                .insert("x-r2-signed-token".to_owned(), "sigv4-put".to_owned());
+                            CallbackResponse::PresignedPut {
+                                transfer: PresignedTransfer {
+                                    protocol_version: CONTENT_PROTOCOL_VERSION,
+                                    method: TransferMethod::Put,
+                                    url: format!(
+                                        "{r2_base}/r2/cas/{object_id}?X-Amz-Signature=put"
+                                    ),
+                                    required_headers,
+                                    expected_address: CasAddress::sha256(ObjectId::new(oid_bytes)),
+                                    expected_size_bytes: size_bytes,
+                                    expires_at_unix: 1_900_000_000,
+                                },
+                            }
+                        }
+                        CallbackRequest::CommitPresignedPut {
+                            object_id,
+                            size_bytes,
+                        } => {
+                            let ok = r2_state
+                                .blobs
+                                .lock()
+                                .get(&object_id)
+                                .is_some_and(|b| b.len() as u64 == size_bytes);
+                            if ok {
+                                CallbackResponse::PresignedPutCommitted { object_id }
+                            } else {
+                                CallbackResponse::Err {
+                                    error: WireKataError {
+                                        kind: "storage".to_owned(),
+                                        message: format!("R2 HEAD missing {object_id}"),
+                                    },
+                                }
+                            }
+                        }
+                        CallbackRequest::RequestPresignedGet {
+                            object_id,
+                            size_bytes,
+                        } => {
+                            let oid_bytes: [u8; 32] =
+                                hex::decode(&object_id).unwrap().try_into().unwrap();
+                            CallbackResponse::PresignedGet {
+                                transfer: PresignedTransfer {
+                                    protocol_version: CONTENT_PROTOCOL_VERSION,
+                                    method: TransferMethod::Get,
+                                    url: format!(
+                                        "{r2_base}/r2/cas/{object_id}?X-Amz-Signature=get"
+                                    ),
+                                    required_headers: BTreeMap::new(),
+                                    expected_address: CasAddress::sha256(ObjectId::new(oid_bytes)),
+                                    expected_size_bytes: size_bytes.unwrap_or(0),
+                                    expires_at_unix: 1_900_000_000,
+                                },
+                            }
+                        }
+                        other => {
+                            panic!("unexpected non-presigned callback over WSS tunnel: {other:?}")
+                        }
+                    }
+                }
+            };
+
+        // 4. Drive ResolveTarget -> CreateWorkspace -> CommittedBaseTree (x2 for dedup)
+        //    -> ApplyWorkDelta (valid + tampered) over the live outbound WSS tunnel!
+        let rpc_client = RemoteEffectsClient::new(
+            EffectsEndpoint::Tunnel(Arc::clone(&handle)),
+            control_sk.clone(),
+        )
+        .with_io_timeout(Duration::from_secs(10));
+        let handle_for_blocking = Arc::clone(&handle);
+        let sk_for_blocking = control_sk.clone();
+        let r2_for_blocking = Arc::clone(&r2_state);
+        let r2_base_for_blocking = r2_base.clone();
+        let seen_for_blocking = Arc::clone(&observed_callback_json);
+
+        let parked_sha = tokio::task::spawn_blocking(move || {
+            let exec_id = Ulid::new();
+            let target = rpc_client
+                .resolve_target(exec_id, &TargetSpec::Trunk, None)
+                .expect("resolve trunk");
+            let key = ExecutionWorkspaceKey::execution(exec_id);
+            let ws_handle = rpc_client
+                .create_workspace(&key, &target)
+                .expect("create workspace");
+
+            // 4a. First CommittedBaseTree uploads members directly to mock R2.
+            let tree_req = EffectsRpcRequest::CommittedBaseTree {
+                handle: ws_handle.clone(),
+                bounds: WorkTreeInputBounds::default(),
+            };
+            let env1 = SignedRequestEnvelope::sign(&tree_req, &sk_for_blocking, unix_now_ms())
+                .expect("sign");
+            let resp1 = handle_for_blocking
+                .call_envelope_blocking(
+                    env1,
+                    Duration::from_secs(10),
+                    make_callback_handler(
+                        Arc::clone(&r2_for_blocking),
+                        r2_base_for_blocking.clone(),
+                        Arc::clone(&seen_for_blocking),
+                    ),
+                )
+                .expect("transport ok")
+                .expect("rpc ok");
+            let EffectsRpcResponse::CommittedBaseTree { tree: base_tree } = resp1 else {
+                panic!("expected CommittedBaseTree response");
+            };
+            let puts_after_first = r2_for_blocking.put_count.load(Ordering::SeqCst);
+            assert!(
+                puts_after_first >= 2,
+                "expected at least 2 R2 direct PUTs (.gitignore + README.md), got {puts_after_first}"
+            );
+
+            // 4b. Second CommittedBaseTree hits AlreadyPresent -> ZERO additional R2 PUTs!
+            let env2 = SignedRequestEnvelope::sign(&tree_req, &sk_for_blocking, unix_now_ms())
+                .expect("sign");
+            let resp2 = handle_for_blocking
+                .call_envelope_blocking(
+                    env2,
+                    Duration::from_secs(10),
+                    make_callback_handler(
+                        Arc::clone(&r2_for_blocking),
+                        r2_base_for_blocking.clone(),
+                        Arc::clone(&seen_for_blocking),
+                    ),
+                )
+                .expect("transport ok")
+                .expect("rpc ok");
+            assert!(matches!(resp2, EffectsRpcResponse::CommittedBaseTree { .. }));
+            assert_eq!(
+                r2_for_blocking.put_count.load(Ordering::SeqCst),
+                puts_after_first,
+                "AlreadyPresent must skip redundant R2 HTTP PUTs"
+            );
+
+            // 4c. Seed a new file in mock R2 and apply it via ApplyWorkDelta -> RequestPresignedGet.
+            let delta_bytes = b"applied-via-presigned-r2-get\n".to_vec();
+            let delta_oid = ObjectId::new(Sha256::digest(&delta_bytes).into());
+            r2_for_blocking
+                .blobs
+                .lock()
+                .insert(delta_oid.to_string(), delta_bytes.clone());
+            let base_manifest_oid = ObjectId::new(Sha256::digest(&base_tree.manifest_bytes).into());
+            let base_ref = ArtifactRef::new(
+                base_manifest_oid,
+                base_tree.manifest_bytes.len() as u64,
+                ArtifactPrivacy::Public,
+            );
+            let delta = TreeDelta::new(
+                base_ref.clone(),
+                vec![TreeChange {
+                    path: TreePath::new("presigned-delta.txt").unwrap(),
+                    change: TreeChangeKind::Write {
+                        node: TreeNode::File {
+                            mode: TreeEntryMode::Regular,
+                            object: delta_oid,
+                            size_bytes: delta_bytes.len() as u64,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+            let apply_req = EffectsRpcRequest::ApplyWorkDelta {
+                handle: ws_handle.clone(),
+                expected_wc_commit: base_tree.candidate_commit_id.clone(),
+                delta,
+                effect_tag: "presigned-apply-1".to_owned(),
+            };
+            let env3 = SignedRequestEnvelope::sign(&apply_req, &sk_for_blocking, unix_now_ms())
+                .expect("sign");
+            let resp3 = handle_for_blocking
+                .call_envelope_blocking(
+                    env3,
+                    Duration::from_secs(10),
+                    make_callback_handler(
+                        Arc::clone(&r2_for_blocking),
+                        r2_base_for_blocking.clone(),
+                        Arc::clone(&seen_for_blocking),
+                    ),
+                )
+                .expect("transport ok")
+                .expect("apply_work_delta ok");
+            let EffectsRpcResponse::AppliedCandidate { applied } = resp3 else {
+                panic!("expected AppliedCandidate");
+            };
+            assert!(r2_for_blocking.get_count.load(Ordering::SeqCst) >= 1);
+
+            // 4d. Tampered R2 GET body MUST fail closed on SHA-256 verification!
+            let tampered_bytes = b"should-never-land-when-corrupt\n".to_vec();
+            let tampered_oid = ObjectId::new(Sha256::digest(&tampered_bytes).into());
+            r2_for_blocking
+                .blobs
+                .lock()
+                .insert(tampered_oid.to_string(), tampered_bytes.clone());
+            r2_for_blocking.tamper_get.store(true, Ordering::SeqCst);
+            let bad_delta = TreeDelta::new(
+                base_ref,
+                vec![TreeChange {
+                    path: TreePath::new("tampered.txt").unwrap(),
+                    change: TreeChangeKind::Write {
+                        node: TreeNode::File {
+                            mode: TreeEntryMode::Regular,
+                            object: tampered_oid,
+                            size_bytes: tampered_bytes.len() as u64,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+            let bad_req = EffectsRpcRequest::ApplyWorkDelta {
+                handle: ws_handle,
+                expected_wc_commit: applied.commit_id.clone(),
+                delta: bad_delta,
+                effect_tag: "presigned-apply-tampered".to_owned(),
+            };
+            let env4 = SignedRequestEnvelope::sign(&bad_req, &sk_for_blocking, unix_now_ms())
+                .expect("sign");
+            let resp4 = handle_for_blocking
+                .call_envelope_blocking(
+                    env4,
+                    Duration::from_secs(10),
+                    make_callback_handler(
+                        Arc::clone(&r2_for_blocking),
+                        r2_base_for_blocking,
+                        seen_for_blocking,
+                    ),
+                )
+                .expect("transport ok");
+            let Err(WireRpcError::Kata(wire_err)) = resp4 else {
+                panic!("tampered R2 GET must fail closed with Kata error, got {resp4:?}");
+            };
+            assert!(
+                wire_err.message.contains("SHA-256 mismatch"),
+                "expected SHA-256 mismatch refusal, got: {wire_err:?}"
+            );
+            r2_for_blocking.tamper_get.store(false, Ordering::SeqCst);
+
+            let parked = rpc_client
+                .park_workspace_recorded(&key, Some("presigned-ok"), &applied.commit_id)
+                .expect("park recorded");
+            parked.commit_sha
+        })
+        .await
+        .expect("join blocking");
+
+        // 5. External git observer confirms `presigned-delta.txt` landed and `tampered.txt` did not!
+        let git_show = std::process::Command::new("git")
+            .args([
+                "-C",
+                repo_dir.to_str().unwrap(),
+                "show",
+                &format!("{parked_sha}:presigned-delta.txt"),
+            ])
+            .output()
+            .expect("git show");
+        assert!(git_show.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&git_show.stdout),
+            "applied-via-presigned-r2-get\n"
+        );
+        let git_tampered = std::process::Command::new("git")
+            .args([
+                "-C",
+                repo_dir.to_str().unwrap(),
+                "show",
+                &format!("{parked_sha}:tampered.txt"),
+            ])
+            .output()
+            .expect("git show tampered");
+        assert!(
+            !git_tampered.status.success(),
+            "tampered file must never land in git"
+        );
+        assert!(
+            !r2_state.saw_cf_access_header.load(Ordering::SeqCst),
+            "CF-Access headers must NEVER be sent to presigned R2 URLs"
+        );
+        {
+            let seen = observed_callback_json.lock();
+            assert!(!seen.is_empty());
+            assert!(
+                seen.iter().all(|j| !j.contains("bytes_b64")),
+                "zero bytes_b64 frames traversed /internal/effects-ws"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tunnel_task.await;
+        ws_task.abort();
+        r2_task.abort();
     }
 }

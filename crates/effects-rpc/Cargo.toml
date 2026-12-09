@@ -9,6 +9,7 @@ description = "Ed25519-authenticated RPC transport for ExecutionWorkspaceProvide
 
 [dependencies]
 kata-types.workspace = true
+kata-content-contract.workspace = true
 kata-effects-contract.workspace = true
 kata-crypto.workspace = true
 axum.workspace = true
@@ -19,6 +20,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 parking_lot.workspace = true
 rand.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
 rustls-platform-verifier = "0.7"
 serde.workspace = true

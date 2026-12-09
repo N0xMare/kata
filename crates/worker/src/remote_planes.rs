@@ -21,12 +21,17 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use kata_content_contract::{ContentReceipt, PresignedTransfer, verify_object_bytes};
+use kata_content_contract::{
+    ContentReceipt, PresignedTransfer, TransferMethod, verify_object_bytes,
+};
 use kata_content_plane::local::{
     PresignSizeRequest, RemoteArtifactClaimDto, RemoteEnvironmentClaimDto,
 };
 use kata_content_plane::node_cache::NodeContentCache;
 use kata_core::store::cas::DurableObject;
+use kata_gateway_contract::{
+    CfAccessAuth, HEADER_CF_ACCESS_CLIENT_ID, HEADER_CF_ACCESS_CLIENT_SECRET,
+};
 use kata_types::cache::CasAddress;
 use kata_types::error::{KataError, KataResult};
 use kata_types::execution_contract::{ArtifactId, ArtifactPrivacy, ArtifactRef, EnvironmentId};
@@ -52,6 +57,27 @@ fn refused(reason: &str) -> KataError {
     KataError::Validation(format!("remote capsule plane lookup refused: {reason}"))
 }
 
+fn is_https_url(url: &str) -> bool {
+    url.trim_start()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn attach_control_cf_access(
+    req: reqwest::RequestBuilder,
+    url: &str,
+    cf_access: Option<&CfAccessAuth>,
+) -> reqwest::RequestBuilder {
+    if let Some(cf) = cf_access
+        && is_https_url(url)
+    {
+        req.header(HEADER_CF_ACCESS_CLIENT_ID, &cf.client_id)
+            .header(HEADER_CF_ACCESS_CLIENT_SECRET, &cf.client_secret)
+    } else {
+        req
+    }
+}
+
 fn parse_object_id_hex(raw: &str, label: &str) -> KataResult<ObjectId> {
     let bytes = hex::decode(raw.trim())
         .map_err(|err| refused(&format!("invalid {label} hex {raw:?}: {err}")))?;
@@ -65,6 +91,8 @@ fn parse_object_id_hex(raw: &str, label: &str) -> KataResult<ObjectId> {
 pub struct RemotePlaneBackend {
     base_url: String,
     bearer_token: String,
+    cf_access: Option<CfAccessAuth>,
+    presign_only: bool,
     client: reqwest::Client,
     cache: NodeContentCache,
     /// Dedicated lightweight runtime so sync trait methods (`BlobSource`,
@@ -88,6 +116,8 @@ impl std::fmt::Debug for RemotePlaneBackend {
         f.debug_struct("RemotePlaneBackend")
             .field("base_url", &self.base_url)
             .field("bearer_token", &"<redacted>")
+            .field("has_cf_access", &self.cf_access.is_some())
+            .field("presign_only", &self.presign_only)
             .finish_non_exhaustive()
     }
 }
@@ -121,10 +151,35 @@ impl RemotePlaneBackend {
         Ok(Self {
             base_url,
             bearer_token: bearer_token.into(),
+            cf_access: None,
+            presign_only: false,
             client,
             cache,
             http_rt: Some(http_rt),
         })
+    }
+
+    /// Attach optional Cloudflare Access Service Token headers to HTTPS
+    /// control-plane requests (`index`, `presign`, and fallback `blobs`).
+    /// Never sent to presigned R2 target URLs or plaintext `http://` URLs.
+    #[must_use]
+    pub fn with_cf_access(mut self, cf_access: Option<CfAccessAuth>) -> Self {
+        self.cf_access = cf_access;
+        self
+    }
+
+    /// Require Topology B presigned R2 transfers: when `true`, refuse fallback
+    /// to `/content/v1/blobs/*` fail-closed with `presigned_r2_required`.
+    #[must_use]
+    pub const fn with_presign_only(mut self, presign_only: bool) -> Self {
+        self.presign_only = presign_only;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     fn block_on_http<F, T>(&self, fut: F) -> T
@@ -168,11 +223,17 @@ impl RemotePlaneBackend {
         let id_hex = hex::encode(artifact.0.as_bytes());
         let url = format!("{}/content/v1/index/artifacts/{id_hex}", self.base_url);
         let auth = self.auth_header();
+        let cf_access = self.cf_access.clone();
         let client = self.client.clone();
         let resp = self.block_on_http(async move {
-            let resp = client
-                .get(&url)
-                .header(reqwest::header::AUTHORIZATION, auth)
+            let req = attach_control_cf_access(
+                client
+                    .get(&url)
+                    .header(reqwest::header::AUTHORIZATION, auth),
+                &url,
+                cf_access.as_ref(),
+            );
+            let resp = req
                 .send()
                 .await
                 .map_err(|err| KataError::Network(format!("GET {url}: {err}")))?;
@@ -225,11 +286,17 @@ impl EnvironmentIndex for RemotePlaneBackend {
         let id_hex = hex::encode(environment.0.as_bytes());
         let url = format!("{}/content/v1/index/environments/{id_hex}", self.base_url);
         let auth = self.auth_header();
+        let cf_access = self.cf_access.clone();
         let client = self.client.clone();
         let dto = self.block_on_http(async move {
-            let resp = client
-                .get(&url)
-                .header(reqwest::header::AUTHORIZATION, auth)
+            let req = attach_control_cf_access(
+                client
+                    .get(&url)
+                    .header(reqwest::header::AUTHORIZATION, auth),
+                &url,
+                cf_access.as_ref(),
+            );
+            let resp = req
                 .send()
                 .await
                 .map_err(|err| KataError::Network(format!("GET {url}: {err}")))?;
@@ -288,69 +355,93 @@ impl BlobSource for RemotePlaneBackend {
         let presign_url = format!("{}/content/v1/presign/get/{object}", self.base_url);
         let direct_url = format!("{}/content/v1/blobs/{object}", self.base_url);
         let auth = self.auth_header();
+        let cf_access = self.cf_access.clone();
+        let presign_only = self.presign_only;
         let client = self.client.clone();
-        let bytes =
-            self.block_on_http(async move {
-                // Try Topology B direct presigned R2 GET first (zero R2 keys on worker).
-                let presign_resp = client
+        let bytes = self.block_on_http(async move {
+            // Try Topology B direct presigned R2 GET first (zero R2 keys on worker).
+            let presign_req = attach_control_cf_access(
+                client
                     .post(&presign_url)
-                    .header(reqwest::header::AUTHORIZATION, &auth)
-                    .send()
-                    .await
-                    .map_err(|err| KataError::Network(format!("POST {presign_url}: {err}")))?;
-                if presign_resp.status().is_success() {
-                    let grant_bytes = presign_resp.bytes().await.map_err(|err| {
-                        KataError::Network(format!("read presign grant {presign_url}: {err}"))
+                    .header(reqwest::header::AUTHORIZATION, &auth),
+                &presign_url,
+                cf_access.as_ref(),
+            );
+            let presign_resp = presign_req
+                .send()
+                .await
+                .map_err(|err| KataError::Network(format!("POST {presign_url}: {err}")))?;
+            if presign_resp.status().is_success() {
+                let grant_bytes = presign_resp.bytes().await.map_err(|err| {
+                    KataError::Network(format!("read presign grant {presign_url}: {err}"))
+                })?;
+                let grant: PresignedTransfer =
+                    serde_json::from_slice(&grant_bytes).map_err(|err| {
+                        refused(&format!("decode PresignedTransfer for {object}: {err}"))
                     })?;
-                    let grant: PresignedTransfer =
-                        serde_json::from_slice(&grant_bytes).map_err(|err| {
-                            refused(&format!("decode PresignedTransfer for {object}: {err}"))
-                        })?;
-                    let mut req = client.get(&grant.url);
-                    for (k, v) in &grant.required_headers {
-                        req = req.header(k, v);
-                    }
-                    let r2_resp = req.send().await.map_err(|err| {
-                        KataError::Network(format!("R2 presigned GET {object}: {err}"))
-                    })?;
-                    let status = r2_resp.status();
-                    if !status.is_success() {
-                        let body = r2_resp.text().await.unwrap_or_default();
-                        return Err(KataError::Network(format!(
-                            "R2 presigned GET {object} returned HTTP {status}: {body}"
-                        )));
-                    }
-                    return r2_resp.bytes().await.map(|b| b.to_vec()).map_err(|err| {
-                        KataError::Network(format!("read R2 blob {object}: {err}"))
-                    });
-                }
-                if presign_resp.status() != reqwest::StatusCode::NOT_FOUND {
-                    let status = presign_resp.status();
-                    let body = presign_resp.text().await.unwrap_or_default();
-                    return Err(KataError::Network(format!(
-                        "POST {presign_url} returned HTTP {status}: {body}"
+                if grant.method != TransferMethod::Get {
+                    return Err(refused(&format!(
+                        "presign GET grant for {object} returned wrong method {:?}",
+                        grant.method
                     )));
                 }
-
-                // Topology A fallback: direct authenticated HTTP GET from kata-control CAS.
-                let resp = client
-                    .get(&direct_url)
-                    .header(reqwest::header::AUTHORIZATION, &auth)
-                    .send()
-                    .await
-                    .map_err(|err| KataError::Network(format!("GET {direct_url}: {err}")))?;
-                let status = resp.status();
+                // NEVER attach CF-Access or control bearer headers to presigned R2 URLs.
+                let mut req = client.get(&grant.url);
+                for (k, v) in &grant.required_headers {
+                    req = req.header(k, v);
+                }
+                let r2_resp = req.send().await.map_err(|err| {
+                    KataError::Network(format!("R2 presigned GET {object}: {}", err.without_url()))
+                })?;
+                let status = r2_resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = r2_resp.text().await.unwrap_or_default();
                     return Err(KataError::Network(format!(
-                        "GET {direct_url} returned HTTP {status}: {body}"
+                        "R2 presigned GET {object} returned HTTP {status}: {body}"
                     )));
                 }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|err| KataError::Network(format!("read blob {object}: {err}")))
-            })?;
+                return r2_resp.bytes().await.map(|b| b.to_vec()).map_err(|err| {
+                    KataError::Network(format!("read R2 blob {object}: {}", err.without_url()))
+                });
+            }
+            if presign_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                let status = presign_resp.status();
+                let body = presign_resp.text().await.unwrap_or_default();
+                return Err(KataError::Network(format!(
+                    "POST {presign_url} returned HTTP {status}: {body}"
+                )));
+            }
+            if presign_only {
+                return Err(refused(&format!(
+                    "presigned_r2_required: control plane returned HTTP 404 for POST \
+                         {presign_url}; fallback to /content/v1/blobs/{object} is disabled"
+                )));
+            }
+
+            // Topology A fallback: direct authenticated HTTP GET from kata-control CAS.
+            let direct_req = attach_control_cf_access(
+                client
+                    .get(&direct_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth),
+                &direct_url,
+                cf_access.as_ref(),
+            );
+            let resp = direct_req
+                .send()
+                .await
+                .map_err(|err| KataError::Network(format!("GET {direct_url}: {err}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(KataError::Network(format!(
+                    "GET {direct_url} returned HTTP {status}: {body}"
+                )));
+            }
+            resp.bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|err| KataError::Network(format!("read blob {object}: {err}")))
+        })?;
         if bytes.len() as u64 > maximum {
             return Err(refused(&format!(
                 "object {object} returned {} bytes, exceeding maximum {maximum}",
@@ -413,6 +504,8 @@ impl BlobSink for RemotePlaneBackend {
         let presign_commit_url = format!("{}/content/v1/presign/commit/{oid}", self.base_url);
         let direct_url = format!("{}/content/v1/blobs/{oid}", self.base_url);
         let auth = self.auth_header();
+        let cf_access = self.cf_access.clone();
+        let presign_only = self.presign_only;
         let payload = bytes.to_vec();
         let size_bytes = payload.len() as u64;
         let client = self.client.clone();
@@ -420,11 +513,16 @@ impl BlobSink for RemotePlaneBackend {
             // Try Topology B direct presigned R2 PUT first (exact SHA-256 + length enforced by R2).
             let size_body =
                 serde_json::to_vec(&PresignSizeRequest { size_bytes }).unwrap_or_default();
-            let presign_resp = client
-                .post(&presign_put_url)
-                .header(reqwest::header::AUTHORIZATION, &auth)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(size_body.clone())
+            let presign_req = attach_control_cf_access(
+                client
+                    .post(&presign_put_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(size_body.clone()),
+                &presign_put_url,
+                cf_access.as_ref(),
+            );
+            let presign_resp = presign_req
                 .send()
                 .await
                 .map_err(|err| KataError::Network(format!("POST {presign_put_url}: {err}")))?;
@@ -436,14 +534,20 @@ impl BlobSink for RemotePlaneBackend {
                     serde_json::from_slice(&grant_bytes).map_err(|err| {
                         refused(&format!("decode PresignedTransfer for {oid}: {err}"))
                     })?;
+                if grant.method != TransferMethod::Put {
+                    return Err(refused(&format!(
+                        "presign PUT grant for {oid} returned wrong method {:?}",
+                        grant.method
+                    )));
+                }
+                // NEVER attach CF-Access or control bearer headers to presigned R2 URLs.
                 let mut r2_req = client.put(&grant.url);
                 for (k, v) in &grant.required_headers {
                     r2_req = r2_req.header(k, v);
                 }
-                let r2_resp =
-                    r2_req.body(payload).send().await.map_err(|err| {
-                        KataError::Network(format!("R2 presigned PUT {oid}: {err}"))
-                    })?;
+                let r2_resp = r2_req.body(payload).send().await.map_err(|err| {
+                    KataError::Network(format!("R2 presigned PUT {oid}: {}", err.without_url()))
+                })?;
                 let status = r2_resp.status();
                 if !status.is_success() {
                     let body = r2_resp.text().await.unwrap_or_default();
@@ -451,16 +555,18 @@ impl BlobSink for RemotePlaneBackend {
                         "R2 presigned PUT {oid} returned HTTP {status}: {body}"
                     )));
                 }
-                let commit_resp = client
-                    .post(&presign_commit_url)
-                    .header(reqwest::header::AUTHORIZATION, &auth)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(size_body)
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        KataError::Network(format!("POST {presign_commit_url}: {err}"))
-                    })?;
+                let commit_req = attach_control_cf_access(
+                    client
+                        .post(&presign_commit_url)
+                        .header(reqwest::header::AUTHORIZATION, &auth)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(size_body),
+                    &presign_commit_url,
+                    cf_access.as_ref(),
+                );
+                let commit_resp = commit_req.send().await.map_err(|err| {
+                    KataError::Network(format!("POST {presign_commit_url}: {err}"))
+                })?;
                 let commit_status = commit_resp.status();
                 if !commit_status.is_success() {
                     let body = commit_resp.text().await.unwrap_or_default();
@@ -483,13 +589,24 @@ impl BlobSink for RemotePlaneBackend {
                     "POST {presign_put_url} returned HTTP {status}: {body}"
                 )));
             }
+            if presign_only {
+                return Err(refused(&format!(
+                    "presigned_r2_required: control plane returned HTTP 404 for POST \
+                     {presign_put_url}; fallback to /content/v1/blobs/{oid} is disabled"
+                )));
+            }
 
             // Topology A fallback: direct authenticated HTTP PUT to kata-control CAS.
-            let resp = client
-                .put(&direct_url)
-                .header(reqwest::header::AUTHORIZATION, &auth)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(payload)
+            let direct_req = attach_control_cf_access(
+                client
+                    .put(&direct_url)
+                    .header(reqwest::header::AUTHORIZATION, &auth)
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(payload),
+                &direct_url,
+                cf_access.as_ref(),
+            );
+            let resp = direct_req
                 .send()
                 .await
                 .map_err(|err| KataError::Network(format!("PUT {direct_url}: {err}")))?;
@@ -518,5 +635,650 @@ impl BlobSink for RemotePlaneBackend {
             oid,
             receipt.size_bytes(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kata_content_contract::{CONTENT_PROTOCOL_VERSION, HEADER_AMZ_CONTENT_SHA256};
+    use kata_crypto::SigningKey;
+    use parking_lot::Mutex;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.push(tag);
+        if let Ok(short) = u8::try_from(body.len()) {
+            if short < 128 {
+                out.push(short);
+            } else {
+                out.push(0x81);
+                out.push(short);
+            }
+        } else {
+            let len16 = u16::try_from(body.len()).expect("test DER element <= 65535 bytes");
+            out.push(0x82);
+            out.extend_from_slice(&len16.to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_cn_name(cn: &str) -> Vec<u8> {
+        let mut attr = Vec::new();
+        attr.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03]); // OID 2.5.4.3 (CN)
+        attr.extend_from_slice(&der_tlv(0x0c, cn.as_bytes())); // UTF8String
+        let set = der_tlv(0x31, &der_tlv(0x30, &attr));
+        der_tlv(0x30, &set)
+    }
+
+    fn build_ed25519_cert_der(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_pubkey: &[u8; 32],
+        issuer_sk: &SigningKey,
+        is_ca: bool,
+    ) -> Vec<u8> {
+        let alg_id = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]); // Ed25519 (1.3.101.112)
+        let version = der_tlv(0xa0, &[0x02, 0x01, 0x02]); // v3
+        let serial_der = [0x02, 0x01, serial];
+        let issuer = der_cn_name(issuer_cn);
+        let subject = der_cn_name(subject_cn);
+
+        let mut validity_inner = Vec::new();
+        validity_inner.extend_from_slice(&der_tlv(0x17, b"240101000000Z"));
+        validity_inner.extend_from_slice(&der_tlv(0x18, b"20991231235959Z"));
+        let validity = der_tlv(0x30, &validity_inner);
+
+        let mut pub_bits = Vec::with_capacity(33);
+        pub_bits.push(0x00);
+        pub_bits.extend_from_slice(subject_pubkey);
+        let mut spki_inner = Vec::new();
+        spki_inner.extend_from_slice(&alg_id);
+        spki_inner.extend_from_slice(&der_tlv(0x03, &pub_bits));
+        let spki = der_tlv(0x30, &spki_inner);
+
+        let mut exts = Vec::new();
+        if is_ca {
+            // BasicConstraints (2.5.29.19), critical = true, cA = true
+            let bc_val = der_tlv(0x30, &[0x01, 0x01, 0xff]);
+            let mut bc = vec![0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff];
+            bc.extend_from_slice(&der_tlv(0x04, &bc_val));
+            exts.extend_from_slice(&der_tlv(0x30, &bc));
+        } else {
+            // BasicConstraints (2.5.29.19), critical = true, cA = false
+            let bc_val = der_tlv(0x30, &[]);
+            let mut bc = vec![0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff];
+            bc.extend_from_slice(&der_tlv(0x04, &bc_val));
+            exts.extend_from_slice(&der_tlv(0x30, &bc));
+
+            // SubjectAltName (2.5.29.17): iPAddress = 127.0.0.1
+            let san_seq = der_tlv(0x30, &der_tlv(0x87, &[127, 0, 0, 1]));
+            let mut san = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+            san.extend_from_slice(&der_tlv(0x04, &san_seq));
+            exts.extend_from_slice(&der_tlv(0x30, &san));
+        }
+        let ext_tagged = der_tlv(0xa3, &der_tlv(0x30, &exts));
+
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&version);
+        tbs_inner.extend_from_slice(&serial_der);
+        tbs_inner.extend_from_slice(&alg_id);
+        tbs_inner.extend_from_slice(&issuer);
+        tbs_inner.extend_from_slice(&validity);
+        tbs_inner.extend_from_slice(&subject);
+        tbs_inner.extend_from_slice(&spki);
+        tbs_inner.extend_from_slice(&ext_tagged);
+        let tbs = der_tlv(0x30, &tbs_inner);
+
+        let sig = issuer_sk.sign(&tbs).to_bytes();
+        let mut sig_bits = Vec::with_capacity(65);
+        sig_bits.push(0x00);
+        sig_bits.extend_from_slice(&sig);
+
+        let mut cert_inner = Vec::new();
+        cert_inner.extend_from_slice(&tbs);
+        cert_inner.extend_from_slice(&alg_id);
+        cert_inner.extend_from_slice(&der_tlv(0x03, &sig_bits));
+        der_tlv(0x30, &cert_inner)
+    }
+
+    fn build_ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
+        let alg_id = der_tlv(0x30, &[0x06, 0x03, 0x2b, 0x65, 0x70]);
+        let inner_key = der_tlv(0x04, seed);
+        let key_octet = der_tlv(0x04, &inner_key);
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&[0x02, 0x01, 0x00]);
+        inner.extend_from_slice(&alg_id);
+        inner.extend_from_slice(&key_octet);
+        der_tlv(0x30, &inner)
+    }
+
+    struct EphemeralTlsMaterial {
+        ca_cert_der: Vec<u8>,
+        acceptor: TlsAcceptor,
+    }
+
+    fn make_ephemeral_loopback_tls() -> EphemeralTlsMaterial {
+        ensure_rustls_provider();
+        let ca_seed = [0x11u8; 32];
+        let leaf_seed = [0x22u8; 32];
+        let ca_sk = SigningKey::from_seed(ca_seed);
+        let leaf_sk = SigningKey::from_seed(leaf_seed);
+        let ca_pub = ca_sk.verifying_key().to_bytes();
+        let leaf_pub = leaf_sk.verifying_key().to_bytes();
+
+        let ca_cert_der =
+            build_ed25519_cert_der(1, "kata-test-ca", "kata-test-ca", &ca_pub, &ca_sk, true);
+        let leaf_cert_der =
+            build_ed25519_cert_der(2, "kata-test-ca", "127.0.0.1", &leaf_pub, &ca_sk, false);
+        let leaf_key_der = build_ed25519_pkcs8_der(&leaf_seed);
+
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(leaf_cert_der),
+                    CertificateDer::from(ca_cert_der.clone()),
+                ],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der)),
+            )
+            .expect("build test TLS ServerConfig");
+        EphemeralTlsMaterial {
+            ca_cert_der,
+            acceptor: TlsAcceptor::from(Arc::new(cfg)),
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedHttpRequest {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    struct RawHttpResponse {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    }
+
+    async fn read_one_http1_request<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> Option<RecordedHttpRequest> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = head_str.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_owned();
+        let raw_target = parts.next()?;
+        let path = raw_target
+            .split_once('?')
+            .map_or(raw_target, |(p, _)| p)
+            .to_owned();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len = headers
+            .get("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = buf[(header_end + 4)..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some(RecordedHttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    async fn write_one_http1_response<S: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        resp: RawHttpResponse,
+    ) {
+        let reason = match resp.status {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            _ => "Error",
+        };
+        let head = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.status,
+            resp.content_type,
+            resp.body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&resp.body).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn spawn_http1_server<F>(
+        tls: Option<TlsAcceptor>,
+        handler: F,
+    ) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(RecordedHttpRequest) -> RawHttpResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    if let Some(acceptor) = tls {
+                        let Ok(mut stream) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        if let Some(req) = read_one_http1_request(&mut stream).await {
+                            let resp = handler(req);
+                            write_one_http1_response(&mut stream, resp).await;
+                        }
+                    } else if let Some(req) = read_one_http1_request(&mut tcp).await {
+                        let resp = handler(req);
+                        write_one_http1_response(&mut tcp, resp).await;
+                    }
+                });
+            }
+        });
+        (format!("{scheme}://{addr}"), task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_planes_cf_access_only_on_https_control_endpoints_never_r2_or_http() {
+        let tls = make_ephemeral_loopback_tls();
+        let ca_cert = reqwest::Certificate::from_der(&tls.ca_cert_der).expect("parse test CA DER");
+        let tls_client = reqwest::Client::builder()
+            .add_root_certificate(ca_cert)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("build TLS reqwest client");
+
+        // 1. Mock HTTPS R2 server recording every incoming header.
+        let r2_blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let r2_requests: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2_blobs_srv = Arc::clone(&r2_blobs);
+        let r2_reqs_srv = Arc::clone(&r2_requests);
+        let (r2_https_base, r2_task) = spawn_http1_server(Some(tls.acceptor.clone()), move |req| {
+            r2_reqs_srv.lock().push(req.clone());
+            let oid = req.path.trim_start_matches("/r2/").to_owned();
+            match req.method.as_str() {
+                "PUT" => {
+                    r2_blobs_srv.lock().insert(oid, req.body);
+                    RawHttpResponse {
+                        status: 200,
+                        content_type: "text/plain",
+                        body: Vec::new(),
+                    }
+                }
+                "GET" => match r2_blobs_srv.lock().get(&oid).cloned() {
+                    Some(body) => RawHttpResponse {
+                        status: 200,
+                        content_type: "application/octet-stream",
+                        body,
+                    },
+                    None => RawHttpResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        body: b"not found".to_vec(),
+                    },
+                },
+                _ => RawHttpResponse {
+                    status: 400,
+                    content_type: "text/plain",
+                    body: Vec::new(),
+                },
+            }
+        })
+        .await;
+
+        // 2. Mock HTTPS control-plane presign + index server recording every incoming header.
+        let ctrl_requests: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let ctrl_reqs_srv = Arc::clone(&ctrl_requests);
+        let r2_base_for_ctrl = r2_https_base.clone();
+        let (ctrl_https_base, ctrl_task) =
+            spawn_http1_server(Some(tls.acceptor.clone()), move |req| {
+                ctrl_reqs_srv.lock().push(req.clone());
+                if let Some(oid_hex) = req.path.strip_prefix("/content/v1/presign/put/") {
+                    let size_req: PresignSizeRequest = serde_json::from_slice(&req.body).unwrap();
+                    let oid = parse_object_id_hex(oid_hex, "oid").unwrap();
+                    let mut required_headers = BTreeMap::new();
+                    required_headers
+                        .insert("content-length".to_owned(), size_req.size_bytes.to_string());
+                    required_headers.insert(HEADER_AMZ_CONTENT_SHA256.to_owned(), oid.to_string());
+                    required_headers.insert("x-r2-signed".to_owned(), "put-1".to_owned());
+                    let transfer = PresignedTransfer {
+                        protocol_version: CONTENT_PROTOCOL_VERSION,
+                        method: TransferMethod::Put,
+                        url: format!("{r2_base_for_ctrl}/r2/{oid_hex}?X-Amz-Signature=put"),
+                        required_headers,
+                        expected_address: CasAddress::sha256(oid),
+                        expected_size_bytes: size_req.size_bytes,
+                        expires_at_unix: 1_900_000_000,
+                    };
+                    return RawHttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&transfer).unwrap(),
+                    };
+                }
+                if let Some(oid_hex) = req.path.strip_prefix("/content/v1/presign/commit/") {
+                    let size_req: PresignSizeRequest = serde_json::from_slice(&req.body).unwrap();
+                    let oid = parse_object_id_hex(oid_hex, "oid").unwrap();
+                    let receipt = ContentReceipt::mint_verified(
+                        CasAddress::sha256(oid),
+                        size_req.size_bytes,
+                        "cloudflare-r2",
+                    );
+                    return RawHttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&receipt).unwrap(),
+                    };
+                }
+                if let Some(oid_hex) = req.path.strip_prefix("/content/v1/presign/get/") {
+                    let oid = parse_object_id_hex(oid_hex, "oid").unwrap();
+                    let mut required_headers = BTreeMap::new();
+                    required_headers.insert("x-r2-signed".to_owned(), "get-1".to_owned());
+                    let transfer = PresignedTransfer {
+                        protocol_version: CONTENT_PROTOCOL_VERSION,
+                        method: TransferMethod::Get,
+                        url: format!("{r2_base_for_ctrl}/r2/{oid_hex}?X-Amz-Signature=get"),
+                        required_headers,
+                        expected_address: CasAddress::sha256(oid),
+                        expected_size_bytes: 0,
+                        expires_at_unix: 1_900_000_000,
+                    };
+                    return RawHttpResponse {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&transfer).unwrap(),
+                    };
+                }
+                if req.path.starts_with("/content/v1/index/") {
+                    return RawHttpResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        body: b"not found".to_vec(),
+                    };
+                }
+                RawHttpResponse {
+                    status: 404,
+                    content_type: "text/plain",
+                    body: b"unknown".to_vec(),
+                }
+            })
+            .await;
+
+        let cf_auth = CfAccessAuth::new("cf-plane-id", "cf-plane-secret").unwrap();
+        let payload = b"cf-access-isolation-proof-payload".to_vec();
+        let expected_oid = ObjectId::new(Sha256::digest(&payload).into());
+
+        // Publish over HTTPS control plane -> presigned HTTPS R2 PUT -> HTTPS commit.
+        let tmp1 = tempfile::tempdir().unwrap();
+        let backend_put = RemotePlaneBackend::open(&ctrl_https_base, "bearer-tok", tmp1.path())
+            .expect("open backend_put")
+            .with_cf_access(Some(cf_auth.clone()))
+            .with_presign_only(true)
+            .with_http_client(tls_client.clone());
+        let durable = backend_put.publish(&payload).expect("presigned publish ok");
+        assert_eq!(durable.object_id(), expected_oid);
+
+        // Read back through a fresh cache dir so it hits HTTPS presign/get + HTTPS R2 GET.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let backend_get = RemotePlaneBackend::open(&ctrl_https_base, "bearer-tok", tmp2.path())
+            .expect("open backend_get")
+            .with_cf_access(Some(cf_auth.clone()))
+            .with_presign_only(true)
+            .with_http_client(tls_client);
+        let fetched = backend_get
+            .read_verified(expected_oid, payload.len() as u64, 1024 * 1024)
+            .expect("presigned read_verified ok");
+        assert_eq!(fetched, payload);
+
+        // Also hit HTTPS index endpoint to confirm CF-Access is attached there too.
+        assert!(
+            backend_get
+                .environment_claim(EnvironmentId(FixedBytes([0xaa; 32])))
+                .expect("index 404 -> Ok(None)")
+                .is_none()
+        );
+
+        // Assert EVERY HTTPS control-plane request received BOTH CF-Access headers!
+        let ctrl_seen = ctrl_requests.lock().clone();
+        assert_eq!(
+            ctrl_seen.len(),
+            4,
+            "expected presign/put, presign/commit, presign/get, index/environments; got {ctrl_seen:?}"
+        );
+        for req in &ctrl_seen {
+            assert_eq!(
+                req.headers
+                    .get(HEADER_CF_ACCESS_CLIENT_ID)
+                    .map(String::as_str),
+                Some("cf-plane-id"),
+                "HTTPS control request {} missing CF-Access-Client-Id",
+                req.path
+            );
+            assert_eq!(
+                req.headers
+                    .get(HEADER_CF_ACCESS_CLIENT_SECRET)
+                    .map(String::as_str),
+                Some("cf-plane-secret"),
+                "HTTPS control request {} missing CF-Access-Client-Secret",
+                req.path
+            );
+        }
+
+        // Assert ZERO presigned R2 requests received CF-Access or Authorization headers!
+        let r2_seen = r2_requests.lock().clone();
+        assert_eq!(
+            r2_seen.len(),
+            2,
+            "expected R2 PUT + R2 GET; got {r2_seen:?}"
+        );
+        for req in &r2_seen {
+            assert!(
+                !req.headers.contains_key(HEADER_CF_ACCESS_CLIENT_ID),
+                "presigned R2 request {} MUST NOT carry CF-Access-Client-Id",
+                req.path
+            );
+            assert!(
+                !req.headers.contains_key(HEADER_CF_ACCESS_CLIENT_SECRET),
+                "presigned R2 request {} MUST NOT carry CF-Access-Client-Secret",
+                req.path
+            );
+            assert!(
+                !req.headers.contains_key("authorization"),
+                "presigned R2 request {} MUST NOT carry control Authorization bearer",
+                req.path
+            );
+        }
+
+        // 3. Plaintext `http://` control plane MUST NEVER receive CF-Access headers!
+        let http_seen: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let http_seen_srv = Arc::clone(&http_seen);
+        let (plain_http_base, plain_task) = spawn_http1_server(None, move |req| {
+            http_seen_srv.lock().push(req);
+            RawHttpResponse {
+                status: 404,
+                content_type: "text/plain",
+                body: b"not found".to_vec(),
+            }
+        })
+        .await;
+        let tmp3 = tempfile::tempdir().unwrap();
+        let backend_http = RemotePlaneBackend::open(&plain_http_base, "bearer-tok", tmp3.path())
+            .expect("open plain http backend")
+            .with_cf_access(Some(cf_auth));
+        assert!(
+            backend_http
+                .environment_claim(EnvironmentId(FixedBytes([0xbb; 32])))
+                .expect("plain http index 404 -> Ok(None)")
+                .is_none()
+        );
+        let plain_reqs = http_seen.lock().clone();
+        assert_eq!(plain_reqs.len(), 1);
+        assert!(
+            !plain_reqs[0]
+                .headers
+                .contains_key(HEADER_CF_ACCESS_CLIENT_ID),
+            "plaintext http:// MUST NEVER receive CF-Access-Client-Id"
+        );
+        assert!(
+            !plain_reqs[0]
+                .headers
+                .contains_key(HEADER_CF_ACCESS_CLIENT_SECRET),
+            "plaintext http:// MUST NEVER receive CF-Access-Client-Secret"
+        );
+
+        ctrl_task.abort();
+        r2_task.abort();
+        plain_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_planes_presign_only_refuses_blob_fallback_fail_closed() {
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let blob_fallback_hits = Arc::new(AtomicUsize::new(0));
+        let blobs_srv = Arc::clone(&blobs);
+        let hits_srv = Arc::clone(&blob_fallback_hits);
+
+        // Mock control plane that returns 404 for /content/v1/presign/* and serves /content/v1/blobs/*.
+        let (base_url, srv_task) = spawn_http1_server(None, move |req| {
+            if req.path.starts_with("/content/v1/presign/") {
+                return RawHttpResponse {
+                    status: 404,
+                    content_type: "text/plain",
+                    body: b"presign disabled".to_vec(),
+                };
+            }
+            if let Some(oid_hex) = req.path.strip_prefix("/content/v1/blobs/") {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let oid = parse_object_id_hex(oid_hex, "oid").unwrap();
+                match req.method.as_str() {
+                    "PUT" => {
+                        let size = req.body.len() as u64;
+                        blobs_srv.lock().insert(oid_hex.to_owned(), req.body);
+                        let receipt = ContentReceipt::mint_verified(
+                            CasAddress::sha256(oid),
+                            size,
+                            "local-cas",
+                        );
+                        return RawHttpResponse {
+                            status: 200,
+                            content_type: "application/json",
+                            body: serde_json::to_vec(&receipt).unwrap(),
+                        };
+                    }
+                    "GET" => {
+                        if let Some(data) = blobs_srv.lock().get(oid_hex).cloned() {
+                            return RawHttpResponse {
+                                status: 200,
+                                content_type: "application/octet-stream",
+                                body: data,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            RawHttpResponse {
+                status: 404,
+                content_type: "text/plain",
+                body: b"not found".to_vec(),
+            }
+        })
+        .await;
+
+        let payload = b"presign-only-refusal-payload".to_vec();
+        let oid = ObjectId::new(Sha256::digest(&payload).into());
+
+        // 1. With presign_only = true, BOTH publish and read_verified MUST fail closed with
+        //    `presigned_r2_required` and NEVER hit `/content/v1/blobs/*`.
+        let tmp_strict = tempfile::tempdir().unwrap();
+        let strict = RemotePlaneBackend::open(&base_url, "tok", tmp_strict.path())
+            .expect("open strict backend")
+            .with_presign_only(true);
+        let put_err = strict
+            .publish(&payload)
+            .expect_err("presign_only publish must refuse /content/v1/blobs fallback");
+        assert!(
+            matches!(put_err, KataError::Validation(ref msg) if msg.contains("presigned_r2_required")),
+            "expected presigned_r2_required Validation error on publish, got {put_err:?}"
+        );
+        let get_err = strict
+            .read_verified(oid, payload.len() as u64, 1024 * 1024)
+            .expect_err("presign_only read_verified must refuse /content/v1/blobs fallback");
+        assert!(
+            matches!(get_err, KataError::Validation(ref msg) if msg.contains("presigned_r2_required")),
+            "expected presigned_r2_required Validation error on read_verified, got {get_err:?}"
+        );
+        assert_eq!(
+            blob_fallback_hits.load(Ordering::SeqCst),
+            0,
+            "presign_only must never send any request to /content/v1/blobs/*"
+        );
+
+        // 2. With default presign_only = false (Topology A), fallback to /content/v1/blobs/* still works.
+        let tmp_a = tempfile::tempdir().unwrap();
+        let topology_a = RemotePlaneBackend::open(&base_url, "tok", tmp_a.path())
+            .expect("open topology A backend");
+        let durable = topology_a
+            .publish(&payload)
+            .expect("Topology A fallback publish ok");
+        assert_eq!(durable.object_id(), oid);
+        let tmp_a_get = tempfile::tempdir().unwrap();
+        let topology_a_get = RemotePlaneBackend::open(&base_url, "tok", tmp_a_get.path())
+            .expect("open topology A get backend");
+        let bytes = topology_a_get
+            .read_verified(oid, payload.len() as u64, 1024 * 1024)
+            .expect("Topology A fallback read_verified ok");
+        assert_eq!(bytes, payload);
+        assert_eq!(blob_fallback_hits.load(Ordering::SeqCst), 2);
+
+        srv_task.abort();
     }
 }

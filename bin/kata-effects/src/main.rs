@@ -422,8 +422,9 @@ async fn main() -> anyhow::Result<()> {
                 repos = ?mounted_names,
                 default_repo = ?default_repo,
                 explicit_identity = explicit_identity.is_some(),
+                member_transfer = "presigned_r2",
                 release_id = kata_release_digest::RELEASE_ID,
-                "kata-effects starting in zero-inbound-port outbound WSS tunnel mode"
+                "kata-effects starting in zero-inbound-port outbound WSS tunnel mode (presigned R2 member transfers)"
             );
             tunnel_client
                 .run(shutdown_rx)
