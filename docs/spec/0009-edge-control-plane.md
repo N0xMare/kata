@@ -118,10 +118,13 @@ challenge-response handshake implemented identically by native `kata-control`,
    ```
    `gateway_id` is omitted (`None`) for `role = "effects"` and MUST be a canonical
    non-empty `[a-z0-9._-]` identifier (`<= 128` chars, no `..`) for `role = "gateway"`.
-   Control verifies `protocol_version == 1`, expected `role`, non-empty `peer_id`,
-   `gateway_id` rules, 32-byte `nonce_hex`, 32-byte `public_key_hex` present in the
-   pinned authorized key set (fail-closed if empty), clock skew `<= 300_000` ms, and
-   the Ed25519 signature. On refusal Control sends:
+   `peer_id` MUST be `1..=128` printable non-whitespace characters.
+   Control verifies `protocol_version == 1`, expected `role`, `peer_id` and
+   `gateway_id` rules, 32-byte `nonce_hex`, 32-byte `public_key_hex` authorized in the
+   pinned key set — and for `role = "gateway"`, pinned **per `gateway_id`** so a peer
+   key authorized for `gw-a` cannot authenticate as or supersede `gw-b` (fail-closed if
+   empty) — clock skew `<= 300_000` ms, and the Ed25519 signature. On refusal Control
+   sends:
    ```json
    {"kind":"tunnel_refuse","code":"<snake_case>","reason":"..."}
    ```
@@ -183,10 +186,16 @@ challenge-response handshake implemented identically by native `kata-control`,
     inbound TCP exposes only worker `/v1/*` data-plane proxy routes and `/healthz`,
     while all control calls arrive exclusively over the outbound WSS tunnel.
   - Native `kata-control` mounts `/internal/effects-ws` and `/internal/gateway-ws` on
-    its `--node-session-listen` port (authorized by `--effects-tunnel-public-key` and
-    `--gateway-tunnel-public-key`) and supports `tunnel://<gateway_id>` route URLs in
-    `GatewayRouteTable`, triggering admission-mirror and `gateway_generation`
-    reconciliation automatically when a tunneled gateway connects.
+    its `--node-session-listen` port (authorized by `--effects-tunnel-public-key <pubkey>`
+    and per-gateway `--gateway-tunnel-public-key <gateway_id>=<pubkey>`) and supports
+    `tunnel://<gateway_id>` control routes in `GatewayRouteTable`. Every
+    `tunnel://<gateway_id>` route MUST also declare its worker-reachable HTTP(S)
+    data-plane URL via `--gateway-tunnel-data-url <gateway_id>=<http(s)://...>` so
+    `GatewaySliceGrant.gateway_url` handed to `kata-worker` is always a valid HTTP(S)
+    data-plane URL while `operational.db` keys slices, generations, and adopted marks
+    under control-plane `gateway_id = "tunnel://<gateway_id>"`. Tunneled gateways
+    trigger admission-mirror and `gateway_generation` reconciliation automatically on
+    connect.
 
 ### 3. Dual-Target Native + Rust→WASM `ControlDO` Architecture
 

@@ -175,7 +175,11 @@ impl TunnelCfAccess {
     }
 }
 
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+
 fn read_owner_only_file(path: &Path, label: &str) -> Result<String, KataError> {
+    use std::io::Read as _;
+
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| KataError::Config(format!("stat {label} file {}: {err}", path.display())))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -185,18 +189,61 @@ fn read_owner_only_file(path: &Path, label: &str) -> Result<String, KataError> {
         )));
     }
     #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| {
+                KataError::Config(format!("open {label} file {}: {err}", path.display()))
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .map_err(|err| KataError::Config(format!("open {label} file {}: {err}", path.display())))?;
+
+    let fd_meta = file.metadata().map_err(|err| {
+        KataError::Config(format!("fstat {label} file {}: {err}", path.display()))
+    })?;
+    if !fd_meta.is_file() {
+        return Err(KataError::Config(format!(
+            "{label} file {} must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = nix::unistd::geteuid().as_raw();
+        let mode = fd_meta.mode() & 0o7777;
+        if fd_meta.uid() != euid || mode & 0o7177 != 0 {
             return Err(KataError::Config(format!(
-                "{label} file {} has mode {mode:04o}; must be owner-only (0600)",
-                path.display()
+                "{label} file {} must be owned by uid {euid} with mode 0600 (or 0400, no \
+                 group/other/execute access); got uid {} mode {mode:04o}",
+                path.display(),
+                fd_meta.uid(),
+            )));
+        }
+        if fd_meta.nlink() != 1 {
+            return Err(KataError::Config(format!(
+                "{label} file {} must not have multiple hard links (nlink={})",
+                path.display(),
+                fd_meta.nlink()
             )));
         }
     }
-    let raw = std::fs::read_to_string(path)
+    let mut raw = String::new();
+    file.take((MAX_SECRET_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
         .map_err(|err| KataError::Config(format!("read {label} file {}: {err}", path.display())))?;
+    if raw.len() > MAX_SECRET_FILE_BYTES {
+        return Err(KataError::Config(format!(
+            "{label} file {} exceeds {} byte secret limit",
+            path.display(),
+            MAX_SECRET_FILE_BYTES
+        )));
+    }
     let trimmed = raw.trim().to_owned();
     if trimmed.is_empty() {
         return Err(KataError::Config(format!(
@@ -205,6 +252,14 @@ fn read_owner_only_file(path: &Path, label: &str) -> Result<String, KataError> {
         )));
     }
     Ok(trimmed)
+}
+
+fn validate_peer_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("peer_id must be 1..=128 non-whitespace printable characters".to_owned());
+    }
+    Ok(())
 }
 
 /// Load a 32-byte hex Ed25519 seed from an owner-only (`0600`) regular file, or
@@ -482,17 +537,7 @@ pub fn verify_effects_tunnel_hello(
             "effects tunnel hello must not set gateway_id".to_owned(),
         ));
     }
-    let peer_id = payload.peer_id.trim();
-    if peer_id.is_empty()
-        || peer_id.len() > 128
-        || peer_id != payload.peer_id
-        || peer_id.chars().any(char::is_control)
-    {
-        return Err((
-            "invalid_peer_id".to_owned(),
-            "peer_id must be 1..=128 printable non-padded characters".to_owned(),
-        ));
-    }
+    validate_peer_id(&payload.peer_id).map_err(|reason| ("invalid_peer_id".to_owned(), reason))?;
     let _ = decode_hex_32(&payload.nonce_hex, "nonce")?;
     let pub_bytes = decode_hex_32(&payload.public_key_hex, "public_key")?;
     let pubkey_lower = payload.public_key_hex.to_ascii_lowercase();
@@ -878,14 +923,7 @@ impl EffectsTunnelClient {
         server: Arc<EffectsRpcServer>,
         config: EffectsTunnelClientConfig,
     ) -> Result<Self, KataError> {
-        if config.peer_id.trim().is_empty()
-            || config.peer_id.len() > 128
-            || config.peer_id.chars().any(char::is_control)
-        {
-            return Err(KataError::Config(
-                "effects_peer_id must be 1..=128 printable characters".to_owned(),
-            ));
-        }
+        validate_peer_id(&config.peer_id).map_err(KataError::Config)?;
         let pub_bytes = decode_hex_32(&config.control_public_key_hex, "control_public_key")
             .map_err(|(_, msg)| KataError::Config(msg))?;
         VerifyingKey::from_bytes(pub_bytes).map_err(|err| {
@@ -1264,15 +1302,55 @@ enum StreamEvent {
     Final(Box<Result<Result<EffectsRpcResponse, WireRpcError>, KataError>>),
 }
 
+struct ActiveEffectsSessionState {
+    closed: bool,
+    close_reason: String,
+    out_tx: Option<mpsc::Sender<String>>,
+    pending: HashMap<String, std_mpsc::Sender<StreamEvent>>,
+}
+
 struct ActiveEffectsSession {
     session_id: u64,
     peer_id: String,
     peer_pubkey_hex: String,
-    out_tx: mpsc::Sender<String>,
-    pending: Arc<Mutex<HashMap<String, std_mpsc::Sender<StreamEvent>>>>,
+    state: Mutex<ActiveEffectsSessionState>,
     inflight: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     max_frame_bytes: usize,
+}
+
+impl ActiveEffectsSession {
+    /// Atomically mark the session closed, drop the outbound sender, signal the
+    /// writer/reader loop to exit, and fail all pending callers with `reason`.
+    fn close(&self, reason: &str) {
+        let drained: Vec<std_mpsc::Sender<StreamEvent>> = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            reason.clone_into(&mut state.close_reason);
+            state.out_tx = None;
+            state.pending.drain().map(|(_, tx)| tx).collect()
+        };
+        let _ = self.shutdown_tx.send(true);
+        for tx in drained {
+            let _ = tx.send(StreamEvent::Final(Box::new(Err(KataError::Network(
+                reason.to_owned(),
+            )))));
+        }
+    }
+}
+
+struct PendingEffectsGuard {
+    session: Arc<ActiveEffectsSession>,
+    stream_id: String,
+}
+
+impl Drop for PendingEffectsGuard {
+    fn drop(&mut self) {
+        self.session.state.lock().pending.remove(&self.stream_id);
+    }
 }
 
 /// Live handle used by `RemoteEffectsClient` (via `EffectsEndpoint::Tunnel`) to
@@ -1337,26 +1415,14 @@ impl EffectsTunnelHandle {
     /// session, if any (e.g. on control-plane shutdown or forced drop).
     pub fn disconnect_active(&self) {
         if let Some(prev) = self.active.lock().take() {
-            let _ = prev.shutdown_tx.send(true);
-            let mut pending = prev.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(StreamEvent::Final(Box::new(Err(KataError::Network(
-                    "kata-effects outbound WSS tunnel closed by control plane".to_owned(),
-                )))));
-            }
+            prev.close("kata-effects outbound WSS tunnel closed by control plane");
         }
     }
 
     fn install_session(&self, session: Arc<ActiveEffectsSession>) {
         let old = self.active.lock().replace(session);
         if let Some(prev) = old {
-            let _ = prev.shutdown_tx.send(true);
-            let mut pending = prev.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(StreamEvent::Final(Box::new(Err(KataError::Network(
-                    "kata-effects outbound WSS tunnel superseded by reconnect".to_owned(),
-                )))));
-            }
+            prev.close("kata-effects outbound WSS tunnel superseded by reconnect");
         }
         self.connected_notify.notify_waiters();
     }
@@ -1371,18 +1437,18 @@ impl EffectsTunnelHandle {
             }
         };
         if let Some(session) = removed {
-            let mut pending = session.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(StreamEvent::Final(Box::new(Err(KataError::Network(
-                    reason.to_owned(),
-                )))));
-            }
+            session.close(reason);
         }
     }
 
     /// Execute one signed RPC envelope synchronously over the live outbound WSS
     /// tunnel (used by `RemoteEffectsClient`'s synchronous `ExecutionWorkspaceProvider`
     /// and `Forge` trait methods).
+    ///
+    /// Fails closed immediately if invoked directly on a Tokio `current_thread`
+    /// runtime (where blocking would deadlock the single executor thread driving
+    /// the WebSocket session). Callers on a `current_thread` runtime must offload
+    /// via `tokio::task::spawn_blocking`.
     pub(crate) fn call_envelope_blocking<F>(
         &self,
         envelope: SignedRequestEnvelope,
@@ -1397,6 +1463,15 @@ impl EffectsTunnelHandle {
                 "kata-effects rpc io_timeout must be non-zero".to_owned(),
             ));
         }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        {
+            return Err(KataError::Internal(
+                "EffectsTunnelHandle::call_envelope_blocking cannot run directly on a Tokio \
+                 current_thread runtime; offload via tokio::task::spawn_blocking"
+                    .to_owned(),
+            ));
+        }
         let session = self.active.lock().clone().ok_or_else(|| {
             KataError::Network("no kata-effects peer connected on outbound WSS tunnel".to_owned())
         })?;
@@ -1407,35 +1482,38 @@ impl EffectsTunnelHandle {
         })?;
 
         let stream_id = Ulid::new().to_string();
-        let (event_tx, event_rx) = std_mpsc::channel::<StreamEvent>();
-        session.pending.lock().insert(stream_id.clone(), event_tx);
-
-        let req_text = match encode_frame(
+        let req_text = encode_frame(
             &EffectsTunnelFrame::EffectsRpcRequest {
                 stream_id: stream_id.clone(),
                 envelope,
             },
             session.max_frame_bytes,
-        ) {
-            Ok(t) => t,
-            Err(err) => {
-                session.pending.lock().remove(&stream_id);
-                return Err(err);
+        )?;
+        let (event_tx, event_rx) = std_mpsc::channel::<StreamEvent>();
+        {
+            let mut state = session.state.lock();
+            if state.closed {
+                return Err(KataError::Network(state.close_reason.clone()));
             }
-        };
-
-        if session.out_tx.try_send(req_text).is_err() {
-            session.pending.lock().remove(&stream_id);
-            return Err(KataError::Network(
-                "kata-effects outbound WSS tunnel disconnected or backpressured".to_owned(),
-            ));
+            let Some(out_tx) = state.out_tx.as_ref() else {
+                return Err(KataError::Network(state.close_reason.clone()));
+            };
+            if out_tx.try_send(req_text).is_err() {
+                return Err(KataError::Network(
+                    "kata-effects outbound WSS tunnel disconnected or backpressured".to_owned(),
+                ));
+            }
+            state.pending.insert(stream_id.clone(), event_tx);
         }
+        let _pending_guard = PendingEffectsGuard {
+            session: Arc::clone(&session),
+            stream_id: stream_id.clone(),
+        };
 
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                session.pending.lock().remove(&stream_id);
                 return Err(KataError::Timeout(format!(
                     "kata-effects outbound WSS tunnel rpc stream {stream_id} timed out after {}ms; \
                      the operation on kata-effects may still be running or have completed",
@@ -1449,7 +1527,6 @@ impl EffectsTunnelHandle {
                 }
                 Ok(StreamEvent::Final(result)) => return *result,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                    session.pending.lock().remove(&stream_id);
                     return Err(KataError::Timeout(format!(
                         "kata-effects outbound WSS tunnel rpc stream {stream_id} timed out after {}ms; \
                          the operation on kata-effects may still be running or have completed",
@@ -1457,7 +1534,6 @@ impl EffectsTunnelHandle {
                     )));
                 }
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                    session.pending.lock().remove(&stream_id);
                     return Err(KataError::Network(
                         "kata-effects outbound WSS tunnel disconnected before response arrived"
                             .to_owned(),
@@ -1599,14 +1675,17 @@ impl EffectsTunnelAcceptor {
         let session_id = self.handle.next_session_id.fetch_add(1, Ordering::SeqCst);
         let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAP);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let pending: Arc<Mutex<HashMap<String, std_mpsc::Sender<StreamEvent>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let mut writer_shutdown = shutdown_rx.clone();
         let session = Arc::new(ActiveEffectsSession {
             session_id,
             peer_id: peer_id.clone(),
             peer_pubkey_hex: peer_pubkey_hex.clone(),
-            out_tx: out_tx.clone(),
-            pending: Arc::clone(&pending),
+            state: Mutex::new(ActiveEffectsSessionState {
+                closed: false,
+                close_reason: "kata-effects outbound WSS tunnel disconnected".to_owned(),
+                out_tx: Some(out_tx.clone()),
+                pending: HashMap::new(),
+            }),
             inflight: Arc::new(Semaphore::new(self.config.max_inflight.max(1))),
             shutdown_tx,
             max_frame_bytes,
@@ -1624,9 +1703,22 @@ impl EffectsTunnelAcceptor {
 
         let (mut ws_sink, mut ws_stream) = ws.split();
         let writer_task = tokio::spawn(async move {
-            while let Some(text) = out_rx.recv().await {
-                if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = writer_shutdown.changed() => {
+                        if changed.is_err() || *writer_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_text = out_rx.recv() => {
+                        let Some(text) = maybe_text else {
+                            break;
+                        };
+                        if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             let _ = ws_sink.send(Message::Close(None)).await;
@@ -1668,7 +1760,7 @@ impl EffectsTunnelAcceptor {
                         }
                         EffectsTunnelFrame::Pong { .. } => {}
                         EffectsTunnelFrame::EffectsRpcCallback { stream_id, callback } => {
-                            let maybe_tx = pending.lock().get(&stream_id).cloned();
+                            let maybe_tx = session.state.lock().pending.get(&stream_id).cloned();
                             if let Some(event_tx) = maybe_tx {
                                 let (reply_tx, reply_rx) = oneshot::channel();
                                 if event_tx.send(StreamEvent::Callback { req: callback, reply_tx }).is_ok() {
@@ -1712,7 +1804,7 @@ impl EffectsTunnelAcceptor {
                                 }
                                 Err(err) => Err(err),
                             };
-                            if let Some(event_tx) = pending.lock().remove(&stream_id) {
+                            if let Some(event_tx) = session.state.lock().pending.remove(&stream_id) {
                                 let _ = event_tx.send(StreamEvent::Final(Box::new(resolved)));
                             }
                         }
@@ -1726,6 +1818,7 @@ impl EffectsTunnelAcceptor {
 
         self.handle
             .remove_session_if_current(session_id, &disconnect_reason);
+        session.close(&disconnect_reason);
         drop(out_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
         tracing::info!(%peer_id, session_id, reason = %disconnect_reason, "kata-effects outbound WSS tunnel closed");
@@ -1765,6 +1858,7 @@ async fn handle_effects_ws_upgrade(
     else {
         return (
             StatusCode::BAD_REQUEST,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "missing Sec-WebSocket-Key header for effects tunnel upgrade",
         )
             .into_response();
@@ -1772,6 +1866,7 @@ async fn handle_effects_ws_upgrade(
     if !is_ws {
         return (
             StatusCode::UPGRADE_REQUIRED,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "GET /internal/effects-ws requires WebSocket upgrade",
         )
             .into_response();
@@ -1779,6 +1874,7 @@ async fn handle_effects_ws_upgrade(
     let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
         return (
             StatusCode::UPGRADE_REQUIRED,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "HTTP connection does not support WebSocket upgrade",
         )
             .into_response();
@@ -1825,6 +1921,8 @@ pub async fn serve_http1_ws_connection(stream: TcpStream, router: Router) {
         }
     });
     if let Err(err) = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
         .serve_connection(io, service)
         .with_upgrades()
         .await
@@ -2146,5 +2244,201 @@ mod tests {
         let _ = task1.await;
         let _ = task2.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn peer_id_whitespace_and_owner_only_file_hardening_are_refused() {
+        let sk = SigningKey::from_seed([77u8; 32]);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let mut allowed = BTreeSet::new();
+        allowed.insert(pub_hex.clone());
+        let now = 1_733_700_000_000;
+
+        for bad_peer in [
+            "",
+            " ",
+            "effects peer",
+            " effects",
+            "effects\t1",
+            "effects\n1",
+        ] {
+            assert!(
+                validate_peer_id(bad_peer).is_err(),
+                "peer_id {bad_peer:?} must be refused"
+            );
+            let payload = TunnelHelloPayload {
+                gateway_id: None,
+                nonce_hex: "11".repeat(32),
+                peer_id: bad_peer.to_owned(),
+                protocol_version: 1,
+                public_key_hex: pub_hex.clone(),
+                role: "effects".to_owned(),
+                timestamp_unix_ms: now,
+            };
+            let sig = hex::encode(
+                sk.sign(&tunnel_hello_signing_bytes(&payload).unwrap())
+                    .to_bytes(),
+            );
+            let (code, _) = verify_effects_tunnel_hello(&payload, &sig, &allowed, now, 300_000)
+                .expect_err("whitespace/control peer_id must be refused");
+            assert_eq!(code, "invalid_peer_id");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+
+            // Group-readable file refused.
+            let grp = dir.path().join("group.secret");
+            std::fs::write(&grp, "secret\n").unwrap();
+            std::fs::set_permissions(&grp, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(read_owner_only_file(&grp, "test").is_err());
+
+            // Executable owner-only file refused.
+            let exe = dir.path().join("exec.secret");
+            std::fs::write(&exe, "secret\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(read_owner_only_file(&exe, "test").is_err());
+
+            // Hardlinked file (nlink > 1) refused.
+            let orig = dir.path().join("orig.secret");
+            let link = dir.path().join("hard.secret");
+            std::fs::write(&orig, "secret\n").unwrap();
+            std::fs::set_permissions(&orig, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_owner_only_file(&orig, "test").unwrap(), "secret");
+            std::fs::hard_link(&orig, &link).unwrap();
+            assert!(read_owner_only_file(&orig, "test").is_err());
+
+            // Symlink refused.
+            let sym = dir.path().join("sym.secret");
+            std::os::unix::fs::symlink(&orig, &sym).unwrap();
+            assert!(read_owner_only_file(&sym, "test").is_err());
+
+            // Oversized (> 64 KiB) refused.
+            let big = dir.path().join("big.secret");
+            std::fs::write(&big, vec![b'a'; MAX_SECRET_FILE_BYTES + 16]).unwrap();
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_owner_only_file(&big, "test").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn call_envelope_blocking_fails_closed_on_current_thread_runtime() {
+        let control_sk = SigningKey::from_seed([51u8; 32]);
+        let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
+            control_signing_key: control_sk.clone(),
+            allowed_peer_pubkeys_hex: BTreeSet::new(),
+            max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let client =
+            RemoteEffectsClient::new(EffectsEndpoint::Tunnel(acceptor.handle()), control_sk)
+                .with_io_timeout(Duration::from_secs(30));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .ping()
+            .expect_err("current_thread runtime must fail closed immediately");
+        assert!(
+            matches!(err, KataError::Internal(ref msg) if msg.contains("current_thread")),
+            "expected fail-closed Internal current_thread error, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must fail immediately without deadlocking, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_disconnect_fails_in_flight_and_racing_callers_fast() {
+        let control_sk = SigningKey::from_seed([61u8; 32]);
+        let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
+            control_signing_key: control_sk.clone(),
+            allowed_peer_pubkeys_hex: BTreeSet::new(),
+            max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let handle = acceptor.handle();
+
+        // Install a live session whose receiver never replies, then disconnect concurrently.
+        let (out_tx, _out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAP);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let session = Arc::new(ActiveEffectsSession {
+            session_id: 1,
+            peer_id: "race-peer".to_owned(),
+            peer_pubkey_hex: "aa".repeat(32),
+            state: Mutex::new(ActiveEffectsSessionState {
+                closed: false,
+                close_reason: "disconnected".to_owned(),
+                out_tx: Some(out_tx),
+                pending: HashMap::new(),
+            }),
+            inflight: Arc::new(Semaphore::new(64)),
+            shutdown_tx,
+            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+        });
+        handle.install_session(Arc::clone(&session));
+
+        let client =
+            RemoteEffectsClient::new(EffectsEndpoint::Tunnel(Arc::clone(&handle)), control_sk)
+                .with_io_timeout(Duration::from_secs(30));
+
+        let started = std::time::Instant::now();
+        let rpc_task = tokio::task::spawn_blocking(move || client.ping());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        handle.disconnect_active();
+        assert!(
+            *shutdown_rx.borrow(),
+            "disconnect_active must signal shutdown_tx"
+        );
+
+        let err = rpc_task
+            .await
+            .unwrap()
+            .expect_err("in-flight RPC must fail fast on disconnect");
+        assert!(
+            matches!(err, KataError::Network(_)),
+            "must return Network (not ambiguous Timeout), got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must fail fast without waiting for 30s io_timeout, took {:?}",
+            started.elapsed()
+        );
+        // Any subsequent call against the closed session object also fails immediately.
+        assert!(session.state.lock().closed);
+        assert!(session.state.lock().out_tx.is_none());
+        assert!(session.state.lock().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_upgrade_responses_include_connection_close() {
+        let acceptor = EffectsTunnelAcceptor::new(EffectsTunnelAcceptorConfig {
+            control_signing_key: SigningKey::from_seed([62u8; 32]),
+            allowed_peer_pubkeys_hex: BTreeSet::new(),
+            max_auth_skew_ms: EFFECTS_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: EFFECTS_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: EFFECTS_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let router = acceptor.router();
+        let req = Request::builder()
+            .uri(EFFECTS_TUNNEL_PATH)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
     }
 }

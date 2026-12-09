@@ -81,7 +81,13 @@ in
     gatewayTunnelPublicKeys = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Authorized 64-hex Ed25519 public keys of outbound-dialing `kata-gateway` peers connecting to `/internal/gateway-ws` (ADR 0009; required for `tunnel://<gatewayId>` routes).";
+      description = "Per-gateway authorized Ed25519 public key bindings (`<gatewayId>=<64-hex-pubkey>`) of outbound-dialing `kata-gateway` peers connecting to `/internal/gateway-ws` (ADR 0009; required for `tunnel://<gatewayId>` routes).";
+    };
+
+    gatewayTunnelDataUrls = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Worker-facing HTTP(S) data-plane URL bindings (`<gatewayId>=<http(s)://...>`) for tunneled `kata-gateway` routes (`tunnel://<gatewayId>`), emitted as `GatewaySliceGrant.gateway_url` (ADR 0009).";
     };
 
     effectsRepoName = lib.mkOption {
@@ -332,6 +338,9 @@ in
         ++ lib.optional (
           cfg.gatewayTunnelPublicKeys != [ ]
         ) "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS=${lib.concatStringsSep "," cfg.gatewayTunnelPublicKeys}"
+        ++ lib.optional (
+          cfg.gatewayTunnelDataUrls != [ ]
+        ) "KATA_GATEWAY_TUNNEL_DATA_URLS=${lib.concatStringsSep "," cfg.gatewayTunnelDataUrls}"
         ++ lib.optional (cfg.effectsRepoName != null) "KATA_EFFECTS_REPO_NAME=${cfg.effectsRepoName}"
         ++ lib.optional (cfg.gatewayUrl != null) "KATA_GATEWAY_URL=${cfg.gatewayUrl}"
         ++ lib.optional (

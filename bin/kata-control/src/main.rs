@@ -170,6 +170,18 @@ struct GatewayRouteArgs {
         action = clap::ArgAction::SetTrue
     )]
     gateway_cf_access_only_default: bool,
+
+    /// Worker data-plane `http(s)://...` URL for each tunneled Model Gateway
+    /// (`<gateway_id>=<http(s)://...>`, comma-separated or repeated; ADR 0009).
+    /// Required whenever any gateway route uses `tunnel://<gateway_id>` so
+    /// `GatewaySliceGrant.gateway_url` handed to `kata-worker` is always a valid
+    /// HTTP(S) data-plane URL rather than `tunnel://...`.
+    #[arg(
+        long = "gateway-tunnel-data-url",
+        env = "KATA_GATEWAY_TUNNEL_DATA_URLS",
+        value_delimiter = ','
+    )]
+    gateway_tunnel_data_urls: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -207,9 +219,10 @@ struct ServeArgs {
     )]
     effects_tunnel_public_keys: Vec<String>,
 
-    /// Authorized Ed25519 verifying key(s) (64 hex chars, comma-separated or repeated)
-    /// of outbound-dialing `kata-gateway` peer(s) on `/internal/gateway-ws` (ADR 0009;
-    /// required for `tunnel://<gateway_id>` gateway routes).
+    /// Per-gateway authorized Ed25519 verifying key bindings
+    /// (`<gateway_id>=<64-hex-pubkey>`, comma-separated or repeated) of
+    /// outbound-dialing `kata-gateway` peer(s) on `/internal/gateway-ws`
+    /// (ADR 0009; required for `tunnel://<gateway_id>` gateway routes).
     #[arg(
         long = "gateway-tunnel-public-key",
         env = "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS",
@@ -1535,8 +1548,15 @@ fn compute_escrow_chunk(min_scope_limit: Option<u64>, configured_chunk: u64) -> 
 /// scoping its generation counter and adopted marks in `operational.db`.
 #[derive(Clone)]
 struct GatewayEndpoint {
+    /// Control-plane identity (`https://...` or `tunnel://<gateway_id>`) scoping
+    /// `operational.db` `gateway_slices`, `adopted_gateway_marks`, and generations.
     gateway_id: String,
+    /// Canonical control endpoint URL (`http(s)://...` or `tunnel://<gateway_id>`).
     url: String,
+    /// Canonical worker-facing HTTP(S) data-plane URL emitted on `GatewaySliceGrant.gateway_url`.
+    /// For direct gateways this equals `url`; for `tunnel://<gateway_id>` routes this
+    /// comes strictly from `--gateway-tunnel-data-url <gateway_id>=<http(s)://...>`.
+    data_plane_url: String,
     client: Arc<GatewayControlClient>,
     is_tunnel: bool,
     tunnel_gateway_id: Option<String>,
@@ -1694,6 +1714,8 @@ impl GatewayRouteTable {
             (None, None) => args.gateway_control_token.clone(),
         };
 
+        let tunnel_data_urls = parse_gateway_tunnel_data_urls(&args.gateway_tunnel_data_urls)?;
+
         let mut endpoints_by_key: std::collections::BTreeMap<String, RegisteredGatewayEndpoint> =
             std::collections::BTreeMap::new();
 
@@ -1715,13 +1737,20 @@ impl GatewayRouteTable {
                 }
                 return Ok(existing.endpoint.clone());
             }
-            let (client, is_tunnel, tunnel_gateway_id) = if let Some(gw_id) =
+            let (client, is_tunnel, tunnel_gateway_id, data_plane_url) = if let Some(gw_id) =
                 canonical.strip_prefix("tunnel://")
             {
                 let registry = tunnel_registry.ok_or_else(|| {
                     anyhow::anyhow!(
                         "gateway route {route_label} uses {canonical}, which requires \
-                             --gateway-tunnel-public-key and --node-session-listen"
+                         --gateway-tunnel-public-key and --node-session-listen"
+                    )
+                })?;
+                let data_url = tunnel_data_urls.get(gw_id).cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "gateway route {route_label} uses {canonical}, which requires a \
+                         worker data-plane HTTP(S) URL via \
+                         --gateway-tunnel-data-url {gw_id}=<http(s)://...>"
                     )
                 })?;
                 let client = Arc::new(
@@ -1730,7 +1759,7 @@ impl GatewayRouteTable {
                             anyhow::anyhow!("init tunneled gateway client for {canonical}: {err}")
                         })?,
                 );
-                (client, true, Some(gw_id.to_owned()))
+                (client, true, Some(gw_id.to_owned()), data_url)
             } else {
                 let client = Arc::new(
                     GatewayControlClient::new(&canonical, token.to_owned())
@@ -1739,11 +1768,12 @@ impl GatewayRouteTable {
                         })?
                         .with_optional_cf_access(cf_access.clone()),
                 );
-                (client, false, None)
+                (client, false, None, canonical.clone())
             };
             let ep = GatewayEndpoint {
                 gateway_id: canonical.clone(),
                 url: canonical.clone(),
+                data_plane_url,
                 client,
                 is_tunnel,
                 tunnel_gateway_id,
@@ -2149,7 +2179,7 @@ impl GatewaySliceMinter for ControlGatewaySliceMinter {
         }
         Ok(Some(GatewaySliceGrant {
             attempt_id,
-            gateway_url: endpoint.url.clone(),
+            gateway_url: endpoint.data_plane_url.clone(),
             slice_id,
             login_mode: login_mode.as_str().to_owned(),
         }))
@@ -3783,7 +3813,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
         &opts.effects_tunnel_public_keys,
         "--effects-tunnel-public-key",
     )?;
-    let gateway_tunnel_pubkeys = parse_tunnel_pubkeys(
+    let gateway_tunnel_pubkeys = parse_gateway_tunnel_pubkeys(
         &opts.gateway_tunnel_public_keys,
         "--gateway-tunnel-public-key",
     )?;
@@ -3900,7 +3930,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
                 control_signing_key: control_signing_key.clone(),
-                allowed_gateway_pubkeys_hex: gateway_tunnel_pubkeys,
+                allowed_gateways: gateway_tunnel_pubkeys,
                 max_auth_skew_ms: kata_gateway::GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
                 max_frame_bytes: kata_gateway::GATEWAY_TUNNEL_MAX_FRAME_BYTES,
                 max_inflight: kata_gateway::GATEWAY_TUNNEL_MAX_INFLIGHT,
@@ -4298,11 +4328,8 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                 // Spawn per-connection handshake & reconciliation so one slow
                 // node handshake never stalls cluster-wide accepts or renewals.
                 tokio::spawn(async move {
-                    match peek_http_request_path(&stream, Duration::from_secs(5))
-                        .await
-                        .as_deref()
-                    {
-                        Some(kata_effects_rpc::EFFECTS_TUNNEL_PATH) => {
+                    match peek_http_request_path(&stream, Duration::from_secs(5)).await {
+                        PeekRoute::EffectsWs => {
                             if let Some(router) = conn_effects_router {
                                 kata_effects_rpc::ws_tunnel::serve_http1_ws_connection(
                                     stream, router,
@@ -4313,7 +4340,7 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             }
                             return;
                         }
-                        Some(kata_gateway::GATEWAY_TUNNEL_PATH) => {
+                        PeekRoute::GatewayWs => {
                             if let Some(router) = conn_gateway_router {
                                 kata_gateway::control_tunnel::serve_http1_ws_connection(
                                     stream, router,
@@ -4324,7 +4351,10 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                             }
                             return;
                         }
-                        _ => {}
+                        PeekRoute::Close => {
+                            return;
+                        }
+                        PeekRoute::NodeSession => {}
                     }
                     conn_dispatcher.wait_for_startup_recovery_dispatch().await;
                     if conn_admission_registry
@@ -5008,38 +5038,123 @@ fn parse_tunnel_pubkeys(
     Ok(keys)
 }
 
-async fn peek_http_request_path(
-    stream: &tokio::net::TcpStream,
-    timeout: Duration,
-) -> Option<String> {
-    let mut buf = [0u8; 512];
+fn parse_gateway_tunnel_pubkeys(
+    raw: &[String],
+    flag_name: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut bindings = std::collections::BTreeMap::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (gateway_id, pubkey_hex) = kata_gateway::parse_gateway_tunnel_key_binding(trimmed)
+            .map_err(|msg| anyhow::anyhow!("{flag_name}: {msg}"))?;
+        if let Some(existing) = bindings.insert(gateway_id.clone(), pubkey_hex.clone())
+            && existing != pubkey_hex
+        {
+            bail!("{flag_name}: conflicting public keys configured for gateway_id {gateway_id:?}");
+        }
+    }
+    Ok(bindings)
+}
+
+fn parse_gateway_tunnel_data_urls(
+    raw: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut urls = std::collections::BTreeMap::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_id, raw_url)) = trimmed.split_once('=') else {
+            bail!(
+                "--gateway-tunnel-data-url {trimmed:?} must be formatted as \
+                 `<gateway_id>=<http(s)://...>`"
+            );
+        };
+        let gateway_id = kata_gateway::validate_canonical_gateway_id(raw_id)
+            .map_err(|msg| anyhow::anyhow!("--gateway-tunnel-data-url: {msg}"))?;
+        let canonical = canonicalize_gateway_url(raw_url).with_context(|| {
+            format!("--gateway-tunnel-data-url for gateway {gateway_id:?} has invalid URL")
+        })?;
+        if canonical.starts_with("tunnel://") {
+            bail!(
+                "--gateway-tunnel-data-url for gateway {gateway_id:?} must be a worker-reachable \
+                 http:// or https:// URL, got {canonical:?}"
+            );
+        }
+        if let Some(existing) = urls.insert(gateway_id.clone(), canonical.clone())
+            && existing != canonical
+        {
+            bail!(
+                "--gateway-tunnel-data-url: conflicting data-plane URLs for gateway_id \
+                 {gateway_id:?}: {existing:?} vs {canonical:?}"
+            );
+        }
+    }
+    Ok(urls)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeekRoute {
+    EffectsWs,
+    GatewayWs,
+    NodeSession,
+    Close,
+}
+
+const PEEK_REQUEST_LINE_MAX_BYTES: usize = 4096;
+
+async fn peek_http_request_path(stream: &tokio::net::TcpStream, timeout: Duration) -> PeekRoute {
+    let mut buf = [0u8; PEEK_REQUEST_LINE_MAX_BYTES];
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_len = 0usize;
+    let mut backoff = Duration::from_millis(5);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return None;
+            return PeekRoute::Close;
         }
-        let n = tokio::time::timeout(remaining, stream.peek(&mut buf))
-            .await
-            .ok()?
-            .ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = match tokio::time::timeout(remaining, stream.peek(&mut buf)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => return PeekRoute::Close,
+            Ok(Ok(n)) => n,
+        };
         if let Some(line_end) = buf[..n].iter().position(|&b| b == b'\n') {
-            let line = std::str::from_utf8(&buf[..line_end])
-                .ok()?
-                .trim_end_matches('\r');
+            let Ok(line) = std::str::from_utf8(&buf[..line_end]) else {
+                return PeekRoute::Close;
+            };
+            let line = line.trim_end_matches('\r');
             let mut parts = line.split_whitespace();
-            let _method = parts.next()?;
-            let target = parts.next()?;
+            let Some(_method) = parts.next() else {
+                return PeekRoute::Close;
+            };
+            let Some(target) = parts.next() else {
+                return PeekRoute::Close;
+            };
             let path = target.split('?').next().unwrap_or(target);
-            return Some(path.to_owned());
+            return match path {
+                kata_effects_rpc::EFFECTS_TUNNEL_PATH => PeekRoute::EffectsWs,
+                kata_gateway::GATEWAY_TUNNEL_PATH => PeekRoute::GatewayWs,
+                _ => PeekRoute::NodeSession,
+            };
         }
         if n == buf.len() {
-            return None;
+            // Request line exceeds 4 KiB without `\n`: refuse fail-closed.
+            return PeekRoute::Close;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        if n > last_len {
+            last_len = n;
+            backoff = Duration::from_millis(5);
+        } else {
+            // Partial TCP bytes already sit in the kernel receive buffer (so
+            // `readable()` would return immediately); wait with bounded
+            // exponential backoff up to `remaining` before re-peeking.
+            let wait = backoff.min(remaining);
+            tokio::time::sleep(wait).await;
+            backoff = (backoff * 2).min(Duration::from_millis(250));
+        }
     }
 }
 
@@ -5606,8 +5721,9 @@ mod tests {
             );
         }
 
-        // 2b. `tunnel://` route without a tunnel registry refuses fail-closed;
-        //     with a registry it builds a tunnel-backed GatewayControlClient.
+        // 2b. `tunnel://` route refuses without a tunnel registry OR without a
+        //     `--gateway-tunnel-data-url <id>=<http(s)://...>` worker data-plane URL;
+        //     with both it separates `gateway_id` (`tunnel://home-gw`) from `data_plane_url` (`http(s)://...`).
         let tunnel_only = serve_args(&[
             "--gateway-url",
             "tunnel://Home-GW",
@@ -5622,18 +5738,49 @@ mod tests {
         let dummy_registry =
             GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
                 control_signing_key: SigningKey::from_seed([77u8; 32]),
-                allowed_gateway_pubkeys_hex: std::collections::BTreeSet::new(),
+                allowed_gateways: std::collections::BTreeMap::new(),
                 max_auth_skew_ms: kata_gateway::GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
                 max_frame_bytes: kata_gateway::GATEWAY_TUNNEL_MAX_FRAME_BYTES,
                 max_inflight: kata_gateway::GATEWAY_TUNNEL_MAX_INFLIGHT,
                 on_connected: None,
             });
-        let tunnel_table =
+        assert!(
             GatewayRouteTable::from_args_with_tunnels(&tunnel_only.gateway, Some(&dummy_registry))
-                .expect("tunnel:// route builds with registry");
+                .is_err(),
+            "tunnel:// without --gateway-tunnel-data-url must refuse fail-closed"
+        );
+        let bad_data_url = serve_args(&[
+            "--gateway-url",
+            "tunnel://Home-GW",
+            "--gateway-tunnel-data-url",
+            "home-gw=tunnel://other",
+            "--gateway-control-token",
+            "tok-tun",
+        ])
+        .unwrap();
+        assert!(
+            GatewayRouteTable::from_args_with_tunnels(&bad_data_url.gateway, Some(&dummy_registry))
+                .is_err(),
+            "--gateway-tunnel-data-url with tunnel:// scheme must refuse fail-closed"
+        );
+        let tunnel_with_data = serve_args(&[
+            "--gateway-url",
+            "tunnel://Home-GW",
+            "--gateway-tunnel-data-url",
+            "Home-GW=HTTP://100.95.154.4:18281/",
+            "--gateway-control-token",
+            "tok-tun",
+        ])
+        .unwrap();
+        let tunnel_table = GatewayRouteTable::from_args_with_tunnels(
+            &tunnel_with_data.gateway,
+            Some(&dummy_registry),
+        )
+        .expect("tunnel:// route builds with registry and data-plane URL");
         let ep = tunnel_table.resolve(LoginMode::ApiKey).unwrap();
         assert!(ep.is_tunnel);
         assert_eq!(ep.gateway_id, "tunnel://home-gw");
+        assert_eq!(ep.data_plane_url, "http://100.95.154.4:18281");
         assert_eq!(ep.tunnel_gateway_id.as_deref(), Some("home-gw"));
         assert!(tunnel_table.direct_unique_endpoints().is_empty());
         assert!(tunnel_table.by_tunnel_gateway_id("home-gw").is_some());
@@ -6304,8 +6451,10 @@ mod tests {
             GatewayControlTunnelClientConfig, GatewayControlTunnelRegistry,
             GatewayControlTunnelRegistryConfig,
         };
+        use kata_gateway::server::UpstreamProvider;
         use kata_gateway::{
-            GatewayJournal, GatewayServerConfig, GatewayServerState, gateway_control_router,
+            GatewayJournal, GatewayNodeClient, GatewayServerConfig, GatewayServerState,
+            gateway_control_router, gateway_data_router,
         };
         use kata_types::execution_contract::{
             AgentTurnSpec, ArtifactId, Capsule, CapsuleBudgets, CapsuleNetwork, CapsuleProcess,
@@ -6323,6 +6472,38 @@ mod tests {
                 .unwrap(),
         );
 
+        // 1. Mock Anthropic upstream for proving the minted `GatewaySliceGrant.gateway_url`
+        //    actually routes a real worker `GatewayNodeClient` model call through the
+        //    tunneled gateway's TCP data plane!
+        let mock_upstream = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "id": "msg_tunnel_e2e",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 12, "output_tokens": 8}
+                }))
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_upstream).await;
+        });
+
+        let mut upstreams = std::collections::HashMap::new();
+        upstreams.insert(
+            ModelProtocol::AnthropicMessages,
+            UpstreamProvider {
+                base_url: format!("http://{upstream_addr}"),
+                credential: "sk-ant-test-injected-on-gateway".to_owned(),
+                auth_header_name: "x-api-key".to_owned(),
+                auth_header_prefix: String::new(),
+            },
+        );
+
         let gw_db = dir.path().join("gw/data/gateway.db");
         let journal =
             Arc::new(GatewayJournal::open(&gw_db, 1_700_000_000_000).expect("open GatewayJournal"));
@@ -6331,24 +6512,32 @@ mod tests {
                 journal,
                 GatewayServerConfig {
                     control_bearer_token: "tunnel-ctrl-secret".to_owned(),
-                    upstreams: std::collections::HashMap::new(),
+                    upstreams,
                     max_auth_skew_ms: 300_000,
                 },
             )
             .expect("GatewayServerState"),
         );
-        let control_router = gateway_control_router(gw_state);
+        // Split control vs data plane exactly like `--no-control-listen --control-url`:
+        let control_router = gateway_control_router(Arc::clone(&gw_state));
+        let data_router = gateway_data_router(gw_state);
+        let data_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_addr = data_listener.local_addr().unwrap();
+        let data_plane_url = format!("http://{data_addr}");
+        let data_task = tokio::spawn(async move {
+            let _ = axum::serve(data_listener, data_router).await;
+        });
 
         let control_sk = kata_crypto::SigningKey::from_seed([0x71; 32]);
         let control_pub_hex = hex::encode(control_sk.verifying_key().to_bytes());
         let gw_sk = kata_crypto::SigningKey::from_seed([0x72; 32]);
         let gw_pub_hex = hex::encode(gw_sk.verifying_key().to_bytes());
 
-        let mut allowed_gw = std::collections::BTreeSet::new();
-        allowed_gw.insert(gw_pub_hex);
+        let mut allowed_gw = std::collections::BTreeMap::new();
+        allowed_gw.insert("home-gw".to_owned(), gw_pub_hex);
         let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
             control_signing_key: control_sk,
-            allowed_gateway_pubkeys_hex: allowed_gw,
+            allowed_gateways: allowed_gw,
             max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
             max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
             max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
@@ -6399,6 +6588,7 @@ mod tests {
             gateway_cf_access_client_secret_file: None,
             gateway_oauth_no_cf_access: false,
             gateway_cf_access_only_default: false,
+            gateway_tunnel_data_urls: vec![format!("home-gw={data_plane_url}")],
         };
         let routes = Arc::new(
             GatewayRouteTable::from_args_with_tunnels(&route_args, Some(&registry)).unwrap(),
@@ -6419,10 +6609,12 @@ mod tests {
             chunk_cost_micros: 10_000,
         };
 
+        let node_sk = kata_crypto::SigningKey::from_seed([0x73; 32]);
+        let node_pub_hex = hex::encode(node_sk.verifying_key().to_bytes());
         let node = AdmittedNode {
             node_id: "node-tun-1".to_owned(),
             node_name: "tun-1".to_owned(),
-            public_key_hex: "aa".repeat(32),
+            public_key_hex: node_pub_hex.clone(),
             slots: 2,
             state: kata_node_session::NodeState::Admitted,
             generation: 1,
@@ -6431,6 +6623,26 @@ mod tests {
             revoked_at_unix: None,
             gateway_mirrored_at_unix: None,
         };
+
+        // Sync the admitted node into the gateway's mirror over `/internal/gateway-ws`
+        // so the worker's Ed25519 data-plane request is admitted by `kata-gateway`!
+        routes
+            .resolve(LoginMode::ApiKey)
+            .unwrap()
+            .client
+            .sync_admission_mirror(&kata_gateway_contract::AdmissionMirrorSyncRequest {
+                admission_seq: 1,
+                admitted_nodes: vec![kata_gateway_contract::MirroredAdmittedNode {
+                    node_id: node.node_id.clone(),
+                    node_name: node.node_name.clone(),
+                    public_key_hex: node_pub_hex,
+                    slots: node.slots,
+                    admitted_at_unix_ms: node.admitted_at_unix * 1000,
+                }],
+                revoked_nodes: Vec::new(),
+            })
+            .await
+            .expect("sync admission mirror over tunnel");
 
         let exec_id = Ulid::new();
         let prog = kata_program::execution_program::compile_starlark_execution_program(
@@ -6551,14 +6763,43 @@ mod tests {
             control_incarnation: 1,
         }));
 
-        // Mint over `/internal/gateway-ws` and verify via independent read-only `gateway.db` handle!
+        // Mint over `/internal/gateway-ws` — `grant.gateway_url` MUST be the worker
+        // HTTP(S) data-plane URL (NOT `tunnel://home-gw`)!
         let grant = minter
             .mint_for_dispatch(&node, &frame)
             .await
             .expect("mint via tunnel://home-gw")
             .expect("agent capsule gets slice");
-        assert_eq!(grant.gateway_url, "tunnel://home-gw");
+        assert_eq!(grant.gateway_url, data_plane_url);
+        assert!(
+            grant.gateway_url.starts_with("http://") || grant.gateway_url.starts_with("https://"),
+            "GatewaySliceGrant.gateway_url must be a valid HTTP(S) worker URL, got {}",
+            grant.gateway_url
+        );
         assert!(settler.may_have_slice(attempt_id));
+
+        // Prove a real worker `GatewayNodeClient` using the minted `GatewaySliceGrant`
+        // executes an authenticated Agent model request against the gateway TCP data plane!
+        let node_client =
+            GatewayNodeClient::new(&grant.gateway_url, node_sk).expect("GatewayNodeClient");
+        let proxy_resp = node_client
+            .post_model_request(
+                ModelProtocol::AnthropicMessages,
+                &grant.slice_id,
+                &grant.attempt_id,
+                node.current_incarnation,
+                Some(LoginMode::ApiKey),
+                &[],
+                serde_json::to_vec(&serde_json::json!({
+                    "model": "claude-sonnet-4",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("worker data-plane POST via minted GatewaySliceGrant");
+        assert_eq!(proxy_resp.status_code, 200);
 
         let gw_ro = Connection::open_with_flags(&gw_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let closed_before: i64 = gw_ro
@@ -6604,10 +6845,94 @@ mod tests {
             .unwrap();
         assert_eq!(gw_id_in_op, "tunnel://home-gw");
         assert_eq!(status_in_op, "closed");
+        let adopted_marks: i64 = op_ro
+            .query_row(
+                "SELECT COUNT(*) FROM adopted_gateway_marks WHERE gateway_id = 'tunnel://home-gw'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            adopted_marks, 1,
+            "model call mark must be adopted under control-plane gateway_id tunnel://home-gw"
+        );
 
         let _ = stop_tx.send(true);
         registry.disconnect_all();
         let _ = client_task.await;
         srv_task.abort();
+        data_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn peek_http_request_path_routes_long_lines_and_closes_stalled_or_oversized_peers() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let probe = |bytes: Vec<u8>, timeout: Duration| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let writer = tokio::spawn(async move {
+                let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                if !bytes.is_empty() {
+                    let _ = client.write_all(&bytes).await;
+                }
+                // Keep socket open longer than `timeout` to test slowloris stalls.
+                tokio::time::sleep(timeout + Duration::from_millis(200)).await;
+            });
+            let (server, _) = listener.accept().await.unwrap();
+            let route = peek_http_request_path(&server, timeout).await;
+            writer.abort();
+            route
+        };
+
+        assert_eq!(
+            probe(
+                b"GET /internal/effects-ws HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+                Duration::from_secs(2)
+            )
+            .await,
+            PeekRoute::EffectsWs
+        );
+        assert_eq!(
+            probe(
+                b"GET /internal/gateway-ws?v=1 HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+                Duration::from_secs(2)
+            )
+            .await,
+            PeekRoute::GatewayWs
+        );
+        assert_eq!(
+            probe(
+                b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+                Duration::from_secs(2)
+            )
+            .await,
+            PeekRoute::NodeSession
+        );
+        // Request line > 512 bytes (1 KiB) still routes cleanly (no silent misroute).
+        let long_query = "a".repeat(1024);
+        assert_eq!(
+            probe(
+                format!("GET /internal/effects-ws?q={long_query} HTTP/1.1\r\n\r\n").into_bytes(),
+                Duration::from_secs(2)
+            )
+            .await,
+            PeekRoute::EffectsWs
+        );
+        // Request line > 4096 bytes without `\n` closes fail-closed.
+        assert_eq!(
+            probe(
+                vec![b'A'; PEEK_REQUEST_LINE_MAX_BYTES + 64],
+                Duration::from_secs(2)
+            )
+            .await,
+            PeekRoute::Close
+        );
+        // 1-byte stalled slowloris peer closes fail-closed on timeout (never falls through to node_server).
+        assert_eq!(
+            probe(b"G".to_vec(), Duration::from_millis(120)).await,
+            PeekRoute::Close
+        );
     }
 }

@@ -324,6 +324,7 @@ async fn spawned_daemons_outbound_wss_tunnels_end_to_end_workspace_gateway_and_s
 
     // 3. Spawn REAL `kata-control serve` accepting `/internal/effects-ws`,
     //    `/internal/gateway-ws`, and remote node sessions on `--node-session-listen`.
+    let gw_key_binding = format!("home-gw={gw_pub_hex}");
     let mut control_child = Command::new(&control_bin)
         .args([
             "serve",
@@ -338,9 +339,11 @@ async fn spawned_daemons_outbound_wss_tunnels_end_to_end_workspace_gateway_and_s
             "--effects-tunnel-public-key",
             &effects_pub_hex,
             "--gateway-tunnel-public-key",
-            &gw_pub_hex,
+            &gw_key_binding,
             "--gateway-url",
             "tunnel://home-gw",
+            "--gateway-tunnel-data-url",
+            "home-gw=http://127.0.0.1:18281",
             "--gateway-control-token",
             GW_TOKEN,
         ])
@@ -513,6 +516,36 @@ async fn spawned_daemons_outbound_wss_tunnels_end_to_end_workspace_gateway_and_s
     assert!(
         matches!(resp, GatewayTunnelFrame::TunnelRefuse { ref code, .. } if code == "clock_skew"),
         "expected clock_skew refusal on gateway tunnel, got {resp:?}"
+    );
+
+    // 4c. Gateway tunnel spoofing proof: authorized `home-gw` key claiming a different
+    //     `gateway_id = "other-gw"` MUST be refused fail-closed with `unauthorized_peer`!
+    let spoof_gw_payload = GatewayTunnelHelloPayload {
+        gateway_id: Some("other-gw".to_owned()),
+        nonce_hex: "66".repeat(32),
+        peer_id: "other-gw".to_owned(),
+        protocol_version: GATEWAY_TUNNEL_PROTOCOL_VERSION,
+        public_key_hex: gw_pub_hex.clone(),
+        role: GATEWAY_TUNNEL_ROLE.to_owned(),
+        timestamp_unix_ms: now_ms,
+    };
+    let spoof_gw_sig = hex::encode(
+        gw_sk
+            .sign(&gateway_hello_signing_bytes(&spoof_gw_payload).unwrap())
+            .to_bytes(),
+    );
+    let resp = probe_gateway_tunnel_handshake(
+        &gateway_ws_url,
+        &GatewayTunnelFrame::TunnelHello {
+            payload: spoof_gw_payload,
+            signature_hex: spoof_gw_sig,
+        },
+    )
+    .await
+    .expect("probe spoofed gateway_id hello");
+    assert!(
+        matches!(resp, GatewayTunnelFrame::TunnelRefuse { ref code, .. } if code == "unauthorized_peer"),
+        "expected unauthorized_peer refusal when home-gw key claims other-gw, got {resp:?}"
     );
 
     // 5. Spawn REAL `kata-effects --control-url` (ZERO inbound sockets!).
@@ -867,11 +900,11 @@ async fn spawned_gateway_and_effects_refuse_traversal_403_and_recover_after_tran
             on_connected: None,
         });
 
-        let mut gw_allowed = BTreeSet::new();
-        gw_allowed.insert(gw_pub_hex.clone());
+        let mut gw_allowed = BTreeMap::new();
+        gw_allowed.insert("res-gw".to_owned(), gw_pub_hex.clone());
         let gw_registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
             control_signing_key: control_sk.clone(),
-            allowed_gateway_pubkeys_hex: gw_allowed,
+            allowed_gateways: gw_allowed,
             max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
             max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
             max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,

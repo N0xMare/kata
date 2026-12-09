@@ -543,8 +543,10 @@ fn nixos_modules_wire_adr_0009_outbound_wss_tunnels_without_inlining_secrets() {
     for required in [
         "effectsTunnelPublicKeys =",
         "gatewayTunnelPublicKeys =",
+        "gatewayTunnelDataUrls =",
         "KATA_EFFECTS_TUNNEL_PUBLIC_KEYS=",
         "KATA_GATEWAY_TUNNEL_PUBLIC_KEYS=",
+        "KATA_GATEWAY_TUNNEL_DATA_URLS=",
     ] {
         assert!(
             control_nix.contains(required),

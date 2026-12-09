@@ -30,8 +30,8 @@ pub use control_tunnel::{
     GatewayControlTunnelClient, GatewayControlTunnelClientConfig, GatewayControlTunnelRegistry,
     GatewayControlTunnelRegistryConfig, GatewayTunnelFrame, GatewayTunnelHelloPayload,
     GatewayTunnelWelcomePayload, TunneledHttpResponse, VerifiedGatewayTunnelHello,
-    load_or_create_gateway_key, resolve_tunnel_cf_access, validate_canonical_gateway_id,
-    validate_control_method, validate_control_path_and_query,
+    load_or_create_gateway_key, parse_gateway_tunnel_key_binding, resolve_tunnel_cf_access,
+    validate_canonical_gateway_id, validate_control_method, validate_control_path_and_query,
 };
 pub use journal::{
     AdmittedMark, GATEWAY_JOURNAL_SCHEMA_VERSION, GatewayJournal, OpenMarkRequest,

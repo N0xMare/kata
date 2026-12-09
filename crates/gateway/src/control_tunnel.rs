@@ -18,7 +18,7 @@
 //!   and response body sizes (`<= 4 MiB`), bounded concurrency (`<= 64`), and stripped
 //!   hop-by-hop + edge auth headers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -140,6 +140,33 @@ pub fn validate_canonical_gateway_id(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(lower)
+}
+
+/// Parse a `<gateway_id>=<64-hex-ed25519-pubkey>` authorization binding used by
+/// `kata-control --gateway-tunnel-public-key` to pin each gateway's Ed25519 key
+/// strictly to its own canonical `gateway_id`.
+pub fn parse_gateway_tunnel_key_binding(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    let Some((raw_id, raw_key)) = trimmed.split_once('=') else {
+        return Err(format!(
+            "gateway tunnel public key {trimmed:?} must be formatted as \
+             `<gateway_id>=<64-hex-ed25519-pubkey>` to bind each key to a specific gateway_id"
+        ));
+    };
+    let gateway_id = validate_canonical_gateway_id(raw_id)?;
+    let key_lower = raw_key.trim().to_ascii_lowercase();
+    let key_bytes = decode_hex_32(&key_lower, "public_key").map_err(|(_, msg)| msg)?;
+    VerifyingKey::from_bytes(key_bytes)
+        .map_err(|err| format!("invalid Ed25519 public key for gateway {gateway_id:?}: {err}"))?;
+    Ok((gateway_id, key_lower))
+}
+
+fn validate_peer_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("peer_id must be 1..=128 non-whitespace printable characters".to_owned());
+    }
+    Ok(())
 }
 
 /// Validate a tunneled HTTP method strictly against `{GET, POST, DELETE}`.
@@ -429,12 +456,13 @@ pub struct VerifiedGatewayTunnelHello {
     pub nonce_hex: String,
 }
 
-/// Validate a `TunnelHello` frame on `kata-control`, returning
-/// [`VerifiedGatewayTunnelHello`] or a `(code, reason)` refusal pair.
+/// Validate a `TunnelHello` frame on `kata-control`, enforcing that the peer's
+/// public key is explicitly bound to its claimed canonical `gateway_id` inside
+/// `allowed_gateways` (`gateway_id -> lowercase 64-hex pubkey`).
 pub fn verify_gateway_tunnel_hello(
     payload: &GatewayTunnelHelloPayload,
     signature_hex: &str,
-    allowed_gateway_pubkeys_hex: &BTreeSet<String>,
+    allowed_gateways: &BTreeMap<String, String>,
     now_ms: u64,
     max_auth_skew_ms: u64,
 ) -> Result<VerifiedGatewayTunnelHello, (String, String)> {
@@ -464,24 +492,22 @@ pub fn verify_gateway_tunnel_hello(
     };
     let gateway_id = validate_canonical_gateway_id(raw_gw_id)
         .map_err(|reason| ("invalid_gateway_id".to_owned(), reason))?;
-    let peer_id = payload.peer_id.trim();
-    if peer_id.is_empty()
-        || peer_id.len() > 128
-        || peer_id != payload.peer_id
-        || peer_id.chars().any(char::is_control)
-    {
-        return Err((
-            "invalid_peer_id".to_owned(),
-            "peer_id must be 1..=128 printable non-padded characters".to_owned(),
-        ));
-    }
+    validate_peer_id(&payload.peer_id).map_err(|reason| ("invalid_peer_id".to_owned(), reason))?;
     let _ = decode_hex_32(&payload.nonce_hex, "nonce")?;
     let pub_bytes = decode_hex_32(&payload.public_key_hex, "public_key")?;
     let pubkey_lower = payload.public_key_hex.to_ascii_lowercase();
-    if !allowed_gateway_pubkeys_hex.contains(&pubkey_lower) {
+    let expected_pubkey = allowed_gateways.get(&gateway_id).ok_or_else(|| {
+        (
+            "unauthorized_peer".to_owned(),
+            format!("gateway tunnel gateway_id {gateway_id:?} is not authorized"),
+        )
+    })?;
+    if expected_pubkey != &pubkey_lower {
         return Err((
             "unauthorized_peer".to_owned(),
-            format!("gateway tunnel peer pubkey {pubkey_lower} is not authorized"),
+            format!(
+                "gateway tunnel peer pubkey {pubkey_lower} is not authorized for gateway_id {gateway_id:?}"
+            ),
         ));
     }
     let skew = now_ms.abs_diff(payload.timestamp_unix_ms);
@@ -641,7 +667,11 @@ pub fn resolve_tunnel_cf_access(
     }
 }
 
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+
 fn read_owner_only_file(path: &Path, label: &str) -> Result<String, GatewayContractError> {
+    use std::io::Read as _;
+
     let invalid = |msg: String| GatewayContractError::Refused {
         code: GatewayRefusalCode::InvalidRequest,
         message: msg,
@@ -656,18 +686,59 @@ fn read_owner_only_file(path: &Path, label: &str) -> Result<String, GatewayContr
         )));
     }
     #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| invalid(format!("open {label} file {}: {err}", path.display())))?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)
+        .map_err(|err| invalid(format!("open {label} file {}: {err}", path.display())))?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| invalid(format!("fstat {label} file {}: {err}", path.display())))?;
+    if !fd_meta.is_file() {
+        return Err(invalid(format!(
+            "{label} file {} must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = nix::unistd::geteuid().as_raw();
+        let mode = fd_meta.mode() & 0o7777;
+        if fd_meta.uid() != euid || mode & 0o7177 != 0 {
             return Err(invalid(format!(
-                "{label} file {} has mode {mode:04o}; must be owner-only (0600)",
-                path.display()
+                "{label} file {} must be owned by uid {euid} with mode 0600 (or 0400, no \
+                 group/other/execute access); got uid {} mode {mode:04o}",
+                path.display(),
+                fd_meta.uid(),
+            )));
+        }
+        if fd_meta.nlink() != 1 {
+            return Err(invalid(format!(
+                "{label} file {} must not have multiple hard links (nlink={})",
+                path.display(),
+                fd_meta.nlink()
             )));
         }
     }
-    let raw = std::fs::read_to_string(path)
+    let mut raw = String::new();
+    file.take((MAX_SECRET_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
         .map_err(|err| invalid(format!("read {label} file {}: {err}", path.display())))?;
+    if raw.len() > MAX_SECRET_FILE_BYTES {
+        return Err(invalid(format!(
+            "{label} file {} exceeds {} byte secret limit",
+            path.display(),
+            MAX_SECRET_FILE_BYTES
+        )));
+    }
     let trimmed = raw.trim().to_owned();
     if trimmed.is_empty() {
         return Err(invalid(format!("{label} file {} is empty", path.display())));
@@ -1197,14 +1268,10 @@ impl GatewayControlTunnelClient {
             should_retry: false,
         };
         config.gateway_id = validate_canonical_gateway_id(&config.gateway_id).map_err(invalid)?;
-        if config.peer_id.trim().is_empty() {
+        if config.peer_id.is_empty() {
             config.peer_id.clone_from(&config.gateway_id);
         }
-        if config.peer_id.len() > 128 || config.peer_id.chars().any(char::is_control) {
-            return Err(invalid(
-                "gateway tunnel peer_id must be 1..=128 printable characters".to_owned(),
-            ));
-        }
+        validate_peer_id(&config.peer_id).map_err(invalid)?;
         let pub_bytes = decode_hex_32(&config.control_public_key_hex, "control_public_key")
             .map_err(|(_, msg)| invalid(msg))?;
         VerifyingKey::from_bytes(pub_bytes)
@@ -1517,9 +1584,10 @@ enum ClientSessionEnd {
 pub struct GatewayControlTunnelRegistryConfig {
     /// Control plane's Ed25519 signing key used to sign `TunnelWelcome`.
     pub control_signing_key: SigningKey,
-    /// Hex-encoded Ed25519 public keys of authorized `kata-gateway` peers.
-    /// Empty refuses every peer (fail closed).
-    pub allowed_gateway_pubkeys_hex: BTreeSet<String>,
+    /// Per-`gateway_id` authorized Ed25519 public key map (`canonical gateway_id -> 64-hex pubkey`).
+    /// Each gateway key is pinned strictly to its own `gateway_id` so one gateway cannot
+    /// spoof or supersede another. Empty refuses every peer (fail closed).
+    pub allowed_gateways: BTreeMap<String, String>,
     /// Maximum allowed clock skew in milliseconds (default 300_000).
     pub max_auth_skew_ms: u64,
     /// Maximum encoded WS frame bytes (default 8 MiB).
@@ -1538,7 +1606,7 @@ impl std::fmt::Debug for GatewayControlTunnelRegistryConfig {
                 "control_pubkey_hex",
                 &hex::encode(self.control_signing_key.verifying_key().to_bytes()),
             )
-            .field("allowed_gateways", &self.allowed_gateway_pubkeys_hex.len())
+            .field("allowed_gateways", &self.allowed_gateways.len())
             .field("max_auth_skew_ms", &self.max_auth_skew_ms)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("max_inflight", &self.max_inflight)
@@ -1556,13 +1624,51 @@ pub struct TunneledHttpResponse {
 
 type PendingGatewayResponseTx = oneshot::Sender<Result<TunneledHttpResponse, GatewayContractError>>;
 
+struct ActiveGatewaySessionState {
+    closed: bool,
+    close_reason: String,
+    out_tx: Option<mpsc::Sender<String>>,
+    pending: HashMap<String, PendingGatewayResponseTx>,
+}
+
 struct ActiveGatewaySession {
     session_id: u64,
-    out_tx: mpsc::Sender<String>,
-    pending: Arc<Mutex<HashMap<String, PendingGatewayResponseTx>>>,
+    state: Mutex<ActiveGatewaySessionState>,
     inflight: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     max_frame_bytes: usize,
+}
+
+impl ActiveGatewaySession {
+    /// Atomically mark the session closed, drop the outbound sender, signal the
+    /// writer/reader loop to exit, and fail every pending request with `reason`.
+    fn close(&self, reason: &str) {
+        let drained: Vec<PendingGatewayResponseTx> = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            reason.clone_into(&mut state.close_reason);
+            state.out_tx = None;
+            state.pending.drain().map(|(_, tx)| tx).collect()
+        };
+        let _ = self.shutdown_tx.send(true);
+        for tx in drained {
+            let _ = tx.send(Err(GatewayContractError::Unavailable(reason.to_owned())));
+        }
+    }
+}
+
+struct PendingGatewayGuard {
+    session: Arc<ActiveGatewaySession>,
+    request_id: String,
+}
+
+impl Drop for PendingGatewayGuard {
+    fn drop(&mut self) {
+        self.session.state.lock().pending.remove(&self.request_id);
+    }
 }
 
 /// Registry of live outbound `kata-gateway` WSS tunnels keyed by canonical `gateway_id`.
@@ -1582,15 +1688,20 @@ impl std::fmt::Debug for GatewayControlTunnelRegistry {
 }
 
 impl GatewayControlTunnelRegistry {
-    /// Construct a fail-closed registry normalizing authorized public keys to lowercase hex.
+    /// Construct a fail-closed registry normalizing canonical `gateway_id` keys
+    /// and lowercase hex public keys.
     #[must_use]
     pub fn new(mut config: GatewayControlTunnelRegistryConfig) -> Arc<Self> {
-        config.allowed_gateway_pubkeys_hex = config
-            .allowed_gateway_pubkeys_hex
-            .into_iter()
-            .map(|k| k.trim().to_ascii_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect();
+        let mut normalized = BTreeMap::new();
+        for (raw_id, raw_key) in config.allowed_gateways {
+            let key_lower = raw_key.trim().to_ascii_lowercase();
+            if let Ok(gw_id) = validate_canonical_gateway_id(&raw_id)
+                && !key_lower.is_empty()
+            {
+                normalized.insert(gw_id, key_lower);
+            }
+        }
+        config.allowed_gateways = normalized;
         Arc::new(Self {
             config,
             sessions: RwLock::new(HashMap::new()),
@@ -1677,10 +1788,7 @@ impl GatewayControlTunnelRegistry {
         })?;
 
         let request_id = Ulid::new().to_string();
-        let (tx, rx) = oneshot::channel();
-        session.pending.lock().insert(request_id.clone(), tx);
-
-        let encoded = match encode_frame(
+        let encoded = encode_frame(
             &GatewayTunnelFrame::GatewayHttpRequest {
                 request_id: request_id.clone(),
                 method: method.to_owned(),
@@ -1689,36 +1797,41 @@ impl GatewayControlTunnelRegistry {
                 body_b64: BASE64.encode(&body),
             },
             session.max_frame_bytes,
-        ) {
-            Ok(text) => text,
-            Err(err) => {
-                session.pending.lock().remove(&request_id);
-                return Err(err);
+        )?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut state = session.state.lock();
+            if state.closed {
+                return Err(GatewayContractError::Unavailable(
+                    state.close_reason.clone(),
+                ));
             }
-        };
-
-        if session.out_tx.send(encoded).await.is_err() {
-            session.pending.lock().remove(&request_id);
-            return Err(GatewayContractError::Unavailable(format!(
-                "gateway tunnel {gateway_id:?} disconnected while sending request"
-            )));
+            let Some(out_tx) = state.out_tx.as_ref() else {
+                return Err(GatewayContractError::Unavailable(
+                    state.close_reason.clone(),
+                ));
+            };
+            if out_tx.try_send(encoded).is_err() {
+                return Err(GatewayContractError::Unavailable(format!(
+                    "gateway tunnel {gateway_id:?} disconnected or backpressured while sending request"
+                )));
+            }
+            state.pending.insert(request_id.clone(), tx);
         }
+        let _pending_guard = PendingGatewayGuard {
+            session: Arc::clone(&session),
+            request_id: request_id.clone(),
+        };
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                session.pending.lock().remove(&request_id);
-                Err(GatewayContractError::Unavailable(format!(
-                    "gateway tunnel {gateway_id:?} disconnected before response arrived"
-                )))
-            }
-            Err(_) => {
-                session.pending.lock().remove(&request_id);
-                Err(GatewayContractError::Unavailable(format!(
-                    "gateway tunnel {gateway_id:?} request {method} {path_and_query} timed out after {}ms",
-                    timeout.as_millis()
-                )))
-            }
+            Ok(Err(_)) => Err(GatewayContractError::Unavailable(format!(
+                "gateway tunnel {gateway_id:?} disconnected before response arrived"
+            ))),
+            Err(_) => Err(GatewayContractError::Unavailable(format!(
+                "gateway tunnel {gateway_id:?} request {method} {path_and_query} timed out after {}ms",
+                timeout.as_millis()
+            ))),
         }
     }
 
@@ -1728,26 +1841,18 @@ impl GatewayControlTunnelRegistry {
         let drained: Vec<(String, Arc<ActiveGatewaySession>)> =
             self.sessions.write().drain().collect();
         for (gateway_id, session) in drained {
-            let _ = session.shutdown_tx.send(true);
-            let mut pending = session.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(GatewayContractError::Unavailable(format!(
-                    "gateway tunnel {gateway_id:?} closed by control plane"
-                ))));
-            }
+            session.close(&format!(
+                "gateway tunnel {gateway_id:?} closed by control plane"
+            ));
         }
     }
 
     fn install_session(&self, gateway_id: &str, session: Arc<ActiveGatewaySession>) {
         let prev = self.sessions.write().insert(gateway_id.to_owned(), session);
         if let Some(old) = prev {
-            let _ = old.shutdown_tx.send(true);
-            let mut pending = old.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(GatewayContractError::Unavailable(format!(
-                    "gateway tunnel {gateway_id:?} superseded by reconnect"
-                ))));
-            }
+            old.close(&format!(
+                "gateway tunnel {gateway_id:?} superseded by reconnect"
+            ));
         }
         self.connected_notify.notify_waiters();
     }
@@ -1765,10 +1870,7 @@ impl GatewayControlTunnelRegistry {
             }
         };
         if let Some(session) = removed {
-            let mut pending = session.pending.lock();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(GatewayContractError::Unavailable(reason.to_owned())));
-            }
+            session.close(reason);
         }
     }
 
@@ -1797,7 +1899,7 @@ impl GatewayControlTunnelRegistry {
             })) => match verify_gateway_tunnel_hello(
                 &payload,
                 &signature_hex,
-                &self.config.allowed_gateway_pubkeys_hex,
+                &self.config.allowed_gateways,
                 unix_now_ms(),
                 self.config.max_auth_skew_ms,
             ) {
@@ -1855,16 +1957,20 @@ impl GatewayControlTunnelRegistry {
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAP);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut writer_shutdown = shutdown_rx.clone();
         let session = Arc::new(ActiveGatewaySession {
             session_id,
-            out_tx: out_tx.clone(),
-            pending: Arc::clone(&pending),
+            state: Mutex::new(ActiveGatewaySessionState {
+                closed: false,
+                close_reason: format!("gateway tunnel {:?} disconnected", verified.gateway_id),
+                out_tx: Some(out_tx.clone()),
+                pending: HashMap::new(),
+            }),
             inflight: Arc::new(Semaphore::new(self.config.max_inflight.max(1))),
             shutdown_tx,
             max_frame_bytes,
         });
-        self.install_session(&verified.gateway_id, session);
+        self.install_session(&verified.gateway_id, Arc::clone(&session));
         if let Some(cb) = &self.config.on_connected {
             cb(
                 verified.gateway_id.clone(),
@@ -1882,9 +1988,22 @@ impl GatewayControlTunnelRegistry {
 
         let (mut ws_sink, mut ws_stream) = ws.split();
         let writer_task = tokio::spawn(async move {
-            while let Some(text) = out_rx.recv().await {
-                if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = writer_shutdown.changed() => {
+                        if changed.is_err() || *writer_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_text = out_rx.recv() => {
+                        let Some(text) = maybe_text else {
+                            break;
+                        };
+                        if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             let _ = ws_sink.send(Message::Close(None)).await;
@@ -1954,7 +2073,7 @@ impl GatewayControlTunnelRegistry {
                                     ))),
                                 }
                             };
-                            if let Some(tx) = pending.lock().remove(&request_id) {
+                            if let Some(tx) = session.state.lock().pending.remove(&request_id) {
                                 let _ = tx.send(resolved);
                             }
                         }
@@ -1967,6 +2086,7 @@ impl GatewayControlTunnelRegistry {
         }
 
         self.remove_session_if_current(&verified.gateway_id, session_id, &disconnect_reason);
+        session.close(&disconnect_reason);
         drop(out_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
         tracing::info!(
@@ -2011,6 +2131,7 @@ async fn handle_gateway_ws_upgrade(
     else {
         return (
             StatusCode::BAD_REQUEST,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "missing Sec-WebSocket-Key header for gateway tunnel upgrade",
         )
             .into_response();
@@ -2018,6 +2139,7 @@ async fn handle_gateway_ws_upgrade(
     if !is_ws {
         return (
             StatusCode::UPGRADE_REQUIRED,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "GET /internal/gateway-ws requires WebSocket upgrade",
         )
             .into_response();
@@ -2025,6 +2147,7 @@ async fn handle_gateway_ws_upgrade(
     let Some(on_upgrade) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
         return (
             StatusCode::UPGRADE_REQUIRED,
+            [(header::CONNECTION, HeaderValue::from_static("close"))],
             "HTTP connection does not support WebSocket upgrade",
         )
             .into_response();
@@ -2071,6 +2194,8 @@ pub async fn serve_http1_ws_connection(stream: TcpStream, router: Router) {
         }
     });
     if let Err(err) = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
         .serve_connection(io, service)
         .with_upgrades()
         .await
@@ -2259,11 +2384,11 @@ mod tests {
         let control_pub = hex::encode(control_sk.verifying_key().to_bytes());
         let gw_pub = hex::encode(gw_sk.verifying_key().to_bytes());
 
-        let mut allowed = BTreeSet::new();
-        allowed.insert(gw_pub);
+        let mut allowed = BTreeMap::new();
+        allowed.insert("home-gw".to_owned(), gw_pub);
         let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
             control_signing_key: control_sk,
-            allowed_gateway_pubkeys_hex: allowed,
+            allowed_gateways: allowed,
             max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
             max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
             max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
@@ -2371,5 +2496,215 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = tunnel_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn gateway_id_key_binding_prevents_multi_gateway_spoofing() {
+        let sk_a = SigningKey::from_seed([81u8; 32]);
+        let sk_b = SigningKey::from_seed([82u8; 32]);
+        let pub_a = hex::encode(sk_a.verifying_key().to_bytes());
+        let pub_b = hex::encode(sk_b.verifying_key().to_bytes());
+        let now = 1_733_700_000_000;
+
+        // Parsing requires explicit `<gateway_id>=<64-hex-pubkey>`.
+        assert!(parse_gateway_tunnel_key_binding(&pub_a).is_err());
+        assert!(parse_gateway_tunnel_key_binding("gw-a=nothex").is_err());
+        assert!(parse_gateway_tunnel_key_binding(&format!("bad/id={pub_a}")).is_err());
+        let (id_a, key_a) =
+            parse_gateway_tunnel_key_binding(&format!("GW-A={}", pub_a.to_uppercase()))
+                .expect("valid binding");
+        assert_eq!(id_a, "gw-a");
+        assert_eq!(key_a, pub_a);
+
+        let mut allowed = BTreeMap::new();
+        allowed.insert("gw-a".to_owned(), pub_a.clone());
+        allowed.insert("gw-b".to_owned(), pub_b);
+
+        // Key A claiming gateway_id = "gw-a" succeeds.
+        let valid_payload = GatewayTunnelHelloPayload {
+            gateway_id: Some("gw-a".to_owned()),
+            nonce_hex: "11".repeat(32),
+            peer_id: "gw-a".to_owned(),
+            protocol_version: 1,
+            public_key_hex: pub_a.clone(),
+            role: "gateway".to_owned(),
+            timestamp_unix_ms: now,
+        };
+        let valid_sig = hex::encode(
+            sk_a.sign(&gateway_hello_signing_bytes(&valid_payload).unwrap())
+                .to_bytes(),
+        );
+        verify_gateway_tunnel_hello(&valid_payload, &valid_sig, &allowed, now, 300_000)
+            .expect("key A authorized for gw-a");
+
+        // Key A spoofing gateway_id = "gw-b" MUST be refused fail-closed!
+        let spoof_payload = GatewayTunnelHelloPayload {
+            gateway_id: Some("gw-b".to_owned()),
+            nonce_hex: "22".repeat(32),
+            peer_id: "gw-b".to_owned(),
+            protocol_version: 1,
+            public_key_hex: pub_a.clone(),
+            role: "gateway".to_owned(),
+            timestamp_unix_ms: now,
+        };
+        let spoof_sig = hex::encode(
+            sk_a.sign(&gateway_hello_signing_bytes(&spoof_payload).unwrap())
+                .to_bytes(),
+        );
+        let (code, reason) =
+            verify_gateway_tunnel_hello(&spoof_payload, &spoof_sig, &allowed, now, 300_000)
+                .expect_err("key A MUST NOT authenticate as gw-b");
+        assert_eq!(code, "unauthorized_peer", "reason={reason}");
+
+        // Whitespace in peer_id is refused consistently with control-core.
+        for bad_peer in ["", " ", "gw a", " gw-a", "gw-a\t1", "gw-a\n"] {
+            let mut p = valid_payload.clone();
+            p.peer_id = bad_peer.to_owned();
+            let s = hex::encode(
+                sk_a.sign(&gateway_hello_signing_bytes(&p).unwrap())
+                    .to_bytes(),
+            );
+            let (code, _) = verify_gateway_tunnel_hello(&p, &s, &allowed, now, 300_000)
+                .expect_err("whitespace peer_id refused");
+            assert_eq!(code, "invalid_peer_id");
+        }
+    }
+
+    #[test]
+    fn owner_only_file_hardening_refuses_symlinks_hardlinks_exec_and_oversize() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+
+            let ok = dir.path().join("ok.secret");
+            std::fs::write(&ok, "tok\n").unwrap();
+            std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_owner_only_file(&ok, "test").unwrap(), "tok");
+
+            let exe = dir.path().join("exec.secret");
+            std::fs::write(&exe, "tok\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(read_owner_only_file(&exe, "test").is_err());
+
+            let hard = dir.path().join("hard.secret");
+            std::fs::hard_link(&ok, &hard).unwrap();
+            assert!(read_owner_only_file(&ok, "test").is_err());
+
+            let sym = dir.path().join("sym.secret");
+            std::os::unix::fs::symlink(&ok, &sym).unwrap();
+            assert!(read_owner_only_file(&sym, "test").is_err());
+
+            let big = dir.path().join("big.secret");
+            std::fs::write(&big, vec![b'z'; MAX_SECRET_FILE_BYTES + 16]).unwrap();
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_owner_only_file(&big, "test").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_disconnect_and_cancelled_request_fail_fast_and_clean_pending() {
+        let control_sk = SigningKey::from_seed([83u8; 32]);
+        let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
+            control_signing_key: control_sk,
+            allowed_gateways: BTreeMap::new(),
+            max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+
+        let (out_tx, _out_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAP);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let session = Arc::new(ActiveGatewaySession {
+            session_id: 1,
+            state: Mutex::new(ActiveGatewaySessionState {
+                closed: false,
+                close_reason: "disconnected".to_owned(),
+                out_tx: Some(out_tx),
+                pending: HashMap::new(),
+            }),
+            inflight: Arc::new(Semaphore::new(64)),
+            shutdown_tx,
+            max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+        });
+        registry.install_session("gw-race", Arc::clone(&session));
+
+        // 1. Dropping a cancelled request future cleans up `pending` via RAII guard.
+        {
+            let cancel_fut = registry.request(
+                "gw-race",
+                "GET",
+                "/control/v1/healthz",
+                Vec::new(),
+                Vec::new(),
+                Duration::from_secs(30),
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(20), cancel_fut).await;
+        }
+        assert!(
+            session.state.lock().pending.is_empty(),
+            "RAII guard must remove pending entry when request future is cancelled"
+        );
+
+        // 2. Concurrent disconnect fails in-flight request fast without waiting 30s!
+        let started = std::time::Instant::now();
+        let reg_clone = Arc::clone(&registry);
+        let req_task = tokio::spawn(async move {
+            reg_clone
+                .request(
+                    "gw-race",
+                    "GET",
+                    "/control/v1/healthz",
+                    Vec::new(),
+                    Vec::new(),
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        registry.disconnect_all();
+        assert!(
+            *shutdown_rx.borrow(),
+            "disconnect_all must signal shutdown_tx"
+        );
+        let err = req_task
+            .await
+            .unwrap()
+            .expect_err("disconnect must fail in-flight request immediately");
+        assert!(matches!(err, GatewayContractError::Unavailable(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must fail fast without waiting for 30s timeout, took {:?}",
+            started.elapsed()
+        );
+        assert!(session.state.lock().closed);
+        assert!(session.state.lock().out_tx.is_none());
+        assert!(session.state.lock().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_upgrade_responses_include_connection_close() {
+        let registry = GatewayControlTunnelRegistry::new(GatewayControlTunnelRegistryConfig {
+            control_signing_key: SigningKey::from_seed([84u8; 32]),
+            allowed_gateways: BTreeMap::new(),
+            max_auth_skew_ms: GATEWAY_TUNNEL_MAX_AUTH_SKEW_MS,
+            max_frame_bytes: GATEWAY_TUNNEL_MAX_FRAME_BYTES,
+            max_inflight: GATEWAY_TUNNEL_MAX_INFLIGHT,
+            on_connected: None,
+        });
+        let router = registry.router();
+        let req = Request::builder()
+            .uri(GATEWAY_TUNNEL_PATH)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
     }
 }

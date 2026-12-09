@@ -333,19 +333,27 @@ async fn get_execution_workspace(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let executor = match require_executor(&state, "workflow execution not available on this node") {
-        Ok(executor) => executor,
-        Err(response) => return response,
+    let Some(executor) = state.workflow_executor.clone() else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "workflow execution not available on this node",
+        );
     };
     // This route maps a malformed id to 404 (not the 400 the shared
     // `parse_execution_id` helper returns), so it keeps its own parse.
     let Ok(execution_id) = Ulid::from_string(&id) else {
         return err_json(StatusCode::NOT_FOUND, format!("execution {id} not found"));
     };
-    match executor.execution_workspace_snapshot(execution_id) {
-        Ok(snapshot) => Json(snapshot).into_response(),
-        Err(ExecutorError::ExecutionNotFound(msg)) => err_json(StatusCode::NOT_FOUND, msg),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    match tokio::task::spawn_blocking(move || executor.execution_workspace_snapshot(execution_id))
+        .await
+    {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(ExecutorError::ExecutionNotFound(msg))) => err_json(StatusCode::NOT_FOUND, msg),
+        Ok(Err(e)) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(join_err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("workspace snapshot task failed: {join_err}"),
+        ),
     }
 }
 
@@ -756,26 +764,33 @@ async fn get_execution_graph(
         Err(error) => return error.into_response(),
     };
 
-    let workspace = executor
-        .execution_workspace_snapshot(execution_id)
+    let workspace = if let Some(executor_for_ws) = state.workflow_executor.clone() {
+        tokio::task::spawn_blocking(move || {
+            executor_for_ws.execution_workspace_snapshot(execution_id)
+        })
+        .await
         .ok()
-        .map(|ws| {
-            let has_candidate = ws.worktree.is_some()
-                || ws.parking.candidate.is_some()
-                || ws.promotion.available
-                || ws.parking.available;
-            json!({
-                "has_candidate": has_candidate,
-                "can_promote": ws.promotion.available && ws.promotion.safe_to_promote,
-                "can_park": ws.parking.available && !ws.parking.parked,
-                "parked": ws.parking.parked,
-                "parked_ref": ws.parking.candidate.as_ref().map(|c| c.parked_ref.as_str()),
-                "promotion_status": ws.promotion.status,
-                "promotion_blockers": ws.promotion.blockers,
-                "parking_status": ws.parking.status,
-                "parking_blockers": ws.parking.blockers,
-            })
-        });
+        .and_then(Result::ok)
+    } else {
+        None
+    }
+    .map(|ws| {
+        let has_candidate = ws.worktree.is_some()
+            || ws.parking.candidate.is_some()
+            || ws.promotion.available
+            || ws.parking.available;
+        json!({
+            "has_candidate": has_candidate,
+            "can_promote": ws.promotion.available && ws.promotion.safe_to_promote,
+            "can_park": ws.parking.available && !ws.parking.parked,
+            "parked": ws.parking.parked,
+            "parked_ref": ws.parking.candidate.as_ref().map(|c| c.parked_ref.as_str()),
+            "promotion_status": ws.promotion.status,
+            "promotion_blockers": ws.promotion.blockers,
+            "parking_status": ws.parking.status,
+            "parking_blockers": ws.parking.blockers,
+        })
+    });
 
     Json(json!({
         "execution_id": record.id,
