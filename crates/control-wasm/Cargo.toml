@@ -1,0 +1,25 @@
+[package]
+name = "kata-control-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust wasm32-wasip1 control-plane engine binary over kata-control-core (ADR 0009)"
+
+[[bin]]
+name = "kata-control-wasm"
+path = "src/main.rs"
+
+[dependencies]
+kata-control-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+hex.workspace = true
+kata-crypto.workspace = true
+kata-types.workspace = true
+
+[lints]
+workspace = true

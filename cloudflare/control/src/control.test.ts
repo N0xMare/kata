@@ -1,0 +1,1219 @@
+/**
+ * Independent Native-vs-WASM Differential Parity Suite + Full `ControlDO`
+ * End-to-End Suite (`cloudflare/control/src/control.test.ts`, ADR 0009 Part 2).
+ *
+ * Runs natively on Node 26+ with ZERO `npm install`:
+ *   node --test cloudflare/control/src/control.test.ts
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createPrivateKey, createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  CONTROL_DO_SCHEMA_VERSION,
+  CONTROL_DO_SINGLETON_NAME,
+  ControlDOEngine,
+  bytesToHex,
+  presignR2ObjectUrl,
+  type SqlRow,
+  type SqlStorageAdapter,
+  type SqlValue,
+  type WebSocketHostAdapter,
+  type WebSocketLike,
+} from "./control-do.ts";
+import {
+  assertSansIoWasmImports,
+  dispatchControlCoreRaw,
+  loadControlWasmModuleFromBytes,
+} from "./wasm-bridge.ts";
+import workerDefault, { ControlDO, type ControlWorkerEnv } from "./worker.ts";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const WASM_PATH =
+  process.env.KATA_CONTROL_WASM_PATH ||
+  join(REPO_ROOT, "target", "wasm32-wasip1", "release", "kata-control-wasm.wasm");
+const NATIVE_BIN_PATH =
+  process.env.KATA_CONTROL_NATIVE_BIN ||
+  join(REPO_ROOT, "target", "debug", "kata-control-wasm");
+
+const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const SPKI_ED25519_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+function loadSharedWasm(): WebAssembly.Module {
+  assert.ok(
+    existsSync(WASM_PATH),
+    `compiled WASM not found at ${WASM_PATH}; run \`just control-wasm-build\` first`,
+  );
+  return loadControlWasmModuleFromBytes(new Uint8Array(readFileSync(WASM_PATH)));
+}
+
+function runNativeControlBin(cmdJson: string): string {
+  assert.ok(
+    existsSync(NATIVE_BIN_PATH),
+    `native kata-control-wasm binary not found at ${NATIVE_BIN_PATH}; run \`cargo build -p kata-control-wasm\` first`,
+  );
+  return execFileSync(NATIVE_BIN_PATH, [], {
+    input: cmdJson,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+function ed25519KeypairFromSeedByte(seedByte: number): {
+  seedHex: string;
+  publicKeyHex: string;
+  privateKey: ReturnType<typeof createPrivateKey>;
+  publicKey: ReturnType<typeof createPublicKey>;
+} {
+  const seed = Buffer.alloc(32, seedByte);
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicKey = createPublicKey(privateKey);
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spki.subarray(spki.length - 32);
+  return {
+    seedHex: seed.toString("hex"),
+    publicKeyHex: rawPub.toString("hex"),
+    privateKey,
+    publicKey,
+  };
+}
+
+function verifyEd25519Hex(publicKeyHex: string, msg: Uint8Array, sigHex: string): boolean {
+  const pubKey = createPublicKey({
+    key: Buffer.concat([SPKI_ED25519_PREFIX, Buffer.from(publicKeyHex, "hex")]),
+    format: "der",
+    type: "spki",
+  });
+  return edVerify(null, msg, pubKey, Buffer.from(sigHex, "hex"));
+}
+
+function canonicalJsonBytes(value: unknown): Uint8Array {
+  const sort = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sort);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        const val = (v as Record<string, unknown>)[k];
+        if (val !== undefined) out[k] = sort(val);
+      }
+      return out;
+    }
+    return v;
+  };
+  return new TextEncoder().encode(JSON.stringify(sort(value)));
+}
+
+function pushLenPrefixed(chunks: Buffer[], bytes: Buffer): void {
+  const lenBuf = Buffer.alloc(8);
+  lenBuf.writeBigUInt64BE(BigInt(bytes.length), 0);
+  chunks.push(lenBuf, bytes);
+}
+
+function pushOptStrList(chunks: Buffer[], list: string[] | null): void {
+  if (list === null) {
+    chunks.push(Buffer.from([0x00]));
+    return;
+  }
+  chunks.push(Buffer.from([0x01]));
+  const cnt = Buffer.alloc(8);
+  cnt.writeBigUInt64BE(BigInt(list.length), 0);
+  chunks.push(cnt);
+  for (const item of list) {
+    pushLenPrefixed(chunks, Buffer.from(item, "utf8"));
+  }
+}
+
+/** Independent JS implementation of `kata.v2.api.token` signing (zero Rust code shared). */
+function mintApiTokenV2(opts: {
+  privateKey: ReturnType<typeof createPrivateKey>;
+  scope: "viewer" | "submitter" | "operator" | "admin";
+  issuedFor: string;
+  issuedAtMs: number;
+  expiresAtMs: number | null;
+  allowedRepos?: string[] | null;
+  allowedWorkflows?: string[] | null;
+  spendCapMicros?: number | null;
+}): string {
+  const scopeTag: Record<string, number> = {
+    viewer: 0x01,
+    submitter: 0x02,
+    operator: 0x03,
+    admin: 0x04,
+  };
+  const chunks: Buffer[] = [];
+  pushLenPrefixed(chunks, Buffer.from("kata.v2.api.token", "utf8"));
+  chunks.push(Buffer.from([scopeTag[opts.scope]]));
+  pushLenPrefixed(chunks, Buffer.from(opts.issuedFor, "utf8"));
+
+  const writeInstant = (ms: number) => {
+    const secs = BigInt(Math.floor(ms / 1000));
+    const nanos = (ms % 1000) * 1_000_000;
+    const b = Buffer.alloc(12);
+    b.writeBigInt64BE(secs, 0);
+    b.writeUInt32BE(nanos, 8);
+    chunks.push(b);
+  };
+  writeInstant(opts.issuedAtMs);
+  if (opts.expiresAtMs !== null) {
+    chunks.push(Buffer.from([0x01]));
+    writeInstant(opts.expiresAtMs);
+  } else {
+    chunks.push(Buffer.from([0x00]));
+  }
+  pushOptStrList(chunks, opts.allowedRepos ?? null);
+  pushOptStrList(chunks, opts.allowedWorkflows ?? null);
+  if (opts.spendCapMicros !== undefined && opts.spendCapMicros !== null) {
+    const b = Buffer.alloc(9);
+    b[0] = 0x01;
+    b.writeBigUInt64BE(BigInt(opts.spendCapMicros), 1);
+    chunks.push(b);
+  } else {
+    chunks.push(Buffer.from([0x00]));
+  }
+
+  const sig = edSign(null, Buffer.concat(chunks), opts.privateKey);
+  const tokenObj: Record<string, unknown> = {
+    scope: opts.scope,
+    issued_for: opts.issuedFor,
+    issued_at: new Date(opts.issuedAtMs).toISOString(),
+    expires_at: opts.expiresAtMs !== null ? new Date(opts.expiresAtMs).toISOString() : null,
+    ...(opts.allowedRepos !== undefined && opts.allowedRepos !== null
+      ? { allowed_repos: opts.allowedRepos }
+      : {}),
+    ...(opts.allowedWorkflows !== undefined && opts.allowedWorkflows !== null
+      ? { allowed_workflows: opts.allowedWorkflows }
+      : {}),
+    ...(opts.spendCapMicros !== undefined && opts.spendCapMicros !== null
+      ? { spend_cap_micros: opts.spendCapMicros }
+      : {}),
+    signature: bytesToHex(new Uint8Array(sig)),
+  };
+  return Buffer.from(JSON.stringify(tokenObj), "utf8").toString("base64url");
+}
+
+function signNodeHelloV3(
+  payload: Record<string, unknown>,
+  privateKey: ReturnType<typeof createPrivateKey>,
+): Record<string, unknown> {
+  const msg = Buffer.concat([
+    Buffer.from("kata.node.session.v3\0node-hello\0", "utf8"),
+    Buffer.from(JSON.stringify(payload), "utf8"),
+  ]);
+  const sig = edSign(null, msg, privateKey);
+  return { payload, signature_hex: sig.toString("hex") };
+}
+
+function signTunnelHelloFrame(
+  payload: Record<string, unknown>,
+  role: "effects" | "gateway",
+  privateKey: ReturnType<typeof createPrivateKey>,
+): Record<string, unknown> {
+  const domain =
+    role === "effects" ? "kata.effects.tunnel.v1\0" : "kata.gateway.tunnel.v1\0";
+  const msg = Buffer.concat([
+    Buffer.from(`${domain}hello\0`, "utf8"),
+    Buffer.from(canonicalJsonBytes(payload)),
+  ]);
+  const sig = edSign(null, msg, privateKey);
+  return { kind: "tunnel_hello", payload, signature_hex: sig.toString("hex") };
+}
+
+function makeNodeSqliteAdapter(): { db: DatabaseSync; adapter: SqlStorageAdapter } {
+  const db = new DatabaseSync(":memory:");
+  const adapter: SqlStorageAdapter = {
+    exec(sql: string, ...bindings: SqlValue[]): SqlRow[] {
+      const stmt = db.prepare(sql);
+      if (stmt.columns().length > 0) {
+        return stmt.all(...bindings) as SqlRow[];
+      }
+      stmt.run(...bindings);
+      return [];
+    },
+  };
+  return { db, adapter };
+}
+
+interface MockWebSocket extends WebSocketLike {
+  sent: string[];
+  closed: { code?: number; reason?: string } | null;
+  tags: string[];
+}
+
+function makeMockWsHost(): {
+  host: WebSocketHostAdapter;
+  createSocket: () => MockWebSocket;
+} {
+  const all: MockWebSocket[] = [];
+  return {
+    host: {
+      acceptWebSocket(ws: WebSocketLike, tags: string[] = []) {
+        const m = ws as MockWebSocket;
+        m.tags = [...tags];
+        if (!all.includes(m)) all.push(m);
+      },
+      getWebSockets(tag?: string): WebSocketLike[] {
+        return all.filter((s) => !s.closed && (!tag || s.tags.includes(tag)));
+      },
+    },
+    createSocket(): MockWebSocket {
+      let attachment: unknown = null;
+      return {
+        sent: [],
+        closed: null,
+        tags: [],
+        send(data: string | ArrayBuffer | Uint8Array) {
+          this.sent.push(
+            typeof data === "string"
+              ? data
+              : new TextDecoder().decode(data instanceof Uint8Array ? data : new Uint8Array(data)),
+          );
+        },
+        close(code?: number, reason?: string) {
+          this.closed = { code, reason };
+        },
+        serializeAttachment(att: unknown) {
+          attachment = structuredClone(att);
+        },
+        deserializeAttachment() {
+          return attachment ? structuredClone(attachment) : null;
+        },
+      };
+    },
+  };
+}
+
+// ── Test 1: WASM bridge fail-closed import audit ──────────────────────────────
+test("wasm-bridge refuses forged WASM importing clock_time_get or random_get", () => {
+  for (const forbidden of ["clock_time_get", "random_get", "path_open"]) {
+    const modName = Buffer.from("wasi_snapshot_preview1");
+    const impName = Buffer.from(forbidden);
+    const impBody = Buffer.concat([
+      Buffer.from([1]),
+      Buffer.from([modName.length]),
+      modName,
+      Buffer.from([impName.length]),
+      impName,
+      Buffer.from([0x00, 0x00]),
+    ]);
+    const wasm = Buffer.concat([
+      Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+      Buffer.from([1, 4, 1, 0x60, 0, 0]),
+      Buffer.from([2, impBody.length]),
+      impBody,
+    ]);
+    assert.throws(
+      () => loadControlWasmModuleFromBytes(new Uint8Array(wasm)),
+      new RegExp(forbidden),
+      `forged import ${forbidden} must be refused`,
+    );
+  }
+  const realMod = loadSharedWasm();
+  assertSansIoWasmImports(realMod);
+});
+
+// ── Test 2: Byte-for-byte Native Rust vs WASM Differential Parity ────────────
+test("Native kata-control-wasm binary and WASM bridge produce byte-for-byte identical JSON across all command families", () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x11);
+  const apiKp = ed25519KeypairFromSeedByte(0x22);
+  const nodeKp = ed25519KeypairFromSeedByte(0x33);
+  const peerKp = ed25519KeypairFromSeedByte(0x44);
+  const nowMs = 1_700_000_000_000;
+
+  const submitterToken = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "ci-bot",
+    issuedAtMs: nowMs - 10_000,
+    expiresAtMs: nowMs + 600_000,
+    allowedRepos: ["org/kata"],
+    allowedWorkflows: ["ci-gate"],
+    spendCapMicros: 5_000_000,
+  });
+
+  const nodeHelloPayload = {
+    protocol_version: 3,
+    node_public_key_hex: nodeKp.publicKeyHex,
+    node_nonce_hex: "11".repeat(32),
+    generation: 2,
+    incarnation: 1,
+    release: "0.0.2+parity",
+    executor_term_hex: "aa".repeat(32),
+    isolation_class: "oci",
+    build_cache_available: true,
+    availability: "intermittent",
+    suspend_window_ms: 120_000,
+    containment_certified: true,
+    subtree_clean: true,
+    slots: 4,
+    intake_schema_version: 1,
+    prior_intake: [],
+    mode: { kind: "hello" },
+  };
+  const nodeHello = signNodeHelloV3(nodeHelloPayload, nodeKp.privateKey);
+
+  const effectsHello = signTunnelHelloFrame(
+    {
+      nonce_hex: "22".repeat(32),
+      peer_id: "effects-1",
+      protocol_version: 1,
+      public_key_hex: peerKp.publicKeyHex,
+      role: "effects",
+      timestamp_unix_ms: nowMs,
+    },
+    "effects",
+    peerKp.privateKey,
+  );
+
+  const gatewayHello = signTunnelHelloFrame(
+    {
+      gateway_id: "gw-res-1",
+      nonce_hex: "33".repeat(32),
+      peer_id: "gw-peer-1",
+      protocol_version: 1,
+      public_key_hex: peerKp.publicKeyHex,
+      role: "gateway",
+      timestamp_unix_ms: nowMs,
+    },
+    "gateway",
+    peerKp.privateKey,
+  );
+
+  const vectors: Array<{ name: string; cmd: Record<string, unknown> }> = [
+    { name: "get_schema", cmd: { op: "get_schema" } },
+    {
+      name: "auth_allow_submitter_constrained",
+      cmd: {
+        op: "authorize_request",
+        verifying_key_hex: apiKp.publicKeyHex,
+        bearer_token: `Bearer ${submitterToken}`,
+        method: "POST",
+        path: "/api/v1/executions",
+        now_ms: nowMs,
+        target_repo: "org/kata",
+        target_workflow: "ci-gate",
+      },
+    },
+    {
+      name: "auth_deny_repo_not_allowed",
+      cmd: {
+        op: "authorize_request",
+        verifying_key_hex: apiKp.publicKeyHex,
+        bearer_token: submitterToken,
+        method: "POST",
+        path: "/api/v1/executions",
+        now_ms: nowMs,
+        target_repo: "org/evil",
+        target_workflow: "ci-gate",
+      },
+    },
+    {
+      name: "auth_deny_audit_scope",
+      cmd: {
+        op: "authorize_request",
+        verifying_key_hex: apiKp.publicKeyHex,
+        bearer_token: submitterToken,
+        method: "GET",
+        path: "/api/v1/audit",
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "verify_node_hello_intermittent_wiped_gen",
+      cmd: {
+        op: "verify_node_hello",
+        hello: nodeHello,
+        admitted_node: {
+          node_id: "n-1",
+          node_name: "laptop",
+          public_key_hex: nodeKp.publicKeyHex,
+          slots: 2,
+          revoked: false,
+          current_generation: 1,
+          current_incarnation: 3,
+          incarnation_lapsed: false,
+        },
+        prior_open_attempts: [
+          {
+            attempt_id: "att-off",
+            uses_gateway_marks: false,
+            has_external_effects: false,
+            frame_written: true,
+          },
+          {
+            attempt_id: "att-gw",
+            uses_gateway_marks: true,
+            has_external_effects: true,
+            frame_written: true,
+          },
+          {
+            attempt_id: "att-egress",
+            uses_gateway_marks: false,
+            has_external_effects: true,
+            frame_written: true,
+          },
+        ],
+        policy: {
+          control_signing_key_hex: controlKp.seedHex,
+          control_incarnation: 1,
+          control_generation: 1,
+          expected_release: "0.0.2+parity",
+          expected_executor_term_hex: "aa".repeat(32),
+          lease_ttl_ms: 20_000,
+          renew_interval_ms: 5_000,
+          restore_adoption_pending: false,
+        },
+        rng_hex: "77".repeat(32),
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "verify_tunnel_hello_effects",
+      cmd: {
+        op: "verify_tunnel_hello",
+        expected_role: "effects",
+        hello: effectsHello,
+        pinned_peer_public_keys_hex: [peerKp.publicKeyHex],
+        control_signing_key_hex: controlKp.seedHex,
+        rng_hex: "88".repeat(32),
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "verify_tunnel_hello_gateway",
+      cmd: {
+        op: "verify_tunnel_hello",
+        expected_role: "gateway",
+        hello: gatewayHello,
+        pinned_peer_public_keys_hex: [peerKp.publicKeyHex],
+        control_signing_key_hex: controlKp.seedHex,
+        rng_hex: "99".repeat(32),
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "verify_tunnel_hello_refused_skew",
+      cmd: {
+        op: "verify_tunnel_hello",
+        expected_role: "gateway",
+        hello: gatewayHello,
+        pinned_peer_public_keys_hex: [peerKp.publicKeyHex],
+        control_signing_key_hex: controlKp.seedHex,
+        rng_hex: "99".repeat(32),
+        now_ms: nowMs + 301_000,
+      },
+    },
+    {
+      name: "place_stage_intermittent_refused_for_agent",
+      cmd: {
+        op: "place_stage",
+        request: {
+          stage_id: "draft",
+          work_kind: "agent",
+          required_isolation: "oci",
+          requires_build_cache: false,
+        },
+        nodes: [
+          {
+            node_id: "n-lap",
+            node_name: "laptop",
+            online: true,
+            revoked: false,
+            lease_lapsed: false,
+            containment_certified: true,
+            isolation_class: "oci",
+            build_cache_available: true,
+            availability: "intermittent",
+            slots: 4,
+            active_attempts: 0,
+          },
+        ],
+      },
+    },
+    {
+      name: "place_stage_offline_allowed_on_intermittent",
+      cmd: {
+        op: "place_stage",
+        request: {
+          stage_id: "test",
+          work_kind: "offline_shell",
+          required_isolation: "oci",
+          requires_build_cache: true,
+        },
+        nodes: [
+          {
+            node_id: "n-lap",
+            node_name: "laptop",
+            online: true,
+            revoked: false,
+            lease_lapsed: false,
+            containment_certified: true,
+            isolation_class: "oci",
+            build_cache_available: true,
+            availability: "intermittent",
+            slots: 4,
+            active_attempts: 0,
+          },
+        ],
+      },
+    },
+    {
+      name: "compute_bundle_digest_canonical",
+      cmd: {
+        op: "compute_bundle_digest",
+        source_files: {
+          "z.star": "z = 1\n",
+          "a.star": "a = 2\n",
+        },
+        entry_file: "a.star",
+      },
+    },
+    {
+      name: "escrow_mint_principal_tighten_only",
+      cmd: {
+        op: "escrow_mint_slice",
+        slice_id: "sl-p1",
+        gateway_id: "gw-res-1",
+        gateway_generation: 7,
+        execution_id: "ex-p1",
+        attempt_id: "att-p1",
+        node_id: "n-1",
+        node_incarnation: 1,
+        scopes: [],
+        submitted_by: "ci-bot",
+        principal_spend_cap_micros: 5_000,
+        desired_chunk_tokens: 1_000,
+        desired_chunk_cost_micros: 1_000,
+        existing_scopes: [
+          {
+            scope_id: "principal:ci-bot",
+            execution_id: null,
+            token_limit: null,
+            tokens_escrowed: 0,
+            tokens_spent: 0,
+            cost_limit_micros: 1_200,
+            cost_escrowed_micros: 0,
+            cost_spent_micros: 500,
+            frozen_reason: null,
+            created_at_ms: nowMs - 1000,
+          },
+        ],
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "resolve_approval_gate_with_guidance",
+      cmd: {
+        op: "resolve_approval_gate",
+        execution: {
+          execution_id: "ex-1",
+          workflow_name: "wf",
+          status: "awaiting_approval",
+          submitted_at_ms: nowMs - 1000,
+          stages: [],
+          next_transition_seq: 2,
+        },
+        gate: {
+          gate_id: "g-1",
+          execution_id: "ex-1",
+          assignment_id: "att-1",
+          stage_name: "review",
+          reason: "sign-off",
+          status: "pending",
+          awaiting_since_ms: nowMs - 500,
+        },
+        approved: true,
+        principal: "op-1",
+        guidance: "check edge cases thoroughly",
+        current_max_steering_seq: 0,
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "mutate_execution_latch_pause",
+      cmd: {
+        op: "mutate_execution_latch",
+        execution: {
+          execution_id: "ex-1",
+          workflow_name: "wf",
+          status: "running",
+          submitted_at_ms: nowMs - 1000,
+          stages: [],
+          next_transition_seq: 2,
+        },
+        latch_op: "pause",
+        actor: "sub-1",
+        has_active_attempts: false,
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "compare_executions_ab",
+      cmd: {
+        op: "compare_executions",
+        executions: [
+          {
+            execution_id: "ex-a",
+            workflow_name: "wf",
+            status: "completed",
+            submitted_at_ms: 1000,
+            started_at_ms: 1000,
+            finished_at_ms: 2500,
+            cost_micro_usd: 1200,
+            gateway_settled_micro_usd: 1200,
+            total_input_tokens: 100,
+            total_output_tokens: 50,
+            steering_count: 1,
+            outputs: { build: { ok: true } },
+            stages: [{ stage_id: "build", status: "completed", cost_micro_usd: 1200, input_tokens: 100, output_tokens: 50 }],
+          },
+          {
+            execution_id: "ex-b",
+            workflow_name: "wf",
+            status: "completed",
+            submitted_at_ms: 1000,
+            started_at_ms: 1000,
+            finished_at_ms: 1800,
+            cost_micro_usd: 800,
+            gateway_settled_micro_usd: 800,
+            total_input_tokens: 80,
+            total_output_tokens: 40,
+            steering_count: 0,
+            outputs: { build: { ok: false } },
+            stages: [{ stage_id: "build", status: "completed", cost_micro_usd: 800, input_tokens: 80, output_tokens: 40 }],
+          },
+        ],
+      },
+    },
+  ];
+
+  for (const vec of vectors) {
+    const cmdJson = JSON.stringify(vec.cmd);
+    const nativeRaw = runNativeControlBin(cmdJson);
+    const wasmResult = dispatchControlCoreRaw(wasmMod, cmdJson);
+    assert.equal(
+      wasmResult.rawJson,
+      nativeRaw,
+      `Native vs WASM JSON divergence on vector '${vec.name}'`,
+    );
+  }
+});
+
+// ── Test 3: Full ControlDO End-to-End (SQLite + WS Hibernation + Alarm + REST/SSE) ──
+test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+gateway tunnels, RBAC, approval guidance, live steering, compare, audit, and R2 presign", async () => {
+  const wasmMod = loadSharedWasm();
+  let clockMs = 1_700_000_000_000;
+  let rngSeq = 1;
+  const alarms: number[] = [];
+
+  const controlKp = ed25519KeypairFromSeedByte(0x51);
+  const apiKp = ed25519KeypairFromSeedByte(0x52);
+  const nodeKp = ed25519KeypairFromSeedByte(0x53);
+  const effectsKp = ed25519KeypairFromSeedByte(0x54);
+  const gatewayKp = ed25519KeypairFromSeedByte(0x55);
+  const rogueKp = ed25519KeypairFromSeedByte(0x56);
+
+  const { db, adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2+edge-test",
+      expectedExecutorTermHex: "ee".repeat(32),
+      leaseTtlMs: 20_000,
+      renewIntervalMs: 5_000,
+      pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
+      pinnedGatewayPeerPubkeysHex: [gatewayKp.publicKeyHex],
+      nowFn: () => clockMs,
+      rngHexFn: () => (rngSeq++).toString(16).padStart(64, "0"),
+    },
+    { setAlarm: (ts) => void alarms.push(ts) },
+    wsHarness.host,
+  );
+
+  // Schema version gate refuses mismatched schema version.
+  const badSqlite = makeNodeSqliteAdapter();
+  badSqlite.adapter.exec("CREATE TABLE control_schema (id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL)");
+  badSqlite.adapter.exec("INSERT INTO control_schema (id, schema_version) VALUES (1, 99)");
+  assert.throws(
+    () =>
+      new ControlDOEngine(badSqlite.adapter, wasmMod, {
+        controlSigningKeyHex: controlKp.seedHex,
+        apiVerifyingKeyHex: apiKp.publicKeyHex,
+        expectedRelease: "0.0.2+edge-test",
+      }),
+    /unsupported ControlDO schema_version=99/,
+  );
+
+  // Mint tokens for all 4 RBAC tiers.
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer-1",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const submitterTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "alice",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+    allowedRepos: ["org/kata"],
+    allowedWorkflows: ["ship-it"],
+    spendCapMicros: 2_000_000,
+  });
+  const operatorTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "operator",
+    issuedFor: "op-lead",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "root-admin",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+
+  const apiCall = (method: string, path: string, token?: string, body?: unknown) =>
+    engine.handleHttpRequest(
+      new Request(`https://ctrl.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+
+  // 1. Public health + authenticated version.
+  const health = await apiCall("GET", "/api/v1/health");
+  assert.equal(health.status, 200);
+  assert.equal(((await health.json()) as { schema_version: number }).schema_version, CONTROL_DO_SCHEMA_VERSION);
+
+  assert.equal((await apiCall("GET", "/api/v1/version")).status, 401);
+  assert.equal((await apiCall("GET", "/api/v1/version", viewerTok)).status, 200);
+
+  // 2. Admin admits node; Operator refused 403.
+  assert.equal(
+    (
+      await apiCall("POST", "/api/v1/nodes/admit", operatorTok, {
+        node_id: "node-1",
+        node_name: "box-1",
+        public_key_hex: nodeKp.publicKeyHex,
+        slots: 4,
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await apiCall("POST", "/api/v1/nodes/admit", adminTok, {
+        node_id: "node-1",
+        node_name: "box-1",
+        public_key_hex: nodeKp.publicKeyHex,
+        slots: 4,
+      })
+    ).status,
+    201,
+  );
+
+  // 3. Node outbound WS handshake (`NodeHello` v3) -> verified `ControlWelcome` + `LeaseRenew` + `CompileBundle`.
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  const nodeHello = signNodeHelloV3(
+    {
+      protocol_version: 3,
+      node_public_key_hex: nodeKp.publicKeyHex,
+      node_nonce_hex: "aa".repeat(32),
+      generation: 1,
+      incarnation: 1,
+      release: "0.0.2+edge-test",
+      executor_term_hex: "ee".repeat(32),
+      isolation_class: "oci",
+      build_cache_available: true,
+      availability: "always_on",
+      suspend_window_ms: 0,
+      containment_certified: true,
+      subtree_clean: true,
+      slots: 4,
+      intake_schema_version: 1,
+      prior_intake: [],
+      mode: { kind: "hello" },
+    },
+    nodeKp.privateKey,
+  );
+  await engine.handleWebSocketMessage(nodeWs, JSON.stringify(nodeHello));
+  assert.equal(nodeWs.sent.length, 1);
+  const welcomeResp = JSON.parse(nodeWs.sent[0]) as {
+    type: string;
+    payload: Record<string, unknown>;
+    signature_hex: string;
+  };
+  assert.equal(welcomeResp.type, "welcome");
+  const welcomeBytes = Buffer.concat([
+    Buffer.from("kata.node.session.v3\0control-welcome\0", "utf8"),
+    Buffer.from(JSON.stringify(welcomeResp.payload), "utf8"),
+  ]);
+  assert.equal(
+    verifyEd25519Hex(controlKp.publicKeyHex, welcomeBytes, welcomeResp.signature_hex),
+    true,
+    "ControlWelcome signature must verify independently against control public key",
+  );
+  assert.ok(alarms.length >= 1, "node handshake must schedule DO lease-expiry alarm");
+
+  // LeaseRenew extends lease & returns lease_granted.
+  clockMs += 5_000;
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({ frame: "lease_renew", seq: 1, node_boottime_ns: clockMs * 1_000_000 }),
+  );
+  assert.equal(JSON.parse(nodeWs.sent[1]).frame, "lease_granted");
+
+  // CompileBundle offload round-trip over hibernatable node WS.
+  const compilePromise = engine.offloadCompileBundle(
+    "node-1",
+    { "main.star": "s = stage(id='s', prompt='hi')\nworkflow('ship-it', root=[s])\n" },
+    "main.star",
+    {},
+  );
+  const compileFrame = JSON.parse(nodeWs.sent[2]) as {
+    frame: string;
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  assert.equal(compileFrame.frame, "compile_bundle");
+  assert.equal(compileFrame.bundle_digest_hex.length, 64);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: compileFrame.request_id,
+      bundle_digest_hex: compileFrame.bundle_digest_hex,
+      program_digest_hex: "cc".repeat(32),
+      program_json: '{"workflow_name":"ship-it"}',
+    }),
+  );
+  const compiledRes = await compilePromise;
+  assert.equal(compiledRes.program_digest_hex, "cc".repeat(32));
+  const compileRow = db
+    .prepare("SELECT status, program_digest_hex FROM compile_requests WHERE request_id = ?")
+    .get(compileFrame.request_id) as { status: string; program_digest_hex: string };
+  assert.equal(compileRow.status, "compiled");
+  assert.equal(compileRow.program_digest_hex, "cc".repeat(32));
+
+  // 4. Outbound Effects & Gateway WSS tunnels + multiplexed RPC + unpinned refusal.
+  const effectsWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("effects", effectsWs);
+  await engine.handleWebSocketMessage(
+    effectsWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          nonce_hex: "41".repeat(32),
+          peer_id: "effects-home",
+          protocol_version: 1,
+          public_key_hex: effectsKp.publicKeyHex,
+          role: "effects",
+          timestamp_unix_ms: clockMs,
+        },
+        "effects",
+        effectsKp.privateKey,
+      ),
+    ),
+  );
+  const effWelcome = JSON.parse(effectsWs.sent[0]) as {
+    kind: string;
+    payload: Record<string, unknown>;
+    signature_hex: string;
+  };
+  assert.equal(effWelcome.kind, "tunnel_welcome");
+  const effWelcomeMsg = Buffer.concat([
+    Buffer.from("kata.effects.tunnel.v1\0welcome\0", "utf8"),
+    Buffer.from(canonicalJsonBytes(effWelcome.payload)),
+  ]);
+  assert.equal(
+    verifyEd25519Hex(controlKp.publicKeyHex, effWelcomeMsg, effWelcome.signature_hex),
+    true,
+  );
+  await engine.handleWebSocketMessage(effectsWs, JSON.stringify({ kind: "ping", ts_ms: clockMs }));
+  assert.equal(JSON.parse(effectsWs.sent[1]).kind, "pong");
+
+  const rpcPromise = engine.invokeEffectsRpc({ op: "workspace_head" });
+  const rpcReq = JSON.parse(effectsWs.sent[2]) as { kind: string; stream_id: string };
+  assert.equal(rpcReq.kind, "effects_rpc_request");
+  await engine.handleWebSocketMessage(
+    effectsWs,
+    JSON.stringify({
+      kind: "effects_rpc_response",
+      stream_id: rpcReq.stream_id,
+      envelope: { head: "abc123" },
+    }),
+  );
+  assert.deepEqual(await rpcPromise, { head: "abc123" });
+
+  const gwWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("gateway", gwWs);
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          gateway_id: "gw-res-1",
+          nonce_hex: "42".repeat(32),
+          peer_id: "gw-home",
+          protocol_version: 1,
+          public_key_hex: gatewayKp.publicKeyHex,
+          role: "gateway",
+          timestamp_unix_ms: clockMs,
+        },
+        "gateway",
+        gatewayKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(gwWs.sent[0]).kind, "tunnel_welcome");
+  const gwHttpPromise = engine.invokeGatewayHttp("gw-res-1", "GET", "/control/v1/marks");
+  const gwHttpReq = JSON.parse(gwWs.sent[1]) as { kind: string; request_id: string };
+  assert.equal(gwHttpReq.kind, "gateway_http_request");
+  await engine.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify({
+      kind: "gateway_http_response",
+      request_id: gwHttpReq.request_id,
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body_b64: Buffer.from("[]").toString("base64"),
+    }),
+  );
+  const gwHttpResp = await gwHttpPromise;
+  assert.equal(gwHttpResp.status, 200);
+
+  // Unpinned tunnel peer is refused with `tunnel_refuse` (`unknown_peer`) and closed.
+  const rogueWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("gateway", rogueWs);
+  await engine.handleWebSocketMessage(
+    rogueWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          gateway_id: "gw-rogue",
+          nonce_hex: "43".repeat(32),
+          peer_id: "rogue",
+          protocol_version: 1,
+          public_key_hex: rogueKp.publicKeyHex,
+          role: "gateway",
+          timestamp_unix_ms: clockMs,
+        },
+        "gateway",
+        rogueKp.privateKey,
+      ),
+    ),
+  );
+  const rogueRefuse = JSON.parse(rogueWs.sent[0]) as { kind: string; code: string };
+  assert.equal(rogueRefuse.kind, "tunnel_refuse");
+  assert.equal(rogueRefuse.code, "unknown_peer");
+  assert.equal(rogueWs.closed?.code, 1008);
+
+  // 5. Execution submit, principal spend cap persistence, approval guidance, live steering, compare, audit, SSE.
+  assert.equal(
+    (
+      await apiCall("POST", "/api/v1/executions", submitterTok, {
+        execution_id: "ex-bad",
+        workflow_name: "ship-it",
+        repo: "org/unauthorized",
+      })
+    ).status,
+    403,
+  );
+  const sub1 = await apiCall("POST", "/api/v1/executions", submitterTok, {
+    execution_id: "ex-1",
+    workflow_name: "ship-it",
+    repo: "org/kata",
+    stage_ids: ["review"],
+  });
+  assert.equal(sub1.status, 201);
+  const sub2 = await apiCall("POST", "/api/v1/executions", submitterTok, {
+    execution_id: "ex-2",
+    workflow_name: "ship-it",
+    repo: "org/kata",
+    stage_ids: ["review"],
+  });
+  assert.equal(sub2.status, 201);
+
+  // Verify tighten-only `principal:alice` spend cap persisted in DO SQLite.
+  const capRow = db
+    .prepare("SELECT cost_limit_micros FROM gateway_budget_scopes WHERE scope_id = 'principal:alice'")
+    .get() as { cost_limit_micros: number };
+  assert.equal(capRow.cost_limit_micros, 2_000_000);
+
+  // Park approval gate -> approve with guidance -> verify secret guidance never leaks into audit log.
+  engine.parkApprovalGate({
+    execution_id: "ex-1",
+    gate_id: "gate-1",
+    assignment_id: "att-1",
+    stage_name: "review",
+    reason: "needs sign-off",
+  });
+  const approvalsResp = await apiCall("GET", "/api/v1/approvals", viewerTok);
+  assert.equal(approvalsResp.status, 200);
+  assert.equal(((await approvalsResp.json()) as { approvals: unknown[] }).approvals.length, 1);
+
+  const approveResp = await apiCall("POST", "/api/v1/approvals/gate-1/approve", operatorTok, {
+    guidance: "CONFIDENTIAL-GUIDANCE-TOKEN-9942: add property tests",
+  });
+  assert.equal(approveResp.status, 200);
+
+  // Mark stage running on node-1 so live steering delivers to node-1 WS.
+  db.prepare("UPDATE executions SET stages_json = ? WHERE execution_id = 'ex-1'").run(
+    JSON.stringify([
+      {
+        stage_id: "review",
+        status: "running",
+        attempt_id: "att-live-1",
+        node_id: "node-1",
+        cost_micro_usd: 400,
+        input_tokens: 50,
+        output_tokens: 25,
+      },
+    ]),
+  );
+  const steerResp = await apiCall("POST", "/api/v1/executions/ex-1/steer", operatorTok, {
+    guidance: "focus on error handling",
+  });
+  assert.equal(steerResp.status, 200);
+  const steerBody = (await steerResp.json()) as { seq: number; delivered: boolean };
+  assert.equal(steerBody.seq, 2);
+  assert.equal(steerBody.delivered, true);
+  assert.ok(
+    nodeWs.sent.some((m) => m.includes('"kind":"steer"') && m.includes('"seq":2')),
+    "live steering must forward steer control frame to connected worker WS",
+  );
+
+  // Audit log is Admin-only and NEVER leaks raw guidance text.
+  assert.equal((await apiCall("GET", "/api/v1/audit", operatorTok)).status, 403);
+  const auditResp = await apiCall("GET", "/api/v1/audit", adminTok);
+  assert.equal(auditResp.status, 200);
+  const auditText = await auditResp.text();
+  assert.ok(!auditText.includes("CONFIDENTIAL-GUIDANCE-TOKEN-9942"));
+  assert.ok(auditText.includes("blake3="));
+
+  // Cancel latch + compare + SSE events.
+  assert.equal((await apiCall("POST", "/api/v1/executions/ex-2/cancel", submitterTok)).status, 200);
+  const compareResp = await apiCall("GET", "/api/v1/executions/compare?ids=ex-1,ex-2", viewerTok);
+  assert.equal(compareResp.status, 200);
+  const cmpBody = (await compareResp.json()) as { executions: unknown[]; delta: { all_same_status: boolean } };
+  assert.equal(cmpBody.executions.length, 2);
+  assert.equal(cmpBody.delta.all_same_status, false);
+
+  const sseResp = await apiCall("GET", "/api/v1/events", viewerTok);
+  assert.equal(sseResp.status, 200);
+  assert.equal(sseResp.headers.get("content-type"), "text/event-stream");
+  assert.ok((await sseResp.text()).includes("event: transition"));
+
+  // 6. DO `alarm()` lease expiry sweep lapses expired node-1 and closes its WS.
+  clockMs += 30_000;
+  const sweep = await engine.sweepExpiredLeases(clockMs);
+  assert.equal(sweep.expired.length, 1);
+  assert.equal(sweep.expired[0].node_id, "node-1");
+  assert.equal(nodeWs.closed?.code, 1001);
+  const leaseRow = db
+    .prepare("SELECT lapsed FROM node_leases WHERE node_id = 'node-1'")
+    .get() as { lapsed: number };
+  assert.equal(leaseRow.lapsed, 1);
+
+  // 7. Worker entrypoint + Cloudflare Access enforcement + ControlDO stub routing.
+  const controlDo = new ControlDO(
+    {
+      storage: {
+        sql: {
+          exec(query: string, ...bindings: SqlValue[]) {
+            return { toArray: () => adapter.exec(query, ...bindings) };
+          },
+        },
+        async setAlarm() {},
+      },
+    },
+    {
+      KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+      KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+      KATA_EXPECTED_RELEASE: "0.0.2+edge-test",
+      CONTROL_WASM_MODULE: wasmMod,
+    },
+  );
+  const workerEnv: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+    KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+    CF_ACCESS_SERVICE_CLIENT_ID: "svc-id-1",
+    CF_ACCESS_SERVICE_CLIENT_SECRET: "svc-secret-1",
+    CONTROL_DO: {
+      idFromName: (name: string) => {
+        assert.equal(name, CONTROL_DO_SINGLETON_NAME);
+        return name;
+      },
+      get: () => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          controlDo.fetch(input instanceof Request ? input : new Request(input, init)),
+      }),
+    },
+  };
+  assert.equal(
+    (await workerDefault.fetch(new Request("https://ctrl.example.test/api/v1/version"), workerEnv))
+      .status,
+    403,
+  );
+  const liveViewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer-live",
+    issuedAtMs: Date.now() - 10_000,
+    expiresAtMs: Date.now() + 3_600_000,
+  });
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: {
+            "cf-access-client-id": "svc-id-1",
+            "cf-access-client-secret": "svc-secret-1",
+            authorization: `Bearer ${liveViewerTok}`,
+          },
+        }),
+        workerEnv,
+      )
+    ).status,
+    200,
+  );
+
+  // 8. R2 SigV4 presigner produces deterministic query-signed URL.
+  const presigned = await presignR2ObjectUrl({
+    endpoint: "https://acct123.r2.cloudflarestorage.com",
+    bucket: "kata-cas",
+    objectKey: "blobs/sha256/abcdef",
+    method: "GET",
+    accessKeyId: "AKIAEXAMPLE",
+    secretAccessKey: "secret-example",
+    expiresSeconds: 300,
+    nowMs: 1_700_000_000_000,
+  });
+  assert.ok(presigned.startsWith("https://acct123.r2.cloudflarestorage.com/kata-cas/blobs/sha256/abcdef?"));
+  assert.ok(presigned.includes("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+  assert.ok(presigned.includes("X-Amz-Signature="));
+});

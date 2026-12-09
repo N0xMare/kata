@@ -5,6 +5,8 @@
 //! (`schemars`), serving as the single source of truth for both Topology A
 //! (`kata-control` in Rust) and Topology B (optional Layer-6 `ControlDO`).
 
+use std::collections::BTreeMap;
+
 use kata_crypto::{Signature, SigningKey, VerifyingKey};
 use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
 use schemars::JsonSchema;
@@ -29,6 +31,125 @@ pub const DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS: u64 = 1_800;
 /// Discriminator tag in [`NodeJoinRequest::frame`] distinguishing one-shot
 /// node enrollment from a [`NodeHello`] session handshake on `--node-session-listen`.
 pub const NODE_JOIN_FRAME_TAG: &str = "node_join";
+
+/// Domain prefix for digest-verified Starlark `CompileBundle` offload frames (ADR 0009).
+pub const COMPILE_BUNDLE_DIGEST_DOMAIN: &[u8] = b"kata.compile_bundle.v1\0";
+
+/// Maximum aggregate UTF-8 byte length of all source files in a `CompileBundle` frame (4 MiB).
+pub const MAX_COMPILE_BUNDLE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of source files permitted in one `CompileBundle` frame.
+pub const MAX_COMPILE_BUNDLE_FILES: usize = 256;
+
+/// Compute the canonical sorted BLAKE3 digest of a `CompileBundle` source map and entry file.
+///
+/// Matches `kata_control_core::node::compute_compile_bundle_digest` byte-for-byte.
+#[must_use]
+pub fn compute_bundle_digest(source_files: &BTreeMap<String, String>, entry_file: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(COMPILE_BUNDLE_DIGEST_DOMAIN);
+    let entry_bytes = entry_file.as_bytes();
+    hasher.update(
+        &u64::try_from(entry_bytes.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(entry_bytes);
+    hasher.update(
+        &u64::try_from(source_files.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for (path, content) in source_files {
+        let pb = path.as_bytes();
+        let cb = content.as_bytes();
+        hasher.update(&u64::try_from(pb.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(pb);
+        hasher.update(&u64::try_from(cb.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(cb);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Validate `CompileBundle` paths, aggregate source size (`<= 4 MiB`), entry presence,
+/// and BLAKE3 digest match fail-closed BEFORE any evaluation child is spawned.
+pub fn validate_compile_bundle(
+    source_files: &BTreeMap<String, String>,
+    entry_file: &str,
+    bundle_digest_hex: &str,
+) -> Result<(), String> {
+    kata_types::bundle::validate_bundle_path(entry_file).map_err(|err| err.to_string())?;
+    if source_files.is_empty() {
+        return Err("bundle_entry_missing: CompileBundle carries zero source files".to_owned());
+    }
+    if source_files.len() > MAX_COMPILE_BUNDLE_FILES {
+        return Err(format!(
+            "bundle_too_many_files: CompileBundle carries {} files, exceeding cap {MAX_COMPILE_BUNDLE_FILES}",
+            source_files.len()
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    for (path, content) in source_files {
+        kata_types::bundle::validate_bundle_path(path).map_err(|err| err.to_string())?;
+        if content.as_bytes().contains(&0) {
+            return Err(format!(
+                "bundle_invalid_content: source file {path:?} contains embedded NUL byte"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(content.len());
+        if total_bytes > MAX_COMPILE_BUNDLE_TOTAL_BYTES {
+            return Err(format!(
+                "bundle_total_bytes_exceeded: CompileBundle total size exceeds {MAX_COMPILE_BUNDLE_TOTAL_BYTES} bytes"
+            ));
+        }
+    }
+    if !source_files.contains_key(entry_file) {
+        return Err(format!(
+            "bundle_entry_missing: entry_file {entry_file:?} not present in source_files"
+        ));
+    }
+    let expected = compute_bundle_digest(source_files, entry_file);
+    if bundle_digest_hex.len() != 64 || !bundle_digest_hex.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "bundle_digest_mismatch: declared {bundle_digest_hex:?} != computed {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Typed payload of a [`ControlToNodeFrame::CompileBundle`] request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompileBundleRequest {
+    /// Correlation identifier echoed in [`CompileBundleResult`].
+    pub request_id: String,
+    /// Expected canonical sorted BLAKE3 hex digest of `(source_files, entry_file)`.
+    pub bundle_digest_hex: String,
+    /// Clean relative-path Starlark source files.
+    pub source_files: BTreeMap<String, String>,
+    /// Root entry `.star` file path within `source_files`.
+    pub entry_file: String,
+    /// Optional inputs JSON attached to the compilation request.
+    #[serde(default)]
+    pub inputs_json: serde_json::Value,
+}
+
+/// Typed payload of a [`NodeToControlFrame::BundleCompiled`] response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompileBundleResult {
+    /// Echoed correlation identifier.
+    pub request_id: String,
+    /// Echoed bundle digest hex.
+    pub bundle_digest_hex: String,
+    /// Deterministic `ExecutionProgram::program_hash` hex on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_digest_hex: Option<String>,
+    /// Serialized `ExecutionProgram` JSON on success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_json: Option<String>,
+    /// Structured error string on refusal or compilation failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 
 const fn default_intake_schema_version() -> i64 {
     INTAKE_JOURNAL_SCHEMA_VERSION
@@ -548,6 +669,22 @@ pub enum NodeToControlFrame {
         /// Requested additional cost micro-USD, if cost-budgeted.
         requested_cost_micros: Option<u64>,
     },
+    /// Result of a digest-verified Starlark bundle compile offload (ADR 0009).
+    BundleCompiled {
+        /// Echoed correlation id from [`ControlToNodeFrame::CompileBundle`].
+        request_id: String,
+        /// Echoed canonical sorted BLAKE3 bundle digest hex.
+        bundle_digest_hex: String,
+        /// Deterministic compiled program digest hex on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_digest_hex: Option<String>,
+        /// Compiled `ExecutionProgram` JSON on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_json: Option<String>,
+        /// Refusal or compilation error message on failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Control-plane decision answering a node's [`NodeToControlFrame::SliceRefillRequest`]
@@ -617,6 +754,20 @@ pub enum ControlToNodeFrame {
         slice_id: String,
         /// Refill outcome (`Granted` or `Denied`).
         outcome: SliceRefillOutcome,
+    },
+    /// Digest-verified Starlark bundle compilation offload request (ADR 0009).
+    CompileBundle {
+        /// Correlation id echoed in [`NodeToControlFrame::BundleCompiled`].
+        request_id: String,
+        /// Expected canonical sorted BLAKE3 bundle digest hex.
+        bundle_digest_hex: String,
+        /// Relative-path Starlark source map (`<= 4 MiB` total).
+        source_files: BTreeMap<String, String>,
+        /// Root entry `.star` file path within `source_files`.
+        entry_file: String,
+        /// Optional inputs JSON bound to the compile request.
+        #[serde(default)]
+        inputs_json: serde_json::Value,
     },
     /// Server-initiated immediate teardown (e.g. live revocation).
     Revoked {

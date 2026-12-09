@@ -10,7 +10,9 @@
 # in-capsule `kata` static: the first is an agent capsule's init, the second
 # what a capsule's stages exec, and a capsule's root filesystem is its Nix
 # closure plus mappings, with no dynamic loader for a glibc binary to find.
+# `wasm32-wasip1` builds `kata-control-wasm` (ADR 0009), the sans-IO Rust control
+# engine loaded by Cloudflare's `ControlDO` with zero ambient I/O or unsafe code.
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]
-targets = ["x86_64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-musl", "wasm32-wasip1"]
 profile = "minimal"

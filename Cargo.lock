@@ -3767,6 +3767,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kata-control-core"
+version = "0.0.2"
+dependencies = [
+ "blake3",
+ "chrono",
+ "hex",
+ "kata-crypto",
+ "kata-types",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "kata-control-wasm"
+version = "0.0.2"
+dependencies = [
+ "chrono",
+ "hex",
+ "kata-control-core",
+ "kata-crypto",
+ "kata-types",
+ "serde_json",
+]
+
+[[package]]
 name = "kata-core"
 version = "0.0.2"
 dependencies = [
@@ -4321,6 +4348,7 @@ dependencies = [
  "kata-core",
  "kata-crypto",
  "kata-effects-contract",
+ "kata-eval-child",
  "kata-firecracker-protocol",
  "kata-gateway-contract",
  "kata-harness-protocol",

@@ -6326,6 +6326,23 @@ cloudflare-gateway-test:
 cloudflare-gateway-deploy *args:
     node cloudflare/gateway/deploy.mjs {{args}}
 
+# Build the pure-Rust `wasm32-wasip1` control-plane engine (`kata-control-wasm.wasm`)
+# loaded by Cloudflare `ControlDO` (ADR 0009 Part 2).
+control-wasm-build:
+    cargo build -p kata-control-wasm --target wasm32-wasip1 --release
+
+# Run the zero-dependency Node TypeScript Native-vs-WASM differential parity
+# and full `ControlDO` suite (`cloudflare/control/`), plus deploy dry-run.
+cloudflare-control-test: control-wasm-build
+    cargo build -p kata-control-wasm
+    node --test cloudflare/control/src/control.test.ts
+    node cloudflare/control/deploy.mjs --dry-run
+
+# Deploy `cloudflare/control/` (Worker + SQLite ControlDO + control_wasm.wasm)
+# directly via the Cloudflare REST API (zero `wrangler` or npm install required).
+cloudflare-control-deploy *args: control-wasm-build
+    node cloudflare/control/deploy.mjs {{args}}
+
 # Refuse credentials, auth headers, bearer/OAuth tokens, cookie values, private session
 # data, email addresses and unsanitized provider payloads in committed test fixtures
 # and goldens (the `Evidence and fixtures` routing row in docs/dev/verification.md

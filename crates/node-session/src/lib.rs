@@ -48,11 +48,13 @@ pub use join_token::{
 };
 pub use kata_types::identity_dir;
 pub use protocol::{
-    ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode,
-    ControlToNodeFrame, ControlWelcome, DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS,
-    GatewaySliceGrant, HelloMode, MAX_SUSPEND_WINDOW_MS, NODE_JOIN_FRAME_TAG, NODE_SESSION_DOMAIN,
-    NODE_SESSION_PROTOCOL_VERSION, NodeAvailability, NodeHello, NodeIsolationClass,
-    NodeJoinPayload, NodeJoinRequest, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
+    COMPILE_BUNDLE_DIGEST_DOMAIN, CompileBundleRequest, CompileBundleResult, ControlJoinAccepted,
+    ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode, ControlToNodeFrame,
+    ControlWelcome, DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS, GatewaySliceGrant, HelloMode,
+    MAX_COMPILE_BUNDLE_FILES, MAX_COMPILE_BUNDLE_TOTAL_BYTES, MAX_SUSPEND_WINDOW_MS,
+    NODE_JOIN_FRAME_TAG, NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeAvailability,
+    NodeHello, NodeIsolationClass, NodeJoinPayload, NodeJoinRequest, NodeToControlFrame,
+    SettledAttempt, SliceRefillOutcome, compute_bundle_digest, validate_compile_bundle,
     validate_node_availability,
 };
 pub use ws_transport::{

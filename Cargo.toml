@@ -17,6 +17,12 @@ members = [
     # ADR 0005 Layer 5): sole process touching the jj repository and host
     # git/forge credentials over an Ed25519-authenticated RPC socket.
     "bin/kata-effects",
+    # Shared sans-IO control-plane decision core (ADR 0009 Part 2): compiles
+    # identically to native Linux and wasm32-wasip1 with zero ambient I/O.
+    "crates/control-core",
+    # Pure-Rust wasm32-wasip1 control-plane engine binary (ADR 0009 Part 2):
+    # stdin/stdout JSON bridge over kata-control-core with zero unsafe code.
+    "crates/control-wasm",
     "bin/kata-worker",
     # The OCI provider: it starts the rootless OCI container
     # `oci_bundle::spec_for` described, from the plan's `config.json` bytes, by
@@ -156,6 +162,12 @@ default-members = [
     # ADR 0005 Layer 5): sole process touching the jj repository and host
     # git/forge credentials over an Ed25519-authenticated RPC socket.
     "bin/kata-effects",
+    # Shared sans-IO control-plane decision core (ADR 0009 Part 2): compiles
+    # identically to native Linux and wasm32-wasip1 with zero ambient I/O.
+    "crates/control-core",
+    # Pure-Rust wasm32-wasip1 control-plane engine binary (ADR 0009 Part 2):
+    # stdin/stdout JSON bridge over kata-control-core with zero unsafe code.
+    "crates/control-wasm",
     "bin/kata-worker",
     "bin/kata-provider-youki",
     # Hardware-isolated Firecracker microVM execution provider (ADR 0006).
@@ -465,6 +477,7 @@ kata-release-digest = { path = "crates/release-digest" }
 kata-code-mode-host = { path = "crates/code-mode-host" }
 kata-eval-child = { path = "crates/eval-child" }
 kata-crypto = { path = "crates/crypto" }
+kata-control-core = { path = "crates/control-core" }
 kata-core = { path = "crates/core" }
 kata-transport = { path = "crates/transport" }
 kata-worker = { path = "crates/worker" }

@@ -1,0 +1,500 @@
+//! Canonical ADR 0009 outbound WSS tunnel handshake and multiplexed frames.
+//!
+//! Shared wire contract matched byte-for-byte by `kata-effects`,
+//! `kata-gateway`, `kata-control`, and Cloudflare's `ControlDO`:
+//!
+//! * `/internal/effects-ws`: domain `b"kata.effects.tunnel.v1\0"`, `role = "effects"`
+//! * `/internal/gateway-ws`: domain `b"kata.gateway.tunnel.v1\0"`, `role = "gateway"`, non-empty `gateway_id`
+//! * Canonical signing bytes:
+//!   - `TunnelHello`: `DOMAIN || b"hello\0" || canonical_json(payload)`
+//!   - `TunnelWelcome`: `DOMAIN || b"welcome\0" || canonical_json(payload)`
+
+use kata_crypto::{Signature, SigningKey, VerifyingKey};
+use kata_types::idempotency::canonicalize_args;
+use serde::{Deserialize, Serialize};
+
+/// Wire version of the ADR 0009 outbound tunnel protocol.
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 1;
+
+/// Domain prefix for `/internal/effects-ws` Ed25519 tunnel handshakes.
+pub const EFFECTS_TUNNEL_DOMAIN: &[u8] = b"kata.effects.tunnel.v1\0";
+
+/// Domain prefix for `/internal/gateway-ws` Ed25519 tunnel handshakes.
+pub const GATEWAY_TUNNEL_DOMAIN: &[u8] = b"kata.gateway.tunnel.v1\0";
+
+/// Maximum clock skew accepted on `TunnelHello` timestamps (5 minutes).
+pub const MAX_TUNNEL_TIMESTAMP_SKEW_MS: u64 = 5 * 60 * 1_000;
+
+/// Authenticated tunnel peer role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelRole {
+    Effects,
+    Gateway,
+}
+
+impl TunnelRole {
+    /// Domain separation prefix for this tunnel role.
+    #[must_use]
+    pub const fn domain(self) -> &'static [u8] {
+        match self {
+            Self::Effects => EFFECTS_TUNNEL_DOMAIN,
+            Self::Gateway => GATEWAY_TUNNEL_DOMAIN,
+        }
+    }
+
+    /// Canonical snake_case role string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Effects => "effects",
+            Self::Gateway => "gateway",
+        }
+    }
+}
+
+/// Unsigned payload signed by the peer in [`TunnelHello`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelHelloPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
+    pub nonce_hex: String,
+    pub peer_id: String,
+    pub protocol_version: u32,
+    pub public_key_hex: String,
+    pub role: TunnelRole,
+    pub timestamp_unix_ms: u64,
+}
+
+/// First frame sent by an outbound-dialing `kata-effects` or `kata-gateway` peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelHello {
+    pub kind: String,
+    pub payload: TunnelHelloPayload,
+    pub signature_hex: String,
+}
+
+/// Unsigned payload signed by control plane in [`TunnelWelcome`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelWelcomePayload {
+    pub control_nonce_hex: String,
+    pub control_public_key_hex: String,
+    pub peer_nonce_hex: String,
+    pub protocol_version: u32,
+    pub role: TunnelRole,
+    pub timestamp_unix_ms: u64,
+}
+
+/// Signed acceptance frame returned by control plane on `/internal/{effects,gateway}-ws`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelWelcome {
+    pub kind: String,
+    pub payload: TunnelWelcomePayload,
+    pub signature_hex: String,
+}
+
+/// Machine-readable refusal frame returned on handshake failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelRefuse {
+    pub kind: String,
+    pub code: String,
+    pub reason: String,
+}
+
+/// Post-welcome multiplexed tunnel frames (ADR 0009).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TunnelFrame {
+    EffectsRpcRequest {
+        stream_id: String,
+        envelope: serde_json::Value,
+    },
+    EffectsRpcResponse {
+        stream_id: String,
+        envelope: serde_json::Value,
+    },
+    GatewayHttpRequest {
+        request_id: String,
+        method: String,
+        path_and_query: String,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    GatewayHttpResponse {
+        request_id: String,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    Ping {
+        ts_ms: u64,
+    },
+    Pong {
+        ts_ms: u64,
+    },
+}
+
+/// Input to [`verify_tunnel_hello`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelHelloRequest {
+    pub expected_role: TunnelRole,
+    pub hello: TunnelHello,
+    /// Pinned allowed peer Ed25519 verifying keys (64 hex chars each).
+    pub pinned_peer_public_keys_hex: Vec<String>,
+    /// Control plane's Ed25519 signing seed (64 hex chars).
+    pub control_signing_key_hex: String,
+    /// Explicit 32-byte random nonce (64 hex chars) for `control_nonce_hex`.
+    pub rng_hex: String,
+    /// Explicit control-plane wall clock in Unix milliseconds.
+    pub now_ms: u64,
+}
+
+/// Result of [`verify_tunnel_hello`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TunnelHandshakeOutcome {
+    Welcome {
+        welcome: TunnelWelcome,
+        peer_id: String,
+        peer_public_key_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_id: Option<String>,
+    },
+    Refuse {
+        refuse: TunnelRefuse,
+    },
+}
+
+/// Compute canonical signing bytes for [`TunnelHelloPayload`]:
+/// `DOMAIN || b"hello\0" || canonical_json(payload)`.
+pub fn tunnel_hello_signing_bytes(payload: &TunnelHelloPayload) -> Result<Vec<u8>, String> {
+    let value =
+        serde_json::to_value(payload).map_err(|e| format!("serialize TunnelHelloPayload: {e}"))?;
+    let canonical = canonicalize_args(&value);
+    let domain = payload.role.domain();
+    let mut out = Vec::with_capacity(domain.len() + 6 + canonical.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(b"hello\0");
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Compute canonical signing bytes for [`TunnelWelcomePayload`]:
+/// `DOMAIN || b"welcome\0" || canonical_json(payload)`.
+pub fn tunnel_welcome_signing_bytes(payload: &TunnelWelcomePayload) -> Result<Vec<u8>, String> {
+    let value = serde_json::to_value(payload)
+        .map_err(|e| format!("serialize TunnelWelcomePayload: {e}"))?;
+    let canonical = canonicalize_args(&value);
+    let domain = payload.role.domain();
+    let mut out = Vec::with_capacity(domain.len() + 8 + canonical.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(b"welcome\0");
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Sign a [`TunnelHelloPayload`] using `peer_key`.
+pub fn sign_tunnel_hello(
+    payload: TunnelHelloPayload,
+    peer_key: &SigningKey,
+) -> Result<TunnelHello, String> {
+    let msg = tunnel_hello_signing_bytes(&payload)?;
+    let sig = peer_key.sign(&msg);
+    Ok(TunnelHello {
+        kind: "tunnel_hello".to_owned(),
+        payload,
+        signature_hex: hex::encode(sig.to_bytes()),
+    })
+}
+
+/// Verify a [`TunnelWelcome`] against a pinned control verifying key and peer nonce.
+pub fn verify_tunnel_welcome(
+    welcome: &TunnelWelcome,
+    expected_role: TunnelRole,
+    expected_control_key: &VerifyingKey,
+    expected_peer_nonce_hex: &str,
+) -> Result<(), String> {
+    if welcome.kind != "tunnel_welcome" {
+        return Err(format!("unexpected welcome kind {:?}", welcome.kind));
+    }
+    if welcome.payload.protocol_version != TUNNEL_PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported tunnel protocol_version {}",
+            welcome.payload.protocol_version
+        ));
+    }
+    if welcome.payload.role != expected_role {
+        return Err(format!(
+            "tunnel welcome role {} != expected {}",
+            welcome.payload.role.as_str(),
+            expected_role.as_str()
+        ));
+    }
+    if welcome.payload.peer_nonce_hex != expected_peer_nonce_hex {
+        return Err("tunnel welcome peer_nonce_hex mismatch".to_owned());
+    }
+    let claimed_key = decode_verifying_key(&welcome.payload.control_public_key_hex)?;
+    if claimed_key != *expected_control_key {
+        return Err("tunnel welcome control_public_key_hex mismatch".to_owned());
+    }
+    let sig = decode_signature(&welcome.signature_hex)?;
+    let msg = tunnel_welcome_signing_bytes(&welcome.payload)?;
+    expected_control_key
+        .verify(&msg, &sig)
+        .map_err(|e| format!("invalid TunnelWelcome signature: {e}"))
+}
+
+/// Verify an inbound [`TunnelHello`] fail-closed and return a signed [`TunnelWelcome`]
+/// or structured [`TunnelRefuse`].
+#[must_use]
+pub fn verify_tunnel_hello(req: &TunnelHelloRequest) -> TunnelHandshakeOutcome {
+    let refuse = |code: &str, reason: String| TunnelHandshakeOutcome::Refuse {
+        refuse: TunnelRefuse {
+            kind: "tunnel_refuse".to_owned(),
+            code: code.to_owned(),
+            reason,
+        },
+    };
+
+    if req.hello.kind != "tunnel_hello" {
+        return refuse(
+            "invalid_frame",
+            format!("expected kind 'tunnel_hello', got {:?}", req.hello.kind),
+        );
+    }
+    let p = &req.hello.payload;
+    if p.protocol_version != TUNNEL_PROTOCOL_VERSION {
+        return refuse(
+            "unsupported_protocol",
+            format!(
+                "unsupported tunnel protocol_version {}, expected {TUNNEL_PROTOCOL_VERSION}",
+                p.protocol_version
+            ),
+        );
+    }
+    if p.role != req.expected_role {
+        return refuse(
+            "role_mismatch",
+            format!(
+                "tunnel hello role {} does not match endpoint role {}",
+                p.role.as_str(),
+                req.expected_role.as_str()
+            ),
+        );
+    }
+    if p.peer_id.trim().is_empty() {
+        return refuse("invalid_payload", "peer_id must not be empty".to_owned());
+    }
+    if !is_valid_32_byte_hex(&p.nonce_hex) {
+        return refuse(
+            "invalid_payload",
+            "nonce_hex must be 64 hex chars (32 bytes)".to_owned(),
+        );
+    }
+    match req.expected_role {
+        TunnelRole::Gateway => match p.gateway_id.as_deref() {
+            Some(gw) if !gw.trim().is_empty() => {}
+            _ => {
+                return refuse(
+                    "missing_gateway_id",
+                    "gateway tunnel requires a non-empty gateway_id".to_owned(),
+                );
+            }
+        },
+        TunnelRole::Effects => {
+            if p.gateway_id.is_some() {
+                return refuse(
+                    "invalid_payload",
+                    "effects tunnel must omit gateway_id".to_owned(),
+                );
+            }
+        }
+    }
+
+    if req.now_ms.abs_diff(p.timestamp_unix_ms) > MAX_TUNNEL_TIMESTAMP_SKEW_MS {
+        return refuse(
+            "timestamp_skew",
+            format!(
+                "tunnel hello timestamp {} outside +/-{MAX_TUNNEL_TIMESTAMP_SKEW_MS}ms window around {}",
+                p.timestamp_unix_ms, req.now_ms
+            ),
+        );
+    }
+
+    let peer_key = match decode_verifying_key(&p.public_key_hex) {
+        Ok(k) => k,
+        Err(reason) => return refuse("invalid_public_key", reason),
+    };
+    let pinned_match = req
+        .pinned_peer_public_keys_hex
+        .iter()
+        .filter_map(|hex_k| decode_verifying_key(hex_k).ok())
+        .any(|pinned| pinned == peer_key);
+    if !pinned_match {
+        return refuse(
+            "unknown_peer",
+            "peer public key is not in pinned tunnel allowlist".to_owned(),
+        );
+    }
+
+    let sig = match decode_signature(&req.hello.signature_hex) {
+        Ok(s) => s,
+        Err(reason) => return refuse("invalid_signature", reason),
+    };
+    let msg = match tunnel_hello_signing_bytes(p) {
+        Ok(m) => m,
+        Err(reason) => return refuse("invalid_payload", reason),
+    };
+    if let Err(err) = peer_key.verify(&msg, &sig) {
+        return refuse(
+            "invalid_signature",
+            format!("TunnelHello signature verification failed: {err}"),
+        );
+    }
+
+    if !is_valid_32_byte_hex(&req.rng_hex) {
+        return refuse(
+            "internal_error",
+            "control rng_hex must be 64 hex chars (32 bytes)".to_owned(),
+        );
+    }
+    let control_sk = match decode_signing_key(&req.control_signing_key_hex) {
+        Ok(k) => k,
+        Err(reason) => return refuse("internal_error", reason),
+    };
+    let control_vk_hex = hex::encode(control_sk.verifying_key().to_bytes());
+    let welcome_payload = TunnelWelcomePayload {
+        control_nonce_hex: req.rng_hex.to_ascii_lowercase(),
+        control_public_key_hex: control_vk_hex,
+        peer_nonce_hex: p.nonce_hex.clone(),
+        protocol_version: TUNNEL_PROTOCOL_VERSION,
+        role: req.expected_role,
+        timestamp_unix_ms: req.now_ms,
+    };
+    let welcome_msg = match tunnel_welcome_signing_bytes(&welcome_payload) {
+        Ok(m) => m,
+        Err(reason) => return refuse("internal_error", reason),
+    };
+    let welcome_sig = control_sk.sign(&welcome_msg);
+
+    TunnelHandshakeOutcome::Welcome {
+        welcome: TunnelWelcome {
+            kind: "tunnel_welcome".to_owned(),
+            payload: welcome_payload,
+            signature_hex: hex::encode(welcome_sig.to_bytes()),
+        },
+        peer_id: p.peer_id.clone(),
+        peer_public_key_hex: hex::encode(peer_key.to_bytes()),
+        gateway_id: p.gateway_id.clone(),
+    }
+}
+
+pub(crate) fn is_valid_32_byte_hex(hex_str: &str) -> bool {
+    hex_str.len() == 64 && hex::decode(hex_str).is_ok_and(|b| b.len() == 32)
+}
+
+pub(crate) fn decode_verifying_key(hex_str: &str) -> Result<VerifyingKey, String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|_| "invalid verifying key hex".to_owned())?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "verifying key must be 32 bytes".to_owned())?;
+    VerifyingKey::from_bytes(arr).map_err(|e| e.to_string())
+}
+
+pub(crate) fn decode_signing_key(hex_str: &str) -> Result<SigningKey, String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|_| "invalid signing key hex".to_owned())?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "signing key must be 32 bytes".to_owned())?;
+    Ok(SigningKey::from_seed(arr))
+}
+
+pub(crate) fn decode_signature(hex_str: &str) -> Result<Signature, String> {
+    let raw = hex::decode(hex_str.trim()).map_err(|_| "invalid signature hex".to_owned())?;
+    let arr: [u8; 64] = raw
+        .try_into()
+        .map_err(|_| "signature must be 64 bytes".to_owned())?;
+    Ok(Signature::from_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effects_and_gateway_tunnels_sign_verify_and_refuse_skew_or_unpinned() {
+        let control_sk = SigningKey::from_seed([0x11; 32]);
+        let peer_sk = SigningKey::from_seed([0x22; 32]);
+        let peer_vk_hex = hex::encode(peer_sk.verifying_key().to_bytes());
+        let now_ms = 1_700_000_000_000;
+
+        // Valid gateway tunnel.
+        let gw_hello = sign_tunnel_hello(
+            TunnelHelloPayload {
+                gateway_id: Some("gw-home-1".to_owned()),
+                nonce_hex: "aa".repeat(32),
+                peer_id: "peer-gw-1".to_owned(),
+                protocol_version: TUNNEL_PROTOCOL_VERSION,
+                public_key_hex: peer_vk_hex.clone(),
+                role: TunnelRole::Gateway,
+                timestamp_unix_ms: now_ms,
+            },
+            &peer_sk,
+        )
+        .unwrap();
+
+        let outcome = verify_tunnel_hello(&TunnelHelloRequest {
+            expected_role: TunnelRole::Gateway,
+            hello: gw_hello.clone(),
+            pinned_peer_public_keys_hex: vec![peer_vk_hex.clone()],
+            control_signing_key_hex: hex::encode(control_sk.to_bytes()),
+            rng_hex: "bb".repeat(32),
+            now_ms,
+        });
+        match outcome {
+            TunnelHandshakeOutcome::Welcome {
+                welcome,
+                gateway_id,
+                ..
+            } => {
+                assert_eq!(gateway_id.as_deref(), Some("gw-home-1"));
+                verify_tunnel_welcome(
+                    &welcome,
+                    TunnelRole::Gateway,
+                    &control_sk.verifying_key(),
+                    &"aa".repeat(32),
+                )
+                .expect("welcome signature must verify");
+            }
+            TunnelHandshakeOutcome::Refuse { refuse } => panic!("unexpected refuse: {refuse:?}"),
+        }
+
+        // Skew > 5 minutes refused.
+        let skewed = verify_tunnel_hello(&TunnelHelloRequest {
+            expected_role: TunnelRole::Gateway,
+            hello: gw_hello.clone(),
+            pinned_peer_public_keys_hex: vec![peer_vk_hex],
+            control_signing_key_hex: hex::encode(control_sk.to_bytes()),
+            rng_hex: "bb".repeat(32),
+            now_ms: now_ms + MAX_TUNNEL_TIMESTAMP_SKEW_MS + 1,
+        });
+        assert!(matches!(
+            skewed,
+            TunnelHandshakeOutcome::Refuse { ref refuse } if refuse.code == "timestamp_skew"
+        ));
+
+        // Unpinned peer refused.
+        let unpinned = verify_tunnel_hello(&TunnelHelloRequest {
+            expected_role: TunnelRole::Gateway,
+            hello: gw_hello,
+            pinned_peer_public_keys_hex: vec!["cc".repeat(32)],
+            control_signing_key_hex: hex::encode(control_sk.to_bytes()),
+            rng_hex: "bb".repeat(32),
+            now_ms,
+        });
+        assert!(matches!(
+            unpinned,
+            TunnelHandshakeOutcome::Refuse { ref refuse } if refuse.code == "unknown_peer"
+        ));
+    }
+}

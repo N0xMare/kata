@@ -154,6 +154,7 @@ pub use execution_route::{
     ExternalProviderDeclaration, declared_external_provider,
 };
 pub use health::WorkerHealthSampler;
+pub use kata_eval_child::run_if_eval_child;
 pub use provider_store::{
     EXTERNAL_PROVIDER_STORE_ENV, NODE_PROVIDER_ENV_KEYS, ProviderStore, ProvisionedProvider,
     ResolvedProvider, UnsealOnDrop, declared_provider_store_root, unseal_tree,

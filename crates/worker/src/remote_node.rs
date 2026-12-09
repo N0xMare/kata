@@ -20,8 +20,9 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use kata_crypto::{SigningKey, VerifyingKey};
 use kata_node_session::{
-    GatewaySliceGrant, HelloMode, NodeAvailability, NodeIntakeJournal, NodeSessionClientConfig,
-    RemoteNodeClient, SessionError, boottime_ns, validate_node_availability,
+    CompileBundleRequest, CompileBundleResult, GatewaySliceGrant, HelloMode, NodeAvailability,
+    NodeIntakeJournal, NodeSessionClientConfig, NodeToControlFrame, RemoteNodeClient, SessionError,
+    boottime_ns, validate_compile_bundle, validate_node_availability,
 };
 use kata_transport::WorkerSideTransport;
 use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
@@ -556,6 +557,82 @@ pub fn compute_intermittent_suspend_deadline_ns(
     )
 }
 
+/// Handle a digest-verified Starlark `CompileBundle` offload request fail-closed
+/// (ADR 0009 Part 2).
+///
+/// Validates every path (clean relative POSIX, zero `..` / absolute / NUL),
+/// aggregate source size (`<= 4 MiB`), entry presence, and canonical sorted
+/// `BLAKE3` bundle digest BEFORE spawning `kata-eval-child`.
+#[must_use]
+pub fn handle_compile_bundle_request(
+    req: &CompileBundleRequest,
+    eval_child_program: &kata_eval_child::EvalChildProgram,
+) -> CompileBundleResult {
+    if let Err(err) =
+        validate_compile_bundle(&req.source_files, &req.entry_file, &req.bundle_digest_hex)
+    {
+        return CompileBundleResult {
+            request_id: req.request_id.clone(),
+            bundle_digest_hex: req.bundle_digest_hex.clone(),
+            program_digest_hex: None,
+            program_json: None,
+            error: Some(err),
+        };
+    }
+
+    let bundle = match kata_types::bundle::SourceBundle::new(
+        req.entry_file.clone(),
+        req.source_files.clone(),
+        std::collections::BTreeMap::new(),
+        None,
+    ) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            return CompileBundleResult {
+                request_id: req.request_id.clone(),
+                bundle_digest_hex: req.bundle_digest_hex.clone(),
+                program_digest_hex: None,
+                program_json: None,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    match kata_eval_child::compile_source_bundle_confined(
+        eval_child_program,
+        kata_eval_child::EvalChildLimits::default(),
+        &bundle,
+        None,
+    ) {
+        Ok(program) => {
+            let program_digest_hex = hex::encode(program.program_hash.as_bytes());
+            match serde_json::to_string(&program) {
+                Ok(program_json) => CompileBundleResult {
+                    request_id: req.request_id.clone(),
+                    bundle_digest_hex: req.bundle_digest_hex.clone(),
+                    program_digest_hex: Some(program_digest_hex),
+                    program_json: Some(program_json),
+                    error: None,
+                },
+                Err(err) => CompileBundleResult {
+                    request_id: req.request_id.clone(),
+                    bundle_digest_hex: req.bundle_digest_hex.clone(),
+                    program_digest_hex: None,
+                    program_json: None,
+                    error: Some(format!("serialize_compiled_program: {err}")),
+                },
+            }
+        }
+        Err(err) => CompileBundleResult {
+            request_id: req.request_id.clone(),
+            bundle_digest_hex: req.bundle_digest_hex.clone(),
+            program_digest_hex: None,
+            program_json: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
 /// Upper bound on any `CLOCK_MONOTONIC` timer tick inside the reconnect loop
 /// so waking from host S3 sleep immediately re-checks `CLOCK_BOOTTIME` within
 /// <= 500 ms rather than wedging on a long monotonic sleep (ADR 0008).
@@ -845,6 +922,43 @@ impl ResumableNodeTransport {
                                             }
                                         };
                                         permit.send(control);
+                                    }
+                                    Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                            compile_req = active_client.recv_compile_request() => {
+                                match compile_req {
+                                    Ok(req) => {
+                                        let tx = active_client.bundle_compiled_sender();
+                                        let req_id = req.request_id.clone();
+                                        let digest = req.bundle_digest_hex.clone();
+                                        tokio::spawn(async move {
+                                            let result = tokio::task::spawn_blocking(move || {
+                                                handle_compile_bundle_request(
+                                                    &req,
+                                                    &kata_eval_child::EvalChildProgram::this_executable(),
+                                                )
+                                            })
+                                            .await
+                                            .unwrap_or_else(|err| CompileBundleResult {
+                                                request_id: req_id,
+                                                bundle_digest_hex: digest,
+                                                program_digest_hex: None,
+                                                program_json: None,
+                                                error: Some(format!("compile_bundle_join_error: {err}")),
+                                            });
+                                            let _ = tx
+                                                .send(NodeToControlFrame::BundleCompiled {
+                                                    request_id: result.request_id,
+                                                    bundle_digest_hex: result.bundle_digest_hex,
+                                                    program_digest_hex: result.program_digest_hex,
+                                                    program_json: result.program_json,
+                                                    error: result.error,
+                                                })
+                                                .await;
+                                        });
                                     }
                                     Err(_) => {
                                         break;

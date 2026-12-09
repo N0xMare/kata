@@ -507,6 +507,9 @@ enum ExecutionProviderCmd {
 }
 
 fn main() -> Result<()> {
+    // Re-exec hook for confined one-shot Starlark `CompileBundle` offload
+    // (ADR 0009): must run before dotenv/clap parsing.
+    kata_worker::run_if_eval_child();
     // Load operator-local `.env` if present (in cwd or ancestors). No-op
     // when absent. Populates std::env before clap parses
     // `#[arg(env = ...)]` defaults and before any config file resolves

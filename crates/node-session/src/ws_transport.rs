@@ -41,12 +41,12 @@ use crate::intake::{
     AttemptEffectClass, INTAKE_JOURNAL_SCHEMA_VERSION, IntakeEntry, settle_open_attempt,
 };
 use crate::protocol::{
-    ControlHandshakeResponse, ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse,
-    ControlRefusalCode, ControlToNodeFrame, ControlWelcome, ControlWelcomePayload,
-    GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG, NODE_SESSION_PROTOCOL_VERSION,
-    NodeAvailability, NodeHello, NodeHelloPayload, NodeIsolationClass, NodeJoinPayload,
-    NodeJoinRequest, NodeToControlFrame, SettledAttempt, SliceRefillOutcome,
-    validate_node_availability,
+    CompileBundleRequest, CompileBundleResult, ControlHandshakeResponse, ControlJoinAccepted,
+    ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode, ControlToNodeFrame,
+    ControlWelcome, ControlWelcomePayload, GatewaySliceGrant, HelloMode, NODE_JOIN_FRAME_TAG,
+    NODE_SESSION_PROTOCOL_VERSION, NodeAvailability, NodeHello, NodeHelloPayload,
+    NodeIsolationClass, NodeJoinPayload, NodeJoinRequest, NodeToControlFrame, SettledAttempt,
+    SliceRefillOutcome, validate_node_availability,
 };
 
 /// Optional control-plane hook that mints a per-attempt credential-free
@@ -256,6 +256,7 @@ pub struct RemoteNodeTransport {
     effective_slots_rx: watch::Receiver<u32>,
     slice_minter: Mutex<Option<Arc<dyn GatewaySliceMinter>>>,
     slice_refiller: Arc<Mutex<Option<Arc<dyn GatewaySliceRefiller>>>>,
+    pending_compiles: Arc<Mutex<HashMap<String, oneshot::Sender<CompileBundleResult>>>>,
     io_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -327,6 +328,44 @@ impl RemoteNodeTransport {
     #[must_use]
     pub fn subscribe_effective_slots(&self) -> watch::Receiver<u32> {
         self.effective_slots_rx.clone()
+    }
+
+    /// Offload a digest-verified Starlark `CompileBundle` request to this connected
+    /// remote node and await its `BundleCompiled` reply (ADR 0009).
+    pub async fn compile_bundle(
+        &self,
+        req: CompileBundleRequest,
+    ) -> Result<CompileBundleResult, SessionError> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(SessionError::Transport(
+                "remote node session is closed".to_owned(),
+            ));
+        }
+        let request_id = req.request_id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.pending_compiles.lock().insert(request_id.clone(), tx);
+        if self
+            .outbound_tx
+            .send(ControlToNodeFrame::CompileBundle {
+                request_id: req.request_id,
+                bundle_digest_hex: req.bundle_digest_hex,
+                source_files: req.source_files,
+                entry_file: req.entry_file,
+                inputs_json: req.inputs_json,
+            })
+            .await
+            .is_err()
+        {
+            self.pending_compiles.lock().remove(&request_id);
+            return Err(SessionError::Transport(
+                "remote node outbound channel closed during CompileBundle".to_owned(),
+            ));
+        }
+        rx.await.map_err(|_| {
+            SessionError::Transport(
+                "remote node session closed before BundleCompiled arrived".to_owned(),
+            )
+        })
     }
 
     /// Immediately terminate this live session upon node revocation, giving the
@@ -757,10 +796,14 @@ impl RemoteNodeSessionServer {
                 let (inbound_tx, inbound_rx) = mpsc::channel::<WorkerMessage>(CHANNEL_CAPACITY);
                 let slice_refiller: Arc<Mutex<Option<Arc<dyn GatewaySliceRefiller>>>> =
                     Arc::new(Mutex::new(None));
+                let pending_compiles: Arc<
+                    Mutex<HashMap<String, oneshot::Sender<CompileBundleResult>>>,
+                > = Arc::new(Mutex::new(HashMap::new()));
 
                 let task_alive = Arc::clone(&alive);
                 let task_lease = Arc::clone(&lease_tracker);
                 let task_refiller = Arc::clone(&slice_refiller);
+                let task_compiles = Arc::clone(&pending_compiles);
                 let task_node = node.clone();
                 let lease_ttl_ms = self.config.lease_ttl_ms;
                 let outbound_tx_for_renew = outbound_tx.clone();
@@ -882,6 +925,25 @@ impl RemoteNodeSessionServer {
                                                         .await;
                                                 });
                                             }
+                                            NodeToControlFrame::BundleCompiled {
+                                                request_id,
+                                                bundle_digest_hex,
+                                                program_digest_hex,
+                                                program_json,
+                                                error,
+                                            } => {
+                                                if let Some(tx) =
+                                                    task_compiles.lock().remove(&request_id)
+                                                {
+                                                    let _ = tx.send(CompileBundleResult {
+                                                        request_id,
+                                                        bundle_digest_hex,
+                                                        program_digest_hex,
+                                                        program_json,
+                                                        error,
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                     Message::Ping(payload) => {
@@ -894,6 +956,7 @@ impl RemoteNodeSessionServer {
                         }
                     }
                     task_alive.store(false, Ordering::Release);
+                    task_compiles.lock().clear();
                 });
 
                 let transport = Arc::new(RemoteNodeTransport {
@@ -905,6 +968,7 @@ impl RemoteNodeSessionServer {
                     effective_slots_rx,
                     slice_minter: Mutex::new(None),
                     slice_refiller,
+                    pending_compiles,
                     io_task: Mutex::new(Some(io_task)),
                 });
 
@@ -1363,6 +1427,7 @@ pub struct RemoteNodeClient {
     outbound_tx: mpsc::Sender<NodeToControlFrame>,
     dispatch_rx: tokio::sync::Mutex<mpsc::Receiver<DispatchFrame>>,
     control_rx: tokio::sync::Mutex<mpsc::Receiver<WorkerControl>>,
+    compile_rx: tokio::sync::Mutex<mpsc::Receiver<CompileBundleRequest>>,
     gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
     pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>>,
     unconfirmed_durable: Arc<Mutex<VecDeque<(u64, WorkerMessage)>>>,
@@ -1604,6 +1669,7 @@ impl RemoteNodeClient {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<NodeToControlFrame>(CHANNEL_CAPACITY);
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<DispatchFrame>(CHANNEL_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel::<WorkerControl>(CHANNEL_CAPACITY);
+        let (compile_tx, compile_rx) = mpsc::channel::<CompileBundleRequest>(32);
         let pending_refills: Arc<Mutex<HashMap<String, oneshot::Sender<SliceRefillOutcome>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let unconfirmed_durable: Arc<Mutex<VecDeque<(u64, WorkerMessage)>>> =
@@ -1631,8 +1697,8 @@ impl RemoteNodeClient {
                 }
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -1708,6 +1774,24 @@ impl RemoteNodeClient {
                                             let _ = tx.send(outcome);
                                         }
                                     }
+                                    ControlToNodeFrame::CompileBundle {
+                                        request_id,
+                                        bundle_digest_hex,
+                                        source_files,
+                                        entry_file,
+                                        inputs_json,
+                                    } => {
+                                        let req = CompileBundleRequest {
+                                            request_id,
+                                            bundle_digest_hex,
+                                            source_files,
+                                            entry_file,
+                                            inputs_json,
+                                        };
+                                        if compile_tx.send(req).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                     ControlToNodeFrame::Revoked { .. } => {
                                         io_revoked.store(true, Ordering::Release);
                                         break;
@@ -1775,6 +1859,7 @@ impl RemoteNodeClient {
             outbound_tx,
             dispatch_rx: tokio::sync::Mutex::new(dispatch_rx),
             control_rx: tokio::sync::Mutex::new(control_rx),
+            compile_rx: tokio::sync::Mutex::new(compile_rx),
             gateway_slices,
             pending_refills,
             unconfirmed_durable,
@@ -1866,11 +1951,46 @@ impl RemoteNodeClient {
         *self.lease_deadline_rx.borrow()
     }
 
-    /// Watch receiver yielding every newly granted `CLOCK_BOOTTIME` deadline `D`
-    /// so the node can push `SupervisorFrame::LeaseUntil` to `kata-provider-youki`.
+    /// Subscribe to live lease deadline updates (`CLOCK_BOOTTIME` ns).
     #[must_use]
     pub fn subscribe_lease_deadlines(&self) -> watch::Receiver<u64> {
         self.lease_deadline_rx.clone()
+    }
+
+    /// Receive the next digest-verified Starlark [`CompileBundleRequest`] from control plane.
+    pub async fn recv_compile_request(&self) -> Result<CompileBundleRequest, SessionError> {
+        let mut rx = self.compile_rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| SessionError::Transport("remote node compile channel closed".to_owned()))
+    }
+
+    /// Send a [`CompileBundleResult`] (`BundleCompiled`) back to control plane.
+    pub async fn send_bundle_compiled(
+        &self,
+        result: CompileBundleResult,
+    ) -> Result<(), SessionError> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(SessionError::Transport(
+                "remote node session is closed".to_owned(),
+            ));
+        }
+        self.outbound_tx
+            .send(NodeToControlFrame::BundleCompiled {
+                request_id: result.request_id,
+                bundle_digest_hex: result.bundle_digest_hex,
+                program_digest_hex: result.program_digest_hex,
+                program_json: result.program_json,
+                error: result.error,
+            })
+            .await
+            .map_err(|_| SessionError::Transport("remote node outbound channel closed".to_owned()))
+    }
+
+    /// Cheap clonable sender for returning `BundleCompiled` frames from background compile tasks.
+    #[must_use]
+    pub fn bundle_compiled_sender(&self) -> mpsc::Sender<NodeToControlFrame> {
+        self.outbound_tx.clone()
     }
 }
 

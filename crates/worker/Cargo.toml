@@ -18,6 +18,7 @@ kata-crypto.workspace = true
 kata-content-contract.workspace = true
 kata-content-plane.workspace = true
 kata-build-cache-proxy.workspace = true
+kata-eval-child.workspace = true
 kata-gateway-contract.workspace = true
 kata-node-session.workspace = true
 kata-transport = { path = "../transport" }

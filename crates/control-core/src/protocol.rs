@@ -1,0 +1,154 @@
+//! Single sans-IO command dispatch boundary for native Rust and `control-wasm`.
+//!
+//! Every command carries explicit timestamps (`now_ms`) and entropy (`rng_hex`)
+//! with zero ambient clock, RNG, environment, or I/O dependencies.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{AuthDecision, AuthRequest, authorize_request};
+use crate::dag::{
+    AdmitExecutionCommand, AdmitExecutionDecision, CompareExecutionsCommand,
+    CompareExecutionsDecision, DispatchStageCommand, DispatchStageDecision,
+    MutateExecutionLatchCommand, MutateExecutionLatchDecision, ParkApprovalGateCommand,
+    ParkApprovalGateDecision, RecordLiveSteeringCommand, RecordLiveSteeringDecision,
+    ResolveApprovalGateCommand, ResolveApprovalGateDecision, admit_execution, compare_executions,
+    dispatch_stage, mutate_execution_latch, park_approval_gate, record_live_steering,
+    resolve_approval_gate,
+};
+use crate::escrow::{
+    MintSliceCommand, MintSliceDecision, ReconcileGatewayCommand, ReconcileGatewayDecision,
+    RefillSliceCommand, RefillSliceDecision, SettleSliceCommand, SettleSliceDecision, mint_slice,
+    reconcile_gateway_generation, refill_slice, settle_slice,
+};
+use crate::node::{
+    LeaseExpiryDecision, LeaseExpiryRequest, NodeHandshakeOutcome, NodeHelloRequest,
+    compute_compile_bundle_digest, evaluate_lease_expiry, verify_node_hello,
+};
+use crate::placement::{PlacementDecision, PlacementNode, PlacementRequest, place_stage};
+use crate::schema::{ControlSchemaSpec, control_schema_spec};
+use crate::tunnel::{TunnelHandshakeOutcome, TunnelHelloRequest, verify_tunnel_hello};
+
+/// Placement command combining stage demand with candidate node inventory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceStageCommand {
+    pub request: PlacementRequest,
+    pub nodes: Vec<PlacementNode>,
+}
+
+/// Command to compute canonical sorted BLAKE3 `CompileBundle` digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeBundleDigestCommand {
+    pub source_files: BTreeMap<String, String>,
+    pub entry_file: String,
+}
+
+/// Complete tagged command surface accepted by [`dispatch`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlCoreCommand {
+    GetSchema,
+    AuthorizeRequest(AuthRequest),
+    VerifyNodeHello(Box<NodeHelloRequest>),
+    EvaluateLeaseExpiry(LeaseExpiryRequest),
+    ComputeBundleDigest(ComputeBundleDigestCommand),
+    VerifyTunnelHello(TunnelHelloRequest),
+    PlaceStage(PlaceStageCommand),
+    EscrowMintSlice(MintSliceCommand),
+    EscrowRefillSlice(RefillSliceCommand),
+    EscrowSettleSlice(SettleSliceCommand),
+    EscrowReconcileGateway(ReconcileGatewayCommand),
+    AdmitExecution(AdmitExecutionCommand),
+    DispatchStage(DispatchStageCommand),
+    ParkApprovalGate(ParkApprovalGateCommand),
+    ResolveApprovalGate(ResolveApprovalGateCommand),
+    RecordLiveSteering(RecordLiveSteeringCommand),
+    MutateExecutionLatch(MutateExecutionLatchCommand),
+    CompareExecutions(CompareExecutionsCommand),
+}
+
+/// Complete tagged response surface emitted by [`dispatch`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlCoreResponse {
+    Schema(ControlSchemaSpec),
+    Auth(AuthDecision),
+    NodeHandshake(Box<NodeHandshakeOutcome>),
+    LeaseExpiry(LeaseExpiryDecision),
+    BundleDigest { bundle_digest_hex: String },
+    TunnelHandshake(TunnelHandshakeOutcome),
+    Placement(PlacementDecision),
+    EscrowMint(MintSliceDecision),
+    EscrowRefill(RefillSliceDecision),
+    EscrowSettle(SettleSliceDecision),
+    EscrowReconcile(ReconcileGatewayDecision),
+    AdmitExecution(AdmitExecutionDecision),
+    DispatchStage(DispatchStageDecision),
+    ParkApprovalGate(ParkApprovalGateDecision),
+    ResolveApprovalGate(ResolveApprovalGateDecision),
+    RecordLiveSteering(RecordLiveSteeringDecision),
+    MutateExecutionLatch(MutateExecutionLatchDecision),
+    CompareExecutions(CompareExecutionsDecision),
+    Error { code: String, message: String },
+}
+
+/// Pure, deterministic sans-IO dispatch entrypoint shared by native Rust and
+/// `wasm32-wasip1` `ControlDO`.
+#[must_use]
+pub fn dispatch(cmd: ControlCoreCommand) -> ControlCoreResponse {
+    match cmd {
+        ControlCoreCommand::GetSchema => ControlCoreResponse::Schema(control_schema_spec()),
+        ControlCoreCommand::AuthorizeRequest(req) => {
+            ControlCoreResponse::Auth(authorize_request(&req))
+        }
+        ControlCoreCommand::VerifyNodeHello(req) => {
+            ControlCoreResponse::NodeHandshake(Box::new(verify_node_hello(&req)))
+        }
+        ControlCoreCommand::EvaluateLeaseExpiry(req) => {
+            ControlCoreResponse::LeaseExpiry(evaluate_lease_expiry(&req))
+        }
+        ControlCoreCommand::ComputeBundleDigest(req) => ControlCoreResponse::BundleDigest {
+            bundle_digest_hex: compute_compile_bundle_digest(&req.source_files, &req.entry_file),
+        },
+        ControlCoreCommand::VerifyTunnelHello(req) => {
+            ControlCoreResponse::TunnelHandshake(verify_tunnel_hello(&req))
+        }
+        ControlCoreCommand::PlaceStage(cmd) => {
+            ControlCoreResponse::Placement(place_stage(&cmd.request, &cmd.nodes))
+        }
+        ControlCoreCommand::EscrowMintSlice(cmd) => {
+            ControlCoreResponse::EscrowMint(mint_slice(&cmd))
+        }
+        ControlCoreCommand::EscrowRefillSlice(cmd) => {
+            ControlCoreResponse::EscrowRefill(refill_slice(&cmd))
+        }
+        ControlCoreCommand::EscrowSettleSlice(cmd) => {
+            ControlCoreResponse::EscrowSettle(settle_slice(&cmd))
+        }
+        ControlCoreCommand::EscrowReconcileGateway(cmd) => {
+            ControlCoreResponse::EscrowReconcile(reconcile_gateway_generation(&cmd))
+        }
+        ControlCoreCommand::AdmitExecution(cmd) => {
+            ControlCoreResponse::AdmitExecution(admit_execution(&cmd))
+        }
+        ControlCoreCommand::DispatchStage(cmd) => {
+            ControlCoreResponse::DispatchStage(dispatch_stage(&cmd))
+        }
+        ControlCoreCommand::ParkApprovalGate(cmd) => {
+            ControlCoreResponse::ParkApprovalGate(park_approval_gate(&cmd))
+        }
+        ControlCoreCommand::ResolveApprovalGate(cmd) => {
+            ControlCoreResponse::ResolveApprovalGate(resolve_approval_gate(&cmd))
+        }
+        ControlCoreCommand::RecordLiveSteering(cmd) => {
+            ControlCoreResponse::RecordLiveSteering(record_live_steering(&cmd))
+        }
+        ControlCoreCommand::MutateExecutionLatch(cmd) => {
+            ControlCoreResponse::MutateExecutionLatch(mutate_execution_latch(&cmd))
+        }
+        ControlCoreCommand::CompareExecutions(cmd) => {
+            ControlCoreResponse::CompareExecutions(compare_executions(&cmd))
+        }
+    }
+}

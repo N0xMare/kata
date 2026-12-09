@@ -1,0 +1,22 @@
+[package]
+name = "kata-control-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Shared sans-IO control-plane core for native Linux and Cloudflare ControlDO WASM (ADR 0009)"
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+hex.workspace = true
+kata-crypto.workspace = true
+kata-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

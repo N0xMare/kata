@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kata-control",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-04-01",
+  // Never expose public *.workers.dev or per-version preview URLs for ControlDO.
+  // Route through a private zone hostname behind Cloudflare Access instead.
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CONTROL_DO",
+        "class_name": "ControlDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ControlDO"]
+    }
+  ],
+  "vars": {
+    "KATA_LEASE_TTL_MS": "20000",
+    "KATA_RENEW_INTERVAL_MS": "5000",
+    "REQUIRE_CF_ACCESS": "true"
+  }
+  // Secrets (configured via deploy.mjs / Cloudflare secrets, NEVER committed):
+  // - KATA_CONTROL_SIGNING_KEY_HEX
+  // - KATA_API_VERIFYING_KEY_HEX
+  // - KATA_EFFECTS_PEER_PUBKEYS_HEX
+  // - KATA_GATEWAY_PEER_PUBKEYS_HEX
+}
