@@ -400,6 +400,69 @@ async fn build_cache_microvm_approval_gate_honors_capability_gating_then_places_
     );
 }
 
+/// Fail-closed check: when ZERO connected workers advertise `build_cache`
+/// (even though certified `isolation:oci` and `isolation:microvm` workers are
+/// live), submitting either an unpinned or `isolation = "microvm"`
+/// `build_cache(...)` stage MUST refuse with `build_cache_worker_unavailable`
+/// and dispatch zero frames.
+#[tokio::test]
+async fn build_cache_stage_refuses_fail_closed_when_zero_workers_advertise_build_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = OciNodeRig::open(dir.path());
+    rig.declare_bound_environment();
+    rig.supervisor.unregister_worker(OCI_RIG_WORKER);
+
+    let oci_nocache = register_worker(
+        &rig,
+        "a-oci-nocache",
+        vec![
+            "agent:shell".to_owned(),
+            ISOLATION_OCI_CAPABILITY.to_owned(),
+        ],
+        8,
+    );
+    let fc_nocache = register_worker(
+        &rig,
+        "b-fc-nocache",
+        vec![
+            "agent:shell".to_owned(),
+            ISOLATION_MICROVM_CAPABILITY.to_owned(),
+        ],
+        8,
+    );
+
+    let unpinned_prog = compile_pack(UNPINNED_BUILD_CACHE_PACK, "build-cache-unpinned.star");
+    let err_unpinned = submit_stage(&rig, &unpinned_prog, Ulid::new())
+        .await
+        .expect_err(
+            "unpinned build_cache stage MUST refuse when zero workers advertise build_cache",
+        )
+        .to_string();
+    assert!(
+        err_unpinned.contains(BUILD_CACHE_WORKER_UNAVAILABLE),
+        "expected build_cache_worker_unavailable, got: {err_unpinned}"
+    );
+
+    let microvm_prog = compile_pack(MICROVM_BUILD_CACHE_PACK, "build-cache-microvm.star");
+    let err_microvm = submit_stage(&rig, &microvm_prog, Ulid::new())
+        .await
+        .expect_err("microvm build_cache stage MUST refuse when zero workers advertise build_cache")
+        .to_string();
+    assert!(
+        err_microvm.contains(ISOLATION_CLASS_UNAVAILABLE)
+            && err_microvm.contains(BUILD_CACHE_WORKER_UNAVAILABLE),
+        "expected isolation_class_unavailable + build_cache_worker_unavailable, got: {err_microvm}"
+    );
+
+    assert_no_frame(&oci_nocache, "a-oci-nocache").await;
+    assert_no_frame(&fc_nocache, "b-fc-nocache").await;
+    assert_eq!(
+        dispatched_transition_count(&rig),
+        0,
+        "refused build_cache placements must leave zero dispatched transitions"
+    );
+}
+
 /// Control check: an unpinned shell stage WITHOUT `build_cache` still places
 /// cleanly onto a certified `isolation:microvm` worker without `build_cache`.
 #[tokio::test]

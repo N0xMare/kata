@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use kata_content_contract::{ContentError, HEADER_AMZ_CONTENT_SHA256};
@@ -57,6 +58,20 @@ pub const FC_SNAPSHOT_MEM_NAME: &str = "mem.bin";
 const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const S3_SERVICE: &str = "s3";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+/// Maximum manifest JSON response size buffered in RAM (`WarmSnapshotManifest`
+/// and `ErofsEnvManifest`), bounding worker RSS against oversized/corrupt R2
+/// responses.
+const MAX_R2_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Maximum `ListObjectsV2` XML page size buffered in RAM.
+const MAX_R2_LIST_XML_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum error-body snippet read from non-2xx R2 responses.
+const MAX_R2_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// Monotonic intra-process counter disambiguating concurrent EROFS temp files.
+static EROFS_FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Outcome returned by [`R2ErofsEnvIndex::fetch_or_publish`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,7 +168,10 @@ impl R2StreamTransport {
             put_integrity: None,
         })?;
         let resp = self.client.head(&signed.url).send().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!("R2 HEAD `{object_key}` transport: {err}"))
+            ContentError::BackendUnavailable(format!(
+                "R2 HEAD `{object_key}` transport: {}",
+                err.without_url()
+            ))
         })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -204,7 +222,10 @@ impl R2StreamTransport {
             .send()
             .await
             .map_err(|err| {
-                ContentError::BackendUnavailable(format!("R2 PUT `{object_key}` transport: {err}"))
+                ContentError::BackendUnavailable(format!(
+                    "R2 PUT `{object_key}` transport: {}",
+                    err.without_url()
+                ))
             })?;
         check_put_status(object_key, resp).await
     }
@@ -266,14 +287,19 @@ impl R2StreamTransport {
             .await
             .map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "R2 streamed PUT `{object_key}` transport: {err}"
+                    "R2 streamed PUT `{object_key}` transport: {}",
+                    err.without_url()
                 ))
             })?;
         check_put_status(object_key, resp).await?;
         Ok((size_bytes, actual_sha256))
     }
 
-    async fn get_bytes_optional(&self, object_key: &str) -> Result<Option<Vec<u8>>, ContentError> {
+    async fn get_bytes_optional(
+        &self,
+        object_key: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, ContentError> {
         let signed = presign_s3_request(&PresignParams {
             method: "GET",
             endpoint: &self.config.endpoint,
@@ -287,22 +313,23 @@ impl R2StreamTransport {
             put_integrity: None,
         })?;
         let resp = self.client.get(&signed.url).send().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!("R2 GET `{object_key}` transport: {err}"))
+            ContentError::BackendUnavailable(format!(
+                "R2 GET `{object_key}` transport: {}",
+                err.without_url()
+            ))
         })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_snippet(resp).await;
             return Err(ContentError::BackendUnavailable(format!(
                 "R2 GET `{object_key}` failed with HTTP {status}: {body}"
             )));
         }
-        let bytes = resp.bytes().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!("R2 GET `{object_key}` body read: {err}"))
-        })?;
-        Ok(Some(bytes.to_vec()))
+        let bytes = read_bounded_response_bytes(resp, object_key, max_bytes).await?;
+        Ok(Some(bytes))
     }
 
     /// Stream an R2 object directly to `dest_path` while verifying SHA-256 and
@@ -329,7 +356,8 @@ impl R2StreamTransport {
         })?;
         let mut resp = self.client.get(&signed.url).send().await.map_err(|err| {
             ContentError::BackendUnavailable(format!(
-                "R2 streamed GET `{object_key}` transport: {err}"
+                "R2 streamed GET `{object_key}` transport: {}",
+                err.without_url()
             ))
         })?;
         let status = resp.status();
@@ -337,9 +365,23 @@ impl R2StreamTransport {
             return Ok(None);
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_snippet(resp).await;
             return Err(ContentError::BackendUnavailable(format!(
                 "R2 streamed GET `{object_key}` failed with HTTP {status}: {body}"
+            )));
+        }
+
+        // Reject mismatched `Content-Length` upfront before opening or writing `dest_path`.
+        if let Some(expected_len) = expected_size_bytes
+            && let Some(declared_len) = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            && declared_len != expected_len
+        {
+            return Err(ContentError::InvalidRequest(format!(
+                "R2 object `{object_key}` Content-Length {declared_len} != expected {expected_len}"
             )));
         }
 
@@ -363,7 +405,8 @@ impl R2StreamTransport {
         let stream_res: Result<(), ContentError> = async {
             while let Some(chunk) = resp.chunk().await.map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "R2 streamed GET `{object_key}` chunk read: {err}"
+                    "R2 streamed GET `{object_key}` chunk read: {}",
+                    err.without_url()
                 ))
             })? {
                 written = written.saturating_add(chunk.len() as u64);
@@ -438,7 +481,8 @@ impl R2StreamTransport {
             .await
             .map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "R2 DELETE `{object_key}` transport: {err}"
+                    "R2 DELETE `{object_key}` transport: {}",
+                    err.without_url()
                 ))
             })?;
         let status = resp.status();
@@ -446,7 +490,7 @@ impl R2StreamTransport {
             return Ok(false);
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_snippet(resp).await;
             return Err(ContentError::BackendUnavailable(format!(
                 "R2 DELETE `{object_key}` failed with HTTP {status}: {body}"
             )));
@@ -464,17 +508,21 @@ impl R2StreamTransport {
         loop {
             let url = self.presign_list_objects_v2(key_prefix, continuation_token.as_deref())?;
             let resp = self.client.get(&url).send().await.map_err(|err| {
-                ContentError::BackendUnavailable(format!("R2 ListObjectsV2 failed: {err}"))
+                ContentError::BackendUnavailable(format!(
+                    "R2 ListObjectsV2 failed: {}",
+                    err.without_url()
+                ))
             })?;
             let status = resp.status();
-            let body = resp.text().await.map_err(|err| {
-                ContentError::BackendUnavailable(format!("R2 ListObjectsV2 body read: {err}"))
-            })?;
             if !status.is_success() {
+                let body = read_error_body_snippet(resp).await;
                 return Err(ContentError::BackendUnavailable(format!(
                     "R2 ListObjectsV2 returned HTTP {status}: {body}"
                 )));
             }
+            let raw =
+                read_bounded_response_bytes(resp, "ListObjectsV2", MAX_R2_LIST_XML_BYTES).await?;
+            let body = String::from_utf8_lossy(&raw);
             let page = parse_list_objects_v2_xml(&body);
             keys.extend(page.keys);
             if page.is_truncated {
@@ -634,7 +682,7 @@ impl R2WarmSnapshotSync {
     ) -> Result<Option<Vec<u8>>, ContentError> {
         validate_hex64("snapshot key_hex", key_hex)?;
         self.transport
-            .get_bytes_optional(&self.manifest_key(key_hex))
+            .get_bytes_optional(&self.manifest_key(key_hex), MAX_R2_MANIFEST_BYTES)
             .await
     }
 
@@ -853,7 +901,11 @@ impl R2ErofsEnvIndex {
         environment_id: &str,
     ) -> Result<Option<ErofsEnvManifest>, ContentError> {
         let key = self.manifest_key(environment_id)?;
-        let Some(bytes) = self.transport.get_bytes_optional(&key).await? else {
+        let Some(bytes) = self
+            .transport
+            .get_bytes_optional(&key, MAX_R2_MANIFEST_BYTES)
+            .await?
+        else {
             return Ok(None);
         };
         let manifest = ErofsEnvManifest::from_json_bytes(&bytes).map_err(|err| {
@@ -870,17 +922,28 @@ impl R2ErofsEnvIndex {
         dest_path: &Path,
     ) -> Result<Option<PathBuf>, ContentError> {
         let blob_key = self.cas_blob_key(&manifest.sha256)?;
-        // Reuse already-cached local image if it already matches exact sha256.
-        if dest_path.is_file() {
-            let check_path = dest_path.to_path_buf();
-            if let Ok((sz, sha)) =
-                tokio::task::spawn_blocking(move || stat_and_sha256_regular_file(&check_path))
-                    .await
-                    .unwrap_or_else(|_| Err(ContentError::BackendUnavailable("join".to_owned())))
-                && sz == manifest.size_bytes
-                && sha == manifest.sha256
-            {
-                return Ok(Some(dest_path.to_path_buf()));
+        // Reuse already-cached local regular file if it already matches exact sha256;
+        // refuse symlinks fail-closed.
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(ContentError::InvalidRequest(format!(
+                    "refusing symlink EROFS cache destination `{}`",
+                    dest_path.display()
+                )));
+            }
+            if meta.file_type().is_file() {
+                let check_path = dest_path.to_path_buf();
+                if let Ok((sz, sha)) =
+                    tokio::task::spawn_blocking(move || stat_and_sha256_regular_file(&check_path))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ContentError::BackendUnavailable("join".to_owned()))
+                        })
+                    && sz == manifest.size_bytes
+                    && sha == manifest.sha256
+                {
+                    return Ok(Some(dest_path.to_path_buf()));
+                }
             }
         }
 
@@ -890,8 +953,9 @@ impl R2ErofsEnvIndex {
                 dest_path.display()
             ))
         })?;
+        let seq = EROFS_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".erofs-fetch-{}-{}.tmp",
+            ".erofs-fetch-{}-{}-{seq}.tmp",
             &manifest.sha256[..16],
             std::process::id()
         );
@@ -923,7 +987,8 @@ impl R2ErofsEnvIndex {
     }
 
     /// Publish a local EROFS image to `cas/<aa>/<sha256>.sha256` FIRST and then
-    /// commit `fc-envs/v1/<environment_id>.json` LAST (idempotent).
+    /// commit `fc-envs/v1/<environment_id>.json` LAST (idempotent when the
+    /// remote manifest already matches `manifest` and its CAS blob is intact).
     pub async fn publish(
         &self,
         environment_id: &str,
@@ -933,14 +998,15 @@ impl R2ErofsEnvIndex {
         let manifest_key = self.manifest_key(environment_id)?;
         let blob_key = self.cas_blob_key(&manifest.sha256)?;
 
-        if self.transport.head_object(&manifest_key).await?.is_some()
-            && self.transport.head_object(&blob_key).await?.is_some()
-        {
+        let existing_manifest = self.fetch_manifest(environment_id).await.ok().flatten();
+        let blob_matches =
+            self.transport.head_object(&blob_key).await? == Some(manifest.size_bytes);
+        if existing_manifest.as_ref() == Some(manifest) && blob_matches {
             return Ok(false);
         }
 
         // 1. Stream CAS blob FIRST (skip if already present with matching size).
-        if self.transport.head_object(&blob_key).await? != Some(manifest.size_bytes) {
+        if !blob_matches {
             let (sz, _) = self
                 .transport
                 .put_file_streamed(&blob_key, local_erofs_path, Some(&manifest.sha256))
@@ -1022,12 +1088,58 @@ impl R2ErofsEnvIndex {
     }
 }
 
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    label: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ContentError> {
+    if let Some(declared) = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        && declared > max_bytes
+    {
+        return Err(ContentError::InvalidRequest(format!(
+            "R2 response `{label}` Content-Length {declared} exceeds ceiling {max_bytes} bytes"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        ContentError::BackendUnavailable(format!(
+            "R2 GET `{label}` chunk read: {}",
+            err.without_url()
+        ))
+    })? {
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(ContentError::InvalidRequest(format!(
+                "R2 response `{label}` body exceeded ceiling {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_error_body_snippet(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_R2_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 async fn check_put_status(object_key: &str, resp: reqwest::Response) -> Result<(), ContentError> {
     let status = resp.status();
     if status.is_success() {
         return Ok(());
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_error_body_snippet(resp).await;
     if status.is_client_error() {
         return Err(ContentError::InvalidRequest(format!(
             "R2 rejected PUT `{object_key}` with HTTP {status}: {body}"
@@ -1452,5 +1564,176 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn transport_errors_redact_presigned_sigv4_urls() {
+        // Bind and immediately drop a TCP listener to obtain a guaranteed-refused port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let sentinel_ak = "AKIA_SECRET_SENTINEL_9999";
+        let cfg = R2Config {
+            endpoint: format!("http://{dead_addr}"),
+            bucket: "kata-test-bucket".to_owned(),
+            region: "auto".to_owned(),
+            access_key_id: sentinel_ak.to_owned(),
+            secret_access_key: "super-secret-key-never-leak".to_owned(),
+            presign_ttl_secs: 60,
+        };
+        let sync = R2WarmSnapshotSync::with_prefix(cfg, "redact-test").unwrap();
+        let key_hex = "a".repeat(64);
+
+        let err_head = sync.head_manifest(&key_hex).await.unwrap_err().to_string();
+        let err_get = sync
+            .fetch_manifest_bytes(&key_hex)
+            .await
+            .unwrap_err()
+            .to_string();
+        let err_list = sync
+            .list_objects_with_prefix("redact-test/")
+            .await
+            .unwrap_err()
+            .to_string();
+        let err_del = sync
+            .delete_object("redact-test/any")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        for (op, msg) in [
+            ("HEAD", err_head),
+            ("GET", err_get),
+            ("LIST", err_list),
+            ("DELETE", err_del),
+        ] {
+            assert!(
+                !msg.contains("X-Amz-") && !msg.contains(sentinel_ak),
+                "{op} transport error MUST redact presigned SigV4 URL/credentials: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_manifest_get_and_upfront_content_length_refuse_oversized_and_mismatched() {
+        let (endpoint, state) = spawn_mock_r2().await;
+        let sync =
+            R2WarmSnapshotSync::with_prefix(test_r2_config(endpoint), "bounds-test").unwrap();
+        let key_hex = "b".repeat(64);
+
+        // 1. Oversized manifest (> MAX_R2_MANIFEST_BYTES) MUST be refused before OOM.
+        let oversized = vec![b'x'; usize::try_from(MAX_R2_MANIFEST_BYTES).unwrap() + 64];
+        state
+            .objects
+            .lock()
+            .insert(sync.manifest_key(&key_hex), oversized);
+        let err = sync
+            .fetch_manifest_bytes(&key_hex)
+            .await
+            .expect_err("oversized manifest MUST be refused");
+        assert!(
+            err.to_string().contains("exceeds ceiling")
+                || err.to_string().contains("exceeded ceiling"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Mismatched Content-Length on streamed blob download MUST fail upfront
+        //    BEFORE creating dest_path!
+        let dir = tempfile::tempdir().unwrap();
+        let vmstate_dst = dir.path().join("vmstate.bin");
+        let payload = b"actual-16-bytes!";
+        state
+            .objects
+            .lock()
+            .insert(sync.vmstate_key(&key_hex), payload.to_vec());
+        let wrong_len_err = sync
+            .fetch_snapshot_blobs_to_dir(
+                &key_hex,
+                dir.path(),
+                &sha256_hex(payload),
+                (payload.len() as u64) + 100,
+                &"0".repeat(64),
+                16,
+            )
+            .await
+            .expect_err("mismatched Content-Length must refuse upfront");
+        assert!(
+            wrong_len_err.to_string().contains("Content-Length"),
+            "expected upfront Content-Length refusal, got: {wrong_len_err}"
+        );
+        assert!(
+            !vmstate_dst.exists(),
+            "upfront Content-Length refusal must NOT create destination file"
+        );
+    }
+
+    #[tokio::test]
+    async fn erofs_env_index_concurrent_fetches_and_manifest_update_publish() {
+        let (endpoint, _state) = spawn_mock_r2().await;
+        let idx = R2ErofsEnvIndex::with_prefix(test_r2_config(endpoint), "race-test").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let v1_path = dir.path().join("v1.erofs");
+        let v1_bytes = b"erofs-version-1-bytes";
+        fs::write(&v1_path, v1_bytes).unwrap();
+        let v1_sha = sha256_hex(v1_bytes);
+        let m1 = ErofsEnvManifest {
+            schema: 1,
+            label: "env-race".to_owned(),
+            system: "x86_64-linux".to_owned(),
+            sha256: v1_sha.clone(),
+            size_bytes: v1_bytes.len() as u64,
+            roots: vec!["/nix/store/aaa-v1".to_owned()],
+            path_prepend: vec!["/nix/store/aaa-v1/bin".to_owned()],
+            closure_count: 1,
+            closure_store_paths: vec!["/nix/store/aaa-v1".to_owned()],
+            busybox_path: None,
+            sh_path: Some("/nix/store/aaa-v1/bin/sh".to_owned()),
+            env_path: None,
+            ssl_cert_file: None,
+        };
+        assert!(idx.publish("env-race", &m1, &v1_path).await.unwrap());
+        // Re-publishing identical manifest + intact blob is a no-op.
+        assert!(!idx.publish("env-race", &m1, &v1_path).await.unwrap());
+
+        // Concurrent intra-process fetches targeting the same cache directory MUST NOT collide.
+        let dst = dir.path().join("shared-cache/env.erofs");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        let (r1, r2, r3) = tokio::join!(
+            idx.fetch_erofs_to_file(&m1, &dst),
+            idx.fetch_erofs_to_file(&m1, &dst),
+            idx.fetch_erofs_to_file(&m1, &dst),
+        );
+        assert!(r1.unwrap().is_some());
+        assert!(r2.unwrap().is_some());
+        assert!(r3.unwrap().is_some());
+        assert_eq!(fs::read(&dst).unwrap(), v1_bytes);
+
+        // Publishing an updated manifest (new digest/shims) for the same environment_id
+        // MUST upload the new blob and update the manifest instead of skipping on HEAD!
+        let v2_path = dir.path().join("v2.erofs");
+        let v2_bytes = b"erofs-version-2-updated-bytes";
+        fs::write(&v2_path, v2_bytes).unwrap();
+        let v2_sha = sha256_hex(v2_bytes);
+        let m2 = ErofsEnvManifest {
+            sha256: v2_sha,
+            size_bytes: v2_bytes.len() as u64,
+            roots: vec!["/nix/store/bbb-v2".to_owned()],
+            closure_store_paths: vec!["/nix/store/bbb-v2".to_owned()],
+            sh_path: Some("/nix/store/bbb-v2/bin/sh".to_owned()),
+            ..m1
+        };
+        assert!(
+            idx.publish("env-race", &m2, &v2_path).await.unwrap(),
+            "publish MUST update manifest when digest/fields changed"
+        );
+        let fetched_m2 = idx.fetch_manifest("env-race").await.unwrap().unwrap();
+        assert_eq!(fetched_m2, m2);
+
+        // Symlink at dest_path MUST be refused fail-closed!
+        let sym_dst = dir.path().join("shared-cache/sym.erofs");
+        std::os::unix::fs::symlink(&v1_path, &sym_dst).unwrap();
+        assert!(idx.fetch_erofs_to_file(&m2, &sym_dst).await.is_err());
     }
 }

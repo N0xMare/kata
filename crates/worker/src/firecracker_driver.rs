@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::str::FromStr as _;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use kata_agent::resource_bounds::{AmbiguousTeardown, TeardownOutcome, TeardownPr
 use kata_build_cache_proxy::BuildCacheMetricsSnapshot;
 use kata_content_contract::ContentPlane;
 use kata_content_plane::build_cache::BuildCacheStore;
-use kata_content_plane::firecracker_r2::{R2ErofsEnvIndex, R2WarmSnapshotSync};
+use kata_content_plane::firecracker_r2::{FetchedErofsEnv, R2ErofsEnvIndex, R2WarmSnapshotSync};
 use kata_content_plane::node_cache::NodeContentCache;
 use kata_firecracker_protocol::{
     ErofsEnvManifest, FirecrackerMeasuredBasis, FirecrackerVmPlan, VmCaptureSpec, VmStageMode,
@@ -715,6 +715,71 @@ impl FirecrackerStageDriver {
             .and_then(|g| g.clone())
     }
 
+    /// If `r2_erofs_index` is configured and `plan.env_erofs_path` is unset,
+    /// fetch and validate `fc-envs/v1/<environment_id>.json` (verifying target
+    /// system, exact `closure_store_paths`, and clean `/nix/store/...` shim
+    /// paths BEFORE downloading any blob), hydrate `env.erofs` locally, and
+    /// populate `plan.env_erofs_path`, `plan.env_erofs_sha256`, and guest shims
+    /// so nodes without local `/nix/store` closures derive the exact same
+    /// `WarmSnapshotKey` and boot cleanly.
+    async fn try_hydrate_plan_from_r2_erofs(&self, plan: &mut FirecrackerVmPlan) {
+        if plan.env_erofs_path.is_some() {
+            return;
+        }
+        let Some(ref erofs_idx) = self.r2_erofs_index else {
+            return;
+        };
+        let manifest = match erofs_idx.fetch_manifest(&plan.environment_id).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    environment_id = %plan.environment_id,
+                    %err,
+                    "failed to fetch R2 EROFS manifest; falling back to local closure build"
+                );
+                return;
+            }
+        };
+        if let Err(err) = validate_fetched_erofs_manifest(plan, &manifest) {
+            tracing::warn!(
+                environment_id = %plan.environment_id,
+                %err,
+                "refusing mismatched R2 EROFS manifest fail-closed; falling back to local build"
+            );
+            return;
+        }
+        let env_dst = local_env_erofs_cache_path(
+            Path::new(&plan.env_cache_dir),
+            &plan.environment_id,
+            &plan.closure_store_paths,
+        );
+        match erofs_idx.fetch_erofs_to_file(&manifest, &env_dst).await {
+            Ok(Some(erofs_path)) => {
+                let fetched = FetchedErofsEnv {
+                    erofs_path,
+                    manifest,
+                    from_r2: true,
+                };
+                if let Err(err) = apply_verified_fetched_erofs_to_plan(plan, &fetched) {
+                    tracing::warn!(
+                        environment_id = %plan.environment_id,
+                        %err,
+                        "refusing hydrated R2 EROFS image fail-closed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    environment_id = %plan.environment_id,
+                    %err,
+                    "failed to hydrate R2 EROFS image; falling back to local closure build"
+                );
+            }
+        }
+    }
+
     /// Resolve a verified [`PinnedWarmSnapshot`] for `plan` following the
     /// cross-node lookup hierarchy:
     /// 1. Local `WarmSnapshotStore` hit (SHA-256 + `host_cpu_compat` verified),
@@ -745,20 +810,6 @@ impl FirecrackerStageDriver {
         // a brand-new node with an empty local cache can hit R2 on turn 1.
         let mut lookup = derive_plan_snapshot_lookup(&self.basis, &executor_term, plan);
         if lookup.is_none() && (self.r2_snapshot_sync.is_some() || store.config().capture_on_miss) {
-            if plan.env_erofs_path.is_none()
-                && let Some(ref erofs_idx) = self.r2_erofs_index
-            {
-                let env_dst = local_env_erofs_cache_path(
-                    Path::new(&plan.env_cache_dir),
-                    &plan.environment_id,
-                    &plan.closure_store_paths,
-                );
-                if !env_dst.is_file() {
-                    let _ = erofs_idx
-                        .fetch_or_publish(&plan.environment_id, &env_dst, None)
-                        .await;
-                }
-            }
             let basis_c = self.basis.clone();
             let plan_c = plan.clone();
             let _ =
@@ -915,7 +966,11 @@ impl FirecrackerStageDriver {
                                 }
                             }
                         });
-                        self.pending_r2_publishes.lock().await.push(handle);
+                        {
+                            let mut pending = self.pending_r2_publishes.lock().await;
+                            pending.retain(|h| !h.is_finished());
+                            pending.push(handle);
+                        }
                     }
                     return Some((pinned, true));
                 }
@@ -1467,6 +1522,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
         if build_cache_bridge.is_active() {
             plan.build_cache_socket = Some(build_cache_sock_path.to_string_lossy().into_owned());
         }
+        self.try_hydrate_plan_from_r2_erofs(&mut plan).await;
         let (snapshot_pin, snapshot_captured) = if self.warm_snapshots.is_some() {
             let cap_spool = state_root.join("snap-capture-spool");
             match self.resolve_warm_snapshot_for_plan(&plan, &cap_spool).await {
@@ -2176,6 +2232,119 @@ impl InteractiveTeardown for FirecrackerInteractiveTeardown {
     }
 }
 
+fn validate_clean_abs_path(label: &str, raw: &str) -> KataResult<()> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_invalid_path: {label} must be non-empty without NUL"
+        )));
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_invalid_path: {label} `{raw}` must be absolute"
+        )));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(KataError::Validation(format!(
+                "r2_erofs_invalid_path: {label} `{raw}` contains forbidden traversal component"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_nix_store_guest_path(label: &str, raw: &str) -> KataResult<()> {
+    validate_clean_abs_path(label, raw)?;
+    if !raw.starts_with("/nix/store/") || raw.len() <= "/nix/store/".len() {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_invalid_store_path: {label} `{raw}` must stay under `/nix/store/`"
+        )));
+    }
+    Ok(())
+}
+
+/// Fail-closed validation of an R2-fetched [`ErofsEnvManifest`] against `plan`
+/// BEFORE downloading the EROFS blob to local disk.
+pub(crate) fn validate_fetched_erofs_manifest(
+    plan: &FirecrackerVmPlan,
+    manifest: &ErofsEnvManifest,
+) -> KataResult<()> {
+    let expected_system = format!("{}-linux", std::env::consts::ARCH);
+    if manifest.system != expected_system {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_system_mismatch: manifest system `{}` != host `{expected_system}`",
+            manifest.system
+        )));
+    }
+    let mut expected_closures = plan.closure_store_paths.clone();
+    expected_closures.sort();
+    let mut manifest_closures = manifest.closure_store_paths.clone();
+    manifest_closures.sort();
+    if manifest_closures != expected_closures {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_closure_mismatch: manifest closure_store_paths ({} entries) != plan ({} entries)",
+            manifest_closures.len(),
+            expected_closures.len()
+        )));
+    }
+    for sp in &manifest.closure_store_paths {
+        validate_nix_store_guest_path("closure_store_path", sp)?;
+    }
+    for p in &manifest.path_prepend {
+        validate_nix_store_guest_path("path_prepend", p)?;
+    }
+    for (label, opt) in [
+        ("sh_path", &manifest.sh_path),
+        ("busybox_path", &manifest.busybox_path),
+        ("env_path", &manifest.env_path),
+        ("ssl_cert_file", &manifest.ssl_cert_file),
+    ] {
+        if let Some(val) = opt {
+            validate_nix_store_guest_path(label, val)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verify an R2-hydrated [`FetchedErofsEnv`] (manifest + regular non-symlink
+/// local EROFS file) and bind its image path, SHA-256, and canonical guest
+/// shims onto `plan`.
+pub(crate) fn apply_verified_fetched_erofs_to_plan(
+    plan: &mut FirecrackerVmPlan,
+    fetched: &FetchedErofsEnv,
+) -> KataResult<()> {
+    validate_fetched_erofs_manifest(plan, &fetched.manifest)?;
+    let path_str = fetched.erofs_path.to_str().ok_or_else(|| {
+        KataError::Validation("r2_erofs_invalid_path: non-UTF-8 EROFS path".to_owned())
+    })?;
+    validate_clean_abs_path("erofs_path", path_str)?;
+    let meta = fs::symlink_metadata(&fetched.erofs_path).map_err(|err| {
+        KataError::Validation(format!(
+            "r2_erofs_missing: lstat `{}`: {err}",
+            fetched.erofs_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(KataError::Validation(format!(
+            "r2_erofs_not_regular_file: refusing symlink or non-regular `{}`",
+            fetched.erofs_path.display()
+        )));
+    }
+
+    plan.env_erofs_path = Some(path_str.to_owned());
+    plan.env_erofs_sha256 = Some(fetched.manifest.sha256.clone());
+    plan.sh_path.clone_from(&fetched.manifest.sh_path);
+    plan.busybox_path.clone_from(&fetched.manifest.busybox_path);
+    plan.env_path.clone_from(&fetched.manifest.env_path);
+    plan.ssl_cert_file
+        .clone_from(&fetched.manifest.ssl_cert_file);
+    if !fetched.manifest.path_prepend.is_empty() {
+        plan.path_prepend.clone_from(&fetched.manifest.path_prepend);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2540,6 +2709,195 @@ mod tests {
         assert!(
             !worker_state.exists(),
             "no attempt root or worker state should be created on early build_cache refusal"
+        );
+    }
+
+    #[test]
+    fn apply_verified_fetched_erofs_binds_shims_and_matches_warm_snapshot_key_without_host_store() {
+        use crate::firecracker_snapshot::{
+            WarmSnapshotKeyInputs, runtime_rootfs_erofs_cache_path, sha256_file,
+        };
+        use kata_firecracker_protocol::PinnedArtifact;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node_b_cache = dir.path().join("node-b-erofs-cache");
+        fs::create_dir_all(&node_b_cache).unwrap();
+
+        let basis = FirecrackerMeasuredBasis {
+            firecracker: PinnedArtifact {
+                store_path: "/nix/store/aaa-fc/bin/firecracker".into(),
+                sha256: "6".repeat(64),
+            },
+            mkfs_erofs: PinnedArtifact {
+                store_path: "/nix/store/bbb-erofs/bin/mkfs.erofs".into(),
+                sha256: "7".repeat(64),
+            },
+            kernel: PinnedArtifact {
+                store_path: "/nix/store/ccc-vmlinux/vmlinux".into(),
+                sha256: "2".repeat(64),
+            },
+            guest_init_sha256: "4".repeat(64),
+            boot_args_sha256: "5".repeat(64),
+            cpu_template: Some("T2".into()),
+            kvm_api_version: 12,
+        };
+        let executor_term = firecracker_executor_term(&basis).expect("executor term");
+
+        // Stage runtime.erofs and R2-hydrated env.erofs on Node B.
+        let rootfs_b =
+            runtime_rootfs_erofs_cache_path(&node_b_cache, &basis.guest_init_sha256, None, None);
+        fs::write(&rootfs_b, b"deterministic-runtime-erofs").unwrap();
+        let rootfs_sha = sha256_file(&rootfs_b).unwrap();
+
+        let env_erofs_b = node_b_cache.join("env-hydrated.erofs");
+        fs::write(&env_erofs_b, b"deterministic-env-erofs-from-r2").unwrap();
+        let env_sha = sha256_file(&env_erofs_b).unwrap();
+
+        // Closure path that DOES NOT EXIST on Node B's host `/nix/store`!
+        let missing_closure = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-not-on-node-b";
+        let sh_shim = format!("{missing_closure}/bin/sh");
+        let bb_shim = format!("{missing_closure}/bin/busybox");
+        let env_shim = format!("{missing_closure}/bin/env");
+        let ca_shim = format!("{missing_closure}/etc/ssl/certs/ca-bundle.crt");
+
+        // Node A's committed WarmSnapshotKeyInputs carrying the closure's shims.
+        let node_a_inputs = WarmSnapshotKeyInputs::from_basis_and_env(
+            &executor_term,
+            &basis,
+            "env-cross-node",
+            env_sha.clone(),
+            rootfs_sha,
+            1,
+            128,
+            Some(sh_shim.clone()),
+            Some(bb_shim.clone()),
+            Some(env_shim.clone()),
+            Some(ca_shim.clone()),
+        );
+        let node_a_key = node_a_inputs.derive_key();
+
+        let mut plan_b = FirecrackerVmPlan {
+            vm_id: "fc-node-b".into(),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            work_tmpfs_mib: 32,
+            environment_id: "env-cross-node".into(),
+            closure_store_paths: vec![missing_closure.to_owned()],
+            env_erofs_path: None,
+            env_erofs_sha256: None,
+            sh_path: None,
+            busybox_path: None,
+            env_path: None,
+            ssl_cert_file: None,
+            path_prepend: vec![],
+            guest_init_path: "/tmp/init".into(),
+            toolhost_path: None,
+            harness_path: None,
+            env_cache_dir: node_b_cache.to_string_lossy().into_owned(),
+            work_dir: "/tmp/work".into(),
+            out_dir: None,
+            work_max_bytes: 1024,
+            work_max_entries: 64,
+            state_root: "/tmp/state".into(),
+            cgroup_parent: None,
+            boot_args: "console=ttyS0".into(),
+            egress_allow: vec![],
+            build_cache_socket: None,
+            measured_basis: basis.clone(),
+            snapshot: None,
+            mode: VmStageMode::Shell {
+                argv: vec!["/bin/sh".into()],
+                env: vec![],
+                cwd: "/work".into(),
+            },
+        };
+
+        let valid_manifest = ErofsEnvManifest {
+            schema: 1,
+            label: "env-cross-node".into(),
+            system: format!("{}-linux", std::env::consts::ARCH),
+            sha256: env_sha.clone(),
+            size_bytes: fs::metadata(&env_erofs_b).unwrap().len(),
+            roots: vec![missing_closure.to_owned()],
+            path_prepend: vec![format!("{missing_closure}/bin")],
+            closure_count: 1,
+            closure_store_paths: vec![missing_closure.to_owned()],
+            busybox_path: Some(bb_shim.clone()),
+            sh_path: Some(sh_shim.clone()),
+            env_path: Some(env_shim.clone()),
+            ssl_cert_file: Some(ca_shim.clone()),
+        };
+
+        // Fail-closed checks: wrong system, wrong closure_store_paths, symlink erofs, and outside-/nix/store shim.
+        let mut wrong_arch = valid_manifest.clone();
+        wrong_arch.system = "riscv64-linux".into();
+        assert!(
+            validate_fetched_erofs_manifest(&plan_b, &wrong_arch)
+                .unwrap_err()
+                .to_string()
+                .contains("r2_erofs_system_mismatch")
+        );
+
+        let mut wrong_closure = valid_manifest.clone();
+        wrong_closure.closure_store_paths = vec!["/nix/store/other-closure".into()];
+        assert!(
+            validate_fetched_erofs_manifest(&plan_b, &wrong_closure)
+                .unwrap_err()
+                .to_string()
+                .contains("r2_erofs_closure_mismatch")
+        );
+
+        let mut bad_shim = valid_manifest.clone();
+        bad_shim.sh_path = Some("/etc/evil/sh".into());
+        assert!(
+            validate_fetched_erofs_manifest(&plan_b, &bad_shim)
+                .unwrap_err()
+                .to_string()
+                .contains("r2_erofs_invalid_store_path")
+        );
+
+        let sym_erofs = node_b_cache.join("sym.erofs");
+        std::os::unix::fs::symlink(&env_erofs_b, &sym_erofs).unwrap();
+        let sym_fetched = FetchedErofsEnv {
+            erofs_path: sym_erofs,
+            manifest: valid_manifest.clone(),
+            from_r2: true,
+        };
+        assert!(
+            apply_verified_fetched_erofs_to_plan(&mut plan_b, &sym_fetched)
+                .unwrap_err()
+                .to_string()
+                .contains("r2_erofs_not_regular_file")
+        );
+        assert!(
+            plan_b.env_erofs_path.is_none(),
+            "failed apply must not partially mutate plan"
+        );
+
+        // Authentic fetched EROFS populates plan shims and derives Node A's exact WarmSnapshotKey
+        // even though `missing_closure` does NOT exist on Node B's host disk!
+        let fetched = FetchedErofsEnv {
+            erofs_path: env_erofs_b.clone(),
+            manifest: valid_manifest,
+            from_r2: true,
+        };
+        apply_verified_fetched_erofs_to_plan(&mut plan_b, &fetched)
+            .expect("valid fetched EROFS binds cleanly");
+        assert_eq!(plan_b.sh_path.as_deref(), Some(sh_shim.as_str()));
+        assert_eq!(plan_b.busybox_path.as_deref(), Some(bb_shim.as_str()));
+        assert_eq!(plan_b.env_path.as_deref(), Some(env_shim.as_str()));
+        assert_eq!(plan_b.ssl_cert_file.as_deref(), Some(ca_shim.as_str()));
+        assert_eq!(plan_b.env_erofs_sha256.as_deref(), Some(env_sha.as_str()));
+
+        let (lookup_inputs, lookup_rootfs, lookup_env) =
+            derive_plan_snapshot_lookup(&basis, &executor_term, &plan_b)
+                .expect("Node B derives WarmSnapshotKey without host /nix/store");
+        assert_eq!(lookup_rootfs, rootfs_b);
+        assert_eq!(lookup_env, env_erofs_b);
+        assert_eq!(
+            lookup_inputs.derive_key(),
+            node_a_key,
+            "Node B MUST derive the exact same WarmSnapshotKey as Node A from hydrated R2 shims"
         );
     }
 }

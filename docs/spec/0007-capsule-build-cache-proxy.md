@@ -182,10 +182,10 @@ beside `egress_handoff` and `oci_bundle`:
     `NodeHelloPayload::build_cache_available = true` inside their signed
     `NodeHello` (mapped to `BUILD_CACHE_CAPABILITY = "build_cache"` on the
     enrolled worker registry). `Dispatcher::select_capsule_worker_for_policy`
-    routes `isolation = "microvm"` + `build_cache(...)` stages to
-    `isolation:microvm` workers honoring `"build_cache"` capability gating
-    (refusing `build_cache_worker_unavailable` when remote workers exist for
-    the required isolation class but none advertises `"build_cache"`).
+    always requires `BUILD_CACHE_CAPABILITY` (plus `isolation:microvm` or
+    `isolation:oci` when declared) for `build_cache(...)` stages and refuses
+    fail-closed with `build_cache_worker_unavailable` when no live certified
+    worker advertises it (zero fail-open fallback).
   - Both flags are mutually exclusive and fail closed when R2
     configuration/region/credentials are incomplete.
   - On NixOS, configure declaratively via

@@ -623,9 +623,18 @@ fn is_copy_fallback_hardlink_error(err: &io::Error) -> bool {
 /// group ownership to `gid` while keeping the provider UID as owner, so
 /// non-root `kata-node` keeps full owner access without `CAP_DAC_OVERRIDE`
 /// and the jailed Firecracker process gets group access (`0o770`/`0o660`/`0o440`).
+/// Best-effort `fchownat(..., AT_SYMLINK_NOFOLLOW)` group ownership update so
+/// a jailed VMM process running under `jail_gid` can connect to host vsock
+/// sockets without ever following symlinks.
 pub fn try_chown_group_for_jail(path: &Path, gid: u32) {
     let gid = rustix::process::Gid::from_raw(gid);
-    let _ = rustix::fs::chown(path, None, Some(gid));
+    let _ = rustix::fs::chownat(
+        rustix::fs::CWD,
+        path,
+        None,
+        Some(gid),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    );
 }
 
 /// Best-effort reclaim of owner UID + directory `0o700` permissions inside

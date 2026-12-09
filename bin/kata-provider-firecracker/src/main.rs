@@ -17,11 +17,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{
+    FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2340,12 +2342,51 @@ fn spawn_toolhost_bridge(
     })
 }
 
+/// Hard concurrency cap for guest -> worker `build_cache` vsock port `5003`
+/// relayed connections so untrusted guest code cannot FD- or thread-exhaust
+/// `kata-provider-firecracker`.
+const MAX_BUILD_CACHE_RELAY_CONNS: usize = 64;
+
+/// RAII concurrency slot released automatically when a relayed connection ends.
+struct RelayConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl RelayConnGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < limit).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for RelayConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Connect to a host Unix domain socket safely even when `path` exceeds Linux's
 /// 108-byte `sockaddr_un.sun_path` (`SUN_LEN`) ceiling, using an `O_PATH`
 /// parent directory descriptor and `/proc/self/fd/<fd>/<name>`.
+///
+/// Refuses symlinks and non-socket targets fail-closed (`symlink_metadata` +
+/// `statat(..., AT_SYMLINK_NOFOLLOW)`).
 fn connect_unix_long_path(path: &Path) -> io::Result<UnixStream> {
-    if path.as_os_str().as_encoded_bytes().len() < 100 {
-        return UnixStream::connect(path);
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink or non-socket build_cache UDS `{}`",
+                path.display()
+            ),
+        ));
     }
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -2361,10 +2402,24 @@ fn connect_unix_long_path(path: &Path) -> io::Result<UnixStream> {
     })?;
     let dir_fd = rustix::fs::open(
         parent,
-        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::PATH
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NOFOLLOW,
         rustix::fs::Mode::empty(),
     )
     .map_err(io::Error::from)?;
+    let st = rustix::fs::statat(&dir_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(io::Error::from)?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Socket {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink or non-socket build_cache UDS `{}`",
+                path.display()
+            ),
+        ));
+    }
     let short_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())).join(name);
     UnixStream::connect(&short_path)
 }
@@ -2380,15 +2435,36 @@ fn spawn_build_cache_vsock_relay(
     target_uds: PathBuf,
     stop: Arc<AtomicBool>,
 ) {
+    spawn_build_cache_vsock_relay_with_limit(
+        listener,
+        target_uds,
+        stop,
+        MAX_BUILD_CACHE_RELAY_CONNS,
+    );
+}
+
+fn spawn_build_cache_vsock_relay_with_limit(
+    listener: UnixListener,
+    target_uds: PathBuf,
+    stop: Arc<AtomicBool>,
+    max_conns: usize,
+) {
     let _ = listener.set_nonblocking(true);
     let target = Arc::new(target_uds);
+    let active = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((client, _)) => {
+                    let Some(slot_guard) = RelayConnGuard::try_acquire(&active, max_conns) else {
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        drop(client);
+                        continue;
+                    };
                     let _ = client.set_nonblocking(false);
                     let target_path = Arc::clone(&target);
                     thread::spawn(move || {
+                        let _guard = slot_guard;
                         let Ok(upstream) = connect_unix_long_path(&target_path) else {
                             let _ = client.shutdown(std::net::Shutdown::Both);
                             return;
@@ -2737,6 +2813,107 @@ mod tests {
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).unwrap();
         assert_eq!(resp, b"PONG");
+        upstream.join().unwrap();
+    }
+
+    #[test]
+    fn connect_unix_long_path_refuses_symlinks_and_non_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_sock = dir.path().join("real.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+
+        let link_sock = dir.path().join("link.sock");
+        symlink(&real_sock, &link_sock).unwrap();
+        let err = connect_unix_long_path(&link_sock)
+            .expect_err("connect_unix_long_path MUST refuse symlink UDS targets");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let reg_file = dir.path().join("not-a-sock");
+        fs::write(&reg_file, b"hello").unwrap();
+        let err2 = connect_unix_long_path(&reg_file)
+            .expect_err("connect_unix_long_path MUST refuse regular files");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn build_cache_vsock_relay_caps_concurrent_connections_and_reclaims_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_sock = dir.path().join("target.sock");
+        let upstream_listener = UnixListener::bind(&target_sock).unwrap();
+
+        let vsock_path = dir.path().join("v.sock_5003");
+        let vsock_listener = UnixListener::bind(&vsock_path).unwrap();
+        let stop = StopFlagGuard::new();
+        spawn_build_cache_vsock_relay_with_limit(vsock_listener, target_sock, stop.flag(), 2);
+
+        // Upstream accepts 2 held connections, then responds to a 3rd after slot release.
+        let upstream = thread::spawn(move || {
+            let (mut c1, _) = upstream_listener.accept().unwrap();
+            let (mut c2, _) = upstream_listener.accept().unwrap();
+            let mut b1 = [0u8; 1];
+            let mut b2 = [0u8; 1];
+            c1.read_exact(&mut b1).unwrap();
+            c2.read_exact(&mut b2).unwrap();
+            c1.write_all(b"1").unwrap();
+            c2.write_all(b"2").unwrap();
+            // Hold c1 & c2 open until client closes c1.
+            let mut drain = [0u8; 8];
+            let _ = c1.read(&mut drain);
+            drop(c1);
+            // Slot freed -> 4th client reaches upstream!
+            let (mut c3, _) = upstream_listener.accept().unwrap();
+            let mut req = [0u8; 2];
+            c3.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"OK");
+            c3.write_all(b"GO").unwrap();
+            let _ = c3.shutdown(std::net::Shutdown::Write);
+            drop(c2);
+        });
+
+        let mut hold1 = UnixStream::connect(&vsock_path).unwrap();
+        let mut hold2 = UnixStream::connect(&vsock_path).unwrap();
+        hold1.write_all(b"a").unwrap();
+        hold2.write_all(b"b").unwrap();
+        let mut ack1 = [0u8; 1];
+        let mut ack2 = [0u8; 1];
+        hold1.read_exact(&mut ack1).unwrap();
+        hold2.read_exact(&mut ack2).unwrap();
+        assert_eq!(&ack1, b"1");
+        assert_eq!(&ack2, b"2");
+
+        // 3rd simultaneous connection exceeds max_conns=2 and MUST be closed immediately!
+        let mut overflow = UnixStream::connect(&vsock_path).unwrap();
+        overflow
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let n = overflow.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "overflow connection must receive immediate EOF/close");
+        drop(overflow);
+
+        // Close hold1 -> slot is reclaimed -> new connection succeeds!
+        let _ = hold1.shutdown(std::net::Shutdown::Both);
+        drop(hold1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reply = Vec::new();
+        while Instant::now() < deadline {
+            let mut recovered = UnixStream::connect(&vsock_path).unwrap();
+            recovered
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            if recovered.write_all(b"OK").is_ok() {
+                let _ = recovered.shutdown(std::net::Shutdown::Write);
+                reply.clear();
+                let _ = recovered.read_to_end(&mut reply);
+                if reply == b"GO" {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reply, b"GO");
+
+        drop(hold2);
         upstream.join().unwrap();
     }
 }

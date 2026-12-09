@@ -900,17 +900,12 @@ impl Dispatcher {
         if !has_build_cache {
             return self.select_capsule_worker_for(isolation);
         }
-        let any_advertises_build_cache = self.supervisor.iter_workers().any(|entry| {
-            entry
-                .value()
-                .capabilities
-                .iter()
-                .any(|cap| cap == BUILD_CACHE_CAPABILITY)
-        });
-        if !any_advertises_build_cache {
-            return self.select_capsule_worker_for(isolation);
-        }
 
+        // Fail closed (ADR 0007 §4): every `build_cache(...)` capsule MUST
+        // land on a live certified worker advertising `BUILD_CACHE_CAPABILITY`
+        // (and the requested `isolation:*` capability when specified). Never
+        // fall open onto non-build-cache workers when zero workers advertise
+        // `build_cache`.
         let mut requirements = vec![BUILD_CACHE_CAPABILITY.to_owned()];
         if let Some(class) = isolation {
             let cap = match class {
@@ -2946,19 +2941,35 @@ mod queue_plane_metrics_tests {
         );
 
         // When no worker advertises `build_cache`, both unpinned and explicit MicroVm
-        // placement succeed cleanly onto `a-fc-node` (microVM supports build_cache over vsock).
-        assert_eq!(
-            dispatcher
-                .select_capsule_worker_for_policy(None, true)
-                .unwrap()
-                .as_str(),
-            "a-fc-node"
+        // `build_cache` placement MUST refuse fail-closed with `BUILD_CACHE_WORKER_UNAVAILABLE`
+        // (never falling open onto non-build-cache workers!). Plain stages (`has_build_cache = false`)
+        // still place cleanly onto `a-fc-node`.
+        let err_unpinned = dispatcher
+            .select_capsule_worker_for_policy(None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_unpinned.contains(super::NO_OCI_WORKER_AVAILABLE)
+                && err_unpinned.contains(super::BUILD_CACHE_WORKER_UNAVAILABLE),
+            "expected fail-closed build_cache_worker_unavailable for unpinned stage, got: {err_unpinned}"
+        );
+        let err_microvm = dispatcher
+            .select_capsule_worker_for_policy(
+                Some(kata_types::sandbox::IsolationClass::MicroVm),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_microvm.contains(super::ISOLATION_CLASS_UNAVAILABLE)
+                && err_microvm.contains(super::BUILD_CACHE_WORKER_UNAVAILABLE),
+            "expected fail-closed isolation_class_unavailable + build_cache_worker_unavailable, got: {err_microvm}"
         );
         assert_eq!(
             dispatcher
                 .select_capsule_worker_for_policy(
                     Some(kata_types::sandbox::IsolationClass::MicroVm),
-                    true
+                    false
                 )
                 .unwrap()
                 .as_str(),
