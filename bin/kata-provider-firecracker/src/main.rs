@@ -2846,17 +2846,23 @@ mod tests {
         let stop = StopFlagGuard::new();
         spawn_build_cache_vsock_relay_with_limit(vsock_listener, target_sock, stop.flag(), 2);
 
-        // Upstream accepts 2 held connections, then responds to a 3rd after slot release.
+        // Upstream accepts 2 held connections sequentially (so `c1` is deterministically
+        // bound to `hold1` and `c2` to `hold2` regardless of relay thread scheduling),
+        // then responds to a 3rd after slot release.
         let upstream = thread::spawn(move || {
             let (mut c1, _) = upstream_listener.accept().unwrap();
-            let (mut c2, _) = upstream_listener.accept().unwrap();
             let mut b1 = [0u8; 1];
-            let mut b2 = [0u8; 1];
             c1.read_exact(&mut b1).unwrap();
-            c2.read_exact(&mut b2).unwrap();
+            assert_eq!(&b1, b"a");
             c1.write_all(b"1").unwrap();
+
+            let (mut c2, _) = upstream_listener.accept().unwrap();
+            let mut b2 = [0u8; 1];
+            c2.read_exact(&mut b2).unwrap();
+            assert_eq!(&b2, b"b");
             c2.write_all(b"2").unwrap();
-            // Hold c1 & c2 open until client closes c1.
+
+            // Hold c1 & c2 open until client closes c1 (`hold1`).
             let mut drain = [0u8; 8];
             let _ = c1.read(&mut drain);
             drop(c1);
@@ -2871,14 +2877,15 @@ mod tests {
         });
 
         let mut hold1 = UnixStream::connect(&vsock_path).unwrap();
-        let mut hold2 = UnixStream::connect(&vsock_path).unwrap();
         hold1.write_all(b"a").unwrap();
-        hold2.write_all(b"b").unwrap();
         let mut ack1 = [0u8; 1];
-        let mut ack2 = [0u8; 1];
         hold1.read_exact(&mut ack1).unwrap();
-        hold2.read_exact(&mut ack2).unwrap();
         assert_eq!(&ack1, b"1");
+
+        let mut hold2 = UnixStream::connect(&vsock_path).unwrap();
+        hold2.write_all(b"b").unwrap();
+        let mut ack2 = [0u8; 1];
+        hold2.read_exact(&mut ack2).unwrap();
         assert_eq!(&ack2, b"2");
 
         // 3rd simultaneous connection exceeds max_conns=2 and MUST be closed immediately!
