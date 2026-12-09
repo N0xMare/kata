@@ -225,13 +225,11 @@ pub fn required_scope_for_route(method: &str, normalized_route: &str) -> ApiScop
             | "/api/v1/executions/:id/promote"
             | "/api/v1/executions/:id/park"
             | "/api/v1/executions/:id/human-request-answer"
-            | "/api/v1/approvals/:gate_id/approve"
-            | "/api/v1/triggers",
-        )
-        | ("DELETE", "/api/v1/triggers/:id") => ApiScope::Operator,
+            | "/api/v1/approvals/:gate_id/approve",
+        ) => ApiScope::Operator,
 
-        // Audit log reads, node admission/revocation, admin backup, and
-        // every unclassified route fail closed to Admin.
+        // Audit log reads, node admission/revocation, trigger mutations, admin
+        // backup, and every unclassified route fail closed to Admin.
         _ => ApiScope::Admin,
     }
 }
@@ -729,13 +727,13 @@ mod tests {
                 "POST",
                 "/api/v1/triggers",
                 "/api/v1/triggers",
-                ApiScope::Operator,
+                ApiScope::Admin,
             ),
             (
                 "DELETE",
                 "/api/v1/triggers/trg-1",
                 "/api/v1/triggers/:id",
-                ApiScope::Operator,
+                ApiScope::Admin,
             ),
             (
                 "POST",

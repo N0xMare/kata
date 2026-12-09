@@ -31,7 +31,9 @@ use kata_types::execution_contract::child_invocation_stage_name;
 use kata_types::review_loop::{LoopVerdictAction, OnMaxAction};
 use kata_types::steering::{SteeringKind, steering_guidance_digest, validate_steering_guidance};
 use kata_types::wait::DurableSleep;
-use kata_types::workflow::{StageId, SynthesizedStage, WorkspaceEffect, WorkspaceEffectOp};
+use kata_types::workflow::{
+    MutationPolicy, StageId, SynthesizedStage, WorkspaceEffect, WorkspaceEffectOp,
+};
 use smol_str::SmolStr;
 
 use crate::dag::{
@@ -40,9 +42,9 @@ use crate::dag::{
 };
 use crate::stepper::budget::record_stage_charge;
 use crate::stepper::expansion::{
-    build_loop_expansion_record, classify_loop_verdict, downstream_ran_after_loop,
-    loop_index_for_participant, loop_index_for_reviewer, parse_dynamic_child_requests,
-    settle_topology_outcome, to_expansion_on_max,
+    build_loop_expansion_record, check_owned_path_mutation_scope, classify_loop_verdict,
+    downstream_ran_after_loop, loop_index_for_participant, loop_index_for_reviewer,
+    parse_dynamic_child_requests, settle_topology_outcome, to_expansion_on_max,
 };
 use crate::stepper::render::{
     ReviewRenderInput, build_validation_retry_prompt, render_stage_payload,
@@ -439,7 +441,7 @@ pub fn apply_step_event(
                             program,
                             snapshot,
                             &base,
-                            false,
+                            true,
                             now_ms,
                             &mut effects,
                         )?;
@@ -1747,8 +1749,8 @@ fn handle_stage_failed(
     effects: &mut Vec<StepEffect>,
 ) -> Result<(), String> {
     if let Some((parent_stage, child_key)) = find_topology_child(snapshot, runtime_stage) {
+        let parent_id = StageId(parent_stage.clone());
         if let Some(charge) = terminal_charge {
-            let parent_id = StageId(parent_stage.clone());
             charge_stage_and_loop(
                 program,
                 snapshot,
@@ -1758,6 +1760,21 @@ fn handle_stage_failed(
                 now_ms,
                 effects,
             );
+            if snapshot.walked_away {
+                if let Some(topo) = snapshot.topologies.get_mut(&parent_stage) {
+                    if let Some(member) = topo.children.get_mut(&child_key) {
+                        member.status = StageRunStatus::Failed;
+                        member.error = Some(error);
+                    }
+                    topo.settled = true;
+                }
+                let reason = snapshot
+                    .walk_away_reason
+                    .clone()
+                    .unwrap_or_else(|| "workflow walked away".to_owned());
+                fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
+                return Ok(());
+            }
         }
         let required_failed = {
             let topo = snapshot
@@ -1773,7 +1790,9 @@ fn handle_stage_failed(
             }
         };
         if required_failed {
-            let parent_id = StageId(parent_stage.clone());
+            if let Some(topo) = snapshot.topologies.get_mut(&parent_stage) {
+                topo.settled = true;
+            }
             let reason = format!("required topology child \"{child_key}\" failed: {error}");
             fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
             return Ok(());
@@ -1928,6 +1947,7 @@ fn handle_approval_decided(
             .position(|l| l.worker_stage.as_str() == worker_base)
     {
         let loop_cfg = &program.review_loops[loop_idx];
+        let reviewer_id = StageId(loop_cfg.reviewer_stage.clone());
         if approved {
             let record = {
                 let ls = snapshot
@@ -1953,25 +1973,50 @@ fn handle_approval_decided(
                 stage_name: loop_cfg.worker_stage.clone(),
                 record,
             });
+            // Mark any unrun body stages / reviewer_stage skipped so `advance_dag`
+            // never dispatches them after escalation approval, and skip all branch
+            // arms on `reviewer_stage` (matching `expansion.rs::apply_expansion_gate_parked`).
+            for member in loop_cfg.effective_body_stages() {
+                if let Some(st) = snapshot.stages.get_mut(&member.0)
+                    && !st.status.is_terminal()
+                {
+                    st.status = StageRunStatus::Skipped;
+                }
+            }
+            if let Some(st) = snapshot.stages.get_mut(&loop_cfg.reviewer_stage)
+                && !st.status.is_terminal()
+            {
+                st.status = StageRunStatus::Skipped;
+            }
+            skip_all_branch_arms_for_condition(program, snapshot, &reviewer_id);
             restore_running_if_no_gates_pending(snapshot, now_ms);
-            // Apply branch routes on the reviewer gate if any.
-            let reviewer_id = StageId(loop_cfg.reviewer_stage.clone());
-            if let Some(rev_out) = snapshot.outputs.get(&loop_cfg.reviewer_stage).cloned() {
-                apply_branch_routes_for_stage(program, snapshot, &reviewer_id, &rev_out, effects)?;
-            }
         } else {
-            if let Some(ls) = snapshot.loops.get_mut(&loop_idx) {
+            let reason = format!("escalation gate {gate_id} rejected by {principal}");
+            let record = {
+                let ls = snapshot
+                    .loops
+                    .get_mut(&loop_idx)
+                    .ok_or_else(|| format!("missing loop state {loop_idx}"))?;
                 ls.awaiting_escalation = false;
-            }
-            let worker_id = StageId(loop_cfg.worker_stage.clone());
-            fail_stage_permanently(
-                program,
-                snapshot,
-                &worker_id,
-                format!("escalation gate {gate_id} rejected by {principal}"),
-                now_ms,
-                effects,
-            );
+                let iterations = ls.iteration.saturating_add(1);
+                let rec = build_loop_expansion_record(
+                    program,
+                    loop_cfg,
+                    ls,
+                    ExpansionResolution::Exhausted {
+                        iterations,
+                        on_max: ExpansionOnMax::Fail,
+                    },
+                    None,
+                );
+                ls.resolved = Some(rec.clone());
+                rec
+            };
+            effects.push(StepEffect::RecordExpansionOutcome {
+                stage_name: loop_cfg.worker_stage.clone(),
+                record,
+            });
+            fail_loop_and_cascade(program, snapshot, loop_idx, reason, now_ms, effects);
         }
         return Ok(());
     }
@@ -2255,6 +2300,67 @@ fn handle_topology_child_completed(
         now_ms,
         effects,
     );
+    if snapshot.walked_away {
+        if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
+            if let Some(member) = topo.children.get_mut(child_key) {
+                member.output = Some(envelope);
+                member.status = StageRunStatus::Completed;
+            }
+            topo.settled = true;
+        }
+        let reason = snapshot
+            .walk_away_reason
+            .clone()
+            .unwrap_or_else(|| "workflow walked away".to_owned());
+        fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
+        return Ok(());
+    }
+
+    // Enforce `mutation_policy = owned_paths` fail-closed on observed changed files!
+    let parent_checked = &program.stages[&parent_id];
+    if matches!(
+        parent_checked.invocation_envelope.mutation_policy,
+        Some(MutationPolicy::OwnedPaths)
+    ) && !observed_changed_files.is_empty()
+    {
+        let owned_violation = snapshot
+            .topologies
+            .get(parent_stage)
+            .and_then(|t| t.children.get(child_key))
+            .filter(|m| !m.owned_paths.is_empty())
+            .map(|m| check_owned_path_mutation_scope(&m.owned_paths, observed_changed_files))
+            .filter(|v| !v.is_empty());
+        if let Some(violations) = owned_violation {
+            let joined = violations
+                .iter()
+                .map(SmolStr::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = format!(
+                "owned_path_violation: dynamic child \"{child_key}\" modified path(s) outside \
+                 declared owned_paths: {joined}"
+            );
+            let required_failed = if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
+                if let Some(member) = topo.children.get_mut(child_key) {
+                    member.status = StageRunStatus::Failed;
+                    member.error = Some(reason.clone());
+                    member.required
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            if required_failed {
+                if let Some(topo) = snapshot.topologies.get_mut(parent_stage) {
+                    topo.settled = true;
+                }
+                fail_stage_permanently(program, snapshot, &parent_id, reason, now_ms, effects);
+                return Ok(());
+            }
+            return maybe_settle_topology(program, snapshot, parent_stage, now_ms, effects);
+        }
+    }
 
     let (dynamic_fanout, parent_coord) = {
         let topo = snapshot
@@ -2785,24 +2891,14 @@ fn resolve_loop_exhaustion(
                 st.status = StageRunStatus::Skipped;
             }
 
-            // Unjudged accept exhaustion skips all branch route arms on the reviewer gate!
+            // Unjudged accept exhaustion skips all branch route arms on the reviewer gate
+            // AND any downstream stage depending on the unrun/skipped reviewer_stage!
             let reviewer_id = StageId(loop_cfg.reviewer_stage.clone());
             if unjudged {
-                for route in &program.branch_routes {
-                    if route.condition_stage == reviewer_id {
-                        for arm in &route.arms {
-                            for target in &arm.targets {
-                                if let Some(st) = snapshot.stages.get_mut(&target.0)
-                                    && st.status == StageRunStatus::Pending
-                                {
-                                    st.status = StageRunStatus::Skipped;
-                                }
-                            }
-                        }
-                    }
-                }
+                skip_all_branch_arms_for_condition(program, snapshot, &reviewer_id);
+                skip_stages_depending_on(program, snapshot, &reviewer_id);
             } else if let Some(rev_out) = snapshot.outputs.get(&loop_cfg.reviewer_stage).cloned() {
-                apply_branch_routes_for_stage(program, snapshot, &reviewer_id, &rev_out, effects)?;
+                route_accepted_exhaustion(program, snapshot, loop_idx, &rev_out, effects)?;
             }
             Ok(())
         }
@@ -2826,8 +2922,7 @@ fn resolve_loop_exhaustion(
                 stage_name: loop_cfg.worker_stage.clone(),
                 record,
             });
-            let worker_id = StageId(loop_cfg.worker_stage.clone());
-            fail_stage_permanently(program, snapshot, &worker_id, reason, now_ms, effects);
+            fail_loop_and_cascade(program, snapshot, loop_idx, reason, now_ms, effects);
             Ok(())
         }
         OnMaxAction::Escalate => {
@@ -2877,6 +2972,165 @@ fn resolve_loop_exhaustion(
             Ok(())
         }
     }
+}
+
+fn skip_all_branch_arms_for_condition(
+    program: &ExecutionProgram,
+    snapshot: &mut DagSnapshot,
+    condition_stage: &StageId,
+) {
+    for route in &program.branch_routes {
+        if route.condition_stage == *condition_stage {
+            for arm in &route.arms {
+                for target in &arm.targets {
+                    if let Some(st) = snapshot.stages.get_mut(&target.0)
+                        && st.status == StageRunStatus::Pending
+                    {
+                        st.status = StageRunStatus::Skipped;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn skip_stages_depending_on(
+    program: &ExecutionProgram,
+    snapshot: &mut DagSnapshot,
+    anchor: &StageId,
+) {
+    let stage_ids: Vec<StageId> = program.stages.keys().cloned().collect();
+    for sid in stage_ids {
+        if sid == *anchor {
+            continue;
+        }
+        if program.dependency_closure(&sid).contains(anchor)
+            && let Some(st) = snapshot.stages.get_mut(&sid.0)
+            && st.status == StageRunStatus::Pending
+        {
+            st.status = StageRunStatus::Skipped;
+        }
+    }
+}
+
+/// Route an accepted loop exhaustion (`OnMaxAction::Accept` when `!unjudged`),
+/// matching `crates/workflow/src/runner/expansion.rs::route_accepted_exhaustion`:
+/// when the last gate verdict had `quorum_unmet`, rewrite `parsed[verdict_field]`
+/// to the loop's refine tag before resolving matching `branch_routes` (and skip
+/// routes reading any other field).
+fn route_accepted_exhaustion(
+    program: &ExecutionProgram,
+    snapshot: &mut DagSnapshot,
+    loop_idx: usize,
+    report: &serde_json::Value,
+    effects: &mut Vec<StepEffect>,
+) -> Result<(), String> {
+    let loop_cfg = &program.review_loops[loop_idx];
+    let reviewer_id = StageId(loop_cfg.reviewer_stage.clone());
+    let quorum_unmet = snapshot
+        .loops
+        .get(&loop_idx)
+        .and_then(|ls| ls.verdicts.last())
+        .is_some_and(|v| v.quorum_unmet.is_some());
+    if !quorum_unmet {
+        return apply_branch_routes_for_stage(program, snapshot, &reviewer_id, report, effects);
+    }
+
+    let gate_cfg = loop_cfg.effective_gate_verdict();
+    let refine_tag = gate_cfg.refine.first().ok_or_else(|| {
+        format!(
+            "loop gate {:?}'s verdict vocabulary names no refine tag",
+            loop_cfg.reviewer_stage
+        )
+    })?;
+    let mut refined = report.clone();
+    if !refined.is_object() {
+        refined = serde_json::json!({});
+    }
+    if !refined
+        .get("parsed")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        refined["parsed"] = serde_json::json!({});
+    }
+    refined["parsed"]
+        .as_object_mut()
+        .expect("parsed object just ensured")
+        .insert(
+            gate_cfg.verdict_field.to_string(),
+            serde_json::Value::String(refine_tag.to_string()),
+        );
+
+    for (route_idx, route) in program.branch_routes.iter().enumerate() {
+        if route.condition_stage != reviewer_id {
+            continue;
+        }
+        if route.verdict_field == gate_cfg.verdict_field {
+            let decision = select_decision(route, &refined).map_err(|refusal| {
+                format!(
+                    "{}: {}",
+                    refusal.reason_code(),
+                    refusal.describe(&route.condition_stage)
+                )
+            })?;
+            let cond_occ = format!("{}:{}", snapshot.execution_id, reviewer_id.0);
+            let record = SelectRecord::new(route, cond_occ, &decision);
+            snapshot.select_records.insert(route_idx, record.clone());
+            effects.push(StepEffect::RecordSelectDecision {
+                route_index: route_idx,
+                record,
+            });
+            for not_taken in decision.not_taken_targets() {
+                if let Some(st) = snapshot.stages.get_mut(&not_taken.0)
+                    && st.status == StageRunStatus::Pending
+                {
+                    st.status = StageRunStatus::Skipped;
+                }
+            }
+        } else {
+            for arm in &route.arms {
+                for target in &arm.targets {
+                    if let Some(st) = snapshot.stages.get_mut(&target.0)
+                        && st.status == StageRunStatus::Pending
+                    {
+                        st.status = StageRunStatus::Skipped;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail both `worker_stage` and `reviewer_stage` of a failed/rejected loop,
+/// skip any unrun body stages and branch arms on `reviewer_stage`, and cascade
+/// `skip_unreachable_dependents` so downstream stages never run and closeout
+/// always terminates cleanly.
+fn fail_loop_and_cascade(
+    program: &ExecutionProgram,
+    snapshot: &mut DagSnapshot,
+    loop_idx: usize,
+    reason: String,
+    now_ms: u64,
+    effects: &mut Vec<StepEffect>,
+) {
+    let loop_cfg = &program.review_loops[loop_idx];
+    let worker_id = StageId(loop_cfg.worker_stage.clone());
+    let reviewer_id = StageId(loop_cfg.reviewer_stage.clone());
+    for member in loop_cfg.effective_body_stages() {
+        if member != worker_id
+            && let Some(st) = snapshot.stages.get_mut(&member.0)
+            && !st.status.is_terminal()
+        {
+            st.status = StageRunStatus::Skipped;
+        }
+    }
+    if let Some(st) = snapshot.stages.get_mut(&reviewer_id.0) {
+        st.status = StageRunStatus::Failed;
+        st.error = Some(reason.clone());
+    }
+    skip_all_branch_arms_for_condition(program, snapshot, &reviewer_id);
+    fail_stage_permanently(program, snapshot, &worker_id, reason, now_ms, effects);
 }
 
 fn apply_branch_routes_for_stage(

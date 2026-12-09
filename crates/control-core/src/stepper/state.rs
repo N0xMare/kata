@@ -54,12 +54,17 @@ impl StageRunStatus {
         )
     }
 
-    /// True iff the stage currently occupies a concurrency slot.
+    /// True iff the stage currently occupies a concurrency slot or awaits an
+    /// active host-side mutation/merge.
     #[must_use]
     pub const fn is_in_flight(self) -> bool {
         matches!(
             self,
-            Self::Running | Self::AwaitingWorkApply | Self::AwaitingChild | Self::AwaitingFanout
+            Self::Running
+                | Self::AwaitingWorkApply
+                | Self::AwaitingWorkMerge
+                | Self::AwaitingChild
+                | Self::AwaitingFanout
         )
     }
 }

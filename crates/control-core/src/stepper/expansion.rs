@@ -395,6 +395,45 @@ pub fn owned_paths_overlap(left: &str, right: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+/// True iff `path` equals `owned_scope` or lies inside the `owned_scope/`
+/// directory (matching `kata-workflow::runner::dispatch::path_is_inside_owned_scope`).
+#[must_use]
+pub fn path_is_inside_owned_scope(path: &str, owned_scope: &str) -> bool {
+    let norm_path = path.trim().trim_start_matches("./").trim_start_matches('/');
+    let norm_scope = owned_scope
+        .trim()
+        .trim_start_matches("./")
+        .trim_matches('/');
+    !norm_path.is_empty()
+        && !norm_scope.is_empty()
+        && (norm_path == norm_scope
+            || norm_path
+                .strip_prefix(norm_scope)
+                .is_some_and(|suffix| suffix.starts_with('/')))
+}
+
+/// Validate that every observed changed path of a dynamic child lies within at
+/// least one of its declared `owned_paths`. Returns the sorted list of
+/// violating paths when non-empty.
+#[must_use]
+pub fn check_owned_path_mutation_scope(
+    owned_paths: &[SmolStr],
+    observed_changed_files: &[SmolStr],
+) -> Vec<SmolStr> {
+    let mut violations = Vec::new();
+    for path in observed_changed_files {
+        if !owned_paths
+            .iter()
+            .any(|scope| path_is_inside_owned_scope(path.as_str(), scope.as_str()))
+        {
+            violations.push(path.clone());
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    violations
+}
+
 fn dynamic_child_request_payload(envelope: &serde_json::Value) -> Option<serde_json::Value> {
     if let Some(value) = envelope.get("child_invocation_requests") {
         return Some(value.clone());
