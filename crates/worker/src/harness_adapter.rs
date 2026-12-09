@@ -224,7 +224,34 @@ pub fn deliver_attempt_steer(attempt_id: ulid::Ulid, seq: u64, guidance: String)
 }
 
 type ToolhostWriter = Box<dyn AsyncWrite + Send + Unpin>;
-type ToolhostReader = Box<dyn AsyncRead + Send + Unpin>;
+
+/// Cancel-safe length-prefixed reader over `kata-toolhost`'s stdout stream.
+///
+/// Retaining partial header/body progress across dropped futures ensures that
+/// polling [`read_toolhost_frame`] inside `tokio::select!` alongside periodic
+/// timers (such as `cancel_ticker.tick()`) never discards bytes mid-frame or
+/// desynchronizes the 4-byte length prefix.
+pub(crate) struct ToolhostReader {
+    inner: Box<dyn AsyncRead + Send + Unpin>,
+    header: [u8; FRAME_HEADER_BYTES],
+    header_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+    reading_body: bool,
+}
+
+impl ToolhostReader {
+    pub(crate) fn new(inner: Box<dyn AsyncRead + Send + Unpin>) -> Self {
+        Self {
+            inner,
+            header: [0_u8; FRAME_HEADER_BYTES],
+            header_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+            reading_body: false,
+        }
+    }
+}
 
 /// Stateless [`AgentAdapter`] for all three in-capsule harness kinds
 /// (`nanocode_openai`, `nanocode_anthropic`, `nanocode_antigravity`).
@@ -305,7 +332,7 @@ impl AgentAdapter for CapsuleHarnessAdapter {
             scope,
             process,
             stdin,
-            stdout,
+            ToolhostReader::new(stdout),
         )))
     }
 }
@@ -1191,29 +1218,54 @@ async fn write_harness_frame(
 }
 
 async fn read_toolhost_frame(stdout: &mut ToolhostReader) -> Result<Option<ToolhostFrame>, String> {
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    let mut filled = 0_usize;
-    while filled < FRAME_HEADER_BYTES {
-        let n = stdout
-            .read(&mut header[filled..])
-            .await
-            .map_err(|err| format!("read frame header: {err}"))?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(None);
+    if !stdout.reading_body {
+        while stdout.header_filled < FRAME_HEADER_BYTES {
+            let n = stdout
+                .inner
+                .read(&mut stdout.header[stdout.header_filled..])
+                .await
+                .map_err(|err| format!("read frame header: {err}"))?;
+            if n == 0 {
+                if stdout.header_filled == 0 {
+                    return Ok(None);
+                }
+                let filled = stdout.header_filled;
+                return Err(format!(
+                    "toolhost EOF mid-header ({filled}/{FRAME_HEADER_BYTES} bytes)"
+                ));
             }
+            stdout.header_filled += n;
+        }
+        let len = body_len(stdout.header)
+            .map_err(|err| format!("invalid toolhost frame length: {err}"))?;
+        stdout.body = vec![0_u8; len];
+        stdout.body_filled = 0;
+        stdout.reading_body = true;
+    }
+    while stdout.body_filled < stdout.body.len() {
+        let n = stdout
+            .inner
+            .read(&mut stdout.body[stdout.body_filled..])
+            .await
+            .map_err(|err| {
+                format!(
+                    "read toolhost frame body ({} bytes): {err}",
+                    stdout.body.len()
+                )
+            })?;
+        if n == 0 {
+            let filled = stdout.body_filled;
+            let total = stdout.body.len();
             return Err(format!(
-                "toolhost EOF mid-header ({filled}/{FRAME_HEADER_BYTES} bytes)"
+                "read toolhost frame body ({total} bytes): unexpected EOF at {filled}/{total} bytes"
             ));
         }
-        filled += n;
+        stdout.body_filled += n;
     }
-    let len = body_len(header).map_err(|err| format!("invalid toolhost frame length: {err}"))?;
-    let mut body = vec![0_u8; len];
-    stdout
-        .read_exact(&mut body)
-        .await
-        .map_err(|err| format!("read toolhost frame body ({len} bytes): {err}"))?;
+    let body = std::mem::take(&mut stdout.body);
+    stdout.header_filled = 0;
+    stdout.body_filled = 0;
+    stdout.reading_body = false;
     decode_frame::<ToolhostFrame>(&body)
         .map(Some)
         .map_err(|err| format!("decode toolhost frame: {err}"))
@@ -1433,16 +1485,60 @@ mod tests {
     async fn read_toolhost_frame_distinguishes_clean_eof_from_mid_header_eof() {
         let (tx, rx) = tokio::io::duplex(64);
         drop(tx);
-        let mut reader: ToolhostReader = Box::new(rx);
+        let mut reader = ToolhostReader::new(Box::new(rx));
         assert!(read_toolhost_frame(&mut reader).await.unwrap().is_none());
 
         let (mut tx2, rx2) = tokio::io::duplex(64);
         tx2.write_all(&[0x00, 0x01]).await.unwrap();
         drop(tx2);
-        let mut reader2: ToolhostReader = Box::new(rx2);
+        let mut reader2 = ToolhostReader::new(Box::new(rx2));
         let err = read_toolhost_frame(&mut reader2)
             .await
             .expect_err("truncated 2-byte header must error");
         assert!(err.contains("EOF mid-header"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn select_cancel_ticker_does_not_corrupt_multi_chunk_toolhost_frame() {
+        // Stream a 48 KiB ToolhostFrame::Harness slowly across a small duplex pipe
+        // while a biased periodic ticker repeatedly cancels the select! branch mid-header
+        // and mid-body. Before cancel-safe framing, dropping read_toolhost_frame mid-body
+        // lost bytes and parsed base64 payload bytes as the next 4-byte frame length.
+        let expected = ToolhostFrame::Harness {
+            data_b64: kata_toolhost_protocol::Chunk::new(vec![b'A'; 48 * 1024]).unwrap(),
+        };
+        let encoded = encode_frame(&expected).expect("encode toolhost frame");
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            // Write 2 header bytes first (force mid-header cancellation), then rest in small chunks.
+            tx.write_all(&encoded[..2]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for chunk in encoded[2..].chunks(1024) {
+                tx.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(tx);
+        });
+
+        let mut reader = ToolhostReader::new(Box::new(rx));
+        let mut ticker = tokio::time::interval(Duration::from_millis(2));
+        let mut ticks = 0_usize;
+        let received = loop {
+            tokio::select! {
+                biased;
+                _ = ticker.tick() => {
+                    ticks += 1;
+                }
+                res = read_toolhost_frame(&mut reader) => {
+                    break res.expect("multi-chunk frame must survive select! cancellation");
+                }
+            }
+        };
+        writer.await.unwrap();
+        assert!(
+            ticks > 0,
+            "test must actually trigger select! ticks mid-frame"
+        );
+        assert_eq!(received, Some(expected));
     }
 }
