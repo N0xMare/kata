@@ -21,10 +21,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use kata_content_contract::{ContentError, HEADER_AMZ_CONTENT_SHA256};
@@ -104,6 +106,31 @@ impl std::fmt::Debug for R2StreamTransport {
     }
 }
 
+/// Maximum attempts for transient R2 transport / HTTP 408 / 429 / 5xx errors.
+const R2_MAX_ATTEMPTS: usize = 3;
+/// Initial exponential backoff before retrying a transient R2 error.
+const R2_RETRY_BASE_MS: u64 = 200;
+
+async fn retry_transient<T, F, Fut>(mut op: F) -> Result<T, ContentError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ContentError>>,
+{
+    let mut last_err = None;
+    for attempt in 0..R2_MAX_ATTEMPTS {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err @ ContentError::BackendUnavailable(_)) if attempt + 1 < R2_MAX_ATTEMPTS => {
+                let delay = Duration::from_millis(R2_RETRY_BASE_MS * (1u64 << attempt));
+                tokio::time::sleep(delay).await;
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ContentError::BackendUnavailable("R2 retry exhausted".into())))
+}
+
 impl R2StreamTransport {
     fn new(config: R2Config, prefix: &str) -> Result<Self, ContentError> {
         ensure_rustls_provider();
@@ -155,40 +182,46 @@ impl R2StreamTransport {
     }
 
     async fn head_object(&self, object_key: &str) -> Result<Option<u64>, ContentError> {
-        let signed = presign_s3_request(&PresignParams {
-            method: "HEAD",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: None,
-        })?;
-        let resp = self.client.head(&signed.url).send().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!(
-                "R2 HEAD `{object_key}` transport: {}",
-                err.without_url()
-            ))
-        })?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(ContentError::BackendUnavailable(format!(
-                "R2 HEAD `{object_key}` failed with HTTP {status}"
-            )));
-        }
-        let len = resp
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        Ok(Some(len))
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "HEAD",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: None,
+            })?;
+            let resp = self.client.head(&signed.url).send().await.map_err(|err| {
+                ContentError::BackendUnavailable(format!(
+                    "R2 HEAD `{object_key}` transport: {}",
+                    err.without_url()
+                ))
+            })?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(classify_http_status_error(
+                    "HEAD",
+                    object_key,
+                    status,
+                    String::new(),
+                ));
+            }
+            let len = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            Ok(Some(len))
+        })
+        .await
     }
 
     async fn put_bytes_verified(
@@ -198,40 +231,44 @@ impl R2StreamTransport {
         sha256: &str,
     ) -> Result<(), ContentError> {
         let size_bytes = bytes.len() as u64;
-        let signed = presign_s3_request(&PresignParams {
-            method: "PUT",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: Some(PutIntegrity {
-                content_length: size_bytes,
-                content_sha256_hex: sha256,
-            }),
-        })?;
-        let resp = self
-            .client
-            .put(&signed.url)
-            .header(header::CONTENT_LENGTH, size_bytes)
-            .header(HEADER_AMZ_CONTENT_SHA256, sha256)
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|err| {
-                ContentError::BackendUnavailable(format!(
-                    "R2 PUT `{object_key}` transport: {}",
-                    err.without_url()
-                ))
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "PUT",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: Some(PutIntegrity {
+                    content_length: size_bytes,
+                    content_sha256_hex: sha256,
+                }),
             })?;
-        check_put_status(object_key, resp).await
+            let resp = self
+                .client
+                .put(&signed.url)
+                .header(header::CONTENT_LENGTH, size_bytes)
+                .header(HEADER_AMZ_CONTENT_SHA256, sha256)
+                .body(bytes.clone())
+                .send()
+                .await
+                .map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "R2 PUT `{object_key}` transport: {}",
+                        err.without_url()
+                    ))
+                })?;
+            check_put_status(object_key, resp).await
+        })
+        .await
     }
 
     /// Stream a local file to R2 without loading the file into RAM, signing
-    /// exact `Content-Length` and `x-amz-content-sha256`.
+    /// exact `Content-Length` and `x-amz-content-sha256`. Retries transient
+    /// transport/429/5xx failures with fresh SigV4 signatures and file handles.
     async fn put_file_streamed(
         &self,
         object_key: &str,
@@ -254,44 +291,48 @@ impl R2StreamTransport {
             )));
         }
 
-        let signed = presign_s3_request(&PresignParams {
-            method: "PUT",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: Some(PutIntegrity {
-                content_length: size_bytes,
-                content_sha256_hex: &actual_sha256,
-            }),
-        })?;
+        let sha_ref = actual_sha256.as_str();
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "PUT",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: Some(PutIntegrity {
+                    content_length: size_bytes,
+                    content_sha256_hex: sha_ref,
+                }),
+            })?;
 
-        let file = tokio::fs::File::open(local_path).await.map_err(|err| {
-            ContentError::InvalidRequest(format!(
-                "open local file `{}` for streamed R2 PUT: {err}",
-                local_path.display()
-            ))
-        })?;
-
-        let resp = self
-            .client
-            .put(&signed.url)
-            .header(header::CONTENT_LENGTH, size_bytes)
-            .header(HEADER_AMZ_CONTENT_SHA256, &actual_sha256)
-            .body(reqwest::Body::from(file))
-            .send()
-            .await
-            .map_err(|err| {
-                ContentError::BackendUnavailable(format!(
-                    "R2 streamed PUT `{object_key}` transport: {}",
-                    err.without_url()
+            let file = tokio::fs::File::open(local_path).await.map_err(|err| {
+                ContentError::InvalidRequest(format!(
+                    "open local file `{}` for streamed R2 PUT: {err}",
+                    local_path.display()
                 ))
             })?;
-        check_put_status(object_key, resp).await?;
+
+            let resp = self
+                .client
+                .put(&signed.url)
+                .header(header::CONTENT_LENGTH, size_bytes)
+                .header(HEADER_AMZ_CONTENT_SHA256, sha_ref)
+                .body(reqwest::Body::from(file))
+                .send()
+                .await
+                .map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "R2 streamed PUT `{object_key}` transport: {}",
+                        err.without_url()
+                    ))
+                })?;
+            check_put_status(object_key, resp).await
+        })
+        .await?;
         Ok((size_bytes, actual_sha256))
     }
 
@@ -300,36 +341,37 @@ impl R2StreamTransport {
         object_key: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>, ContentError> {
-        let signed = presign_s3_request(&PresignParams {
-            method: "GET",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: None,
-        })?;
-        let resp = self.client.get(&signed.url).send().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!(
-                "R2 GET `{object_key}` transport: {}",
-                err.without_url()
-            ))
-        })?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            let body = read_error_body_snippet(resp).await;
-            return Err(ContentError::BackendUnavailable(format!(
-                "R2 GET `{object_key}` failed with HTTP {status}: {body}"
-            )));
-        }
-        let bytes = read_bounded_response_bytes(resp, object_key, max_bytes).await?;
-        Ok(Some(bytes))
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "GET",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: None,
+            })?;
+            let resp = self.client.get(&signed.url).send().await.map_err(|err| {
+                ContentError::BackendUnavailable(format!(
+                    "R2 GET `{object_key}` transport: {}",
+                    err.without_url()
+                ))
+            })?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let body = read_error_body_snippet(resp).await;
+                return Err(classify_http_status_error("GET", object_key, status, body));
+            }
+            let bytes = read_bounded_response_bytes(resp, object_key, max_bytes).await?;
+            Ok(Some(bytes))
+        })
+        .await
     }
 
     /// Stream an R2 object directly to `dest_path` while verifying SHA-256 and
@@ -342,160 +384,169 @@ impl R2StreamTransport {
         expected_sha256: &str,
         expected_size_bytes: Option<u64>,
     ) -> Result<Option<u64>, ContentError> {
-        let signed = presign_s3_request(&PresignParams {
-            method: "GET",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: None,
-        })?;
-        let mut resp = self.client.get(&signed.url).send().await.map_err(|err| {
-            ContentError::BackendUnavailable(format!(
-                "R2 streamed GET `{object_key}` transport: {}",
-                err.without_url()
-            ))
-        })?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            let body = read_error_body_snippet(resp).await;
-            return Err(ContentError::BackendUnavailable(format!(
-                "R2 streamed GET `{object_key}` failed with HTTP {status}: {body}"
-            )));
-        }
-
-        // Reject mismatched `Content-Length` upfront before opening or writing `dest_path`.
-        if let Some(expected_len) = expected_size_bytes
-            && let Some(declared_len) = resp
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-            && declared_len != expected_len
-        {
-            return Err(ContentError::InvalidRequest(format!(
-                "R2 object `{object_key}` Content-Length {declared_len} != expected {expected_len}"
-            )));
-        }
-
-        if let Some(parent) = dest_path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                ContentError::BackendUnavailable(format!(
-                    "create parent dir `{}`: {err}",
-                    parent.display()
-                ))
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "GET",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: None,
             })?;
-        }
-        let mut out = tokio::fs::File::create(dest_path).await.map_err(|err| {
-            ContentError::BackendUnavailable(format!(
-                "create download target `{}`: {err}",
-                dest_path.display()
-            ))
-        })?;
-
-        let mut hasher = Sha256::new();
-        let mut written: u64 = 0;
-        let stream_res: Result<(), ContentError> = async {
-            while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            let mut resp = self.client.get(&signed.url).send().await.map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "R2 streamed GET `{object_key}` chunk read: {}",
+                    "R2 streamed GET `{object_key}` transport: {}",
                     err.without_url()
                 ))
-            })? {
-                written = written.saturating_add(chunk.len() as u64);
-                if let Some(expected_len) = expected_size_bytes
-                    && written > expected_len
-                {
-                    return Err(ContentError::InvalidRequest(format!(
-                        "R2 object `{object_key}` exceeded expected length {expected_len} bytes"
-                    )));
-                }
-                hasher.update(&chunk);
-                out.write_all(&chunk).await.map_err(|err| {
+            })?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let body = read_error_body_snippet(resp).await;
+                return Err(classify_http_status_error(
+                    "streamed GET",
+                    object_key,
+                    status,
+                    body,
+                ));
+            }
+
+            // Reject mismatched `Content-Length` upfront before opening or writing `dest_path`.
+            if let Some(expected_len) = expected_size_bytes
+                && let Some(declared_len) = resp
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                && declared_len != expected_len
+            {
+                return Err(ContentError::InvalidRequest(format!(
+                    "R2 object `{object_key}` Content-Length {declared_len} != expected {expected_len}"
+                )));
+            }
+
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
                     ContentError::BackendUnavailable(format!(
-                        "write downloaded chunk to `{}`: {err}",
-                        dest_path.display()
+                        "create parent dir `{}`: {err}",
+                        parent.display()
                     ))
                 })?;
             }
-            out.flush().await.map_err(|err| {
+            let mut out = tokio::fs::File::create(dest_path).await.map_err(|err| {
                 ContentError::BackendUnavailable(format!(
-                    "flush downloaded file `{}`: {err}",
+                    "create download target `{}`: {err}",
                     dest_path.display()
                 ))
             })?;
-            Ok(())
-        }
-        .await;
 
-        if let Err(err) = stream_res {
+            let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+            let stream_res: Result<(), ContentError> = async {
+                while let Some(chunk) = resp.chunk().await.map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "R2 streamed GET `{object_key}` chunk read: {}",
+                        err.without_url()
+                    ))
+                })? {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if let Some(expected_len) = expected_size_bytes
+                        && written > expected_len
+                    {
+                        return Err(ContentError::InvalidRequest(format!(
+                            "R2 object `{object_key}` exceeded expected length {expected_len} bytes"
+                        )));
+                    }
+                    hasher.update(&chunk);
+                    out.write_all(&chunk).await.map_err(|err| {
+                        ContentError::BackendUnavailable(format!(
+                            "write downloaded chunk to `{}`: {err}",
+                            dest_path.display()
+                        ))
+                    })?;
+                }
+                out.flush().await.map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "flush downloaded file `{}`: {err}",
+                        dest_path.display()
+                    ))
+                })?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = stream_res {
+                drop(out);
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(err);
+            }
             drop(out);
-            let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(err);
-        }
-        drop(out);
 
-        if let Some(expected_len) = expected_size_bytes
-            && written != expected_len
-        {
-            let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(ContentError::InvalidRequest(format!(
-                "R2 object `{object_key}` length {written} != expected {expected_len}"
-            )));
-        }
+            if let Some(expected_len) = expected_size_bytes
+                && written != expected_len
+            {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(ContentError::InvalidRequest(format!(
+                    "R2 object `{object_key}` length {written} != expected {expected_len}"
+                )));
+            }
 
-        let actual_sha = hex::encode(hasher.finalize());
-        if actual_sha != expected_sha256 {
-            let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(ContentError::InvalidRequest(format!(
-                "R2 object `{object_key}` sha256 `{actual_sha}` != expected `{expected_sha256}`"
-            )));
-        }
-        Ok(Some(written))
+            let actual_sha = hex::encode(hasher.finalize());
+            if actual_sha != expected_sha256 {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(ContentError::InvalidRequest(format!(
+                    "R2 object `{object_key}` sha256 `{actual_sha}` != expected `{expected_sha256}`"
+                )));
+            }
+            Ok(Some(written))
+        })
+        .await
     }
 
     async fn delete_object(&self, object_key: &str) -> Result<bool, ContentError> {
-        let signed = presign_s3_request(&PresignParams {
-            method: "DELETE",
-            endpoint: &self.config.endpoint,
-            bucket: &self.config.bucket,
-            object_key,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: &self.config.secret_access_key,
-            now: Utc::now(),
-            expires_secs: self.config.presign_ttl_secs,
-            put_integrity: None,
-        })?;
-        let resp = self
-            .client
-            .request(reqwest::Method::DELETE, &signed.url)
-            .send()
-            .await
-            .map_err(|err| {
-                ContentError::BackendUnavailable(format!(
-                    "R2 DELETE `{object_key}` transport: {}",
-                    err.without_url()
-                ))
+        retry_transient(|| async {
+            let signed = presign_s3_request(&PresignParams {
+                method: "DELETE",
+                endpoint: &self.config.endpoint,
+                bucket: &self.config.bucket,
+                object_key,
+                region: &self.config.region,
+                access_key_id: &self.config.access_key_id,
+                secret_access_key: &self.config.secret_access_key,
+                now: Utc::now(),
+                expires_secs: self.config.presign_ttl_secs,
+                put_integrity: None,
             })?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !status.is_success() {
-            let body = read_error_body_snippet(resp).await;
-            return Err(ContentError::BackendUnavailable(format!(
-                "R2 DELETE `{object_key}` failed with HTTP {status}: {body}"
-            )));
-        }
-        Ok(true)
+            let resp = self
+                .client
+                .request(reqwest::Method::DELETE, &signed.url)
+                .send()
+                .await
+                .map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "R2 DELETE `{object_key}` transport: {}",
+                        err.without_url()
+                    ))
+                })?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+            if !status.is_success() {
+                let body = read_error_body_snippet(resp).await;
+                return Err(classify_http_status_error(
+                    "DELETE", object_key, status, body,
+                ));
+            }
+            Ok(true)
+        })
+        .await
     }
 
     async fn list_objects_with_prefix(
@@ -506,22 +557,28 @@ impl R2StreamTransport {
         let mut continuation_token: Option<String> = None;
 
         loop {
-            let url = self.presign_list_objects_v2(key_prefix, continuation_token.as_deref())?;
-            let resp = self.client.get(&url).send().await.map_err(|err| {
-                ContentError::BackendUnavailable(format!(
-                    "R2 ListObjectsV2 failed: {}",
-                    err.without_url()
-                ))
-            })?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = read_error_body_snippet(resp).await;
-                return Err(ContentError::BackendUnavailable(format!(
-                    "R2 ListObjectsV2 returned HTTP {status}: {body}"
-                )));
-            }
-            let raw =
-                read_bounded_response_bytes(resp, "ListObjectsV2", MAX_R2_LIST_XML_BYTES).await?;
+            let tok_snapshot = continuation_token.clone();
+            let raw = retry_transient(|| async {
+                let url = self.presign_list_objects_v2(key_prefix, tok_snapshot.as_deref())?;
+                let resp = self.client.get(&url).send().await.map_err(|err| {
+                    ContentError::BackendUnavailable(format!(
+                        "R2 ListObjectsV2 failed: {}",
+                        err.without_url()
+                    ))
+                })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = read_error_body_snippet(resp).await;
+                    return Err(classify_http_status_error(
+                        "ListObjectsV2",
+                        key_prefix,
+                        status,
+                        body,
+                    ));
+                }
+                read_bounded_response_bytes(resp, "ListObjectsV2", MAX_R2_LIST_XML_BYTES).await
+            })
+            .await?;
             let body = String::from_utf8_lossy(&raw);
             let page = parse_list_objects_v2_xml(&body);
             keys.extend(page.keys);
@@ -1134,20 +1191,34 @@ async fn read_error_body_snippet(mut resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn classify_http_status_error(
+    verb: &str,
+    object_key: &str,
+    status: reqwest::StatusCode,
+    body: String,
+) -> ContentError {
+    // 408 Request Timeout and 429 Too Many Requests are transient and retryable;
+    // all other 4xx responses (e.g., 400/403) fail fast without retrying.
+    if status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return ContentError::InvalidRequest(format!(
+            "R2 rejected {verb} `{object_key}` with HTTP {status}: {body}"
+        ));
+    }
+    ContentError::BackendUnavailable(format!(
+        "R2 {verb} `{object_key}` failed with HTTP {status}: {body}"
+    ))
+}
+
 async fn check_put_status(object_key: &str, resp: reqwest::Response) -> Result<(), ContentError> {
     let status = resp.status();
     if status.is_success() {
         return Ok(());
     }
     let body = read_error_body_snippet(resp).await;
-    if status.is_client_error() {
-        return Err(ContentError::InvalidRequest(format!(
-            "R2 rejected PUT `{object_key}` with HTTP {status}: {body}"
-        )));
-    }
-    Err(ContentError::BackendUnavailable(format!(
-        "R2 PUT `{object_key}` failed with HTTP {status}: {body}"
-    )))
+    Err(classify_http_status_error("PUT", object_key, status, body))
 }
 
 fn stat_and_sha256_regular_file(path: &Path) -> Result<(u64, String), ContentError> {
@@ -1735,5 +1806,60 @@ mod tests {
         let sym_dst = dir.path().join("shared-cache/sym.erofs");
         std::os::unix::fs::symlink(&v1_path, &sym_dst).unwrap();
         assert!(idx.fetch_erofs_to_file(&m2, &sym_dst).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn streamed_put_retries_transient_503_and_fails_fast_on_403() {
+        let put_attempts = Arc::new(AtomicU64::new(0));
+        let forbidden_attempts = Arc::new(AtomicU64::new(0));
+        let put_counter = Arc::clone(&put_attempts);
+        let forb_counter = Arc::clone(&forbidden_attempts);
+
+        let app = Router::new().route(
+            "/kata-test-bucket/{*key}",
+            axum::routing::put(move |AxumPath(key): AxumPath<String>, _body: Bytes| {
+                let put_counter = Arc::clone(&put_counter);
+                let forb_counter = Arc::clone(&forb_counter);
+                async move {
+                    if key.contains("forbid") {
+                        forb_counter.fetch_add(1, Ordering::Relaxed);
+                        return (StatusCode::FORBIDDEN, "AccessDenied");
+                    }
+                    let n = put_counter.fetch_add(1, Ordering::Relaxed);
+                    if n == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "transient R2 503")
+                    } else {
+                        (StatusCode::OK, "")
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport =
+            R2StreamTransport::new(test_r2_config(format!("http://{addr}")), "retry-test").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blob.bin");
+        fs::write(&file, b"retry-streamed-payload").unwrap();
+
+        // First attempt hits 503, second attempt succeeds cleanly.
+        let (len, _) = transport
+            .put_file_streamed("retry-test/ok.bin", &file, None)
+            .await
+            .expect("transient 503 should retry and succeed");
+        assert_eq!(len, 22);
+        assert_eq!(put_attempts.load(Ordering::Relaxed), 2);
+
+        // 403 Forbidden is a non-retryable client error -> fails fast on attempt 1.
+        let err = transport
+            .put_file_streamed("retry-test/forbid.bin", &file, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ContentError::InvalidRequest(_)));
+        assert_eq!(forbidden_attempts.load(Ordering::Relaxed), 1);
     }
 }

@@ -684,6 +684,28 @@ impl PinnedWarmSnapshot {
         &self.env_erofs_path
     }
 
+    /// Acquire a second independent RAII pin for the same warm snapshot (e.g.,
+    /// to keep its directory immune from LRU eviction across an async R2 upload).
+    #[must_use]
+    pub fn re_pin(&self) -> Self {
+        if let Ok(mut inner) = self.store.lock() {
+            let key_hex = self.key.as_hex();
+            if let Some(entry) = inner.entries.get_mut(&key_hex) {
+                entry.active_pins = entry.active_pins.saturating_add(1);
+            }
+        }
+        Self {
+            key: self.key,
+            manifest: self.manifest.clone(),
+            vmstate_path: self.vmstate_path.clone(),
+            mem_path: self.mem_path.clone(),
+            manifest_path: self.manifest_path.clone(),
+            rootfs_erofs_path: self.rootfs_erofs_path.clone(),
+            env_erofs_path: self.env_erofs_path.clone(),
+            store: Arc::clone(&self.store),
+        }
+    }
+
     /// Build the [`VmSnapshotPlan::Restore`] payload for `kata-provider-firecracker`,
     /// pointing at this node's verified local EROFS drive paths.
     #[must_use]

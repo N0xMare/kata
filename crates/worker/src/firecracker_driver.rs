@@ -506,6 +506,9 @@ pub struct FirecrackerStageTelemetry {
     pub vmm_ready_us: Option<u64>,
 }
 
+type PendingR2PublishHandles =
+    Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>;
+
 /// Production Firecracker microVM driver implementing [`CapsuleDriver`].
 #[derive(Clone)]
 pub struct FirecrackerStageDriver {
@@ -525,7 +528,7 @@ pub struct FirecrackerStageDriver {
     /// Optional cross-node Cloudflare R2 EROFS environment index.
     r2_erofs_index: Option<Arc<R2ErofsEnvIndex>>,
     /// Background R2 warm snapshot publish tasks spawned after local capture.
-    pending_r2_publishes: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    pending_r2_publishes: PendingR2PublishHandles,
     /// Last completed stage's build-cache proxy metrics snapshot (when active).
     last_build_cache_metrics: Arc<std::sync::Mutex<Option<BuildCacheMetricsSnapshot>>>,
     /// Last completed stage's warm-snapshot & VMM readiness telemetry.
@@ -689,14 +692,32 @@ impl FirecrackerStageDriver {
         self
     }
 
-    /// Await all background R2 warm snapshot publish tasks spawned by this driver.
-    pub async fn flush_r2_publishes(&self) {
+    /// Await all background R2 warm snapshot publish tasks spawned by this driver,
+    /// returning the first error if any upload failed or panicked.
+    pub async fn flush_r2_publishes(&self) -> Result<(), String> {
         let handles = {
             let mut guard = self.pending_r2_publishes.lock().await;
             std::mem::take(&mut *guard)
         };
+        let mut first_err: Option<String> = None;
         for handle in handles {
-            let _ = handle.await;
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("R2 publish task panicked: {join_err}"));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -896,8 +917,9 @@ impl FirecrackerStageDriver {
                     if self.r2_snapshot_sync.is_some() || self.r2_erofs_index.is_some() {
                         let r2_snap = self.r2_snapshot_sync.clone();
                         let r2_erofs = self.r2_erofs_index.clone();
-                        let key_hex = pinned.key().as_hex();
-                        let snap_dir = pinned.snapshot_dir();
+                        let publish_pin = pinned.re_pin();
+                        let key_hex = publish_pin.key().as_hex();
+                        let snap_dir = publish_pin.snapshot_dir();
                         let env_id = plan.environment_id.clone();
                         let env_erofs_local = if plan.env_erofs_path.is_none() {
                             Some(local_env_erofs_cache_path(
@@ -928,6 +950,10 @@ impl FirecrackerStageDriver {
                             })
                         });
                         let handle = tokio::spawn(async move {
+                            // Keep `publish_pin` alive across the entire streamed upload so LRU
+                            // eviction cannot delete `snap_dir` mid-PUT.
+                            let _pin_guard = publish_pin;
+                            let mut err_msg: Option<String> = None;
                             if let (Some(erofs_idx), Some(env_path), Some(env_manifest)) =
                                 (r2_erofs, env_erofs_local, env_manifest_opt)
                             {
@@ -944,11 +970,16 @@ impl FirecrackerStageDriver {
                                         action = ?res,
                                         "firecracker env.erofs synced to R2 index"
                                     ),
-                                    Err(err) => tracing::warn!(
-                                        environment_id = %env_id,
-                                        %err,
-                                        "firecracker env.erofs R2 publish failed"
-                                    ),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            environment_id = %env_id,
+                                            %err,
+                                            "firecracker env.erofs R2 publish failed"
+                                        );
+                                        err_msg = Some(format!(
+                                            "firecracker env.erofs R2 publish failed: {err}"
+                                        ));
+                                    }
                                 }
                             }
                             if let Some(r2) = r2_snap {
@@ -958,12 +989,23 @@ impl FirecrackerStageDriver {
                                         published,
                                         "firecracker warm snapshot published to R2"
                                     ),
-                                    Err(err) => tracing::warn!(
-                                        snapshot_key = %key_hex,
-                                        %err,
-                                        "firecracker warm snapshot R2 publish failed"
-                                    ),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            snapshot_key = %key_hex,
+                                            %err,
+                                            "firecracker warm snapshot R2 publish failed"
+                                        );
+                                        if err_msg.is_none() {
+                                            err_msg = Some(format!(
+                                                "firecracker warm snapshot R2 publish failed: {err}"
+                                            ));
+                                        }
+                                    }
                                 }
+                            }
+                            match err_msg {
+                                Some(err) => Err(err),
+                                None => Ok(()),
                             }
                         });
                         {

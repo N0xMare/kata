@@ -1998,8 +1998,205 @@ fn load_r2_env_config() -> Option<kata_content_plane::r2::R2Config> {
     })
 }
 
+/// Spin up a real local disk-backed HTTP/1.1 S3 endpoint on `127.0.0.1:0` so
+/// L1 `oci-live-smoke` proves the full KVM Node A -> SigV4 HTTP/1.1 -> distinct
+/// host-path KVM Node B warm restore flow hermetically offline. Passing
+/// `KATA_LIVE_REAL_R2=1` switches the same proof onto live Cloudflare R2.
+async fn spawn_local_disk_s3_server(
+    bucket: &str,
+) -> (
+    kata_content_plane::r2::R2Config,
+    tempfile::TempDir,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use sha2::{Digest as _, Sha256};
+
+    let storage_dir = tempfile::tempdir().expect("local s3 storage tempdir");
+    let root = Arc::new(storage_dir.path().to_path_buf());
+
+    fn safe_object_path(root: &Path, key: &str) -> Result<PathBuf, StatusCode> {
+        let trimmed = key.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(root.join(trimmed))
+    }
+
+    fn collect_keys(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_keys(base, &path, out);
+            } else if path.is_file()
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let list_root = Arc::clone(&root);
+    let obj_root = Arc::clone(&root);
+    let bucket_route = format!("/{bucket}");
+    let key_route = format!("/{bucket}/{{*key}}");
+
+    let app = Router::new()
+        .route(
+            &bucket_route,
+            get(
+                move |State(base): State<Arc<PathBuf>>,
+                      Query(q): Query<HashMap<String, String>>| async move {
+                    if !q.contains_key("X-Amz-Signature") {
+                        return (StatusCode::FORBIDDEN, "missing SigV4 signature".to_owned());
+                    }
+                    let prefix = q.get("prefix").cloned().unwrap_or_default();
+                    let mut keys = Vec::new();
+                    collect_keys(&base, &base, &mut keys);
+                    keys.retain(|k| k.starts_with(&prefix));
+                    keys.sort();
+                    let mut xml = String::from(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
+                    );
+                    for k in keys {
+                        xml.push_str("<Contents><Key>");
+                        xml.push_str(&k);
+                        xml.push_str("</Key></Contents>");
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    (StatusCode::OK, xml)
+                },
+            )
+            .with_state(list_root),
+        )
+        .route(
+            &key_route,
+            get(
+                move |State(base): State<Arc<PathBuf>>,
+                      AxumPath(key): AxumPath<String>,
+                      Query(q): Query<HashMap<String, String>>| async move {
+                    if !q.contains_key("X-Amz-Signature") {
+                        return (StatusCode::FORBIDDEN, HeaderMap::new(), Bytes::new());
+                    }
+                    let Ok(path) = safe_object_path(&base, &key) else {
+                        return (StatusCode::BAD_REQUEST, HeaderMap::new(), Bytes::new());
+                    };
+                    match tokio::fs::read(&path).await {
+                        Ok(data) => {
+                            let mut headers = HeaderMap::new();
+                            if let Ok(len) = data.len().to_string().parse() {
+                                headers.insert(axum::http::header::CONTENT_LENGTH, len);
+                            }
+                            (StatusCode::OK, headers, Bytes::from(data))
+                        }
+                        Err(_) => (StatusCode::NOT_FOUND, HeaderMap::new(), Bytes::new()),
+                    }
+                },
+            )
+            .head(
+                move |State(base): State<Arc<PathBuf>>,
+                      AxumPath(key): AxumPath<String>,
+                      Query(q): Query<HashMap<String, String>>| async move {
+                    if !q.contains_key("X-Amz-Signature") {
+                        return (StatusCode::FORBIDDEN, HeaderMap::new());
+                    }
+                    let Ok(path) = safe_object_path(&base, &key) else {
+                        return (StatusCode::BAD_REQUEST, HeaderMap::new());
+                    };
+                    match tokio::fs::metadata(&path).await {
+                        Ok(meta) if meta.is_file() => {
+                            let mut headers = HeaderMap::new();
+                            if let Ok(len) = meta.len().to_string().parse() {
+                                headers.insert(axum::http::header::CONTENT_LENGTH, len);
+                            }
+                            (StatusCode::OK, headers)
+                        }
+                        _ => (StatusCode::NOT_FOUND, HeaderMap::new()),
+                    }
+                },
+            )
+            .put(
+                move |State(base): State<Arc<PathBuf>>,
+                      AxumPath(key): AxumPath<String>,
+                      Query(q): Query<HashMap<String, String>>,
+                      headers: HeaderMap,
+                      body: Bytes| async move {
+                    if !q.contains_key("X-Amz-Signature") {
+                        return (StatusCode::FORBIDDEN, "missing SigV4 signature");
+                    }
+                    if let Some(expected_sha) = headers
+                        .get("x-amz-content-sha256")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        let actual_sha = hex::encode(Sha256::digest(&body));
+                        if actual_sha != expected_sha {
+                            return (StatusCode::BAD_REQUEST, "x-amz-content-sha256 mismatch");
+                        }
+                    }
+                    let Ok(path) = safe_object_path(&base, &key) else {
+                        return (StatusCode::BAD_REQUEST, "invalid object key");
+                    };
+                    if let Some(parent) = path.parent()
+                        && tokio::fs::create_dir_all(parent).await.is_err()
+                    {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "mkdir failed");
+                    }
+                    match tokio::fs::write(&path, &body).await {
+                        Ok(()) => (StatusCode::OK, ""),
+                        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "write failed"),
+                    }
+                },
+            )
+            .delete(
+                move |State(base): State<Arc<PathBuf>>,
+                      AxumPath(key): AxumPath<String>,
+                      Query(q): Query<HashMap<String, String>>| async move {
+                    if !q.contains_key("X-Amz-Signature") {
+                        return StatusCode::FORBIDDEN;
+                    }
+                    let Ok(path) = safe_object_path(&base, &key) else {
+                        return StatusCode::BAD_REQUEST;
+                    };
+                    match tokio::fs::remove_file(&path).await {
+                        Ok(()) => StatusCode::NO_CONTENT,
+                        Err(_) => StatusCode::NOT_FOUND,
+                    }
+                },
+            )
+            .with_state(obj_root),
+        )
+        .layer(DefaultBodyLimit::disable());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local s3 server");
+    let addr = listener.local_addr().expect("local s3 addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = kata_content_plane::r2::R2Config {
+        endpoint: format!("http://{addr}"),
+        bucket: bucket.to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: "local-s3-live-ak".to_owned(),
+        secret_access_key: "local-s3-live-sk".to_owned(),
+        presign_ttl_secs: 300,
+    };
+    (cfg, storage_dir, handle)
+}
+
 #[test]
-#[ignore = "live KVM + real Cloudflare R2 cross-node portable warm snapshot proof"]
+#[ignore = "live KVM cross-node portable warm snapshot proof over S3/R2 (set KATA_LIVE_REAL_R2=1 for real Cloudflare R2)"]
 fn firecracker_cross_node_r2_warm_snapshot_live() {
     use std::sync::Arc;
 
@@ -2009,15 +2206,9 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
         Path::new(BUSYBOX_CLOSURE).is_dir(),
         "missing pinned busybox closure {BUSYBOX_CLOSURE}"
     );
-    let r2_cfg = load_r2_env_config().expect(
-        "R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY must be set in env or .env",
-    );
+    let use_real_r2 = std::env::var("KATA_LIVE_REAL_R2")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     let prefix = format!("ci-live-fc-snap-{}", ulid::Ulid::new());
-    let r2_sync = Arc::new(
-        R2WarmSnapshotSync::with_prefix(r2_cfg.clone(), &prefix).expect("build R2WarmSnapshotSync"),
-    );
-    let r2_erofs =
-        Arc::new(R2ErofsEnvIndex::with_prefix(r2_cfg, &prefix).expect("build R2ErofsEnvIndex"));
 
     let init_bin = static_musl_bin("kata-vm-init");
     let driver_bins =
@@ -2039,6 +2230,22 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
         .expect("tokio runtime");
 
     let (test_result, deleted_count, remaining_objects) = rt.block_on(async {
+        let (r2_cfg, _local_s3_dir, _local_s3_task) = if use_real_r2 {
+            let cfg = load_r2_env_config().expect(
+                "KATA_LIVE_REAL_R2=1 requires R2_ENDPOINT/CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY in env or .env",
+            );
+            (cfg, None, None)
+        } else {
+            let (cfg, dir, handle) = spawn_local_disk_s3_server("kata-live-s3").await;
+            (cfg, Some(dir), Some(handle))
+        };
+        let r2_sync = Arc::new(
+            R2WarmSnapshotSync::with_prefix(r2_cfg.clone(), &prefix)
+                .expect("build R2WarmSnapshotSync"),
+        );
+        let r2_erofs =
+            Arc::new(R2ErofsEnvIndex::with_prefix(r2_cfg, &prefix).expect("build R2ErofsEnvIndex"));
+
         let body_res: Result<(String, f64, f64), String> = async {
             // --- Node A: capture portable warm snapshot & publish to real R2 ---
             let publisher_driver =
@@ -2086,7 +2293,10 @@ fn firecracker_cross_node_r2_warm_snapshot_live() {
             }
 
             // Flush background R2 upload (vmstate.bin -> mem.bin -> manifest.json last, plus env.erofs).
-            publisher_driver.flush_r2_publishes().await;
+            publisher_driver
+                .flush_r2_publishes()
+                .await
+                .map_err(|e| format!("node A background R2 publish failed: {e}"))?;
 
             // Independently verify R2 objects exist under the ephemeral prefix!
             let uploaded = r2_sync
