@@ -13,22 +13,22 @@ export function fmtDuration(ms?: number | null): string {
   return `${mins}m ${rem}s`;
 }
 
-function stateAccent(state: GraphNode["state"]): string {
+function stateDotColor(state: GraphNode["state"]): string {
   switch (state) {
     case "running":
-      return "#38bdf8";
+      return "#5e6ad2";
     case "awaiting_approval":
-      return "#f59e0b";
+      return "#f2c94c";
     case "completed":
-      return "#34d399";
+      return "#4cb782";
     case "failed":
-      return "#f87171";
+      return "#eb5757";
     case "cancelled":
-      return "#a78bfa";
+      return "#8a8f98";
     case "skipped":
-      return "#64748b";
+      return "#555a64";
     default:
-      return "#475569";
+      return "#6b707a";
   }
 }
 
@@ -66,39 +66,27 @@ export function buildGraphSvgElement(
     height: layout.height,
   });
 
-  // Shared defs: arrowheads + active particle glow
+  // Shared compact arrowheads for cubic bezier connectors
   const defs = svgEl(doc, "defs");
   const markerSpecs: Array<[string, string]> = [
-    ["arrow-normal", "#64748b"],
-    ["arrow-active", "#38bdf8"],
-    ["arrow-loop", "#f59e0b"],
+    ["arrow-normal", "rgba(255,255,255,0.22)"],
+    ["arrow-done", "rgba(76,183,130,0.6)"],
+    ["arrow-active", "#5e6ad2"],
+    ["arrow-loop", "#f2c94c"],
   ];
   for (const [id, fill] of markerSpecs) {
     const marker = svgEl(doc, "marker", {
       id,
-      viewBox: "0 0 10 10",
-      refX: 8,
-      refY: 5,
-      markerWidth: 7,
-      markerHeight: 7,
+      viewBox: "0 0 8 8",
+      refX: 6.5,
+      refY: 4,
+      markerWidth: 5.5,
+      markerHeight: 5.5,
       orient: "auto-start-reverse",
     });
-    marker.appendChild(svgEl(doc, "path", { d: "M 0 1.5 L 9 5 L 0 8.5 z", fill }));
+    marker.appendChild(svgEl(doc, "path", { d: "M 0 1.2 L 7.2 4 L 0 6.8 z", fill }));
     defs.appendChild(marker);
   }
-  const filter = svgEl(doc, "filter", {
-    id: "glow-active",
-    x: "-25%",
-    y: "-25%",
-    width: "150%",
-    height: "150%",
-  });
-  filter.appendChild(svgEl(doc, "feGaussianBlur", { stdDeviation: 4, result: "blur" }));
-  const merge = svgEl(doc, "feMerge");
-  merge.appendChild(svgEl(doc, "feMergeNode", { in: "blur" }));
-  merge.appendChild(svgEl(doc, "feMergeNode", { in: "SourceGraphic" }));
-  filter.appendChild(merge);
-  defs.appendChild(filter);
   svg.appendChild(defs);
 
   // Cyclic loop group frames
@@ -112,8 +100,8 @@ export function buildGraphSvgElement(
         y: b.y,
         width: b.w,
         height: b.h,
-        rx: 14,
-        ry: 14,
+        rx: 10,
+        ry: 10,
       }),
     );
     g.appendChild(
@@ -127,7 +115,7 @@ export function buildGraphSvgElement(
     svg.appendChild(g);
   }
 
-  // Directed edges + animated flow particles
+  // Smooth cubic bezier connectors + subtle active flow pulse
   layout.edges.forEach((pe, idx) => {
     const e = pe.edge;
     const isLoop = e.kind === "loop_back";
@@ -142,7 +130,9 @@ export function buildGraphSvgElement(
       ? "url(#arrow-loop)"
       : e.active
         ? "url(#arrow-active)"
-        : "url(#arrow-normal)";
+        : e.traversed_count > 0
+          ? "url(#arrow-done)"
+          : "url(#arrow-normal)";
     const pathId = `edge-path-${idx}`;
 
     const g = svgEl(doc, "g", { class: "graph-edge" });
@@ -158,12 +148,11 @@ export function buildGraphSvgElement(
 
     if (e.active) {
       const circle = svgEl(doc, "circle", {
-        r: 4,
-        fill: isLoop ? "#fbbf24" : "#38bdf8",
-        filter: "url(#glow-active)",
+        r: 3,
+        fill: isLoop ? "#f2c94c" : "#7c86e8",
       });
       const motion = svgEl(doc, "animateMotion", {
-        dur: isLoop ? "1.8s" : "1.2s",
+        dur: isLoop ? "1.8s" : "1.3s",
         repeatCount: "indefinite",
       });
       motion.appendChild(svgEl(doc, "mpath", { href: `#${pathId}` }));
@@ -180,11 +169,11 @@ export function buildGraphSvgElement(
       });
       pill.appendChild(
         svgEl(doc, "rect", {
-          x: -(labelText.length * 3.8 + 10),
-          y: -10,
-          width: labelText.length * 7.6 + 20,
-          height: 19,
-          rx: 9,
+          x: -(labelText.length * 3.6 + 9),
+          y: -9.5,
+          width: labelText.length * 7.2 + 18,
+          height: 18,
+          rx: 5,
           class: isLoop ? "pill-loop" : "pill-branch",
         }),
       );
@@ -196,10 +185,10 @@ export function buildGraphSvgElement(
     svg.appendChild(g);
   });
 
-  // Stage nodes
+  // Refined Linear-esque stage node cards
   for (const pn of layout.nodes) {
     const n = pn.node;
-    const accent = stateAccent(n.state);
+    const dotColor = stateDotColor(n.state);
     const isSelected = selectedStage === n.id;
 
     const g = svgEl(doc, "g", {
@@ -216,15 +205,25 @@ export function buildGraphSvgElement(
           y: pn.y - 3,
           width: pn.w + 6,
           height: pn.h + 6,
-          rx: 13,
-          ry: 13,
+          rx: 11,
+          ry: 11,
           fill: "none",
-          stroke: accent,
-          "stroke-width": 2,
+          stroke: dotColor,
+          "stroke-width": 1.25,
           class: "node-pulse",
         }),
       );
     }
+
+    const cardStroke = isSelected
+      ? "#5e6ad2"
+      : n.state === "failed"
+        ? "rgba(235, 87, 87, 0.45)"
+        : n.state === "running"
+          ? "rgba(94, 106, 210, 0.55)"
+          : n.state === "awaiting_approval"
+            ? "rgba(242, 201, 76, 0.45)"
+            : "rgba(255, 255, 255, 0.08)";
 
     g.appendChild(
       svgEl(doc, "rect", {
@@ -232,37 +231,38 @@ export function buildGraphSvgElement(
         y: pn.y,
         width: pn.w,
         height: pn.h,
-        rx: 10,
-        ry: 10,
+        rx: 8,
+        ry: 8,
         class: "node-card",
-        stroke: isSelected ? "#f8fafc" : accent,
+        stroke: cardStroke,
       }),
     );
+
+    // Crisp 6px status indicator dot
     g.appendChild(
-      svgEl(doc, "rect", {
-        x: pn.x,
-        y: pn.y,
-        width: 5,
-        height: pn.h,
-        rx: 2,
-        fill: accent,
+      svgEl(doc, "circle", {
+        cx: pn.x + 15,
+        cy: pn.y + 20,
+        r: 3,
+        fill: dotColor,
       }),
     );
+
     g.appendChild(
-      svgEl(doc, "text", { x: pn.x + 16, y: pn.y + 24, class: "node-title" }, n.id),
+      svgEl(doc, "text", { x: pn.x + 25, y: pn.y + 24, class: "node-title" }, n.id),
     );
 
     if (n.iterations > 1) {
       const badge = svgEl(doc, "g", {
-        transform: `translate(${pn.x + pn.w - 34}, ${pn.y + 10})`,
+        transform: `translate(${pn.x + pn.w - 34}, ${pn.y + 11})`,
       });
       badge.appendChild(
         svgEl(doc, "rect", {
-          width: 26,
+          width: 24,
           height: 16,
-          rx: 8,
-          fill: "#1e293b",
-          stroke: "#f59e0b",
+          rx: 4,
+          fill: "rgba(242, 201, 76, 0.1)",
+          stroke: "rgba(242, 201, 76, 0.35)",
           "stroke-width": 1,
         }),
       );
@@ -270,7 +270,7 @@ export function buildGraphSvgElement(
         svgEl(
           doc,
           "text",
-          { x: 13, y: 11.5, "text-anchor": "middle", class: "node-iter" },
+          { x: 12, y: 11.5, "text-anchor": "middle", class: "node-iter" },
           `×${n.iterations}`,
         ),
       );
@@ -281,13 +281,13 @@ export function buildGraphSvgElement(
       svgEl(
         doc,
         "text",
-        { x: pn.x + 16, y: pn.y + 44, class: "node-sub" },
+        { x: pn.x + 13, y: pn.y + 44, class: "node-sub" },
         `${n.agent} · ${n.state.replace("_", " ")}`,
       ),
     );
     const metaLeft = `${n.kind}${n.sandbox ? ` · ${n.sandbox}` : ""}`;
     g.appendChild(
-      svgEl(doc, "text", { x: pn.x + 16, y: pn.y + 66, class: "node-meta" }, metaLeft),
+      svgEl(doc, "text", { x: pn.x + 13, y: pn.y + 66, class: "node-meta" }, metaLeft),
     );
     g.appendChild(
       svgEl(

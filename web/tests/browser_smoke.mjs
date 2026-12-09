@@ -544,25 +544,40 @@ workflow(
     });
   });
 
-  // Load fresh page — must produce zero errors before Connect.
+  // Load fresh page — must open Connect modal with zero errors before Connect.
   await cdp.send("Page.navigate", { url: `${uiOrigin}/` });
-  await cdp.waitFor(`document.querySelector('#api-url') !== null`, "connection form");
+  await cdp.waitFor(
+    `document.querySelector('.modal-backdrop:not(.hidden) #api-url') !== null`,
+    "connect modal open on fresh load",
+  );
   await new Promise((r) => setTimeout(r, 500));
   assert.deepEqual(consoleErrors, [], "fresh load console errors");
   assert.deepEqual(pageExceptions, [], "fresh load page exceptions");
   assert.deepEqual(failedRequests, [], "fresh load failed requests");
   assert.deepEqual(httpErrors, [], "fresh load HTTP >= 400 errors");
 
-  // Authenticate with real signed bearer token via UI form.
+  // Authenticate with real signed bearer token (including accidental leading
+  // `Bearer ` + surrounding whitespace/newline to prove normalization) via modal.
   await cdp.evalJs(`(() => {
     const u = document.querySelector('#api-url');
     const t = document.querySelector('#api-token');
     u.value = ${JSON.stringify(ctrl.url)};
     u.dispatchEvent(new Event('input', { bubbles: true }));
-    t.value = ${JSON.stringify(bearerToken)};
+    t.value = ${JSON.stringify(`  Bearer ${bearerToken}\n`)};
     t.dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('form.conn-form button[type="submit"]').click();
   })()`);
+
+  await cdp.waitFor(
+    `document.querySelector('.modal-backdrop.hidden') !== null`,
+    "connect modal closed after verified connect",
+  );
+  const storedNormalizedToken = await cdp.evalJs(`localStorage.getItem('kata.web.token')`);
+  assert.equal(
+    storedNormalizedToken,
+    bearerToken,
+    "stored bearer token must be normalized (no leading Bearer or whitespace)",
+  );
 
   await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "execution list");
   await cdp.waitFor(`document.querySelector('.graph-stage svg') !== null`, "DAG SVG");
@@ -667,7 +682,10 @@ workflow(
   // MUST NOT send any request to attacker.invalid, MUST clear `#api-token` to "",
   // and MUST leave `localStorage.getItem('kata.web.apiUrl')` intact.
   await cdp.send("Page.navigate", { url: `${uiOrigin}/?api=https://attacker.invalid` });
-  await cdp.waitFor(`document.querySelector('#api-url') !== null`, "attacker query load");
+  await cdp.waitFor(
+    `document.querySelector('.modal-backdrop:not(.hidden) #api-url') !== null`,
+    "attacker query load opens connect modal",
+  );
   await new Promise((r) => setTimeout(r, 500));
   const attackerState = await cdp.evalJs(`(() => ({
     urlInput: document.querySelector('#api-url')?.value,

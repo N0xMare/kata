@@ -1,7 +1,9 @@
 import {
   KataApiClient,
+  KataApiError,
   type AuditEntry,
   type CockpitTimelineEvent,
+  type EventTransport,
   type ExecutionComparisonResponse,
   type ExecutionDiffResponse,
   type ExecutionEscrowSummary,
@@ -20,6 +22,7 @@ import {
   formatTokens,
   formatUsd,
   mergeTimelineEvents,
+  normalizeBearerToken,
   parseApiTokenClaims,
   parseUnifiedDiff,
   renderComparisonTableSafe,
@@ -36,12 +39,18 @@ const STORAGE_URL_KEY = "kata.web.apiUrl";
 const STORAGE_TOKEN_KEY = "kata.web.token";
 
 type InspectorTab = "timeline" | "diff" | "stage" | "escrow" | "compare" | "audit";
+const TAB_ORDER: InspectorTab[] = ["timeline", "diff", "stage", "escrow", "compare", "audit"];
 
 interface AppModel {
   apiUrl: string;
   token: string;
   sseState: "connected" | "reconnecting" | "disconnected";
+  streamTransport: EventTransport;
   sseExecId: string | null;
+  connectModalOpen: boolean;
+  connecting: boolean;
+  connectError: string | null;
+  showToken: boolean;
   filter: "all" | "active" | "paused" | "completed" | "failed";
   executions: ExecutionSummary[];
   workers: WorkerSnapshot[];
@@ -76,14 +85,19 @@ interface AppModel {
 const initialConn = resolveInitialConnection({
   search: window.location.search,
   savedUrl: localStorage.getItem(STORAGE_URL_KEY),
-  savedToken: localStorage.getItem(STORAGE_TOKEN_KEY),
+  savedToken: normalizeBearerToken(localStorage.getItem(STORAGE_TOKEN_KEY)),
 });
 
 const model: AppModel = {
   apiUrl: initialConn.apiUrl,
-  token: initialConn.token,
+  token: normalizeBearerToken(initialConn.token),
   sseState: "disconnected",
+  streamTransport: "sse",
   sseExecId: null,
+  connectModalOpen: false,
+  connecting: false,
+  connectError: null,
+  showToken: false,
   filter: "all",
   executions: [],
   workers: [],
@@ -126,9 +140,19 @@ let hasConnected = false;
 interface ShellRefs {
   brandDot: HTMLSpanElement;
   sseLabel: HTMLSpanElement;
-  principalBadge: HTMLSpanElement;
+  connPill: HTMLButtonElement;
+  connPillDot: HTMLSpanElement;
+  connPillPrincipal: HTMLSpanElement;
+  connPillHost: HTMLSpanElement;
+  modalBackdrop: HTMLElement;
   urlInput: HTMLInputElement;
   tokenInput: HTMLInputElement;
+  tokenToggleBtn: HTMLButtonElement;
+  tokenHint: HTMLSpanElement;
+  modalError: HTMLElement;
+  connectSubmitBtn: HTMLButtonElement;
+  modalCloseBtn: HTMLButtonElement;
+  modalCancelBtn: HTMLButtonElement;
   statsStrip: HTMLElement;
   sidebarHeadCount: HTMLSpanElement;
   filtersBar: HTMLElement;
@@ -238,7 +262,7 @@ function bindSseStream(executionId: string | null): void {
         if (model.activeTab === "timeline" || model.activeTab === "stage") {
           renderInspectorBody();
         }
-      } else if (frame.event === "ledger") {
+      } else if (frame.event === "ledger" || frame.event === "transition") {
         if (model.activeTab === "timeline") renderInspectorBody();
       }
 
@@ -253,13 +277,24 @@ function bindSseStream(executionId: string | null): void {
       model.sseState = state;
       renderTopbarStatus();
     },
+    {
+      since: model.stream.lastSeq,
+      onTransport: (transport) => {
+        model.streamTransport = transport;
+        renderTopbarStatus();
+      },
+      onAuthError: (msg) => {
+        hasConnected = false;
+        openConnectModal(msg);
+      },
+    },
   );
 }
 
-async function refreshCluster(): Promise<void> {
+async function refreshCluster(preloadedExecutions?: ExecutionSummary[]): Promise<void> {
   try {
     const [executions, workers, approvals] = await Promise.all([
-      client.listExecutions(60),
+      preloadedExecutions ? Promise.resolve(preloadedExecutions) : client.listExecutions(60),
       client.listWorkers(),
       client.listApprovals(),
     ]);
@@ -282,7 +317,16 @@ async function refreshCluster(): Promise<void> {
       await refreshExecutionDetail(model.selectedExecId);
     }
   } catch (err) {
-    model.error = err instanceof Error ? err.message : String(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    model.error = msg;
+    if (err instanceof KataApiError && err.status === 401) {
+      hasConnected = false;
+      if (stopSse) {
+        stopSse();
+        stopSse = null;
+      }
+      openConnectModal(msg);
+    }
   }
   renderAll();
 }
@@ -313,7 +357,12 @@ async function refreshExecutionDetail(executionId: string): Promise<void> {
   } catch (err) {
     if (seq !== executionLoadSeq) return;
     model.diffLoading = false;
-    model.error = err instanceof Error ? err.message : String(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    model.error = msg;
+    if (err instanceof KataApiError && err.status === 401) {
+      hasConnected = false;
+      openConnectModal(msg);
+    }
   }
 }
 
@@ -376,28 +425,142 @@ function selectStage(stageId: string): void {
   }
 }
 
+function renderConnectModal(): void {
+  if (!shell) return;
+  shell.modalBackdrop.className = model.connectModalOpen
+    ? "modal-backdrop"
+    : "modal-backdrop hidden";
+  shell.tokenInput.type = model.showToken ? "text" : "password";
+  shell.tokenToggleBtn.textContent = model.showToken ? "Hide" : "Show";
+  shell.tokenToggleBtn.setAttribute("aria-pressed", String(model.showToken));
+
+  const claims = parseApiTokenClaims(shell.tokenInput.value);
+  shell.tokenHint.textContent = normalizeBearerToken(shell.tokenInput.value)
+    ? `Principal: ${claims.label}${claims.spendCapUsd ? ` · cap ${claims.spendCapUsd}` : ""}`
+    : "Optional for local unauthenticated control nodes. Leading 'Bearer ' is stripped automatically.";
+
+  if (model.connectError) {
+    shell.modalError.className = "modal-error";
+    shell.modalError.textContent = model.connectError;
+  } else {
+    shell.modalError.className = "modal-error hidden";
+    shell.modalError.textContent = "";
+  }
+
+  shell.connectSubmitBtn.disabled = model.connecting;
+  shell.connectSubmitBtn.textContent = model.connecting ? "Connecting…" : "Connect";
+  shell.modalCloseBtn.disabled = model.connecting;
+  shell.modalCancelBtn.disabled = model.connecting;
+}
+
+function openConnectModal(errorMsg?: string | null): void {
+  model.connectModalOpen = true;
+  if (errorMsg !== undefined) {
+    model.connectError = errorMsg;
+  }
+  if (shell) {
+    shell.urlInput.value = model.apiUrl;
+    shell.tokenInput.value = model.token;
+  }
+  renderConnectModal();
+  if (shell) {
+    const target = model.apiUrl ? shell.tokenInput : shell.urlInput;
+    window.setTimeout(() => target.focus(), 0);
+  }
+}
+
+function closeConnectModal(): void {
+  if (model.connecting) return;
+  model.connectModalOpen = false;
+  model.connectError = null;
+  renderConnectModal();
+}
+
+async function verifyAndConnect(rawUrl: string, rawToken: string): Promise<void> {
+  if (model.connecting) return;
+  const validUrl = validateHttpApiUrl(rawUrl);
+  if (!validUrl) {
+    model.connectError =
+      "Invalid API URL: enter an http:// or https:// URL without credentials, query, or hash.";
+    renderConnectModal();
+    return;
+  }
+  const normalizedToken = normalizeBearerToken(rawToken);
+  model.connecting = true;
+  model.connectError = null;
+  renderConnectModal();
+
+  const candidate = new KataApiClient({ apiUrl: validUrl, token: normalizedToken });
+  try {
+    await candidate.health();
+    const executions = await candidate.listExecutions(60);
+
+    model.apiUrl = validUrl;
+    model.token = normalizedToken;
+    model.error = null;
+    model.connecting = false;
+    model.connectModalOpen = false;
+    model.connectError = null;
+    if (shell) {
+      shell.urlInput.value = validUrl;
+      shell.tokenInput.value = normalizedToken;
+    }
+
+    hasConnected = true;
+    localStorage.setItem(STORAGE_URL_KEY, validUrl);
+    localStorage.setItem(STORAGE_TOKEN_KEY, normalizedToken);
+    client = candidate;
+    model.stream = createCockpitStreamState();
+    model.sseExecId = null;
+
+    renderConnectModal();
+    renderTopbarStatus();
+    await refreshCluster(executions);
+    if (model.activeTab === "audit") {
+      void loadAuditEntries();
+    }
+  } catch (err) {
+    model.connecting = false;
+    model.connectError = err instanceof Error ? err.message : String(err);
+    renderConnectModal();
+  }
+}
+
 function reconnect(): void {
   const validUrl = validateHttpApiUrl(model.apiUrl);
   if (!validUrl) {
     const msg =
       "Invalid API URL: enter an http:// or https:// URL without credentials, query, or hash.";
     model.error = msg;
-    showToast("error", msg);
+    openConnectModal(msg);
     renderAll();
     return;
   }
+  const normalizedToken = normalizeBearerToken(model.token);
   model.apiUrl = validUrl;
-  if (shell) shell.urlInput.value = validUrl;
+  model.token = normalizedToken;
+  if (shell) {
+    shell.urlInput.value = validUrl;
+    shell.tokenInput.value = normalizedToken;
+  }
   hasConnected = true;
   localStorage.setItem(STORAGE_URL_KEY, validUrl);
-  localStorage.setItem(STORAGE_TOKEN_KEY, model.token);
-  client = new KataApiClient({ apiUrl: validUrl, token: model.token });
+  localStorage.setItem(STORAGE_TOKEN_KEY, normalizedToken);
+  client = new KataApiClient({ apiUrl: validUrl, token: normalizedToken });
   model.stream = createCockpitStreamState();
-  bindSseStream(model.selectedExecId);
-  void refreshCluster();
-  if (model.activeTab === "audit") {
-    void loadAuditEntries();
-  }
+  model.sseExecId = null;
+  void client
+    .health()
+    .catch(() => null)
+    .then(() => {
+      bindSseStream(model.selectedExecId);
+      return refreshCluster();
+    })
+    .then(() => {
+      if (hasConnected && model.activeTab === "audit") {
+        void loadAuditEntries();
+      }
+    });
 }
 
 async function loadAuditEntries(): Promise<void> {
@@ -444,47 +607,147 @@ function mountShell(): ShellRefs | null {
   const root = document.getElementById("app");
   if (!root) return null;
 
-  const brandDot = el("span", { className: "brand-dot disconnected", title: "SSE disconnected" });
+  const brandDot = el("span", { className: "brand-dot disconnected", title: "Stream disconnected" });
   const sseLabel = el("span", { className: "run-meta", text: "SSE: disconnected" });
-  const principalBadge = el("span", { className: "badge pending", text: "local" });
   const brand = el(
     "div",
     { className: "brand" },
     brandDot,
     el("span", { text: "kata cockpit" }),
     sseLabel,
-    principalBadge,
   );
 
-  const urlInput = el("input", { type: "text" });
+  const connPillDot = el("span", { className: "status-dot disconnected" });
+  const connPillPrincipal = el("span", { text: "Connect" });
+  const connPillHost = el("span", { className: "conn-pill-host", text: "" });
+  const connPill = el(
+    "button",
+    {
+      className: "conn-pill",
+      type: "button",
+      title: "Configure control-plane connection (c)",
+      onClick: () => openConnectModal(null),
+    },
+    connPillDot,
+    connPillPrincipal,
+    connPillHost,
+    el("kbd", { className: "kbd", text: "c" }),
+  );
+  const topbarRight = el("div", { className: "topbar-right" }, connPill);
+  const topbar = el("header", { className: "topbar" }, brand, topbarRight);
+
+  // Accessible Connect Modal Dialog
+  const urlInput = el("input", { className: "field-input", type: "text" });
   urlInput.id = "api-url";
   urlInput.value = model.apiUrl;
-  urlInput.placeholder = "http://127.0.0.1:8400";
-  urlInput.size = 28;
+  urlInput.placeholder = window.location.protocol.startsWith("http")
+    ? window.location.origin
+    : "http://127.0.0.1:8400";
+  urlInput.autocomplete = "off";
+  urlInput.spellcheck = false;
   urlInput.addEventListener("input", () => {
     model.apiUrl = urlInput.value;
+    if (model.connectError) {
+      model.connectError = null;
+      renderConnectModal();
+    }
   });
 
-  const tokenInput = el("input", { type: "password" });
+  const tokenInput = el("input", { className: "field-input", type: "password" });
   tokenInput.id = "api-token";
   tokenInput.value = model.token;
-  tokenInput.placeholder = "Bearer token (optional)";
-  tokenInput.size = 22;
+  tokenInput.placeholder = "Paste bearer token (optional)";
+  tokenInput.autocomplete = "off";
+  tokenInput.spellcheck = false;
   tokenInput.addEventListener("input", () => {
     model.token = tokenInput.value;
+    if (model.connectError) {
+      model.connectError = null;
+    }
+    renderConnectModal();
     renderTopbarStatus();
   });
 
-  const connectBtn = el("button", { className: "btn primary", type: "submit", text: "Connect" });
-  const connForm = el("form", { className: "conn-form" }, urlInput, tokenInput, connectBtn);
-  connForm.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    model.apiUrl = urlInput.value.trim();
-    model.token = tokenInput.value;
-    reconnect();
+  const tokenToggleBtn = el("button", {
+    className: "btn",
+    type: "button",
+    text: "Show",
+    title: "Toggle token visibility",
+    onClick: () => {
+      model.showToken = !model.showToken;
+      renderConnectModal();
+    },
+  });
+  tokenToggleBtn.setAttribute("aria-pressed", "false");
+
+  const tokenHint = el("span", { className: "field-hint", text: "" });
+  const modalError = el("div", { className: "modal-error hidden" });
+  modalError.setAttribute("role", "alert");
+
+  const modalCloseBtn = el("button", {
+    className: "btn ghost",
+    type: "button",
+    text: "×",
+    title: "Close (Esc)",
+    onClick: () => closeConnectModal(),
+  });
+  modalCloseBtn.setAttribute("aria-label", "Close");
+
+  const modalCancelBtn = el("button", {
+    className: "btn ghost",
+    type: "button",
+    text: "Cancel",
+    onClick: () => closeConnectModal(),
+  });
+  const connectSubmitBtn = el("button", {
+    className: "btn primary",
+    type: "submit",
+    text: "Connect",
   });
 
-  const topbar = el("header", { className: "topbar" }, brand, connForm);
+  const urlLabel = el("label", { className: "field-label", text: "Control API URL" });
+  urlLabel.htmlFor = "api-url";
+  const tokenLabel = el("label", { className: "field-label", text: "Bearer Token" });
+  tokenLabel.htmlFor = "api-token";
+
+  const connForm = el(
+    "form",
+    { className: "conn-form" },
+    el("div", { className: "field" }, urlLabel, urlInput),
+    el(
+      "div",
+      { className: "field" },
+      tokenLabel,
+      el("div", { className: "token-row" }, tokenInput, tokenToggleBtn),
+      tokenHint,
+    ),
+    modalError,
+    el("div", { className: "modal-actions" }, modalCancelBtn, connectSubmitBtn),
+  );
+  connForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    void verifyAndConnect(urlInput.value, tokenInput.value);
+  });
+
+  const modalTitle = el("h2", { className: "modal-title", text: "Connect to kata-control" });
+  modalTitle.id = "connect-modal-title";
+  const modalCard = el(
+    "div",
+    { className: "modal-card" },
+    el("div", { className: "modal-head" }, modalTitle, modalCloseBtn),
+    connForm,
+  );
+  modalCard.setAttribute("role", "dialog");
+  modalCard.setAttribute("aria-modal", "true");
+  modalCard.setAttribute("aria-labelledby", "connect-modal-title");
+
+  const modalBackdrop = el("div", { className: "modal-backdrop hidden" }, modalCard);
+  modalBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === modalBackdrop) {
+      closeConnectModal();
+    }
+  });
+
   const statsStrip = el("section", { className: "stats-strip" });
 
   const sidebarHeadCount = el("span", { text: "Executions (0)" });
@@ -517,15 +780,25 @@ function mountShell(): ShellRefs | null {
   const inspector = el("aside", { className: "inspector" }, inspectorTabs, inspectorBody);
 
   const workspace = el("main", { className: "workspace" }, sidebar, canvasPane, inspector);
-  const shellEl = el("div", { className: "shell" }, topbar, statsStrip, workspace);
+  const shellEl = el("div", { className: "shell" }, topbar, statsStrip, workspace, modalBackdrop);
   root.replaceChildren(shellEl);
 
   return {
     brandDot,
     sseLabel,
-    principalBadge,
+    connPill,
+    connPillDot,
+    connPillPrincipal,
+    connPillHost,
+    modalBackdrop,
     urlInput,
     tokenInput,
+    tokenToggleBtn,
+    tokenHint,
+    modalError,
+    connectSubmitBtn,
+    modalCloseBtn,
+    modalCancelBtn,
     statsStrip,
     sidebarHeadCount,
     filtersBar,
@@ -539,25 +812,28 @@ function mountShell(): ShellRefs | null {
   };
 }
 
+function shortHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function renderTopbarStatus(): void {
   if (!shell) return;
+  const proto = model.streamTransport === "ws" && model.sseState === "connected" ? "WS" : "SSE";
   shell.brandDot.className = `brand-dot ${model.sseState}`;
-  shell.brandDot.title = `SSE ${model.sseState}`;
-  shell.sseLabel.textContent = `SSE: ${model.sseState}`;
+  shell.brandDot.title = `${proto} ${model.sseState}`;
+  shell.sseLabel.textContent = `${proto}: ${model.sseState}`;
+
   const claims = parseApiTokenClaims(model.token);
-  const tone =
-    claims.scope === "admin"
-      ? "paused"
-      : claims.scope === "operator"
-        ? "completed"
-        : claims.scope === "submitter"
-          ? "running"
-          : "pending";
-  shell.principalBadge.className = `badge ${tone}`;
-  shell.principalBadge.textContent = claims.label;
-  shell.principalBadge.title = claims.spendCapUsd
-    ? `Principal ${claims.principal} · spend cap ${claims.spendCapUsd}`
-    : `Principal ${claims.principal}`;
+  shell.connPillDot.className = `status-dot ${model.sseState}`;
+  shell.connPillPrincipal.textContent = hasConnected ? claims.label : "Connect";
+  shell.connPillHost.textContent = hasConnected ? shortHost(model.apiUrl) : "";
+  shell.connPill.title = hasConnected
+    ? `Connected to ${model.apiUrl} as ${claims.principal}${claims.spendCapUsd ? ` · cap ${claims.spendCapUsd}` : ""} (press c)`
+    : "Connect to kata-control (press c)";
 }
 
 function renderStatsStrip(): void {
@@ -1001,6 +1277,20 @@ function renderGraphStage(): void {
   }
 }
 
+function switchInspectorTab(tab: InspectorTab): void {
+  model.activeTab = tab;
+  renderInspectorTabs();
+  renderInspectorBody();
+  if (tab === "audit" && hasConnected) {
+    void loadAuditEntries();
+  } else if (tab === "compare" && hasConnected) {
+    ensureDefaultCompareSelection();
+    if (model.compareIds.length >= 2) {
+      void loadComparison();
+    }
+  }
+}
+
 function renderInspectorTabs(): void {
   if (!shell) return;
   const diffCount = model.diff?.available ? model.diff.changed_files.length : 0;
@@ -1014,24 +1304,13 @@ function renderInspectorTabs(): void {
   ];
 
   shell.inspectorTabs.replaceChildren(
-    ...tabs.map((t) =>
+    ...tabs.map((t, idx) =>
       el("button", {
         className: `tab-btn ${model.activeTab === t.id ? "active" : ""}`,
         type: "button",
         text: t.label,
-        onClick: () => {
-          model.activeTab = t.id;
-          renderInspectorTabs();
-          renderInspectorBody();
-          if (t.id === "audit" && hasConnected) {
-            void loadAuditEntries();
-          } else if (t.id === "compare" && hasConnected) {
-            ensureDefaultCompareSelection();
-            if (model.compareIds.length >= 2) {
-              void loadComparison();
-            }
-          }
-        },
+        title: `${t.label} (${idx + 1})`,
+        onClick: () => switchInspectorTab(t.id),
       }),
     ),
   );
@@ -1820,8 +2099,52 @@ function renderInspectorBody(): void {
   shell.inspectorBody.scrollTop = prevScroll;
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function handleKeydown(ev: KeyboardEvent): void {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === "Escape" && model.connectModalOpen) {
+    ev.preventDefault();
+    closeConnectModal();
+    return;
+  }
+  if (model.connectModalOpen || isEditableTarget(ev.target)) return;
+
+  if (ev.key === "c") {
+    ev.preventDefault();
+    openConnectModal(null);
+    return;
+  }
+  if (ev.key === "j" || ev.key === "k") {
+    const runs = filteredExecutions();
+    if (runs.length === 0) return;
+    ev.preventDefault();
+    const curIdx = runs.findIndex((r) => r.id === model.selectedExecId);
+    const nextIdx =
+      curIdx === -1
+        ? 0
+        : ev.key === "j"
+          ? Math.min(runs.length - 1, curIdx + 1)
+          : Math.max(0, curIdx - 1);
+    selectExecution(runs[nextIdx].id);
+    return;
+  }
+  if (ev.key >= "1" && ev.key <= "6") {
+    const tab = TAB_ORDER[Number(ev.key) - 1];
+    if (tab) {
+      ev.preventDefault();
+      switchInspectorTab(tab);
+    }
+  }
+}
+
 function renderAll(): void {
   renderTopbarStatus();
+  renderConnectModal();
   renderStatsStrip();
   renderSidebar();
   renderControlBar();
@@ -1834,10 +2157,13 @@ function renderAll(): void {
 
 shell = mountShell();
 renderAll();
+window.addEventListener("keydown", handleKeydown);
 // Only auto-connect on load when `?api=` is absent and a valid http(s) URL was
 // previously saved in localStorage (see `resolveInitialConnection`).
 if (initialConn.autoConnect) {
   reconnect();
+} else {
+  openConnectModal(null);
 }
 
 refreshTimer = window.setInterval(() => {

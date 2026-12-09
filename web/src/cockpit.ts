@@ -364,23 +364,34 @@ export function applyCockpitSseFrame(
     }
   }
 
-  if (frame.event === "ledger") {
+  if (frame.event === "ledger" || frame.event === "transition") {
     try {
-      const payload = JSON.parse(frame.data) as SseLedgerPayload;
-      const nextSeq = frame.id ?? state.lastSeq;
+      const payload = JSON.parse(frame.data) as SseLedgerPayload & {
+        seq?: number | null;
+        to_status?: string;
+        from_status?: string;
+        reason?: string | null;
+        actor?: string | null;
+        recorded_at_ms?: number;
+      };
+      const nextSeq = frame.id ?? payload.seq ?? state.lastSeq;
       if (selectedExecId && payload.execution_id !== selectedExecId) {
         return { ...state, lastSeq: nextSeq, needsRefresh: true };
       }
       const ev: CockpitTimelineEvent = {
-        seq: frame.id,
-        at_ms: Date.now(),
+        seq: frame.id ?? payload.seq ?? null,
+        at_ms: payload.recorded_at_ms ?? Date.now(),
         kind: "stage_transition",
-        stage: payload.stage_name,
-        attempt_id: payload.assignment_id,
-        state: payload.new_status?.kind ?? "unknown",
+        stage: payload.stage_name ?? null,
+        attempt_id: payload.assignment_id ?? null,
+        state: payload.new_status?.kind ?? payload.to_status ?? "unknown",
         detail: payload.new_status?.worker_id
           ? `worker=${payload.new_status.worker_id}`
-          : payload.new_status?.reason ?? payload.new_status?.kind ?? "transition",
+          : payload.new_status?.reason ??
+            payload.reason ??
+            payload.new_status?.kind ??
+            payload.to_status ??
+            "transition",
       };
       return {
         ...state,
@@ -452,6 +463,107 @@ export function mergeTimelineEvents(
 export const DEFAULT_API_URL = "http://127.0.0.1:8400";
 
 /**
+ * Normalize an operator-supplied or stored bearer token:
+ * - Trims leading/trailing whitespace & newlines.
+ * - Strips accidental leading `Bearer ` prefixes (case-insensitive, repeated).
+ * - Removes embedded CR/LF characters from wrapped copy-paste so `fetch()`
+ *   header validation never throws.
+ */
+export function normalizeBearerToken(raw: string | null | undefined): string {
+  if (!raw) return "";
+  let cleaned = raw.trim();
+  while (/^bearer\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^bearer\s+/i, "").trim();
+  }
+  return cleaned.replace(/[\r\n]+/g, "").trim();
+}
+
+/**
+ * Parse an HTTP error response from either native `kata-control`
+ * (`{ error, reason }`) or edge `ControlDO` (`{ code, message }`) cleanly.
+ */
+export function parseApiErrorMessage(
+  status: number,
+  statusText: string,
+  body: string,
+): string {
+  const raw = body.trim();
+  let detail = raw || statusText || "Request failed";
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: unknown;
+        reason?: unknown;
+        code?: unknown;
+        message?: unknown;
+      };
+      const err = typeof parsed.error === "string" ? parsed.error.trim() : "";
+      const reason = typeof parsed.reason === "string" ? parsed.reason.trim() : "";
+      const code = typeof parsed.code === "string" ? parsed.code.trim() : "";
+      const message = typeof parsed.message === "string" ? parsed.message.trim() : "";
+      if (err && reason) detail = `${err}: ${reason}`;
+      else if (err && message) detail = `${err}: ${message}`;
+      else if (code && message) detail = `${code}: ${message}`;
+      else if (err) detail = err;
+      else if (message) detail = message;
+      else if (code) detail = code;
+    } catch {
+      // Keep trimmed raw response text.
+    }
+  }
+  return `HTTP ${status}: ${detail}`;
+}
+
+/**
+ * Convert a validated `http(s)://` control-plane base URL into the WebSocket
+ * event stream URL (`ws(s)://<host><base>/api/v1/events/ws`).
+ * Never appends bearer tokens or secrets to the URL query string.
+ */
+export function buildEventsWsUrl(apiUrl: string): string {
+  const valid = validateHttpApiUrl(apiUrl);
+  if (!valid) {
+    throw new Error(
+      "Invalid API URL: must be an http:// or https:// URL without credentials, query, or hash.",
+    );
+  }
+  const u = new URL(`${valid}/api/v1/events/ws`);
+  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  u.search = "";
+  u.hash = "";
+  return u.href;
+}
+
+/**
+ * Parse one JSON text message delivered over `GET /api/v1/events/ws` into a
+ * `ParsedSseFrame` compatible with `applyCockpitSseFrame`. Control frames
+ * (`auth_ok`, `pong`, `keepalive`) and malformed payloads return `null`.
+ */
+export function parseWsEventMessage(raw: string): ParsedSseFrame | null {
+  try {
+    const msg = JSON.parse(raw) as Record<string, unknown>;
+    if (!msg || typeof msg !== "object") return null;
+    const type = typeof msg.type === "string" ? msg.type : "";
+    if (type === "auth_ok" || type === "pong" || type === "keepalive" || type === "ping") {
+      return null;
+    }
+    const event =
+      typeof msg.event === "string" && msg.event
+        ? msg.event
+        : type && type !== "event"
+          ? type
+          : "";
+    if (!event) return null;
+    const rawId = typeof msg.id === "number" ? msg.id : typeof msg.seq === "number" ? msg.seq : null;
+    const id = rawId !== null && Number.isFinite(rawId) && rawId >= 0 ? rawId : null;
+    const dataField = msg.data !== undefined ? msg.data : msg;
+    const data = typeof dataField === "string" ? dataField : JSON.stringify(dataField);
+    return { id, event, data };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Strictly validate an operator-supplied or query-supplied kata-control base URL.
  *
  * Accepts ONLY absolute `http://` or `https://` URLs with no embedded credentials,
@@ -483,12 +595,27 @@ export interface InitialConnectionInput {
   savedUrl: string | null;
   savedToken: string | null;
   defaultUrl?: string;
+  locationOrigin?: string | null;
 }
 
 export interface InitialConnectionConfig {
   apiUrl: string;
   token: string;
   autoConnect: boolean;
+}
+
+function resolveDefaultApiUrl(defaultUrl?: string, locationOrigin?: string | null): string {
+  const explicit = validateHttpApiUrl(defaultUrl);
+  if (explicit) return explicit;
+  const originCandidate =
+    locationOrigin !== undefined
+      ? locationOrigin
+      : typeof window !== "undefined" &&
+          window.location &&
+          (window.location.protocol === "http:" || window.location.protocol === "https:")
+        ? window.location.origin
+        : null;
+  return validateHttpApiUrl(originCandidate) ?? DEFAULT_API_URL;
 }
 
 /**
@@ -501,13 +628,16 @@ export interface InitialConnectionConfig {
  *   token before the operator explicitly reviews and clicks Connect.
  * - Invalid `?api=` values (e.g. `javascript:`, `data:`, `//...`) are ignored
  *   completely.
+ * - When `defaultUrl` is omitted and running on `http:`/`https:`, defaults to
+ *   `window.location.origin` so embedded/same-origin deployments work with zero
+ *   URL typing.
  * - Only when `?api=` is absent AND `savedUrl` is a valid `http:`/`https:` URL
- *   does the cockpit restore the saved token and auto-connect on load.
+ *   does the cockpit restore the normalized saved token and auto-connect on load.
  */
 export function resolveInitialConnection(
   input: InitialConnectionInput,
 ): InitialConnectionConfig {
-  const fallback = validateHttpApiUrl(input.defaultUrl) ?? DEFAULT_API_URL;
+  const fallback = resolveDefaultApiUrl(input.defaultUrl, input.locationOrigin);
   const rawQueryApi = new URLSearchParams(input.search).get("api");
   const validSavedUrl = validateHttpApiUrl(input.savedUrl);
 
@@ -523,7 +653,7 @@ export function resolveInitialConnection(
   if (validSavedUrl !== null) {
     return {
       apiUrl: validSavedUrl,
-      token: input.savedToken ?? "",
+      token: normalizeBearerToken(input.savedToken),
       autoConnect: true,
     };
   }
@@ -550,7 +680,7 @@ const VALID_SCOPES = new Set(["viewer", "submitter", "operator", "admin"]);
  * Cryptographic verification always happens server-side.
  */
 export function parseApiTokenClaims(rawToken: string | null | undefined): TokenPrincipalBadge {
-  const trimmed = (rawToken ?? "").trim();
+  const trimmed = normalizeBearerToken(rawToken);
   if (!trimmed) {
     return { principal: "local", scope: null, label: "local", spendCapUsd: null };
   }

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
   applyCockpitSseFrame,
+  buildEventsWsUrl,
   computeEscrowMeter,
   createCockpitStreamState,
   createSseBuffer,
+  DEFAULT_API_URL,
   feedSseChunk,
   formatBurnRate,
   formatTokens,
@@ -16,8 +19,11 @@ import {
   MAX_LIVE_EVENTS,
   MAX_STEERING_GUIDANCE_BYTES,
   mergeTimelineEvents,
+  normalizeBearerToken,
+  parseApiErrorMessage,
   parseApiTokenClaims,
   parseUnifiedDiff,
+  parseWsEventMessage,
   renderComparisonTableSafe,
   renderDiffLinesSafe,
   resolveInitialConnection,
@@ -26,6 +32,19 @@ import {
   type SafeDomDocument,
   type SafeDomElement,
 } from "./cockpit.ts";
+
+// Resolve extensionless relative imports (e.g. `./cockpit` inside `api.ts`) under Node's
+// strip-only TypeScript runner without altering Vite's bundler tsconfig.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("./") && !specifier.endsWith(".ts") && !specifier.endsWith(".js")) {
+      return nextResolve(`${specifier}.ts`, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { KataApiClient, KataApiError } = await import("./api.ts");
 
 class MockElement implements SafeDomElement<MockElement> {
   readonly tag: string;
@@ -688,5 +707,357 @@ describe("durable steering guidance validation and safe A/B comparison rendering
     );
     assert.equal(tbody.children[0].children[4].textContent, "$0.0015");
     assert.equal(tbody.children[1].children[5].textContent, "600");
+  });
+});
+
+describe("connect flow hygiene: token normalization, same-origin default, error parsing, and WS/SSE streaming", () => {
+  it("normalizeBearerToken trims whitespace/newlines and strips accidental Bearer prefixes", () => {
+    assert.equal(normalizeBearerToken(""), "");
+    assert.equal(normalizeBearerToken("   \r\n\t  "), "");
+    assert.equal(normalizeBearerToken(null), "");
+    assert.equal(normalizeBearerToken(undefined), "");
+    assert.equal(normalizeBearerToken("  tok_abc123 \n"), "tok_abc123");
+    assert.equal(normalizeBearerToken("Bearer tok_abc123"), "tok_abc123");
+    assert.equal(normalizeBearerToken("  bearer   tok_abc123\r\n"), "tok_abc123");
+    assert.equal(normalizeBearerToken("BEARER Bearer   tok_abc123  "), "tok_abc123");
+    assert.equal(normalizeBearerToken("Bearer\ntok_part1\r\ntok_part2\n"), "tok_part1tok_part2");
+    assert.equal(normalizeBearerToken("plain-token.xyz"), "plain-token.xyz");
+
+    // parseApiTokenClaims also normalizes leading Bearer + whitespace safely.
+    const payload = JSON.stringify({ scope: "admin", issued_for: "bob" });
+    const encoded = Buffer.from(payload, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    assert.equal(parseApiTokenClaims(`  Bearer ${encoded}\n`).label, "bob · admin");
+  });
+
+  it("resolveInitialConnection defaults to window.location.origin on http(s) when defaultUrl is omitted", () => {
+    // Explicit locationOrigin (same-origin embedded/edge deployment)
+    const embedded = resolveInitialConnection({
+      search: "",
+      savedUrl: null,
+      savedToken: null,
+      locationOrigin: "https://control.kata.workers.dev",
+    });
+    assert.deepEqual(embedded, {
+      apiUrl: "https://control.kata.workers.dev",
+      token: "",
+      autoConnect: false,
+    });
+
+    // Global window.location fallback on https: and http:, ignored on file:
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        location: { protocol: "https:", origin: "https://cockpit.example.com" },
+      };
+      assert.deepEqual(
+        resolveInitialConnection({ search: "", savedUrl: null, savedToken: null }),
+        { apiUrl: "https://cockpit.example.com", token: "", autoConnect: false },
+      );
+
+      // Explicit defaultUrl still takes precedence over window.location.origin
+      assert.deepEqual(
+        resolveInitialConnection({
+          search: "",
+          savedUrl: null,
+          savedToken: null,
+          defaultUrl: "http://127.0.0.1:9000",
+        }),
+        { apiUrl: "http://127.0.0.1:9000", token: "", autoConnect: false },
+      );
+
+      // Non-http(s) protocol falls back to DEFAULT_API_URL
+      (globalThis as { window?: unknown }).window = {
+        location: { protocol: "file:", origin: "null" },
+      };
+      assert.deepEqual(
+        resolveInitialConnection({ search: "", savedUrl: null, savedToken: null }),
+        { apiUrl: DEFAULT_API_URL, token: "", autoConnect: false },
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+
+    // Returning operator saved token is normalized automatically
+    const saved = resolveInitialConnection({
+      search: "",
+      savedUrl: "https://kata.example",
+      savedToken: "  Bearer saved_tok_123\n",
+    });
+    assert.deepEqual(saved, {
+      apiUrl: "https://kata.example",
+      token: "saved_tok_123",
+      autoConnect: true,
+    });
+  });
+
+  it("parseApiErrorMessage cleanly formats both {error,reason} and {code,message} JSON errors", () => {
+    assert.equal(
+      parseApiErrorMessage(
+        401,
+        "Unauthorized",
+        JSON.stringify({ error: "unauthorized", reason: "token expired" }),
+      ),
+      "HTTP 401: unauthorized: token expired",
+    );
+    assert.equal(
+      parseApiErrorMessage(
+        403,
+        "Forbidden",
+        JSON.stringify({ code: "scope_denied", message: "operator scope required" }),
+      ),
+      "HTTP 403: scope_denied: operator scope required",
+    );
+    assert.equal(
+      parseApiErrorMessage(400, "Bad Request", JSON.stringify({ error: "invalid_payload" })),
+      "HTTP 400: invalid_payload",
+    );
+    assert.equal(
+      parseApiErrorMessage(500, "Internal Server Error", JSON.stringify({ message: "boom" })),
+      "HTTP 500: boom",
+    );
+    assert.equal(
+      parseApiErrorMessage(502, "Bad Gateway", "upstream unavailable"),
+      "HTTP 502: upstream unavailable",
+    );
+    assert.equal(parseApiErrorMessage(503, "Service Unavailable", ""), "HTTP 503: Service Unavailable");
+  });
+
+  it("builds token-free WS event URLs, parses WS event frames, and sends auth frame or falls back to SSE", async () => {
+    assert.equal(
+      buildEventsWsUrl("https://kata.example/sub/"),
+      "wss://kata.example/sub/api/v1/events/ws",
+    );
+    assert.equal(
+      buildEventsWsUrl("http://127.0.0.1:8400"),
+      "ws://127.0.0.1:8400/api/v1/events/ws",
+    );
+
+    assert.equal(parseWsEventMessage(JSON.stringify({ type: "auth_ok" })), null);
+    assert.equal(parseWsEventMessage(JSON.stringify({ type: "pong" })), null);
+    assert.equal(parseWsEventMessage("not-json"), null);
+    assert.deepEqual(
+      parseWsEventMessage(
+        JSON.stringify({
+          type: "event",
+          event: "ledger",
+          id: 9,
+          data: { execution_id: "e1", stage_name: "code" },
+        }),
+      ),
+      { id: 9, event: "ledger", data: '{"execution_id":"e1","stage_name":"code"}' },
+    );
+
+    // 1. ControlDO WebSocket path: sends auth frame (never puts token in URL) and delivers frames.
+    const prevWs = globalThis.WebSocket;
+    const prevFetch = globalThis.fetch;
+    try {
+      const wsSent: string[] = [];
+      const wsUrls: string[] = [];
+      class FakeOpenWs {
+        private listeners = new Map<string, Array<(ev: unknown) => void>>();
+        constructor(url: string) {
+          wsUrls.push(url);
+          queueMicrotask(() => {
+            this.emit("open", {});
+            queueMicrotask(() => {
+              this.emit("message", {
+                data: JSON.stringify({
+                  type: "event",
+                  event: "transition",
+                  id: 12,
+                  data: { execution_id: "exec-ws", seq: 12, to_status: "running" },
+                }),
+              });
+            });
+          });
+        }
+        addEventListener(type: string, cb: (ev: unknown) => void) {
+          const list = this.listeners.get(type) ?? [];
+          list.push(cb);
+          this.listeners.set(type, list);
+        }
+        send(data: string) {
+          wsSent.push(data);
+        }
+        close() {
+          this.emit("close", { code: 1000, reason: "" });
+        }
+        private emit(type: string, ev: unknown) {
+          for (const cb of this.listeners.get(type) ?? []) cb(ev);
+        }
+      }
+      (globalThis as { WebSocket?: unknown }).WebSocket = FakeOpenWs;
+
+      const client = new KataApiClient({
+        apiUrl: "https://edge.kata.example",
+        token: "  Bearer secret_tok_99\n",
+      });
+      const frames: Array<{ id: number | null; event: string; data: string }> = [];
+      const transports: string[] = [];
+      const stop = client.subscribeCockpitEvents(
+        "exec-ws",
+        (f) => frames.push(f),
+        () => {},
+        { since: 5, onTransport: (t) => transports.push(t) },
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      stop();
+
+      assert.deepEqual(wsUrls, ["wss://edge.kata.example/api/v1/events/ws"]);
+      assert.equal(wsUrls[0].includes("secret_tok_99"), false);
+      assert.deepEqual(JSON.parse(wsSent[0]), {
+        type: "auth",
+        token: "secret_tok_99",
+        execution_id: "exec-ws",
+        since: 5,
+      });
+      assert.deepEqual(transports, ["ws"]);
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].event, "transition");
+      assert.equal(frames[0].id, 12);
+
+      // 2. Native kata-control fallback: WS fails before open -> falls back to SSE immediately.
+      class FakeFailWs {
+        private listeners = new Map<string, Array<(ev: unknown) => void>>();
+        constructor(_url: string) {
+          queueMicrotask(() => {
+            for (const cb of this.listeners.get("error") ?? []) cb({});
+            for (const cb of this.listeners.get("close") ?? []) cb({ code: 1006, reason: "" });
+          });
+        }
+        addEventListener(type: string, cb: (ev: unknown) => void) {
+          const list = this.listeners.get(type) ?? [];
+          list.push(cb);
+          this.listeners.set(type, list);
+        }
+        send() {}
+        close() {}
+      }
+      (globalThis as { WebSocket?: unknown }).WebSocket = FakeFailWs;
+
+      const fetchHeaders: Array<Record<string, string>> = [];
+      (globalThis as { fetch?: unknown }).fetch = async (
+        _url: string,
+        init?: { headers?: Record<string, string> },
+      ) => {
+        fetchHeaders.push(init?.headers ?? {});
+        const encoder = new TextEncoder();
+        let sent = false;
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (!sent) {
+                    sent = true;
+                    return {
+                      done: false,
+                      value: encoder.encode(
+                        'id: 3\nevent: ledger\ndata: {"execution_id":"exec-sse"}\n\n',
+                      ),
+                    };
+                  }
+                  return new Promise(() => {});
+                },
+              };
+            },
+          },
+        };
+      };
+
+      const sseClient = new KataApiClient({
+        apiUrl: "http://127.0.0.1:8400",
+        token: "bearer  tok_sse_1\r\n",
+      });
+      const sseFrames: Array<{ id: number | null; event: string; data: string }> = [];
+      const sseTransports: string[] = [];
+      const stopSse = sseClient.subscribeCockpitEvents(
+        "exec-sse",
+        (f) => sseFrames.push(f),
+        () => {},
+        { onTransport: (t) => sseTransports.push(t) },
+      );
+
+      await new Promise((r) => setTimeout(r, 30));
+      stopSse();
+
+      assert.deepEqual(sseTransports, ["sse"]);
+      assert.equal(fetchHeaders[0]?.Authorization, "Bearer tok_sse_1");
+      assert.equal(sseFrames.length, 1);
+      assert.equal(sseFrames[0].event, "ledger");
+      assert.equal(sseFrames[0].id, 3);
+
+      // 3. Native health snapshot (`{ last_updated_millis, subsystems }`) routes directly to SSE
+      //    without attempting a failing WS upgrade.
+      let wsAttemptedForNative = false;
+      (globalThis as { WebSocket?: unknown }).WebSocket = class {
+        constructor() {
+          wsAttemptedForNative = true;
+        }
+      };
+      (globalThis as { fetch?: unknown }).fetch = async (url: string) => {
+        if (url.endsWith("/api/v1/health")) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            json: async () => ({ last_updated_millis: 1, subsystems: [] }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          body: {
+            getReader() {
+              return { read: () => new Promise(() => {}) };
+            },
+          },
+        };
+      };
+      const nativeClient = new KataApiClient({ apiUrl: "http://127.0.0.1:8400", token: "tok" });
+      await nativeClient.health();
+      const nativeTransports: string[] = [];
+      const stopNative = nativeClient.subscribeCockpitEvents(
+        null,
+        () => {},
+        () => {},
+        { onTransport: (t) => nativeTransports.push(t) },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      stopNative();
+      assert.equal(wsAttemptedForNative, false);
+      assert.deepEqual(nativeTransports, ["sse"]);
+
+      // 4. KataApiError exposes HTTP status + parsed {code,message}.
+      (globalThis as { fetch?: unknown }).fetch = async () => ({
+        ok: false,
+        status: 401,
+        statusText: "Unauthorized",
+        text: async () => JSON.stringify({ code: "unauthorized", message: "invalid bearer token" }),
+      });
+      await assert.rejects(
+        () => sseClient.listExecutions(),
+        (err: unknown) =>
+          err instanceof KataApiError &&
+          err.status === 401 &&
+          err.message === "HTTP 401: unauthorized: invalid bearer token",
+      );
+    } finally {
+      (globalThis as { WebSocket?: unknown }).WebSocket = prevWs;
+      (globalThis as { fetch?: unknown }).fetch = prevFetch;
+    }
   });
 });

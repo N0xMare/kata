@@ -1,9 +1,14 @@
 import {
+  buildEventsWsUrl,
   createSseBuffer,
   feedSseChunk,
+  normalizeBearerToken,
+  parseApiErrorMessage,
+  parseWsEventMessage,
   validateHttpApiUrl,
   type ParsedSseFrame,
 } from "./cockpit";
+export { buildEventsWsUrl };
 
 export type ExecutionStatus =
   | "pending"
@@ -341,8 +346,43 @@ export interface ConnectionConfig {
   token: string;
 }
 
+export interface HealthResponse {
+  status?: string;
+  ok?: boolean;
+  version?: string;
+  schema_version?: number;
+  events_ws?: boolean;
+  subsystems?: unknown[];
+}
+
+export type EventTransport = "ws" | "sse";
+
+export class KataApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "KataApiError";
+    this.status = status;
+  }
+}
+
+export interface SubscribeEventsOptions {
+  since?: number | null;
+  onTransport?: (transport: EventTransport) => void;
+  onAuthError?: (message: string) => void;
+}
+
 export class KataApiClient {
-  constructor(public config: ConnectionConfig) {}
+  config: ConnectionConfig;
+  private wsSupported: boolean | null = null;
+
+  constructor(config: ConnectionConfig) {
+    this.config = {
+      apiUrl: config.apiUrl,
+      token: normalizeBearerToken(config.token),
+    };
+  }
 
   private base(): string {
     const valid = validateHttpApiUrl(this.config.apiUrl);
@@ -354,11 +394,16 @@ export class KataApiClient {
     return valid;
   }
 
+  private normalizedToken(): string {
+    return normalizeBearerToken(this.config.token);
+  }
+
   private headers(json = false): Record<string, string> {
     const h: Record<string, string> = { Accept: "application/json" };
     if (json) h["Content-Type"] = "application/json";
-    if (this.config.token.trim()) {
-      h["Authorization"] = `Bearer ${this.config.token.trim()}`;
+    const tok = this.normalizedToken();
+    if (tok) {
+      h["Authorization"] = `Bearer ${tok}`;
     }
     return h;
   }
@@ -373,24 +418,27 @@ export class KataApiClient {
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      let detail = body || res.statusText;
-      try {
-        const parsed = JSON.parse(body) as { error?: string; reason?: string };
-        if (parsed.error && parsed.reason) {
-          detail = `${parsed.error}: ${parsed.reason}`;
-        } else if (parsed.error) {
-          detail = parsed.error;
-        }
-      } catch {
-        // Keep raw body text.
-      }
-      throw new Error(`HTTP ${res.status}: ${detail}`);
+      throw new KataApiError(res.status, parseApiErrorMessage(res.status, res.statusText, body));
     }
     return (await res.json()) as T;
   }
 
-  health(): Promise<{ status: string }> {
-    return this.request("/health");
+  async health(): Promise<HealthResponse> {
+    const res = await this.request<HealthResponse>("/health");
+    if (
+      res.events_ws === true ||
+      res.schema_version != null ||
+      (typeof res.version === "string" && res.version.includes("edge"))
+    ) {
+      this.wsSupported = true;
+    } else if (
+      res.events_ws === false ||
+      Array.isArray(res.subsystems) ||
+      (typeof res.status === "string" && res.schema_version == null)
+    ) {
+      this.wsSupported = false;
+    }
+    return res;
   }
 
   listExecutions(limit = 50): Promise<ExecutionSummary[]> {
@@ -537,35 +585,167 @@ export class KataApiClient {
   }
 
   /**
-   * Fetch-based SSE subscription supporting `Authorization: Bearer` headers
-   * (native EventSource cannot carry custom auth headers). When `executionId`
-   * is provided, subscribes with `?execution_id=<id>&cockpit=true` to stream
-   * live `ledger`, `progress`, `progress_lagged`, and `escrow` frames.
+   * Subscribe to live cockpit events using hibernatable WebSocket
+   * (`GET /api/v1/events/ws` with an initial `{ type: "auth", token, execution_id, since }`
+   * message — never placing bearer tokens in URL query params) for $0-idle
+   * `ControlDO` tabs, seamlessly falling back to fetch-based SSE
+   * (`GET /api/v1/events`) when talking to native `kata-control` or when the
+   * WebSocket upgrade fails before open.
    */
   subscribeCockpitEvents(
     executionId: string | null,
     onFrame: (frame: ParsedSseFrame) => void,
     onStatus: (state: "connected" | "reconnecting" | "disconnected") => void,
+    opts?: SubscribeEventsOptions,
   ): () => void {
     const controller = new AbortController();
     let closed = false;
+    let activeWs: WebSocket | null = null;
+    let lastSeq: number | null = opts?.since ?? null;
 
-    const connect = async (): Promise<void> => {
+    const deliver = (frame: ParsedSseFrame) => {
+      if (frame.id !== null) lastSeq = frame.id;
+      onFrame(frame);
+    };
+
+    const runWebSocketOnce = (): Promise<"fallback" | "reconnect" | "stop"> =>
+      new Promise((resolve) => {
+        if (closed || typeof WebSocket === "undefined") {
+          resolve("fallback");
+          return;
+        }
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(buildEventsWsUrl(this.base()));
+        } catch {
+          this.wsSupported = false;
+          resolve("fallback");
+          return;
+        }
+        activeWs = ws;
+        let opened = false;
+        let settled = false;
+        const finish = (outcome: "fallback" | "reconnect" | "stop") => {
+          if (settled) return;
+          settled = true;
+          if (activeWs === ws) activeWs = null;
+          resolve(outcome);
+        };
+
+        ws.addEventListener("open", () => {
+          if (closed) {
+            ws.close(1000, "client closed");
+            finish("stop");
+            return;
+          }
+          opened = true;
+          this.wsSupported = true;
+          ws.send(
+            JSON.stringify({
+              type: "auth",
+              token: this.normalizedToken(),
+              execution_id: executionId,
+              since: lastSeq,
+            }),
+          );
+          opts?.onTransport?.("ws");
+          onStatus("connected");
+        });
+
+        ws.addEventListener("message", (ev) => {
+          if (closed) return;
+          const raw = typeof ev.data === "string" ? ev.data : "";
+          if (!raw) return;
+          try {
+            const obj = JSON.parse(raw) as {
+              type?: unknown;
+              code?: unknown;
+              message?: unknown;
+              error?: unknown;
+              reason?: unknown;
+            };
+            if (obj.type === "auth_error" || obj.type === "error") {
+              const detail =
+                (typeof obj.message === "string" && obj.message) ||
+                (typeof obj.reason === "string" && obj.reason) ||
+                (typeof obj.error === "string" && obj.error) ||
+                "Authentication failed";
+              if (obj.type === "auth_error" || obj.code === "unauthorized") {
+                onStatus("disconnected");
+                opts?.onAuthError?.(`HTTP 401: ${detail}`);
+                ws.close(4001, "unauthorized");
+                finish("stop");
+                return;
+              }
+            }
+          } catch {
+            // Fall through to parser.
+          }
+          const frame = parseWsEventMessage(raw);
+          if (frame) deliver(frame);
+        });
+
+        ws.addEventListener("close", (ev) => {
+          if (closed) {
+            finish("stop");
+            return;
+          }
+          if (!opened) {
+            this.wsSupported = false;
+            finish("fallback");
+            return;
+          }
+          if (ev.code === 4001 || ev.code === 4003) {
+            onStatus("disconnected");
+            opts?.onAuthError?.(`HTTP ${ev.code === 4003 ? 403 : 401}: ${ev.reason || "Unauthorized"}`);
+            finish("stop");
+            return;
+          }
+          onStatus("reconnecting");
+          finish("reconnect");
+        });
+
+        ws.addEventListener("error", () => {
+          if (closed) {
+            finish("stop");
+            return;
+          }
+          if (!opened) {
+            this.wsSupported = false;
+            finish("fallback");
+          }
+        });
+      });
+
+    const runSseLoop = async (): Promise<void> => {
       while (!closed) {
         try {
-          const qs = executionId
-            ? `?execution_id=${encodeURIComponent(executionId)}&cockpit=true`
-            : "";
-          const res = await fetch(`${this.base()}/api/v1/events${qs}`, {
+          const params = new URLSearchParams();
+          if (executionId) {
+            params.set("execution_id", executionId);
+            params.set("cockpit", "true");
+          }
+          if (lastSeq !== null) {
+            params.set("since", String(lastSeq));
+          }
+          const qs = params.toString();
+          const res = await fetch(`${this.base()}/api/v1/events${qs ? `?${qs}` : ""}`, {
             headers: {
               ...this.headers(false),
               Accept: "text/event-stream",
             },
             signal: controller.signal,
           });
+          if (res.status === 401 || res.status === 403) {
+            const body = await res.text().catch(() => "");
+            onStatus("disconnected");
+            opts?.onAuthError?.(parseApiErrorMessage(res.status, res.statusText, body));
+            return;
+          }
           if (!res.ok || !res.body) {
             throw new Error(`SSE HTTP ${res.status}`);
           }
+          opts?.onTransport?.("sse");
           onStatus("connected");
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
@@ -575,7 +755,7 @@ export class KataApiClient {
             if (done) break;
             const frames = feedSseChunk(buf, decoder.decode(value, { stream: true }));
             for (const frame of frames) {
-              onFrame(frame);
+              deliver(frame);
             }
           }
         } catch {
@@ -588,10 +768,37 @@ export class KataApiClient {
       }
     };
 
+    const connect = async (): Promise<void> => {
+      while (!closed) {
+        if (this.wsSupported !== false && typeof WebSocket !== "undefined") {
+          const outcome = await runWebSocketOnce();
+          if (outcome === "stop") return;
+          if (outcome === "fallback") {
+            await runSseLoop();
+            return;
+          }
+          if (!closed) {
+            await new Promise((r) => setTimeout(r, 2500));
+          }
+          continue;
+        }
+        await runSseLoop();
+        return;
+      }
+    };
+
     void connect();
     return () => {
       closed = true;
       controller.abort();
+      if (activeWs) {
+        try {
+          activeWs.close(1000, "client closed");
+        } catch {
+          // ignore close errors
+        }
+        activeWs = null;
+      }
       onStatus("disconnected");
     };
   }
