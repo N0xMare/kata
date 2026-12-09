@@ -556,37 +556,62 @@ pub fn compute_intermittent_suspend_deadline_ns(
     )
 }
 
+/// Upper bound on any `CLOCK_MONOTONIC` timer tick inside the reconnect loop
+/// so waking from host S3 sleep immediately re-checks `CLOCK_BOOTTIME` within
+/// <= 500 ms rather than wedging on a long monotonic sleep (ADR 0008).
+const BOOTTIME_POLL_CAP: Duration = Duration::from_millis(500);
+
 /// RAII guard over held capsule cgroups frozen during an `Intermittent` node's
 /// disconnect window (ADR 0008).
 ///
-/// * On successful `Resume` + `Welcome`, [`Self::thaw_all`] writes `0` to
-///   `cgroup.freeze`, awaits `frozen 0`, and disarms the guard.
+/// Backed by [`crate::oci_cgroup::ActiveCapsuleCgroups`] so any cgroup that
+/// raced into `register(...)` concurrently with disconnect is ALSO covered:
+/// * On successful `Resume` + `Welcome`, [`Self::thaw_all`] runs `thaw_cgroup`
+///   on `tokio::task::spawn_blocking` (never blocking Tokio worker threads),
+///   clears `frozen_disconnected` only once every tracked cgroup is thawed, and
+///   disarms the guard.
 /// * On every other exit path (`LeaseLapsed`, `Revoked`, `Shutdown`, thaw
-///   failure, or panic), `Drop` writes `1` to `cgroup.kill`, terminating frozen
-///   tasks directly in the kernel without ever thawing them.
+///   failure, or panic), `Drop` takes every tracked cgroup and writes `1` to
+///   `cgroup.kill`, terminating frozen tasks directly in the kernel without
+///   ever thawing them.
 struct FrozenCgroupGuard {
-    cgroups: Vec<PathBuf>,
+    active_cgroups: crate::oci_cgroup::ActiveCapsuleCgroups,
     disarmed: bool,
 }
 
 impl FrozenCgroupGuard {
-    fn new(cgroups: Vec<PathBuf>) -> Self {
+    fn new(active_cgroups: crate::oci_cgroup::ActiveCapsuleCgroups) -> Self {
         Self {
-            cgroups,
+            active_cgroups,
             disarmed: false,
         }
     }
 
-    fn thaw_all(mut self) -> std::result::Result<(), (PathBuf, std::io::Error)> {
-        for dir in &self.cgroups {
-            match crate::oci_cgroup::thaw_cgroup(dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err((dir.clone(), err)),
+    async fn thaw_all(mut self) -> std::result::Result<(), (PathBuf, std::io::Error)> {
+        let cgroups = self.active_cgroups.snapshot_frozen_tracked();
+        let thaw_res = tokio::task::spawn_blocking(move || {
+            for dir in cgroups {
+                match crate::oci_cgroup::thaw_cgroup(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err((dir, err)),
+                }
             }
+            Ok(())
+        })
+        .await;
+        match thaw_res {
+            Ok(Ok(())) => {
+                self.active_cgroups.clear_disconnect_freeze();
+                self.disarmed = true;
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(join_err) => Err((
+                PathBuf::from("<spawn_blocking>"),
+                std::io::Error::other(format!("thaw_cgroup task failed: {join_err}")),
+            )),
         }
-        self.disarmed = true;
-        Ok(())
     }
 }
 
@@ -595,8 +620,8 @@ impl Drop for FrozenCgroupGuard {
         if self.disarmed {
             return;
         }
-        for dir in &self.cgroups {
-            if let Err(err) = crate::oci_cgroup::kill_cgroup(dir)
+        for dir in self.active_cgroups.take_frozen_tracked_and_disarm() {
+            if let Err(err) = crate::oci_cgroup::kill_cgroup(&dir)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
                 warn!(
@@ -878,7 +903,11 @@ impl ResumableNodeTransport {
                 NodeAvailability::Intermittent => {
                     let held_tags: Vec<String> =
                         active_attempts.lock().iter().map(Ulid::to_string).collect();
-                    let held_cgroups = active_cgroups.cgroups_for_attempts(&held_tags);
+                    // Arm `frozen_disconnected` atomically BEFORE snapshotting so
+                    // queued/preparing attempts refuse at the pre-assignment gate
+                    // and any concurrent `register(...)` freezes & tracks itself.
+                    let held_cgroups = active_cgroups.begin_disconnect_freeze(&held_tags);
+                    let frozen_guard = FrozenCgroupGuard::new(active_cgroups.clone());
                     let Some(suspend_deadline_ns) = compute_intermittent_suspend_deadline_ns(
                         disconnect_boottime_ns,
                         live_lease_deadline_ns,
@@ -889,28 +918,41 @@ impl ResumableNodeTransport {
                             "Intermittent node lease already expired before disconnect; killing \
                              held capsule cgroups for fresh Hello"
                         );
-                        for dir in &held_cgroups {
-                            let _ = crate::oci_cgroup::kill_cgroup(dir);
-                        }
+                        drop(frozen_guard);
                         return ReconnectOutcome::LeaseLapsed;
                     };
-                    let mut frozen = Vec::with_capacity(held_cgroups.len());
-                    for dir in &held_cgroups {
-                        match crate::oci_cgroup::freeze_cgroup(dir) {
-                            Ok(()) => frozen.push(dir.clone()),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(err) => {
-                                warn!(
-                                    cgroup = %dir.display(),
-                                    error = %err,
-                                    "failed to freeze held capsule cgroup on Intermittent \
-                                     disconnect; failing closed to LeaseLapsed"
-                                );
-                                for kill_dir in &held_cgroups {
-                                    let _ = crate::oci_cgroup::kill_cgroup(kill_dir);
-                                }
-                                return ReconnectOutcome::LeaseLapsed;
+                    let freeze_count = held_cgroups.len();
+                    let freeze_res = tokio::task::spawn_blocking(move || {
+                        for dir in held_cgroups {
+                            match crate::oci_cgroup::freeze_cgroup(&dir) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(err) => return Err((dir, err)),
                             }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                    match freeze_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err((dir, err))) => {
+                            warn!(
+                                cgroup = %dir.display(),
+                                error = %err,
+                                "failed to freeze held capsule cgroup on Intermittent \
+                                 disconnect; failing closed to LeaseLapsed"
+                            );
+                            drop(frozen_guard);
+                            return ReconnectOutcome::LeaseLapsed;
+                        }
+                        Err(join_err) => {
+                            warn!(
+                                error = %join_err,
+                                "freeze_cgroup blocking task failed on Intermittent disconnect; \
+                                 failing closed to LeaseLapsed"
+                            );
+                            drop(frozen_guard);
+                            return ReconnectOutcome::LeaseLapsed;
                         }
                     }
                     if suspend_deadline_ns > published_lease_deadline_ns {
@@ -919,14 +961,14 @@ impl ResumableNodeTransport {
                     }
                     info!(
                         incarnation = base_client_cfg.incarnation,
-                        frozen_cgroups = frozen.len(),
+                        frozen_cgroups = freeze_count,
                         suspend_window_ms = suspend_window.as_millis(),
                         disconnect_boottime_ns,
                         suspend_deadline_ns,
                         "Intermittent node disconnected; froze active capsule cgroups and armed \
                          CLOCK_BOOTTIME suspend window"
                     );
-                    (suspend_deadline_ns, Some(FrozenCgroupGuard::new(frozen)))
+                    (suspend_deadline_ns, Some(frozen_guard))
                 }
             };
 
@@ -1022,12 +1064,15 @@ impl ResumableNodeTransport {
                     expected_control_generation: control_generation,
                 };
 
-                // Bound dial/handshake strictly by the remaining local lease/suspend deadline
-                // while continuing to drain `outbound_rx` and honour shutdown watches.
-                let dial_remaining =
-                    Duration::from_nanos(reconnect_deadline_ns.saturating_sub(dial_now_ns));
-                let dial_deadline = tokio::time::sleep(dial_remaining);
-                tokio::pin!(dial_deadline);
+                // Bound dial/handshake strictly by `CLOCK_BOOTTIME` (re-checked on a
+                // capped <= 500ms `CLOCK_MONOTONIC` tick so host S3 sleep cannot
+                // wedge on a long monotonic sleep; ADR 0008), while continuing to
+                // drain `outbound_rx` and honour shutdown watches.
+                let first_tick =
+                    Duration::from_nanos(reconnect_deadline_ns.saturating_sub(dial_now_ns))
+                        .min(BOOTTIME_POLL_CAP);
+                let dial_tick = tokio::time::sleep(first_tick);
+                tokio::pin!(dial_tick);
                 let connect_fut = RemoteNodeClient::connect_with_shared_slices(
                     resume_cfg,
                     Arc::clone(&gateway_slices),
@@ -1055,13 +1100,23 @@ impl ResumableNodeTransport {
                                 retry_buffer.push_back(msg);
                             }
                         }
-                        () = &mut dial_deadline => {
-                            warn!(
-                                incarnation = base_client_cfg.incarnation,
-                                availability = availability.as_str(),
-                                "local CLOCK_BOOTTIME lease/suspend deadline expired during Resume dial/handshake"
-                            );
-                            return ReconnectOutcome::LeaseLapsed;
+                        () = &mut dial_tick => {
+                            let tick_now_ns = boottime_ns();
+                            if tick_now_ns >= reconnect_deadline_ns {
+                                warn!(
+                                    incarnation = base_client_cfg.incarnation,
+                                    availability = availability.as_str(),
+                                    "local CLOCK_BOOTTIME lease/suspend deadline expired during Resume dial/handshake"
+                                );
+                                return ReconnectOutcome::LeaseLapsed;
+                            }
+                            let next_step = Duration::from_nanos(
+                                reconnect_deadline_ns.saturating_sub(tick_now_ns),
+                            )
+                            .min(BOOTTIME_POLL_CAP);
+                            dial_tick
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + next_step);
                         }
                         res = &mut connect_fut => break res,
                     }
@@ -1105,9 +1160,10 @@ impl ResumableNodeTransport {
             };
 
             // Resume + Welcome verified within the lease/suspend window: thaw
-            // frozen held capsule cgroups BEFORE resuming message pumping.
+            // frozen held capsule cgroups on `spawn_blocking` BEFORE resuming
+            // message pumping and clearing `frozen_disconnected`.
             if let Some(guard) = frozen_guard
-                && let Err((dir, err)) = guard.thaw_all()
+                && let Err((dir, err)) = guard.thaw_all().await
             {
                 warn!(
                     cgroup = %dir.display(),
@@ -1408,11 +1464,14 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let mut watchdog_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut first_hello = true;
     let mut final_result: Result<()> = Ok(());
+    crate::oci_cgroup::process_active_capsule_cgroups()
+        .set_intermittent_mode(cfg.availability == NodeAvailability::Intermittent);
 
     loop {
         if *process_shutdown_rx.borrow() {
             break;
         }
+        crate::oci_cgroup::process_active_capsule_cgroups().clear_disconnect_freeze();
         let (generation, incarnation) = next_durable_incarnation(&cfg.state_dir)?;
         intake_ctx.update_session(incarnation, generation);
         gateway_incarnation.store(incarnation, Ordering::Release);

@@ -809,13 +809,21 @@ pub fn kill_cgroup(dir: &Path) -> std::io::Result<()> {
     write_cgroup_control_file(dir, "cgroup.kill", "1")
 }
 
+#[derive(Debug, Default)]
+struct ActiveCapsuleCgroupsState {
+    entries: HashMap<String, PathBuf>,
+    intermittent_mode: bool,
+    frozen_disconnected: bool,
+    frozen_tracked: Vec<PathBuf>,
+}
+
 /// Live registry mapping active capsule `attempt_tag`s to their kata-owned
 /// cgroup v2 directories (`kata.oci.<container_id>/` or `kata-fc-<tag>/`) so an
-/// `Intermittent` node can freeze, thaw, or kill held capsules on disconnect
-/// without touching sibling `provider/` cgroups (ADR 0008).
+/// `Intermittent` node can atomically freeze, thaw, or kill held capsules on
+/// disconnect without touching sibling `provider/` cgroups (ADR 0008).
 #[derive(Clone, Debug, Default)]
 pub struct ActiveCapsuleCgroups {
-    inner: Arc<Mutex<HashMap<String, PathBuf>>>,
+    inner: Arc<Mutex<ActiveCapsuleCgroupsState>>,
 }
 
 /// RAII guard unregistering an active capsule cgroup on drop.
@@ -829,8 +837,8 @@ pub struct ActiveCapsuleCgroupGuard {
 impl Drop for ActiveCapsuleCgroupGuard {
     fn drop(&mut self) {
         let mut guard = self.registry.inner.lock();
-        if guard.get(&self.attempt_tag) == Some(&self.cgroup_dir) {
-            guard.remove(&self.attempt_tag);
+        if guard.entries.get(&self.attempt_tag) == Some(&self.cgroup_dir) {
+            guard.entries.remove(&self.attempt_tag);
         }
     }
 }
@@ -842,7 +850,88 @@ impl ActiveCapsuleCgroups {
         Self::default()
     }
 
+    /// Record whether this worker process is running in `Intermittent`
+    /// availability mode (ADR 0008). Drivers consult [`Self::is_intermittent_mode`]
+    /// to fail closed if a capsule cgroup cannot be established.
+    pub fn set_intermittent_mode(&self, intermittent: bool) {
+        self.inner.lock().intermittent_mode = intermittent;
+    }
+
+    /// Whether this registry enforces `Intermittent`-node cgroup freeze requirements.
+    #[must_use]
+    pub fn is_intermittent_mode(&self) -> bool {
+        self.inner.lock().intermittent_mode
+    }
+
+    /// Whether the node is currently in an `Intermittent` disconnect-freeze
+    /// window (ADR 0008). Pre-assignment gates refuse to journal `Started` or
+    /// launch new capsules while `true`.
+    #[must_use]
+    pub fn is_disconnected_frozen(&self) -> bool {
+        self.inner.lock().frozen_disconnected
+    }
+
+    /// Atomically enter the disconnect-freeze state, capturing every currently
+    /// registered cgroup (including any concurrent registrations for preparing
+    /// attempts alongside `attempt_tags`) into the tracked frozen set.
+    ///
+    /// Any subsequent [`Self::register`] call racing with disconnect also adds
+    /// its cgroup to the tracked frozen set and writes `cgroup.freeze = 1`
+    /// immediately so no capsule can escape freeze or `cgroup.kill = 1`.
+    #[must_use]
+    pub fn begin_disconnect_freeze(&self, attempt_tags: &[String]) -> Vec<PathBuf> {
+        let mut state = self.inner.lock();
+        state.frozen_disconnected = true;
+        let mut paths: Vec<PathBuf> = state.entries.values().cloned().collect();
+        for tag in attempt_tags {
+            if let Some(dir) = state.entries.get(tag) {
+                paths.push(dir.clone());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        for dir in &paths {
+            if !state.frozen_tracked.contains(dir) {
+                state.frozen_tracked.push(dir.clone());
+            }
+        }
+        state.frozen_tracked.sort();
+        state.frozen_tracked.dedup();
+        state.frozen_tracked.clone()
+    }
+
+    /// Snapshot all cgroup directories currently tracked as frozen during the
+    /// active disconnect window (including any that raced into [`Self::register`]).
+    #[must_use]
+    pub fn snapshot_frozen_tracked(&self) -> Vec<PathBuf> {
+        self.inner.lock().frozen_tracked.clone()
+    }
+
+    /// Clear the disconnect-freeze state and tracked frozen list (called ONLY
+    /// after every tracked cgroup has been thawed on verified `Welcome`, or when
+    /// a fresh `Hello` incarnation starts with an empty subtree).
+    pub fn clear_disconnect_freeze(&self) {
+        let mut state = self.inner.lock();
+        state.frozen_disconnected = false;
+        state.frozen_tracked.clear();
+    }
+
+    /// Atomically take all tracked frozen cgroup directories and clear the
+    /// disconnect-freeze flag (used by `FrozenCgroupGuard::drop` right before
+    /// issuing `cgroup.kill = 1` on every tracked directory).
+    #[must_use]
+    pub fn take_frozen_tracked_and_disarm(&self) -> Vec<PathBuf> {
+        let mut state = self.inner.lock();
+        state.frozen_disconnected = false;
+        std::mem::take(&mut state.frozen_tracked)
+    }
+
     /// Register `cgroup_dir` for `attempt_tag` until the returned RAII guard drops.
+    ///
+    /// If the node has already entered a disconnect-freeze window
+    /// (`frozen_disconnected == true`), atomically records `cgroup_dir` in the
+    /// tracked frozen set and immediately writes `cgroup.freeze = 1` so no
+    /// concurrently starting capsule can run unfrozen across disconnect.
     #[must_use]
     pub fn register(
         &self,
@@ -850,9 +939,23 @@ impl ActiveCapsuleCgroups {
         cgroup_dir: PathBuf,
     ) -> ActiveCapsuleCgroupGuard {
         let attempt_tag = attempt_tag.into();
-        self.inner
-            .lock()
-            .insert(attempt_tag.clone(), cgroup_dir.clone());
+        let raced_disconnect = {
+            let mut state = self.inner.lock();
+            state
+                .entries
+                .insert(attempt_tag.clone(), cgroup_dir.clone());
+            if state.frozen_disconnected {
+                if !state.frozen_tracked.contains(&cgroup_dir) {
+                    state.frozen_tracked.push(cgroup_dir.clone());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if raced_disconnect {
+            let _ = write_cgroup_control_file(&cgroup_dir, "cgroup.freeze", "1");
+        }
         ActiveCapsuleCgroupGuard {
             registry: self.clone(),
             attempt_tag,
@@ -863,16 +966,16 @@ impl ActiveCapsuleCgroups {
     /// Snapshot the registered cgroup path for `attempt_tag`, if currently active.
     #[must_use]
     pub fn get(&self, attempt_tag: &str) -> Option<PathBuf> {
-        self.inner.lock().get(attempt_tag).cloned()
+        self.inner.lock().entries.get(attempt_tag).cloned()
     }
 
     /// Snapshot registered cgroup paths for the given `attempt_tags` in sorted order.
     #[must_use]
     pub fn cgroups_for_attempts(&self, attempt_tags: &[String]) -> Vec<PathBuf> {
-        let map = self.inner.lock();
+        let state = self.inner.lock();
         let mut paths: Vec<PathBuf> = attempt_tags
             .iter()
-            .filter_map(|tag| map.get(tag).cloned())
+            .filter_map(|tag| state.entries.get(tag).cloned())
             .collect();
         paths.sort();
         paths.dedup();
@@ -1062,5 +1165,36 @@ mod accounting_tests {
         );
         drop(g2);
         assert_eq!(reg.get("att-2"), None);
+    }
+
+    #[test]
+    fn register_racing_with_disconnect_freeze_immediately_freezes_and_tracks_cgroup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("kata.oci.existing");
+        let racing = dir.path().join("kata.oci.racing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::create_dir(&racing).unwrap();
+        std::fs::write(existing.join("cgroup.freeze"), "0\n").unwrap();
+        std::fs::write(racing.join("cgroup.freeze"), "0\n").unwrap();
+
+        let reg = ActiveCapsuleCgroups::new();
+        let _g1 = reg.register("att-existing", existing.clone());
+        let snap = reg.begin_disconnect_freeze(&["att-existing".to_owned()]);
+        assert!(reg.is_disconnected_frozen());
+        assert_eq!(snap, vec![existing.clone()]);
+
+        // Concurrent register() after disconnect MUST immediately freeze and track.
+        let _g2 = reg.register("att-racing", racing.clone());
+        assert_eq!(
+            std::fs::read_to_string(racing.join("cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "1",
+            "cgroup registered concurrently with disconnect must be frozen immediately"
+        );
+        let tracked = reg.take_frozen_tracked_and_disarm();
+        assert!(!reg.is_disconnected_frozen());
+        assert!(tracked.contains(&existing));
+        assert!(tracked.contains(&racing));
     }
 }

@@ -163,7 +163,7 @@ When `kata-workflow` settles an `Offline` non-agent shell attempt as
   `StageUsage::unbilled()` (never `ProvenAmbiguous`, never `Unavailable` charge, zero
   budget or principal scope freeze).
 - `WorkflowRunner` automatically re-dispatches the lost offline shell stage onto another
-  eligible worker up to a bounded retry count (`INTERMITTENT_NODE_RERUNS = 2`) without
+  eligible worker up to a bounded retry count (`OFFLINE_NODE_LOSS_RERUNS = 2`) without
   operator intervention.
 
 ## Verification

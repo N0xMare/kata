@@ -854,13 +854,15 @@ not judge. Current stage status (at `v0.0.2`, including ADR 0005's protocol refi
 | R | **Landed** | NixOS flake modules (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` with optional Firecracker `jailer` hardening), declarative non-NixOS `numtide/system-manager` flake modules (`systemManagerModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` in `nix/system-manager/`), pure-Rust self-installing `kata-control install` (`bin/kata-control/src/install.rs`: atomic `0755` binary + `provider-src/toolhost/{kata-toolhost,kata-harness,kata-vm-init}` staging, fail-closed symlink & `0700`/`0600` permission checks, idempotent identity/config/env/slots preservation, `--dry-run`/`--json`/`--no-systemctl`, and hardened systemd units), shell bootstrap (`deploy/install-linux.sh`), single-command Ed25519 `kata-control node join-token` / `kata-worker join <token>` onboarding, zero-shared-FS remote node execution, offline `kata-control backup`/`restore` with generation bump + gateway revocation mirror adoption (`--no-gateway-mirror`) + post-restore dispatch hold `W`, §10 continuous 5-minute snapshot spool (`kata-control serve --backup-spool-dir`, advisory `.spool.lock`, draining shutdown) + off-host R2 SigV4 shipping/restore (`kata-control backup ship-r2`, `kata-control restore --from-r2`), typed two-machine `NightlyCell` contract in `bin/kata-eval/tests/gate_exclusion.rs` (`MULTI_HOST_NIGHTLY_CELLS`) + reproducible 3-host qualification harness (`scripts/qualify-multihost.sh`), and live split-plane OCI + fault-injection + 3-host/R2/Cloudflare-GatewayDO/live-model proofs. |
 | S4 | **Landed** | In-capsule static-musl `bin/kata-harness` (running `kata-agent-nanocode` + `kata-code-mode-host` CM1/CM2 confined interpreter children inside the capsule with zero credentials and zero upstream URLs), `kata-toolhost` protocol 3 (`StartHarness` / `HarnessStarted` / `HarnessSpawnFailed` / `Harness` / `HarnessExited` over a `CLOEXEC` non-dumpable socketpair), `kata-harness-protocol` v1, pure-Rust `kata-login-store` + host-side `HarnessModelRelay` (fail-closed header stripping, canonical host upstream resolution, Gateway Ed25519 HTTP/WS signing + 429/low-water refill, local OAuth 401 refresh + secret scrubbing, host-side `IssuanceWatermark` override, immediate cancel gate) and `CapsuleHarnessAdapter` in `kata-worker`, zero-nanocode `kata-worker` enforced by `bin/kata-worker/tests/dependency_closure_guard.rs`, executor term `harness`, 2-file OCI `toolhost/` (`["kata-harness", "kata-toolhost"]`), and Firecracker `erofs-runtime-rootfs-v4` staging optional `/.kata/kata-harness`. |
 
-## Future ADR: intermittent nodes
+## Intermittent nodes (ADR 0008)
 
-Laptops, VM guests and any machine that sleeps, freezes or leaves are out of this ADR. A
-later ADR owns them: an availability class; freezing capsules on session loss; guests
-whose `CLOCK_BOOTTIME` stops while paused; the suspend window, measured; placing only
-offline work outside bounded scopes; and a LOST WITHOUT EXTERNAL EFFECT verdict. It builds
-on the lease, the provider-owned kill, the intake journal and the slices.
+Laptops, sleeping workstations, and intermittent execution nodes are specified and landed in
+[`docs/spec/0008-intermittent-nodes.md`](0008-intermittent-nodes.md), which extends this ADR's
+node session protocol to `NODE_SESSION_PROTOCOL_VERSION = 3` (`availability` + bounded
+`suspend_window_ms`), adds kernel `cgroup.freeze` on disconnect and `CLOCK_BOOTTIME`
+suspend-window kill-without-thaw, restricts intermittent placement fail-closed to
+`NetPolicy::Offline` non-agent shell capsules, and settles lost offline attempts as
+`LostWithoutExternalEffect` with zero budget freeze and bounded automatic re-dispatch.
 
 ## Decisions
 

@@ -422,6 +422,8 @@ impl WorkerTransport for RemoteNodeTransport {
     }
 }
 
+type PinnedAvailabilityMap = HashMap<(String, u64, u64), (NodeAvailability, u64)>;
+
 /// Control-plane WebSocket listener accepting outbound-dialing `kata-node` hosts.
 pub struct RemoteNodeSessionServer {
     listener: TcpListener,
@@ -434,6 +436,10 @@ pub struct RemoteNodeSessionServer {
     /// Optional durable control-plane authority hook (`operational.db` lapse fence +
     /// atomic pre-Welcome settlement).
     authority_hook: Option<Arc<dyn SessionAuthorityHook>>,
+    /// Per-incarnation `(availability, suspend_window_ms)` pinned at `Hello` so
+    /// a node cannot mutate its availability class or stretch its suspend window
+    /// mid-incarnation across `HelloMode::Resume` (ADR 0008).
+    pinned_availability: Arc<Mutex<PinnedAvailabilityMap>>,
 }
 
 impl RemoteNodeSessionServer {
@@ -456,6 +462,7 @@ impl RemoteNodeSessionServer {
             config,
             prior_open_attempts: Arc::new(Mutex::new(HashMap::new())),
             authority_hook: None,
+            pinned_availability: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1099,6 +1106,61 @@ impl RemoteNodeSessionServer {
                         }
                     }
                 }
+                if let Some(&(pinned_avail, pinned_window)) =
+                    self.pinned_availability.lock().get(&(
+                        existing.node_id.clone(),
+                        hello.payload.generation,
+                        hello.payload.incarnation,
+                    ))
+                {
+                    if (pinned_avail, pinned_window)
+                        != (hello.payload.availability, hello.payload.suspend_window_ms)
+                    {
+                        return Err((
+                            ControlRefusalCode::InvalidAvailability,
+                            format!(
+                                "Resume cannot change availability or suspend_window_ms \
+                                 mid-incarnation: Hello pinned ({}, {}ms), Resume sent ({}, {}ms)",
+                                pinned_avail.as_str(),
+                                pinned_window,
+                                hello.payload.availability.as_str(),
+                                hello.payload.suspend_window_ms,
+                            ),
+                        ));
+                    }
+                } else if hello.payload.availability == NodeAvailability::Intermittent
+                    && let Some(hook) = &self.authority_hook
+                {
+                    // After a control-plane restart, refuse an unpinned Resume claiming
+                    // Intermittent if the incarnation holds any external-effect or
+                    // gateway-marked attempt (cannot stretch AlwaysOn work into a 24h window).
+                    match hook.open_attempts_for_node(
+                        &existing.node_id,
+                        &existing.node_name,
+                        hello.payload.generation,
+                        hello.payload.incarnation,
+                    ) {
+                        Ok(open)
+                            if open
+                                .iter()
+                                .any(|a| a.uses_gateway_marks || a.has_external_effects) =>
+                        {
+                            return Err((
+                                ControlRefusalCode::InvalidAvailability,
+                                "Resume cannot advertise Intermittent availability while holding \
+                                 external-effect or gateway-marked attempts"
+                                    .to_owned(),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            return Err((
+                                ControlRefusalCode::LeaseLapsed,
+                                format!("verify open attempts on Intermittent Resume: {err}"),
+                            ));
+                        }
+                    }
+                }
                 true
             }
         };
@@ -1203,6 +1265,19 @@ impl RemoteNodeSessionServer {
                 is_resume,
             )
             .map_err(map_registry_err)?;
+
+        {
+            let mut pinned = self.pinned_availability.lock();
+            pinned.retain(|(id, _, _), _| id != &updated_node.node_id);
+            pinned.insert(
+                (
+                    updated_node.node_id.clone(),
+                    updated_node.generation,
+                    updated_node.current_incarnation,
+                ),
+                (hello.payload.availability, hello.payload.suspend_window_ms),
+            );
+        }
 
         let mut control_nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut control_nonce);
@@ -1410,14 +1485,12 @@ impl RemoteNodeClient {
         gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
         build_cache_available: bool,
     ) -> Result<Self, SessionError> {
-        let addr = parse_ws_authority(&config.control_ws_url)?;
-        let tcp = TcpStream::connect(&addr)
-            .await
-            .map_err(|err| SessionError::Transport(format!("connect to control {addr}: {err}")))?;
-        let (mut ws, _resp) = tokio_tungstenite::client_async(&config.control_ws_url, tcp)
-            .await
-            .map_err(|err| SessionError::Transport(format!("ws client handshake: {err}")))?;
+        /// Per-attempt timeout bounding TCP dial, WebSocket upgrade, `NodeHello`
+        /// send, and `ControlWelcome` receive so a half-open socket across S3
+        /// sleep cannot wedge the reconnect loop (ADR 0008).
+        const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+        let addr = parse_ws_authority(&config.control_ws_url)?;
         let mut node_nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut node_nonce);
         let node_nonce_hex = hex::encode(node_nonce);
@@ -1445,16 +1518,38 @@ impl RemoteNodeClient {
         let hello_json = serde_json::to_string(&hello)
             .map_err(|err| SessionError::Storage(format!("encode NodeHello: {err}")))?;
 
-        let t_send_hello_ns = boottime_ns();
-        ws.send(Message::Text(hello_json.into()))
-            .await
-            .map_err(|err| SessionError::Transport(format!("send NodeHello: {err}")))?;
+        let (ws, t_send_hello_ns, resp_msg) =
+            tokio::time::timeout(CONNECT_HANDSHAKE_TIMEOUT, async {
+                let tcp = TcpStream::connect(&addr).await.map_err(|err| {
+                    SessionError::Transport(format!("connect to control {addr}: {err}"))
+                })?;
+                let (mut ws, _resp) = tokio_tungstenite::client_async(&config.control_ws_url, tcp)
+                    .await
+                    .map_err(|err| {
+                        SessionError::Transport(format!("ws client handshake: {err}"))
+                    })?;
 
-        let resp_msg = ws
-            .next()
+                let t_send_hello_ns = boottime_ns();
+                ws.send(Message::Text(hello_json.into()))
+                    .await
+                    .map_err(|err| SessionError::Transport(format!("send NodeHello: {err}")))?;
+
+                let resp_msg = ws
+                    .next()
+                    .await
+                    .ok_or_else(|| {
+                        SessionError::Transport("control closed before Welcome".to_owned())
+                    })?
+                    .map_err(|err| SessionError::Transport(format!("read Welcome: {err}")))?;
+                Ok::<_, SessionError>((ws, t_send_hello_ns, resp_msg))
+            })
             .await
-            .ok_or_else(|| SessionError::Transport("control closed before Welcome".to_owned()))?
-            .map_err(|err| SessionError::Transport(format!("read Welcome: {err}")))?;
+            .map_err(|_| {
+                SessionError::Transport(format!(
+                    "connect/handshake to control {addr} timed out after {}s",
+                    CONNECT_HANDSHAKE_TIMEOUT.as_secs()
+                ))
+            })??;
         let resp_text = match resp_msg {
             Message::Text(t) => t.to_string(),
             Message::Binary(b) => String::from_utf8(b.to_vec())

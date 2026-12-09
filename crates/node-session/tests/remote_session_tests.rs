@@ -1153,3 +1153,152 @@ async fn handshake_validates_availability_and_suspend_window_fail_closed_and_pro
     client.shutdown().await.unwrap();
     connected.transport.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn resume_refuses_mid_incarnation_availability_or_suspend_window_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(NodeRegistry::open(dir.path().join("admission.db")).unwrap());
+    let control_sk = SigningKey::from_seed([95u8; 32]);
+    let node_always_sk = SigningKey::from_seed([96u8; 32]);
+    let node_interm_sk = SigningKey::from_seed([97u8; 32]);
+    for (name, node_sk) in [
+        ("always-on-node", &node_always_sk),
+        ("interm-node", &node_interm_sk),
+    ] {
+        let tok = registry
+            .create_join_token(
+                name,
+                2,
+                &control_sk.verifying_key(),
+                None,
+                None,
+                1_700_000_000,
+                JOIN_TOKEN_TTL_SECS,
+            )
+            .unwrap();
+        registry
+            .admit_node(
+                &tok.token_id,
+                &tok.secret_hex,
+                &node_sk.verifying_key(),
+                1_700_000_001,
+            )
+            .unwrap();
+    }
+
+    let server = Arc::new(
+        RemoteNodeSessionServer::bind(
+            "127.0.0.1:0",
+            Arc::clone(&registry),
+            test_control_config(control_sk.clone(), 1, 1),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 1. AlwaysOn Hello -> Resume attempting to switch to Intermittent MUST be refused.
+    let srv = Arc::clone(&server);
+    let accept1 = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let cfg_always = base_client_config(
+        server.ws_url(),
+        node_always_sk.clone(),
+        control_sk.verifying_key(),
+    );
+    let c1 = RemoteNodeClient::connect(cfg_always).await.unwrap();
+    let s1 = accept1.await.unwrap();
+    c1.shutdown().await.unwrap();
+    s1.transport.shutdown().await.unwrap();
+
+    let srv = Arc::clone(&server);
+    let accept_bad1 = tokio::spawn(async move { srv.accept_one().await });
+    let mut cfg_stretch = base_client_config(
+        server.ws_url(),
+        node_always_sk.clone(),
+        control_sk.verifying_key(),
+    );
+    cfg_stretch.availability = NodeAvailability::Intermittent;
+    cfg_stretch.suspend_window_ms = 60_000;
+    cfg_stretch.mode = HelloMode::Resume {
+        held_attempts: Vec::new(),
+        expected_control_generation: 1,
+        expected_control_incarnation: 1,
+    };
+    let err = RemoteNodeClient::connect(cfg_stretch)
+        .await
+        .expect_err("AlwaysOn incarnation MUST NOT Resume as Intermittent");
+    assert!(
+        matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "invalid_availability"),
+        "expected invalid_availability, got {err:?}"
+    );
+    assert!(accept_bad1.await.unwrap().is_err());
+
+    // 2. Intermittent(60_000) Hello -> Resume as AlwaysOn OR Intermittent(120_000) MUST be refused,
+    //    while Resume with exact pinned Intermittent(60_000) SUCCEEDS.
+    let srv = Arc::clone(&server);
+    let accept2 = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut cfg_interm = base_client_config(
+        server.ws_url(),
+        node_interm_sk.clone(),
+        control_sk.verifying_key(),
+    );
+    cfg_interm.availability = NodeAvailability::Intermittent;
+    cfg_interm.suspend_window_ms = 60_000;
+    let c2 = RemoteNodeClient::connect(cfg_interm).await.unwrap();
+    let s2 = accept2.await.unwrap();
+    c2.shutdown().await.unwrap();
+    s2.transport.shutdown().await.unwrap();
+
+    for (label, avail, window) in [
+        ("downgrade to AlwaysOn", NodeAvailability::AlwaysOn, 0),
+        (
+            "stretch suspend_window_ms",
+            NodeAvailability::Intermittent,
+            120_000,
+        ),
+    ] {
+        let srv = Arc::clone(&server);
+        let accept_bad = tokio::spawn(async move { srv.accept_one().await });
+        let mut cfg_bad = base_client_config(
+            server.ws_url(),
+            node_interm_sk.clone(),
+            control_sk.verifying_key(),
+        );
+        cfg_bad.availability = avail;
+        cfg_bad.suspend_window_ms = window;
+        cfg_bad.mode = HelloMode::Resume {
+            held_attempts: Vec::new(),
+            expected_control_generation: 1,
+            expected_control_incarnation: 1,
+        };
+        let err = RemoteNodeClient::connect(cfg_bad)
+            .await
+            .expect_err("mutating availability/window on Resume must be refused");
+        assert!(
+            matches!(err, SessionError::HandshakeRefused { ref code, .. } if code == "invalid_availability"),
+            "{label}: expected invalid_availability, got {err:?}"
+        );
+        assert!(accept_bad.await.unwrap().is_err());
+    }
+
+    // Exact match succeeds.
+    let srv = Arc::clone(&server);
+    let accept_ok = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+    let mut cfg_ok =
+        base_client_config(server.ws_url(), node_interm_sk, control_sk.verifying_key());
+    cfg_ok.availability = NodeAvailability::Intermittent;
+    cfg_ok.suspend_window_ms = 60_000;
+    cfg_ok.mode = HelloMode::Resume {
+        held_attempts: Vec::new(),
+        expected_control_generation: 1,
+        expected_control_incarnation: 1,
+    };
+    let c_ok = RemoteNodeClient::connect(cfg_ok)
+        .await
+        .expect("matching pinned Intermittent Resume must succeed");
+    let s_ok = accept_ok.await.unwrap();
+    assert!(s_ok.is_resume);
+    assert_eq!(s_ok.availability, NodeAvailability::Intermittent);
+    assert_eq!(s_ok.suspend_window_ms, 60_000);
+    c_ok.shutdown().await.unwrap();
+    s_ok.transport.shutdown().await.unwrap();
+}

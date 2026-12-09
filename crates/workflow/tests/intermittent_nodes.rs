@@ -893,3 +893,181 @@ async fn suspend_window_resumes_before_expiry_and_egress_expiry_stays_proven_amb
         "ProvenAmbiguous egress attempt MUST NOT mint a retry attempt"
     );
 }
+
+/// Legacy placement doors (`select_capsule_worker`, `select_capsule_worker_for`)
+/// MUST fail closed with `always_on_worker_unavailable` when only intermittent
+/// workers are registered, preventing any caller from bypassing ADR 0008.
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_capsule_worker_selectors_fail_closed_when_only_intermittent_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = RemoteRig::open(dir.path(), 100 * NS_PER_SEC);
+
+    let _ = rig.register_remote_worker(
+        "remote:laptop-only:node1",
+        "node1",
+        1,
+        true,
+        SUSPEND_WINDOW_MS,
+        8,
+    );
+
+    let err_default = rig
+        .dispatcher
+        .select_capsule_worker()
+        .expect_err("select_capsule_worker must refuse intermittent-only pool");
+    assert!(
+        err_default
+            .to_string()
+            .contains(ALWAYS_ON_WORKER_UNAVAILABLE),
+        "expected {ALWAYS_ON_WORKER_UNAVAILABLE}, got: {err_default}"
+    );
+
+    let err_oci = rig
+        .dispatcher
+        .select_capsule_worker_for(Some(kata_types::sandbox::IsolationClass::Oci))
+        .expect_err("select_capsule_worker_for(Oci) must refuse intermittent-only pool");
+    assert!(
+        err_oci.to_string().contains(ALWAYS_ON_WORKER_UNAVAILABLE),
+        "expected {ALWAYS_ON_WORKER_UNAVAILABLE}, got: {err_oci}"
+    );
+}
+
+/// Bounded retry cap (`OFFLINE_NODE_LOSS_RERUNS = 2`): three consecutive
+/// `LostWithoutExternalEffect` node expiries MUST stop retrying after 2
+/// automatic re-dispatches (3 total attempts) and fail the workflow cleanly
+/// rather than spinning an infinite retry storm.
+#[tokio::test(flavor = "current_thread")]
+async fn offline_node_loss_auto_retry_halts_cleanly_at_bounded_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = RemoteRig::open(dir.path(), 100 * NS_PER_SEC);
+
+    let (w1_side, _, _w1_lease) = rig.register_remote_worker(
+        "remote:laptop-1:node1",
+        "node1",
+        1,
+        true,
+        SUSPEND_WINDOW_MS,
+        16,
+    );
+    let (w2_side, _, w2_lease) = rig.register_remote_worker(
+        "remote:laptop-2:node2",
+        "node2",
+        1,
+        true,
+        SUSPEND_WINDOW_MS,
+        8,
+    );
+    let (w3_side, _, w3_lease) = rig.register_remote_worker(
+        "remote:laptop-3:node3",
+        "node3",
+        1,
+        true,
+        SUSPEND_WINDOW_MS,
+        4,
+    );
+    let (w4_side, _, w4_lease) =
+        rig.register_remote_worker("remote:server-4:node4", "node4", 1, false, 0, 1);
+
+    let program = compile_pack(OFFLINE_SHELL_PACK, "intermittent-retry-cap.star");
+    let execution = Ulid::new();
+    let runner = rig.runner(&program, execution);
+    let run = runner.run();
+    tokio::pin!(run);
+
+    // Helper: extend remaining healthy workers' leases when jumping boottime.
+    let renew_intermittent = |rig: &RemoteRig, lease: &AtomicU64| {
+        let renewed = rig
+            .boottime_ns
+            .load(Ordering::Acquire)
+            .saturating_add(settlement_window_ns(
+                LEASE_TTL_MS + SUSPEND_WINDOW_MS,
+                KILL_BOUND_MS,
+                SETTLEMENT_SLACK_MS,
+            ));
+        lease.store(renewed, Ordering::Release);
+    };
+
+    // Loss #1 on laptop-1 -> auto-retry #1 lands on laptop-2.
+    let f0 = tokio::select! {
+        outcome = &mut run => panic!("ended early before attempt 0: {outcome:?}"),
+        frame = recv_capsule_frame(&w1_side, "remote:laptop-1:node1") => frame,
+    };
+    rig.dispatcher
+        .mark_remote_node_disconnected("remote:laptop-1:node1", 1);
+    rig.supervisor.unregister_worker("remote:laptop-1:node1");
+    rig.advance_boottime_secs(90);
+    renew_intermittent(&rig, &w2_lease);
+    renew_intermittent(&rig, &w3_lease);
+    rig.renew_always_on_lease(&w4_lease);
+    assert_eq!(
+        rig.dispatcher
+            .sweep_expired_remote_leases_once()
+            .await
+            .unwrap(),
+        vec![f0.attempt_id]
+    );
+
+    // Loss #2 on laptop-2 -> auto-retry #2 lands on laptop-3.
+    let f1 = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            outcome = &mut run => panic!("ended early before attempt 1: {outcome:?}"),
+            frame = recv_capsule_frame(&w2_side, "remote:laptop-2:node2") => frame,
+        }
+    })
+    .await
+    .expect("retry 1 lands on laptop-2");
+    rig.dispatcher
+        .mark_remote_node_disconnected("remote:laptop-2:node2", 1);
+    rig.supervisor.unregister_worker("remote:laptop-2:node2");
+    rig.advance_boottime_secs(90);
+    renew_intermittent(&rig, &w3_lease);
+    rig.renew_always_on_lease(&w4_lease);
+    assert_eq!(
+        rig.dispatcher
+            .sweep_expired_remote_leases_once()
+            .await
+            .unwrap(),
+        vec![f1.attempt_id]
+    );
+
+    // Loss #3 on laptop-3 -> cap (OFFLINE_NODE_LOSS_RERUNS = 2) EXHAUSTED;
+    // workflow MUST fail cleanly without dispatching attempt 3 to server-4!
+    let f2 = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            outcome = &mut run => panic!("ended early before attempt 2: {outcome:?}"),
+            frame = recv_capsule_frame(&w3_side, "remote:laptop-3:node3") => frame,
+        }
+    })
+    .await
+    .expect("retry 2 lands on laptop-3");
+    rig.dispatcher
+        .mark_remote_node_disconnected("remote:laptop-3:node3", 1);
+    rig.supervisor.unregister_worker("remote:laptop-3:node3");
+    rig.advance_boottime_secs(90);
+    rig.renew_always_on_lease(&w4_lease);
+    assert_eq!(
+        rig.dispatcher
+            .sweep_expired_remote_leases_once()
+            .await
+            .unwrap(),
+        vec![f2.attempt_id]
+    );
+
+    let err = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("workflow terminates after bounded retry cap")
+        .expect_err("3rd consecutive offline loss must fail stage at OFFLINE_NODE_LOSS_RERUNS = 2");
+    assert!(
+        err.to_string().contains("2 automatic re-dispatch(es)"),
+        "expected bounded retry cap diagnostic, got: {err}"
+    );
+    assert_no_frame(&w4_side, "remote:server-4:node4").await;
+
+    let rows = execution_capsule_attempts(&rig.op_path, execution, STAGE);
+    assert_eq!(
+        rows.len(),
+        3,
+        "expected exactly 3 attempts (initial + 2 auto-retries): {rows:?}"
+    );
+    assert!(rows.iter().all(|(_, _, state)| state == "failed"));
+}

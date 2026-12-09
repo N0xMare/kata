@@ -1566,15 +1566,33 @@ impl OciStageDriver {
             }
         };
 
-        // THE PRE-ASSIGNMENT GATE (ADR 0003 §4), the last step before the assignment,
-        // in this order: bind the node's lease deadlines (the current one is stamped on
-        // the `Assign` frame), refuse a lease that has already lapsed, and only then
-        // journal the attempt STARTED — a lapsed lease is never recorded as a start.
+        // Register the kata-owned parent cgroup (`kata.oci.<id>/`, excluding
+        // sibling `provider/`) BEFORE the pre-assignment gate so any concurrent
+        // Intermittent disconnect either blocks `run_pre_assignment_gate` before
+        // `Started` or atomically captures and freezes `parent.path()` before
+        // `Assign` can launch a container (ADR 0008). Dropped before teardown.
+        let active_cgroups = self
+            .active_cgroups
+            .as_ref()
+            .unwrap_or_else(|| crate::oci_cgroup::process_active_capsule_cgroups());
+        let active_cgroup_guard = active_cgroups.register(attempt_tag, parent.path().to_path_buf());
+
+        // THE PRE-ASSIGNMENT GATE (ADR 0003 §4, ADR 0008), the last step before
+        // the assignment, in this order: refuse an active Intermittent
+        // disconnect-freeze window, bind the node's lease deadlines (the current
+        // one is stamped on the `Assign` frame), refuse a lease that has already
+        // lapsed, and only then journal the attempt STARTED — a disconnected or
+        // lapsed lease is never recorded as a start.
         let lease_rx = self.subscribe_lease_deadlines();
-        let gate =
-            run_pre_assignment_gate(&mut supervisor, lease_rx.as_ref(), request.intake.as_ref())
-                .await;
+        let gate = run_pre_assignment_gate(
+            &mut supervisor,
+            lease_rx.as_ref(),
+            request.intake.as_ref(),
+            active_cgroups,
+        )
+        .await;
         if let Err(refusal) = gate {
+            drop(active_cgroup_guard);
             // No `Assign` frame was ever written to the provider, so no container
             // existed — `rules_out_a_container() == true` holds regardless of
             // `teardown`, matching `plan_under` / `PrepareBudgetElapsed` above.
@@ -1601,15 +1619,6 @@ impl OciStageDriver {
         // gate on the handoff's listener fd (the create cannot complete without
         // this side's ack), then await the terminal frame — all inside the same
         // cancel race, so a stop lands identically on every arm.
-        // Register the kata-owned parent cgroup (`kata.oci.<id>/`, excluding
-        // sibling `provider/`) while the container runs so an Intermittent node
-        // can kernel-freeze (`cgroup.freeze = 1`), thaw, or kill it on disconnect
-        // (ADR 0008). Dropped automatically before teardown.
-        let active_cgroup_guard = self
-            .active_cgroups
-            .as_ref()
-            .unwrap_or_else(|| crate::oci_cgroup::process_active_capsule_cgroups())
-            .register(attempt_tag, parent.path().to_path_buf());
 
         let raced = if let Some(staged_listener) = staged_listener {
             let staged = async {
@@ -2035,14 +2044,22 @@ pub(crate) fn adapt_roots(
     Ok(mounts)
 }
 
-/// ADR 0003 §4 pre-assignment gate: bind the node's lease deadlines on `supervisor`,
+/// ADR 0003 §4 & ADR 0008 pre-assignment gate: refuse an active `Intermittent`
+/// disconnect-freeze window, bind the node's lease deadlines on `supervisor`,
 /// refuse an already-lapsed lease BEFORE journaling `STARTED`, and then journal
 /// `STARTED` before the caller writes `Assign` to the provider.
 async fn run_pre_assignment_gate(
     supervisor: &mut ProviderSupervisor,
     lease_rx: Option<&tokio::sync::watch::Receiver<u64>>,
     intake: Option<&crate::node_intake::AttemptIntake>,
+    active_cgroups: &crate::oci_cgroup::ActiveCapsuleCgroups,
 ) -> Result<(), OciDriveRefusal> {
+    if active_cgroups.is_disconnected_frozen() {
+        return Err(OciDriveRefusal::LeaseExpired {
+            deadline_ns: 0,
+            now_ns: kata_node_session::boottime_ns(),
+        });
+    }
     if let Some(rx) = lease_rx {
         let deadline_ns = supervisor.bind_lease_deadlines(rx.clone());
         let now_ns = kata_node_session::boottime_ns();
@@ -2158,7 +2175,8 @@ mod tests {
         let mut sup1 = ProviderSupervisor::launch(&spec).await.expect("launch 1");
         let (_tx1, rx1) = tokio::sync::watch::channel(1_u64);
         let intake1 = context.for_attempt(expired_attempt, 7).expect("epoch");
-        let err1 = run_pre_assignment_gate(&mut sup1, Some(&rx1), Some(&intake1))
+        let active_cgroups = crate::oci_cgroup::ActiveCapsuleCgroups::new();
+        let err1 = run_pre_assignment_gate(&mut sup1, Some(&rx1), Some(&intake1), &active_cgroups)
             .await
             .expect_err("expired lease refused");
         let _ = sup1.shutdown().await;
@@ -2182,7 +2200,7 @@ mod tests {
         let (_tx2, rx2) =
             tokio::sync::watch::channel(kata_node_session::boottime_ns() + 60_000_000_000);
         let intake2 = context.for_attempt(unaccepted, 7).expect("epoch");
-        let err2 = run_pre_assignment_gate(&mut sup2, Some(&rx2), Some(&intake2))
+        let err2 = run_pre_assignment_gate(&mut sup2, Some(&rx2), Some(&intake2), &active_cgroups)
             .await
             .expect_err("unaccepted attempt refused");
         let _ = sup2.shutdown().await;
@@ -2210,7 +2228,7 @@ mod tests {
         let (_tx3, rx3) =
             tokio::sync::watch::channel(kata_node_session::boottime_ns() + 60_000_000_000);
         let intake3 = context.for_attempt(ok_attempt, 7).expect("epoch");
-        run_pre_assignment_gate(&mut sup3, Some(&rx3), Some(&intake3))
+        run_pre_assignment_gate(&mut sup3, Some(&rx3), Some(&intake3), &active_cgroups)
             .await
             .expect("fresh lease + accepted attempt passes gate");
         let _ = sup3.shutdown().await;
@@ -2223,6 +2241,32 @@ mod tests {
             std::fs::read(&rec).expect("stdin.rec").len(),
             0,
             "gate alone must not write Assign bytes"
+        );
+
+        // Arm 4 (ADR 0008): active Intermittent disconnect-freeze window refuses
+        // `lease_expired` BEFORE `record_started` even while the published lease
+        // deadline is extended for the suspend window.
+        let _ = std::fs::remove_file(&rec);
+        let frozen_attempt = ulid::Ulid::new();
+        context
+            .record_accepted(frozen_attempt, 7)
+            .await
+            .expect("ACCEPTED");
+        let _ = active_cgroups.begin_disconnect_freeze(&[]);
+        let mut sup4 = ProviderSupervisor::launch(&spec).await.expect("launch 4");
+        let (_tx4, rx4) =
+            tokio::sync::watch::channel(kata_node_session::boottime_ns() + 600_000_000_000);
+        let intake4 = context.for_attempt(frozen_attempt, 7).expect("epoch");
+        let err4 = run_pre_assignment_gate(&mut sup4, Some(&rx4), Some(&intake4), &active_cgroups)
+            .await
+            .expect_err("disconnected-frozen node must refuse new start");
+        let _ = sup4.shutdown().await;
+        assert_eq!(err4.label(), "lease_expired", "{err4}");
+        assert!(err4.rules_out_a_container(), "{err4}");
+        assert_eq!(
+            read_intake_phase(&journal_path, frozen_attempt).as_deref(),
+            Some("accepted"),
+            "disconnected-frozen refusal must never transition intake to STARTED"
         );
     }
 }

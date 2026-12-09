@@ -872,59 +872,41 @@ impl Dispatcher {
         self.node_environment
     }
 
-    /// SELECT a worker for a capsule dispatch — refused
-    /// [`NO_OCI_WORKER_AVAILABLE`] when no live worker claims certified containment.
-    /// What it asks of a worker is [`CAPSULE_PLACEMENT`].
+    /// SELECT a worker for a capsule dispatch — fails closed by requiring an
+    /// always-on worker (`allow_intermittent = false`, ADR 0008), refused
+    /// [`NO_OCI_WORKER_AVAILABLE`] when no live worker claims certified
+    /// containment or [`ALWAYS_ON_WORKER_UNAVAILABLE`] when only intermittent
+    /// workers match.
     ///
     /// # Errors
     ///
-    /// [`NO_OCI_WORKER_AVAILABLE`], carrying the scheduler's own refusal, which quotes
-    /// each candidate's containment claim.
+    /// [`NO_OCI_WORKER_AVAILABLE`] or [`ALWAYS_ON_WORKER_UNAVAILABLE`].
     pub fn select_capsule_worker(&self) -> KataResult<SmolStr> {
-        let (requirements, containment) = CAPSULE_PLACEMENT;
-        self.scheduler
-            .select_worker_excluding(requirements, &[], containment)
-            .map_err(|refusal| {
-                KataError::Validation(format!(
-                    "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with certified \
-                     containment, and none is registered. The scheduler's refusal: {refusal}"
-                ))
-            })
+        self.select_capsule_worker_for_capsule(CapsulePlacementPolicy {
+            isolation: None,
+            has_build_cache: false,
+            allow_intermittent: false,
+        })
     }
 
     /// SELECT a worker satisfying an optional explicit [`IsolationClass`](kata_types::sandbox::IsolationClass)
-    /// (ADR 0006).
+    /// (ADR 0006), failing closed to always-on workers (`allow_intermittent = false`,
+    /// ADR 0008).
     ///
-    /// When `isolation` is `None`, delegates to [`Self::select_capsule_worker`] (any certified
-    /// containment backend). When `Some(IsolationClass::MicroVm)` or `Some(IsolationClass::Oci)`,
-    /// routes strictly to a live certified worker advertising the matching capability and refuses
-    /// [`ISOLATION_CLASS_UNAVAILABLE`] with **zero weaker fallback**.
+    /// When `isolation` is `None`, requires any certified always-on backend. When
+    /// `Some(IsolationClass::MicroVm)` or `Some(IsolationClass::Oci)`, routes
+    /// strictly to a live certified always-on worker advertising the matching
+    /// capability and refuses [`ISOLATION_CLASS_UNAVAILABLE`] /
+    /// [`ALWAYS_ON_WORKER_UNAVAILABLE`] with **zero weaker fallback**.
     pub fn select_capsule_worker_for(
         &self,
         isolation: Option<kata_types::sandbox::IsolationClass>,
     ) -> KataResult<SmolStr> {
-        let Some(class) = isolation else {
-            return self.select_capsule_worker();
-        };
-        let cap = match class {
-            kata_types::sandbox::IsolationClass::Oci => ISOLATION_OCI_CAPABILITY,
-            kata_types::sandbox::IsolationClass::MicroVm => ISOLATION_MICROVM_CAPABILITY,
-        };
-        let requirements = [cap.to_owned()];
-        self.scheduler
-            .select_worker_excluding(
-                &requirements,
-                &[],
-                kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired,
-            )
-            .map_err(|refusal| {
-                KataError::Validation(format!(
-                    "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `{}` \
-                     (capability `{cap}`), and no live certified worker advertises it \
-                     (zero weaker fallback). The scheduler's refusal: {refusal}",
-                    class.as_str(),
-                ))
-            })
+        self.select_capsule_worker_for_capsule(CapsulePlacementPolicy {
+            isolation,
+            has_build_cache: false,
+            allow_intermittent: false,
+        })
     }
 
     /// SELECT a worker satisfying an optional explicit
@@ -977,7 +959,7 @@ impl Dispatcher {
             };
             requirements.push(cap.to_owned());
         }
-        let excluded: Vec<SmolStr> = if policy.allow_intermittent {
+        let mut excluded: Vec<SmolStr> = if policy.allow_intermittent {
             Vec::new()
         } else {
             self.supervisor
@@ -994,63 +976,85 @@ impl Dispatcher {
         };
         let containment =
             kata_transport::scheduler::PlacementContainment::CertifiedContainerRequired;
-        match self
-            .scheduler
-            .select_worker_excluding(&requirements, &excluded, containment)
-        {
-            Ok(worker) => Ok(worker),
-            Err(refusal) => {
-                if !policy.allow_intermittent
-                    && !excluded.is_empty()
-                    && self
-                        .scheduler
-                        .select_worker_excluding(&requirements, &[], containment)
-                        .is_ok()
-                {
-                    return Err(KataError::Validation(format!(
-                        "{ALWAYS_ON_WORKER_UNAVAILABLE}: stage requires an always-on worker \
-                         (`Agent` and `NetPolicy::Egress` capsules cannot be placed on \
-                         `{AVAILABILITY_INTERMITTENT_CAPABILITY}` nodes; ADR 0008), and only \
-                         intermittent workers match. The scheduler's refusal: {refusal}"
-                    )));
+        loop {
+            match self
+                .scheduler
+                .select_worker_excluding(&requirements, &excluded, containment)
+            {
+                Ok(worker) => {
+                    // Close placement TOCTOU: if an `availability:intermittent` worker
+                    // registered between snapshotting `excluded` and `select_worker_excluding`,
+                    // exclude it and re-select so no `Agent`/`Egress` capsule can ever
+                    // land on an intermittent node (ADR 0008).
+                    if !policy.allow_intermittent {
+                        let is_intermittent =
+                            self.supervisor.get_worker(&worker).is_some_and(|w| {
+                                w.capabilities
+                                    .iter()
+                                    .any(|cap| cap == AVAILABILITY_INTERMITTENT_CAPABILITY)
+                            });
+                        if is_intermittent {
+                            excluded.push(worker);
+                            continue;
+                        }
+                    }
+                    return Ok(worker);
                 }
-                if policy.has_build_cache {
+                Err(refusal) => {
+                    if !policy.allow_intermittent
+                        && !excluded.is_empty()
+                        && self
+                            .scheduler
+                            .select_worker_excluding(&requirements, &[], containment)
+                            .is_ok()
+                    {
+                        return Err(KataError::Validation(format!(
+                            "{ALWAYS_ON_WORKER_UNAVAILABLE}: stage requires an always-on worker \
+                             (`Agent` and `NetPolicy::Egress` capsules cannot be placed on \
+                             `{AVAILABILITY_INTERMITTENT_CAPABILITY}` nodes; ADR 0008), and only \
+                             intermittent workers match. The scheduler's refusal: {refusal}"
+                        )));
+                    }
+                    if policy.has_build_cache {
+                        return Err(match policy.isolation {
+                            Some(class) => KataError::Validation(format!(
+                                "{ISOLATION_CLASS_UNAVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: \
+                                 stage requires isolation class `{}` with `{BUILD_CACHE_CAPABILITY}`, \
+                                 and no live certified worker advertises both (zero weaker fallback). \
+                                 The scheduler's refusal: {refusal}",
+                                class.as_str()
+                            )),
+                            None => KataError::Validation(format!(
+                                "{NO_OCI_WORKER_AVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: stage \
+                                 requires a live certified worker advertising \
+                                 `{BUILD_CACHE_CAPABILITY}`, and none matches. The scheduler's \
+                                 refusal: {refusal}"
+                            )),
+                        });
+                    }
                     return Err(match policy.isolation {
-                        Some(class) => KataError::Validation(format!(
-                            "{ISOLATION_CLASS_UNAVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: \
-                             stage requires isolation class `{}` with `{BUILD_CACHE_CAPABILITY}`, \
-                             and no live certified worker advertises both (zero weaker fallback). \
-                             The scheduler's refusal: {refusal}",
-                            class.as_str()
-                        )),
+                        Some(class) => {
+                            let cap = match class {
+                                kata_types::sandbox::IsolationClass::Oci => {
+                                    ISOLATION_OCI_CAPABILITY
+                                }
+                                kata_types::sandbox::IsolationClass::MicroVm => {
+                                    ISOLATION_MICROVM_CAPABILITY
+                                }
+                            };
+                            KataError::Validation(format!(
+                                "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `{}` \
+                                 (capability `{cap}`), and no live certified worker advertises it \
+                                 (zero weaker fallback). The scheduler's refusal: {refusal}",
+                                class.as_str(),
+                            ))
+                        }
                         None => KataError::Validation(format!(
-                            "{NO_OCI_WORKER_AVAILABLE}: {BUILD_CACHE_WORKER_UNAVAILABLE}: stage \
-                             requires a live certified worker advertising \
-                             `{BUILD_CACHE_CAPABILITY}`, and none matches. The scheduler's \
-                             refusal: {refusal}"
+                            "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with certified \
+                             containment, and none is registered. The scheduler's refusal: {refusal}"
                         )),
                     });
                 }
-                Err(match policy.isolation {
-                    Some(class) => {
-                        let cap = match class {
-                            kata_types::sandbox::IsolationClass::Oci => ISOLATION_OCI_CAPABILITY,
-                            kata_types::sandbox::IsolationClass::MicroVm => {
-                                ISOLATION_MICROVM_CAPABILITY
-                            }
-                        };
-                        KataError::Validation(format!(
-                            "{ISOLATION_CLASS_UNAVAILABLE}: stage requires isolation class `{}` \
-                             (capability `{cap}`), and no live certified worker advertises it \
-                             (zero weaker fallback). The scheduler's refusal: {refusal}",
-                            class.as_str(),
-                        ))
-                    }
-                    None => KataError::Validation(format!(
-                        "{NO_OCI_WORKER_AVAILABLE}: a capsule needs a live worker with certified \
-                         containment, and none is registered. The scheduler's refusal: {refusal}"
-                    )),
-                })
             }
         }
     }

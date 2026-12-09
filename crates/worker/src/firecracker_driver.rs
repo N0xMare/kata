@@ -601,6 +601,12 @@ impl FirecrackerStageDriver {
         &self,
         wall_deadline_ns: Option<u64>,
     ) -> Result<(Option<u64>, Option<tokio::sync::watch::Receiver<u64>>), OciDriveRefusal> {
+        if crate::oci_cgroup::process_active_capsule_cgroups().is_disconnected_frozen() {
+            return Err(OciDriveRefusal::LeaseExpired {
+                deadline_ns: 0,
+                now_ns: kata_node_session::boottime_ns(),
+            });
+        }
         let Some(mut rx) = self.lease_deadlines.get().cloned() else {
             return Ok((wall_deadline_ns, None));
         };
@@ -1520,9 +1526,20 @@ impl CapsuleDriver for FirecrackerStageDriver {
             None => None,
         };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
-        let _active_cgroup_guard = vm_cgroup.as_ref().map(|dir| {
-            crate::oci_cgroup::process_active_capsule_cgroups().register(attempt_tag, dir.clone())
-        });
+        let active_cgroups = crate::oci_cgroup::process_active_capsule_cgroups();
+        if vm_cgroup.is_none() && active_cgroups.is_intermittent_mode() {
+            let _ = build_cache_bridge.shutdown().await;
+            attempt_root.remove(attempt_tag, "vm_cgroup_unavailable");
+            return Err(OciDriveRefusal::ProviderLaunchRefused(KataError::Internal(
+                "Intermittent microVM node requires a per-VM cgroup v2 directory for \
+                 kernel cgroup.freeze/cgroup.kill enforcement (ADR 0008), and creating \
+                 the VM cgroup failed"
+                    .to_owned(),
+            )));
+        }
+        let _active_cgroup_guard = vm_cgroup
+            .as_ref()
+            .map(|dir| active_cgroups.register(attempt_tag, dir.clone()));
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let is_egress = matches!(request.capsule.network(), CapsuleNetwork::Egress { .. });
         let mut shell_env = if request.capsule.shell_capture().is_some() {
@@ -1949,9 +1966,19 @@ impl CapsuleDriver for FirecrackerStageDriver {
             None => None,
         };
         let vm_cgroup = try_create_vm_cgroup(attempt_tag);
-        let _active_cgroup_guard = vm_cgroup.as_ref().map(|dir| {
-            crate::oci_cgroup::process_active_capsule_cgroups().register(attempt_tag, dir.clone())
-        });
+        let active_cgroups = crate::oci_cgroup::process_active_capsule_cgroups();
+        if vm_cgroup.is_none() && active_cgroups.is_intermittent_mode() {
+            owned_root.remove(attempt_tag, "vm_cgroup_unavailable");
+            return Err(InteractiveLaunchRefusal::AssignmentRefused(
+                "Intermittent microVM node requires a per-VM cgroup v2 directory for \
+                 kernel cgroup.freeze/cgroup.kill enforcement (ADR 0008), and creating \
+                 the VM cgroup failed"
+                    .to_owned(),
+            ));
+        }
+        let _active_cgroup_guard = vm_cgroup
+            .as_ref()
+            .map(|dir| active_cgroups.register(attempt_tag, dir.clone()));
         let cgroup_str = vm_cgroup.as_ref().map(|p| p.to_string_lossy().into_owned());
         let mut plan = self.build_plan(
             attempt_tag,
