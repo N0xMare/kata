@@ -1921,6 +1921,7 @@ impl CapsuleDriver for FirecrackerStageDriver {
                 stderr_fifo: stderr_path.to_string_lossy().into_owned(),
             },
         );
+        self.try_hydrate_plan_from_r2_erofs(&mut plan).await;
         let snapshot_pin = if self.warm_snapshots.is_some() {
             let cap_spool = state_root.join("snap-capture-spool");
             self.resolve_warm_snapshot_for_plan(&plan, &cap_spool)

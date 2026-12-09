@@ -881,17 +881,12 @@ impl Dispatcher {
     ///
     /// - When `has_build_cache` is `false`, delegates directly to
     ///   [`Self::select_capsule_worker_for`].
-    /// - When `has_build_cache` is `true` and at least one registered worker
-    ///   advertises [`BUILD_CACHE_CAPABILITY`], requires
+    /// - When `has_build_cache` is `true`, always requires
     ///   [`BUILD_CACHE_CAPABILITY`] alongside any requested `isolation`
     ///   capability — failing closed with [`BUILD_CACHE_WORKER_UNAVAILABLE`]
-    ///   (and [`ISOLATION_CLASS_UNAVAILABLE`] when `isolation` is pinned) if no
-    ///   matching certified worker advertises both (zero weaker fallback).
-    /// - When `has_build_cache` is `true` and no registered worker advertises
-    ///   [`BUILD_CACHE_CAPABILITY`] (e.g. a co-located worker or minimal test
-    ///   rig), delegates to [`Self::select_capsule_worker_for`]; the worker
-    ///   driver still fails closed (`build_cache_store_unconfigured`) if it
-    ///   lacks a store.
+    ///   (and [`ISOLATION_CLASS_UNAVAILABLE`] when `isolation` is pinned, or
+    ///   [`NO_OCI_WORKER_AVAILABLE`] when unpinned) if no live certified worker
+    ///   advertises the required capabilities (zero weaker or fail-open fallback).
     pub fn select_capsule_worker_for_policy(
         &self,
         isolation: Option<kata_types::sandbox::IsolationClass>,
