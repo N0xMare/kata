@@ -384,24 +384,62 @@ if (
 const compiledWasm = new WebAssembly.Module(wasmBytes);
 assertSansIoWasmImports(compiledWasm);
 
+function loadBundledWebAssetsModule() {
+  const candidates = [
+    join(REPO_ROOT, "crates", "api", "web-dist"),
+    join(REPO_ROOT, "target", "web-dist"),
+  ];
+  let indexHtml = "";
+  let appJs = "";
+  let appCss = "";
+  let sourceDir = "<stub>";
+  for (const dir of candidates) {
+    const htmlPath = join(dir, "index.html");
+    const jsPath = join(dir, "assets", "app.js");
+    const cssPath = join(dir, "assets", "app.css");
+    if (existsSync(htmlPath) && existsSync(jsPath) && existsSync(cssPath)) {
+      indexHtml = readFileSync(htmlPath, "utf8");
+      appJs = readFileSync(jsPath, "utf8");
+      appCss = readFileSync(cssPath, "utf8");
+      sourceDir = dir;
+      break;
+    }
+  }
+  const code = `export default ${JSON.stringify({ indexHtml, appJs, appCss })};\n`;
+  return { code, sourceDir, bundled: Boolean(indexHtml) };
+}
+
 const workerPlaceholder = "const BUNDLED_CONTROL_WASM";
+const webAssetsPlaceholder = "const BUNDLED_WEB_ASSETS";
+const webAssetsBundle = loadBundledWebAssetsModule();
 const modules = {
   "wasm-bridge.js": compileModule("cloudflare/control/src/wasm-bridge.ts", []),
   "r2-presign.js": compileModule("cloudflare/control/src/r2-presign.ts", []),
+  "web-assets.js": webAssetsBundle.code,
   "control-do.js": compileModule("cloudflare/control/src/control-do.ts", [
     ["./wasm-bridge.ts", "./wasm-bridge.js"],
     ["./r2-presign.ts", "./r2-presign.js"],
   ]),
   "worker.js": compileModule("cloudflare/control/src/worker.ts", [
     ["./control-do.ts", "./control-do.js"],
-  ]).replace(
-    /const BUNDLED_CONTROL_WASM\b[^;]*;/,
-    'import BUNDLED_CONTROL_WASM from "./control_wasm.wasm";',
-  ),
+  ])
+    .replace(
+      /const BUNDLED_CONTROL_WASM\b[^;]*;/,
+      'import BUNDLED_CONTROL_WASM from "./control_wasm.wasm";',
+    )
+    .replace(
+      /const BUNDLED_WEB_ASSETS\b[^;]*;/,
+      'import BUNDLED_WEB_ASSETS from "./web-assets.js";',
+    ),
 };
 if (!modules["worker.js"].includes('import BUNDLED_CONTROL_WASM from "./control_wasm.wasm";')) {
   throw new Error(
     `Failed to bind ./control_wasm.wasm ESM import into worker.js (missing ${workerPlaceholder})`,
+  );
+}
+if (!modules["worker.js"].includes('import BUNDLED_WEB_ASSETS from "./web-assets.js";')) {
+  throw new Error(
+    `Failed to bind ./web-assets.js ESM import into worker.js (missing ${webAssetsPlaceholder})`,
   );
 }
 
@@ -586,6 +624,7 @@ for (const optSecret of [
   "KATA_EFFECTS_PEER_PUBKEYS_HEX",
   "KATA_GATEWAY_PEER_PUBKEYS_HEX",
   "KATA_EXPECTED_EXECUTOR_TERM_HEX",
+  "KATA_GITHUB_WEBHOOK_SECRET",
   "R2_ACCESS_KEY_ID",
   "R2_SECRET_ACCESS_KEY",
 ]) {
@@ -689,7 +728,7 @@ const healthResp = await waitForStatus(
   "ControlDO /api/v1/health check",
 );
 const healthJson = await healthResp.json();
-if (!healthJson || healthJson.ok !== true) {
+if (!healthJson || (healthJson.ok !== true && healthJson.status !== "ok")) {
   throw new Error(`/api/v1/health returned unexpected payload: ${JSON.stringify(healthJson)}`);
 }
 console.log(

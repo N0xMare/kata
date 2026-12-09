@@ -8,7 +8,14 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createPrivateKey, createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  sign as edSign,
+  verify as edVerify,
+} from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1100,7 +1107,9 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   });
   const approvalsResp = await apiCall("GET", "/api/v1/approvals", viewerTok);
   assert.equal(approvalsResp.status, 200);
-  assert.equal(((await approvalsResp.json()) as { approvals: unknown[] }).approvals.length, 1);
+  const approvalsList = (await approvalsResp.json()) as Array<{ execution_id: string; assignment_id: string }>;
+  assert.ok(Array.isArray(approvalsList), "GET /api/v1/approvals must return a bare array");
+  assert.equal(approvalsList.length, 1);
 
   const approveResp = await apiCall("POST", "/api/v1/approvals/gate-1/approve", operatorTok, {
     guidance: "CONFIDENTIAL-GUIDANCE-TOKEN-9942: add property tests",
@@ -2510,4 +2519,1199 @@ test("r2-presign produces byte-identical SigV4 signatures to Rust r2_sigv4.rs (G
     }),
     /X-Amz-Expires/,
   );
+});
+
+// ── Helper: build a real checked ExecutionProgram JSON verified by WASM ──────
+function buildCheckedExecutionProgramJson(
+  wasmMod: WebAssembly.Module,
+  opts: {
+    workflowName: string;
+    stages: Array<{
+      id: string;
+      prompt: string;
+      dependsOn?: string[];
+      approvalRequired?: boolean;
+      approvalReason?: string;
+    }>;
+  },
+): { programJson: string; programHash: string; programObj: Record<string, unknown> } {
+  const zeroHash = "00".repeat(32);
+  const stagesMap: Record<string, unknown> = {};
+  const edges: Array<{ from: string; to: string }> = [];
+  for (const st of opts.stages) {
+    const deps = st.dependsOn ?? [];
+    for (const d of deps) {
+      edges.push({ from: d, to: st.id });
+    }
+    stagesMap[st.id] = {
+      stage_id: st.id,
+      op: {
+        kind: "stage",
+        agent: "shell",
+        agent_label: "shell",
+        prompt_present: st.prompt.trim().length > 0,
+        prompt_template: st.prompt,
+      },
+      contract_hash: zeroHash,
+      depends_on: deps,
+      outputs: [],
+      policies: {
+        cache_policy: "omitted",
+        approval_required: Boolean(st.approvalRequired),
+        ...(st.approvalReason ? { approval_reason: st.approvalReason } : {}),
+        timeout_ms: 60_000,
+        sandbox: {
+          kind: "inline",
+          data: {
+            exec: { kind: "oci" },
+            fs: { kind: "workspace_ro" },
+            net: { kind: "offline" },
+          },
+        },
+        validate_retries: 0,
+        cost_budget: { mode: "unlimited" },
+        progress_visibility: "summary",
+        exit_policy: "zero_success",
+      },
+      invocation_envelope: {
+        topology_kind: "single",
+        root: {
+          kind: "root",
+          role: st.id,
+          agent: "shell",
+          required: true,
+        },
+        children: [],
+        dynamic_fanout: false,
+      },
+      execution_class: {
+        computation: "process_action",
+        determinism: "deterministic",
+        containment: "contained",
+        workspace: "read_only",
+        network: "offline",
+        external_issuance: "none",
+        pre_commit_recovery: "recompute_allowed",
+      },
+    };
+  }
+
+  const prog: Record<string, unknown> = {
+    schema_version: 11,
+    workflow_name: opts.workflowName,
+    source: {
+      format: "starlark",
+      frontend: "starlark",
+      normalized_definition_hash: "11".repeat(32),
+      source_hash: "22".repeat(32),
+      import_hashes: {},
+      compiler: { compiler: "kata-test", evaluator: "starlark" },
+    },
+    program_hash: zeroHash,
+    workflow_class: {
+      schema_version: 1,
+      id: zeroHash,
+    },
+    summary: {
+      stage_count: opts.stages.length,
+      edge_count: edges.length,
+      review_loop_count: 0,
+      sandbox_profile_count: 0,
+      planned_invocation_count: opts.stages.length,
+      worktree_isolated: true,
+      human_request_count: 0,
+      external_input_channel_count: 0,
+      memory_selector_count: 0,
+      memory_writeback_count: 0,
+      validation_criterion_count: 0,
+    },
+    workflow_budget: { mode: "unlimited" },
+    stages: stagesMap,
+    edges,
+    verifier: { status: "pass", diagnostics: [] },
+  };
+
+  // Ask WASM `verify_compiled_program` once with placeholder hash so it re-derives the exact BLAKE3 hash!
+  const probe = dispatchControlCoreRaw(
+    wasmMod,
+    JSON.stringify({
+      op: "verify_compiled_program",
+      program_json: JSON.stringify(prog),
+      program_digest_hex: zeroHash,
+    }),
+  ).parsed as { outcome: string; code?: string; reason?: string; program_hash?: string };
+
+  let derivedHash = probe.program_hash ?? "";
+  if (probe.outcome !== "valid") {
+    const m = /re-derives ([0-9a-f]{64})/i.exec(String(probe.reason ?? ""));
+    assert.ok(
+      m,
+      `failed to construct valid ExecutionProgram fixture: ${JSON.stringify(probe)}`,
+    );
+    derivedHash = m[1];
+  }
+  prog.program_hash = derivedHash;
+  (prog.workflow_class as Record<string, unknown>).id = derivedHash;
+  const programJson = JSON.stringify(prog);
+  const verified = dispatchControlCoreRaw(
+    wasmMod,
+    JSON.stringify({
+      op: "verify_compiled_program",
+      program_json: programJson,
+      program_digest_hex: derivedHash,
+    }),
+  ).parsed as { outcome: string; program_hash?: string };
+  assert.equal(verified.outcome, "valid", `fixture must pass verify_compiled_program: ${JSON.stringify(verified)}`);
+  return { programJson, programHash: derivedHash, programObj: prog };
+}
+
+function signCompileBundleResultHex(
+  privateKey: ReturnType<typeof createPrivateKey>,
+  requestId: string,
+  bundleDigestHex: string,
+  ok: boolean,
+  programDigestHex: string | null,
+  error: string | null,
+): string {
+  const chunks: Buffer[] = [Buffer.from("kata-compile-bundle-result-v1\0", "utf8")];
+  const pushStr = (s: string) => {
+    const bytes = Buffer.from(s, "utf8");
+    const len = Buffer.alloc(8);
+    len.writeBigUInt64LE(BigInt(bytes.length), 0);
+    chunks.push(len, bytes);
+  };
+  const pushOpt = (s: string | null) => {
+    if (s === null) {
+      chunks.push(Buffer.from([0]));
+    } else {
+      chunks.push(Buffer.from([1]));
+      pushStr(s);
+    }
+  };
+  pushStr(requestId);
+  pushStr(bundleDigestHex);
+  chunks.push(Buffer.from([ok ? 1 : 0]));
+  pushOpt(programDigestHex);
+  pushOpt(error);
+  return edSign(null, Buffer.concat(chunks), privateKey).toString("hex");
+}
+
+// ── Test 9: ComputeBundleDigestCommand full parity (subworkflows + expected_program_hash + deployment_facts) ──
+test("ComputeBundleDigestCommand full native vs WASM parity with subworkflows, expected_program_hash, and deployment_facts_json", () => {
+  const wasmMod = loadSharedWasm();
+  const cmd = JSON.stringify({
+    op: "compute_bundle_digest",
+    source_files: {
+      "main.star": "workflow('main', root=[stage(id='s1', prompt='echo 1')])\n",
+      "sub/child.star": "workflow('child', root=[stage(id='c1', prompt='echo 2')])\n",
+    },
+    entry_file: "main.star",
+    subworkflows: { child_pack: "sub/child.star" },
+    expected_program_hash: "ab".repeat(32),
+    deployment_facts_json: '{"region":"edge"}',
+  });
+  const nativeOut = runNativeControlBin(cmd);
+  const wasmOut = dispatchControlCoreRaw(wasmMod, cmd).rawJson;
+  assert.equal(wasmOut, nativeOut, "native vs WASM full bundle digest must match byte-for-byte");
+
+  const minimalCmd = JSON.stringify({
+    op: "compute_bundle_digest",
+    source_files: {
+      "main.star": "workflow('main', root=[stage(id='s1', prompt='echo 1')])\n",
+      "sub/child.star": "workflow('child', root=[stage(id='c1', prompt='echo 2')])\n",
+    },
+    entry_file: "main.star",
+  });
+  const minimalOut = dispatchControlCoreRaw(wasmMod, minimalCmd).parsed as { bundle_digest_hex: string };
+  const fullOut = JSON.parse(wasmOut) as { bundle_digest_hex: string };
+  assert.notEqual(fullOut.bundle_digest_hex, minimalOut.bundle_digest_hex);
+});
+
+// ── Test 10: Full SourceBundle -> CompileBundle + Ed25519 verify + Cache -> InitDag -> Parallel + ApprovalGate -> Completed + Bare-Array Cockpit DTOs ──
+test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + cache + Parallel + ApprovalGate + bare-array Cockpit DTOs", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x61);
+  const apiKp = ed25519KeypairFromSeedByte(0x62);
+  const nodeKp = ed25519KeypairFromSeedByte(0x63);
+  const { adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  let clockMs = 1_730_000_000_000;
+  let rngSeq = 0;
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2+wave3",
+      leaseTtlMs: 30_000,
+      renewIntervalMs: 5_000,
+      nowFn: () => clockMs,
+      rngHexFn: () => (++rngSeq).toString(16).padStart(12, "0").padEnd(64, "a"),
+    },
+    { setAlarm: () => {} },
+    wsHarness.host,
+  );
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "ops-admin",
+    issuedAtMs: clockMs - 5_000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const submitterTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "ci-submitter",
+    issuedAtMs: clockMs - 5_000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const operatorTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "operator",
+    issuedFor: "ops-reviewer",
+    issuedAtMs: clockMs - 5_000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "cockpit-viewer",
+    issuedAtMs: clockMs - 5_000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+
+  const apiCall = (method: string, path: string, tok?: string, body?: unknown) =>
+    engine.handleHttpRequest(
+      new Request(`https://ctrl.example.test${path}`, {
+        method,
+        headers: {
+          ...(tok ? { authorization: `Bearer ${tok}` } : {}),
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+
+  // Health includes control_plane: "cloudflare-do" and status: "ok".
+  const health = (await (await apiCall("GET", "/api/v1/health")).json()) as Record<string, unknown>;
+  assert.equal(health.status, "ok");
+  assert.equal(health.control_plane, "cloudflare-do");
+  assert.equal(health.events_ws, true);
+
+  const bundlePayload = {
+    source_bundle: {
+      entry: "main.star",
+      files: {
+        "main.star":
+          "a = stage(id='build_a', prompt='echo A')\nb = stage(id='build_b', prompt='echo B')\nd = stage(id='deploy', prompt='echo DEPLOY', depends_on=[a, b], approval_required=True)\nworkflow('release-dag', root=[a, b, d])\n",
+      },
+    },
+  };
+
+  // 1. No online worker -> 503 no_compile_worker_available.
+  const noWorkerResp = await apiCall("POST", "/api/v1/executions", submitterTok, bundlePayload);
+  assert.equal(noWorkerResp.status, 503);
+
+  // 2. Admit & connect worker node-1.
+  assert.equal(
+    (
+      await apiCall("POST", "/api/v1/nodes/admit", adminTok, {
+        node_id: "node-w3",
+        node_name: "worker-w3",
+        public_key_hex: nodeKp.publicKeyHex,
+        slots: 4,
+      })
+    ).status,
+    201,
+  );
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "11".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2+wave3",
+          executor_term_hex: "aa".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: true,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 4,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(nodeWs.sent[0]).type, "welcome");
+
+  // Build real checked ExecutionProgram: parallel (build_a, build_b) -> approval-gated deploy!
+  const { programJson, programHash } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "release-dag",
+    stages: [
+      { id: "build_a", prompt: "echo A" },
+      { id: "build_b", prompt: "echo B" },
+      {
+        id: "deploy",
+        prompt: "echo DEPLOY",
+        dependsOn: ["build_a", "build_b"],
+        approvalRequired: true,
+        approvalReason: "production sign-off required",
+      },
+    ],
+  });
+
+  // 3. Forged BundleCompiled signature is refused 400 fail-closed!
+  const badCompilePromise = apiCall("POST", "/api/v1/executions", submitterTok, bundlePayload);
+  await new Promise((r) => setImmediate(r));
+  const badCmpFrame = JSON.parse(nodeWs.sent[nodeWs.sent.length - 1]) as {
+    frame: string;
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  assert.equal(badCmpFrame.frame, "compile_bundle");
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: badCmpFrame.request_id,
+      bundle_digest_hex: badCmpFrame.bundle_digest_hex,
+      program_digest_hex: programHash,
+      program_json: programJson,
+      signature_hex: "00".repeat(64),
+    }),
+  );
+  const badSubmitResp = await badCompilePromise;
+  assert.equal(badSubmitResp.status, 400);
+  assert.equal(((await badSubmitResp.json()) as { code: string }).code, "invalid_node_signature");
+
+  // 4. Properly Ed25519-signed BundleCompiled succeeds -> InitDag immediately dispatches parallel build_a + build_b!
+  const sentCountBefore = nodeWs.sent.length;
+  const submitPromise = apiCall("POST", "/api/v1/executions", submitterTok, {
+    ...bundlePayload,
+    execution_id: "exec-dag-1",
+  });
+  await new Promise((r) => setImmediate(r));
+  const cmpFrame = JSON.parse(nodeWs.sent[sentCountBefore]) as {
+    frame: string;
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  assert.equal(cmpFrame.frame, "compile_bundle");
+  const validSig = signCompileBundleResultHex(
+    nodeKp.privateKey,
+    cmpFrame.request_id,
+    cmpFrame.bundle_digest_hex,
+    true,
+    programHash,
+    null,
+  );
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: cmpFrame.request_id,
+      bundle_digest_hex: cmpFrame.bundle_digest_hex,
+      program_digest_hex: programHash,
+      program_json: programJson,
+      signature_hex: validSig,
+    }),
+  );
+  const submitResp = await submitPromise;
+  assert.equal(submitResp.status, 201);
+  const submitJson = (await submitResp.json()) as { id: string; program_hash: string; status: string };
+  assert.equal(submitJson.id, "exec-dag-1");
+  assert.equal(submitJson.program_hash, programHash);
+
+  // Two parallel AssignAttempt frames (build_a + build_b) must have been sent over /internal/node-ws!
+  const dispatchedFrames = nodeWs.sent
+    .slice(sentCountBefore + 1)
+    .map((s) => JSON.parse(s) as Record<string, unknown>)
+    .filter((f) => f.frame === "assign_attempt");
+  assert.equal(dispatchedFrames.length, 2, "parallel root stages build_a and build_b must both dispatch");
+  const dispatchedStages = dispatchedFrames.map((f) => String(f.runtime_stage)).sort();
+  assert.deepEqual(dispatchedStages, ["build_a", "build_b"]);
+
+  // 5. Second submission of identical SourceBundle hits compile_requests cache (ZERO new compile_bundle frame)!
+  const beforeCachedSubmit = nodeWs.sent.length;
+  const cachedSubmit = await apiCall("POST", "/api/v1/executions", submitterTok, {
+    ...bundlePayload,
+    execution_id: "exec-dag-cached",
+  });
+  assert.equal(cachedSubmit.status, 201);
+  const cachedFrames = nodeWs.sent
+    .slice(beforeCachedSubmit)
+    .map((s) => JSON.parse(s) as Record<string, unknown>);
+  assert.equal(
+    cachedFrames.filter((f) => f.frame === "compile_bundle").length,
+    0,
+    "cached SourceBundle must not re-offload CompileBundle",
+  );
+
+  // 6. Worker completes build_a and build_b -> deploy parks on ApprovalGate!
+  for (const df of dispatchedFrames) {
+    clockMs += 100;
+    await engine.handleWebSocketMessage(
+      nodeWs,
+      JSON.stringify({
+        frame: "attempt_completed",
+        attempt_id: df.attempt_id,
+        execution_id: "exec-dag-1",
+        runtime_stage: df.runtime_stage,
+        envelope: { ok: true, content: `done ${String(df.runtime_stage)}` },
+      }),
+    );
+  }
+
+  // Bare-array GET /api/v1/approvals shows deploy parked!
+  const approvals = (await (await apiCall("GET", "/api/v1/approvals", viewerTok)).json()) as Array<{
+    gate_id: string;
+    execution_id: string;
+    assignment_id: string;
+    stage_name: string;
+    reason: string;
+  }>;
+  assert.ok(Array.isArray(approvals));
+  const deployGate = approvals.find((a) => a.execution_id === "exec-dag-1" && a.stage_name === "deploy");
+  assert.ok(deployGate, "deploy stage must park on approval gate after parallel join");
+
+  // 7. Operator approves deploy with guidance -> dispatches deploy AssignAttempt -> completes execution!
+  const beforeApproveLen = nodeWs.sent.length;
+  const approveResp = await apiCall("POST", "/api/v1/executions/exec-dag-1/approve", operatorTok, {
+    assignment_id: deployGate.assignment_id,
+    guidance: "roll out to canary first",
+  });
+  assert.equal(approveResp.status, 200);
+  const deployFrame = nodeWs.sent
+    .slice(beforeApproveLen)
+    .map((s) => JSON.parse(s) as Record<string, unknown>)
+    .find((f) => f.frame === "assign_attempt" && f.runtime_stage === "deploy");
+  assert.ok(deployFrame, "approving deploy gate must dispatch deploy AssignAttempt");
+
+  clockMs += 100;
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "attempt_completed",
+      attempt_id: deployFrame.attempt_id,
+      execution_id: "exec-dag-1",
+      runtime_stage: "deploy",
+      envelope: { ok: true, deployed: true, version: "v3" },
+    }),
+  );
+
+  // 8. Verify bare-array Cockpit DTOs & graph/timeline/stage-output/workers/escrow/agents endpoints!
+  const execList = (await (await apiCall("GET", "/api/v1/executions", viewerTok)).json()) as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(execList), "GET /api/v1/executions must return bare array");
+  const completedRec = execList.find((e) => e.id === "exec-dag-1");
+  assert.equal(completedRec?.status, "completed");
+
+  const workersList = (await (await apiCall("GET", "/api/v1/workers", viewerTok)).json()) as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(workersList), "GET /api/v1/workers must return bare array");
+  assert.equal(workersList[0].id, "node-w3");
+  assert.equal(workersList[0].alive, true);
+
+  const graph = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/graph", viewerTok)).json()) as {
+    status: string;
+    nodes: Array<{ id: string; state: string }>;
+    edges: Array<{ from: string; to: string }>;
+  };
+  assert.equal(graph.status, "completed");
+  assert.equal(graph.nodes.length, 3);
+  assert.equal(graph.edges.length, 2);
+  assert.ok(graph.nodes.every((n) => n.state === "completed"));
+
+  const timeline = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/timeline", viewerTok)).json()) as {
+    execution_id: string;
+    events: unknown[];
+    stage_logs: unknown[];
+  };
+  assert.equal(timeline.execution_id, "exec-dag-1");
+  assert.ok(timeline.events.length >= 2);
+  assert.equal(timeline.stage_logs.length, 3);
+
+  const stageOut = (await (await apiCall("GET", "/api/v1/executions/exec-dag-1/stages/deploy/output", viewerTok)).json()) as {
+    output: { deployed: boolean };
+  };
+  assert.equal(stageOut.output.deployed, true);
+
+  const auditList = (await (await apiCall("GET", "/api/v1/audit", adminTok)).json()) as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(auditList), "GET /api/v1/audit must return bare array");
+  assert.ok(typeof auditList[0].seq === "number" && typeof auditList[0].route_template === "string");
+
+  assert.equal((await apiCall("GET", "/api/v1/escrow", viewerTok)).status, 200);
+  assert.equal((await apiCall("GET", "/api/v1/executions/exec-dag-1/escrow", viewerTok)).status, 200);
+  assert.equal((await apiCall("GET", "/api/v1/agents", viewerTok)).status, 200);
+});
+
+// ── Test 11: Presigned R2 Content Plane + 410 /blobs/* + 503 unset + /internal/effects-ws presigned_r2 callback ──
+test("ControlDO Presigned R2 content plane, 410 on /blobs/* and /objects/*, and zero-RAM effects_rpc_callback", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x71);
+  const apiKp = ed25519KeypairFromSeedByte(0x72);
+  const effectsKp = ed25519KeypairFromSeedByte(0x73);
+  const nowMs = 1_730_000_000_000;
+  const tok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "worker-content",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+
+  // 1. Fail closed 503 r2_not_configured when R2 creds are omitted, and 410 on /blobs/* and /objects/*.
+  const { adapter: noR2Sql } = makeNodeSqliteAdapter();
+  const noR2Engine = new ControlDOEngine(noR2Sql, wasmMod, {
+    controlSigningKeyHex: controlKp.seedHex,
+    apiVerifyingKeyHex: apiKp.publicKeyHex,
+    expectedRelease: "0.0.2",
+    nowFn: () => nowMs,
+  });
+  const blobSha = createHash("sha256").update("hello zero-ram r2").digest("hex");
+  const unconfResp = await noR2Engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${blobSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 17 }),
+    }),
+  );
+  assert.equal(unconfResp.status, 503);
+  assert.equal(((await unconfResp.json()) as { code: string }).code, "r2_not_configured");
+
+  const goneBlobs = await noR2Engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/blobs/${blobSha}`, { method: "GET" }),
+  );
+  assert.equal(goneBlobs.status, 410);
+  assert.equal(((await goneBlobs.json()) as { code: string }).code, "presigned_r2_required");
+
+  const goneObjs = await noR2Engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/objects/${blobSha}`, { method: "GET" }),
+  );
+  assert.equal(goneObjs.status, 410);
+
+  // 2. With R2 configured: presign PUT -> zero-body HEAD commit -> cas_objects -> presign GET + index!
+  const mockR2HeadSizes = new Map<string, number>();
+  const { adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
+      r2Endpoint: "https://acct.r2.cloudflarestorage.com",
+      r2Bucket: "kata-cas-prod",
+      r2Region: "auto",
+      r2AccessKeyId: "AKIA-TEST-KEY",
+      r2SecretAccessKey: "SECRET-TEST-KEY",
+      r2FetchFn: async (input) => {
+        const reqUrl = input instanceof Request ? input.url : String(input);
+        const keyMatch = /\/kata-cas-prod\/(cas\/[^?]+)/.exec(reqUrl);
+        const key = keyMatch?.[1] ?? "";
+        const sz = mockR2HeadSizes.get(key);
+        if (sz === undefined) return new Response(null, { status: 404 });
+        return new Response(null, { status: 200, headers: { "content-length": String(sz) } });
+      },
+      nowFn: () => nowMs,
+      rngHexFn: () => "88".repeat(32),
+    },
+    null,
+    wsHarness.host,
+  );
+
+  const putGrantResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/put/${blobSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 17 }),
+    }),
+  );
+  assert.equal(putGrantResp.status, 200);
+  const putGrant = (await putGrantResp.json()) as {
+    method: string;
+    url: string;
+    required_headers: Record<string, string>;
+  };
+  assert.equal(putGrant.method, "PUT");
+  assert.equal(putGrant.required_headers["x-amz-content-sha256"], blobSha);
+  assert.equal(putGrant.required_headers["content-length"], "17");
+
+  // Commit before R2 object exists -> 404.
+  const commitMissing = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/commit/${blobSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 17 }),
+    }),
+  );
+  assert.equal(commitMissing.status, 404);
+
+  // Simulate direct client PUT to R2, then commit -> 200 ContentReceipt + presign GET + index!
+  mockR2HeadSizes.set(casObjectKey(blobSha), 17);
+  const commitOk = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/commit/${blobSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+      body: JSON.stringify({ size_bytes: 17 }),
+    }),
+  );
+  assert.equal(commitOk.status, 200);
+  const receipt = (await commitOk.json()) as { address: string; size_bytes: number };
+  assert.equal(receipt.address, `${blobSha}.sha256`);
+  assert.equal(receipt.size_bytes, 17);
+
+  const getGrantResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/get/${blobSha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}` },
+    }),
+  );
+  assert.equal(getGrantResp.status, 200);
+  assert.equal(((await getGrantResp.json()) as { method: string }).method, "GET");
+
+  const idxResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/index/artifacts/${blobSha}`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${tok}` },
+    }),
+  );
+  assert.equal(idxResp.status, 200);
+  assert.equal(((await idxResp.json()) as { object_id_hex: string }).object_id_hex, blobSha);
+
+  // 3. /internal/effects-ws handshake advertises signed `member_transfer_mode: "presigned_r2"` and handles callbacks!
+  const effWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("effects", effWs);
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          nonce_hex: "aa".repeat(32),
+          peer_id: "effects-r2-1",
+          protocol_version: 1,
+          public_key_hex: effectsKp.publicKeyHex,
+          role: "effects",
+          timestamp_unix_ms: nowMs,
+        },
+        "effects",
+        effectsKp.privateKey,
+      ),
+    ),
+  );
+  const effWelcome = JSON.parse(effWs.sent[0]) as {
+    kind: string;
+    payload: { member_transfer_mode?: string };
+  };
+  assert.equal(effWelcome.kind, "tunnel_welcome");
+  assert.equal(effWelcome.payload.member_transfer_mode, "presigned_r2");
+
+  // Callback 1: RequestPresignedPut for already-committed blobSha -> AlreadyPresent!
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "s-1",
+      callback: { cb: "request_presigned_put", object_id: blobSha, size_bytes: 17 },
+    }),
+  );
+  const cb1 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as {
+    kind: string;
+    reply: { cb_reply: string; object_id: string };
+  };
+  assert.equal(cb1.kind, "effects_rpc_callback_reply");
+  assert.equal(cb1.reply.cb_reply, "already_present");
+
+  // Callback 2: RequestPresignedPut for new sha -> PresignedPut -> CommitPresignedPut -> RequestPresignedGet!
+  const newSha = createHash("sha256").update("new-delta-member").digest("hex");
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "s-2",
+      callback: { cb: "request_presigned_put", object_id: newSha, size_bytes: 16 },
+    }),
+  );
+  const cb2 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as {
+    reply: { cb_reply: string; transfer: { method: string; url: string } };
+  };
+  assert.equal(cb2.reply.cb_reply, "presigned_put");
+  assert.equal(cb2.reply.transfer.method, "PUT");
+
+  mockR2HeadSizes.set(casObjectKey(newSha), 16);
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "s-2",
+      callback: { cb: "commit_presigned_put", object_id: newSha, size_bytes: 16 },
+    }),
+  );
+  const cb3 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as { reply: { cb_reply: string } };
+  assert.equal(cb3.reply.cb_reply, "presigned_put_committed");
+
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "s-2",
+      callback: { cb: "request_presigned_get", object_id: newSha },
+    }),
+  );
+  const cb4 = JSON.parse(effWs.sent[effWs.sent.length - 1]) as {
+    reply: { cb_reply: string; transfer: { method: string; expected_size_bytes: number } };
+  };
+  assert.equal(cb4.reply.cb_reply, "presigned_get");
+  assert.equal(cb4.reply.transfer.method, "GET");
+  assert.equal(cb4.reply.transfer.expected_size_bytes, 16);
+});
+
+// ── Test 12: Hibernatable WebSocket Event Stream (/api/v1/events/ws) ─────────
+test("Hibernatable /api/v1/events/ws refuses query tokens, verifies auth frame via WASM, replays transitions, and pushes live events", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x81);
+  const apiKp = ed25519KeypairFromSeedByte(0x82);
+  const { adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const nowMs = 1_730_000_000_000;
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      nowFn: () => nowMs,
+      rngHexFn: () => "aa".repeat(32),
+    },
+    null,
+    wsHarness.host,
+  );
+
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "ui-tab",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+  const submitterTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "submitter",
+    issuedFor: "ci",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+
+  // Query-param bearer token MUST be refused 400!
+  const queryTokResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/api/v1/events/ws?token=${viewerTok}`),
+  );
+  assert.equal(queryTokResp.status, 400);
+  assert.equal(((await queryTokResp.json()) as { code: string }).code, "query_token_forbidden");
+
+  // Bad token in initial auth frame -> auth_error + close 4001.
+  const badWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(badWs);
+  await engine.handleWebSocketMessage(badWs, JSON.stringify({ type: "auth", token: "forged-token" }));
+  assert.equal(JSON.parse(badWs.sent[0]).type, "auth_error");
+  assert.equal(badWs.closed?.code, 4001);
+
+  // Seed one execution before subscribing so replay delivers it, then push live mutation!
+  const sub1 = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${submitterTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ execution_id: "ev-ex-1", workflow_name: "demo" }),
+    }),
+  );
+  assert.equal(sub1.status, 201);
+
+  const goodWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(goodWs);
+  await engine.handleWebSocketMessage(
+    goodWs,
+    JSON.stringify({ type: "auth", token: viewerTok, execution_id: "ev-ex-1", since: 0 }),
+  );
+  assert.equal(JSON.parse(goodWs.sent[0]).type, "auth_ok");
+  assert.equal(goodWs.sent.length, 2, "must replay missed transition after auth_ok");
+  assert.equal(JSON.parse(goodWs.sent[1]).event, "ledger");
+
+  // Broadcast live progress event -> received on subscribed tab!
+  engine.broadcastCockpitEvent("progress", "ev-ex-1", {
+    execution_id: "ev-ex-1",
+    assignment_id: "att-1",
+    stage_name: "build",
+    byte_offset: 42,
+    preview: "compiling...",
+    at_ms: nowMs,
+  });
+  assert.equal(goodWs.sent.length, 3);
+  assert.equal(JSON.parse(goodWs.sent[2]).event, "progress");
+});
+
+// ── Test 13: GitHub HMAC Webhooks (bypassing Access & bearer), Cron Triggers, and DO alarm() dedupe ──
+test("GitHub HMAC-SHA256 webhooks, durable cron triggers, and DO alarm() cron slot dedupe", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x91);
+  const apiKp = ed25519KeypairFromSeedByte(0x92);
+  const { adapter } = makeNodeSqliteAdapter();
+  const alarms: number[] = [];
+  let clockMs = Date.UTC(2026, 0, 1, 0, 0, 0); // 2026-01-01T00:00:00Z
+  const webhookSecret = "gh-super-secret-hmac-key";
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      githubWebhookSecret: webhookSecret,
+      nowFn: () => clockMs,
+      rngHexFn: () => "bb".repeat(32),
+    },
+    { setAlarm: (ts) => alarms.push(ts) },
+  );
+
+  // Worker edge handler MUST bypass Cloudflare Access for POST /api/v1/webhooks/github!
+  const workerHandler = createControlWorkerFetchHandler(() => ({
+    fetch: (req) => engine.handleHttpRequest(req as Request),
+  }));
+  const strictAccessEnv: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+    KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+    REQUIRE_CF_ACCESS: "true",
+    CF_ACCESS_SERVICE_CLIENT_ID: "svc-id",
+    CF_ACCESS_SERVICE_CLIENT_SECRET: "svc-secret",
+  };
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "admin",
+    issuedAtMs: clockMs - 5000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer",
+    issuedAtMs: clockMs - 5000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+
+  const { programJson } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "ci-trigger-wf",
+    stages: [{ id: "check", prompt: "echo ok" }],
+  });
+
+  // RBAC: Viewer refused 403 on POST /api/v1/triggers; Admin allowed 201!
+  const viewerCreate = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers", {
+      method: "POST",
+      headers: { authorization: `Bearer ${viewerTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ id: "gh-pr", github: { event: "pull_request" }, program_json: programJson }),
+    }),
+  );
+  assert.equal(viewerCreate.status, 403);
+
+  const ghCreate = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "gh-pr",
+        github: { event: "pull_request", actions: ["opened"], repos: ["org/kata"] },
+        program_json: programJson,
+      }),
+    }),
+  );
+  assert.equal(ghCreate.status, 201);
+
+  // Oversized > 1 MiB webhook refused 413!
+  const hugeBody = "x".repeat(1024 * 1024 + 10);
+  const hugeResp = await workerHandler(
+    new Request("https://ctrl.example.test/api/v1/webhooks/github", {
+      method: "POST",
+      body: hugeBody,
+    }),
+    strictAccessEnv,
+  );
+  assert.equal(hugeResp.status, 413);
+
+  // Invalid HMAC signature refused 401 (still bypassing CF Access)!
+  const ghBody = JSON.stringify({
+    action: "opened",
+    repository: { full_name: "org/kata" },
+    pull_request: { number: 42 },
+  });
+  const badSigResp = await workerHandler(
+    new Request("https://ctrl.example.test/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-github-delivery": "deliv-100",
+        "x-hub-signature-256": `sha256=${"00".repeat(32)}`,
+      },
+      body: ghBody,
+    }),
+    strictAccessEnv,
+  );
+  assert.equal(badSigResp.status, 401);
+
+  // Valid HMAC-SHA256 delivery dispatches execution (202), and redelivery deduplicates (200 duplicate: true)!
+  const validHmac = `sha256=${createHmac("sha256", webhookSecret).update(ghBody).digest("hex")}`;
+  const goodResp = await workerHandler(
+    new Request("https://ctrl.example.test/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-github-delivery": "deliv-100",
+        "x-hub-signature-256": validHmac,
+      },
+      body: ghBody,
+    }),
+    strictAccessEnv,
+  );
+  assert.equal(goodResp.status, 202);
+  const goodJson = (await goodResp.json()) as { matched_triggers: number; admissions: Array<{ status: string }> };
+  assert.equal(goodJson.matched_triggers, 1);
+  assert.equal(goodJson.admissions[0].status, "admitted");
+
+  const dupResp = await workerHandler(
+    new Request("https://ctrl.example.test/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "pull_request",
+        "x-github-delivery": "deliv-100",
+        "x-hub-signature-256": validHmac,
+      },
+      body: ghBody,
+    }),
+    strictAccessEnv,
+  );
+  assert.equal(dupResp.status, 200);
+  assert.equal(((await dupResp.json()) as { duplicate: boolean }).duplicate, true);
+
+  // Cron trigger: register `*/5 * * * *`, verify alarm scheduled at +5m, fire via runAlarm(), verify dedupe, then DELETE!
+  const cronCreate = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "every-5m",
+        cron: "*/5 * * * *",
+        program_json: programJson,
+      }),
+    }),
+  );
+  assert.equal(cronCreate.status, 201);
+  const cronView = (await cronCreate.json()) as { next_fire_ms: number };
+  assert.equal(cronView.next_fire_ms, Date.UTC(2026, 0, 1, 0, 5, 0));
+  assert.ok(alarms.includes(cronView.next_fire_ms), "cron trigger registration must schedule DO alarm");
+
+  clockMs = cronView.next_fire_ms;
+  const alarmRes1 = await engine.runAlarm(clockMs);
+  assert.equal(alarmRes1.fired_cron_triggers.length, 1);
+  assert.equal(alarmRes1.fired_cron_triggers[0].slot_key, `cron:every-5m:${cronView.next_fire_ms}`);
+  assert.ok(alarmRes1.fired_cron_triggers[0].execution_id);
+
+  // Running alarm again at the same timestamp must NOT double-fire (next_fire_ms advanced + slot deduped).
+  const alarmRes2 = await engine.runAlarm(clockMs);
+  assert.equal(alarmRes2.fired_cron_triggers.length, 0);
+
+  // List triggers (Viewer allowed) & DELETE trigger (Admin).
+  const listTrg = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers", {
+      headers: { authorization: `Bearer ${viewerTok}` },
+    }),
+  );
+  assert.equal(listTrg.status, 200);
+  assert.equal(((await listTrg.json()) as unknown[]).length, 2);
+
+  const delTrg = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/triggers/every-5m", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${adminTok}` },
+    }),
+  );
+  assert.equal(delTrg.status, 204);
+});
+
+// ── Test 14: POST /api/v1/admin/backup uploads snapshot before manifest with ZERO secret leakage ──
+test("POST /api/v1/admin/backup exports DO SQLite atomically to R2 (manifest last) with ZERO secret leakage", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xa1);
+  const apiKp = ed25519KeypairFromSeedByte(0xa2);
+  const { adapter } = makeNodeSqliteAdapter();
+  const nowMs = 1_730_000_000_000;
+  const r2Secret = "SUPER-SECRET-R2-KEY-NEVER-BACKUP";
+  const webhookSecret = "SUPER-SECRET-GH-WEBHOOK-NEVER-BACKUP";
+  const uploaded: Array<{ key: string; bodyText: string; shaHeader: string }> = [];
+
+  const engine = new ControlDOEngine(adapter, wasmMod, {
+    controlSigningKeyHex: controlKp.seedHex,
+    apiVerifyingKeyHex: apiKp.publicKeyHex,
+    expectedRelease: "0.0.2",
+    r2Endpoint: "https://acct.r2.cloudflarestorage.com",
+    r2Bucket: "kata-backups",
+    r2Region: "auto",
+    r2AccessKeyId: "AKIA-BACKUP",
+    r2SecretAccessKey: r2Secret,
+    githubWebhookSecret: webhookSecret,
+    r2FetchFn: async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const m = /\/kata-backups\/([^?]+)/.exec(url);
+      const bodyBytes = init?.body instanceof Uint8Array ? init.body : new Uint8Array();
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      uploaded.push({
+        key: m?.[1] ?? url,
+        bodyText: new TextDecoder().decode(bodyBytes),
+        shaHeader: hdrs["x-amz-content-sha256"] ?? "",
+      });
+      return new Response(null, { status: 200 });
+    },
+    nowFn: () => nowMs,
+    rngHexFn: () => "cc".repeat(32),
+  });
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "ops-admin",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+  const opTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "operator",
+    issuedFor: "ops-user",
+    issuedAtMs: nowMs - 1000,
+    expiresAtMs: nowMs + 600_000,
+  });
+
+  // Operator refused 403; Admin succeeds 200!
+  assert.equal(
+    (
+      await engine.handleHttpRequest(
+        new Request("https://ctrl.example.test/api/v1/admin/backup", {
+          method: "POST",
+          headers: { authorization: `Bearer ${opTok}` },
+        }),
+      )
+    ).status,
+    403,
+  );
+
+  const backupResp = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/admin/backup", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}` },
+    }),
+  );
+  assert.equal(backupResp.status, 200);
+  const meta = (await backupResp.json()) as {
+    backup_id: string;
+    snapshot_key: string;
+    manifest_key: string;
+    snapshot_sha256: string;
+  };
+  assert.equal(uploaded.length, 2);
+  assert.equal(uploaded[0].key, meta.snapshot_key, "snapshot.json MUST be uploaded first");
+  assert.equal(uploaded[1].key, meta.manifest_key, "backup-manifest.json MUST be uploaded LAST");
+
+  const actualSha = createHash("sha256").update(uploaded[0].bodyText).digest("hex");
+  assert.equal(actualSha, meta.snapshot_sha256);
+  assert.equal(uploaded[0].shaHeader, meta.snapshot_sha256);
+
+  // Verify ZERO secret leakage into snapshot or manifest!
+  const allBackupText = uploaded[0].bodyText + uploaded[1].bodyText;
+  assert.ok(!allBackupText.includes(controlKp.seedHex), "control signing private key MUST NOT be in backup");
+  assert.ok(!allBackupText.includes(r2Secret), "R2 secret access key MUST NOT be in backup");
+  assert.ok(!allBackupText.includes(webhookSecret), "GitHub webhook secret MUST NOT be in backup");
+});
+
+// ── Test 15: Worker edge static Cockpit UI hosting behind verifyEdgeAccess (zero DO wakeups) ──
+test("Worker edge serves static Cockpit UI behind verifyEdgeAccess with strict CSP, nosniff, immutable assets, and zero DO wakeups", async () => {
+  let doFetchCalls = 0;
+  const handler = createControlWorkerFetchHandler(
+    () => ({
+      fetch: async () => {
+        doFetchCalls += 1;
+        return new Response(JSON.stringify({ ok: true }));
+      },
+    }),
+    {
+      webAssets: {
+        indexHtml: "<!doctype html><html><body>kata cockpit</body></html>",
+        appJs: "console.log('kata-cockpit');",
+        appCss: "body { color: #fff; }",
+      },
+    },
+  );
+  const env: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: "11".repeat(32),
+    KATA_API_VERIFYING_KEY_HEX: "22".repeat(32),
+    REQUIRE_CF_ACCESS: "true",
+    CF_ACCESS_SERVICE_CLIENT_ID: "cockpit-svc-id",
+    CF_ACCESS_SERVICE_CLIENT_SECRET: "cockpit-svc-secret",
+  };
+  const accessHeaders = {
+    "cf-access-client-id": "cockpit-svc-id",
+    "cf-access-client-secret": "cockpit-svc-secret",
+  };
+
+  // Unauthenticated request to `/` is refused 401 by verifyEdgeAccess (zero DO wakeups)!
+  const unauthHtml = await handler(new Request("https://ctrl.example.test/"), env);
+  assert.equal(unauthHtml.status, 401);
+  assert.equal(doFetchCalls, 0);
+
+  // Authenticated `GET /` & `GET /index.html` served directly from edge with strict CSP + nosniff + zero DO wakeups!
+  const htmlResp = await handler(
+    new Request("https://ctrl.example.test/", { headers: accessHeaders }),
+    env,
+  );
+  assert.equal(htmlResp.status, 200);
+  assert.equal(htmlResp.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(htmlResp.headers.get("x-content-type-options"), "nosniff");
+  assert.ok(htmlResp.headers.get("content-security-policy")?.includes("default-src 'self'"));
+  assert.equal(await htmlResp.text(), "<!doctype html><html><body>kata cockpit</body></html>");
+
+  const jsResp = await handler(
+    new Request("https://ctrl.example.test/assets/app.js", { headers: accessHeaders }),
+    env,
+  );
+  assert.equal(jsResp.status, 200);
+  assert.equal(jsResp.headers.get("content-type"), "application/javascript; charset=utf-8");
+  assert.equal(jsResp.headers.get("x-content-type-options"), "nosniff");
+  assert.ok(jsResp.headers.get("cache-control")?.includes("immutable"));
+
+  const cssResp = await handler(
+    new Request("https://ctrl.example.test/assets/app.css", { headers: accessHeaders }),
+    env,
+  );
+  assert.equal(cssResp.status, 200);
+  assert.equal(cssResp.headers.get("content-type"), "text/css; charset=utf-8");
+  assert.ok(cssResp.headers.get("cache-control")?.includes("immutable"));
+
+  assert.equal(doFetchCalls, 0, "static Cockpit UI routes MUST NEVER wake the Durable Object");
 });

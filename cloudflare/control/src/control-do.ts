@@ -54,6 +54,11 @@ export const CONTROL_DO_SINGLETON_NAME = `control-v${CONTROL_DO_SCHEMA_VERSION}`
 export const CONTROL_VERSION = "0.0.2-edge";
 const MIN_COMPARE_EXECUTIONS = 2;
 const MAX_COMPARE_EXECUTIONS = 8;
+const MAX_GITHUB_WEBHOOK_BYTES = 1024 * 1024;
+const MAX_STEERING_GUIDANCE_BYTES = 16 * 1024;
+const PRESIGN_EXPIRES_SECONDS = 900;
+const PRESIGN_HEAD_EXPIRES_SECONDS = 300;
+const CONTENT_PROTOCOL_VERSION = 1;
 
 export type SqlValue = string | number | null | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;
@@ -101,6 +106,16 @@ export interface ControlDOConfig {
   pinnedEffectsPeerPubkeysHex?: string[];
   /** Per-`gateway_id` Ed25519 pubkey bindings (`gateway_id -> 64 hex chars`). */
   pinnedGatewayPeerPubkeysHex?: Record<string, string>;
+  /** Cloudflare R2 S3-compatible endpoint, bucket, region, and access credentials. */
+  r2Endpoint?: string | null;
+  r2Bucket?: string | null;
+  r2Region?: string | null;
+  r2AccessKeyId?: string | null;
+  r2SecretAccessKey?: string | null;
+  /** Shared HMAC-SHA256 secret for `POST /api/v1/webhooks/github`. */
+  githubWebhookSecret?: string | null;
+  /** Optional fetch override for R2 HEAD / PUT requests in offline tests. */
+  r2FetchFn?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   nowFn?: () => number;
   rngHexFn?: () => string;
 }
@@ -114,6 +129,12 @@ export interface ControlDOEnv {
   KATA_RENEW_INTERVAL_MS?: string;
   KATA_EFFECTS_PEER_PUBKEYS_HEX?: string;
   KATA_GATEWAY_PEER_PUBKEYS_HEX?: string;
+  R2_ENDPOINT?: string;
+  R2_BUCKET?: string;
+  R2_REGION?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  KATA_GITHUB_WEBHOOK_SECRET?: string;
   CONTROL_WASM_MODULE?: WebAssembly.Module;
 }
 
@@ -122,9 +143,13 @@ export interface OpenAttemptRecord {
   uses_gateway_marks: boolean;
   has_external_effects: boolean;
   frame_written: boolean;
+  execution_id?: string;
+  runtime_stage?: string;
+  base_stage?: string;
+  slice_id?: string;
 }
 
-type WsKind = "node" | "effects" | "gateway";
+type WsKind = "node" | "effects" | "gateway" | "events";
 
 interface WsSessionMeta {
   kind: WsKind;
@@ -135,6 +160,17 @@ interface WsSessionMeta {
   gatewayId?: string;
   generation?: string;
   incarnation?: number;
+  principal?: string;
+  scope?: string;
+  executionId?: string | null;
+}
+
+interface R2RuntimeConfig {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
 }
 
 interface PendingRpc {
@@ -230,6 +266,153 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function makeId(prefix: string, nowMs: number, rngHex: string): string {
   return `${prefix}-${nowMs.toString(36)}-${rngHex.slice(0, 12)}`;
+}
+
+const BACKUP_EXPORT_TABLES = [
+  "control_schema",
+  "control_meta",
+  "executions",
+  "execution_transitions",
+  "execution_approvals",
+  "execution_steering",
+  "nodes",
+  "node_leases",
+  "gateway_slices",
+  "adopted_gateway_marks",
+  "gateway_budget_scopes",
+  "api_audit_log",
+  "compile_requests",
+  "execution_stepper_events",
+  "execution_timers",
+  "execution_children",
+  "execution_input_waits",
+  "cas_objects",
+  "triggers",
+  "webhook_deliveries",
+] as const;
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function verifyGitHubHmacSha256(
+  secret: string,
+  signatureHeader: string | null,
+  bodyBytes: Uint8Array,
+): Promise<boolean> {
+  if (!signatureHeader) return false;
+  const trimmed = signatureHeader.trim();
+  if (!trimmed.startsWith("sha256=")) return false;
+  const hexSig = trimmed.slice("sha256=".length);
+  if (!/^[0-9a-fA-F]{64}$/.test(hexSig)) return false;
+  const provided = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    provided[i] = Number.parseInt(hexSig.slice(i * 2, i * 2 + 2), 16);
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const expected = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, bodyBytes as BufferSource),
+  );
+  return constantTimeEqualBytes(provided, expected);
+}
+
+function normalizeSha256ObjectId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  const stripped = trimmed.endsWith(".sha256") ? trimmed.slice(0, -".sha256".length) : trimmed;
+  if (!/^[0-9a-f]{64}$/.test(stripped)) return null;
+  return stripped;
+}
+
+function validateGuidanceText(raw: string): string | null {
+  if (raw.includes("\0")) return "guidance must not contain NUL bytes";
+  if (raw.trim().length === 0) return "guidance must not be empty or whitespace-only";
+  const byteLen = new TextEncoder().encode(raw).byteLength;
+  if (byteLen > MAX_STEERING_GUIDANCE_BYTES) {
+    return `guidance exceeds 16 KiB limit (${byteLen} / ${MAX_STEERING_GUIDANCE_BYTES} bytes)`;
+  }
+  return null;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseJsonSafe<T = unknown>(raw: SqlValue | undefined, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  try {
+    return JSON.parse(String(raw)) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapStageStatusForGraph(
+  status: string,
+): "pending" | "running" | "awaiting_approval" | "completed" | "failed" | "cancelled" | "skipped" {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    case "skipped":
+      return "skipped";
+    case "awaiting_approval":
+    case "awaiting_input":
+      return "awaiting_approval";
+    case "running":
+    case "awaiting_work_apply":
+    case "awaiting_work_merge":
+    case "awaiting_child":
+    case "awaiting_fanout":
+    case "awaiting_context":
+    case "awaiting_memory":
+    case "awaiting_timer":
+      return "running";
+    default:
+      return "pending";
+  }
+}
+
+function inferGraphNodeKind(
+  stageDef: Record<string, unknown> | undefined,
+): "agent" | "shell" | "effect" | "sleep" | "subworkflow" | "memory" | "join" {
+  if (!stageDef) return "shell";
+  const op = isPlainObject(stageDef.op) ? stageDef.op : null;
+  const opKind = typeof op?.kind === "string" ? op.kind.toLowerCase() : "";
+  const exec = isPlainObject(op?.execute) ? op.execute : null;
+  const execKind = typeof exec?.kind === "string" ? exec.kind.toLowerCase() : "";
+  if (opKind.includes("wait") || execKind.includes("wait") || opKind === "sleep") return "sleep";
+  if (opKind.includes("invoke") || opKind.includes("subworkflow")) return "subworkflow";
+  if (opKind.includes("effect") || execKind.includes("effect") || stageDef.workspace_effect) {
+    return "effect";
+  }
+  if (opKind.includes("memory")) return "memory";
+  if (opKind.includes("join") || opKind.includes("gate")) return "join";
+  const env = isPlainObject(stageDef.invocation_envelope) ? stageDef.invocation_envelope : null;
+  const agent = typeof env?.agent === "string" ? env.agent : typeof op?.agent === "string" ? op.agent : "";
+  if (agent && agent !== "shell" && agent !== "command") return "agent";
+  const cls = isPlainObject(stageDef.execution_class) ? stageDef.execution_class : null;
+  if (cls && String(cls.computation ?? "").toLowerCase().includes("model")) return "agent";
+  return "shell";
 }
 
 async function parseJsonObject(
@@ -594,6 +777,19 @@ export class ControlDOEngine {
     return null;
   }
 
+  private getR2Config(): R2RuntimeConfig | null {
+    const endpoint = (this.config.r2Endpoint ?? "").trim();
+    const bucket = (this.config.r2Bucket ?? "").trim();
+    const region = (this.config.r2Region ?? "auto").trim() || "auto";
+    const accessKeyId = (this.config.r2AccessKeyId ?? "").trim();
+    const secretAccessKey = (this.config.r2SecretAccessKey ?? "").trim();
+    if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
+      return null;
+    }
+    validateR2BucketName(bucket);
+    return { endpoint, bucket, region, accessKeyId, secretAccessKey };
+  }
+
   private rejectPendingForSocket(ws: WebSocketLike, reason: string): void {
     for (const map of [this.pendingCompiles, this.pendingEffectsRpc, this.pendingGatewayHttp]) {
       for (const [key, entry] of Array.from(map.entries())) {
@@ -606,13 +802,185 @@ export class ControlDOEngine {
   }
 
   /** Register a newly upgraded Hibernatable WebSocket for `/internal/{node,effects,gateway}-ws`. */
-  acceptInternalWebSocket(kind: WsKind, ws: WebSocketLike): void {
+  acceptInternalWebSocket(kind: "node" | "effects" | "gateway", ws: WebSocketLike): void {
     const meta: WsSessionMeta = { kind, authenticated: false };
     this.setMeta(ws, meta);
     if (this.wsHost) {
       this.wsHost.acceptWebSocket(ws, [`kind:${kind}`]);
     } else {
       this.fallbackSockets.add(ws);
+    }
+  }
+
+  /** Register a newly upgraded Hibernatable WebSocket for `GET /api/v1/events/ws`. */
+  acceptEventsWebSocket(ws: WebSocketLike): void {
+    const meta: WsSessionMeta = { kind: "events", authenticated: false };
+    this.setMeta(ws, meta);
+    if (this.wsHost) {
+      this.wsHost.acceptWebSocket(ws, ["kind:events"]);
+    } else {
+      this.fallbackSockets.add(ws);
+    }
+  }
+
+  /** Push a live cockpit event (`ledger`, `progress`, `escrow`) to subscribed `/api/v1/events/ws` tabs. */
+  broadcastCockpitEvent(
+    event: "ledger" | "progress" | "escrow",
+    executionId: string,
+    payload: Record<string, unknown>,
+    seq: number | null = null,
+  ): void {
+    const frame = JSON.stringify({
+      type: "event",
+      event,
+      ...(seq !== null ? { id: seq } : {}),
+      data: payload,
+    });
+    for (const ws of this.listSocketsByKind("events")) {
+      const meta = this.getMeta(ws);
+      if (!meta || meta.kind !== "events" || !meta.authenticated) continue;
+      if (meta.executionId && meta.executionId !== executionId) continue;
+      try {
+        ws.send(frame);
+      } catch {
+        this.fallbackSockets.delete(ws);
+      }
+    }
+  }
+
+  private handleEventsWsMessage(
+    ws: WebSocketLike,
+    meta: WsSessionMeta,
+    frame: Record<string, unknown>,
+    nowMs: number,
+  ): void {
+    if (!meta.authenticated) {
+      if (frame.type !== "auth" || typeof frame.token !== "string") {
+        ws.send(
+          JSON.stringify({
+            type: "auth_error",
+            code: "unauthorized",
+            message: "first WebSocket frame must be { type: 'auth', token }",
+          }),
+        );
+        ws.close(4001, "unauthorized");
+        this.fallbackSockets.delete(ws);
+        return;
+      }
+      const resp = this.wasm<{
+        decision: "allow" | "deny";
+        principal?: string;
+        scope?: string;
+        status_code?: number;
+        code?: string;
+        reason?: string;
+      }>({
+        op: "authorize_request",
+        verifying_key_hex: this.config.apiVerifyingKeyHex,
+        bearer_token: frame.token,
+        method: "GET",
+        path: "/api/v1/events/ws",
+        now_ms: nowMs,
+      });
+      if (resp.decision !== "allow") {
+        const closeCode = resp.status_code === 403 ? 4003 : 4001;
+        ws.send(
+          JSON.stringify({
+            type: "auth_error",
+            code: resp.code ?? (closeCode === 4003 ? "forbidden" : "unauthorized"),
+            message: resp.reason ?? "access denied",
+          }),
+        );
+        ws.close(closeCode, resp.code ?? "unauthorized");
+        this.fallbackSockets.delete(ws);
+        return;
+      }
+
+      const executionId =
+        typeof frame.execution_id === "string" && frame.execution_id.trim().length > 0
+          ? frame.execution_id.trim()
+          : null;
+      const nextMeta: WsSessionMeta = {
+        kind: "events",
+        authenticated: true,
+        principal: resp.principal ?? "unknown",
+        scope: resp.scope ?? "viewer",
+        executionId,
+      };
+      this.setMeta(ws, nextMeta);
+      ws.send(
+        JSON.stringify({
+          type: "auth_ok",
+          principal: nextMeta.principal,
+          scope: nextMeta.scope,
+          execution_id: executionId,
+        }),
+      );
+
+      const since =
+        typeof frame.since === "number" && Number.isFinite(frame.since) && frame.since >= 0
+          ? Math.floor(frame.since)
+          : null;
+      const rows = executionId
+        ? since !== null
+          ? this.sql.exec(
+              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+               FROM execution_transitions
+               WHERE execution_id = ? AND seq > ?
+               ORDER BY seq ASC LIMIT 200`,
+              executionId,
+              since,
+            )
+          : this.sql.exec(
+              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+               FROM execution_transitions
+               WHERE execution_id = ?
+               ORDER BY seq ASC LIMIT 200`,
+              executionId,
+            )
+        : since !== null
+          ? this.sql.exec(
+              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+               FROM execution_transitions
+               WHERE seq > ?
+               ORDER BY recorded_at_ms ASC, seq ASC LIMIT 200`,
+              since,
+            )
+          : this.sql.exec(
+              `SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms
+               FROM execution_transitions
+               ORDER BY recorded_at_ms ASC, seq ASC LIMIT 200`,
+            );
+      for (const r of rows) {
+        const seqNum = Number(r.seq);
+        ws.send(
+          JSON.stringify({
+            type: "event",
+            event: "ledger",
+            id: seqNum,
+            data: {
+              execution_id: String(r.execution_id),
+              assignment_id: `${String(r.execution_id)}#${seqNum}`,
+              stage_name: "",
+              seq: seqNum,
+              from_status: String(r.from_status),
+              to_status: String(r.to_status),
+              new_status: {
+                kind: String(r.to_status),
+                reason: r.reason ? String(r.reason) : null,
+              },
+              reason: r.reason ? String(r.reason) : null,
+              actor: r.actor ? String(r.actor) : null,
+              recorded_at_ms: Number(r.recorded_at_ms),
+            },
+          }),
+        );
+      }
+      return;
+    }
+
+    if (frame.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong", ts_ms: nowMs }));
     }
   }
 
@@ -644,8 +1012,10 @@ export class ControlDOEngine {
     const nowMs = this.nowFn();
     if (meta.kind === "node") {
       await this.handleNodeMessage(ws, meta, parsed, text, nowMs);
+    } else if (meta.kind === "events") {
+      this.handleEventsWsMessage(ws, meta, parsed, nowMs);
     } else {
-      this.handleTunnelMessage(ws, meta, parsed, nowMs);
+      await this.handleTunnelMessage(ws, meta, parsed, nowMs);
     }
   }
 
@@ -1021,6 +1391,18 @@ export class ControlDOEngine {
       return;
     }
 
+    if (
+      (frameKind === "attempt_completed" ||
+        frameKind === "attempt_failed" ||
+        frameKind === "attempt_cancelled" ||
+        frameKind === "stage_progress" ||
+        frameKind === "worker_message") &&
+      meta.nodeId
+    ) {
+      await this.handleWorkerAttemptFrame(meta.nodeId, frame, nowMs);
+      return;
+    }
+
     if (frameKind === "bundle_compiled" && meta.nodeId) {
       const reqId = typeof frame.request_id === "string" ? frame.request_id : "";
       const gotDigest =
@@ -1067,12 +1449,157 @@ export class ControlDOEngine {
     }
   }
 
-  private handleTunnelMessage(
+  private async handleWorkerAttemptFrame(
+    nodeId: string,
+    frame: Record<string, unknown>,
+    nowMs: number,
+  ): Promise<void> {
+    let kind = String(frame.frame ?? "");
+    let payload: Record<string, unknown> = frame;
+
+    // Unwrap Rust `NodeToControlFrame::WorkerMessage(Box<WorkerMessage>)` shapes when present.
+    if (kind === "worker_message") {
+      if (isPlainObject(frame.CompletedCapsule)) {
+        kind = "attempt_completed";
+        payload = frame.CompletedCapsule;
+      } else if (isPlainObject(frame.Failed)) {
+        kind = "attempt_failed";
+        payload = frame.Failed;
+      } else if (isPlainObject(frame.Cancelled)) {
+        kind = "attempt_cancelled";
+        payload = frame.Cancelled;
+      } else if (isPlainObject(frame.Checkpoint)) {
+        kind = "stage_progress";
+        payload = frame.Checkpoint;
+      } else if (isPlainObject(frame.Progress)) {
+        kind = "stage_progress";
+        payload = frame.Progress;
+      }
+    }
+
+    const attemptId = typeof payload.attempt_id === "string" ? payload.attempt_id : "";
+    const openAttempts = this.loadOpenAttempts(nodeId);
+    const matched = attemptId ? openAttempts.find((a) => a.attempt_id === attemptId) : undefined;
+    const executionId =
+      (typeof payload.execution_id === "string" && payload.execution_id) ||
+      matched?.execution_id ||
+      "";
+    const runtimeStage =
+      (typeof payload.runtime_stage === "string" && payload.runtime_stage) ||
+      (typeof payload.stage_name === "string" && payload.stage_name) ||
+      matched?.runtime_stage ||
+      "";
+
+    if (kind === "stage_progress") {
+      if (!executionId) return;
+      this.broadcastCockpitEvent("progress", executionId, {
+        execution_id: executionId,
+        assignment_id: attemptId || runtimeStage,
+        stage_name: runtimeStage || matched?.base_stage || "",
+        byte_offset: Number(payload.byte_offset ?? 0),
+        preview: typeof payload.preview === "string" ? payload.preview : String(payload.message ?? ""),
+        dropped: Number(payload.dropped ?? 0),
+        at_ms: nowMs,
+      });
+      return;
+    }
+
+    if (attemptId) {
+      this.recordAttemptSettled(nodeId, attemptId);
+    }
+
+    if (matched?.slice_id && (kind === "attempt_completed" || kind === "attempt_failed")) {
+      const usage = isPlainObject(payload.usage) ? payload.usage : null;
+      const costMicros = Number(
+        payload.cost_micro_usd ?? usage?.cost_micros ?? usage?.cost_micro_usd ?? 0,
+      );
+      const inTok = Number(usage?.input_tokens ?? payload.input_tokens ?? 0);
+      const outTok = Number(usage?.output_tokens ?? payload.output_tokens ?? 0);
+      this.settleOpenSlice(matched.slice_id, executionId, inTok, outTok, costMicros, nowMs);
+    }
+
+    if (!executionId || !runtimeStage) return;
+
+    if (kind === "attempt_completed") {
+      const envelope =
+        payload.envelope !== undefined
+          ? payload.envelope
+          : {
+              ok: true,
+              output: payload.output ?? payload.result ?? null,
+              ...(payload.parsed !== undefined ? { parsed: payload.parsed } : {}),
+              ...(payload.cost_micro_usd !== undefined
+                ? { cost_micro_usd: Number(payload.cost_micro_usd) }
+                : {}),
+              ...(payload.usage !== undefined ? { usage: payload.usage } : {}),
+            };
+      const workDeltaId =
+        typeof payload.work_delta_artifact_id === "string"
+          ? payload.work_delta_artifact_id
+          : isPlainObject(payload.work_delta) && typeof payload.work_delta.artifact_id === "string"
+            ? payload.work_delta.artifact_id
+            : undefined;
+      const changedFiles = Array.isArray(payload.observed_changed_files)
+        ? payload.observed_changed_files.filter((s): s is string => typeof s === "string")
+        : [];
+      await this.stepExecution(
+        executionId,
+        {
+          event: "stage_completed",
+          runtime_stage: runtimeStage,
+          envelope,
+          ...(workDeltaId ? { work_delta_artifact_id: workDeltaId } : {}),
+          ...(changedFiles.length > 0 ? { observed_changed_files: changedFiles } : {}),
+          enforce_output_closure: Boolean(payload.enforce_output_closure),
+        },
+        nowMs,
+      );
+      return;
+    }
+
+    if (kind === "attempt_failed") {
+      const errText =
+        typeof payload.error === "string"
+          ? payload.error
+          : typeof payload.reason === "string"
+            ? payload.reason
+            : "worker attempt failed";
+      await this.stepExecution(
+        executionId,
+        {
+          event: "stage_failed",
+          runtime_stage: runtimeStage,
+          error: errText,
+          ...(payload.provider_failure ? { provider_failure: payload.provider_failure } : {}),
+          offline_node_loss: Boolean(payload.offline_node_loss),
+          ...(payload.terminal_charge !== undefined
+            ? { terminal_charge: payload.terminal_charge }
+            : {}),
+        },
+        nowMs,
+      );
+      return;
+    }
+
+    if (kind === "attempt_cancelled") {
+      await this.stepExecution(
+        executionId,
+        {
+          event: "cancel_requested",
+          actor: nodeId,
+          reason: typeof payload.reason === "string" ? payload.reason : "attempt cancelled",
+        },
+        nowMs,
+      );
+    }
+  }
+
+  private async handleTunnelMessage(
     ws: WebSocketLike,
     meta: WsSessionMeta,
     frame: Record<string, unknown>,
     nowMs: number,
-  ): void {
+  ): Promise<void> {
     if (!meta.authenticated) {
       const resp = this.wasm<Record<string, unknown>>({
         op: "verify_tunnel_hello",
@@ -1084,6 +1611,7 @@ export class ControlDOEngine {
           meta.kind === "gateway" ? (this.config.pinnedGatewayPeerPubkeysHex ?? {}) : {},
         control_signing_key_hex: this.config.controlSigningKeyHex,
         rng_hex: this.rngHexFn(),
+        ...(meta.kind === "effects" ? { member_transfer_mode: "presigned_r2" } : {}),
         now_ms: nowMs,
       });
 
@@ -1125,6 +1653,10 @@ export class ControlDOEngine {
       ws.send(JSON.stringify({ kind: "pong", ts_ms: Number(frame.ts_ms ?? nowMs) }));
       return;
     }
+    if (kind === "effects_rpc_callback" && meta.kind === "effects") {
+      await this.handleEffectsRpcCallback(ws, frame, nowMs);
+      return;
+    }
     if (kind === "effects_rpc_response" && meta.kind === "effects") {
       const streamId = String(frame.stream_id ?? "");
       const pending = this.pendingEffectsRpc.get(streamId);
@@ -1144,12 +1676,189 @@ export class ControlDOEngine {
     }
   }
 
+  private async handleEffectsRpcCallback(
+    ws: WebSocketLike,
+    frame: Record<string, unknown>,
+    nowMs: number,
+  ): Promise<void> {
+    const streamId = String(frame.stream_id ?? "");
+    const cb = isPlainObject(frame.callback) ? frame.callback : null;
+    const sendReply = (reply: Record<string, unknown>) => {
+      ws.send(
+        JSON.stringify({
+          kind: "effects_rpc_callback_reply",
+          stream_id: streamId,
+          reply,
+        }),
+      );
+    };
+    const sendErr = (kind: string, message: string) => {
+      sendReply({ cb_reply: "err", error: { kind, message } });
+    };
+    if (!cb || typeof cb.cb !== "string") {
+      sendErr("Protocol", "missing callback.cb tag");
+      return;
+    }
+
+    if (cb.cb === "request_presigned_put") {
+      const oid = normalizeSha256ObjectId(cb.object_id);
+      const sizeBytes = Number(cb.size_bytes);
+      if (!oid || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+        sendErr("InvalidRequest", "invalid object_id or size_bytes for request_presigned_put");
+        return;
+      }
+      const existing = this.sql.exec("SELECT sha256 FROM cas_objects WHERE sha256 = ?", oid);
+      if (existing.length > 0) {
+        sendReply({ cb_reply: "already_present", object_id: oid });
+        return;
+      }
+      const r2 = this.getR2Config();
+      if (!r2) {
+        sendErr("Config", "r2_not_configured");
+        return;
+      }
+      const signed = await presignR2Request({
+        endpoint: r2.endpoint,
+        bucket: r2.bucket,
+        region: r2.region,
+        accessKeyId: r2.accessKeyId,
+        secretAccessKey: r2.secretAccessKey,
+        objectKey: casObjectKey(oid),
+        method: "PUT",
+        expiresSeconds: PRESIGN_EXPIRES_SECONDS,
+        nowMs,
+        putIntegrity: { contentLength: sizeBytes, contentSha256Hex: oid },
+      });
+      sendReply({
+        cb_reply: "presigned_put",
+        transfer: {
+          protocol_version: CONTENT_PROTOCOL_VERSION,
+          method: "PUT",
+          url: signed.url,
+          required_headers: signed.requiredHeaders,
+          expected_address: `${oid}.sha256`,
+          expected_size_bytes: sizeBytes,
+          expires_at_unix: signed.expiresAtUnix,
+        },
+      });
+      return;
+    }
+
+    if (cb.cb === "commit_presigned_put") {
+      const oid = normalizeSha256ObjectId(cb.object_id);
+      const sizeBytes = Number(cb.size_bytes);
+      if (!oid || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+        sendErr("InvalidRequest", "invalid object_id or size_bytes for commit_presigned_put");
+        return;
+      }
+      const r2 = this.getR2Config();
+      if (!r2) {
+        sendErr("Config", "r2_not_configured");
+        return;
+      }
+      const r2Key = casObjectKey(oid);
+      const verdict = await verifyR2CommittedObject({
+        endpoint: r2.endpoint,
+        bucket: r2.bucket,
+        region: r2.region,
+        accessKeyId: r2.accessKeyId,
+        secretAccessKey: r2.secretAccessKey,
+        objectKey: r2Key,
+        expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+        nowMs,
+        expectedSizeBytes: sizeBytes,
+        fetchFn: this.config.r2FetchFn,
+      });
+      if (!verdict.ok) {
+        sendErr("Storage", verdict.reason);
+        return;
+      }
+      this.sql.exec(
+        `INSERT OR IGNORE INTO cas_objects (sha256, size_bytes, r2_key, created_at_ms)
+         VALUES (?, ?, ?, ?)`,
+        oid,
+        verdict.sizeBytes,
+        r2Key,
+        nowMs,
+      );
+      sendReply({ cb_reply: "presigned_put_committed", object_id: oid });
+      return;
+    }
+
+    if (cb.cb === "request_presigned_get") {
+      const oid = normalizeSha256ObjectId(cb.object_id);
+      if (!oid) {
+        sendErr("InvalidRequest", "invalid object_id for request_presigned_get");
+        return;
+      }
+      const r2 = this.getR2Config();
+      if (!r2) {
+        sendErr("Config", "r2_not_configured");
+        return;
+      }
+      const row = this.sql.exec("SELECT size_bytes FROM cas_objects WHERE sha256 = ?", oid)[0];
+      const expectedSize =
+        row !== undefined
+          ? Number(row.size_bytes)
+          : typeof cb.size_bytes === "number" && Number.isSafeInteger(cb.size_bytes)
+            ? cb.size_bytes
+            : 0;
+      const signed = await presignR2Request({
+        endpoint: r2.endpoint,
+        bucket: r2.bucket,
+        region: r2.region,
+        accessKeyId: r2.accessKeyId,
+        secretAccessKey: r2.secretAccessKey,
+        objectKey: casObjectKey(oid),
+        method: "GET",
+        expiresSeconds: PRESIGN_EXPIRES_SECONDS,
+        nowMs,
+      });
+      sendReply({
+        cb_reply: "presigned_get",
+        transfer: {
+          protocol_version: CONTENT_PROTOCOL_VERSION,
+          method: "GET",
+          url: signed.url,
+          required_headers: signed.requiredHeaders,
+          expected_address: `${oid}.sha256`,
+          expected_size_bytes: expectedSize,
+          expires_at_unix: signed.expiresAtUnix,
+        },
+      });
+      return;
+    }
+
+    if (cb.cb === "classify_liveness") {
+      const execId = typeof cb.execution_id === "string" ? cb.execution_id : "";
+      const row = execId
+        ? this.sql.exec("SELECT status FROM executions WHERE execution_id = ?", execId)[0]
+        : undefined;
+      const status = row ? String(row.status) : "unknown";
+      const liveness =
+        status === "pending" || status === "running" || status === "paused"
+          ? "live"
+          : row
+            ? "terminal"
+            : "unknown";
+      sendReply({ cb_reply: "liveness", liveness });
+      return;
+    }
+
+    sendErr("Protocol", `unsupported effects_rpc_callback '${cb.cb}' on ControlDO`);
+  }
+
   /** Offload Starlark compilation over an authenticated `node` WebSocket (hibernation-safe). */
   async offloadCompileBundle(
     nodeId: string,
     sourceFiles: Record<string, string>,
     entryFile: string,
     inputsJson: unknown = {},
+    opts: {
+      subworkflows?: Record<string, string>;
+      expectedProgramHash?: string | null;
+      deploymentFactsJson?: string | null;
+    } = {},
   ): Promise<Record<string, unknown>> {
     const found = this.findAuthenticatedSocket("node", nodeId);
     if (!found) {
@@ -1157,10 +1866,17 @@ export class ControlDOEngine {
     }
     const nowMs = this.nowFn();
     const requestId = makeId("cmp", nowMs, this.rngHexFn());
+    const subworkflows = opts.subworkflows ?? {};
+    const expectedProgramHash = opts.expectedProgramHash ?? null;
+    const deploymentFactsJson = opts.deploymentFactsJson ?? null;
+
     const digestResp = this.wasm<{ kind: string; bundle_digest_hex: string }>({
       op: "compute_bundle_digest",
       source_files: sourceFiles,
       entry_file: entryFile,
+      ...(Object.keys(subworkflows).length > 0 ? { subworkflows } : {}),
+      ...(expectedProgramHash ? { expected_program_hash: expectedProgramHash } : {}),
+      ...(deploymentFactsJson ? { deployment_facts_json: deploymentFactsJson } : {}),
     });
     const digestHex = digestResp.bundle_digest_hex;
 
@@ -1191,6 +1907,9 @@ export class ControlDOEngine {
           source_files: sourceFiles,
           entry_file: entryFile,
           inputs_json: inputsJson,
+          ...(Object.keys(subworkflows).length > 0 ? { subworkflows } : {}),
+          ...(expectedProgramHash ? { expected_program_hash: expectedProgramHash } : {}),
+          ...(deploymentFactsJson ? { deployment_facts_json: deploymentFactsJson } : {}),
         }),
       );
     } catch (err) {
@@ -1281,22 +2000,59 @@ export class ControlDOEngine {
     return promise;
   }
 
+  /** Compute the earliest pending wake time across leases, timers, input waits, and cron triggers. */
+  async scheduleNextAlarm(): Promise<number | null> {
+    const candidates: number[] = [];
+    const pushMin = (rows: SqlRow[]) => {
+      const val = rows[0]?.m;
+      if (val !== null && val !== undefined && Number.isFinite(Number(val))) {
+        candidates.push(Number(val));
+      }
+    };
+    pushMin(this.sql.exec("SELECT MIN(expires_at_ms) AS m FROM node_leases WHERE lapsed = 0"));
+    pushMin(
+      this.sql.exec("SELECT MIN(due_at_ms) AS m FROM execution_timers WHERE fired_at_ms IS NULL"),
+    );
+    pushMin(
+      this.sql.exec(
+        "SELECT MIN(deadline_ms) AS m FROM execution_input_waits WHERE status = 'pending' AND deadline_ms IS NOT NULL",
+      ),
+    );
+    pushMin(
+      this.sql.exec(
+        "SELECT MIN(next_fire_ms) AS m FROM triggers WHERE enabled = 1 AND next_fire_ms IS NOT NULL",
+      ),
+    );
+    if (candidates.length === 0) return null;
+    const nextAt = Math.min(...candidates);
+    if (this.alarmScheduler) {
+      await this.alarmScheduler.setAlarm(nextAt);
+    }
+    return nextAt;
+  }
+
   /** Run DO `alarm()` lease-expiry sweep via Rust WASM `EvaluateLeaseExpiry` (hibernation-safe). */
   async sweepExpiredLeases(nowMs = this.nowFn()): Promise<{
     expired: Array<{ node_id: string; settled_actions: unknown[] }>;
     next_alarm_at_ms: number | null;
   }> {
     const leaseRows = this.sql.exec("SELECT * FROM node_leases WHERE lapsed = 0");
-    const leases = leaseRows.map((r) => ({
-      node_id: String(r.node_id),
-      generation: String(r.generation ?? "0"),
-      incarnation: Number(r.incarnation),
-      availability: String(r.availability),
-      suspend_window_ms: Number(r.suspend_window_ms),
-      expires_at_ms: Number(r.expires_at_ms),
-      lapsed: Number(r.lapsed) !== 0,
-      open_attempts: JSON.parse(String(r.open_attempts_json || "[]")),
-    }));
+    const openByNode = new Map<string, OpenAttemptRecord[]>();
+    const leases = leaseRows.map((r) => {
+      const nodeId = String(r.node_id);
+      const openAttempts = parseJsonSafe<OpenAttemptRecord[]>(r.open_attempts_json, []);
+      openByNode.set(nodeId, openAttempts);
+      return {
+        node_id: nodeId,
+        generation: String(r.generation ?? "0"),
+        incarnation: Number(r.incarnation),
+        availability: String(r.availability),
+        suspend_window_ms: Number(r.suspend_window_ms),
+        expires_at_ms: Number(r.expires_at_ms),
+        lapsed: Number(r.lapsed) !== 0,
+        open_attempts: openAttempts,
+      };
+    });
 
     const resp = this.wasm<{
       kind: string;
@@ -1308,9 +2064,15 @@ export class ControlDOEngine {
       leases,
     });
 
+    const lostAttempts: OpenAttemptRecord[] = [];
     if (resp.expired.length > 0) {
       this.inTransaction(() => {
         for (const exp of resp.expired) {
+          for (const att of openByNode.get(exp.node_id) ?? []) {
+            if (att.execution_id && att.runtime_stage) {
+              lostAttempts.push(att);
+            }
+          }
           this.sql.exec(
             "UPDATE node_leases SET lapsed = 1, open_attempts_json = '[]' WHERE node_id = ?",
             exp.node_id,
@@ -1326,12 +2088,1964 @@ export class ControlDOEngine {
           }
         }
       }
+      for (const att of lostAttempts) {
+        if (att.execution_id && att.runtime_stage) {
+          await this.stepExecution(
+            att.execution_id,
+            {
+              event: "stage_failed",
+              runtime_stage: att.runtime_stage,
+              error: `node lease expired while running ${att.attempt_id}`,
+              offline_node_loss: true,
+            },
+            nowMs,
+          );
+        }
+      }
     }
-    const nextAlarm = resp.next_alarm_at_ms ?? null;
-    if (nextAlarm !== null && this.alarmScheduler) {
-      await this.alarmScheduler.setAlarm(nextAlarm);
+    const nextAlarm = await this.scheduleNextAlarm();
+    return {
+      expired: resp.expired,
+      next_alarm_at_ms: resp.next_alarm_at_ms ?? nextAlarm,
+    };
+  }
+
+  /**
+   * Full Durable Object `alarm()` handler: sweeps expired node leases, fires due
+   * `execution_timers` (`TimerFired`), times out expired `execution_input_waits`
+   * (`HumanInputTimedOut`), fires due cron `triggers` (deduped via `webhook_deliveries`
+   * slot key `cron:<id>:<slot>`), and reschedules the next earliest alarm.
+   */
+  async runAlarm(nowMs = this.nowFn()): Promise<{
+    expired_leases: number;
+    fired_timers: string[];
+    timed_out_inputs: string[];
+    fired_cron_triggers: Array<{ trigger_id: string; slot_key: string; execution_id: string | null }>;
+    next_alarm_at_ms: number | null;
+  }> {
+    const leaseRes = await this.sweepExpiredLeases(nowMs);
+
+    // 1. Fire due execution_timers.
+    const dueTimers = this.sql.exec(
+      `SELECT timer_id, execution_id FROM execution_timers
+       WHERE fired_at_ms IS NULL AND due_at_ms <= ?
+       ORDER BY due_at_ms ASC, timer_id ASC`,
+      nowMs,
+    );
+    const firedTimers: string[] = [];
+    for (const row of dueTimers) {
+      const timerId = String(row.timer_id);
+      const execId = String(row.execution_id);
+      let claimed = false;
+      this.inTransaction(() => {
+        this.sql.exec(
+          "UPDATE execution_timers SET fired_at_ms = ? WHERE timer_id = ? AND fired_at_ms IS NULL",
+          nowMs,
+          timerId,
+        );
+        claimed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1;
+      });
+      if (claimed) {
+        firedTimers.push(timerId);
+        await this.stepExecution(execId, { event: "timer_fired", timer_id: timerId }, nowMs);
+      }
     }
-    return { expired: resp.expired, next_alarm_at_ms: nextAlarm };
+
+    // 2. Fire timed-out execution_input_waits.
+    const dueInputs = this.sql.exec(
+      `SELECT execution_id, request_id FROM execution_input_waits
+       WHERE status = 'pending' AND deadline_ms IS NOT NULL AND deadline_ms <= ?
+       ORDER BY deadline_ms ASC, request_id ASC`,
+      nowMs,
+    );
+    const timedOutInputs: string[] = [];
+    for (const row of dueInputs) {
+      const execId = String(row.execution_id);
+      const reqId = String(row.request_id);
+      let claimed = false;
+      this.inTransaction(() => {
+        this.sql.exec(
+          `UPDATE execution_input_waits
+           SET status = 'timed_out', resolved_at_ms = ?
+           WHERE execution_id = ? AND request_id = ? AND status = 'pending'`,
+          nowMs,
+          execId,
+          reqId,
+        );
+        claimed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1;
+      });
+      if (claimed) {
+        timedOutInputs.push(reqId);
+        await this.stepExecution(
+          execId,
+          { event: "human_input_timed_out", request_id: reqId },
+          nowMs,
+        );
+      }
+    }
+
+    // 3. Fire due cron triggers (deduped via webhook_deliveries slot key `cron:<id>:<slot>`).
+    const dueCrons = this.sql.exec(
+      `SELECT trigger_id, name, spec_json, workflow_bundle_json, next_fire_ms
+       FROM triggers
+       WHERE kind = 'cron' AND enabled = 1 AND next_fire_ms IS NOT NULL AND next_fire_ms <= ?
+       ORDER BY next_fire_ms ASC, trigger_id ASC`,
+      nowMs,
+    );
+    const firedCronTriggers: Array<{
+      trigger_id: string;
+      slot_key: string;
+      execution_id: string | null;
+    }> = [];
+    for (const row of dueCrons) {
+      const triggerId = String(row.trigger_id);
+      const spec = parseJsonSafe<Record<string, unknown>>(row.spec_json, {});
+      const expression = typeof spec.cron === "string" ? spec.cron : "";
+      const dueSlotMs = Number(row.next_fire_ms);
+      const slotKey = `cron:${triggerId}:${dueSlotMs}`;
+
+      // Advance next_fire_ms via WASM next_cron_fire.
+      let nextFireMs: number | null = null;
+      if (expression) {
+        const nextResp = this.wasm<{
+          outcome: string;
+          next_fire_at_ms?: number;
+        }>({
+          op: "next_cron_fire",
+          expression,
+          now_ms: Math.max(nowMs, dueSlotMs),
+        });
+        if (nextResp.outcome === "scheduled" && typeof nextResp.next_fire_at_ms === "number") {
+          nextFireMs = nextResp.next_fire_at_ms;
+        }
+      }
+
+      let claimed = false;
+      this.inTransaction(() => {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO webhook_deliveries (delivery_id, source, trigger_id, execution_id, received_at_ms)
+           VALUES (?, 'cron', ?, NULL, ?)`,
+          slotKey,
+          triggerId,
+          nowMs,
+        );
+        claimed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1;
+        this.sql.exec(
+          "UPDATE triggers SET last_fired_ms = ?, next_fire_ms = ? WHERE trigger_id = ?",
+          nowMs,
+          nextFireMs,
+          triggerId,
+        );
+      });
+
+      if (!claimed) continue;
+
+      const bundlePayload = parseJsonSafe<Record<string, unknown>>(row.workflow_bundle_json, {});
+      const params: Record<string, unknown> = {
+        ...(isPlainObject(spec.params) ? spec.params : {}),
+      };
+      if (isPlainObject(spec.event_params)) {
+        const eventCtx: Record<string, unknown> = {
+          event: "cron",
+          trigger_id: triggerId,
+          slot: String(dueSlotMs),
+          scheduled_at_ms: dueSlotMs,
+        };
+        for (const [paramName, fieldName] of Object.entries(spec.event_params)) {
+          if (typeof fieldName === "string" && fieldName in eventCtx) {
+            params[paramName] = eventCtx[fieldName];
+          }
+        }
+      }
+
+      let executionId: string | null = null;
+      try {
+        const submitted = await this.admitProgramOrBundle({
+          body: {
+            ...bundlePayload,
+            params,
+            ...(typeof spec.target === "string" ? { target: spec.target } : {}),
+          },
+          principal: `trigger:${triggerId}`,
+          scope: "admin",
+          spendCapMicros: null,
+          nowMs,
+          auditRoute: "/internal/cron",
+        });
+        if (submitted.ok && typeof submitted.executionId === "string") {
+          executionId = submitted.executionId;
+          this.sql.exec(
+            "UPDATE webhook_deliveries SET execution_id = ? WHERE delivery_id = ?",
+            executionId,
+            slotKey,
+          );
+        }
+      } catch {
+        // Trigger delivery stays recorded with execution_id = NULL on dispatch failure.
+      }
+      firedCronTriggers.push({ trigger_id: triggerId, slot_key: slotKey, execution_id: executionId });
+    }
+
+    const nextAlarm = await this.scheduleNextAlarm();
+    return {
+      expired_leases: leaseRes.expired.length,
+      fired_timers: firedTimers,
+      timed_out_inputs: timedOutInputs,
+      fired_cron_triggers: firedCronTriggers,
+      next_alarm_at_ms: nextAlarm,
+    };
+  }
+
+  private buildPlacementNodes(): Array<Record<string, unknown>> {
+    const connectedIds = new Set(this.listAuthenticatedSessions("node").map((s) => s.id));
+    const nodeRows = this.sql.exec(
+      `SELECT n.node_id, n.node_name, n.slots, n.state, n.isolation_class,
+              n.build_cache_available, n.availability, l.lapsed, l.open_attempts_json
+       FROM nodes n LEFT JOIN node_leases l ON l.node_id = n.node_id
+       ORDER BY n.node_id ASC`,
+    );
+    return nodeRows.map((r) => {
+      const openAttempts = parseJsonSafe<unknown[]>(r.open_attempts_json, []);
+      const nodeId = String(r.node_id);
+      return {
+        node_id: nodeId,
+        node_name: String(r.node_name),
+        online: connectedIds.has(nodeId),
+        revoked: String(r.state) === "revoked",
+        lease_lapsed: r.lapsed === null ? true : Number(r.lapsed) !== 0,
+        containment_certified: true,
+        isolation_class: String(r.isolation_class || "oci"),
+        build_cache_available: Number(r.build_cache_available) !== 0,
+        availability: String(r.availability || "always_on"),
+        slots: Number(r.slots),
+        active_attempts: openAttempts.length,
+        capabilities: [],
+      };
+    });
+  }
+
+  private findOnlineCompileNode(): { nodeId: string; publicKeyHex: string } | null {
+    const connectedIds = new Set(this.listAuthenticatedSessions("node").map((s) => s.id));
+    if (connectedIds.size === 0) return null;
+    const rows = this.sql.exec(
+      `SELECT n.node_id, n.public_key_hex, n.state, l.lapsed
+       FROM nodes n LEFT JOIN node_leases l ON l.node_id = n.node_id
+       WHERE n.state != 'revoked'
+       ORDER BY n.node_id ASC`,
+    );
+    for (const r of rows) {
+      const nodeId = String(r.node_id);
+      const lapsed = r.lapsed === null ? false : Number(r.lapsed) !== 0;
+      if (connectedIds.has(nodeId) && !lapsed) {
+        return { nodeId, publicKeyHex: String(r.public_key_hex) };
+      }
+    }
+    return null;
+  }
+
+  private maybeMintEscrowSlice(
+    execId: string,
+    attemptId: string,
+    nodeId: string,
+    nodeIncarnation: number,
+    nowMs: number,
+  ): { slice_id: string; gateway_id: string } | null {
+    const gw = this.findAuthenticatedSocket("gateway");
+    const execRow = this.sql.exec(
+      "SELECT submitted_by FROM executions WHERE execution_id = ?",
+      execId,
+    )[0];
+    const submittedBy = execRow?.submitted_by ? String(execRow.submitted_by) : null;
+    const existingScopeRows = this.sql.exec(
+      `SELECT * FROM gateway_budget_scopes
+       WHERE execution_id = ? OR scope_id = ?`,
+      execId,
+      submittedBy ? `principal:${submittedBy}` : "__none__",
+    );
+    if (!gw && existingScopeRows.length === 0) {
+      return null;
+    }
+    const gatewayId = gw?.id ?? "gateway-default";
+    const sliceId = `slice-${attemptId}`;
+    const existingScopes = existingScopeRows.map((s) => ({
+      scope_id: String(s.scope_id),
+      ...(s.execution_id !== null ? { execution_id: String(s.execution_id) } : {}),
+      ...(s.token_limit !== null ? { token_limit: Number(s.token_limit) } : {}),
+      tokens_escrowed: Number(s.tokens_escrowed),
+      tokens_spent: Number(s.tokens_spent),
+      ...(s.cost_limit_micros !== null ? { cost_limit_micros: Number(s.cost_limit_micros) } : {}),
+      cost_escrowed_micros: Number(s.cost_escrowed_micros),
+      cost_spent_micros: Number(s.cost_spent_micros),
+      ...(s.frozen_reason !== null ? { frozen_reason: String(s.frozen_reason) } : {}),
+      created_at_ms: Number(s.created_at_ms),
+    }));
+    const scopes =
+      existingScopes.length > 0
+        ? existingScopes.map((s) => ({
+            scope_id: s.scope_id,
+            ...(s.token_limit !== undefined ? { token_limit: s.token_limit } : {}),
+            ...(s.cost_limit_micros !== undefined
+              ? { cost_limit_micros: s.cost_limit_micros }
+              : {}),
+          }))
+        : [{ scope_id: `exec:${execId}` }];
+
+    const resp = this.wasm<Record<string, unknown>>({
+      op: "escrow_mint_slice",
+      slice_id: sliceId,
+      gateway_id: gatewayId,
+      gateway_generation: 1,
+      execution_id: execId,
+      attempt_id: attemptId,
+      node_id: nodeId,
+      node_incarnation: nodeIncarnation,
+      scopes,
+      ...(submittedBy ? { submitted_by: submittedBy } : {}),
+      desired_chunk_tokens: 100_000,
+      desired_chunk_cost_micros: 1_000_000,
+      existing_scopes: existingScopes,
+      now_ms: nowMs,
+    });
+    if (resp.outcome !== "granted" || !isPlainObject(resp.slice)) {
+      return null;
+    }
+    const slice = resp.slice;
+    const updatedScopes = Array.isArray(resp.updated_scopes)
+      ? (resp.updated_scopes as Array<Record<string, unknown>>)
+      : [];
+    this.inTransaction(() => {
+      this.sql.exec(
+        `INSERT INTO gateway_slices (
+           slice_id, gateway_id, gateway_generation, execution_id, attempt_id, node_id,
+           node_incarnation, status, grant_tokens, grant_cost_micros, spent_tokens,
+           spent_cost_micros, has_unknown_usage, scopes_json, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        String(slice.slice_id),
+        String(slice.gateway_id),
+        Number(slice.gateway_generation ?? 1),
+        String(slice.execution_id),
+        String(slice.attempt_id),
+        String(slice.node_id),
+        Number(slice.node_incarnation ?? 0),
+        String(slice.status ?? "open"),
+        slice.grant_tokens !== undefined && slice.grant_tokens !== null
+          ? Number(slice.grant_tokens)
+          : null,
+        slice.grant_cost_micros !== undefined && slice.grant_cost_micros !== null
+          ? Number(slice.grant_cost_micros)
+          : null,
+        Number(slice.spent_tokens ?? 0),
+        Number(slice.spent_cost_micros ?? 0),
+        slice.has_unknown_usage ? 1 : 0,
+        JSON.stringify(slice.scope_ids ?? []),
+        Number(slice.created_at_ms ?? nowMs),
+      );
+      for (const sc of updatedScopes) {
+        this.sql.exec(
+          `INSERT INTO gateway_budget_scopes (
+             scope_id, execution_id, token_limit, tokens_escrowed, tokens_spent,
+             cost_limit_micros, cost_escrowed_micros, cost_spent_micros, frozen_reason, created_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_id) DO UPDATE SET
+             token_limit = excluded.token_limit,
+             tokens_escrowed = excluded.tokens_escrowed,
+             tokens_spent = excluded.tokens_spent,
+             cost_limit_micros = excluded.cost_limit_micros,
+             cost_escrowed_micros = excluded.cost_escrowed_micros,
+             cost_spent_micros = excluded.cost_spent_micros,
+             frozen_reason = excluded.frozen_reason`,
+          String(sc.scope_id),
+          sc.execution_id ? String(sc.execution_id) : execId,
+          sc.token_limit !== undefined && sc.token_limit !== null ? Number(sc.token_limit) : null,
+          Number(sc.tokens_escrowed ?? 0),
+          Number(sc.tokens_spent ?? 0),
+          sc.cost_limit_micros !== undefined && sc.cost_limit_micros !== null
+            ? Number(sc.cost_limit_micros)
+            : null,
+          Number(sc.cost_escrowed_micros ?? 0),
+          Number(sc.cost_spent_micros ?? 0),
+          sc.frozen_reason ? String(sc.frozen_reason) : null,
+          Number(sc.created_at_ms ?? nowMs),
+        );
+      }
+    });
+    const escrowSummary = this.buildExecutionEscrowSummary(execId, nowMs);
+    if (escrowSummary) {
+      this.broadcastCockpitEvent("escrow", execId, escrowSummary);
+    }
+    return { slice_id: sliceId, gateway_id: gatewayId };
+  }
+
+  private settleOpenSlice(
+    sliceId: string,
+    execId: string,
+    inputTokens: number,
+    outputTokens: number,
+    costMicros: number,
+    nowMs: number,
+  ): void {
+    const sliceRow = this.sql.exec(
+      "SELECT * FROM gateway_slices WHERE slice_id = ? AND status != 'settled'",
+      sliceId,
+    )[0];
+    if (!sliceRow) return;
+    const totalTokens = Math.max(0, inputTokens) + Math.max(0, outputTokens);
+    const safeCost = Math.max(0, costMicros);
+    this.inTransaction(() => {
+      this.sql.exec(
+        `UPDATE gateway_slices
+         SET status = 'settled', spent_tokens = ?, spent_cost_micros = ?, settled_at_ms = ?
+         WHERE slice_id = ?`,
+        totalTokens,
+        safeCost,
+        nowMs,
+        sliceId,
+      );
+      this.sql.exec(
+        `UPDATE executions
+         SET cost_micro_usd = cost_micro_usd + ?,
+             gateway_settled_micro_usd = gateway_settled_micro_usd + ?,
+             input_tokens = input_tokens + ?,
+             output_tokens = output_tokens + ?
+         WHERE execution_id = ?`,
+        safeCost,
+        safeCost,
+        Math.max(0, inputTokens),
+        Math.max(0, outputTokens),
+        execId,
+      );
+      const scopeIds = parseJsonSafe<string[]>(sliceRow.scopes_json, []);
+      const grantTok = Number(sliceRow.grant_tokens ?? 0);
+      const grantCost = Number(sliceRow.grant_cost_micros ?? 0);
+      for (const scopeId of scopeIds) {
+        this.sql.exec(
+          `UPDATE gateway_budget_scopes
+           SET tokens_escrowed = MAX(0, tokens_escrowed - ?),
+               tokens_spent = tokens_spent + ?,
+               cost_escrowed_micros = MAX(0, cost_escrowed_micros - ?),
+               cost_spent_micros = cost_spent_micros + ?
+           WHERE scope_id = ?`,
+          grantTok,
+          totalTokens,
+          grantCost,
+          safeCost,
+          scopeId,
+        );
+      }
+    });
+    const escrowSummary = this.buildExecutionEscrowSummary(execId, nowMs);
+    if (escrowSummary) {
+      this.broadcastCockpitEvent("escrow", execId, escrowSummary);
+    }
+  }
+
+  private persistStepperSnapshot(
+    execId: string,
+    snapshot: Record<string, unknown>,
+    eventRecord: Record<string, unknown> | null,
+    nowMs: number,
+  ): void {
+    const stagesMap = isPlainObject(snapshot.stages) ? snapshot.stages : {};
+    const stageList = Object.values(stagesMap).map((st) => {
+      const s = st as Record<string, unknown>;
+      return {
+        stage_id: String(s.stage_id ?? ""),
+        status: String(s.status ?? "pending"),
+        ...(s.error ? { error: String(s.error) } : {}),
+        ...(s.output !== undefined ? { output: s.output } : {}),
+      };
+    });
+    const budget = isPlainObject(snapshot.budget) ? snapshot.budget : {};
+    const budgetMicro = Number(budget.workflow_micro_usd ?? 0);
+    const transitions = Array.isArray(snapshot.transitions)
+      ? (snapshot.transitions as Array<Record<string, unknown>>)
+      : [];
+
+    const newlyInserted: Array<Record<string, unknown>> = [];
+    this.inTransaction(() => {
+      this.sql.exec(
+        `UPDATE executions
+         SET status = ?,
+             stepper_snapshot_json = ?,
+             outputs_json = ?,
+             error = ?,
+             cancel_requested = ?,
+             pause_requested = ?,
+             started_at_ms = ?,
+             finished_at_ms = ?,
+             cost_micro_usd = MAX(cost_micro_usd, ?),
+             stages_json = ?,
+             next_transition_seq = ?
+         WHERE execution_id = ?`,
+        String(snapshot.status ?? "pending"),
+        JSON.stringify(snapshot),
+        isPlainObject(snapshot.outputs) && Object.keys(snapshot.outputs).length > 0
+          ? JSON.stringify(snapshot.outputs)
+          : null,
+        snapshot.error ? String(snapshot.error) : null,
+        snapshot.cancel_requested ? 1 : 0,
+        snapshot.pause_requested ? 1 : 0,
+        snapshot.started_at_ms !== undefined && snapshot.started_at_ms !== null
+          ? Number(snapshot.started_at_ms)
+          : null,
+        snapshot.finished_at_ms !== undefined && snapshot.finished_at_ms !== null
+          ? Number(snapshot.finished_at_ms)
+          : null,
+        budgetMicro,
+        JSON.stringify(stageList),
+        Number(snapshot.next_transition_seq ?? 2),
+        execId,
+      );
+
+      if (eventRecord) {
+        const maxSeqRow = this.sql.exec(
+          "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_stepper_events WHERE execution_id = ?",
+          execId,
+        )[0];
+        const nextSeq = Number(maxSeqRow?.m ?? 0) + 1;
+        this.sql.exec(
+          `INSERT INTO execution_stepper_events (execution_id, seq, event_json, recorded_at_ms)
+           VALUES (?, ?, ?, ?)`,
+          execId,
+          nextSeq,
+          JSON.stringify(eventRecord),
+          nowMs,
+        );
+      }
+
+      for (const tr of transitions) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO execution_transitions
+             (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          String(tr.execution_id ?? execId),
+          Number(tr.seq),
+          String(tr.from_status ?? "pending"),
+          String(tr.to_status ?? "pending"),
+          tr.reason ? String(tr.reason) : null,
+          tr.actor ? String(tr.actor) : null,
+          Number(tr.recorded_at_ms ?? nowMs),
+        );
+        if (Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1) {
+          newlyInserted.push(tr);
+        }
+      }
+    });
+
+    for (const tr of newlyInserted) {
+      const seqNum = Number(tr.seq);
+      this.broadcastCockpitEvent(
+        "ledger",
+        execId,
+        {
+          execution_id: execId,
+          assignment_id: `${execId}#${seqNum}`,
+          stage_name: "",
+          seq: seqNum,
+          from_status: String(tr.from_status ?? "pending"),
+          to_status: String(tr.to_status ?? "pending"),
+          new_status: {
+            kind: String(tr.to_status ?? "pending"),
+            reason: tr.reason ? String(tr.reason) : null,
+          },
+          reason: tr.reason ? String(tr.reason) : null,
+          actor: tr.actor ? String(tr.actor) : null,
+          recorded_at_ms: Number(tr.recorded_at_ms ?? nowMs),
+        },
+        seqNum,
+      );
+    }
+  }
+
+  /** Advance one stepper-backed execution by a single `StepEvent` and execute all returned `StepEffect`s. */
+  async stepExecution(
+    execId: string,
+    event: Record<string, unknown>,
+    nowMs = this.nowFn(),
+  ): Promise<{ snapshot: Record<string, unknown>; effects: Array<Record<string, unknown>> } | null> {
+    const rows = this.sql.exec(
+      "SELECT program_json, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+      execId,
+    );
+    if (rows.length === 0 || !rows[0].program_json || !rows[0].stepper_snapshot_json) {
+      return null;
+    }
+    const program = JSON.parse(String(rows[0].program_json)) as Record<string, unknown>;
+    const snapshot = JSON.parse(String(rows[0].stepper_snapshot_json)) as Record<string, unknown>;
+
+    const resp = this.wasm<Record<string, unknown>>({
+      op: "step_dag",
+      program,
+      snapshot,
+      event,
+      now_ms: nowMs,
+    });
+    if (resp.kind === "error") {
+      throw new Error(`step_dag(${execId}) failed: ${String(resp.message ?? resp.code)}`);
+    }
+    const nextSnapshot = resp.snapshot as Record<string, unknown>;
+    const effects = Array.isArray(resp.effects)
+      ? (resp.effects as Array<Record<string, unknown>>)
+      : [];
+
+    this.persistStepperSnapshot(execId, nextSnapshot, event, nowMs);
+    await this.runStepperEffects(execId, program, effects, nowMs);
+    return { snapshot: nextSnapshot, effects };
+  }
+
+  /** Execute every `StepEffect` emitted by WASM `init_dag` / `step_dag`. */
+  async runStepperEffects(
+    execId: string,
+    program: Record<string, unknown>,
+    effects: Array<Record<string, unknown>>,
+    nowMs = this.nowFn(),
+  ): Promise<void> {
+    const programStages = isPlainObject(program.stages) ? program.stages : {};
+    let needsAlarmReschedule = false;
+
+    for (const eff of effects) {
+      const effKind = String(eff.effect ?? "");
+
+      if (effKind === "dispatch_command" || effKind === "dispatch_agent") {
+        const runtimeStage = String(eff.runtime_stage ?? "");
+        const baseStage = String(eff.base_stage ?? runtimeStage);
+        const stageDef = isPlainObject(programStages[baseStage])
+          ? (programStages[baseStage] as Record<string, unknown>)
+          : undefined;
+        const execClass = isPlainObject(stageDef?.execution_class)
+          ? (stageDef!.execution_class as Record<string, unknown>)
+          : null;
+        const containment = String(execClass?.containment ?? "").toLowerCase();
+        const network = String(execClass?.network ?? "").toLowerCase();
+        const requiredIsolation = containment.includes("micro") ? "micro_vm" : "oci";
+        const workKind =
+          effKind === "dispatch_agent"
+            ? "agent"
+            : network.includes("egress")
+              ? "egress_shell"
+              : "offline_shell";
+        const requiresBuildCache = Boolean(stageDef?.build_cache);
+
+        const placementResp = this.wasm<Record<string, unknown>>({
+          op: "place_stage",
+          request: {
+            stage_id: runtimeStage,
+            work_kind: workKind,
+            required_isolation: requiredIsolation,
+            requires_build_cache: requiresBuildCache,
+            required_capabilities: [],
+          },
+          nodes: this.buildPlacementNodes(),
+        });
+
+        if (placementResp.decision === "placed") {
+          const nodeId = String(placementResp.node_id);
+          const nodeSess = this.findAuthenticatedSocket("node", nodeId);
+          const attemptId = makeId("att", nowMs, this.rngHexFn());
+          let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
+          if (effKind === "dispatch_agent") {
+            sliceGrant = this.maybeMintEscrowSlice(
+              execId,
+              attemptId,
+              nodeId,
+              nodeSess?.meta.incarnation ?? 0,
+              nowMs,
+            );
+          }
+
+          this.recordAttemptDispatched(nodeId, {
+            attempt_id: attemptId,
+            uses_gateway_marks: effKind === "dispatch_agent",
+            has_external_effects: workKind !== "offline_shell",
+            frame_written: true,
+            execution_id: execId,
+            runtime_stage: runtimeStage,
+            base_stage: baseStage,
+            ...(sliceGrant ? { slice_id: sliceGrant.slice_id } : {}),
+          });
+
+          if (nodeSess) {
+            if (sliceGrant) {
+              nodeSess.ws.send(
+                JSON.stringify({
+                  frame: "gateway_slice",
+                  attempt_id: attemptId,
+                  gateway_url: `gateway://${sliceGrant.gateway_id}`,
+                  slice_id: sliceGrant.slice_id,
+                  login_mode: "api_key",
+                }),
+              );
+            }
+            nodeSess.ws.send(
+              JSON.stringify({
+                frame: "assign_attempt",
+                attempt_id: attemptId,
+                execution_id: execId,
+                runtime_stage: runtimeStage,
+                base_stage: baseStage,
+                kind: effKind === "dispatch_agent" ? "agent" : "command",
+                ...(effKind === "dispatch_command"
+                  ? { command: eff.command }
+                  : {
+                      agent_label: eff.agent_label,
+                      prompt: eff.prompt,
+                      output_schema: eff.output_schema ?? null,
+                      panel_member_index: eff.panel_member_index ?? 0,
+                    }),
+                work_coordinate: eff.work_coordinate,
+                cacheable: Boolean(eff.cacheable),
+                produces_files: eff.produces_files ?? [],
+                timeout_ms: Number(eff.timeout_ms ?? 3_600_000),
+                attempt_ordinal: Number(eff.attempt_ordinal ?? 1),
+                iteration: Number(eff.iteration ?? 0),
+                ...(sliceGrant ? { gateway_slice: sliceGrant } : {}),
+              }),
+            );
+          }
+
+          this.broadcastCockpitEvent("ledger", execId, {
+            execution_id: execId,
+            assignment_id: attemptId,
+            stage_name: runtimeStage,
+            new_status: { kind: "running", worker_id: nodeId },
+            recorded_at_ms: nowMs,
+          });
+        }
+        continue;
+      }
+
+      if (effKind === "park_approval_gate") {
+        const gateId = String(eff.gate_id ?? makeId("gate", nowMs, this.rngHexFn()));
+        const stageName = String(eff.stage_name ?? eff.runtime_stage ?? "");
+        const assignmentId = String(eff.runtime_stage ?? gateId);
+        const reason = String(eff.reason ?? "approval required");
+        const awaitingSince = Number(eff.awaiting_since_ms ?? nowMs);
+        this.sql.exec(
+          `INSERT INTO execution_approvals (
+             gate_id, execution_id, assignment_id, stage_name, reason, status, awaiting_since_ms
+           ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+           ON CONFLICT(gate_id) DO UPDATE SET
+             status = 'pending',
+             reason = excluded.reason,
+             awaiting_since_ms = COALESCE(execution_approvals.awaiting_since_ms, excluded.awaiting_since_ms)`,
+          gateId,
+          execId,
+          assignmentId,
+          stageName,
+          reason,
+          awaitingSince,
+        );
+        this.broadcastCockpitEvent("ledger", execId, {
+          execution_id: execId,
+          assignment_id: assignmentId,
+          stage_name: stageName,
+          new_status: { kind: "awaiting_approval", reason },
+          recorded_at_ms: nowMs,
+        });
+        continue;
+      }
+
+      if (effKind === "park_timer") {
+        const timerId = String(eff.timer_id ?? makeId("tmr", nowMs, this.rngHexFn()));
+        const stageName = String(eff.stage_name ?? "");
+        const timerKind = String(eff.kind ?? "durable_sleep");
+        const wakeAt = Number(eff.wake_at_ms ?? nowMs);
+        this.sql.exec(
+          `INSERT OR REPLACE INTO execution_timers (
+             timer_id, execution_id, stage_id, kind, payload_json, due_at_ms, fired_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+          timerId,
+          execId,
+          stageName,
+          timerKind,
+          JSON.stringify(eff),
+          wakeAt,
+        );
+        needsAlarmReschedule = true;
+        continue;
+      }
+
+      if (effKind === "park_input_wait") {
+        const requestId = String(eff.request_id ?? makeId("inp", nowMs, this.rngHexFn()));
+        const targetStage = String(eff.target_stage ?? "");
+        const deadlineMs =
+          eff.timeout_at_ms !== undefined && eff.timeout_at_ms !== null
+            ? Number(eff.timeout_at_ms)
+            : null;
+        this.sql.exec(
+          `INSERT OR REPLACE INTO execution_input_waits (
+             execution_id, request_id, stage_id, status, record_json, deadline_ms, created_at_ms, resolved_at_ms
+           ) VALUES (?, ?, ?, 'pending', ?, ?, ?, NULL)`,
+          execId,
+          requestId,
+          targetStage,
+          JSON.stringify(eff),
+          deadlineMs,
+          nowMs,
+        );
+        if (deadlineMs !== null) needsAlarmReschedule = true;
+        continue;
+      }
+
+      if (
+        effKind === "execute_workspace_effect" ||
+        effKind === "apply_work_delta" ||
+        effKind === "merge_work_fan_in"
+      ) {
+        const effectsSess = this.findAuthenticatedSocket("effects");
+        if (!effectsSess) continue;
+        try {
+          const reply = (await this.invokeEffectsRpc(
+            {
+              op: effKind,
+              execution_id: execId,
+              effect: eff,
+            },
+            effectsSess.id,
+          )) as Record<string, unknown> | undefined;
+          if (effKind === "execute_workspace_effect") {
+            if (reply && reply.error) {
+              await this.stepExecution(
+                execId,
+                {
+                  event: "workspace_effect_failed",
+                  runtime_stage: String(eff.runtime_stage),
+                  op: eff.op,
+                  error: String(reply.error),
+                },
+                this.nowFn(),
+              );
+            } else {
+              await this.stepExecution(
+                execId,
+                {
+                  event: "workspace_effect_completed",
+                  runtime_stage: String(eff.runtime_stage),
+                  op: eff.op,
+                  output: reply?.output ?? reply ?? {},
+                  ...(reply?.new_candidate_commit_id
+                    ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                    : {}),
+                  ...(reply?.new_committed_commit_id
+                    ? { new_committed_commit_id: String(reply.new_committed_commit_id) }
+                    : {}),
+                  ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
+                },
+                this.nowFn(),
+              );
+            }
+          } else if (effKind === "apply_work_delta") {
+            await this.stepExecution(
+              execId,
+              {
+                event: "work_delta_applied",
+                runtime_stage: String(eff.runtime_stage),
+                work_coordinate: String(eff.work_coordinate),
+                ...(reply?.new_candidate_commit_id
+                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                  : {}),
+                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
+              },
+              this.nowFn(),
+            );
+          } else if (effKind === "merge_work_fan_in") {
+            await this.stepExecution(
+              execId,
+              {
+                event: "work_fan_in_merged",
+                join_stage: String(eff.join_stage),
+                target_coordinate: String(eff.target_coordinate),
+                ...(reply?.new_candidate_commit_id
+                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                  : {}),
+                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
+                ...(Array.isArray(reply?.contested_paths)
+                  ? { contested_paths: reply.contested_paths }
+                  : {}),
+              },
+              this.nowFn(),
+            );
+          }
+        } catch (err) {
+          if (effKind === "execute_workspace_effect") {
+            await this.stepExecution(
+              execId,
+              {
+                event: "workspace_effect_failed",
+                runtime_stage: String(eff.runtime_stage),
+                op: eff.op,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              this.nowFn(),
+            );
+          }
+        }
+        continue;
+      }
+
+      if (effKind === "spawn_child_execution") {
+        const parentStage = String(eff.parent_stage ?? "");
+        const childExecId = makeId("child", nowMs, this.rngHexFn());
+        const boundProgram = eff.bound_child_program as Record<string, unknown>;
+        const childParams = isPlainObject(eff.params)
+          ? Object.entries(eff.params).map(([name, value]) => ({ name, value }))
+          : [];
+        this.sql.exec(
+          `INSERT INTO execution_children (
+             child_execution_id, parent_execution_id, parent_stage_id, occurrence_path, status, created_at_ms
+           ) VALUES (?, ?, ?, ?, 'pending', ?)`,
+          childExecId,
+          execId,
+          parentStage,
+          `${execId}/${parentStage}`,
+          nowMs,
+        );
+        await this.stepExecution(
+          execId,
+          {
+            event: "child_execution_spawned",
+            parent_stage: parentStage,
+            child_execution_id: childExecId,
+          },
+          nowMs,
+        );
+        await this.initCompiledExecution({
+          execId: childExecId,
+          programObj: boundProgram,
+          programJson: JSON.stringify(boundProgram),
+          programHash: String(boundProgram.program_hash ?? eff.child_program_hash ?? ""),
+          invocationParams: childParams,
+          principal: `parent:${execId}`,
+          scope: "admin",
+          repo: null,
+          spendCapMicros: null,
+          nowMs,
+          auditRoute: "/internal/subworkflow",
+        });
+        continue;
+      }
+
+      if (effKind === "cancel_child_executions") {
+        const childIds = Array.isArray(eff.child_execution_ids)
+          ? eff.child_execution_ids.filter((s): s is string => typeof s === "string")
+          : [];
+        const reason = typeof eff.reason === "string" ? eff.reason : "parent cancelled";
+        for (const cid of childIds) {
+          await this.stepExecution(
+            cid,
+            { event: "cancel_requested", actor: `parent:${execId}`, reason },
+            nowMs,
+          );
+        }
+        continue;
+      }
+
+      if (effKind === "record_execution_terminal") {
+        const terminalStatus = String(eff.status ?? "completed");
+        const childRows = this.sql.exec(
+          "SELECT parent_execution_id, parent_stage_id FROM execution_children WHERE child_execution_id = ? AND settled_at_ms IS NULL",
+          execId,
+        );
+        if (childRows.length > 0) {
+          const parentExecId = String(childRows[0].parent_execution_id);
+          const parentStageId = String(childRows[0].parent_stage_id);
+          const execRow = this.sql.exec(
+            "SELECT outputs_json, error FROM executions WHERE execution_id = ?",
+            execId,
+          )[0];
+          const childOutput = execRow?.outputs_json
+            ? parseJsonSafe(execRow.outputs_json, null)
+            : null;
+          const childError = execRow?.error
+            ? String(execRow.error)
+            : eff.reason
+              ? String(eff.reason)
+              : null;
+          this.sql.exec(
+            "UPDATE execution_children SET status = ?, settled_at_ms = ? WHERE child_execution_id = ?",
+            terminalStatus,
+            nowMs,
+            execId,
+          );
+          await this.stepExecution(
+            parentExecId,
+            {
+              event: "child_execution_terminal",
+              parent_stage: parentStageId,
+              child_execution_id: execId,
+              status: terminalStatus,
+              ...(childOutput !== null ? { output: childOutput } : {}),
+              ...(childError !== null ? { error: childError } : {}),
+            },
+            nowMs,
+          );
+        }
+      }
+    }
+
+    if (needsAlarmReschedule) {
+      await this.scheduleNextAlarm();
+    }
+  }
+
+  private async initCompiledExecution(opts: {
+    execId: string;
+    programObj: Record<string, unknown>;
+    programJson: string;
+    programHash: string;
+    invocationParams: Array<{ name: string; value: unknown }>;
+    principal: string;
+    scope: string;
+    repo: string | null;
+    spendCapMicros: number | null;
+    nowMs: number;
+    auditRoute: string;
+  }): Promise<{ snapshot: Record<string, unknown>; effects: Array<Record<string, unknown>> }> {
+    const initResp = this.wasm<Record<string, unknown>>({
+      op: "init_dag",
+      execution_id: opts.execId,
+      program: opts.programObj,
+      invocation_params: opts.invocationParams,
+      submitted_by: opts.principal,
+      now_ms: opts.nowMs,
+    });
+    if (initResp.kind === "error") {
+      throw new Error(`init_dag failed: ${String(initResp.message ?? initResp.code)}`);
+    }
+    const snapshot = initResp.snapshot as Record<string, unknown>;
+    const effects = Array.isArray(initResp.effects)
+      ? (initResp.effects as Array<Record<string, unknown>>)
+      : [];
+    const wfName = String(snapshot.workflow_name ?? opts.programObj.workflow_name ?? "");
+    const stagesMap = isPlainObject(snapshot.stages) ? snapshot.stages : {};
+    const stageList = Object.values(stagesMap).map((st) => {
+      const s = st as Record<string, unknown>;
+      return {
+        stage_id: String(s.stage_id ?? ""),
+        status: String(s.status ?? "pending"),
+      };
+    });
+
+    this.inTransaction(() => {
+      this.sql.exec(
+        `INSERT INTO executions (
+           execution_id, workflow_name, status, submitted_by, repo, program_digest_hex,
+           program_json, stepper_snapshot_json, inputs_json, submitted_at_ms, started_at_ms,
+           finished_at_ms, stages_json, next_transition_seq
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        opts.execId,
+        wfName,
+        String(snapshot.status ?? "pending"),
+        opts.principal,
+        opts.repo,
+        opts.programHash,
+        opts.programJson,
+        JSON.stringify(snapshot),
+        JSON.stringify(opts.invocationParams),
+        opts.nowMs,
+        snapshot.started_at_ms !== undefined && snapshot.started_at_ms !== null
+          ? Number(snapshot.started_at_ms)
+          : null,
+        snapshot.finished_at_ms !== undefined && snapshot.finished_at_ms !== null
+          ? Number(snapshot.finished_at_ms)
+          : null,
+        JSON.stringify(stageList),
+        Number(snapshot.next_transition_seq ?? 2),
+      );
+      this.sql.exec(
+        `INSERT INTO execution_stepper_events (execution_id, seq, event_json, recorded_at_ms)
+         VALUES (?, 0, ?, ?)`,
+        opts.execId,
+        JSON.stringify({ event: "init_dag", program_hash: opts.programHash }),
+        opts.nowMs,
+      );
+      const transitions = Array.isArray(snapshot.transitions)
+        ? (snapshot.transitions as Array<Record<string, unknown>>)
+        : [];
+      for (const tr of transitions) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO execution_transitions
+             (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          String(tr.execution_id ?? opts.execId),
+          Number(tr.seq),
+          String(tr.from_status ?? "pending"),
+          String(tr.to_status ?? "pending"),
+          tr.reason ? String(tr.reason) : null,
+          tr.actor ? String(tr.actor) : null,
+          Number(tr.recorded_at_ms ?? opts.nowMs),
+        );
+      }
+      if (opts.spendCapMicros !== null) {
+        this.sql.exec(
+          `INSERT INTO gateway_budget_scopes (scope_id, execution_id, cost_limit_micros, created_at_ms)
+           VALUES (?, NULL, ?, ?)
+           ON CONFLICT(scope_id) DO UPDATE SET
+             cost_limit_micros = CASE
+               WHEN gateway_budget_scopes.cost_limit_micros IS NULL THEN excluded.cost_limit_micros
+               ELSE MIN(gateway_budget_scopes.cost_limit_micros, excluded.cost_limit_micros)
+             END`,
+          `principal:${opts.principal}`,
+          opts.spendCapMicros,
+          opts.nowMs,
+        );
+      }
+      this.recordAudit(
+        opts.nowMs,
+        opts.principal,
+        opts.scope,
+        "POST",
+        opts.auditRoute,
+        "allow",
+        opts.execId,
+        `admitted workflow=${wfName} hash=${opts.programHash.slice(0, 12)}`,
+      );
+    });
+
+    await this.runStepperEffects(opts.execId, opts.programObj, effects, opts.nowMs);
+    return { snapshot, effects };
+  }
+
+  private async admitProgramOrBundle(opts: {
+    body: Record<string, unknown>;
+    principal: string;
+    scope: string;
+    spendCapMicros: number | null;
+    nowMs: number;
+    auditRoute: string;
+    bearerHeader?: string | null;
+  }): Promise<
+    | { ok: true; executionId: string; status: number; payload: Record<string, unknown> }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    const body = opts.body;
+    const execId =
+      typeof body.execution_id === "string" && body.execution_id.trim().length > 0
+        ? body.execution_id.trim()
+        : makeId("exec", opts.nowMs, this.rngHexFn());
+    const repo = typeof body.repo === "string" ? body.repo : null;
+
+    let programJson: string | null = null;
+    let programDigestHex: string | null = null;
+    let expectedProgramHash: string | null = null;
+
+    if (isPlainObject(body.source_bundle)) {
+      const sb = body.source_bundle;
+      const entry = typeof sb.entry === "string" ? sb.entry.trim() : "";
+      const filesRaw = isPlainObject(sb.files) ? sb.files : null;
+      if (!entry || !filesRaw || Object.keys(filesRaw).length === 0) {
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_source_bundle",
+          message: "source_bundle must carry non-empty entry and files map",
+        };
+      }
+      const sourceFiles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(filesRaw)) {
+        if (typeof v !== "string") {
+          return {
+            ok: false,
+            status: 400,
+            code: "invalid_source_bundle",
+            message: `source_bundle.files[${JSON.stringify(k)}] must be a string`,
+          };
+        }
+        sourceFiles[k] = v;
+      }
+      const subworkflows: Record<string, string> = {};
+      if (isPlainObject(sb.subworkflows)) {
+        for (const [k, v] of Object.entries(sb.subworkflows)) {
+          if (typeof v === "string") subworkflows[k] = v;
+        }
+      }
+      expectedProgramHash =
+        typeof sb.expected_program_hash === "string" && sb.expected_program_hash.trim()
+          ? sb.expected_program_hash.trim()
+          : null;
+      const deploymentFactsJson =
+        typeof sb.deployment_facts_json === "string"
+          ? sb.deployment_facts_json
+          : isPlainObject(sb.deployment_facts)
+            ? JSON.stringify(sb.deployment_facts)
+            : null;
+
+      const digestResp = this.wasm<{ kind: string; bundle_digest_hex: string }>({
+        op: "compute_bundle_digest",
+        source_files: sourceFiles,
+        entry_file: entry,
+        ...(Object.keys(subworkflows).length > 0 ? { subworkflows } : {}),
+        ...(expectedProgramHash ? { expected_program_hash: expectedProgramHash } : {}),
+        ...(deploymentFactsJson ? { deployment_facts_json: deploymentFactsJson } : {}),
+      });
+      const bundleDigestHex = digestResp.bundle_digest_hex;
+
+      // 1. Check compile_requests cache for an already-verified compiled program.
+      const cachedRows = this.sql.exec(
+        `SELECT program_digest_hex, program_json FROM compile_requests
+         WHERE bundle_digest_hex = ? AND status = 'compiled'
+           AND program_json IS NOT NULL AND program_digest_hex IS NOT NULL
+         ORDER BY completed_at_ms DESC LIMIT 1`,
+        bundleDigestHex,
+      );
+      if (cachedRows.length > 0) {
+        const candJson = String(cachedRows[0].program_json);
+        const candDigest = String(cachedRows[0].program_digest_hex);
+        const ver = this.wasm<Record<string, unknown>>({
+          op: "verify_compiled_program",
+          program_json: candJson,
+          program_digest_hex: candDigest,
+          ...(expectedProgramHash ? { expected_program_hash: expectedProgramHash } : {}),
+        });
+        if (ver.outcome === "valid") {
+          programJson = candJson;
+          programDigestHex = String(ver.program_hash);
+        }
+      }
+
+      // 2. Cache miss: offload CompileBundle over `/internal/node-ws` and verify Ed25519 signature + hash.
+      if (!programJson) {
+        const compiler = this.findOnlineCompileNode();
+        if (!compiler) {
+          return {
+            ok: false,
+            status: 503,
+            code: "no_compile_worker_available",
+            message: "no online non-revoked worker node available to compile source_bundle",
+          };
+        }
+        let compiledFrame: Record<string, unknown>;
+        try {
+          compiledFrame = await this.offloadCompileBundle(
+            compiler.nodeId,
+            sourceFiles,
+            entry,
+            body.params ?? body.inputs ?? {},
+            { subworkflows, expectedProgramHash, deploymentFactsJson },
+          );
+        } catch (err) {
+          return {
+            ok: false,
+            status: 503,
+            code: "compile_offload_failed",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+        if (compiledFrame.error) {
+          return {
+            ok: false,
+            status: 400,
+            code: "compile_failed",
+            message: String(compiledFrame.error),
+          };
+        }
+        const rawProgJson =
+          typeof compiledFrame.program_json === "string" ? compiledFrame.program_json : "";
+        const rawProgDigest =
+          typeof compiledFrame.program_digest_hex === "string"
+            ? compiledFrame.program_digest_hex
+            : "";
+        const rawSig =
+          typeof compiledFrame.signature_hex === "string" ? compiledFrame.signature_hex : "";
+        const reqId = typeof compiledFrame.request_id === "string" ? compiledFrame.request_id : "";
+        if (!rawProgJson || !rawProgDigest || !rawSig) {
+          this.sql.exec(
+            "UPDATE compile_requests SET status = 'failed', error = ? WHERE request_id = ?",
+            "missing program_json, program_digest_hex, or Ed25519 signature_hex",
+            reqId,
+          );
+          return {
+            ok: false,
+            status: 400,
+            code: "invalid_compiled_program",
+            message: "worker BundleCompiled missing program_json, program_digest_hex, or signature_hex",
+          };
+        }
+
+        const verifyResp = this.wasm<Record<string, unknown>>({
+          op: "verify_compiled_program",
+          program_json: rawProgJson,
+          program_digest_hex: rawProgDigest,
+          ...(expectedProgramHash ? { expected_program_hash: expectedProgramHash } : {}),
+          node_signature: {
+            node_public_key_hex: compiler.publicKeyHex,
+            request_id: reqId,
+            bundle_digest_hex: bundleDigestHex,
+            signature_hex: rawSig,
+          },
+        });
+        if (verifyResp.outcome !== "valid") {
+          this.sql.exec(
+            "UPDATE compile_requests SET status = 'failed', error = ? WHERE request_id = ?",
+            String(verifyResp.reason ?? verifyResp.code ?? "verification_failed"),
+            reqId,
+          );
+          return {
+            ok: false,
+            status: 400,
+            code: String(verifyResp.code ?? "invalid_compiled_program"),
+            message: String(verifyResp.reason ?? "compiled program verification failed"),
+          };
+        }
+        programJson = rawProgJson;
+        programDigestHex = String(verifyResp.program_hash);
+      }
+    } else if (typeof body.program_json === "string" || isPlainObject(body.program)) {
+      const rawJson =
+        typeof body.program_json === "string" ? body.program_json : JSON.stringify(body.program);
+      let parsedProg: Record<string, unknown>;
+      try {
+        parsedProg = JSON.parse(rawJson) as Record<string, unknown>;
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_program_json",
+          message: "program_json is not valid JSON",
+        };
+      }
+      const claimedDigest =
+        typeof body.program_digest_hex === "string"
+          ? body.program_digest_hex
+          : typeof parsedProg.program_hash === "string"
+            ? parsedProg.program_hash
+            : "";
+      const ver = this.wasm<Record<string, unknown>>({
+        op: "verify_compiled_program",
+        program_json: rawJson,
+        program_digest_hex: claimedDigest,
+      });
+      if (ver.outcome !== "valid") {
+        return {
+          ok: false,
+          status: 400,
+          code: String(ver.code ?? "invalid_compiled_program"),
+          message: String(ver.reason ?? "program verification failed"),
+        };
+      }
+      programJson = rawJson;
+      programDigestHex = String(ver.program_hash);
+    }
+
+    if (programJson && programDigestHex) {
+      const programObj = JSON.parse(programJson) as Record<string, unknown>;
+      const compiledWfName = String(programObj.workflow_name ?? "");
+      if (opts.bearerHeader && compiledWfName) {
+        const recheck = this.wasm<{ decision: string; status_code?: number; code?: string; reason?: string }>({
+          op: "authorize_request",
+          verifying_key_hex: this.config.apiVerifyingKeyHex,
+          bearer_token: opts.bearerHeader,
+          method: "POST",
+          path: "/api/v1/executions",
+          now_ms: opts.nowMs,
+          ...(repo ? { target_repo: repo } : {}),
+          target_workflow: compiledWfName,
+        });
+        if (recheck.decision !== "allow") {
+          return {
+            ok: false,
+            status: recheck.status_code ?? 403,
+            code: recheck.code ?? "workflow_not_allowed",
+            message: recheck.reason ?? "workflow not allowed by token policy",
+          };
+        }
+      }
+      const invocationParams: Array<{ name: string; value: unknown }> = [];
+      if (isPlainObject(body.params)) {
+        for (const [name, value] of Object.entries(body.params)) {
+          invocationParams.push({ name, value });
+        }
+      } else if (Array.isArray(body.invocation_params)) {
+        for (const item of body.invocation_params) {
+          if (isPlainObject(item) && typeof item.name === "string") {
+            invocationParams.push({ name: item.name, value: item.value ?? null });
+          }
+        }
+      }
+      await this.initCompiledExecution({
+        execId,
+        programObj,
+        programJson,
+        programHash: programDigestHex,
+        invocationParams,
+        principal: opts.principal,
+        scope: opts.scope,
+        repo,
+        spendCapMicros: opts.spendCapMicros,
+        nowMs: opts.nowMs,
+        auditRoute: opts.auditRoute,
+      });
+
+      if (Array.isArray(body.external_inputs)) {
+        for (const item of body.external_inputs) {
+          if (isPlainObject(item) && typeof item.channel_id === "string") {
+            await this.stepExecution(
+              execId,
+              {
+                event: "external_input_received",
+                channel_id: item.channel_id,
+                payload: item.payload ?? item.content ?? null,
+              },
+              opts.nowMs,
+            );
+          }
+        }
+      }
+
+      const freshRow = this.sql.exec(
+        "SELECT * FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      const freshSnap = freshRow?.stepper_snapshot_json
+        ? parseJsonSafe<Record<string, unknown>>(freshRow.stepper_snapshot_json, {})
+        : {};
+      const execSummary = freshRow ? this.formatExecutionRecord(freshRow) : null;
+      return {
+        ok: true,
+        executionId: execId,
+        status: 201,
+        payload: {
+          id: execId,
+          execution_id: execId,
+          workflow_name: compiledWfName,
+          status: String(freshSnap.status ?? freshRow?.status ?? "pending"),
+          program_hash: programDigestHex,
+          execution: execSummary ?? { execution_id: execId, workflow_name: compiledWfName },
+          snapshot: freshSnap,
+        },
+      };
+    }
+
+    // Legacy lightweight admission (used by Wave 1/2 tests without a compiled ExecutionProgram).
+    const wfName = typeof body.workflow_name === "string" ? body.workflow_name : "";
+    const stageIds = Array.isArray(body.stage_ids)
+      ? body.stage_ids.filter((s): s is string => typeof s === "string")
+      : [];
+    const resp = this.wasm<Record<string, unknown>>({
+      op: "admit_execution",
+      execution_id: execId,
+      workflow_name: wfName,
+      submitted_by: opts.principal,
+      ...(repo ? { repo } : {}),
+      ...(typeof body.program_digest_hex === "string"
+        ? { program_digest_hex: body.program_digest_hex }
+        : {}),
+      stage_ids: stageIds,
+      now_ms: opts.nowMs,
+    });
+    if (resp.outcome !== "admitted") {
+      return {
+        ok: false,
+        status: 400,
+        code: String(resp.code ?? "invalid_request"),
+        message: String(resp.reason ?? "execution admission refused"),
+      };
+    }
+    const exec = resp.execution as Record<string, unknown>;
+    const tr = resp.transition as Record<string, unknown>;
+    this.inTransaction(() => {
+      this.sql.exec(
+        `INSERT INTO executions (
+           execution_id, workflow_name, status, submitted_by, repo, program_digest_hex,
+           inputs_json, submitted_at_ms, stages_json, next_transition_seq
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        execId,
+        String(exec.workflow_name),
+        String(exec.status),
+        opts.principal,
+        repo,
+        exec.program_digest_hex ? String(exec.program_digest_hex) : null,
+        JSON.stringify(body.inputs ?? {}),
+        opts.nowMs,
+        JSON.stringify(exec.stages ?? []),
+        Number(exec.next_transition_seq ?? 2),
+      );
+      this.sql.exec(
+        `INSERT INTO execution_transitions (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        String(tr.execution_id),
+        Number(tr.seq),
+        String(tr.from_status),
+        String(tr.to_status),
+        tr.reason ? String(tr.reason) : null,
+        tr.actor ? String(tr.actor) : null,
+        Number(tr.recorded_at_ms),
+      );
+      if (opts.spendCapMicros !== null) {
+        this.sql.exec(
+          `INSERT INTO gateway_budget_scopes (scope_id, execution_id, cost_limit_micros, created_at_ms)
+           VALUES (?, NULL, ?, ?)
+           ON CONFLICT(scope_id) DO UPDATE SET
+             cost_limit_micros = CASE
+               WHEN gateway_budget_scopes.cost_limit_micros IS NULL THEN excluded.cost_limit_micros
+               ELSE MIN(gateway_budget_scopes.cost_limit_micros, excluded.cost_limit_micros)
+             END`,
+          `principal:${opts.principal}`,
+          opts.spendCapMicros,
+          opts.nowMs,
+        );
+      }
+      this.recordAudit(
+        opts.nowMs,
+        opts.principal,
+        opts.scope,
+        "POST",
+        opts.auditRoute,
+        "allow",
+        execId,
+        `admitted workflow=${wfName}`,
+      );
+    });
+    this.broadcastCockpitEvent(
+      "ledger",
+      execId,
+      {
+        execution_id: execId,
+        assignment_id: `${execId}#${Number(tr.seq)}`,
+        stage_name: "",
+        seq: Number(tr.seq),
+        from_status: String(tr.from_status),
+        to_status: String(tr.to_status),
+        new_status: { kind: String(tr.to_status), reason: tr.reason ? String(tr.reason) : null },
+        recorded_at_ms: Number(tr.recorded_at_ms),
+      },
+      Number(tr.seq),
+    );
+    return {
+      ok: true,
+      executionId: execId,
+      status: 201,
+      payload: { id: execId, execution: exec },
+    };
+  }
+
+  private formatExecutionRecord(r: SqlRow): Record<string, unknown> {
+    const id = String(r.execution_id);
+    const totalCost = Math.max(
+      Number(r.cost_micro_usd ?? 0),
+      Number(r.gateway_settled_micro_usd ?? 0),
+    );
+    return {
+      id,
+      execution_id: id,
+      workflow_name: String(r.workflow_name),
+      status: String(r.status),
+      submitted_by: r.submitted_by !== null ? String(r.submitted_by) : null,
+      repo: r.repo !== null ? String(r.repo) : null,
+      submitted_at_ms: Number(r.submitted_at_ms),
+      started_at_ms: r.started_at_ms !== null ? Number(r.started_at_ms) : null,
+      finished_at_ms: r.finished_at_ms !== null ? Number(r.finished_at_ms) : null,
+      worker_id: "control-do",
+      running_cost_micro_usd: totalCost,
+      total_cost_microdollars: totalCost,
+      total_input_tokens: Number(r.input_tokens ?? 0),
+      total_output_tokens: Number(r.output_tokens ?? 0),
+      error: r.error !== null ? String(r.error) : null,
+      pause_reason: Number(r.pause_requested ?? 0) !== 0 ? "paused" : null,
+    };
+  }
+
+  private buildExecutionEscrowSummary(execId: string, nowMs: number): Record<string, unknown> | null {
+    const execRow = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId)[0];
+    if (!execRow) return null;
+    const submittedBy = execRow.submitted_by ? String(execRow.submitted_by) : null;
+    const scopeRows = this.sql.exec(
+      `SELECT * FROM gateway_budget_scopes
+       WHERE execution_id = ? OR scope_id = ?
+       ORDER BY scope_id ASC`,
+      execId,
+      submittedBy ? `principal:${submittedBy}` : "__none__",
+    );
+    const sliceRows = this.sql.exec(
+      "SELECT * FROM gateway_slices WHERE execution_id = ? ORDER BY created_at_ms ASC, slice_id ASC",
+      execId,
+    );
+
+    const startRef =
+      execRow.started_at_ms !== null ? Number(execRow.started_at_ms) : Number(execRow.submitted_at_ms);
+    const endRef = execRow.finished_at_ms !== null ? Number(execRow.finished_at_ms) : nowMs;
+    const elapsedMs = Math.max(0, endRef - startRef);
+
+    let ceilingMicros: number | null = null;
+    let reservedMicros = 0;
+    let settledMicros = Number(execRow.gateway_settled_micro_usd ?? 0);
+    let tokenCeiling: number | null = null;
+    let tokensReserved = 0;
+    let tokensSettled = Number(execRow.input_tokens ?? 0) + Number(execRow.output_tokens ?? 0);
+    let frozen = false;
+    let frozenReason: string | null = null;
+
+    const scopes = scopeRows.map((s) => {
+      const cLim = s.cost_limit_micros !== null ? Number(s.cost_limit_micros) : null;
+      const cRes = Number(s.cost_escrowed_micros ?? 0);
+      const cSp = Number(s.cost_spent_micros ?? 0);
+      const tLim = s.token_limit !== null ? Number(s.token_limit) : null;
+      const tRes = Number(s.tokens_escrowed ?? 0);
+      const tSp = Number(s.tokens_spent ?? 0);
+      if (cLim !== null) ceilingMicros = ceilingMicros === null ? cLim : Math.min(ceilingMicros, cLim);
+      if (tLim !== null) tokenCeiling = tokenCeiling === null ? tLim : Math.min(tokenCeiling, tLim);
+      reservedMicros += cRes;
+      settledMicros = Math.max(settledMicros, cSp);
+      tokensReserved += tRes;
+      tokensSettled = Math.max(tokensSettled, tSp);
+      if (s.frozen_reason !== null) {
+        frozen = true;
+        if (!frozenReason) frozenReason = String(s.frozen_reason);
+      }
+      return {
+        scope_id: String(s.scope_id),
+        ceiling_microdollars: cLim,
+        reserved_microdollars: cRes,
+        settled_microdollars: cSp,
+        remaining_microdollars: cLim !== null ? Math.max(0, cLim - cSp - cRes) : null,
+        token_ceiling: tLim,
+        tokens_reserved: tRes,
+        tokens_settled: tSp,
+        tokens_remaining: tLim !== null ? Math.max(0, tLim - tSp - tRes) : null,
+        ...(s.frozen_reason !== null ? { frozen_reason: String(s.frozen_reason) } : {}),
+      };
+    });
+
+    const slices = sliceRows.map((sl) => ({
+      slice_id: String(sl.slice_id),
+      attempt_id: String(sl.attempt_id),
+      stage_id: String(sl.attempt_id),
+      status: String(sl.status),
+      protocol: "gateway-ws",
+      grant_cost_microdollars:
+        sl.grant_cost_micros !== null ? Number(sl.grant_cost_micros) : null,
+      spent_cost_microdollars: Number(sl.spent_cost_micros ?? 0),
+      grant_tokens: sl.grant_tokens !== null ? Number(sl.grant_tokens) : null,
+      spent_tokens: Number(sl.spent_tokens ?? 0),
+      refill_count: 0,
+      has_unknown_usage: Number(sl.has_unknown_usage ?? 0) !== 0,
+    }));
+
+    const activeSlices = slices.filter((sl) => sl.status === "open" || sl.status === "pending_grant").length;
+    const burnRate = elapsedMs > 0 ? Math.floor((settledMicros * 60_000) / elapsedMs) : 0;
+
+    return {
+      execution_id: execId,
+      elapsed_ms: elapsedMs,
+      ceiling_microdollars: ceilingMicros,
+      reserved_microdollars: reservedMicros,
+      settled_microdollars: settledMicros,
+      remaining_microdollars:
+        ceilingMicros !== null ? Math.max(0, ceilingMicros - settledMicros - reservedMicros) : null,
+      burn_rate_microdollars_per_min: burnRate,
+      active_slices: activeSlices,
+      token_ceiling: tokenCeiling,
+      tokens_reserved: tokensReserved,
+      tokens_settled: tokensSettled,
+      tokens_remaining:
+        tokenCeiling !== null ? Math.max(0, tokenCeiling - tokensSettled - tokensReserved) : null,
+      frozen,
+      ...(frozenReason ? { frozen_reason: frozenReason } : {}),
+      scopes,
+      slices,
+    };
+  }
+
+  private buildWorkerSnapshots(): Array<Record<string, unknown>> {
+    const connectedIds = new Set(this.listAuthenticatedSessions("node").map((s) => s.id));
+    const rows = this.sql.exec(
+      `SELECT n.node_id, n.node_name, n.slots, n.state, n.isolation_class,
+              n.build_cache_available, n.availability, l.lapsed, l.open_attempts_json
+       FROM nodes n LEFT JOIN node_leases l ON l.node_id = n.node_id
+       ORDER BY n.node_id ASC`,
+    );
+    return rows.map((r) => {
+      const nodeId = String(r.node_id);
+      const openAttempts = parseJsonSafe<unknown[]>(r.open_attempts_json, []);
+      const alive =
+        String(r.state) !== "revoked" &&
+        connectedIds.has(nodeId) &&
+        (r.lapsed === null || Number(r.lapsed) === 0);
+      const capabilities: string[] = [
+        `isolation:${String(r.isolation_class || "oci")}`,
+        `availability:${String(r.availability || "always_on")}`,
+      ];
+      if (Number(r.build_cache_available) !== 0) {
+        capabilities.push("build_cache");
+      }
+      return {
+        id: nodeId,
+        name: String(r.node_name),
+        transport: "wss",
+        capabilities,
+        alive,
+        active_assignment_count: openAttempts.length,
+        slots: Number(r.slots),
+      };
+    });
+  }
+
+  private buildExecutionGraph(execId: string, nowMs: number): Record<string, unknown> | null {
+    const row = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId)[0];
+    if (!row) return null;
+    const program = row.program_json ? parseJsonSafe<Record<string, unknown>>(row.program_json, {}) : null;
+    const snapshot = row.stepper_snapshot_json
+      ? parseJsonSafe<Record<string, unknown>>(row.stepper_snapshot_json, {})
+      : null;
+
+    const approvalRows = this.sql.exec(
+      `SELECT gate_id, assignment_id, stage_name, reason
+       FROM execution_approvals
+       WHERE execution_id = ? AND status = 'pending'
+       ORDER BY awaiting_since_ms ASC, gate_id ASC`,
+      execId,
+    );
+    const pendingApprovals = approvalRows.map((a) => ({
+      gate_id: String(a.gate_id),
+      assignment_id: String(a.assignment_id),
+      stage_name: String(a.stage_name),
+      reason: a.reason ? String(a.reason) : null,
+    }));
+
+    const workers = this.buildWorkerSnapshots();
+    const workersAlive = workers.filter((w) => w.alive === true).length;
+    const slotsTotal = workers.reduce((acc, w) => acc + Number(w.slots ?? 0), 0);
+    const activeAssignments = workers.reduce(
+      (acc, w) => acc + Number(w.active_assignment_count ?? 0),
+      0,
+    );
+
+    const nodes: Array<Record<string, unknown>> = [];
+    const edges: Array<Record<string, unknown>> = [];
+    const loops: Array<Record<string, unknown>> = [];
+
+    if (program && isPlainObject(program.stages)) {
+      const snapStages = isPlainObject(snapshot?.stages) ? snapshot!.stages : {};
+      const snapLoops = isPlainObject(snapshot?.loops) ? snapshot!.loops : {};
+      const progLoops = Array.isArray(program.review_loops)
+        ? (program.review_loops as Array<Record<string, unknown>>)
+        : [];
+      const loopMembership = new Map<string, string>();
+      for (let i = 0; i < progLoops.length; i += 1) {
+        const l = progLoops[i];
+        const loopId = `loop-${i}`;
+        const workerStage = String(l.worker_stage ?? "");
+        const reviewerStage = String(l.reviewer_stage ?? "");
+        if (workerStage) loopMembership.set(workerStage, loopId);
+        if (reviewerStage) loopMembership.set(reviewerStage, loopId);
+        const rtLoop = isPlainObject(snapLoops[String(i)])
+          ? (snapLoops[String(i)] as Record<string, unknown>)
+          : null;
+        loops.push({
+          id: loopId,
+          worker_stage: workerStage,
+          reviewer_stage: reviewerStage,
+          current_iteration: Number(rtLoop?.iteration ?? 0),
+          max_iterations: Number(l.max_iterations ?? 1),
+          active: rtLoop ? rtLoop.resolved === undefined : false,
+        });
+      }
+
+      for (const [stageId, rawDef] of Object.entries(program.stages)) {
+        const def = isPlainObject(rawDef) ? rawDef : {};
+        const rt = isPlainObject(snapStages[stageId])
+          ? (snapStages[stageId] as Record<string, unknown>)
+          : null;
+        const policies = isPlainObject(def.policies) ? def.policies : {};
+        const env = isPlainObject(def.invocation_envelope) ? def.invocation_envelope : {};
+        const status = mapStageStatusForGraph(String(rt?.status ?? "pending"));
+        nodes.push({
+          id: stageId,
+          kind: inferGraphNodeKind(def),
+          agent: typeof env.agent === "string" ? env.agent : "shell",
+          state: status,
+          iterations: Number(rt?.iteration ?? 0),
+          duration_ms: null,
+          worker_id: null,
+          attempt_id: rt?.active_runtime_stage ? String(rt.active_runtime_stage) : null,
+          live_preview: null,
+          sandbox: typeof def.sandbox === "string" ? def.sandbox : null,
+          approval_required: Boolean(policies.approval_required),
+          in_loop: loopMembership.get(stageId) ?? null,
+        });
+      }
+
+      const progEdges = Array.isArray(program.edges)
+        ? (program.edges as Array<Record<string, unknown>>)
+        : [];
+      for (const e of progEdges) {
+        const from = String(e.from ?? "");
+        const to = String(e.to ?? "");
+        const fromRt = isPlainObject(snapStages[from])
+          ? (snapStages[from] as Record<string, unknown>)
+          : null;
+        const traversed = fromRt && String(fromRt.status) === "completed" ? 1 : 0;
+        edges.push({
+          from,
+          to,
+          kind: "normal",
+          label: null,
+          active: traversed > 0,
+          traversed_count: traversed,
+        });
+      }
+    } else {
+      const legacyStages = parseJsonSafe<Array<Record<string, unknown>>>(row.stages_json, []);
+      for (const st of legacyStages) {
+        nodes.push({
+          id: String(st.stage_id ?? ""),
+          kind: "shell",
+          agent: "shell",
+          state: mapStageStatusForGraph(String(st.status ?? "pending")),
+          iterations: 0,
+          duration_ms: null,
+          worker_id: st.node_id ? String(st.node_id) : null,
+          attempt_id: st.attempt_id ? String(st.attempt_id) : null,
+          live_preview: null,
+          sandbox: null,
+          approval_required: false,
+          in_loop: null,
+        });
+      }
+    }
+
+    const startRef =
+      row.started_at_ms !== null ? Number(row.started_at_ms) : Number(row.submitted_at_ms);
+    const endRef = row.finished_at_ms !== null ? Number(row.finished_at_ms) : nowMs;
+    const elapsedMs = Math.max(0, endRef - startRef);
+    const runningCost = Math.max(
+      Number(row.cost_micro_usd ?? 0),
+      Number(row.gateway_settled_micro_usd ?? 0),
+    );
+    const escrow = this.buildExecutionEscrowSummary(execId, nowMs);
+
+    return {
+      execution_id: execId,
+      workflow_name: String(row.workflow_name),
+      status: String(row.status),
+      paused: Number(row.pause_requested ?? 0) !== 0 || String(row.status) === "paused",
+      pause_reason: Number(row.pause_requested ?? 0) !== 0 ? "paused" : null,
+      submitted_at_ms: Number(row.submitted_at_ms),
+      started_at_ms: row.started_at_ms !== null ? Number(row.started_at_ms) : null,
+      finished_at_ms: row.finished_at_ms !== null ? Number(row.finished_at_ms) : null,
+      elapsed_ms: elapsedMs,
+      running_cost_micro_usd: runningCost,
+      escrow,
+      workspace: null,
+      error: row.error !== null ? String(row.error) : null,
+      is_cyclic: loops.length > 0,
+      nodes,
+      edges,
+      loops,
+      pending_approvals: pendingApprovals,
+      stats: {
+        total_stages: nodes.length,
+        active_stages: nodes.filter((n) => n.state === "running").length,
+        completed_stages: nodes.filter((n) => n.state === "completed").length,
+        failed_stages: nodes.filter((n) => n.state === "failed").length,
+        workers_alive: workersAlive,
+        slots_total: slotsTotal,
+        active_assignments: activeAssignments,
+      },
+    };
+  }
+
+  private buildExecutionTimeline(
+    execId: string,
+    stageFilter: string | null,
+    limit: number,
+    nowMs: number,
+  ): Record<string, unknown> | null {
+    const row = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId)[0];
+    if (!row) return null;
+    const escrow = this.buildExecutionEscrowSummary(execId, nowMs);
+    const transitions = this.sql.exec(
+      `SELECT seq, from_status, to_status, reason, actor, recorded_at_ms
+       FROM execution_transitions
+       WHERE execution_id = ?
+       ORDER BY seq ASC LIMIT ?`,
+      execId,
+      limit,
+    );
+    const steering = this.sql.exec(
+      `SELECT seq, kind, assignment_id, guidance, principal, recorded_at_ms
+       FROM execution_steering
+       WHERE execution_id = ?
+       ORDER BY seq ASC LIMIT ?`,
+      execId,
+      limit,
+    );
+    const events: Array<Record<string, unknown>> = [];
+    for (const t of transitions) {
+      events.push({
+        seq: Number(t.seq),
+        at_ms: Number(t.recorded_at_ms),
+        kind: "stage_transition",
+        stage: null,
+        attempt_id: null,
+        state: String(t.to_status),
+        tool_call_id: null,
+        model: null,
+        status: String(t.to_status),
+        detail: t.reason ? String(t.reason) : `${String(t.from_status)} -> ${String(t.to_status)}`,
+      });
+    }
+    for (const s of steering) {
+      events.push({
+        seq: Number(s.seq),
+        at_ms: Number(s.recorded_at_ms),
+        kind: "steering_recorded",
+        stage: null,
+        attempt_id: s.assignment_id ? String(s.assignment_id) : null,
+        state: String(s.kind),
+        tool_call_id: null,
+        model: null,
+        status: "recorded",
+        detail: String(s.guidance),
+      });
+    }
+    events.sort((a, b) => Number(a.at_ms) - Number(b.at_ms));
+    const filteredEvents = stageFilter
+      ? events.filter((e) => e.stage === stageFilter)
+      : events.slice(-limit);
+
+    const snapshot = row.stepper_snapshot_json
+      ? parseJsonSafe<Record<string, unknown>>(row.stepper_snapshot_json, {})
+      : null;
+    const stageLogs: Array<Record<string, unknown>> = [];
+    if (snapshot && isPlainObject(snapshot.stages)) {
+      for (const [stName, rawSt] of Object.entries(snapshot.stages)) {
+        if (stageFilter && stName !== stageFilter) continue;
+        const st = isPlainObject(rawSt) ? rawSt : {};
+        const outText = st.output !== undefined && st.output !== null ? JSON.stringify(st.output) : "";
+        const errText = st.error ? String(st.error) : "";
+        stageLogs.push({
+          stage: stName,
+          attempt_id: st.active_runtime_stage ? String(st.active_runtime_stage) : null,
+          state: String(st.status ?? "pending"),
+          source: "control-do",
+          stdout_tail: outText,
+          stderr_tail: errText,
+          truncated: false,
+          byte_offset: outText.length,
+          progress_dropped: 0,
+          tool_calls: 0,
+          model_calls: 0,
+          session_events_dropped: 0,
+          scratch_commits: 0,
+          model_reported: null,
+          stop_reason: null,
+        });
+      }
+    }
+
+    const startRef =
+      row.started_at_ms !== null ? Number(row.started_at_ms) : Number(row.submitted_at_ms);
+    const endRef = row.finished_at_ms !== null ? Number(row.finished_at_ms) : nowMs;
+    return {
+      execution_id: execId,
+      workflow_name: String(row.workflow_name),
+      status: String(row.status),
+      elapsed_ms: Math.max(0, endRef - startRef),
+      escrow,
+      events: filteredEvents,
+      stage_logs: stageLogs,
+    };
   }
 
   private loadExecutionState(execId: string): Record<string, unknown> | null {
@@ -1496,18 +4210,53 @@ export class ControlDOEngine {
     return gate;
   }
 
-  /** Handle one REST / SSE HTTP request targeting `/api/v1/*`. */
+  /** Handle one REST / SSE / Content-Plane HTTP request. */
   async handleHttpRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const nowMs = this.nowFn();
 
+    // ── GET /api/v1/health (Public) ──
     if (request.method === "GET" && path === "/api/v1/health") {
       return jsonResponse({
+        status: "ok",
         ok: true,
+        control_plane: "cloudflare-do",
+        events_ws: true,
         schema_version: CONTROL_DO_SCHEMA_VERSION,
         version: CONTROL_VERSION,
       });
+    }
+
+    // ── POST /api/v1/webhooks/github (Public HMAC-SHA256 route — bypasses bearer auth) ──
+    if (request.method === "POST" && path === "/api/v1/webhooks/github") {
+      return this.handleGitHubWebhook(request, nowMs);
+    }
+
+    // ── Content Plane HTTP routes (`/content/v1/*` and `/objects/*`) ──
+    if (path.startsWith("/content/v1/") || path.startsWith("/objects/")) {
+      return this.handleContentPlaneRequest(request, path, nowMs);
+    }
+
+    // ── GET /api/v1/events/ws non-upgraded guard (never accept bearer tokens in query params) ──
+    if (path === "/api/v1/events/ws") {
+      if (
+        url.searchParams.has("token") ||
+        url.searchParams.has("authorization") ||
+        url.searchParams.has("bearer")
+      ) {
+        return jsonResponse(
+          {
+            code: "query_token_forbidden",
+            message: "bearer tokens must be sent in the initial WebSocket auth frame, never in query params",
+          },
+          400,
+        );
+      }
+      return jsonResponse(
+        { code: "upgrade_required", message: "expected WebSocket upgrade for /api/v1/events/ws" },
+        426,
+      );
     }
 
     // Read submission body ahead of authz for POST /api/v1/executions and POST /api/v1/agents/run
@@ -1522,12 +4271,28 @@ export class ControlDOEngine {
       parsedBody = parsed.body;
     }
 
+    let targetWorkflow: string | null = null;
+    if (parsedBody) {
+      if (typeof parsedBody.workflow_name === "string" && parsedBody.workflow_name.trim()) {
+        targetWorkflow = parsedBody.workflow_name;
+      } else if (isPlainObject(parsedBody.program) && typeof parsedBody.program.workflow_name === "string") {
+        targetWorkflow = parsedBody.program.workflow_name;
+      } else if (typeof parsedBody.program_json === "string") {
+        try {
+          const p = JSON.parse(parsedBody.program_json) as Record<string, unknown>;
+          if (typeof p.workflow_name === "string") targetWorkflow = p.workflow_name;
+        } catch {
+          // validated below
+        }
+      }
+    }
+
     const auth = this.authorize(
       request,
       path,
       nowMs,
       parsedBody && typeof parsedBody.repo === "string" ? parsedBody.repo : null,
-      parsedBody && typeof parsedBody.workflow_name === "string" ? parsedBody.workflow_name : null,
+      targetWorkflow,
     );
     if (!auth.ok) return auth.response;
 
@@ -1565,6 +4330,11 @@ export class ControlDOEngine {
         total_executions: Number(execCount?.c ?? 0),
         pending_approvals: Number(pendingApprovals?.c ?? 0),
       });
+    }
+
+    // ── GET /api/v1/workers (Viewer — bare WorkerSnapshot[]) ──
+    if (request.method === "GET" && path === "/api/v1/workers") {
+      return jsonResponse(this.buildWorkerSnapshots());
     }
 
     // ── GET /api/v1/nodes ──
@@ -1693,87 +4463,19 @@ export class ControlDOEngine {
 
     // ── POST /api/v1/executions (Submitter) ──
     if (request.method === "POST" && path === "/api/v1/executions") {
-      const body = parsedBody ?? {};
-      const execId =
-        typeof body.execution_id === "string" && body.execution_id.trim().length > 0
-          ? body.execution_id.trim()
-          : makeId("exec", nowMs, this.rngHexFn());
-      const wfName = typeof body.workflow_name === "string" ? body.workflow_name : "";
-      const repo = typeof body.repo === "string" ? body.repo : null;
-      const stageIds = Array.isArray(body.stage_ids)
-        ? body.stage_ids.filter((s): s is string => typeof s === "string")
-        : [];
-      const resp = this.wasm<Record<string, unknown>>({
-        op: "admit_execution",
-        execution_id: execId,
-        workflow_name: wfName,
-        submitted_by: auth.principal,
-        ...(repo ? { repo } : {}),
-        ...(typeof body.program_digest_hex === "string"
-          ? { program_digest_hex: body.program_digest_hex }
-          : {}),
-        stage_ids: stageIds,
-        now_ms: nowMs,
+      const result = await this.admitProgramOrBundle({
+        body: parsedBody ?? {},
+        principal: auth.principal,
+        scope: auth.scope,
+        spendCapMicros: auth.spendCapMicros,
+        nowMs,
+        auditRoute: "/api/v1/executions",
+        bearerHeader: request.headers.get("authorization"),
       });
-      if (resp.outcome !== "admitted") {
-        return jsonResponse({ code: resp.code, message: resp.reason }, 400);
+      if (!result.ok) {
+        return jsonResponse({ code: result.code, message: result.message }, result.status);
       }
-      const exec = resp.execution as Record<string, unknown>;
-      const tr = resp.transition as Record<string, unknown>;
-      this.inTransaction(() => {
-        this.sql.exec(
-          `INSERT INTO executions (
-             execution_id, workflow_name, status, submitted_by, repo, program_digest_hex,
-             inputs_json, submitted_at_ms, stages_json, next_transition_seq
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          execId,
-          String(exec.workflow_name),
-          String(exec.status),
-          auth.principal,
-          repo,
-          exec.program_digest_hex ? String(exec.program_digest_hex) : null,
-          JSON.stringify(body.inputs ?? {}),
-          nowMs,
-          JSON.stringify(exec.stages ?? []),
-          Number(exec.next_transition_seq ?? 2),
-        );
-        this.sql.exec(
-          `INSERT INTO execution_transitions (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          String(tr.execution_id),
-          Number(tr.seq),
-          String(tr.from_status),
-          String(tr.to_status),
-          tr.reason ? String(tr.reason) : null,
-          tr.actor ? String(tr.actor) : null,
-          Number(tr.recorded_at_ms),
-        );
-        if (auth.spendCapMicros !== null) {
-          this.sql.exec(
-            `INSERT INTO gateway_budget_scopes (scope_id, execution_id, cost_limit_micros, created_at_ms)
-             VALUES (?, NULL, ?, ?)
-             ON CONFLICT(scope_id) DO UPDATE SET
-               cost_limit_micros = CASE
-                 WHEN gateway_budget_scopes.cost_limit_micros IS NULL THEN excluded.cost_limit_micros
-                 ELSE MIN(gateway_budget_scopes.cost_limit_micros, excluded.cost_limit_micros)
-               END`,
-            `principal:${auth.principal}`,
-            auth.spendCapMicros,
-            nowMs,
-          );
-        }
-        this.recordAudit(
-          nowMs,
-          auth.principal,
-          auth.scope,
-          "POST",
-          "/api/v1/executions",
-          "allow",
-          execId,
-          `admitted workflow=${wfName}`,
-        );
-      });
-      return jsonResponse({ execution: exec }, 201);
+      return jsonResponse(result.payload, result.status);
     }
 
     // ── GET /api/v1/executions/compare?ids=a,b (Viewer) ──
@@ -1783,7 +4485,6 @@ export class ControlDOEngine {
         .split(",")
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
-      // Enforce count & uniqueness BEFORE issuing any SQLite query.
       if (ids.length < MIN_COMPARE_EXECUTIONS) {
         return jsonResponse(
           {
@@ -1854,27 +4555,273 @@ export class ControlDOEngine {
       return jsonResponse({ code: resp.code, message: resp.reason }, 400);
     }
 
-    // ── GET /api/v1/executions (Viewer) ──
+    // ── GET /api/v1/executions (Viewer — bare ExecutionRecord[]) ──
     if (request.method === "GET" && path === "/api/v1/executions") {
+      const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+      const offsetRaw = Number(url.searchParams.get("offset") ?? 0);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 500) : 50;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+      const statusFilterRaw = url.searchParams.get("status");
+      const validStatuses = new Set(["pending", "running", "paused", "completed", "failed", "cancelled"]);
+      if (statusFilterRaw) {
+        const tags = statusFilterRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const tag of tags) {
+          if (!validStatuses.has(tag)) {
+            return jsonResponse({ code: "invalid_status", message: `unknown status filter '${tag}'` }, 400);
+          }
+        }
+        const placeholders = tags.map(() => "?").join(", ");
+        const rows = this.sql.exec(
+          `SELECT * FROM executions WHERE status IN (${placeholders}) ORDER BY submitted_at_ms DESC LIMIT ? OFFSET ?`,
+          ...tags,
+          limit,
+          offset,
+        );
+        return jsonResponse(rows.map((r) => this.formatExecutionRecord(r)));
+      }
       const rows = this.sql.exec(
-        "SELECT execution_id, workflow_name, status, submitted_by, repo, submitted_at_ms, started_at_ms, finished_at_ms FROM executions ORDER BY submitted_at_ms DESC",
+        "SELECT * FROM executions ORDER BY submitted_at_ms DESC LIMIT ? OFFSET ?",
+        limit,
+        offset,
       );
-      return jsonResponse({ executions: rows });
+      return jsonResponse(rows.map((r) => this.formatExecutionRecord(r)));
+    }
+
+    // ── GET /api/v1/executions/:id/graph (Viewer) ──
+    const execGraphMatch = /^\/api\/v1\/executions\/([^/]+)\/graph$/.exec(path);
+    if (request.method === "GET" && execGraphMatch) {
+      const execId = decodeURIComponent(execGraphMatch[1]);
+      const graph = this.buildExecutionGraph(execId, nowMs);
+      if (!graph) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      return jsonResponse(graph);
+    }
+
+    // ── GET /api/v1/executions/:id/timeline (Viewer) ──
+    const execTimelineMatch = /^\/api\/v1\/executions\/([^/]+)\/timeline$/.exec(path);
+    if (request.method === "GET" && execTimelineMatch) {
+      const execId = decodeURIComponent(execTimelineMatch[1]);
+      const stageFilter = url.searchParams.get("stage");
+      const limitRaw = Number(url.searchParams.get("limit") ?? 200);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 1000) : 200;
+      const timeline = this.buildExecutionTimeline(execId, stageFilter, limit, nowMs);
+      if (!timeline) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      return jsonResponse(timeline);
+    }
+
+    // ── GET /api/v1/executions/:id/diff (Viewer) ──
+    const execDiffMatch = /^\/api\/v1\/executions\/([^/]+)\/diff$/.exec(path);
+    if (request.method === "GET" && execDiffMatch) {
+      const execId = decodeURIComponent(execDiffMatch[1]);
+      const row = this.sql.exec("SELECT execution_id FROM executions WHERE execution_id = ?", execId)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const effSess = this.findAuthenticatedSocket("effects");
+      if (!effSess) {
+        return jsonResponse({
+          execution_id: execId,
+          available: false,
+          unavailable_reason: "no authenticated effects tunnel connected",
+          base_commit: null,
+          head_commit: null,
+          parked_ref: null,
+          changed_files: [],
+          diff: "",
+          truncated: false,
+          total_bytes: 0,
+        });
+      }
+      try {
+        const reply = (await this.invokeEffectsRpc(
+          {
+            op: "execution_diff",
+            execution_id: execId,
+            path: url.searchParams.get("path"),
+            max_bytes: url.searchParams.get("max_bytes")
+              ? Number(url.searchParams.get("max_bytes"))
+              : null,
+          },
+          effSess.id,
+        )) as Record<string, unknown>;
+        return jsonResponse({
+          execution_id: execId,
+          available: reply.available !== false,
+          unavailable_reason: reply.unavailable_reason ?? null,
+          base_commit: reply.base_commit ?? null,
+          head_commit: reply.head_commit ?? null,
+          parked_ref: reply.parked_ref ?? null,
+          changed_files: Array.isArray(reply.changed_files) ? reply.changed_files : [],
+          diff: typeof reply.diff === "string" ? reply.diff : "",
+          truncated: Boolean(reply.truncated),
+          total_bytes: typeof reply.total_bytes === "number" ? reply.total_bytes : 0,
+        });
+      } catch (err) {
+        return jsonResponse({
+          execution_id: execId,
+          available: false,
+          unavailable_reason: err instanceof Error ? err.message : String(err),
+          changed_files: [],
+          diff: "",
+          truncated: false,
+        });
+      }
+    }
+
+    // ── GET /api/v1/executions/:id/workspace (Viewer) ──
+    const execWorkspaceMatch = /^\/api\/v1\/executions\/([^/]+)\/workspace$/.exec(path);
+    if (request.method === "GET" && execWorkspaceMatch) {
+      const execId = decodeURIComponent(execWorkspaceMatch[1]);
+      const row = this.sql.exec("SELECT execution_id FROM executions WHERE execution_id = ?", execId)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const effSess = this.findAuthenticatedSocket("effects");
+      if (!effSess) {
+        return jsonResponse({
+          execution_id: execId,
+          available: false,
+          unavailable_reason: "no authenticated effects tunnel connected",
+        });
+      }
+      try {
+        const reply = await this.invokeEffectsRpc(
+          { op: "execution_workspace", execution_id: execId },
+          effSess.id,
+        );
+        return jsonResponse(isPlainObject(reply) ? { execution_id: execId, ...reply } : { execution_id: execId, workspace: reply });
+      } catch (err) {
+        return jsonResponse({
+          execution_id: execId,
+          available: false,
+          unavailable_reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // ── GET /api/v1/executions/:id/stages/:stage/output (Viewer) ──
+    const stageOutputMatch = /^\/api\/v1\/executions\/([^/]+)\/stages\/([^/]+)\/output$/.exec(path);
+    if (request.method === "GET" && stageOutputMatch) {
+      const execId = decodeURIComponent(stageOutputMatch[1]);
+      const stageName = decodeURIComponent(stageOutputMatch[2]);
+      const row = this.sql.exec(
+        "SELECT stepper_snapshot_json, outputs_json, stages_json FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const snap = row.stepper_snapshot_json
+        ? parseJsonSafe<Record<string, unknown>>(row.stepper_snapshot_json, {})
+        : null;
+      if (snap) {
+        const outputs = isPlainObject(snap.outputs) ? snap.outputs : {};
+        if (stageName in outputs) {
+          return jsonResponse({ execution_id: execId, stage: stageName, output: outputs[stageName] });
+        }
+        const stages = isPlainObject(snap.stages) ? snap.stages : {};
+        const st = isPlainObject(stages[stageName]) ? (stages[stageName] as Record<string, unknown>) : null;
+        if (st && st.output !== undefined && st.output !== null) {
+          return jsonResponse({ execution_id: execId, stage: stageName, output: st.output });
+        }
+      }
+      const outMap = row.outputs_json ? parseJsonSafe<Record<string, unknown>>(row.outputs_json, {}) : {};
+      if (stageName in outMap) {
+        return jsonResponse({ execution_id: execId, stage: stageName, output: outMap[stageName] });
+      }
+      return jsonResponse(
+        { code: "not_found", message: `output for stage '${stageName}' on execution ${execId} not found` },
+        404,
+      );
+    }
+
+    // ── GET /api/v1/executions/:id/escrow (Viewer) ──
+    const execEscrowMatch = /^\/api\/v1\/executions\/([^/]+)\/escrow$/.exec(path);
+    if (request.method === "GET" && execEscrowMatch) {
+      const execId = decodeURIComponent(execEscrowMatch[1]);
+      const summary = this.buildExecutionEscrowSummary(execId, nowMs);
+      if (!summary) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      return jsonResponse(summary);
+    }
+
+    // ── GET /api/v1/escrow (Viewer) ──
+    if (request.method === "GET" && path === "/api/v1/escrow") {
+      const scopeRows = this.sql.exec("SELECT * FROM gateway_budget_scopes ORDER BY scope_id ASC");
+      const sliceRows = this.sql.exec(
+        "SELECT * FROM gateway_slices ORDER BY created_at_ms DESC, slice_id ASC LIMIT 200",
+      );
+      const scopes = scopeRows.map((s) => {
+        const cLim = s.cost_limit_micros !== null ? Number(s.cost_limit_micros) : null;
+        const cRes = Number(s.cost_escrowed_micros ?? 0);
+        const cSp = Number(s.cost_spent_micros ?? 0);
+        const tLim = s.token_limit !== null ? Number(s.token_limit) : null;
+        const tRes = Number(s.tokens_escrowed ?? 0);
+        const tSp = Number(s.tokens_spent ?? 0);
+        return {
+          scope_id: String(s.scope_id),
+          execution_id: s.execution_id !== null ? String(s.execution_id) : null,
+          ceiling_microdollars: cLim,
+          reserved_microdollars: cRes,
+          settled_microdollars: cSp,
+          remaining_microdollars: cLim !== null ? Math.max(0, cLim - cSp - cRes) : null,
+          token_ceiling: tLim,
+          tokens_reserved: tRes,
+          tokens_settled: tSp,
+          tokens_remaining: tLim !== null ? Math.max(0, tLim - tSp - tRes) : null,
+          ...(s.frozen_reason !== null ? { frozen_reason: String(s.frozen_reason) } : {}),
+        };
+      });
+      const slices = sliceRows.map((sl) => ({
+        slice_id: String(sl.slice_id),
+        execution_id: String(sl.execution_id),
+        attempt_id: String(sl.attempt_id),
+        stage_id: String(sl.attempt_id),
+        status: String(sl.status),
+        protocol: "gateway-ws",
+        grant_cost_microdollars:
+          sl.grant_cost_micros !== null ? Number(sl.grant_cost_micros) : null,
+        spent_cost_microdollars: Number(sl.spent_cost_micros ?? 0),
+        grant_tokens: sl.grant_tokens !== null ? Number(sl.grant_tokens) : null,
+        spent_tokens: Number(sl.spent_tokens ?? 0),
+        refill_count: 0,
+        has_unknown_usage: Number(sl.has_unknown_usage ?? 0) !== 0,
+      }));
+      return jsonResponse({
+        scopes,
+        slices,
+        total_reserved_microdollars: scopes.reduce((acc, s) => acc + s.reserved_microdollars, 0),
+        total_settled_microdollars: scopes.reduce((acc, s) => acc + s.settled_microdollars, 0),
+      });
     }
 
     // ── GET /api/v1/executions/:id (Viewer) ──
     const execGetMatch = /^\/api\/v1\/executions\/([^/]+)$/.exec(path);
     if (request.method === "GET" && execGetMatch) {
       const execId = decodeURIComponent(execGetMatch[1]);
+      const row = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", execId)[0];
       const exec = this.loadExecutionState(execId);
-      if (!exec) {
+      if (!exec || !row) {
         return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
       }
       const steering = this.sql.exec(
         "SELECT seq, kind, assignment_id, guidance, guidance_bytes, guidance_digest, principal, delivered_to_worker, recorded_at_ms FROM execution_steering WHERE execution_id = ? ORDER BY seq ASC",
         execId,
       );
-      return jsonResponse({ execution: exec, steering });
+      const record = this.formatExecutionRecord(row);
+      return jsonResponse({
+        ...record,
+        execution: exec,
+        steering,
+        ...(row.outputs_json ? { outputs: parseJsonSafe(row.outputs_json, null) } : {}),
+      });
     }
 
     // ── POST /api/v1/executions/:id/approve (Operator) ──
@@ -1898,11 +4845,17 @@ export class ControlDOEngine {
             gateId,
             execId,
           )
-        : this.sql.exec(
-            "SELECT * FROM execution_approvals WHERE execution_id = ? AND assignment_id = ?",
-            execId,
-            assignmentId,
-          );
+        : assignmentId
+          ? this.sql.exec(
+              "SELECT * FROM execution_approvals WHERE execution_id = ? AND (assignment_id = ? OR gate_id = ?)",
+              execId,
+              assignmentId,
+              assignmentId,
+            )
+          : this.sql.exec(
+              "SELECT * FROM execution_approvals WHERE execution_id = ? AND status = 'pending' ORDER BY awaiting_since_ms ASC LIMIT 1",
+              execId,
+            );
       if (gateRows.length === 0) {
         return jsonResponse({ code: "not_found", message: "approval gate not found" }, 404);
       }
@@ -1913,6 +4866,52 @@ export class ControlDOEngine {
         auth.principal,
         auth.scope,
         "/api/v1/executions/:id/approve",
+        nowMs,
+      );
+    }
+
+    // ── POST /api/v1/executions/:id/reject (Operator) ──
+    const execRejectMatch = /^\/api\/v1\/executions\/([^/]+)\/reject$/.exec(path);
+    if (request.method === "POST" && execRejectMatch) {
+      const execId = decodeURIComponent(execRejectMatch[1]);
+      const parsed = await parseJsonObject(request, true);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
+      const reasonRaw =
+        typeof body.reason === "string"
+          ? body.reason
+          : typeof body.guidance === "string"
+            ? body.guidance
+            : null;
+      const gateId = typeof body.gate_id === "string" ? body.gate_id : "";
+      const assignmentId = typeof body.assignment_id === "string" ? body.assignment_id : "";
+      const gateRows = gateId
+        ? this.sql.exec(
+            "SELECT * FROM execution_approvals WHERE gate_id = ? AND execution_id = ?",
+            gateId,
+            execId,
+          )
+        : assignmentId
+          ? this.sql.exec(
+              "SELECT * FROM execution_approvals WHERE execution_id = ? AND (assignment_id = ? OR gate_id = ?)",
+              execId,
+              assignmentId,
+              assignmentId,
+            )
+          : this.sql.exec(
+              "SELECT * FROM execution_approvals WHERE execution_id = ? AND status = 'pending' ORDER BY awaiting_since_ms ASC LIMIT 1",
+              execId,
+            );
+      if (gateRows.length === 0) {
+        return jsonResponse({ code: "not_found", message: "approval gate not found" }, 404);
+      }
+      return this.resolveGateRow(
+        gateRows[0],
+        false,
+        reasonRaw,
+        auth.principal,
+        auth.scope,
+        "/api/v1/executions/:id/reject",
         nowMs,
       );
     }
@@ -1930,7 +4929,11 @@ export class ControlDOEngine {
       if (body.guidance !== undefined && body.guidance !== null && typeof body.guidance !== "string") {
         return jsonResponse({ code: "invalid_request", message: "guidance must be a string" }, 400);
       }
-      const gateRows = this.sql.exec("SELECT * FROM execution_approvals WHERE gate_id = ?", gateId);
+      const gateRows = this.sql.exec(
+        "SELECT * FROM execution_approvals WHERE gate_id = ? OR assignment_id = ?",
+        gateId,
+        gateId,
+      );
       if (gateRows.length === 0) {
         return jsonResponse({ code: "not_found", message: `approval gate ${gateId} not found` }, 404);
       }
@@ -1943,6 +4946,214 @@ export class ControlDOEngine {
         "/api/v1/approvals/:gate_id/approve",
         nowMs,
       );
+    }
+
+    // ── POST /api/v1/executions/:id/park (Operator) ──
+    const parkMatch = /^\/api\/v1\/executions\/([^/]+)\/park$/.exec(path);
+    if (request.method === "POST" && parkMatch) {
+      const execId = decodeURIComponent(parkMatch[1]);
+      const row = this.sql.exec("SELECT execution_id FROM executions WHERE execution_id = ?", execId)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const parsed = await parseJsonObject(request, true);
+      if (!parsed.ok) return parsed.response;
+      const refName =
+        typeof parsed.body.ref_name === "string" && parsed.body.ref_name.trim()
+          ? parsed.body.ref_name.trim()
+          : null;
+      const effSess = this.findAuthenticatedSocket("effects");
+      if (!effSess) {
+        return jsonResponse(
+          { code: "effects_unavailable", message: "no authenticated effects tunnel connected" },
+          503,
+        );
+      }
+      const reply = (await this.invokeEffectsRpc(
+        { op: "park_execution", execution_id: execId, ...(refName ? { ref_name: refName } : {}) },
+        effSess.id,
+      )) as Record<string, unknown>;
+      this.recordAudit(
+        nowMs,
+        auth.principal,
+        auth.scope,
+        "POST",
+        "/api/v1/executions/:id/park",
+        "allow",
+        execId,
+        `parked ref=${String(reply?.parked_ref ?? refName ?? "")}`,
+      );
+      return jsonResponse({
+        status: "parked",
+        parked_ref: String(reply?.parked_ref ?? `refs/heads/parked/${refName ?? execId}`),
+        commit_sha: String(reply?.commit_sha ?? ""),
+      });
+    }
+
+    // ── POST /api/v1/executions/:id/promote (Operator) ──
+    const promoteMatch = /^\/api\/v1\/executions\/([^/]+)\/promote$/.exec(path);
+    if (request.method === "POST" && promoteMatch) {
+      const execId = decodeURIComponent(promoteMatch[1]);
+      const row = this.sql.exec("SELECT execution_id FROM executions WHERE execution_id = ?", execId)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const parsed = await parseJsonObject(request, true);
+      if (!parsed.ok) return parsed.response;
+      if (Object.keys(parsed.body).length > 0) {
+        return jsonResponse(
+          { code: "invalid_request", message: "promote accepts no request parameters" },
+          422,
+        );
+      }
+      const effSess = this.findAuthenticatedSocket("effects");
+      if (!effSess) {
+        return jsonResponse(
+          { code: "effects_unavailable", message: "no authenticated effects tunnel connected" },
+          503,
+        );
+      }
+      const reply = (await this.invokeEffectsRpc(
+        { op: "promote_execution", execution_id: execId },
+        effSess.id,
+      )) as Record<string, unknown>;
+      this.recordAudit(
+        nowMs,
+        auth.principal,
+        auth.scope,
+        "POST",
+        "/api/v1/executions/:id/promote",
+        "allow",
+        execId,
+        "promoted candidate",
+      );
+      return jsonResponse({ status: "promoted", ...(isPlainObject(reply) ? reply : {}) });
+    }
+
+    // ── POST /api/v1/executions/:id/human-request-answer (Operator) ──
+    const humanAnswerMatch = /^\/api\/v1\/executions\/([^/]+)\/human-request-answer$/.exec(path);
+    if (request.method === "POST" && humanAnswerMatch) {
+      const execId = decodeURIComponent(humanAnswerMatch[1]);
+      const row = this.sql.exec(
+        "SELECT execution_id, stepper_snapshot_json FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      const requestId = typeof parsed.body.request_id === "string" ? parsed.body.request_id.trim() : "";
+      const answer = typeof parsed.body.answer === "string" ? parsed.body.answer : "";
+      if (!requestId || !answer.trim()) {
+        return jsonResponse(
+          { code: "invalid_request", message: "request_id and non-empty answer are required" },
+          400,
+        );
+      }
+      const waitRows = this.sql.exec(
+        "SELECT * FROM execution_input_waits WHERE execution_id = ? AND request_id = ?",
+        execId,
+        requestId,
+      );
+      if (waitRows.length === 0) {
+        return jsonResponse(
+          { code: "not_found", message: `input wait ${requestId} not found on execution ${execId}` },
+          404,
+        );
+      }
+      if (String(waitRows[0].status) !== "pending") {
+        return jsonResponse(
+          { code: "already_resolved", message: `input wait ${requestId} is already ${String(waitRows[0].status)}` },
+          409,
+        );
+      }
+      this.inTransaction(() => {
+        this.sql.exec(
+          `UPDATE execution_input_waits
+           SET status = 'answered', resolved_at_ms = ?
+           WHERE execution_id = ? AND request_id = ? AND status = 'pending'`,
+          nowMs,
+          execId,
+          requestId,
+        );
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          "/api/v1/executions/:id/human-request-answer",
+          "allow",
+          execId,
+          `answered request_id=${requestId}`,
+        );
+      });
+      const stepRes = await this.stepExecution(
+        execId,
+        {
+          event: "human_input_answered",
+          request_id: requestId,
+          answer,
+          principal: auth.principal,
+        },
+        nowMs,
+      );
+      return jsonResponse({
+        status: "answered",
+        execution_id: execId,
+        request_id: requestId,
+        ...(stepRes ? { execution_status: stepRes.snapshot.status } : {}),
+      });
+    }
+
+    // ── POST /api/v1/executions/:id/external-inputs (Submitter) ──
+    const extInputMatch = /^\/api\/v1\/executions\/([^/]+)\/external-inputs$/.exec(path);
+    if (request.method === "POST" && extInputMatch) {
+      const execId = decodeURIComponent(extInputMatch[1]);
+      const row = this.sql.exec("SELECT execution_id FROM executions WHERE execution_id = ?", execId)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+      }
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      const channelId =
+        typeof parsed.body.channel_id === "string"
+          ? parsed.body.channel_id.trim()
+          : typeof parsed.body.channel === "string"
+            ? parsed.body.channel.trim()
+            : "";
+      if (!channelId) {
+        return jsonResponse(
+          { code: "invalid_request", message: "channel_id is required" },
+          400,
+        );
+      }
+      const payload = parsed.body.payload !== undefined ? parsed.body.payload : parsed.body.content ?? null;
+      this.recordAudit(
+        nowMs,
+        auth.principal,
+        auth.scope,
+        "POST",
+        "/api/v1/executions/:id/external-inputs",
+        "allow",
+        execId,
+        `external_input channel=${channelId}`,
+      );
+      const stepRes = await this.stepExecution(
+        execId,
+        {
+          event: "external_input_received",
+          channel_id: channelId,
+          payload,
+        },
+        nowMs,
+      );
+      return jsonResponse({
+        status: "accepted",
+        execution_id: execId,
+        channel_id: channelId,
+        ...(stepRes ? { execution_status: stepRes.snapshot.status } : {}),
+      });
     }
 
     // ── POST /api/v1/executions/:id/steer (Operator) ──
@@ -1965,7 +5176,6 @@ export class ControlDOEngine {
             ? String(activeStage.attempt_id)
             : null;
       const stageNodeId = activeStage?.node_id ? String(activeStage.node_id) : null;
-      // Hibernation-safe lookup of the live worker WebSocket.
       const liveNode = stageNodeId ? this.findAuthenticatedSocket("node", stageNodeId) : null;
       const maxSeqRow = this.sql.exec(
         "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_steering WHERE execution_id = ?",
@@ -2018,8 +5228,6 @@ export class ControlDOEngine {
         );
       });
 
-      // Emit exact Serde JSON for `ControlToNodeFrame::Control(WorkerControl::Steer { .. })`:
-      // `{"frame":"control","kind":"steer","data":{"attempt_id":"...","seq":N,"guidance":"..."}}`.
       if (liveNode && activeAttemptId) {
         liveNode.ws.send(
           JSON.stringify({
@@ -2033,6 +5241,16 @@ export class ControlDOEngine {
           }),
         );
       }
+      await this.stepExecution(
+        execId,
+        {
+          event: "live_steering_recorded",
+          principal: auth.principal,
+          guidance: String(rec.guidance),
+          ...(activeAttemptId ? { assignment_id: activeAttemptId } : {}),
+        },
+        nowMs,
+      );
       return jsonResponse(resp.response);
     }
 
@@ -2041,10 +5259,39 @@ export class ControlDOEngine {
     if (request.method === "POST" && latchMatch) {
       const execId = decodeURIComponent(latchMatch[1]);
       const opName = latchMatch[2];
+      const row = this.sql.exec(
+        "SELECT stepper_snapshot_json FROM executions WHERE execution_id = ?",
+        execId,
+      )[0];
       const exec = this.loadExecutionState(execId);
-      if (!exec) {
+      if (!exec || !row) {
         return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
       }
+      const parsed = await parseJsonObject(request, true);
+      const reason =
+        parsed.ok && typeof parsed.body.reason === "string" ? parsed.body.reason : undefined;
+
+      if (row.stepper_snapshot_json) {
+        const event =
+          opName === "cancel"
+            ? { event: "cancel_requested", actor: auth.principal, ...(reason ? { reason } : {}) }
+            : opName === "pause"
+              ? { event: "pause_requested", actor: auth.principal, ...(reason ? { reason } : {}) }
+              : { event: "resume_requested", actor: auth.principal };
+        const stepRes = await this.stepExecution(execId, event, nowMs);
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          `/api/v1/executions/:id/${opName}`,
+          "allow",
+          execId,
+          `latch=${opName}`,
+        );
+        return jsonResponse({ execution: stepRes?.snapshot ?? exec });
+      }
+
       const stages = (exec.stages as Array<Record<string, unknown>>) ?? [];
       const hasActive = stages.some((s) => s.status === "running");
       const resp = this.wasm<Record<string, unknown>>({
@@ -2077,29 +5324,230 @@ export class ControlDOEngine {
       return jsonResponse({ execution: resp.execution });
     }
 
-    // ── GET /api/v1/approvals (Viewer) ──
+    // ── GET /api/v1/approvals (Viewer — bare PendingApproval[]) ──
     if (request.method === "GET" && path === "/api/v1/approvals") {
       const rows = this.sql.exec(
         "SELECT gate_id, execution_id, assignment_id, stage_name, reason, status, awaiting_since_ms FROM execution_approvals WHERE status = 'pending' ORDER BY awaiting_since_ms ASC, gate_id ASC",
       );
-      return jsonResponse({ approvals: rows });
+      return jsonResponse(
+        rows.map((r) => ({
+          gate_id: String(r.gate_id),
+          execution_id: String(r.execution_id),
+          assignment_id: String(r.assignment_id),
+          stage_name: String(r.stage_name),
+          reason: r.reason ? String(r.reason) : null,
+          status: String(r.status),
+          awaiting_since_ms: r.awaiting_since_ms !== null ? Number(r.awaiting_since_ms) : null,
+        })),
+      );
     }
 
-    // ── GET /api/v1/audit (Admin) ──
+    // ── GET /api/v1/audit (Admin — bare AuditEntry[]) ──
     if (request.method === "GET" && path === "/api/v1/audit") {
+      const principalFilter = url.searchParams.get("principal");
+      const methodFilter = url.searchParams.get("method");
+      const sinceMsRaw = url.searchParams.get("since_ms");
+      const limitRaw = Number(url.searchParams.get("limit") ?? 500);
+      const offsetRaw = Number(url.searchParams.get("offset") ?? 0);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 2000) : 500;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+
+      const clauses: string[] = [];
+      const bindings: SqlValue[] = [];
+      if (principalFilter) {
+        clauses.push("principal = ?");
+        bindings.push(principalFilter);
+      }
+      if (methodFilter) {
+        clauses.push("UPPER(method) = ?");
+        bindings.push(methodFilter.toUpperCase());
+      }
+      if (sinceMsRaw !== null && Number.isFinite(Number(sinceMsRaw))) {
+        clauses.push("recorded_at_ms >= ?");
+        bindings.push(Number(sinceMsRaw));
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
       const rows = this.sql.exec(
-        "SELECT audit_id, recorded_at_ms, principal, scope, method, route, decision, target_id, detail FROM api_audit_log ORDER BY audit_id ASC",
+        `SELECT audit_id, recorded_at_ms, principal, scope, method, route, decision, target_id, detail
+         FROM api_audit_log ${where}
+         ORDER BY audit_id ASC LIMIT ? OFFSET ?`,
+        ...bindings,
+        limit,
+        offset,
       );
-      return jsonResponse({ entries: rows });
+      return jsonResponse(
+        rows.map((r) => {
+          const decision = String(r.decision);
+          const detail = String(r.detail ?? "");
+          const statusCode =
+            decision === "allow"
+              ? 200
+              : detail.includes("insufficient_scope") || detail.includes("_not_allowed")
+                ? 403
+                : 401;
+          return {
+            seq: Number(r.audit_id),
+            at_ms: Number(r.recorded_at_ms),
+            principal: String(r.principal),
+            scope: String(r.scope),
+            method: String(r.method),
+            route_template: String(r.route),
+            target_id: r.target_id !== null ? String(r.target_id) : null,
+            status_code: statusCode,
+            decision,
+            detail,
+          };
+        }),
+      );
     }
 
-    // ── GET /api/v1/events (Viewer SSE) ──
-    if (request.method === "GET" && path === "/api/v1/events") {
-      const transitions = this.sql.exec(
-        "SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms FROM execution_transitions ORDER BY recorded_at_ms ASC, seq ASC LIMIT 100",
+    // ── GET /api/v1/agents & GET /api/v1/agents/run (Viewer) ──
+    if (request.method === "GET" && (path === "/api/v1/agents" || path === "/api/v1/agents/run")) {
+      const workers = this.buildWorkerSnapshots();
+      const aliveWorkers = workers.filter((w) => w.alive === true);
+      const totalSlots = aliveWorkers.reduce((acc, w) => acc + Number(w.slots ?? 0), 0);
+      const activeSlots = aliveWorkers.reduce(
+        (acc, w) => acc + Number(w.active_assignment_count ?? 0),
+        0,
       );
+      return jsonResponse({
+        agents: [
+          {
+            label: "default",
+            available: totalSlots > 0,
+            slots_total: totalSlots,
+            slots_free: Math.max(0, totalSlots - activeSlots),
+          },
+        ],
+        accepted_request: {
+          model_hint: true,
+          timeout_ms: false,
+          allowed_tools: true,
+          output_schema: true,
+        },
+        local_capacity: {
+          workers_alive: aliveWorkers.length,
+          slots_total: totalSlots,
+          slots_free: Math.max(0, totalSlots - activeSlots),
+        },
+      });
+    }
+
+    // ── POST /api/v1/agents/run (Submitter) ──
+    if (request.method === "POST" && path === "/api/v1/agents/run") {
+      const body = parsedBody ?? {};
+      const prompt = typeof body.prompt === "string" ? body.prompt : "";
+      const agent = typeof body.agent === "string" ? body.agent : "";
+      if (!prompt.trim() || !agent.trim()) {
+        return jsonResponse(
+          { code: "invalid_request", message: "prompt and agent must be non-empty" },
+          400,
+        );
+      }
+      const workers = this.buildWorkerSnapshots().filter((w) => w.alive === true);
+      if (workers.length === 0) {
+        return jsonResponse(
+          { code: "no_workers", message: "no live execution capacity is available" },
+          503,
+        );
+      }
+      const runId = makeId("run", nowMs, this.rngHexFn());
+      const res = await this.admitProgramOrBundle({
+        body: {
+          execution_id: runId,
+          workflow_name: "api.agent_run",
+          repo: typeof body.repo === "string" ? body.repo : undefined,
+          stage_ids: ["agent_turn"],
+          inputs: { prompt, agent, model_hint: body.model_hint ?? null },
+        },
+        principal: auth.principal,
+        scope: auth.scope,
+        spendCapMicros: auth.spendCapMicros,
+        nowMs,
+        auditRoute: "/api/v1/agents/run",
+      });
+      if (!res.ok) {
+        return jsonResponse({ code: res.code, message: res.message }, res.status);
+      }
+      return jsonResponse(
+        {
+          run_id: runId,
+          execution_id: runId,
+          agent,
+          status: "pending",
+        },
+        200,
+      );
+    }
+
+    // ── GET /api/v1/triggers (Viewer) ──
+    if (request.method === "GET" && path === "/api/v1/triggers") {
+      const rows = this.sql.exec("SELECT * FROM triggers ORDER BY created_at_ms ASC, trigger_id ASC");
+      return jsonResponse(rows.map((r) => this.formatTriggerRow(r)));
+    }
+
+    // ── POST /api/v1/triggers (Admin) ──
+    if (request.method === "POST" && path === "/api/v1/triggers") {
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      return this.handleCreateTrigger(parsed.body, auth.principal, auth.scope, nowMs);
+    }
+
+    // ── DELETE /api/v1/triggers/:id (Admin) ──
+    const deleteTriggerMatch = /^\/api\/v1\/triggers\/([^/]+)$/.exec(path);
+    if (request.method === "DELETE" && deleteTriggerMatch) {
+      const triggerId = decodeURIComponent(deleteTriggerMatch[1]);
+      let deleted = false;
+      this.inTransaction(() => {
+        this.sql.exec("DELETE FROM triggers WHERE trigger_id = ?", triggerId);
+        deleted = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1;
+        if (deleted) {
+          this.recordAudit(
+            nowMs,
+            auth.principal,
+            auth.scope,
+            "DELETE",
+            "/api/v1/triggers/:id",
+            "allow",
+            triggerId,
+            "deleted trigger",
+          );
+        }
+      });
+      if (!deleted) {
+        return jsonResponse({ code: "not_found", message: `trigger '${triggerId}' not found` }, 404);
+      }
+      await this.scheduleNextAlarm();
+      return new Response(null, { status: 204 });
+    }
+
+    // ── POST /api/v1/admin/backup (Admin) ──
+    if (request.method === "POST" && path === "/api/v1/admin/backup") {
+      return this.handleAdminBackup(auth.principal, auth.scope, nowMs);
+    }
+
+    // ── GET /api/v1/events (Viewer SSE — preserved for CLI/SDK `--watch`) ──
+    if (request.method === "GET" && path === "/api/v1/events") {
+      const filterExecId = url.searchParams.get("execution_id");
+      const sinceRaw = url.searchParams.get("since");
+      const sinceSeq =
+        sinceRaw !== null && Number.isFinite(Number(sinceRaw)) ? Math.floor(Number(sinceRaw)) : null;
+      const transitions = filterExecId
+        ? sinceSeq !== null
+          ? this.sql.exec(
+              "SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms FROM execution_transitions WHERE execution_id = ? AND seq > ? ORDER BY seq ASC LIMIT 100",
+              filterExecId,
+              sinceSeq,
+            )
+          : this.sql.exec(
+              "SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms FROM execution_transitions WHERE execution_id = ? ORDER BY seq ASC LIMIT 100",
+              filterExecId,
+            )
+        : this.sql.exec(
+            "SELECT execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms FROM execution_transitions ORDER BY recorded_at_ms ASC, seq ASC LIMIT 100",
+          );
       const chunks = transitions
-        .map((t) => `event: transition\ndata: ${JSON.stringify(t)}\n\n`)
+        .map((t) => `id: ${Number(t.seq)}\nevent: transition\ndata: ${JSON.stringify(t)}\n\n`)
         .join("");
       return new Response(chunks || ": keepalive\n\n", {
         status: 200,
@@ -2113,7 +5561,740 @@ export class ControlDOEngine {
     return jsonResponse({ code: "not_found", message: `unknown route ${request.method} ${path}` }, 404);
   }
 
-  private resolveGateRow(
+  private async handleContentPlaneRequest(
+    request: Request,
+    path: string,
+    nowMs: number,
+  ): Promise<Response> {
+    // Refuse inline blob/object proxy paths fail-closed: ControlDO NEVER buffers blob bytes in RAM.
+    if (
+      path.startsWith("/content/v1/blobs/") ||
+      path.startsWith("/content/v1/objects/") ||
+      path.startsWith("/objects/")
+    ) {
+      return jsonResponse(
+        {
+          code: "presigned_r2_required",
+          message:
+            "ControlDO does not proxy inline blobs; use POST /content/v1/presign/{put,commit,get}/{sha256}",
+        },
+        410,
+      );
+    }
+
+    // Verify Ed25519 API bearer token via WASM without triggering workflow/repo submit gates.
+    const isMutating = path.startsWith("/content/v1/presign/put/") || path.startsWith("/content/v1/presign/commit/");
+    const auth = this.authorize(
+      request,
+      isMutating ? "/api/v1/executions/content/external-inputs" : "/api/v1/version",
+      nowMs,
+    );
+    if (!auth.ok) return auth.response;
+
+    const presignMatch = /^\/content\/v1\/presign\/(get|put|commit)\/([^/]+)$/.exec(path);
+    if (request.method === "POST" && presignMatch) {
+      const action = presignMatch[1];
+      const sha = normalizeSha256ObjectId(decodeURIComponent(presignMatch[2]));
+      if (!sha) {
+        return jsonResponse(
+          { code: "invalid_object_id", message: "expected 64-hex SHA-256 object id" },
+          400,
+        );
+      }
+      const r2 = this.getR2Config();
+      if (!r2) {
+        return jsonResponse(
+          { code: "r2_not_configured", message: "R2 presigned content plane is not configured" },
+          503,
+        );
+      }
+
+      if (action === "put") {
+        const parsed = await parseJsonObject(request, false);
+        if (!parsed.ok) return parsed.response;
+        const sizeBytes = Number(parsed.body.size_bytes);
+        if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+          return jsonResponse(
+            { code: "invalid_request", message: "size_bytes must be a non-negative integer" },
+            400,
+          );
+        }
+        const signed = await presignR2Request({
+          endpoint: r2.endpoint,
+          bucket: r2.bucket,
+          region: r2.region,
+          accessKeyId: r2.accessKeyId,
+          secretAccessKey: r2.secretAccessKey,
+          objectKey: casObjectKey(sha),
+          method: "PUT",
+          expiresSeconds: PRESIGN_EXPIRES_SECONDS,
+          nowMs,
+          putIntegrity: { contentLength: sizeBytes, contentSha256Hex: sha },
+        });
+        return jsonResponse({
+          protocol_version: CONTENT_PROTOCOL_VERSION,
+          method: "PUT",
+          url: signed.url,
+          required_headers: signed.requiredHeaders,
+          expected_address: `${sha}.sha256`,
+          expected_size_bytes: sizeBytes,
+          expires_at_unix: signed.expiresAtUnix,
+        });
+      }
+
+      if (action === "commit") {
+        const parsed = await parseJsonObject(request, false);
+        if (!parsed.ok) return parsed.response;
+        const sizeBytes = Number(parsed.body.size_bytes);
+        if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+          return jsonResponse(
+            { code: "invalid_request", message: "size_bytes must be a non-negative integer" },
+            400,
+          );
+        }
+        const r2Key = casObjectKey(sha);
+        const verdict = await verifyR2CommittedObject({
+          endpoint: r2.endpoint,
+          bucket: r2.bucket,
+          region: r2.region,
+          accessKeyId: r2.accessKeyId,
+          secretAccessKey: r2.secretAccessKey,
+          objectKey: r2Key,
+          expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+          nowMs,
+          expectedSizeBytes: sizeBytes,
+          fetchFn: this.config.r2FetchFn,
+        });
+        if (!verdict.ok) {
+          return jsonResponse(
+            { code: "commit_verification_failed", message: verdict.reason },
+            verdict.status === 404 ? 404 : 409,
+          );
+        }
+        this.sql.exec(
+          `INSERT OR IGNORE INTO cas_objects (sha256, size_bytes, r2_key, created_at_ms)
+           VALUES (?, ?, ?, ?)`,
+          sha,
+          verdict.sizeBytes,
+          r2Key,
+          nowMs,
+        );
+        return jsonResponse({
+          address: `${sha}.sha256`,
+          size_bytes: verdict.sizeBytes,
+          backend: "r2-presigned",
+        });
+      }
+
+      // action === "get"
+      const row = this.sql.exec("SELECT size_bytes FROM cas_objects WHERE sha256 = ?", sha)[0];
+      if (!row) {
+        return jsonResponse(
+          { code: "not_found", message: `CAS object ${sha} not found` },
+          404,
+        );
+      }
+      const signed = await presignR2Request({
+        endpoint: r2.endpoint,
+        bucket: r2.bucket,
+        region: r2.region,
+        accessKeyId: r2.accessKeyId,
+        secretAccessKey: r2.secretAccessKey,
+        objectKey: casObjectKey(sha),
+        method: "GET",
+        expiresSeconds: PRESIGN_EXPIRES_SECONDS,
+        nowMs,
+      });
+      return jsonResponse({
+        protocol_version: CONTENT_PROTOCOL_VERSION,
+        method: "GET",
+        url: signed.url,
+        required_headers: signed.requiredHeaders,
+        expected_address: `${sha}.sha256`,
+        expected_size_bytes: Number(row.size_bytes),
+        expires_at_unix: signed.expiresAtUnix,
+      });
+    }
+
+    const indexMatch = /^\/content\/v1\/index\/(environments|artifacts)\/([^/]+)$/.exec(path);
+    if (request.method === "GET" && indexMatch) {
+      const kind = indexMatch[1];
+      const id = normalizeSha256ObjectId(decodeURIComponent(indexMatch[2]));
+      if (!id) {
+        return jsonResponse({ code: "invalid_id", message: "expected 64-hex content id" }, 400);
+      }
+      const row = this.sql.exec("SELECT sha256, size_bytes FROM cas_objects WHERE sha256 = ?", id)[0];
+      if (!row) {
+        return jsonResponse({ code: "not_found", message: `${kind} entry ${id} not found` }, 404);
+      }
+      if (kind === "environments") {
+        return jsonResponse({
+          object_id_hex: String(row.sha256),
+          size_bytes: Number(row.size_bytes),
+          released: true,
+          root_promoted: true,
+        });
+      }
+      return jsonResponse({
+        object_id_hex: String(row.sha256),
+        size_bytes: Number(row.size_bytes),
+        privacy: "private",
+      });
+    }
+
+    return jsonResponse({ code: "not_found", message: `unknown content route ${request.method} ${path}` }, 404);
+  }
+
+  private formatTriggerRow(r: SqlRow): Record<string, unknown> {
+    const spec = parseJsonSafe<Record<string, unknown>>(r.spec_json, {});
+    const bundle = parseJsonSafe<Record<string, unknown>>(r.workflow_bundle_json, {});
+    const sb = isPlainObject(bundle.source_bundle) ? bundle.source_bundle : null;
+    const filesObj = sb && isPlainObject(sb.files) ? sb.files : {};
+    return {
+      id: String(r.trigger_id),
+      kind: String(r.kind),
+      name: String(r.name),
+      enabled: Number(r.enabled) !== 0,
+      github: spec.github ?? null,
+      cron: spec.cron ?? null,
+      next_fire_ms: r.next_fire_ms !== null ? Number(r.next_fire_ms) : null,
+      next_fire_at:
+        r.next_fire_ms !== null ? new Date(Number(r.next_fire_ms)).toISOString() : null,
+      last_fired_ms: r.last_fired_ms !== null ? Number(r.last_fired_ms) : null,
+      source_bundle: sb
+        ? {
+            entry: sb.entry ?? null,
+            digest: sb.digest ?? null,
+            files: Object.keys(filesObj),
+          }
+        : null,
+      params: spec.params ?? {},
+      event_params: spec.event_params ?? {},
+      target: spec.target ?? null,
+      created_at_ms: Number(r.created_at_ms),
+    };
+  }
+
+  private async handleCreateTrigger(
+    body: Record<string, unknown>,
+    principal: string,
+    scope: string,
+    nowMs: number,
+  ): Promise<Response> {
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    if (!id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
+      return jsonResponse(
+        { code: "invalid_trigger", message: "trigger id must match [a-z0-9][a-z0-9_-]{0,63}" },
+        400,
+      );
+    }
+    const hasGithub = isPlainObject(body.github);
+    const hasCron = typeof body.cron === "string" && body.cron.trim().length > 0;
+    if (hasGithub === hasCron) {
+      return jsonResponse(
+        { code: "invalid_trigger", message: "trigger must specify exactly one of 'github' or 'cron'" },
+        400,
+      );
+    }
+    if (!isPlainObject(body.source_bundle) && typeof body.program_json !== "string" && !isPlainObject(body.program)) {
+      return jsonResponse(
+        { code: "invalid_trigger", message: "trigger must carry source_bundle or program_json" },
+        400,
+      );
+    }
+
+    let nextFireMs: number | null = null;
+    const kind = hasCron ? "cron" : "github";
+    if (hasCron) {
+      const cronExpr = String(body.cron).trim();
+      const cronResp = this.wasm<{
+        outcome: string;
+        next_fire_at_ms?: number;
+        code?: string;
+        reason?: string;
+      }>({
+        op: "next_cron_fire",
+        expression: cronExpr,
+        now_ms: nowMs,
+      });
+      if (cronResp.outcome !== "scheduled" || typeof cronResp.next_fire_at_ms !== "number") {
+        return jsonResponse(
+          {
+            code: cronResp.code ?? "invalid_cron_expression",
+            message: cronResp.reason ?? "invalid cron expression",
+          },
+          400,
+        );
+      }
+      nextFireMs = cronResp.next_fire_at_ms;
+    } else {
+      const gh = body.github as Record<string, unknown>;
+      if (typeof gh.event !== "string" || !gh.event.trim()) {
+        return jsonResponse(
+          { code: "invalid_trigger", message: "github.event must be a non-empty string" },
+          400,
+        );
+      }
+      if (
+        gh.event === "issue_comment" &&
+        (!Array.isArray(gh.author_associations) || gh.author_associations.length === 0)
+      ) {
+        return jsonResponse(
+          {
+            code: "invalid_trigger",
+            message: "issue_comment trigger requires non-empty github.author_associations",
+          },
+          400,
+        );
+      }
+    }
+
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : id;
+    const spec = {
+      ...(hasGithub ? { github: body.github } : {}),
+      ...(hasCron ? { cron: String(body.cron).trim() } : {}),
+      params: isPlainObject(body.params) ? body.params : {},
+      event_params: isPlainObject(body.event_params) ? body.event_params : {},
+      ...(typeof body.target === "string" ? { target: body.target } : {}),
+    };
+    const workflowBundle = {
+      ...(isPlainObject(body.source_bundle) ? { source_bundle: body.source_bundle } : {}),
+      ...(typeof body.program_json === "string" ? { program_json: body.program_json } : {}),
+      ...(isPlainObject(body.program) ? { program: body.program } : {}),
+    };
+    const enabled = body.enabled === false ? 0 : 1;
+
+    this.inTransaction(() => {
+      this.sql.exec(
+        `INSERT INTO triggers (
+           trigger_id, kind, name, spec_json, workflow_bundle_json, enabled, next_fire_ms, created_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(trigger_id) DO UPDATE SET
+           kind = excluded.kind,
+           name = excluded.name,
+           spec_json = excluded.spec_json,
+           workflow_bundle_json = excluded.workflow_bundle_json,
+           enabled = excluded.enabled,
+           next_fire_ms = excluded.next_fire_ms`,
+        id,
+        kind,
+        name,
+        JSON.stringify(spec),
+        JSON.stringify(workflowBundle),
+        enabled,
+        nextFireMs,
+        nowMs,
+      );
+      this.recordAudit(
+        nowMs,
+        principal,
+        scope,
+        "POST",
+        "/api/v1/triggers",
+        "allow",
+        id,
+        `registered ${kind} trigger`,
+      );
+    });
+
+    if (nextFireMs !== null) {
+      await this.scheduleNextAlarm();
+    }
+    const row = this.sql.exec("SELECT * FROM triggers WHERE trigger_id = ?", id)[0];
+    return jsonResponse(this.formatTriggerRow(row), 201);
+  }
+
+  private async handleGitHubWebhook(request: Request, nowMs: number): Promise<Response> {
+    const secret = (this.config.githubWebhookSecret ?? "").trim();
+    if (!secret) {
+      return jsonResponse(
+        {
+          code: "webhook_not_configured",
+          message: "KATA_GITHUB_WEBHOOK_SECRET is not configured; refusing all webhook deliveries",
+        },
+        503,
+      );
+    }
+
+    const declaredLen = request.headers.get("content-length");
+    if (declaredLen !== null && Number(declaredLen) > MAX_GITHUB_WEBHOOK_BYTES) {
+      return jsonResponse(
+        {
+          code: "payload_too_large",
+          message: `GitHub webhook payload exceeds ${MAX_GITHUB_WEBHOOK_BYTES} bytes`,
+        },
+        413,
+      );
+    }
+
+    let bodyBytes: Uint8Array;
+    try {
+      const ab = await request.arrayBuffer();
+      bodyBytes = new Uint8Array(ab);
+    } catch {
+      return jsonResponse({ code: "invalid_body", message: "failed to read webhook body" }, 400);
+    }
+    if (bodyBytes.byteLength > MAX_GITHUB_WEBHOOK_BYTES) {
+      return jsonResponse(
+        {
+          code: "payload_too_large",
+          message: `GitHub webhook payload exceeds ${MAX_GITHUB_WEBHOOK_BYTES} bytes`,
+        },
+        413,
+      );
+    }
+
+    const sigOk = await verifyGitHubHmacSha256(
+      secret,
+      request.headers.get("x-hub-signature-256"),
+      bodyBytes,
+    );
+    if (!sigOk) {
+      return jsonResponse(
+        { code: "invalid_signature", message: "GitHub X-Hub-Signature-256 verification failed" },
+        401,
+      );
+    }
+
+    const deliveryId = (request.headers.get("x-github-delivery") ?? "").trim();
+    if (!deliveryId || deliveryId.length > 128 || /[\x00-\x1f\x7f\s]/.test(deliveryId)) {
+      return jsonResponse(
+        { code: "missing_delivery_id", message: "valid X-GitHub-Delivery header is required" },
+        400,
+      );
+    }
+    const eventName = (request.headers.get("x-github-event") ?? "").trim().toLowerCase();
+    if (!eventName) {
+      return jsonResponse(
+        { code: "missing_event", message: "X-GitHub-Event header is required" },
+        400,
+      );
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
+      if (!isPlainObject(parsed)) {
+        return jsonResponse({ code: "invalid_json", message: "webhook body must be a JSON object" }, 400);
+      }
+      payload = parsed;
+    } catch {
+      return jsonResponse({ code: "invalid_json", message: "webhook body is not valid JSON" }, 400);
+    }
+
+    if (eventName === "ping") {
+      return jsonResponse({ ok: true, event: "ping", delivery_id: deliveryId }, 200);
+    }
+
+    // Deduplicate X-GitHub-Delivery atomically in webhook_deliveries.
+    const existingRows = this.sql.exec(
+      "SELECT delivery_id, trigger_id, execution_id FROM webhook_deliveries WHERE delivery_id = ?",
+      deliveryId,
+    );
+    if (existingRows.length > 0) {
+      return jsonResponse(
+        {
+          ok: true,
+          duplicate: true,
+          delivery_id: deliveryId,
+          execution_id: existingRows[0].execution_id ? String(existingRows[0].execution_id) : null,
+        },
+        200,
+      );
+    }
+
+    const action = typeof payload.action === "string" ? payload.action : "";
+    const repoObj = isPlainObject(payload.repository) ? payload.repository : null;
+    const repoFullName = typeof repoObj?.full_name === "string" ? repoObj.full_name : "";
+    const prObj = isPlainObject(payload.pull_request) ? payload.pull_request : null;
+    const issueObj = isPlainObject(payload.issue) ? payload.issue : null;
+    const commentObj = isPlainObject(payload.comment) ? payload.comment : null;
+    const rawLabels = Array.isArray(prObj?.labels)
+      ? prObj.labels
+      : Array.isArray(issueObj?.labels)
+        ? issueObj.labels
+        : [];
+    const labelNames = rawLabels
+      .map((l) => (isPlainObject(l) && typeof l.name === "string" ? l.name : ""))
+      .filter(Boolean);
+    const authorAssoc = String(
+      commentObj?.author_association ??
+        prObj?.author_association ??
+        issueObj?.author_association ??
+        "",
+    ).toUpperCase();
+    const commentBody = typeof commentObj?.body === "string" ? commentObj.body : "";
+    const firstCommentLine = commentBody.split(/\r?\n/, 1)[0]?.trim() ?? "";
+
+    const triggerRows = this.sql.exec(
+      "SELECT * FROM triggers WHERE kind = 'github' AND enabled = 1 ORDER BY created_at_ms ASC, trigger_id ASC",
+    );
+    const matched: SqlRow[] = [];
+    for (const row of triggerRows) {
+      const spec = parseJsonSafe<Record<string, unknown>>(row.spec_json, {});
+      const gh = isPlainObject(spec.github) ? spec.github : null;
+      if (!gh) continue;
+      if (String(gh.event ?? "").toLowerCase() !== eventName) continue;
+      if (Array.isArray(gh.actions) && gh.actions.length > 0 && !gh.actions.includes(action)) {
+        continue;
+      }
+      if (
+        Array.isArray(gh.repos) &&
+        gh.repos.length > 0 &&
+        !gh.repos.some((r) => typeof r === "string" && r.toLowerCase() === repoFullName.toLowerCase())
+      ) {
+        continue;
+      }
+      if (
+        Array.isArray(gh.labels) &&
+        gh.labels.length > 0 &&
+        !gh.labels.some((l) => typeof l === "string" && labelNames.includes(l))
+      ) {
+        continue;
+      }
+      if (
+        Array.isArray(gh.author_associations) &&
+        gh.author_associations.length > 0 &&
+        !gh.author_associations.some(
+          (a) => typeof a === "string" && a.toUpperCase() === authorAssoc,
+        )
+      ) {
+        continue;
+      }
+      if (typeof gh.command === "string" && gh.command.trim()) {
+        const cmd = gh.command.trim();
+        if (firstCommentLine !== cmd && !firstCommentLine.startsWith(`${cmd} `)) {
+          continue;
+        }
+      }
+      matched.push(row);
+    }
+
+    let claimed = false;
+    this.inTransaction(() => {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO webhook_deliveries (delivery_id, source, trigger_id, execution_id, received_at_ms)
+         VALUES (?, 'github', ?, NULL, ?)`,
+        deliveryId,
+        matched.length > 0 ? String(matched[0].trigger_id) : null,
+        nowMs,
+      );
+      claimed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0) === 1;
+    });
+    if (!claimed) {
+      return jsonResponse({ ok: true, duplicate: true, delivery_id: deliveryId }, 200);
+    }
+
+    const admissions: Array<Record<string, unknown>> = [];
+    for (const row of matched) {
+      const triggerId = String(row.trigger_id);
+      const spec = parseJsonSafe<Record<string, unknown>>(row.spec_json, {});
+      const bundle = parseJsonSafe<Record<string, unknown>>(row.workflow_bundle_json, {});
+      const params: Record<string, unknown> = {
+        ...(isPlainObject(spec.params) ? spec.params : {}),
+      };
+      const ghEventCtx: Record<string, unknown> = {
+        event: eventName,
+        action,
+        repo: repoFullName,
+        delivery_id: deliveryId,
+        pr_number: typeof prObj?.number === "number" ? prObj.number : typeof issueObj?.number === "number" ? issueObj.number : null,
+      };
+      if (isPlainObject(spec.event_params)) {
+        for (const [paramName, fieldName] of Object.entries(spec.event_params)) {
+          if (typeof fieldName === "string" && fieldName in ghEventCtx) {
+            params[paramName] = ghEventCtx[fieldName];
+          }
+        }
+      }
+      const submitted = await this.admitProgramOrBundle({
+        body: {
+          ...bundle,
+          params,
+          ...(repoFullName ? { repo: repoFullName } : {}),
+          ...(typeof spec.target === "string" ? { target: spec.target } : {}),
+        },
+        principal: `webhook:github:${triggerId}`,
+        scope: "admin",
+        spendCapMicros: null,
+        nowMs,
+        auditRoute: "/api/v1/webhooks/github",
+      });
+      if (submitted.ok) {
+        this.sql.exec(
+          "UPDATE webhook_deliveries SET trigger_id = ?, execution_id = ? WHERE delivery_id = ?",
+          triggerId,
+          submitted.executionId,
+          deliveryId,
+        );
+        admissions.push({
+          trigger_id: triggerId,
+          status: "admitted",
+          execution_id: submitted.executionId,
+        });
+      } else {
+        admissions.push({
+          trigger_id: triggerId,
+          status: "refused",
+          detail: submitted.message,
+        });
+      }
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        duplicate: false,
+        delivery_id: deliveryId,
+        event: eventName,
+        matched_triggers: matched.length,
+        admissions,
+      },
+      202,
+    );
+  }
+
+  private async handleAdminBackup(
+    principal: string,
+    scope: string,
+    nowMs: number,
+  ): Promise<Response> {
+    const r2 = this.getR2Config();
+    if (!r2) {
+      return jsonResponse(
+        { code: "r2_not_configured", message: "R2 backup target is not configured" },
+        503,
+      );
+    }
+
+    const backupId = `do-${nowMs}-${this.rngHexFn().slice(0, 12)}`;
+    const snapshotKey = `backups/${backupId}/snapshot.json`;
+    const manifestKey = `backups/${backupId}/backup-manifest.json`;
+
+    // Export all non-secret DO SQLite tables atomically inside transactionSync (ZERO private keys/secrets!).
+    const exportedTables: Record<string, SqlRow[]> = {};
+    const tableCounts: Record<string, number> = {};
+    let meta = { generation: 1, incarnation: 1, admissionSeq: 0 };
+    this.inTransaction(() => {
+      meta = this.getControlMeta();
+      for (const tableName of BACKUP_EXPORT_TABLES) {
+        const rows = this.sql.exec(`SELECT * FROM ${tableName}`);
+        exportedTables[tableName] = rows;
+        tableCounts[tableName] = rows.length;
+      }
+    });
+
+    const snapshotPayload = {
+      backup_id: backupId,
+      created_at_ms: nowMs,
+      schema_version: CONTROL_DO_SCHEMA_VERSION,
+      control_generation: meta.generation,
+      control_incarnation: meta.incarnation,
+      tables: exportedTables,
+    };
+    const snapshotBytes = new TextEncoder().encode(JSON.stringify(snapshotPayload));
+    const snapshotSha256 = await sha256HexBytes(snapshotBytes);
+
+    const doFetch = this.config.r2FetchFn ?? fetch;
+
+    // 1. Upload snapshot.json FIRST with SigV4-signed content-length + x-amz-content-sha256.
+    const signedSnap = await presignR2Request({
+      endpoint: r2.endpoint,
+      bucket: r2.bucket,
+      region: r2.region,
+      accessKeyId: r2.accessKeyId,
+      secretAccessKey: r2.secretAccessKey,
+      objectKey: snapshotKey,
+      method: "PUT",
+      expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+      nowMs,
+      putIntegrity: { contentLength: snapshotBytes.byteLength, contentSha256Hex: snapshotSha256 },
+    });
+    const snapResp = await doFetch(signedSnap.url, {
+      method: "PUT",
+      headers: {
+        ...signedSnap.requiredHeaders,
+        "content-type": "application/json",
+      },
+      body: snapshotBytes as BodyInit,
+    });
+    if (!snapResp.ok) {
+      return jsonResponse(
+        {
+          code: "backup_upload_failed",
+          message: `R2 snapshot PUT failed with HTTP ${snapResp.status}`,
+        },
+        502,
+      );
+    }
+
+    // 2. Upload commit-point backup-manifest.json LAST so partial backups are never visible as complete.
+    const manifestPayload = {
+      backup_id: backupId,
+      created_at_ms: nowMs,
+      schema_version: CONTROL_DO_SCHEMA_VERSION,
+      control_generation: meta.generation,
+      control_incarnation: meta.incarnation,
+      snapshot_key: snapshotKey,
+      snapshot_sha256: snapshotSha256,
+      snapshot_size_bytes: snapshotBytes.byteLength,
+      table_counts: tableCounts,
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifestPayload));
+    const manifestSha256 = await sha256HexBytes(manifestBytes);
+    const signedManifest = await presignR2Request({
+      endpoint: r2.endpoint,
+      bucket: r2.bucket,
+      region: r2.region,
+      accessKeyId: r2.accessKeyId,
+      secretAccessKey: r2.secretAccessKey,
+      objectKey: manifestKey,
+      method: "PUT",
+      expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+      nowMs,
+      putIntegrity: { contentLength: manifestBytes.byteLength, contentSha256Hex: manifestSha256 },
+    });
+    const manifestResp = await doFetch(signedManifest.url, {
+      method: "PUT",
+      headers: {
+        ...signedManifest.requiredHeaders,
+        "content-type": "application/json",
+      },
+      body: manifestBytes as BodyInit,
+    });
+    if (!manifestResp.ok) {
+      return jsonResponse(
+        {
+          code: "backup_manifest_failed",
+          message: `R2 manifest PUT failed with HTTP ${manifestResp.status}`,
+        },
+        502,
+      );
+    }
+
+    this.recordAudit(
+      nowMs,
+      principal,
+      scope,
+      "POST",
+      "/api/v1/admin/backup",
+      "allow",
+      backupId,
+      `snapshot=${snapshotKey} sha256=${snapshotSha256.slice(0, 16)}`,
+    );
+
+    return jsonResponse({
+      backup_id: backupId,
+      snapshot_key: snapshotKey,
+      manifest_key: manifestKey,
+      snapshot_sha256: snapshotSha256,
+      snapshot_size_bytes: snapshotBytes.byteLength,
+      created_at_ms: nowMs,
+      table_counts: tableCounts,
+    });
+  }
+
+  private async resolveGateRow(
     gateRow: SqlRow,
     approved: boolean,
     guidance: string | null,
@@ -2121,9 +6302,120 @@ export class ControlDOEngine {
     scope: string,
     route: string,
     nowMs: number,
-  ): Response {
+  ): Promise<Response> {
     const execId = String(gateRow.execution_id);
     const gateId = String(gateRow.gate_id);
+    const execRow = this.sql.exec(
+      "SELECT stepper_snapshot_json FROM executions WHERE execution_id = ?",
+      execId,
+    )[0];
+    if (!execRow) {
+      return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
+    }
+
+    // Stepper-backed executions resolve gates directly via WASM `step_dag` (`ApprovalDecided`).
+    if (execRow.stepper_snapshot_json) {
+      if (guidance !== null) {
+        const errMsg = validateGuidanceText(guidance);
+        if (errMsg) {
+          return jsonResponse({ code: "invalid_guidance", message: errMsg }, 400);
+        }
+      }
+      if (String(gateRow.status) !== "pending") {
+        return jsonResponse(
+          { code: "gate_already_resolved", message: `approval gate ${gateId} already resolved` },
+          409,
+        );
+      }
+
+      const guidanceBytes = guidance !== null ? new TextEncoder().encode(guidance).byteLength : null;
+      const guidanceDigest =
+        guidance !== null ? await sha256HexBytes(new TextEncoder().encode(guidance)) : null;
+
+      try {
+        this.inTransaction(() => {
+          this.sql.exec(
+            `UPDATE execution_approvals
+             SET status = ?, decided_at_ms = ?, decided_by = ?, guidance = ?, guidance_bytes = ?, guidance_digest = ?
+             WHERE gate_id = ? AND status = 'pending'`,
+            approved ? "approved" : "rejected",
+            nowMs,
+            principal,
+            guidance,
+            guidanceBytes,
+            guidanceDigest,
+            gateId,
+          );
+          const changed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0);
+          if (changed !== 1) {
+            throw new GateAlreadyResolvedError(gateId);
+          }
+          if (guidance !== null && guidanceBytes !== null && guidanceDigest !== null) {
+            const maxSeqRow = this.sql.exec(
+              "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_steering WHERE execution_id = ?",
+              execId,
+            )[0];
+            const nextSeq = Number(maxSeqRow?.m ?? 0) + 1;
+            this.sql.exec(
+              `INSERT INTO execution_steering (
+                 execution_id, seq, kind, assignment_id, guidance, guidance_bytes,
+                 guidance_digest, principal, delivered_to_worker, recorded_at_ms
+               ) VALUES (?, ?, 'approval_guidance', ?, ?, ?, ?, ?, NULL, ?)`,
+              execId,
+              nextSeq,
+              String(gateRow.assignment_id),
+              guidance,
+              guidanceBytes,
+              guidanceDigest,
+              principal,
+              nowMs,
+            );
+          }
+          this.recordAudit(
+            nowMs,
+            principal,
+            scope,
+            "POST",
+            route,
+            "allow",
+            gateId,
+            approved ? "approved" : "rejected",
+          );
+        });
+      } catch (err) {
+        if (err instanceof GateAlreadyResolvedError) {
+          return jsonResponse({ code: "gate_already_resolved", message: err.message }, 409);
+        }
+        throw err;
+      }
+
+      const stepRes = await this.stepExecution(
+        execId,
+        {
+          event: "approval_decided",
+          gate_id: gateId,
+          approved,
+          principal,
+          ...(guidance !== null ? { guidance } : {}),
+        },
+        nowMs,
+      );
+      return jsonResponse({
+        status: approved ? "approved" : "rejected",
+        gate: {
+          gate_id: gateId,
+          execution_id: execId,
+          assignment_id: String(gateRow.assignment_id),
+          stage_name: String(gateRow.stage_name),
+          status: approved ? "approved" : "rejected",
+          decided_by: principal,
+          decided_at_ms: nowMs,
+          ...(guidance !== null ? { guidance, guidance_bytes: guidanceBytes, guidance_digest: guidanceDigest } : {}),
+        },
+        execution: stepRes?.snapshot ?? null,
+      });
+    }
+
     const exec = this.loadExecutionState(execId);
     if (!exec) {
       return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
@@ -2219,6 +6511,7 @@ export class ControlDOEngine {
     }
 
     return jsonResponse({
+      status: approved ? "approved" : "rejected",
       gate: updatedGate,
       execution: resp.execution,
       ...(resp.steering ? { steering: resp.steering } : {}),
@@ -2273,6 +6566,12 @@ export class ControlDO {
         renewIntervalMs: env.KATA_RENEW_INTERVAL_MS ? Number(env.KATA_RENEW_INTERVAL_MS) : 5_000,
         pinnedEffectsPeerPubkeysHex: parseCsvList(env.KATA_EFFECTS_PEER_PUBKEYS_HEX),
         pinnedGatewayPeerPubkeysHex: parsePinnedGatewayPubkeys(env.KATA_GATEWAY_PEER_PUBKEYS_HEX),
+        r2Endpoint: env.R2_ENDPOINT || null,
+        r2Bucket: env.R2_BUCKET || null,
+        r2Region: env.R2_REGION || null,
+        r2AccessKeyId: env.R2_ACCESS_KEY_ID || null,
+        r2SecretAccessKey: env.R2_SECRET_ACCESS_KEY || null,
+        githubWebhookSecret: env.KATA_GITHUB_WEBHOOK_SECRET || null,
       },
       { setAlarm: (ts) => state.storage.setAlarm(ts) },
       wsHost,
@@ -2286,8 +6585,23 @@ export class ControlDO {
       upgrade === "websocket" &&
       (url.pathname === "/internal/node-ws" ||
         url.pathname === "/internal/effects-ws" ||
-        url.pathname === "/internal/gateway-ws")
+        url.pathname === "/internal/gateway-ws" ||
+        url.pathname === "/api/v1/events/ws")
     ) {
+      if (
+        url.pathname === "/api/v1/events/ws" &&
+        (url.searchParams.has("token") ||
+          url.searchParams.has("authorization") ||
+          url.searchParams.has("bearer"))
+      ) {
+        return jsonResponse(
+          {
+            code: "query_token_forbidden",
+            message: "bearer tokens must be sent in the initial WebSocket auth frame, never in query params",
+          },
+          400,
+        );
+      }
       const PairCtor = (globalThis as unknown as { WebSocketPair?: new () => [unknown, WebSocketLike] })
         .WebSocketPair;
       if (!PairCtor) {
@@ -2299,13 +6613,17 @@ export class ControlDO {
       const pair = new PairCtor();
       const client = pair[0];
       const server = pair[1];
-      const kind =
-        url.pathname === "/internal/node-ws"
-          ? "node"
-          : url.pathname === "/internal/effects-ws"
-            ? "effects"
-            : "gateway";
-      this.engine.acceptInternalWebSocket(kind, server);
+      if (url.pathname === "/api/v1/events/ws") {
+        this.engine.acceptEventsWebSocket(server);
+      } else {
+        const kind =
+          url.pathname === "/internal/node-ws"
+            ? "node"
+            : url.pathname === "/internal/effects-ws"
+              ? "effects"
+              : "gateway";
+        this.engine.acceptInternalWebSocket(kind, server);
+      }
       return new Response(null, { status: 101, webSocket: client } as ResponseInit);
     }
 
@@ -2325,6 +6643,6 @@ export class ControlDO {
   }
 
   async alarm(): Promise<void> {
-    await this.engine.sweepExpiredLeases();
+    await this.engine.runAlarm();
   }
 }

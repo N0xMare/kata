@@ -21,9 +21,23 @@ import {
   type DurableObjectStateLike,
 } from "./control-do.ts";
 
+export interface BundledWebAssets {
+  indexHtml: string;
+  appJs: string;
+  appCss: string;
+}
+
 // Replaced by `deploy.mjs` with `import BUNDLED_CONTROL_WASM from "./control_wasm.wasm";`
 // when bundling for Cloudflare Workers (`workerd`).
 const BUNDLED_CONTROL_WASM: WebAssembly.Module | null = null;
+
+// Replaced by `deploy.mjs` with `import BUNDLED_WEB_ASSETS from "./web-assets.js";`
+// when bundling for Cloudflare Workers (`workerd`).
+const BUNDLED_WEB_ASSETS: BundledWebAssets = { indexHtml: "", appJs: "", appCss: "" };
+
+const COCKPIT_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+  "connect-src 'self' wss: ws:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 export class ControlDO extends BaseControlDO {
   constructor(state: DurableObjectStateLike, env: ControlDOEnv) {
@@ -63,6 +77,8 @@ export interface ControlWorkerEnv extends ControlDOEnv {
 export interface EdgeAccessVerifierOptions {
   nowSecFn?: () => number;
   fetchJwksFn?: (certsUrl: string) => Promise<{ keys: CfAccessJwk[] }>;
+  /** Optional static Cockpit UI asset override (offline unit tests). */
+  webAssets?: BundledWebAssets;
 }
 
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -258,6 +274,9 @@ export async function verifyEdgeAccess(
   options: EdgeAccessVerifierOptions = {},
 ): Promise<Response | null> {
   if (request.method === "GET" && path === "/api/v1/health") return null;
+  // GitHub webhooks authenticate via constant-time HMAC-SHA256 `X-Hub-Signature-256`
+  // inside ControlDO and cannot carry Cloudflare Access headers.
+  if (request.method === "POST" && path === "/api/v1/webhooks/github") return null;
 
   // Fail closed by default: only explicit REQUIRE_CF_ACCESS="false" opts out (tests only).
   if ((env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() === "false") {
@@ -333,6 +352,70 @@ export async function verifyEdgeAccess(
   );
 }
 
+function serveStaticCockpitAsset(path: string, assets: BundledWebAssets): Response {
+  const baseHeaders: Record<string, string> = {
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+  };
+  if (path === "/" || path === "/index.html") {
+    if (!assets.indexHtml) {
+      return new Response(
+        JSON.stringify({
+          code: "ui_not_bundled",
+          message: "Cockpit UI assets were not bundled into this Worker",
+        }),
+        { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
+      );
+    }
+    return new Response(assets.indexHtml, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy": COCKPIT_CSP,
+      },
+    });
+  }
+  if (path === "/assets/app.js") {
+    if (!assets.appJs) {
+      return new Response(
+        JSON.stringify({ code: "not_found", message: "Cockpit JS bundle not present" }),
+        { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
+      );
+    }
+    return new Response(assets.appJs, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "content-type": "application/javascript; charset=utf-8",
+        "cache-control": "public, max-age=31536000, immutable",
+      },
+    });
+  }
+  if (path === "/assets/app.css") {
+    if (!assets.appCss) {
+      return new Response(
+        JSON.stringify({ code: "not_found", message: "Cockpit CSS bundle not present" }),
+        { status: 404, headers: { "content-type": "application/json", ...baseHeaders } },
+      );
+    }
+    return new Response(assets.appCss, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "content-type": "text/css; charset=utf-8",
+        "cache-control": "public, max-age=31536000, immutable",
+      },
+    });
+  }
+  return new Response(JSON.stringify({ code: "not_found", message: `unknown UI path ${path}` }), {
+    status: 404,
+    headers: { "content-type": "application/json", ...baseHeaders },
+  });
+}
+
 export function createControlWorkerFetchHandler(
   resolveStub: (env: ControlWorkerEnv) => DurableObjectStubLike,
   options: EdgeAccessVerifierOptions = {},
@@ -346,8 +429,15 @@ export function createControlWorkerFetchHandler(
       path === "/internal/effects-ws" ||
       path === "/internal/gateway-ws";
     const isApi = path.startsWith("/api/v1/");
+    const isContent = path.startsWith("/content/v1/") || path.startsWith("/objects/");
+    const isUiRoute =
+      request.method === "GET" &&
+      (path === "/" ||
+        path === "/index.html" ||
+        path === "/assets/app.js" ||
+        path === "/assets/app.css");
 
-    if (!isApi && !isInternalWs) {
+    if (!isApi && !isInternalWs && !isContent && !isUiRoute) {
       return new Response(
         JSON.stringify({ code: "not_found", message: `unknown control path ${path}` }),
         { status: 404, headers: { "content-type": "application/json" } },
@@ -356,6 +446,33 @@ export function createControlWorkerFetchHandler(
 
     const accessDenied = await verifyEdgeAccess(request, env, path, options);
     if (accessDenied) return accessDenied;
+
+    // Serve static Cockpit UI assets directly from Worker edge with ZERO DO wakeups.
+    if (isUiRoute) {
+      return serveStaticCockpitAsset(path, options.webAssets ?? BUNDLED_WEB_ASSETS);
+    }
+
+    if (path === "/api/v1/events/ws") {
+      if (
+        url.searchParams.has("token") ||
+        url.searchParams.has("authorization") ||
+        url.searchParams.has("bearer")
+      ) {
+        return new Response(
+          JSON.stringify({
+            code: "query_token_forbidden",
+            message: "bearer tokens must be sent in the initial WebSocket auth frame, never in query params",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+        return new Response(
+          JSON.stringify({ code: "upgrade_required", message: "expected WebSocket upgrade" }),
+          { status: 426, headers: { "content-type": "application/json" } },
+        );
+      }
+    }
 
     if (isInternalWs && request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response(

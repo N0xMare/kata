@@ -24,7 +24,7 @@ use crate::escrow::{
 };
 use crate::node::{
     LeaseExpiryDecision, LeaseExpiryRequest, NodeHandshakeOutcome, NodeHelloRequest,
-    compute_compile_bundle_digest, evaluate_lease_expiry, verify_node_hello,
+    compute_compile_bundle_digest_full, evaluate_lease_expiry, verify_node_hello,
 };
 use crate::placement::{PlacementDecision, PlacementNode, PlacementRequest, place_stage};
 use crate::schema::{ControlSchemaSpec, control_schema_spec};
@@ -51,6 +51,12 @@ pub struct PlaceStageCommand {
 pub struct ComputeBundleDigestCommand {
     pub source_files: BTreeMap<String, String>,
     pub entry_file: String,
+    #[serde(default)]
+    pub subworkflows: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expected_program_hash: Option<String>,
+    #[serde(default)]
+    pub deployment_facts_json: Option<String>,
 }
 
 /// Complete tagged command surface accepted by [`dispatch`].
@@ -128,7 +134,13 @@ pub fn dispatch(cmd: ControlCoreCommand) -> ControlCoreResponse {
             ControlCoreResponse::LeaseExpiry(evaluate_lease_expiry(&req))
         }
         ControlCoreCommand::ComputeBundleDigest(req) => ControlCoreResponse::BundleDigest {
-            bundle_digest_hex: compute_compile_bundle_digest(&req.source_files, &req.entry_file),
+            bundle_digest_hex: compute_compile_bundle_digest_full(
+                &req.source_files,
+                &req.entry_file,
+                &req.subworkflows,
+                req.expected_program_hash.as_deref(),
+                req.deployment_facts_json.as_deref(),
+            ),
         },
         ControlCoreCommand::VerifyTunnelHello(req) => {
             ControlCoreResponse::TunnelHandshake(verify_tunnel_hello(&req))
