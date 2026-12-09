@@ -26,6 +26,13 @@
 //!    - **Container 3 (`build_cache = None`):** Fresh container on the same driver has
 //!      `KATA_BUILD_CACHE_URL`, `SCCACHE_WEBDAV_ENDPOINT`, and `SCCACHE_WEBDAV_RW_MODE`
 //!      completely unset and gets connection-refused on `127.0.0.1:19201`.
+//! 3. **Real inside-youki `rustc` + `sccache` proof
+//!    (`starlark_build_cache_accelerates_real_rustc_sccache_inside_youki_live`):**
+//!    Compiles a real multi-module Rust workspace (`katalib` + `katautil` + `demo`)
+//!    via `sccache rustc` inside two consecutive rootless `youki` `Offline` containers
+//!    (`read_write` -> `read_only`) over the scoped WebDAV build-cache proxy, proving
+//!    real WebDAV cache population, zero-write read-only cache hits (`hits > 0`,
+//!    `refused_writes == 0`), and deterministic compiled binary execution.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -34,8 +41,10 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use kata_content_plane::build_cache::{
@@ -66,7 +75,7 @@ use kata_worker::build_cache_bridge::{
     SCCACHE_WEBDAV_RW_MODE_ENV,
 };
 use kata_worker::execution_route::{ExternalProviderAddress, OciRoute};
-use kata_worker::materialize::{BlobSource, StorePathProbe, TreeResolver};
+use kata_worker::materialize::{BlobSource, LocalStorePathProbe, StorePathProbe, TreeResolver};
 use kata_worker::oci_bundle::{BundleMounts, spec_for_as};
 use kata_worker::oci_cgroup::AttemptContainment;
 use kata_worker::oci_driver::{
@@ -78,6 +87,7 @@ use kata_workflow::capsule_assembly::{
     NodeBudgetDefaults, RenderedCommand, assemble_capsule, empty_tree_artifact,
 };
 use parking_lot::Mutex;
+use serde::Deserialize;
 use smol_str::SmolStr;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -149,6 +159,23 @@ fn assemble_stage_capsule(
     stage_name: &str,
     occurrence_byte: u8,
 ) -> Capsule {
+    assemble_stage_capsule_with_budgets(
+        program,
+        stage_name,
+        occurrence_byte,
+        NodeBudgetDefaults {
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 64,
+        },
+    )
+}
+
+fn assemble_stage_capsule_with_budgets(
+    program: &ExecutionProgram,
+    stage_name: &str,
+    occurrence_byte: u8,
+    budgets: NodeBudgetDefaults,
+) -> Capsule {
     let stage_id = StageId(SmolStr::new(stage_name));
     let stage = program
         .stages
@@ -166,10 +193,7 @@ fn assemble_stage_capsule(
         EnvironmentId(hash(3)),
         PlatformRef::new("x86_64-linux", hash(11)).id(),
         empty_tree,
-        NodeBudgetDefaults {
-            memory_bytes: 512 * 1024 * 1024,
-            process_count: 64,
-        },
+        budgets,
         None,
         None,
     )
@@ -1172,6 +1196,733 @@ fi
         m1.puts,
         m1.bytes_written,
         m1.refused_writes,
+        m2.hits,
+        m2.misses,
+        m2.puts,
+        m2.bytes_read,
+        m2.refused_writes,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// REAL inside-rootless-youki `rustc` + `sccache` build-cache proof
+// ---------------------------------------------------------------------------
+
+const RUST_SCCACHE_SCOPE: &str = "rust-sccache-live";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NixPathInfo {
+    nar_hash: String,
+    nar_size: u64,
+    #[serde(default)]
+    references: Vec<String>,
+    #[serde(default)]
+    ca: Option<String>,
+}
+
+/// Resolve the pinned `nixpkgs` store paths for `rustc`, `gcc`, `sccache`, and
+/// `cacert` directly from this repository's `flake.lock` offline (zero
+/// machine-specific hardcoded paths, zero network access).
+fn resolve_pinned_rust_sccache_roots() -> (String, String, String, String, String) {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("canonical repo root");
+    let flake_lock = repo_root.join("flake.lock");
+    let lock_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&flake_lock)
+            .unwrap_or_else(|err| panic!("read {}: {err}", flake_lock.display())),
+    )
+    .expect("valid flake.lock JSON");
+    let locked = &lock_json["nodes"]["nixpkgs"]["locked"];
+    let rev = locked["rev"]
+        .as_str()
+        .expect("flake.lock nodes.nixpkgs.locked.rev")
+        .to_owned();
+    let nar_hash = locked["narHash"]
+        .as_str()
+        .expect("flake.lock nodes.nixpkgs.locked.narHash")
+        .to_owned();
+
+    let expr = format!(
+        r#"let pkgs = import (builtins.fetchTarball {{ url = "https://github.com/NixOS/nixpkgs/archive/{rev}.tar.gz"; sha256 = "{nar_hash}"; }}) {{}}; in "${{pkgs.rustc.unwrapped}}\n${{pkgs.gcc}}\n${{pkgs.sccache}}\n${{pkgs.cacert}}""#
+    );
+    let output = Command::new("nix")
+        .args(["eval", "--offline", "--raw", "--impure", "--expr", &expr])
+        .output()
+        .expect("nix eval runs — a host without nix cannot resolve the rustc/sccache closure");
+    assert!(
+        output.status.success(),
+        "offline nix eval for pinned rustc/gcc/sccache/cacert failed (rev={rev}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 nix eval output");
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 store paths (rustc, gcc, sccache, cacert), got: {lines:?}"
+    );
+    (
+        rev,
+        lines[0].to_owned(),
+        lines[1].to_owned(),
+        lines[2].to_owned(),
+        lines[3].to_owned(),
+    )
+}
+
+/// Build a complete `NixEnvironmentManifest` covering `rustc`, `gcc`, `sccache`,
+/// `cacert`, and static `busybox` with every transitive requisite realised in
+/// `/nix/store`. Returns the manifest plus the guest `SSL_CERT_FILE` path
+/// (`sccache`'s `reqwest` builder loads native certs even for plain loopback HTTP).
+fn rustc_sccache_environment() -> (NixEnvironmentManifest, String) {
+    let (rev, rustc_root, gcc_root, sccache_root, cacert_root) =
+        resolve_pinned_rust_sccache_roots();
+    let roots = [
+        rustc_root.as_str(),
+        gcc_root.as_str(),
+        sccache_root.as_str(),
+        cacert_root.as_str(),
+        BUSYBOX,
+    ];
+    let missing_roots: Vec<&str> = roots
+        .iter()
+        .copied()
+        .filter(|path| !Path::new(path).exists())
+        .collect();
+    assert!(
+        missing_roots.is_empty(),
+        "rustc/gcc/sccache/cacert Nix closure root(s) not realised: {missing_roots:?}. \
+         Realise them with `nix build --no-link github:NixOS/nixpkgs/{rev}#rustc \
+         github:NixOS/nixpkgs/{rev}#gcc github:NixOS/nixpkgs/{rev}#sccache \
+         github:NixOS/nixpkgs/{rev}#cacert`."
+    );
+
+    let req_out = Command::new("nix-store")
+        .args(["-q", "--requisites"])
+        .args(roots)
+        .output()
+        .expect("nix-store -q --requisites runs");
+    assert!(
+        req_out.status.success(),
+        "nix-store -q --requisites failed: {}",
+        String::from_utf8_lossy(&req_out.stderr)
+    );
+    let paths: Vec<String> = String::from_utf8(req_out.stdout)
+        .expect("utf8 requisites")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    let absent: Vec<&String> = paths.iter().filter(|p| !Path::new(p).exists()).collect();
+    assert!(
+        absent.is_empty(),
+        "missing realised requisite(s) in /nix/store: {absent:?}"
+    );
+
+    let info_out = Command::new("nix")
+        .args(["path-info", "--json"])
+        .args(&paths)
+        .output()
+        .expect("nix path-info --json runs");
+    assert!(
+        info_out.status.success(),
+        "nix path-info --json failed: {}",
+        String::from_utf8_lossy(&info_out.stderr)
+    );
+    let info: BTreeMap<String, NixPathInfo> =
+        serde_json::from_slice(&info_out.stdout).expect("valid nix path-info JSON");
+    let index = |name: &str| -> u32 {
+        paths
+            .iter()
+            .position(|p| p == name)
+            .unwrap_or_else(|| panic!("{name} is a reference but not in requisites"))
+            .try_into()
+            .expect("closure index fits u32")
+    };
+    let closure: Vec<ClosureEntry> = paths
+        .iter()
+        .map(|path| {
+            let entry = info
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} missing from nix path-info"));
+            let self_idx = index(path);
+            let mut references: Vec<u32> = entry.references.iter().map(|r| index(r)).collect();
+            references.retain(|i| *i != self_idx);
+            references.sort_unstable();
+            references.dedup();
+            ClosureEntry {
+                store_path: StorePath::new(path).expect("valid store path"),
+                nar_hash: SmolStr::new(entry.nar_hash.as_str()),
+                nar_size: entry.nar_size,
+                references,
+                ca: entry.ca.as_deref().map(SmolStr::new),
+            }
+        })
+        .collect();
+
+    let manifest = NixEnvironmentManifest::new(
+        "build-cache-rustc-sccache",
+        PlatformRef::new("x86_64-linux", hash(11)),
+        Provenance::StorePaths {
+            nixpkgs_attribute: "nixpkgs#{rustc,gcc,sccache,cacert,pkgsStatic.busybox}".into(),
+        },
+        roots
+            .iter()
+            .map(|r| StorePath::new(*r).expect("valid root store path"))
+            .collect(),
+        closure,
+        vec![
+            GuestPath::new(format!("{sccache_root}/bin")).expect("sccache bin"),
+            GuestPath::new(format!("{rustc_root}/bin")).expect("rustc bin"),
+            GuestPath::new(format!("{gcc_root}/bin")).expect("gcc bin"),
+            GuestPath::new(format!("{BUSYBOX}/bin")).expect("busybox bin"),
+        ],
+        IntegrityPolicy {
+            verify: NarVerification::NarHashAndSignatures,
+            sigs_needed: 1,
+            required_signers: vec!["cache.nixos.org-1".into()],
+            allow_unsigned_content_addressed: false,
+            verify_contents_at_declare: false,
+        },
+        ArtifactPrivacy::Public,
+        RetentionIntent {
+            class: RetentionClass::Cache,
+        },
+        "nix-store --realise",
+    )
+    .expect("rustc/gcc/sccache environment manifest is well formed");
+    let ca_bundle = format!("{cacert_root}/etc/ssl/certs/ca-bundle.crt");
+    assert!(
+        Path::new(&ca_bundle).is_file(),
+        "missing CA bundle at {ca_bundle}"
+    );
+    (manifest, ca_bundle)
+}
+
+fn assert_offline_kernel_containment(out: &Path, label: &str) {
+    assert!(
+        guest_wrote(out, "lo-link").contains(",UP"),
+        "{label}: loopback-up hook must bring lo UP"
+    );
+    assert!(
+        guest_wrote(out, "lo-addr").contains("127.0.0.1"),
+        "{label}: lo must carry 127.0.0.1"
+    );
+    let netdev = guest_wrote(out, "netdev");
+    let interfaces: Vec<&str> = netdev
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.split(':').next().map(str::trim))
+        .collect();
+    assert_eq!(
+        interfaces,
+        vec!["lo"],
+        "{label}: Offline container must own ONLY lo"
+    );
+    let caps = guest_wrote(out, "caps");
+    for cap in ["CapEff", "CapPrm", "CapAmb", "CapBnd"] {
+        let val = caps
+            .lines()
+            .find(|r| r.starts_with(cap))
+            .and_then(|r| r.split_once('\t').or_else(|| r.split_once(':')))
+            .map_or_else(
+                || panic!("{label}: missing {cap} in {caps}"),
+                |(_, v)| v.trim().to_owned(),
+            );
+        assert!(
+            val.chars().all(|c| c == '0'),
+            "{label}: guest must stay capability-free: {cap}={val}"
+        );
+    }
+    let seccomp = guest_wrote(out, "seccomp");
+    assert!(
+        seccomp.contains("Seccomp:\t2") || seccomp.contains("Seccomp: 2"),
+        "{label}: seccomp fence must stay active: {seccomp}"
+    );
+    let guest_ns = guest_wrote(out, "netns").trim().to_owned();
+    let host_ns = std::fs::read_link("/proc/self/ns/net")
+        .expect("host netns")
+        .display()
+        .to_string();
+    assert_ne!(
+        guest_ns, host_ns,
+        "{label}: container must run in its own netns"
+    );
+    assert!(
+        guest_wrote(out, "egress-rc").trim().starts_with("BLOCKED:"),
+        "{label}: external TCP egress must be blocked: {}",
+        guest_wrote(out, "egress-rc")
+    );
+}
+
+fn sccache_json_rust_count(stats: &serde_json::Value, key: &str) -> u64 {
+    stats["stats"][key]["counts"]["Rust"]
+        .as_u64()
+        .or_else(|| stats["stats"][key].as_u64())
+        .unwrap_or(0)
+}
+
+/// Real multi-module Rust compilation via `sccache rustc` across two consecutive
+/// real rootless `youki` `Offline` containers (`read_write` -> `read_only`) wired
+/// from Starlark `build_cache(...)`.
+#[test]
+#[ignore = "requires live rootless youki + rustc/sccache Nix closure"]
+fn starlark_build_cache_accelerates_real_rustc_sccache_inside_youki_live() {
+    delegated(
+        "starlark_build_cache_accelerates_real_rustc_sccache_inside_youki_live",
+        starlark_build_cache_rustc_sccache_live_body(),
+    );
+}
+
+async fn starlark_build_cache_rustc_sccache_live_body() {
+    let metrics_layer = MetricsCaptureLayer::default();
+    let captured_metrics = Arc::clone(&metrics_layer.captured);
+    let subscriber = tracing_subscriber::registry().with(metrics_layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (env, ca_bundle) = rustc_sccache_environment();
+    let port = BUILD_CACHE_GUEST_PORT;
+
+    // Identical guest script executed in both Container 1 (read_write) and
+    // Container 2 (read_only) over a clean /work and zero local disk cache.
+    let compile_script = format!(
+        "set -eu\nexport SSL_CERT_FILE='{ca_bundle}'\n{}",
+        r#"tr '\000' '\n' < /proc/self/environ > /out/environ
+ip link show lo > /out/lo-link
+ip addr show lo > /out/lo-addr
+cat /proc/net/dev > /out/netdev
+grep '^Cap' /proc/self/status > /out/caps
+grep '^Seccomp' /proc/self/status > /out/seccomp
+readlink /proc/self/ns/net > /out/netns
+
+if nc -n -w 2 1.1.1.1 80 < /dev/null > /out/egress.out 2> /out/egress.err; then
+    echo "UNEXPECTED_EGRESS" > /out/egress-rc
+else
+    echo "BLOCKED:$?" > /out/egress-rc
+fi
+
+export HOME=/tmp/home
+export XDG_CACHE_HOME=/tmp/xdg-cache
+export XDG_CONFIG_HOME=/tmp/xdg-config
+export TMPDIR=/tmp/rust-tmp
+export SCCACHE_SERVER_UDS=/tmp/sccache.sock
+export SCCACHE_ERROR_LOG=/out/sccache-server.log
+export SCCACHE_CACHE_SIZE=0
+export RAYON_NUM_THREADS=2
+unset SCCACHE_DIR
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$TMPDIR" /work/crate/src /work/build
+
+cat > /work/crate/src/math.rs <<'RS'
+pub struct Accumulator {
+    state: u64,
+    count: u64,
+}
+
+impl Accumulator {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed, count: 0 }
+    }
+
+    pub fn push(&mut self, value: u64) {
+        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(value ^ 0x9e3779b97f4a7c15);
+        self.count += 1;
+    }
+
+    pub fn finish(&self) -> (u64, u64) {
+        (self.state, self.count)
+    }
+}
+
+pub fn primes_up_to(limit: usize) -> Vec<usize> {
+    if limit < 2 {
+        return Vec::new();
+    }
+    let mut sieve = vec![true; limit + 1];
+    sieve[0] = false;
+    sieve[1] = false;
+    let mut p = 2;
+    while p * p <= limit {
+        if sieve[p] {
+            let mut m = p * p;
+            while m <= limit {
+                sieve[m] = false;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+    sieve
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, is_p)| is_p.then_some(i))
+        .collect()
+}
+RS
+
+cat > /work/crate/src/text.rs <<'RS'
+pub fn hex_u64(v: u64) -> String {
+    format!("{v:016x}")
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x00000100000001b3);
+    }
+    hash
+}
+RS
+
+cat > /work/crate/src/lib.rs <<'RS'
+pub mod math;
+pub mod text;
+
+pub fn digest_summary(limit: usize) -> String {
+    let primes = math::primes_up_to(limit);
+    let mut acc = math::Accumulator::new(0x2026_1209);
+    for &p in &primes {
+        acc.push(p as u64);
+    }
+    let (state, count) = acc.finish();
+    let tag = text::hex_u64(state);
+    let chk = text::hex_u64(text::fnv1a_64(tag.as_bytes()));
+    format!("primes={count} state={tag} chk={chk}")
+}
+RS
+
+cat > /work/crate/src/report.rs <<'RS'
+pub fn histogram_bucket(values: &[usize], bucket_size: usize) -> Vec<(usize, usize)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for &v in values {
+        *counts.entry(v / bucket_size).or_insert(0usize) += 1;
+    }
+    counts.into_iter().collect()
+}
+RS
+
+cat > /work/crate/src/util_lib.rs <<'RS'
+pub mod report;
+
+pub fn render_report(limit: usize) -> String {
+    let primes = katalib::math::primes_up_to(limit);
+    let buckets = report::histogram_bucket(&primes, 256);
+    let mut out = String::new();
+    for (idx, (bucket, count)) in buckets.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("b{bucket}:{count}"));
+    }
+    out
+}
+RS
+
+cat > /work/crate/src/main.rs <<'RS'
+fn main() {
+    let summary = katalib::digest_summary(1024);
+    let report = katautil::render_report(1024);
+    println!("summary={summary}");
+    println!("report={report}");
+}
+RS
+
+sccache --start-server
+sccache --zero-stats
+
+sccache rustc --edition=2021 --crate-name katalib --crate-type rlib \
+    -C opt-level=2 -C codegen-units=1 --emit=dep-info,metadata,link \
+    /work/crate/src/lib.rs --out-dir /work/build
+
+sccache rustc --edition=2021 --crate-name katautil --crate-type rlib \
+    -C opt-level=2 -C codegen-units=1 --emit=dep-info,metadata,link \
+    /work/crate/src/util_lib.rs \
+    --extern katalib=/work/build/libkatalib.rlib \
+    -L dependency=/work/build --out-dir /work/build
+
+sccache rustc --edition=2021 --crate-name demo --crate-type bin \
+    -C opt-level=2 -C codegen-units=1 --emit=dep-info,link \
+    /work/crate/src/main.rs \
+    --extern katalib=/work/build/libkatalib.rlib \
+    --extern katautil=/work/build/libkatautil.rlib \
+    -L dependency=/work/build --out-dir /work/build
+
+/work/build/demo > /out/demo.out
+cp /work/build/demo /out/demo
+sha256sum /out/demo | awk '{print $1}' > /out/demo.sha256
+sccache --show-stats > /out/sccache-stats.txt
+sccache --show-stats --stats-format json > /out/sccache-stats.json
+sccache --stop-server >/dev/null 2>&1 || true
+"#,
+    );
+
+    let starlark_pack = format!(
+        "cold_build = stage(\n\
+         \x20   id = \"cold_build\",\n\
+         \x20   agent = \"shell\",\n\
+         \x20   run = {compile_run},\n\
+         \x20   timeout_ms = 120000,\n\
+         \x20   build_cache = build_cache(scope = \"{RUST_SCCACHE_SCOPE}\", mode = \"read_write\", max_object_bytes = 16777216, max_write_bytes = 67108864),\n\
+         )\n\
+         warm_build = stage(\n\
+         \x20   id = \"warm_build\",\n\
+         \x20   agent = \"shell\",\n\
+         \x20   run = {compile_run},\n\
+         \x20   timeout_ms = 120000,\n\
+         \x20   depends_on = [cold_build],\n\
+         \x20   build_cache = build_cache(scope = \"{RUST_SCCACHE_SCOPE}\", mode = \"read_only\"),\n\
+         )\n\
+         workflow(\"oci-rustc-sccache-live\", root = [cold_build])\n",
+        compile_run = serde_json::to_string(&compile_script).expect("starlark string literal"),
+    );
+
+    let program =
+        compile_starlark_execution_program(&starlark_pack, "oci-rustc-sccache-live.star", &[])
+            .expect("rustc/sccache Starlark pack compiles cleanly");
+    let host_cpus =
+        u32::try_from(std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get))
+            .unwrap_or(u32::MAX);
+    let rust_budgets = NodeBudgetDefaults {
+        memory_bytes: 1024 * 1024 * 1024,
+        // `sccache` sizes its Tokio runtime from host `available_parallelism()`,
+        // so scale `pids.max` above 3x host cores for deterministic headroom on
+        // high-core hosts (e.g. 128-core build boxes).
+        process_count: host_cpus.saturating_mul(3).max(256),
+    };
+    let cold_capsule =
+        assemble_stage_capsule_with_budgets(&program, "cold_build", 0x51, rust_budgets);
+    let warm_capsule =
+        assemble_stage_capsule_with_budgets(&program, "warm_build", 0x52, rust_budgets);
+
+    let root = tempfile::tempdir().expect("temp worker state root");
+    let _unseal = kata_worker::UnsealOnDrop::new(root.path());
+    let cache_root = root.path().join("cache-store");
+    let local_store = Arc::new(LocalBuildCacheStore::new(&cache_root).expect("local store"));
+    let observer = Arc::new(ObservingBuildCacheStore::new(Arc::clone(&local_store)));
+    let store_dyn: Arc<dyn BuildCacheStore> = observer.clone();
+
+    let driver = OciStageDriver::new(
+        route(),
+        root.path().join("worker-state"),
+        install_provider(root.path()),
+    )
+    .with_build_cache_store(store_dyn);
+
+    // ─── Container 1: read_write cold rustc + sccache build ─────────────────
+    let cold_start = Instant::now();
+    let out1 = driver
+        .drive(
+            "rustc-sccache-cold-rw",
+            &OciStageRequest {
+                capsule: &cold_capsule,
+                environment: &env,
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &LocalStorePathProbe,
+                execution_id: ulid::Ulid::new(),
+                intake: None,
+            },
+        )
+        .await
+        .expect("Container 1 (cold read_write) drive completes");
+    let cold_ms = cold_start.elapsed().as_millis();
+    assert_eq!(
+        out1.exit_code,
+        Some(0),
+        "Container 1 (cold rustc+sccache) must exit 0; stderr={}; sccache_log={}",
+        std::fs::read_to_string(out1.attempt_root.path().join("capture/stderr"))
+            .unwrap_or_default(),
+        std::fs::read_to_string(out1.attempt_root.path().join("out/sccache-server.log"))
+            .unwrap_or_default(),
+    );
+
+    let c1_out = out1.attempt_root.path().join("out");
+    assert_offline_kernel_containment(&c1_out, "Container 1 (cold)");
+    let c1_env = guest_wrote(&c1_out, "environ");
+    assert!(
+        c1_env
+            .lines()
+            .any(|l| l == format!("{SCCACHE_WEBDAV_ENDPOINT_ENV}=http://127.0.0.1:{port}/webdav")),
+        "Container 1 missing {SCCACHE_WEBDAV_ENDPOINT_ENV}"
+    );
+    assert!(
+        c1_env
+            .lines()
+            .any(|l| l == format!("{SCCACHE_WEBDAV_RW_MODE_ENV}=READ_WRITE")),
+        "Container 1 missing {SCCACHE_WEBDAV_RW_MODE_ENV}=READ_WRITE"
+    );
+    assert!(
+        !c1_env
+            .lines()
+            .any(|l| l.starts_with("HTTP_PROXY=") || l.starts_with("HTTPS_PROXY=")),
+        "Offline build-cache container must carry zero internet proxy env vars"
+    );
+
+    let c1_demo_out = guest_wrote(&c1_out, "demo.out");
+    let c1_demo_sha = guest_wrote(&c1_out, "demo.sha256").trim().to_owned();
+    let c1_demo_bytes = std::fs::read(c1_out.join("demo")).expect("Container 1 compiled binary");
+    assert_eq!(sha256_hex(&c1_demo_bytes), c1_demo_sha);
+    assert!(
+        c1_demo_out.contains("primes=172") && c1_demo_out.contains("report=b0:"),
+        "unexpected Container 1 demo execution output: {c1_demo_out:?}"
+    );
+
+    let c1_stats_txt = guest_wrote(&c1_out, "sccache-stats.txt");
+    let c1_stats_json: serde_json::Value =
+        serde_json::from_str(&guest_wrote(&c1_out, "sccache-stats.json"))
+            .expect("Container 1 sccache JSON stats");
+    assert!(
+        c1_stats_txt.to_ascii_lowercase().contains("webdav"),
+        "Container 1 sccache must use WebDAV cache backend:\n{c1_stats_txt}"
+    );
+    let c1_rust_misses = sccache_json_rust_count(&c1_stats_json, "cache_misses");
+    let c1_rust_hits = sccache_json_rust_count(&c1_stats_json, "cache_hits");
+    assert!(
+        c1_rust_misses >= 2,
+        "Container 1 cold build must record >=2 Rust cache misses:\n{c1_stats_txt}"
+    );
+    assert_eq!(
+        c1_rust_hits, 0,
+        "Container 1 cold build must record 0 cache hits:\n{c1_stats_txt}"
+    );
+
+    // Independent host filesystem + observer + proxy metrics checks after Container 1.
+    let store_after_c1 = walk_files(&cache_root.join("build-cache"));
+    assert!(
+        store_after_c1.0 > 0 && store_after_c1.1 > 0,
+        "Container 1 must populate host build-cache blobs on disk: {store_after_c1:?}"
+    );
+    let obs_after_c1 = observer.snapshot();
+    assert!(
+        obs_after_c1.2 > 0,
+        "Container 1 must record host backend PUTs > 0: {obs_after_c1:?}"
+    );
+    let m1 = captured_metrics
+        .lock()
+        .iter()
+        .find(|m| m.attempt == "rustc-sccache-cold-rw")
+        .cloned()
+        .expect("captured Container 1 proxy metrics");
+    assert!(m1.puts > 0, "Container 1 proxy puts must be > 0: {m1:?}");
+    assert!(
+        m1.bytes_written > 0,
+        "Container 1 proxy bytes_written must be > 0: {m1:?}"
+    );
+    assert_eq!(m1.refused_writes, 0, "Container 1 refused_writes: {m1:?}");
+    out1.attempt_root.remove("rustc-sccache-cold-rw", "c1 done");
+
+    // ─── Container 2: read_only warm rustc + sccache build in fresh /work ───
+    let warm_start = Instant::now();
+    let out2 = driver
+        .drive(
+            "rustc-sccache-warm-ro",
+            &OciStageRequest {
+                capsule: &warm_capsule,
+                environment: &env,
+                network: NetPolicy::Offline,
+                trees: &EmptyTrees,
+                source: &BytesForbidden,
+                probe: &LocalStorePathProbe,
+                execution_id: ulid::Ulid::new(),
+                intake: None,
+            },
+        )
+        .await
+        .expect("Container 2 (warm read_only) drive completes");
+    let warm_ms = warm_start.elapsed().as_millis();
+    assert_eq!(
+        out2.exit_code,
+        Some(0),
+        "Container 2 (warm rustc+sccache) must exit 0; stderr={}; sccache_log={}",
+        std::fs::read_to_string(out2.attempt_root.path().join("capture/stderr"))
+            .unwrap_or_default(),
+        std::fs::read_to_string(out2.attempt_root.path().join("out/sccache-server.log"))
+            .unwrap_or_default(),
+    );
+
+    let c2_out = out2.attempt_root.path().join("out");
+    assert_offline_kernel_containment(&c2_out, "Container 2 (warm)");
+    let c2_env = guest_wrote(&c2_out, "environ");
+    assert!(
+        c2_env
+            .lines()
+            .any(|l| l == format!("{SCCACHE_WEBDAV_RW_MODE_ENV}=READ_ONLY")),
+        "Container 2 missing {SCCACHE_WEBDAV_RW_MODE_ENV}=READ_ONLY"
+    );
+
+    let c2_demo_out = guest_wrote(&c2_out, "demo.out");
+    let c2_demo_sha = guest_wrote(&c2_out, "demo.sha256").trim().to_owned();
+    let c2_demo_bytes = std::fs::read(c2_out.join("demo")).expect("Container 2 compiled binary");
+    assert_eq!(sha256_hex(&c2_demo_bytes), c2_demo_sha);
+    assert_eq!(
+        c2_demo_out, c1_demo_out,
+        "Container 2 compiled binary execution output must match Container 1 verbatim"
+    );
+    let binary_sha256_equal = c2_demo_sha == c1_demo_sha;
+
+    let c2_stats_txt = guest_wrote(&c2_out, "sccache-stats.txt");
+    let c2_stats_json: serde_json::Value =
+        serde_json::from_str(&guest_wrote(&c2_out, "sccache-stats.json"))
+            .expect("Container 2 sccache JSON stats");
+    let c2_rust_hits = sccache_json_rust_count(&c2_stats_json, "cache_hits");
+    let c2_rust_misses = sccache_json_rust_count(&c2_stats_json, "cache_misses");
+    assert!(
+        c2_rust_hits >= 2,
+        "Container 2 warm build must record >=2 Rust sccache hits:\n{c2_stats_txt}"
+    );
+    assert_eq!(
+        c2_rust_misses, 0,
+        "Container 2 warm build must record 0 Rust cache misses:\n{c2_stats_txt}"
+    );
+
+    // Independent host filesystem + observer + proxy metrics checks after Container 2.
+    let store_after_c2 = walk_files(&cache_root.join("build-cache"));
+    assert_eq!(
+        store_after_c2, store_after_c1,
+        "Container 2 (read_only) must leave host build-cache store completely untouched"
+    );
+    let obs_after_c2 = observer.snapshot();
+    assert!(
+        obs_after_c2.0 > obs_after_c1.0,
+        "Container 2 must record host backend GET hits > 0: before={obs_after_c1:?} after={obs_after_c2:?}"
+    );
+    assert_eq!(
+        obs_after_c2.2, obs_after_c1.2,
+        "Container 2 (read_only) must record 0 new host backend PUTs"
+    );
+
+    let m2 = captured_metrics
+        .lock()
+        .iter()
+        .find(|m| m.attempt == "rustc-sccache-warm-ro")
+        .cloned()
+        .expect("captured Container 2 proxy metrics");
+    assert!(m2.hits > 0, "Container 2 proxy hits must be > 0: {m2:?}");
+    assert_eq!(m2.puts, 0, "Container 2 proxy puts must be 0: {m2:?}");
+    assert_eq!(
+        m2.bytes_written, 0,
+        "Container 2 proxy bytes_written must be 0: {m2:?}"
+    );
+    assert_eq!(
+        m2.refused_writes, 0,
+        "Container 2 (READ_ONLY sccache) must incur 0 refused_writes: {m2:?}"
+    );
+    assert_eq!(m2.corrupt_reads, 0, "Container 2 corrupt_reads: {m2:?}");
+    out2.attempt_root.remove("rustc-sccache-warm-ro", "c2 done");
+
+    eprintln!(
+        "RUSTC_SCCACHE_OCI_LIVE_OK: cold_ms={cold_ms} warm_ms={warm_ms} \
+         c1(puts={}, bytes_written={}, blobs_on_disk={}, bytes_on_disk={}, sccache_rust_misses={c1_rust_misses}) \
+         c2(hits={}, misses={}, puts={}, bytes_read={}, refused_writes={}, sccache_rust_hits={c2_rust_hits}, sccache_rust_misses={c2_rust_misses}) \
+         binary_sha256_equal={binary_sha256_equal} demo_sha256={c2_demo_sha}",
+        m1.puts,
+        m1.bytes_written,
+        store_after_c1.0,
+        store_after_c1.1,
         m2.hits,
         m2.misses,
         m2.puts,

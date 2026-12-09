@@ -6308,6 +6308,11 @@ web-check:
         fi
     fi
 
+# Run the headless Chromium CDP smoke (`web/tests/browser_smoke.mjs`) against
+# `web/dist/` and an ephemeral `kata-control` + `kata-effects` stack.
+web-browser-smoke:
+    nix shell nixpkgs#chromium -c node web/tests/browser_smoke.mjs
+
 # Run the zero-dependency Node TypeScript test suite for the Cloudflare edge
 # Model Gateway (`cloudflare/gateway/`), covering Web Crypto Ed25519 signing,
 # SQLite GatewayDO slice/mark/revocation semantics, and orphan-mark alarms.

@@ -2,7 +2,7 @@
 # ADR 0003 Stage R reproducible multi-host qualification harness.
 #
 # Exercises and proves all 7 live multi-host + Cloudflare R2 + Cloudflare
-# GatewayDO + real-model criteria across three machines over Tailscale:
+# GatewayDO + real-model criteria across three or four machines over Tailscale:
 #   1. multihost_join_onboarding
 #      Zero-config `kata-control node join-token` + `kata-worker join` over Tailscale.
 #   2. multihost_three_node_r2_fanout
@@ -12,12 +12,13 @@
 #   4. multihost_control_restart_resume
 #      Live `kata-control` SIGKILL + restart mid-stage with remote `Hello::Resume`.
 #   5. multihost_cloudflare_gateway_anthropic_api
-#      Live Cloudflare `GatewayDO` + Access Service Auth + Anthropic API turn +
-#      persisted `adopted_gateway_marks` + `SliceClose`/`SliceRevoke`.
+#      Live Cloudflare `GatewayDO` + Access Service Auth + remote Firecracker KVM
+#      S4 in-capsule `/.kata/kata-harness` Anthropic API turn + persisted
+#      `adopted_gateway_marks` + `SliceClose`/`SliceRevoke`.
 #   6. multihost_local_gateway_oauth_subscriptions
-#      Live local `kata-gateway` single-refresher OAuth store (preserving rotating
-#      refresh tokens in `~/.config/kata/logins/`) + zero-credential remote worker
-#      Claude OAuth and ChatGPT OAuth turns.
+#      Live `kata-gateway` (local or ephemeral remote `--gateway-host`) + zero-credential
+#      remote OCI worker S4 in-capsule `/.kata/kata-harness` OAuth turn(s) + settled
+#      `gateway.db` marks.
 #   7. multihost_live_cockpit_telemetry
 #      Live `GET /api/v1/executions/{id}/timeline` and `GET /api/v1/executions/{id}/diff`.
 #
@@ -29,13 +30,13 @@
 # Credential & host safety:
 #   - Never prints API keys, bearer tokens, Cloudflare Access secrets, R2 secrets,
 #     or OAuth tokens to stdout or stderr.
-#   - Uses ephemeral `/tmp/kata-<run-id>/` on all hosts and non-default ports;
-#     never mutates `~/.local/share/kata/`.
-#   - Backs up `~/.config/kata/logins/*` (`0600`) and runs `kata-gateway` against
-#     `--login-dir ~/.config/kata/logins` so rotating OAuth refresh tokens persist
-#     atomically with `0600` permissions.
-#   - Teardown trap kills every ephemeral daemon, unseals and removes all
-#     `/tmp/kata-<run-id>` directories, and deletes all run-created R2 objects.
+#   - Uses ephemeral `/tmp/kata-qual-<run-id>/` on all hosts and ephemeral free ports;
+#     never mutates `~/.local/share/kata/` or any existing host systemd service.
+#   - With `--gateway-host`, stages an ephemeral `0600` copy of requested login file(s)
+#     into a `0700` dir on the gateway host and leaves `~/.config/kata/logins/*` untouched.
+#   - Teardown trap kills every ephemeral daemon under `/tmp/kata-qual-<run-id>`,
+#     unseals and removes all `/tmp/kata-qual-<run-id>` directories across every host,
+#     and deletes all run-created R2 objects.
 
 set -euo pipefail
 umask 077
@@ -55,6 +56,9 @@ PIN_GETENT_STORE="/nix/store/shwr4cipfr4ypvi7vjr20y4k6ziyzkqy-getent-getent-netb
 KATA_QUAL_CONTROL_IP="${KATA_QUAL_CONTROL_IP:-100.114.225.41}"
 KATA_QUAL_KVM_HOST="${KATA_QUAL_KVM_HOST:-tars3}"
 KATA_QUAL_OCI_HOST="${KATA_QUAL_OCI_HOST:-tars0}"
+KATA_QUAL_GATEWAY_HOST="${KATA_QUAL_GATEWAY_HOST:-}"
+KATA_QUAL_GATEWAY_IP="${KATA_QUAL_GATEWAY_IP:-}"
+KATA_QUAL_OAUTH_PROVIDERS="${KATA_QUAL_OAUTH_PROVIDERS:-}"
 KATA_QUAL_R2_BUCKET="${KATA_QUAL_R2_BUCKET:-kata-e2e-cas}"
 KATA_QUAL_R2_REGION="${KATA_QUAL_R2_REGION:-auto}"
 KATA_QUAL_ANTHROPIC_MODEL="${KATA_QUAL_ANTHROPIC_MODEL:-claude-sonnet-5-5}"
@@ -92,6 +96,9 @@ Options:
   --bin-dir <dir>         Directory containing compiled kata release binaries
   --musl-bin-dir <dir>    Directory containing static musl kata-vm-init, kata-toolhost, and kata-harness
   --env-file <path>       Path to .env file holding R2/Cloudflare env vars
+  --gateway-host <host>   Optional remote SSH host running ephemeral user-scoped kata-gateway (e.g. tars2)
+  --gateway-ip <ip>       Optional Tailscale bind IP on --gateway-host (default: auto-detected via tailscale ip -4)
+  --oauth-providers <csv> Comma-separated OAuth providers for criterion 6: chatgpt, claude (default: chatgpt with --gateway-host, else claude,chatgpt)
   --strict-remote         Fail non-zero instead of named SKIP when a remote host is unreachable
   --skip-models           Skip criteria 5 & 6 (live model turns) for zero-spend infra runs
   -h, --help              Show this help text
@@ -100,6 +107,9 @@ Environment variables:
   KATA_QUAL_CONTROL_IP            Control-plane bind/Tailscale IP (default: 100.114.225.41)
   KATA_QUAL_KVM_HOST              SSH host with /dev/kvm (default: tars3)
   KATA_QUAL_OCI_HOST              SSH host without /dev/kvm (default: tars0)
+  KATA_QUAL_GATEWAY_HOST          Optional SSH host running ephemeral kata-gateway (default: local)
+  KATA_QUAL_GATEWAY_IP            Optional bind IP on KATA_QUAL_GATEWAY_HOST (default: tailscale ip -4)
+  KATA_QUAL_OAUTH_PROVIDERS       OAuth provider subset for criterion 6 (default: chatgpt when remote gateway, else claude,chatgpt)
   KATA_QUAL_R2_BUCKET             Cloudflare R2 CAS bucket (default: kata-e2e-cas)
   KATA_QUAL_ANTHROPIC_MODEL       Anthropic API model for criterion 5 (default: claude-sonnet-5-5)
   KATA_QUAL_CLAUDE_OAUTH_MODEL    Claude OAuth model for criterion 6 (default: claude-sonnet-5-5)
@@ -165,6 +175,21 @@ parse_args() {
                 ENV_FILE="$2"
                 shift 2
                 ;;
+            --gateway-host)
+                [[ $# -ge 2 ]] || die "--gateway-host requires a value"
+                KATA_QUAL_GATEWAY_HOST="$2"
+                shift 2
+                ;;
+            --gateway-ip)
+                [[ $# -ge 2 ]] || die "--gateway-ip requires a value"
+                KATA_QUAL_GATEWAY_IP="$2"
+                shift 2
+                ;;
+            --oauth-providers)
+                [[ $# -ge 2 ]] || die "--oauth-providers requires a value"
+                KATA_QUAL_OAUTH_PROVIDERS="$2"
+                shift 2
+                ;;
             --strict-remote)
                 KATA_QUAL_REQUIRE_REMOTE=1
                 shift
@@ -185,6 +210,53 @@ parse_args() {
     if [[ ! "$RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
         die "invalid --run-id '${RUN_ID}': only [A-Za-z0-9._-] allowed"
     fi
+    if [[ -n "$KATA_QUAL_GATEWAY_HOST" ]] && [[ ! "$KATA_QUAL_GATEWAY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; then
+        die "invalid --gateway-host '${KATA_QUAL_GATEWAY_HOST}'"
+    fi
+    if [[ -n "$KATA_QUAL_GATEWAY_IP" ]] && [[ ! "$KATA_QUAL_GATEWAY_IP" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+        die "invalid --gateway-ip '${KATA_QUAL_GATEWAY_IP}'"
+    fi
+    resolve_oauth_providers >/dev/null
+}
+
+resolve_oauth_providers() {
+    local raw="$KATA_QUAL_OAUTH_PROVIDERS"
+    if [[ -z "$raw" ]]; then
+        if [[ -n "$KATA_QUAL_GATEWAY_HOST" ]]; then
+            raw="chatgpt"
+        else
+            raw="claude,chatgpt"
+        fi
+    fi
+    local normalized=()
+    local item
+    IFS=',' read -r -a items <<< "$raw"
+    for item in "${items[@]}"; do
+        case "$item" in
+            claude|chatgpt) normalized+=("$item") ;;
+            *) die "invalid --oauth-providers entry '${item}': expected claude and/or chatgpt" ;;
+        esac
+    done
+    [[ ${#normalized[@]} -gt 0 ]] || die "--oauth-providers must not be empty"
+    local IFS=','
+    printf '%s\n' "${normalized[*]}"
+}
+
+remote_hosts() {
+    local seen=" "
+    local h
+    for h in "$KATA_QUAL_KVM_HOST" "$KATA_QUAL_OCI_HOST" "$KATA_QUAL_GATEWAY_HOST"; do
+        [[ -n "$h" ]] || continue
+        if [[ "$seen" != *" ${h} "* ]]; then
+            seen+="${h} "
+            printf '%s\n' "$h"
+        fi
+    done
+}
+
+qual_root_for_run_id() {
+    local slug="${1#qual-}"
+    printf '/tmp/kata-qual-%s\n' "$slug"
 }
 
 resolve_main_repo_root() {
@@ -207,7 +279,7 @@ resolve_bin_dirs() {
             "${REPO_ROOT}/target/release" \
             "${main_root}/target/release" \
             "${main_root}/.worktrees/gate-snapshot/target/release"; do
-            if [[ -x "${cand}/kata-control" && -x "${cand}/kata-worker" ]]; then
+            if [[ -x "${cand}/kata-control" && -x "${cand}/kata-worker" && -x "${cand}/kata-gateway" ]]; then
                 BIN_DIR="$cand"
                 break
             fi
@@ -218,8 +290,8 @@ resolve_bin_dirs() {
         local cand
         for cand in \
             "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release" \
-            "${REPO_ROOT}/target/x86_64-unknown-linux-musl/debug" \
             "${main_root}/target/x86_64-unknown-linux-musl/release" \
+            "${REPO_ROOT}/target/x86_64-unknown-linux-musl/debug" \
             "${main_root}/.worktrees/gate-snapshot/target/x86_64-unknown-linux-musl/debug"; do
             if [[ -x "${cand}/kata-vm-init" && -x "${cand}/kata-toolhost" && -x "${cand}/kata-harness" ]]; then
                 MUSL_BIN_DIR="$cand"
@@ -515,15 +587,18 @@ cleanup() {
     pkill -KILL -f "${WORK_ROOT}" 2>/dev/null || true
 
     local host
-    for host in "$KATA_QUAL_KVM_HOST" "$KATA_QUAL_OCI_HOST"; do
-        if [[ -n "$REMOTE_ROOT" ]]; then
+    while IFS= read -r host; do
+        if [[ -n "$REMOTE_ROOT" && "$REMOTE_ROOT" == /tmp/kata-qual-* ]]; then
             local remote_cleanup
-            remote_cleanup="pkill -TERM -f '${REMOTE_ROOT}' 2>/dev/null || true; sleep 0.3; \
+            remote_cleanup="for pf in '${REMOTE_ROOT}/'*.pid '${REMOTE_ROOT}/gateway/'*.pid; do \
+[ -f \"\$pf\" ] || continue; pid=\$(cat \"\$pf\" 2>/dev/null || true); \
+[ -n \"\$pid\" ] && kill -TERM \"\$pid\" 2>/dev/null || true; done; \
+pkill -TERM -f '${REMOTE_ROOT}' 2>/dev/null || true; sleep 0.4; \
 pkill -KILL -f '${REMOTE_ROOT}' 2>/dev/null || true; \
 if [ -d '${REMOTE_ROOT}' ]; then chmod -R u+rwX '${REMOTE_ROOT}' 2>/dev/null || true; rm -rf '${REMOTE_ROOT}'; fi"
             ssh_run "$host" "$remote_cleanup" 2>/dev/null || true
         fi
-    done
+    done < <(remote_hosts)
 
     if [[ "$R2_CLEANUP_ENABLED" == "1" && -f "$R2_PRE_KEYS_FILE" ]]; then
         local post_keys_file="${WORK_ROOT}/r2-post-keys.txt"
@@ -628,13 +703,86 @@ provision_remote_provider() {
     printf '%s\n' "$out" | awk -F= '/^export KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS=/{print $2}'
 }
 
+assert_remote_worker_zero_secrets() {
+    local host="$1"
+    local node_dir="$2"
+    local count
+    count="$(ssh_run "$host" "pid=\$(pgrep -f '${REMOTE_ROOT}/bin/kata-worker.*${node_dir}' | head -n1); \
+[ -n \"\$pid\" ] || { echo MISSING_PID; exit 0; }; \
+tr '\\0' '\\n' < \"/proc/\${pid}/environ\" | grep -cE '^(ANTHROPIC|OPENAI|GEMINI|OPENROUTER)_API_KEY=' || true")"
+    [[ "$count" == "0" ]] || die "expected zero provider API key env vars in ${host} (${node_dir}) worker process, got: ${count}"
+}
+
+start_remote_gateway() {
+    local host="$1"
+    local gw_token="$2"
+    local oauth_providers="$3"
+    local gw_ip="$KATA_QUAL_GATEWAY_IP"
+    if [[ -z "$gw_ip" ]]; then
+        gw_ip="$(ssh_run "$host" "tailscale ip -4 | head -n1")"
+    fi
+    [[ -n "$gw_ip" ]] || die "could not determine Tailscale IPv4 on gateway host ${host}"
+
+    ssh_run "$host" "mkdir -p '${REMOTE_ROOT}/bin' && mkdir -m 0700 -p '${REMOTE_ROOT}/gateway' '${REMOTE_ROOT}/gateway/data' '${REMOTE_ROOT}/gateway/identity' '${REMOTE_ROOT}/gateway/logins'"
+    scp -q "${SSH_OPTS[@]}" "${BIN_DIR}/kata-gateway" "${host}:${REMOTE_ROOT}/bin/kata-gateway"
+    ssh_run "$host" "chmod 0755 '${REMOTE_ROOT}/bin/kata-gateway'"
+
+    local prov login_file
+    IFS=',' read -r -a provs <<< "$oauth_providers"
+    for prov in "${provs[@]}"; do
+        case "$prov" in
+            chatgpt) login_file="openai-chatgpt.json" ;;
+            claude) login_file="anthropic-claude.json" ;;
+        esac
+        [[ -f "${HOME}/.config/kata/logins/${login_file}" ]] \
+            || die "missing ${HOME}/.config/kata/logins/${login_file} for --oauth-providers ${oauth_providers}"
+        scp -q "${SSH_OPTS[@]}" "${HOME}/.config/kata/logins/${login_file}" \
+            "${host}:${REMOTE_ROOT}/gateway/logins/${login_file}"
+        ssh_run "$host" "chmod 0600 '${REMOTE_ROOT}/gateway/logins/${login_file}'"
+    done
+
+    local gw_port
+    gw_port="$(ssh_run "$host" "python3 -c 'import socket; s=socket.socket(); s.bind((\"${gw_ip}\", 0)); print(s.getsockname()[1]); s.close()'")"
+    [[ "$gw_port" =~ ^[0-9]+$ ]] || die "failed to pick ephemeral port on ${host}"
+    local gw_bind="${gw_ip}:${gw_port}"
+    local gw_url="http://${gw_bind}"
+
+    local launch_cmd
+    launch_cmd="nohup env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u GEMINI_API_KEY -u OPENROUTER_API_KEY \
+'${REMOTE_ROOT}/bin/kata-gateway' \
+--listen '${gw_bind}' \
+--db '${REMOTE_ROOT}/gateway/data/gateway.db' \
+--identity-dir '${REMOTE_ROOT}/gateway/identity' \
+--login-dir '${REMOTE_ROOT}/gateway/logins' \
+--control-token '${gw_token}' \
+>'${REMOTE_ROOT}/gateway/gateway.out' 2>'${REMOTE_ROOT}/gateway/gateway.err' </dev/null & \
+echo \$! > '${REMOTE_ROOT}/gateway/gateway.pid'"
+    ssh_run "$host" "$launch_cmd"
+
+    local gw_deadline=$((SECONDS + 20))
+    while (( SECONDS < gw_deadline )); do
+        if curl -fsS "${gw_url}/healthz" >/dev/null 2>&1; then
+            printf '%s\n' "$gw_url"
+            return 0
+        fi
+        sleep 0.3
+    done
+    die "remote kata-gateway on ${host} (${gw_url}) failed /healthz"
+}
+
 run_dry_run() {
     resolve_bin_dirs
+    local oauth_providers work_preview
+    oauth_providers="$(resolve_oauth_providers)"
+    work_preview="$(qual_root_for_run_id "$RUN_ID")"
     log "DRY-RUN mode (zero SSH, zero network, zero model spend)"
     printf 'run_id=%s\n' "$RUN_ID"
+    printf 'work_root=%s\n' "$work_preview"
     printf 'control_ip=%s\n' "$KATA_QUAL_CONTROL_IP"
     printf 'kvm_host=%s (KATA_QUAL_KVM_HOST, requires /dev/kvm + microvm)\n' "$KATA_QUAL_KVM_HOST"
     printf 'oci_host=%s (KATA_QUAL_OCI_HOST, OCI-only)\n' "$KATA_QUAL_OCI_HOST"
+    printf 'gateway_host=%s (KATA_QUAL_GATEWAY_HOST, empty=local)\n' "${KATA_QUAL_GATEWAY_HOST:-local}"
+    printf 'oauth_providers=%s\n' "$oauth_providers"
     printf 'r2_bucket=%s\n' "$KATA_QUAL_R2_BUCKET"
     printf 'bin_dir=%s\n' "${BIN_DIR:-<unset>}"
     printf 'musl_bin_dir=%s\n' "${MUSL_BIN_DIR:-<unset>}"
@@ -643,8 +791,10 @@ run_dry_run() {
     printf '  2. multihost_three_node_r2_fanout\n'
     printf '  3. multihost_heterogeneous_kvm_placement\n'
     printf '  4. multihost_control_restart_resume\n'
-    printf '  5. multihost_cloudflare_gateway_anthropic_api (model=%s)\n' "$KATA_QUAL_ANTHROPIC_MODEL"
-    printf '  6. multihost_local_gateway_oauth_subscriptions (claude=%s, chatgpt=%s)\n' \
+    printf '  5. multihost_cloudflare_gateway_anthropic_api (host=%s, microvm S4, model=%s)\n' \
+        "$KATA_QUAL_KVM_HOST" "$KATA_QUAL_ANTHROPIC_MODEL"
+    printf '  6. multihost_local_gateway_oauth_subscriptions (gateway=%s, worker=%s, providers=%s, claude=%s, chatgpt=%s)\n' \
+        "${KATA_QUAL_GATEWAY_HOST:-local}" "$KATA_QUAL_OCI_HOST" "$oauth_providers" \
         "$KATA_QUAL_CLAUDE_OAUTH_MODEL" "$KATA_QUAL_CHATGPT_OAUTH_MODEL"
     printf '  7. multihost_live_cockpit_telemetry\n'
     printf 'dry_run=OK\n'
@@ -658,6 +808,8 @@ run_self_test() {
     local dry_out
     dry_out="$(bash "$0" --dry-run --run-id selftest-01)"
     [[ "$dry_out" == *"dry_run=OK"* ]] || { rm -rf "$tmp"; die "self-test: --dry-run missing dry_run=OK"; }
+    [[ "$dry_out" == *"work_root=/tmp/kata-qual-selftest-01"* ]] \
+        || { rm -rf "$tmp"; die "self-test: --dry-run missing /tmp/kata-qual- work_root"; }
     local cell
     for cell in \
         multihost_join_onboarding \
@@ -717,8 +869,34 @@ EOF
     env_out="$(load_env_file_silently "${tmp}/fake.env" 2>&1)"
     [[ -z "$env_out" ]] || { rm -rf "$tmp"; die "self-test: load_env_file_silently leaked output"; }
 
+    # 6. Verify --gateway-host dry-run defaults to chatgpt OAuth and accepts 4-host mode.
+    local gw_dry_out
+    gw_dry_out="$(bash "$0" --dry-run --run-id qual-4host --gateway-host tars2)"
+    [[ "$gw_dry_out" == *"gateway_host=tars2"* && "$gw_dry_out" == *"oauth_providers=chatgpt"* ]] \
+        || { rm -rf "$tmp"; die "self-test: --gateway-host dry-run output unexpected: ${gw_dry_out}"; }
+    [[ "$gw_dry_out" == *"work_root=/tmp/kata-qual-4host"* ]] \
+        || { rm -rf "$tmp"; die "self-test: qual- prefix should not double in work_root"; }
+
+    # 7. Verify invalid --gateway-host is refused fail-closed.
+    if bash "$0" --dry-run --gateway-host "-oProxyCommand=id" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: flag-like --gateway-host must be refused"
+    fi
+
+    # 8. Verify invalid --oauth-providers is refused fail-closed.
+    if bash "$0" --dry-run --oauth-providers "chatgpt,bogus" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: invalid --oauth-providers must be refused"
+    fi
+
+    # 9. Verify remote_hosts includes gateway host and deduplicates cleanly.
+    local hosts_out
+    hosts_out="$(KATA_QUAL_KVM_HOST=tars3 KATA_QUAL_OCI_HOST=tars0 KATA_QUAL_GATEWAY_HOST=tars2 remote_hosts | tr '\n' ',')"
+    [[ "$hosts_out" == "tars3,tars0,tars2," ]] \
+        || { rm -rf "$tmp"; die "self-test: unexpected remote_hosts: ${hosts_out}"; }
+
     rm -rf "$tmp"
-    printf 'qualify-multihost self-test: PASS (5/5 checks)\n'
+    printf 'qualify-multihost self-test: PASS (9/9 checks)\n'
 }
 
 write_control_config() {
@@ -776,13 +954,25 @@ run_live() {
     # Check remote peer reachability (ADR 0003 item 6 named SKIP if offline).
     check_remote_host "$KATA_QUAL_KVM_HOST" "multihost_heterogeneous_kvm_placement" 1 || exit 0
     check_remote_host "$KATA_QUAL_OCI_HOST" "multihost_join_onboarding" 0 || exit 0
+    if [[ -n "$KATA_QUAL_GATEWAY_HOST" && "$SKIP_MODELS" != "1" ]]; then
+        check_remote_host "$KATA_QUAL_GATEWAY_HOST" "multihost_local_gateway_oauth_subscriptions" 0 || exit 0
+    fi
 
-    WORK_ROOT="/tmp/kata-${RUN_ID}"
-    REMOTE_ROOT="/tmp/kata-${RUN_ID}"
+    WORK_ROOT="$(qual_root_for_run_id "$RUN_ID")"
+    REMOTE_ROOT="$WORK_ROOT"
     mkdir -p "$WORK_ROOT/control-data" "$WORK_ROOT/logs" "$WORK_ROOT/packs" "$WORK_ROOT/oauth-backup"
     trap cleanup EXIT INT TERM
 
     log "=== Phase 0: Provisioning pinned Nix closures, binaries, and OAuth backup (${RUN_ID}) ==="
+    local pre_login_fingerprint=""
+    if [[ -d "${HOME}/.config/kata/logins" ]]; then
+        pre_login_fingerprint="$(
+            for f in "${HOME}/.config/kata/logins/"*.json; do
+                [[ -f "$f" ]] || continue
+                printf '%s %s %s\n' "$(basename "$f")" "$(stat -c '%a' "$f")" "$(sha256sum "$f" | awk '{print $1}')"
+            done
+        )"
+    fi
     if [[ -f "${HOME}/.config/kata/logins/anthropic-claude.json" ]]; then
         install -m 0600 "${HOME}/.config/kata/logins/anthropic-claude.json" \
             "${WORK_ROOT}/oauth-backup/anthropic-claude.json"
@@ -1120,7 +1310,7 @@ EOF
     printf '  oci_only_refusal: isolation_class_unavailable verified (zero fallback to %s)\n' "$KATA_QUAL_OCI_HOST"
 
     start_remote_worker "$KATA_QUAL_KVM_HOST" "node-tars3-kvm" "microvm" \
-        "" \
+        "KATA_FIRECRACKER_HARNESS_BIN='${REMOTE_ROOT}/bin/kata-harness'" \
         "--firecracker-provider-bin '${REMOTE_ROOT}/bin/kata-provider-firecracker' --firecracker-init-bin '${REMOTE_ROOT}/bin/kata-vm-init' --firecracker-toolhost-bin '${REMOTE_ROOT}/bin/kata-toolhost' --firecracker-harness-bin '${REMOTE_ROOT}/bin/kata-harness'" \
         "worker-tars3-kvm"
     local kvm_deadline=$((SECONDS + 25))
@@ -1219,7 +1409,7 @@ EOF
         return 0
     fi
 
-    log "=== Criterion 5 (multihost_cloudflare_gateway_anthropic_api): live Cloudflare GatewayDO + Anthropic API ==="
+    log "=== Criterion 5 (multihost_cloudflare_gateway_anthropic_api): live Cloudflare GatewayDO + remote KVM S4 Anthropic API ==="
     local cf_host cf_ctrl_id cf_worker_id gw_token
     cf_host="$(tr -d '\r\n' < "${HOME}/.config/kata/gateway-cf-hostname")"
     cf_ctrl_id="$(tr -d '\r\n' < "${HOME}/.config/kata/gateway-cf-access-control.id")"
@@ -1227,9 +1417,12 @@ EOF
     gw_token="$(tr -d '\r\n' < "${HOME}/.config/kata/gateway-control.token")"
     local cf_gw_url="https://${cf_host}"
 
-    # Verify zero local login directory on remote worker tars0.
+    # Verify zero local login directory on BOTH remote zero-credential workers.
+    if ssh_run "$KATA_QUAL_KVM_HOST" "test -d \"\${HOME}/.config/kata/logins\"" >/dev/null 2>&1; then
+        die "expected zero local ~/.config/kata/logins on remote zero-credential KVM worker ${KATA_QUAL_KVM_HOST}"
+    fi
     if ssh_run "$KATA_QUAL_OCI_HOST" "test -d \"\${HOME}/.config/kata/logins\"" >/dev/null 2>&1; then
-        die "expected zero local ~/.config/kata/logins on remote zero-credential worker ${KATA_QUAL_OCI_HOST}"
+        die "expected zero local ~/.config/kata/logins on remote zero-credential OCI worker ${KATA_QUAL_OCI_HOST}"
     fi
 
     stop_pid "$CTRL_PID"
@@ -1243,47 +1436,58 @@ EOF
         --gateway-cf-access-client-secret-file "${HOME}/.config/kata/gateway-cf-access-control.secret"
 
     scp -q "${SSH_OPTS[@]}" "${HOME}/.config/kata/gateway-cf-access-worker.secret" \
-        "${KATA_QUAL_OCI_HOST}:${REMOTE_ROOT}/cf-worker.secret"
-    ssh_run "$KATA_QUAL_OCI_HOST" "chmod 0600 '${REMOTE_ROOT}/cf-worker.secret'"
-    start_remote_worker "$KATA_QUAL_OCI_HOST" "node-tars0-oci" "oci" \
-        "KATA_GATEWAY_URL='${cf_gw_url}' KATA_EXTERNAL_PROVIDER_STORE='${REMOTE_ROOT}/provider-store' KATA_EXTERNAL_EXECUTION_PROVIDER='youki' KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS='${addr_tars0}'" \
-        "--gateway-cf-access-client-id '${cf_worker_id}' --gateway-cf-access-client-secret-file '${REMOTE_ROOT}/cf-worker.secret'" \
-        "worker-tars0-cf"
-    local cf_w_deadline=$((SECONDS + 20))
+        "${KATA_QUAL_KVM_HOST}:${REMOTE_ROOT}/cf-worker.secret"
+    ssh_run "$KATA_QUAL_KVM_HOST" "chmod 0600 '${REMOTE_ROOT}/cf-worker.secret'"
+    start_remote_worker "$KATA_QUAL_KVM_HOST" "node-tars3-kvm" "microvm" \
+        "KATA_GATEWAY_URL='${cf_gw_url}' KATA_FIRECRACKER_HARNESS_BIN='${REMOTE_ROOT}/bin/kata-harness'" \
+        "--firecracker-provider-bin '${REMOTE_ROOT}/bin/kata-provider-firecracker' --firecracker-init-bin '${REMOTE_ROOT}/bin/kata-vm-init' --firecracker-toolhost-bin '${REMOTE_ROOT}/bin/kata-toolhost' --firecracker-harness-bin '${REMOTE_ROOT}/bin/kata-harness' --gateway-cf-access-client-id '${cf_worker_id}' --gateway-cf-access-client-secret-file '${REMOTE_ROOT}/cf-worker.secret'" \
+        "worker-tars3-cf"
+    local cf_w_deadline=$((SECONDS + 25))
     while (( SECONDS < cf_w_deadline )); do
-        if curl -sS "${api_url}/api/v1/workers" | jq -e 'length >= 1' >/dev/null 2>&1; then
+        if curl -sS "${api_url}/api/v1/workers" | jq -e '[.[] | select(.alive == true and (.id | contains("tars3-kvm")))] | length >= 1' >/dev/null 2>&1; then
             break
         fi
         sleep 0.5
     done
+    assert_remote_worker_zero_secrets "$KATA_QUAL_KVM_HOST" "node-tars3-kvm"
 
     cat > "${WORK_ROOT}/packs/cf_anthropic.star" <<'EOF'
-load("kata/std.star", "agent_stage")
 _API_OUT = contract("anthropic_api_out", {
     "ok": field("bool"),
     "model": field("string"),
 })
-turn = agent_stage(
+fc_ro = sandbox_profile(workspace = "ro", net = "offline", isolation = "microvm")
+turn = stage(
     id = "anthropic_api_probe",
     agent = "anthropic_api",
-    writable = False,
+    sandbox = fc_ro,
+    reads = [],
     prompt = 'Reply with exactly the JSON {"ok": true, "model": "anthropic-api"} and nothing else. Do not call any tools.',
     produces = _API_OUT,
 )
-workflow("qual-cf-anthropic-api", description = "Live Cloudflare GatewayDO Anthropic API proof", root = [turn])
+workflow("qual-cf-anthropic-api", description = "Live Cloudflare GatewayDO Firecracker KVM S4 Anthropic API proof", root = [turn])
 EOF
     "${BIN_DIR}/kata" --api-url "$api_url" run "${WORK_ROOT}/packs/cf_anthropic.star" --watch \
         >"${WORK_ROOT}/logs/cf-anthropic.out" 2>"${WORK_ROOT}/logs/cf-anthropic.err"
-    local cf_exec_id cf_marks_rows cf_slices_rows cf_marks cf_show cf_do_marks
+    local cf_exec_id cf_marks_rows cf_slices_rows cf_marks cf_settled_marks cf_show cf_do_marks cf_worker
     cf_exec_id="$("${BIN_DIR}/kata" --api-url "$api_url" --format json ps | jq -r '[(if type == "array" then . else .executions end)[] | select(.status == "completed" or .status == "Completed")][0].id')"
     cf_show="$("${BIN_DIR}/kata" --api-url "$api_url" --format json run show "$cf_exec_id")"
+    [[ "$cf_show" == *'"anthropic-api"'* ]] \
+        || die "expected exact anthropic-api JSON output in cf_show: ${cf_show}"
+    cf_worker="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
+        "SELECT worker_id FROM attempts WHERE stage_id = 'anthropic_api_probe' ORDER BY created_at_ms DESC LIMIT 1;")"
+    [[ "$cf_worker" == *"tars3-kvm"* ]] \
+        || die "expected Criterion 5 attempt to execute on tars3-kvm, got: ${cf_worker}"
     cf_marks="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
         "SELECT COUNT(*) FROM adopted_gateway_marks;")"
+    cf_settled_marks="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
+        "SELECT COUNT(*) FROM adopted_gateway_marks WHERE terminal_kind = 'completed' AND input_tokens > 0 AND output_tokens > 0;")"
     cf_marks_rows="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
         "SELECT protocol, model, terminal_kind, delivered, input_tokens, output_tokens, cost_micros FROM adopted_gateway_marks;")"
     cf_slices_rows="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
         "SELECT protocol, login_mode, status, spent_tokens, spent_cost_micros FROM gateway_slices;")"
-    [[ "$cf_marks" -ge 1 ]] || die "expected adopted_gateway_marks >= 1 after Cloudflare GatewayDO turn"
+    [[ "$cf_marks" -ge 1 && "$cf_settled_marks" -ge 1 ]] \
+        || die "expected >=1 completed adopted_gateway_marks with input/output tokens > 0: ${cf_marks_rows}"
     local cf_ctrl_secret
     cf_ctrl_secret="$(tr -d '\r\n' < "${HOME}/.config/kata/gateway-cf-access-control.secret")"
     cf_do_marks="$(curl -fsS \
@@ -1294,50 +1498,64 @@ EOF
     local cf_timeline
     cf_timeline="$(curl -fsS "${api_url}/api/v1/executions/${cf_exec_id}/timeline")"
     printf '%s\n' "$cf_timeline" | jq -e '.' >/dev/null
-    printf '  cf_exec_id=%s adopted_gateway_marks=%s cloudflare_do_marks_total=%s\n' "$cf_exec_id" "$cf_marks" "$cf_do_marks"
+    printf '  cf_exec_id=%s worker_id=%s adopted_gateway_marks=%s cloudflare_do_marks_total=%s\n' \
+        "$cf_exec_id" "$cf_worker" "$cf_marks" "$cf_do_marks"
     printf '  cf_response=%s\n' "$(printf '%s\n' "$cf_show" | jq -c '.stages // .outputs // .status')"
     printf '  adopted_marks: %s\n' "$cf_marks_rows"
     printf '  gateway_slices: %s\n' "$cf_slices_rows"
     printf '  cf_timeline_keys=%s\n' "$(printf '%s\n' "$cf_timeline" | jq -c 'keys')"
-    log "Criterion 5 PASS: live Cloudflare GatewayDO Anthropic API turn persisted adopted_gateway_marks & settled slice"
+    log "Criterion 5 PASS: live Cloudflare GatewayDO Firecracker KVM S4 Anthropic API turn on ${KATA_QUAL_KVM_HOST} persisted adopted_gateway_marks & settled slice"
 
-    log "=== Criterion 6 (multihost_local_gateway_oauth_subscriptions): local kata-gateway OAuth store ==="
+    local oauth_providers
+    oauth_providers="$(resolve_oauth_providers)"
+    log "=== Criterion 6 (multihost_local_gateway_oauth_subscriptions): kata-gateway (${KATA_QUAL_GATEWAY_HOST:-local}) + remote OCI S4 OAuth (${oauth_providers}) ==="
     stop_pid "$CTRL_PID"
+    ssh_run "$KATA_QUAL_KVM_HOST" "pkill -TERM -f 'node-tars3-kvm' 2>/dev/null || true"
     ssh_run "$KATA_QUAL_OCI_HOST" "pkill -TERM -f 'node-tars0-oci' 2>/dev/null || true"
     sleep 1
-    local local_gw_port local_gw_bind local_gw_url local_gw_token
-    local_gw_port="$(pick_free_port)"
-    local_gw_bind="${KATA_QUAL_CONTROL_IP}:${local_gw_port}"
-    local_gw_url="http://${local_gw_bind}"
-    local_gw_token="qual-local-gw-${RUN_ID}"
-    mkdir -p "${WORK_ROOT}/gateway"
-    env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u GEMINI_API_KEY \
-        "${BIN_DIR}/kata-gateway" \
-        --listen "$local_gw_bind" \
-        --db "${WORK_ROOT}/gateway/gateway.db" \
-        --identity-dir "${WORK_ROOT}/gateway-identity" \
-        --login-dir "${HOME}/.config/kata/logins" \
-        --control-token "$local_gw_token" \
-        >"${WORK_ROOT}/logs/gateway.out" 2>"${WORK_ROOT}/logs/gateway.err" &
-    LOCAL_PIDS+=("$!")
-    sleep 2
-    curl -fsS "${local_gw_url}/healthz" >/dev/null || die "local kata-gateway /healthz failed"
+
+    local oauth_gw_url oauth_gw_token
+    oauth_gw_token="qual-oauth-gw-${RUN_ID}"
+    if [[ -n "$KATA_QUAL_GATEWAY_HOST" ]]; then
+        oauth_gw_url="$(start_remote_gateway "$KATA_QUAL_GATEWAY_HOST" "$oauth_gw_token" "$oauth_providers")"
+        log "ephemeral remote kata-gateway ready on ${KATA_QUAL_GATEWAY_HOST} at ${oauth_gw_url}"
+    else
+        local local_gw_port local_gw_bind
+        local_gw_port="$(pick_free_port)"
+        local_gw_bind="${KATA_QUAL_CONTROL_IP}:${local_gw_port}"
+        oauth_gw_url="http://${local_gw_bind}"
+        mkdir -p "${WORK_ROOT}/gateway"
+        env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u GEMINI_API_KEY -u OPENROUTER_API_KEY \
+            "${BIN_DIR}/kata-gateway" \
+            --listen "$local_gw_bind" \
+            --db "${WORK_ROOT}/gateway/gateway.db" \
+            --identity-dir "${WORK_ROOT}/gateway-identity" \
+            --login-dir "${HOME}/.config/kata/logins" \
+            --control-token "$oauth_gw_token" \
+            >"${WORK_ROOT}/logs/gateway.out" 2>"${WORK_ROOT}/logs/gateway.err" &
+        LOCAL_PIDS+=("$!")
+        sleep 2
+        curl -fsS "${oauth_gw_url}/healthz" >/dev/null || die "local kata-gateway /healthz failed"
+    fi
 
     start_control "phase6-oauth" \
-        --gateway-url "$local_gw_url" \
-        --gateway-control-token "$local_gw_token"
+        --gateway-url "$oauth_gw_url" \
+        --gateway-control-token "$oauth_gw_token"
     start_remote_worker "$KATA_QUAL_OCI_HOST" "node-tars0-oci" "oci" \
-        "KATA_GATEWAY_URL='${local_gw_url}' KATA_EXTERNAL_PROVIDER_STORE='${REMOTE_ROOT}/provider-store' KATA_EXTERNAL_EXECUTION_PROVIDER='youki' KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS='${addr_tars0}'" \
+        "KATA_GATEWAY_URL='${oauth_gw_url}' KATA_EXTERNAL_PROVIDER_STORE='${REMOTE_ROOT}/provider-store' KATA_EXTERNAL_EXECUTION_PROVIDER='youki' KATA_EXTERNAL_EXECUTION_PROVIDER_ADDRESS='${addr_tars0}'" \
         "" "worker-tars0-oauth"
     local oauth_w_deadline=$((SECONDS + 20))
     while (( SECONDS < oauth_w_deadline )); do
-        if curl -sS "${api_url}/api/v1/workers" | jq -e 'length >= 1' >/dev/null 2>&1; then
+        if curl -sS "${api_url}/api/v1/workers" | jq -e '[.[] | select(.alive == true and (.id | contains("tars0-oci")))] | length >= 1' >/dev/null 2>&1; then
             break
         fi
         sleep 0.5
     done
+    assert_remote_worker_zero_secrets "$KATA_QUAL_OCI_HOST" "node-tars0-oci"
 
-    cat > "${WORK_ROOT}/packs/claude_oauth.star" <<'EOF'
+    local expected_oauth_turns=0
+    if [[ ",${oauth_providers}," == *",claude,"* ]]; then
+        cat > "${WORK_ROOT}/packs/claude_oauth.star" <<'EOF'
 load("kata/std.star", "agent_stage")
 _CLAUDE_OUT = contract("claude_oauth_out", {
     "ok": field("bool"),
@@ -1352,7 +1570,19 @@ turn = agent_stage(
 )
 workflow("qual-claude-oauth", description = "Live Claude OAuth subscription proof", root = [turn])
 EOF
-    cat > "${WORK_ROOT}/packs/chatgpt_oauth.star" <<'EOF'
+        "${BIN_DIR}/kata" --api-url "$api_url" run "${WORK_ROOT}/packs/claude_oauth.star" --watch \
+            >"${WORK_ROOT}/logs/claude-oauth.out" 2>"${WORK_ROOT}/logs/claude-oauth.err"
+        local claude_exec_id claude_show
+        claude_exec_id="$("${BIN_DIR}/kata" --api-url "$api_url" --format json ps | jq -r '[(if type == "array" then . else .executions end)[] | select(.status == "completed" or .status == "Completed")][0].id')"
+        claude_show="$("${BIN_DIR}/kata" --api-url "$api_url" --format json run show "$claude_exec_id")"
+        [[ "$claude_show" == *'"claude-oauth"'* ]] \
+            || die "expected exact claude-oauth JSON output: ${claude_show}"
+        printf '  claude_oauth_exec_id=%s response=%s\n' "$claude_exec_id" "$(printf '%s\n' "$claude_show" | jq -c '.stages // .outputs // .status')"
+        expected_oauth_turns=$((expected_oauth_turns + 1))
+    fi
+
+    if [[ ",${oauth_providers}," == *",chatgpt,"* ]]; then
+        cat > "${WORK_ROOT}/packs/chatgpt_oauth.star" <<'EOF'
 load("kata/std.star", "agent_stage")
 _CHATGPT_OUT = contract("chatgpt_oauth_out", {
     "ok": field("bool"),
@@ -1367,23 +1597,57 @@ turn = agent_stage(
 )
 workflow("qual-chatgpt-oauth", description = "Live ChatGPT OAuth subscription proof", root = [turn])
 EOF
-    "${BIN_DIR}/kata" --api-url "$api_url" run "${WORK_ROOT}/packs/claude_oauth.star" --watch \
-        >"${WORK_ROOT}/logs/claude-oauth.out" 2>"${WORK_ROOT}/logs/claude-oauth.err"
-    "${BIN_DIR}/kata" --api-url "$api_url" run "${WORK_ROOT}/packs/chatgpt_oauth.star" --watch \
-        >"${WORK_ROOT}/logs/chatgpt-oauth.out" 2>"${WORK_ROOT}/logs/chatgpt-oauth.err"
-    local gw_marks gw_marks_rows oauth_slices
-    gw_marks="$(sqlite3 "file:${WORK_ROOT}/gateway/gateway.db?mode=ro" "SELECT COUNT(*) FROM marks;")"
-    gw_marks_rows="$(sqlite3 "file:${WORK_ROOT}/gateway/gateway.db?mode=ro" \
-        "SELECT protocol, model, terminal_kind, delivered, input_tokens, output_tokens FROM marks;")"
+        "${BIN_DIR}/kata" --api-url "$api_url" run "${WORK_ROOT}/packs/chatgpt_oauth.star" --watch \
+            >"${WORK_ROOT}/logs/chatgpt-oauth.out" 2>"${WORK_ROOT}/logs/chatgpt-oauth.err"
+        local chatgpt_exec_id chatgpt_show chatgpt_worker
+        chatgpt_exec_id="$("${BIN_DIR}/kata" --api-url "$api_url" --format json ps | jq -r '[(if type == "array" then . else .executions end)[] | select(.status == "completed" or .status == "Completed")][0].id')"
+        chatgpt_show="$("${BIN_DIR}/kata" --api-url "$api_url" --format json run show "$chatgpt_exec_id")"
+        [[ "$chatgpt_show" == *'"chatgpt-oauth"'* ]] \
+            || die "expected exact chatgpt-oauth JSON output: ${chatgpt_show}"
+        chatgpt_worker="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
+            "SELECT worker_id FROM attempts WHERE stage_id = 'chatgpt_oauth_probe' ORDER BY created_at_ms DESC LIMIT 1;")"
+        [[ "$chatgpt_worker" == *"tars0-oci"* ]] \
+            || die "expected ChatGPT OAuth attempt on tars0-oci, got: ${chatgpt_worker}"
+        printf '  chatgpt_oauth_exec_id=%s worker_id=%s response=%s\n' \
+            "$chatgpt_exec_id" "$chatgpt_worker" "$(printf '%s\n' "$chatgpt_show" | jq -c '.stages // .outputs // .status')"
+        expected_oauth_turns=$((expected_oauth_turns + 1))
+    fi
+
+    local gw_marks gw_settled gw_marks_rows oauth_slices
+    if [[ -n "$KATA_QUAL_GATEWAY_HOST" ]]; then
+        local remote_gw_db="${REMOTE_ROOT}/gateway/data/gateway.db"
+        gw_marks="$(ssh_run "$KATA_QUAL_GATEWAY_HOST" "sqlite3 'file:${remote_gw_db}?mode=ro' 'SELECT COUNT(*) FROM marks;'")"
+        gw_settled="$(ssh_run "$KATA_QUAL_GATEWAY_HOST" "sqlite3 'file:${remote_gw_db}?mode=ro' \"SELECT COUNT(*) FROM marks WHERE terminal_kind = 'completed' AND input_tokens > 0 AND output_tokens > 0;\"")"
+        gw_marks_rows="$(ssh_run "$KATA_QUAL_GATEWAY_HOST" "sqlite3 'file:${remote_gw_db}?mode=ro' 'SELECT protocol, model, terminal_kind, delivered, input_tokens, output_tokens FROM marks;'")"
+    else
+        gw_marks="$(sqlite3 "file:${WORK_ROOT}/gateway/gateway.db?mode=ro" "SELECT COUNT(*) FROM marks;")"
+        gw_settled="$(sqlite3 "file:${WORK_ROOT}/gateway/gateway.db?mode=ro" \
+            "SELECT COUNT(*) FROM marks WHERE terminal_kind = 'completed' AND input_tokens > 0 AND output_tokens > 0;")"
+        gw_marks_rows="$(sqlite3 "file:${WORK_ROOT}/gateway/gateway.db?mode=ro" \
+            "SELECT protocol, model, terminal_kind, delivered, input_tokens, output_tokens FROM marks;")"
+    fi
     oauth_slices="$(sqlite3 "file:${WORK_ROOT}/control-data/operational.db?mode=ro" \
         "SELECT protocol, login_mode, status, spent_tokens FROM gateway_slices WHERE login_mode IN ('claude_oauth','chat_gpt_oauth');")"
-    [[ "$gw_marks" -ge 2 ]] || die "expected >= 2 marks in local gateway.db, got ${gw_marks}"
-    printf '  claude_oauth_out: %s\n' "$(tr '\n' ' ' < "${WORK_ROOT}/logs/claude-oauth.out")"
-    printf '  chatgpt_oauth_out: %s\n' "$(tr '\n' ' ' < "${WORK_ROOT}/logs/chatgpt-oauth.out")"
-    printf '  gateway_db_marks=%s\n' "$gw_marks"
+    [[ "$gw_marks" -ge "$expected_oauth_turns" && "$gw_settled" -ge "$expected_oauth_turns" ]] \
+        || die "expected >= ${expected_oauth_turns} completed marks with input/output tokens > 0 in gateway.db, got total=${gw_marks} settled=${gw_settled}: ${gw_marks_rows}"
+
+    if [[ -n "$KATA_QUAL_GATEWAY_HOST" && -n "$pre_login_fingerprint" ]]; then
+        local post_login_fingerprint
+        post_login_fingerprint="$(
+            for f in "${HOME}/.config/kata/logins/"*.json; do
+                [[ -f "$f" ]] || continue
+                printf '%s %s %s\n' "$(basename "$f")" "$(stat -c '%a' "$f")" "$(sha256sum "$f" | awk '{print $1}')"
+            done
+        )"
+        [[ "$pre_login_fingerprint" == "$post_login_fingerprint" ]] \
+            || die "local ~/.config/kata/logins/* was modified during remote --gateway-host run!"
+    fi
+
+    printf '  gateway_host=%s gateway_db_marks=%s settled_completed=%s\n' \
+        "${KATA_QUAL_GATEWAY_HOST:-local}" "$gw_marks" "$gw_settled"
     printf '  marks_rows:\n%s\n' "$gw_marks_rows"
     printf '  oauth_slices:\n%s\n' "$oauth_slices"
-    log "Criterion 6 PASS: live Claude OAuth + ChatGPT OAuth turns recorded ${gw_marks} mark(s) in gateway.db"
+    log "Criterion 6 PASS: live OAuth (${oauth_providers}) via ${KATA_QUAL_GATEWAY_HOST:-local} kata-gateway + remote ${KATA_QUAL_OCI_HOST} S4 harness recorded ${gw_settled} completed mark(s)"
 
     log "=== ALL 7 LIVE MULTI-HOST QUALIFICATION CRITERIA PASSED ==="
 }
