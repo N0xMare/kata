@@ -117,12 +117,24 @@ pub const ENV_GATEWAY_URL: &str = "KATA_GATEWAY_URL";
 /// (`GET /v1/responses`) for gateway-routed OpenAI turns.
 pub const ENV_GATEWAY_USE_WEBSOCKET: &str = "KATA_GATEWAY_USE_WEBSOCKET";
 
+fn parse_strict_gateway_urls(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|part| part.trim().trim_end_matches('/'))
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn extract_gateway_url_from_env(env: &BTreeMap<OsString, OsString>) -> Option<String> {
-    env.get(OsStr::new(ENV_GATEWAY_URL))
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned())
+    let raw = env
+        .get(OsStr::new(ENV_GATEWAY_URL))
+        .and_then(|v| v.to_str())?;
+    let urls = parse_strict_gateway_urls(raw);
+    if urls.is_empty() {
+        None
+    } else {
+        Some(urls.join(","))
+    }
 }
 
 impl AgentCredentialSource {
@@ -177,10 +189,10 @@ impl AgentCredentialSource {
     /// explicit CLI `--gateway-url` flag cleanly overrides the environment.
     #[must_use]
     pub fn with_gateway_url(mut self, gateway_url: impl Into<String>) -> Self {
-        let trimmed = gateway_url.into().trim().trim_end_matches('/').to_owned();
-        if !trimmed.is_empty() {
+        let urls = parse_strict_gateway_urls(&gateway_url.into());
+        if !urls.is_empty() {
             let lock = OnceLock::new();
-            let _ = lock.set(trimmed);
+            let _ = lock.set(urls.join(","));
             self.strict_gateway_url = Arc::new(lock);
             self.gateway_mode_latched.store(true, Ordering::Release);
         }
@@ -188,11 +200,12 @@ impl AgentCredentialSource {
     }
 
     /// Enforce strict zero-credential Model Gateway mode at runtime (e.g. from
-    /// `--gateway-url`).
+    /// `--gateway-url`). Supports one URL or a comma-separated allowlist for
+    /// hybrid multi-gateway topologies (ADR 0009).
     pub fn enforce_gateway_url(&self, gateway_url: impl Into<String>) {
-        let trimmed = gateway_url.into().trim().trim_end_matches('/').to_owned();
-        if !trimmed.is_empty() {
-            let _ = self.strict_gateway_url.set(trimmed);
+        let urls = parse_strict_gateway_urls(&gateway_url.into());
+        if !urls.is_empty() {
+            let _ = self.strict_gateway_url.set(urls.join(","));
             self.gateway_mode_latched.store(true, Ordering::Release);
         }
     }
@@ -265,15 +278,19 @@ impl AgentCredentialSource {
                 grant.slice_id
             )));
         }
-        if let Some(expected) = self.strict_gateway_url()
-            && !gateway_urls_equivalent(&grant_url, expected)
-        {
-            return Err(KataError::Validation(format!(
-                "credential_unavailable: zero_credential_gateway_node: slice {:?} targets \
-                 gateway {grant_url:?}, which does not match this node's configured gateway \
-                 {expected:?}",
-                grant.slice_id
-            )));
+        if let Some(expected_raw) = self.strict_gateway_url() {
+            let allowed = parse_strict_gateway_urls(expected_raw);
+            if !allowed
+                .iter()
+                .any(|expected| gateway_urls_equivalent(&grant_url, expected))
+            {
+                return Err(KataError::Validation(format!(
+                    "credential_unavailable: zero_credential_gateway_node: slice {:?} targets \
+                     gateway {grant_url:?}, which does not match this node's configured gateway \
+                     {expected_raw:?}",
+                    grant.slice_id
+                )));
+            }
         }
 
         let login_mode = kata_gateway_contract::LoginMode::parse_str(&grant.login_mode)
@@ -292,6 +309,14 @@ impl AgentCredentialSource {
                 .is_some_and(|v| {
                     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
                 });
+        // Never transmit Cloudflare Access Service Token secrets over plaintext
+        // `http://` / `ws://` LAN or Tailscale residential gateways in hybrid
+        // multi-gateway deployments.
+        let cf_access = if grant_url.starts_with("https://") || grant_url.starts_with("wss://") {
+            ctx.cf_access.clone()
+        } else {
+            None
+        };
         let auth = kata_login_store::WorkerAuth::gateway(kata_login_store::GatewayAuthConfig {
             base_url: grant_url,
             slice_id: grant.slice_id,
@@ -300,7 +325,7 @@ impl AgentCredentialSource {
             login_mode,
             node_signing_key: ctx.node_signing_key.clone(),
             refill_requester: ctx.refill_requester.clone(),
-            cf_access: ctx.cf_access.clone(),
+            cf_access,
             use_websocket,
         });
         Ok(Some(ResolvedAgentCredential {
@@ -1517,5 +1542,104 @@ mod tests {
         .to_string();
         assert!(err.contains("zero_credential_gateway_node"), "{err}");
         assert!(err.contains("https://cli-gateway.example"), "{err}");
+    }
+
+    #[test]
+    fn multi_gateway_allowlist_accepts_both_gateways_refuses_unlisted_and_scopes_cf_access_to_tls()
+    {
+        let node_sk = kata_crypto::SigningKey::from_seed([0x42; 32]);
+        let slices = Arc::new(Mutex::new(HashMap::from([
+            (
+                "att-cf".to_owned(),
+                GatewaySliceGrant {
+                    slice_id: "sl-cf".to_owned(),
+                    attempt_id: "att-cf".to_owned(),
+                    gateway_url: "https://gw-edge.example.test/".to_owned(),
+                    login_mode: "api_key".to_owned(),
+                },
+            ),
+            (
+                "att-home".to_owned(),
+                GatewaySliceGrant {
+                    slice_id: "sl-home".to_owned(),
+                    attempt_id: "att-home".to_owned(),
+                    gateway_url: "http://100.95.154.4:47166".to_owned(),
+                    login_mode: "chat_gpt_oauth".to_owned(),
+                },
+            ),
+            (
+                "att-rogue".to_owned(),
+                GatewaySliceGrant {
+                    slice_id: "sl-rogue".to_owned(),
+                    attempt_id: "att-rogue".to_owned(),
+                    gateway_url: "https://evil.example.invalid".to_owned(),
+                    login_mode: "api_key".to_owned(),
+                },
+            ),
+        ])));
+        let source = AgentCredentialSource::for_test(BTreeMap::new())
+            .with_gateway_url("https://gw-edge.example.test/, http://100.95.154.4:47166/");
+        source.bind_remote_gateway(RemoteGatewayContext {
+            node_signing_key: node_sk,
+            node_incarnation: Arc::new(AtomicU64::new(1)),
+            slices,
+            refill_requester: None,
+            cf_access: Some(kata_gateway_contract::CfAccessAuth {
+                client_id: "cf-id".to_owned(),
+                client_secret: "cf-secret".to_owned(),
+            }),
+        });
+
+        let cf_resolved = source
+            .resolve_remote_gateway("att-cf")
+            .expect("TLS edge gateway allowed")
+            .expect("returns gateway auth");
+        match cf_resolved
+            .turn_credential
+            .as_ref()
+            .expect("turn cred")
+            .downcast_ref::<kata_login_store::WorkerAuth>()
+            .expect("WorkerAuth")
+        {
+            kata_login_store::WorkerAuth::Gateway(cfg) => {
+                assert_eq!(cfg.base_url, "https://gw-edge.example.test");
+                assert!(
+                    cfg.cf_access.is_some(),
+                    "TLS edge gateway must keep CF Access"
+                );
+            }
+            other => panic!("expected Gateway auth, got {other:?}"),
+        }
+
+        let home_resolved = source
+            .resolve_remote_gateway("att-home")
+            .expect("plaintext Tailscale home gateway allowed")
+            .expect("returns gateway auth");
+        match home_resolved
+            .turn_credential
+            .as_ref()
+            .expect("turn cred")
+            .downcast_ref::<kata_login_store::WorkerAuth>()
+            .expect("WorkerAuth")
+        {
+            kata_login_store::WorkerAuth::Gateway(cfg) => {
+                assert_eq!(cfg.base_url, "http://100.95.154.4:47166");
+                assert!(
+                    cfg.cf_access.is_none(),
+                    "plaintext http:// residential gateway MUST NOT receive CF Access secret"
+                );
+            }
+            other => panic!("expected Gateway auth, got {other:?}"),
+        }
+
+        let rogue_err = source
+            .resolve_remote_gateway("att-rogue")
+            .err()
+            .expect("unlisted gateway must fail closed")
+            .to_string();
+        assert!(
+            rogue_err.contains("zero_credential_gateway_node"),
+            "{rogue_err}"
+        );
     }
 }

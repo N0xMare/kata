@@ -559,10 +559,13 @@ between burns the login, stated). Operators populate the gateway store with
 login, Anthropic PKCE manual login, non-destructive `import --from` / `--file`, and
 `--api-key`) or via authenticated `POST /control/v1/oauth/credentials`, so neither
 kata-control nor any execution node holds or sees a model credential byte on request
-paths. When an execution node runs with a gateway URL configured (`--gateway-url` /
-`KATA_GATEWAY_URL`), it strictly refuses to read any local provider login file or
-credential environment variable from disk or environment, even if `~/.config/kata/logins/`
-exists on the host. **`env:<VAR>`**, the host's answer, is read only by the gateway, only
+paths. When an execution node runs with one or more gateway URLs configured (`--gateway-url` /
+`KATA_GATEWAY_URL`, repeatable or comma-separated for hybrid multi-gateway topologies), it
+strictly refuses to read any local provider login file or credential environment variable
+from disk or environment (even if `~/.config/kata/logins/` exists on the host), refuses
+slices targeting any unlisted gateway URL fail-closed, and scopes Cloudflare Access service
+token headers strictly to TLS (`https://`/`wss://`) gateways so secrets are never sent to
+plaintext residential gateways. **`env:<VAR>`**, the host's answer, is read only by the gateway, only
 for names some agent declares, from the environment file its installation copied.
 (V0 deleted the vendor harnesses with their credential lifts, consent and refresh paths.)
 

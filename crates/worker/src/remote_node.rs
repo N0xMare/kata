@@ -102,7 +102,8 @@ pub struct RemoteNodeConnectConfig {
     /// Optional Cloudflare Access Service Token headers attached when dialing
     /// `ControlDO` behind Cloudflare Access Service Auth (`--control-url wss://...`).
     pub control_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
-    /// Optional strict Model Gateway URL (`--gateway-url` / `KATA_GATEWAY_URL`).
+    /// Optional strict Model Gateway URL or comma-separated allowlist
+    /// (`--gateway-url` / `KATA_GATEWAY_URL`, ADR 0009).
     /// Enforces zero-credential gateway mode on this node's [`AgentCredentialSource`].
     pub gateway_url: Option<String>,
     /// Optional Cloudflare Access Service Token headers attached when dialing
@@ -145,15 +146,15 @@ impl std::fmt::Debug for RemoteNodeConnectConfig {
     }
 }
 
-/// Validate a Model Gateway base URL (`http://`, `https://`, `ws://`, or `wss://`)
-/// with a non-empty host and no userinfo, query, fragment, or control characters.
+/// Validate a single Model Gateway base URL (`http://`, `https://`, `ws://`, or `wss://`)
+/// with a non-empty host and no userinfo, query, fragment, comma, or control characters.
 pub fn validate_gateway_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("--gateway-url (KATA_GATEWAY_URL) must not be empty");
     }
-    if trimmed.contains(['\r', '\n']) {
-        anyhow::bail!("--gateway-url (KATA_GATEWAY_URL) must not contain CR/LF");
+    if trimmed.contains(['\r', '\n', ',']) {
+        anyhow::bail!("--gateway-url (KATA_GATEWAY_URL) must not contain CR/LF or commas");
     }
     let parsed = reqwest::Url::parse(trimmed).with_context(|| {
         format!("--gateway-url (KATA_GATEWAY_URL) {trimmed:?} is not a valid URL")
@@ -171,6 +172,20 @@ pub fn validate_gateway_url(raw: &str) -> Result<String> {
         );
     }
     Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// Validate a single Model Gateway URL or comma-separated hybrid multi-gateway
+/// allowlist (`--gateway-url` / `KATA_GATEWAY_URL`). Every entry must pass
+/// [`validate_gateway_url`] (empty comma entries fail closed).
+pub fn validate_gateway_urls(raw: &str) -> Result<String> {
+    let mut normalized = Vec::new();
+    for entry in raw.split(',') {
+        let valid = validate_gateway_url(entry)?;
+        if !normalized.contains(&valid) {
+            normalized.push(valid);
+        }
+    }
+    Ok(normalized.join(","))
 }
 
 /// Generate a fresh Ed25519 node signing key in memory without touching disk.
@@ -1410,7 +1425,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
     let gateway_url = cfg
         .gateway_url
         .as_deref()
-        .map(validate_gateway_url)
+        .map(validate_gateway_urls)
         .transpose()?;
     kata_types::node_profile::mark_node_installed();
     crate::sandbox_posture::log_containment_posture_once();

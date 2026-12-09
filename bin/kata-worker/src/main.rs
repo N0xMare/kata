@@ -363,12 +363,13 @@ struct ConnectArgs {
     /// client secret (`CF-Access-Client-Secret`). Execution nodes never take inline secrets.
     #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_SECRET_FILE")]
     gateway_cf_access_client_secret_file: Option<PathBuf>,
-    /// Optional Model Gateway base URL (`http://...`, `https://...`, `ws://...`, or `wss://...`).
-    /// Enforces strict zero-credential Model Gateway posture on this node: refuses to read
-    /// any local provider API key or login file from disk or env, and refuses slices targeting
-    /// any other gateway URL.
-    #[arg(long, env = "KATA_GATEWAY_URL")]
-    gateway_url: Option<String>,
+    /// Optional Model Gateway base URL(s) (`http://...`, `https://...`, `ws://...`, or `wss://...`).
+    /// Repeatable or comma-separated for hybrid multi-gateway topologies (e.g. Cloudflare
+    /// `GatewayDO` + residential Linux `kata-gateway`). Enforces strict zero-credential Model
+    /// Gateway posture on this node: refuses to read any local provider API key or login file
+    /// from disk or env, and refuses slices targeting any unlisted gateway URL.
+    #[arg(long, env = "KATA_GATEWAY_URL", value_delimiter = ',')]
+    gateway_url: Vec<String>,
     /// Enable digest-pinned Firecracker microVM warm snapshots for sub-15 ms KVM clone restores
     /// (`--isolation microvm` direct unprivileged mode only; ADR 0006 §7).
     #[arg(
@@ -597,10 +598,15 @@ fn main() -> Result<()> {
             } = *args;
             let (availability, suspend_window) =
                 resolve_availability_config(availability, suspend_window_secs)?;
-            let gateway_url = gateway_url
-                .as_deref()
-                .map(kata_worker::remote_node::validate_gateway_url)
-                .transpose()?;
+            let gateway_url = if gateway_url.is_empty() {
+                None
+            } else {
+                let validated = gateway_url
+                    .iter()
+                    .map(|raw| kata_worker::remote_node::validate_gateway_url(raw))
+                    .collect::<Result<Vec<_>>>()?;
+                Some(validated.join(","))
+            };
             let resolved_control_cf_id = match (
                 control_cf_access_client_id,
                 control_cf_access_client_id_file,
@@ -2346,7 +2352,7 @@ mod tests {
         let Command::Connect(args) = parsed.command else {
             panic!("expected Connect");
         };
-        assert_eq!(args.gateway_url.as_deref(), Some("https://gw.example.test"));
+        assert_eq!(args.gateway_url, vec!["https://gw.example.test"]);
         assert!(args.firecracker_warm_snapshots);
         assert_eq!(
             args.firecracker_snapshot_dir,
@@ -2633,6 +2639,50 @@ mod tests {
         assert_eq!(
             kata_worker::remote_node::validate_gateway_url("https://gw.example/").unwrap(),
             "https://gw.example"
+        );
+        // Hybrid multi-gateway allowlist: comma-separated & repeatable CLI forms, failing closed
+        // on empty or malformed entries.
+        assert_eq!(
+            kata_worker::remote_node::validate_gateway_urls(
+                "https://edge.example.test/, http://100.95.154.4:47166/"
+            )
+            .unwrap(),
+            "https://edge.example.test,http://100.95.154.4:47166"
+        );
+        assert!(
+            kata_worker::remote_node::validate_gateway_urls("https://edge.example.test,").is_err()
+        );
+        assert!(
+            kata_worker::remote_node::validate_gateway_urls(
+                "https://edge.example.test,ftp://bad.example"
+            )
+            .is_err()
+        );
+        let multi = Cli::try_parse_from([
+            "kata-worker",
+            "connect",
+            "--control-url",
+            "wss://ctrl.example.test/internal/node-ws",
+            "--control-pubkey",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--state-dir",
+            "/tmp/state",
+            "--gateway-url",
+            "https://edge.example.test,http://100.95.154.4:47166",
+            "--gateway-url",
+            "https://second.example.test",
+        ])
+        .expect("parse multi-gateway connect args");
+        let Command::Connect(multi_args) = multi.command else {
+            panic!("expected Connect");
+        };
+        assert_eq!(
+            multi_args.gateway_url,
+            vec![
+                "https://edge.example.test",
+                "http://100.95.154.4:47166",
+                "https://second.example.test",
+            ]
         );
     }
 }
