@@ -3652,7 +3652,7 @@ export class ControlDOEngine {
             nowMs,
             putIntegrity: { contentLength: bytes.byteLength, contentSha256Hex: sha256Hex },
           });
-          await doFetch(signed.url, {
+          const putResp = await doFetch(signed.url, {
             method: "PUT",
             headers: {
               ...signed.requiredHeaders,
@@ -3660,6 +3660,11 @@ export class ControlDOEngine {
             },
             body: bytes as BodyInit,
           });
+          if (!putResp.ok) {
+            throw new Error(
+              `r2_cas_put_failed: PUT ${casObjectKey(blob.objectId)} returned HTTP ${putResp.status}`,
+            );
+          }
         }
       }
     }
