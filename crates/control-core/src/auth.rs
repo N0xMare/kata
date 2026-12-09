@@ -71,10 +71,34 @@ pub enum AuthDecision {
     },
 }
 
+/// Canonical synthetic workflow name for `POST /api/v1/agents/run`
+/// (matches `crates/api/src/rest/agents.rs::DIRECT_AGENT_WORKFLOW_NAME`).
+pub const DIRECT_AGENT_WORKFLOW_NAME: &str = "api.agent_run";
+
+/// True iff `raw_path` contains a dot-segment, encoded dot/slash traversal,
+/// backslash, or NUL byte.
+#[must_use]
+pub fn has_unsafe_path_segment(raw_path: &str) -> bool {
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    if path.contains('\\') || path.contains('\0') {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return true;
+    }
+    path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
 /// Normalize a concrete REST path into its canonical route template for RBAC.
 ///
-/// Unknown paths are returned verbatim so [`required_scope_for_route`] fails
-/// closed to [`ApiScope::Admin`].
+/// Paths containing dot-segments or encoded traversal sequences (`..`, `%2e`,
+/// `%2f`, `\\`, `\0`) and unknown paths are returned unnormalized so
+/// [`required_scope_for_route`] always fails closed to [`ApiScope::Admin`].
 #[must_use]
 pub fn normalize_api_route(raw_path: &str) -> String {
     let path = raw_path.split('?').next().unwrap_or(raw_path);
@@ -83,6 +107,9 @@ pub fn normalize_api_route(raw_path: &str) -> String {
     } else {
         path
     };
+    if has_unsafe_path_segment(trimmed) {
+        return trimmed.to_owned();
+    }
     let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
         ["api", "v1", "health"] => "/api/v1/health".to_owned(),
@@ -203,6 +230,18 @@ pub fn authorize_request(req: &AuthRequest) -> AuthDecision {
     let normalized_route = normalize_api_route(&req.path);
     let required_scope = required_scope_for_route(&req.method, &normalized_route);
 
+    if has_unsafe_path_segment(&req.path) {
+        return AuthDecision::Deny {
+            status_code: 400,
+            code: "invalid_route".to_owned(),
+            reason: "request path contains disallowed traversal or control characters".to_owned(),
+            required_scope: ApiScope::Admin,
+            normalized_route,
+            principal: None,
+            held_scope: None,
+        };
+    }
+
     let verifying_key = match decode_verifying_key_hex(&req.verifying_key_hex) {
         Ok(k) => k,
         Err(reason) => {
@@ -295,8 +334,15 @@ pub fn authorize_request(req: &AuthRequest) -> AuthDecision {
         };
     }
 
-    let is_submit =
-        req.method.eq_ignore_ascii_case("POST") && normalized_route == "/api/v1/executions";
+    let is_agent_run_submit =
+        req.method.eq_ignore_ascii_case("POST") && normalized_route == "/api/v1/agents/run";
+    let is_submit = (req.method.eq_ignore_ascii_case("POST")
+        && normalized_route == "/api/v1/executions")
+        || is_agent_run_submit;
+    let effective_workflow: Option<&str> = req
+        .target_workflow
+        .as_deref()
+        .or(is_agent_run_submit.then_some(DIRECT_AGENT_WORKFLOW_NAME));
 
     if let Some(ref allowed_repos) = token.allowed_repos {
         match req.target_repo.as_deref() {
@@ -329,7 +375,7 @@ pub fn authorize_request(req: &AuthRequest) -> AuthDecision {
     }
 
     if let Some(ref allowed_workflows) = token.allowed_workflows {
-        match req.target_workflow.as_deref() {
+        match effective_workflow {
             Some(wf) if allowed_workflows.iter().any(|w| w.as_str() == wf) => {}
             Some(wf) => {
                 return AuthDecision::Deny {
@@ -479,6 +525,71 @@ mod tests {
                 required_scope: ApiScope::Admin,
                 ..
             }
+        ));
+
+        // POST /api/v1/agents/run enforces allowed_repos + synthetic "api.agent_run" workflow!
+        let agent_run_no_repo = authorize_request(&AuthRequest {
+            verifying_key_hex: vk_hex.clone(),
+            bearer_token: wire.clone(),
+            method: "POST".to_owned(),
+            path: "/api/v1/agents/run".to_owned(),
+            now_ms: 1_700_001_000_000,
+            target_repo: None,
+            target_workflow: None,
+        });
+        assert!(matches!(
+            agent_run_no_repo,
+            AuthDecision::Deny {
+                status_code: 403,
+                ref code,
+                ..
+            } if code == "repo_not_allowed"
+        ));
+
+        let agent_run_bad_wf = authorize_request(&AuthRequest {
+            verifying_key_hex: vk_hex.clone(),
+            bearer_token: wire.clone(),
+            method: "POST".to_owned(),
+            path: "/api/v1/agents/run".to_owned(),
+            now_ms: 1_700_001_000_000,
+            target_repo: Some("org/kata".to_owned()),
+            target_workflow: None,
+        });
+        assert!(matches!(
+            agent_run_bad_wf,
+            AuthDecision::Deny {
+                status_code: 403,
+                ref code,
+                ..
+            } if code == "workflow_not_allowed"
+        ));
+
+        // Path traversal segments fail closed to Admin / invalid_route (never Viewer `:id`).
+        assert_eq!(
+            required_scope_for_route("GET", &normalize_api_route("/api/v1/executions/..")),
+            ApiScope::Admin
+        );
+        assert_eq!(
+            required_scope_for_route("GET", &normalize_api_route("/api/v1/executions/%2e%2e")),
+            ApiScope::Admin
+        );
+        let traversal = authorize_request(&AuthRequest {
+            verifying_key_hex: vk_hex.clone(),
+            bearer_token: wire.clone(),
+            method: "GET".to_owned(),
+            path: "/api/v1/executions/%2e%2e".to_owned(),
+            now_ms: 1_700_001_000_000,
+            target_repo: None,
+            target_workflow: None,
+        });
+        assert!(matches!(
+            traversal,
+            AuthDecision::Deny {
+                status_code: 400,
+                ref code,
+                required_scope: ApiScope::Admin,
+                ..
+            } if code == "invalid_route"
         ));
 
         // Expired token refused 401.

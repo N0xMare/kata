@@ -227,3 +227,44 @@ async fn compile_bundle_roundtrips_over_live_node_session_websocket() {
     );
     assert_eq!(result.error, None);
 }
+
+#[test]
+fn worker_control_steer_wire_json_matches_control_do_edge_format() {
+    use kata_node_session::protocol::ControlToNodeFrame;
+    use kata_transport::WorkerControl;
+
+    let edge_json = r#"{"frame":"control","kind":"steer","data":{"attempt_id":"att-1","seq":2,"guidance":"keep tests deterministic"}}"#;
+    let decoded: ControlToNodeFrame =
+        serde_json::from_str(edge_json).expect("ControlDO WorkerControl::Steer JSON must parse");
+    match decoded {
+        ControlToNodeFrame::Control(WorkerControl::Steer {
+            attempt_id,
+            seq,
+            guidance,
+        }) => {
+            assert_eq!(attempt_id, "att-1");
+            assert_eq!(seq, 2);
+            assert_eq!(guidance, "keep tests deterministic");
+        }
+        other => panic!("expected Control(Steer), got {other:?}"),
+    }
+
+    let roundtrip = serde_json::to_value(ControlToNodeFrame::Control(WorkerControl::Steer {
+        attempt_id: "att-1".to_owned(),
+        seq: 2,
+        guidance: "keep tests deterministic".to_owned(),
+    }))
+    .unwrap();
+    assert_eq!(
+        roundtrip,
+        serde_json::json!({
+            "frame": "control",
+            "kind": "steer",
+            "data": {
+                "attempt_id": "att-1",
+                "seq": 2,
+                "guidance": "keep tests deterministic"
+            }
+        })
+    );
+}

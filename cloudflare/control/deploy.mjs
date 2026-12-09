@@ -13,16 +13,35 @@
  * Security posture (default):
  *   - ALWAYS sets `previews_enabled: false`.
  *   - Disables `workers.dev` (`enabled: false`) by default unless `--allow-workers-dev`.
- *   - Supports `--dry-run` for offline bundle + WASM verification.
+ *   - With `--hostname <fqdn>`:
+ *       - `--route-mode custom-domain` (default): attaches a Workers Custom Domain
+ *         via `PUT /accounts/:id/workers/domains` (no `Zone:DNS:Edit` needed).
+ *       - `--route-mode wildcard-route`: creates a proxied `AAAA 100::` DNS record
+ *         (skip with `--skip-dns`) + Workers Route `<fqdn>/*`.
+ *   - With `--configure-access`, idempotently configures a Cloudflare Access Service
+ *     Auth app on `<fqdn>`, saves the token `0600` under `--config-dir`, and binds
+ *     `CF_ACCESS_SERVICE_CLIENT_ID` / `CF_ACCESS_SERVICE_CLIENT_SECRET` into the Worker.
+ *   - Refuses deploy fail-closed when `REQUIRE_CF_ACCESS !== "false"` and neither
+ *     service-token credentials nor JWT (`CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`)
+ *     are configured.
  *
  * Usage:
  *   node cloudflare/control/deploy.mjs [--dry-run] [--name kata-control] \
  *     [--wasm target/wasm32-wasip1/release/kata-control-wasm.wasm] \
- *     [--hostname <fqdn>] [--allow-workers-dev]
+ *     [--hostname <fqdn>] [--route-mode custom-domain|wildcard-route] [--skip-dns] \
+ *     [--configure-access] [--config-dir ~/.config/kata] [--allow-workers-dev]
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -39,12 +58,21 @@ const DEFAULT_WASM_PATH = join(
   "kata-control-wasm.wasm",
 );
 
+function isHex64(value) {
+  return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value.trim());
+}
+
 function parseArgs(argv) {
+  const defaultConfigDir = join(process.env.HOME || tmpdir(), ".config", "kata");
   const opts = {
     dryRun: false,
     name: process.env.CF_CONTROL_WORKER_NAME || "kata-control",
     wasmPath: process.env.KATA_CONTROL_WASM_PATH || DEFAULT_WASM_PATH,
-    hostname: process.env.CF_CONTROL_HOSTNAME || "",
+    hostname: (process.env.CF_CONTROL_HOSTNAME || "").trim().toLowerCase().replace(/\.$/, ""),
+    routeMode: process.env.CF_CONTROL_ROUTE_MODE || "custom-domain",
+    skipDns: false,
+    configureAccess: false,
+    configDir: defaultConfigDir,
     allowWorkersDev: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -53,21 +81,38 @@ function parseArgs(argv) {
       opts.dryRun = true;
     } else if (arg === "--allow-workers-dev") {
       opts.allowWorkersDev = true;
+    } else if (arg === "--configure-access") {
+      opts.configureAccess = true;
+    } else if (arg === "--skip-dns") {
+      opts.skipDns = true;
     } else if (arg === "--name" && argv[i + 1]) {
       opts.name = argv[++i];
     } else if (arg === "--wasm" && argv[i + 1]) {
       opts.wasmPath = resolve(argv[++i]);
     } else if (arg === "--hostname" && argv[i + 1]) {
       opts.hostname = argv[++i].trim().toLowerCase().replace(/\.$/, "");
+    } else if (arg === "--route-mode" && argv[i + 1]) {
+      opts.routeMode = argv[++i].trim();
+    } else if (arg === "--config-dir" && argv[i + 1]) {
+      opts.configDir = argv[++i];
     } else if (arg === "--help" || arg === "-h") {
       console.log(
         "Usage: node cloudflare/control/deploy.mjs [--dry-run] [--name kata-control] " +
-          "[--wasm <path.wasm>] [--hostname <fqdn>] [--allow-workers-dev]",
+          "[--wasm <path.wasm>] [--hostname <fqdn>] [--route-mode custom-domain|wildcard-route] " +
+          "[--skip-dns] [--configure-access] [--config-dir <dir>] [--allow-workers-dev]",
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+  if (!["custom-domain", "wildcard-route"].includes(opts.routeMode)) {
+    throw new Error(
+      `Invalid --route-mode '${opts.routeMode}': expected 'custom-domain' or 'wildcard-route'`,
+    );
+  }
+  if (opts.configureAccess && !opts.hostname) {
+    throw new Error("--configure-access requires --hostname <fqdn>");
   }
   if (opts.hostname && opts.allowWorkersDev) {
     throw new Error("Refusing --allow-workers-dev alongside --hostname");
@@ -108,6 +153,12 @@ function compileModule(relPath, rewrites) {
   return jsSource;
 }
 
+function writeSecretFile(path, content) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${content.trim()}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
 async function cfApi(url, cfHeaders, init = {}) {
   const resp = await fetch(url, {
     ...init,
@@ -126,6 +177,185 @@ async function cfApi(url, cfHeaders, init = {}) {
     );
   }
   return json.result;
+}
+
+async function findZoneForHostname(hostname, cfHeaders) {
+  const zones = await cfApi("https://api.cloudflare.com/client/v4/zones?per_page=50", cfHeaders);
+  let best = null;
+  for (const z of zones) {
+    const zname = String(z.name || "").toLowerCase();
+    if (hostname === zname || hostname.endsWith(`.${zname}`)) {
+      if (!best || zname.length > best.name.length) {
+        best = z;
+      }
+    }
+  }
+  if (!best) {
+    throw new Error(`No active Cloudflare zone matches hostname '${hostname}'`);
+  }
+  return best;
+}
+
+async function ensureCustomDomain(apiBase, zone, hostname, scriptName, cfHeaders) {
+  await cfApi(`${apiBase}/workers/domains`, cfHeaders, {
+    method: "PUT",
+    body: JSON.stringify({
+      environment: "production",
+      hostname,
+      service: scriptName,
+      zone_id: zone.id,
+    }),
+  });
+}
+
+async function ensureWildcardProxiedRoute(zone, hostname, scriptName, cfHeaders, skipDns) {
+  const zoneBase = `https://api.cloudflare.com/client/v4/zones/${zone.id}`;
+  if (!skipDns) {
+    let existingDns;
+    try {
+      existingDns = await cfApi(
+        `${zoneBase}/dns_records?name=${encodeURIComponent(hostname)}`,
+        cfHeaders,
+      );
+    } catch (err) {
+      throw new Error(
+        `${err.message}\n` +
+          `Hint: add a proxied AAAA 100:: record for '${hostname}' in zone '${zone.name}' ` +
+          `and re-run with --skip-dns, grant Zone:DNS:Edit to CLOUDFLARE_API_KEY, or use --route-mode custom-domain.`,
+      );
+    }
+    const proxiedAaaa = existingDns.find(
+      (r) => r.type === "AAAA" && r.content === "100::" && r.proxied === true,
+    );
+    if (!proxiedAaaa) {
+      if (existingDns.length > 0) {
+        throw new Error(
+          `Refusing to overwrite unexpected DNS record(s) at ${hostname}: ${JSON.stringify(existingDns.map((r) => ({ type: r.type, content: r.content, proxied: r.proxied })))}`,
+        );
+      }
+      await cfApi(`${zoneBase}/dns_records`, cfHeaders, {
+        method: "POST",
+        body: JSON.stringify({
+          type: "AAAA",
+          name: hostname,
+          content: "100::",
+          proxied: true,
+          ttl: 1,
+          comment: `kata-control route placeholder for Worker '${scriptName}'`,
+        }),
+      });
+    }
+  }
+
+  const pattern = `${hostname}/*`;
+  const routes = await cfApi(`${zoneBase}/workers/routes`, cfHeaders);
+  const existingRoute = routes.find((r) => r.pattern === pattern);
+  if (!existingRoute) {
+    await cfApi(`${zoneBase}/workers/routes`, cfHeaders, {
+      method: "POST",
+      body: JSON.stringify({ pattern, script: scriptName }),
+    });
+  } else if (existingRoute.script !== scriptName) {
+    await cfApi(`${zoneBase}/workers/routes/${existingRoute.id}`, cfHeaders, {
+      method: "PUT",
+      body: JSON.stringify({ pattern, script: scriptName }),
+    });
+  }
+}
+
+async function ensureServiceToken(apiBase, cfHeaders, tokenName, idFile, secretFile) {
+  const existingTokens = await cfApi(`${apiBase}/access/service_tokens`, cfHeaders);
+  const existing = existingTokens.find((t) => t.name === tokenName);
+  if (existing && existsSync(idFile) && existsSync(secretFile)) {
+    const localId = readFileSync(idFile, "utf8").trim();
+    const localSecret = readFileSync(secretFile, "utf8").trim();
+    if (localId === existing.client_id && localSecret.length >= 16) {
+      return { id: existing.id, clientId: localId, clientSecret: localSecret };
+    }
+  }
+  if (existing) {
+    const rotated = await cfApi(
+      `${apiBase}/access/service_tokens/${existing.id}/rotate`,
+      cfHeaders,
+      { method: "POST" },
+    );
+    writeSecretFile(idFile, rotated.client_id);
+    writeSecretFile(secretFile, rotated.client_secret);
+    return { id: rotated.id, clientId: rotated.client_id, clientSecret: rotated.client_secret };
+  }
+  const created = await cfApi(`${apiBase}/access/service_tokens`, cfHeaders, {
+    method: "POST",
+    body: JSON.stringify({ name: tokenName }),
+  });
+  writeSecretFile(idFile, created.client_id);
+  writeSecretFile(secretFile, created.client_secret);
+  return { id: created.id, clientId: created.client_id, clientSecret: created.client_secret };
+}
+
+async function ensureAccessAppWithServicePolicy(
+  apiBase,
+  cfHeaders,
+  { appName, domain, policyName, allowedTokenIds },
+) {
+  const apps = await cfApi(`${apiBase}/access/apps`, cfHeaders);
+  let app = apps.find((a) => a.domain === domain);
+  const appPayload = {
+    name: appName,
+    domain,
+    type: "self_hosted",
+    session_duration: "24h",
+    app_launcher_visible: false,
+  };
+  if (!app) {
+    app = await cfApi(`${apiBase}/access/apps`, cfHeaders, {
+      method: "POST",
+      body: JSON.stringify(appPayload),
+    });
+  } else {
+    app = await cfApi(`${apiBase}/access/apps/${app.id}`, cfHeaders, {
+      method: "PUT",
+      body: JSON.stringify(appPayload),
+    });
+  }
+
+  const policies = await cfApi(`${apiBase}/access/apps/${app.id}/policies`, cfHeaders);
+  const include = allowedTokenIds.map((tokenId) => ({ service_token: { token_id: tokenId } }));
+  const policyPayload = {
+    name: policyName,
+    decision: "non_identity",
+    precedence: 1,
+    include,
+  };
+  const existingPolicy = policies.find((p) => p.name === policyName);
+  if (!existingPolicy) {
+    await cfApi(`${apiBase}/access/apps/${app.id}/policies`, cfHeaders, {
+      method: "POST",
+      body: JSON.stringify(policyPayload),
+    });
+  } else {
+    await cfApi(`${apiBase}/access/apps/${app.id}/policies/${existingPolicy.id}`, cfHeaders, {
+      method: "PUT",
+      body: JSON.stringify(policyPayload),
+    });
+  }
+  return app;
+}
+
+async function waitForStatus(url, init, expectStatus, label) {
+  let lastStatus = 0;
+  for (let i = 0; i < 15; i += 1) {
+    try {
+      const r = await fetch(url, { redirect: "manual", ...init });
+      lastStatus = r.status;
+      if (expectStatus(r.status)) {
+        return r;
+      }
+    } catch {
+      // edge propagation
+    }
+    await new Promise((res) => setTimeout(res, 1500));
+  }
+  throw new Error(`${label} failed at ${url}: last HTTP status ${lastStatus}`);
 }
 
 const opts = parseArgs(process.argv.slice(2));
@@ -182,7 +412,8 @@ console.log(
 
 if (opts.dryRun) {
   console.log(
-    `Dry-run OK for Worker '${opts.name}' (previews_enabled=false, workers_dev=${opts.allowWorkersDev}, wasm=${opts.wasmPath}; no Cloudflare API calls made).`,
+    `Dry-run OK for Worker '${opts.name}' (previews_enabled=false, workers_dev=${opts.allowWorkersDev}, ` +
+      `hostname=${opts.hostname || "<none>"}, route_mode=${opts.routeMode}, wasm=${opts.wasmPath}; no Cloudflare API calls made).`,
   );
   process.exit(0);
 }
@@ -192,18 +423,61 @@ const cfToken = env.CLOUDFLARE_API_KEY;
 const accountId = env.CLOUDFLARE_ACCOUNT_ID;
 if (!cfToken) throw new Error("Missing CLOUDFLARE_API_KEY (set in environment or .env)");
 if (!accountId) throw new Error("Missing CLOUDFLARE_ACCOUNT_ID (set in environment or .env)");
-if (!env.KATA_CONTROL_SIGNING_KEY_HEX) {
-  throw new Error("Missing KATA_CONTROL_SIGNING_KEY_HEX");
+if (!isHex64(env.KATA_CONTROL_SIGNING_KEY_HEX)) {
+  throw new Error("Missing or invalid KATA_CONTROL_SIGNING_KEY_HEX (expected 64 hex chars)");
 }
-if (!env.KATA_API_VERIFYING_KEY_HEX) {
-  throw new Error("Missing KATA_API_VERIFYING_KEY_HEX");
+if (!isHex64(env.KATA_API_VERIFYING_KEY_HEX)) {
+  throw new Error("Missing or invalid KATA_API_VERIFYING_KEY_HEX (expected 64 hex chars)");
 }
+
+const requireCfAccess = (env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() !== "false";
 
 const cfHeaders = {
   Authorization: `Bearer ${cfToken}`,
   "user-agent": "kata-deploy/0.0.2",
 };
 const apiBase = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
+
+let serviceClientId = (env.CF_ACCESS_SERVICE_CLIENT_ID ?? "").trim();
+let serviceClientSecret = (env.CF_ACCESS_SERVICE_CLIENT_SECRET ?? "").trim();
+const accessTeamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
+const accessAud = (env.CF_ACCESS_AUD ?? "").trim();
+let mintedAccessToken = null;
+
+if (opts.configureAccess) {
+  const idFile = join(opts.configDir, "control-cf-access.id");
+  const secretFile = join(opts.configDir, "control-cf-access.secret");
+  mintedAccessToken = await ensureServiceToken(
+    apiBase,
+    cfHeaders,
+    `${opts.name}-service`,
+    idFile,
+    secretFile,
+  );
+  serviceClientId = mintedAccessToken.clientId;
+  serviceClientSecret = mintedAccessToken.clientSecret;
+  console.log(
+    `Ensured Cloudflare Access service token '${opts.name}-service' (files: ${idFile}, ${secretFile})`,
+  );
+}
+
+const hasServiceToken = Boolean(serviceClientId && serviceClientSecret);
+const hasJwtConfig = Boolean(accessTeamDomain && accessAud);
+if (Boolean(serviceClientId) !== Boolean(serviceClientSecret)) {
+  throw new Error(
+    "CF_ACCESS_SERVICE_CLIENT_ID and CF_ACCESS_SERVICE_CLIENT_SECRET must both be set together",
+  );
+}
+if (Boolean(accessTeamDomain) !== Boolean(accessAud)) {
+  throw new Error("CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD must both be set together");
+}
+if (requireCfAccess && !hasServiceToken && !hasJwtConfig) {
+  throw new Error(
+    "Refusing fail-open deploy: REQUIRE_CF_ACCESS=true requires either " +
+      "(CF_ACCESS_SERVICE_CLIENT_ID + CF_ACCESS_SERVICE_CLIENT_SECRET or --configure-access) " +
+      "or (CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD)",
+  );
+}
 
 const checkResp = await fetch(`${apiBase}/workers/scripts/${opts.name}/settings`, {
   headers: cfHeaders,
@@ -225,24 +499,47 @@ const bindings = [
   {
     type: "plain_text",
     name: "REQUIRE_CF_ACCESS",
-    text: env.REQUIRE_CF_ACCESS || "true",
+    text: requireCfAccess ? "true" : "false",
   },
   {
     type: "secret_text",
     name: "KATA_CONTROL_SIGNING_KEY_HEX",
-    text: env.KATA_CONTROL_SIGNING_KEY_HEX.trim(),
+    text: env.KATA_CONTROL_SIGNING_KEY_HEX.trim().toLowerCase(),
   },
   {
     type: "secret_text",
     name: "KATA_API_VERIFYING_KEY_HEX",
-    text: env.KATA_API_VERIFYING_KEY_HEX.trim(),
+    text: env.KATA_API_VERIFYING_KEY_HEX.trim().toLowerCase(),
   },
 ];
+
+if (hasServiceToken) {
+  bindings.push({
+    type: "secret_text",
+    name: "CF_ACCESS_SERVICE_CLIENT_ID",
+    text: serviceClientId,
+  });
+  bindings.push({
+    type: "secret_text",
+    name: "CF_ACCESS_SERVICE_CLIENT_SECRET",
+    text: serviceClientSecret,
+  });
+}
+if (hasJwtConfig) {
+  bindings.push({ type: "plain_text", name: "CF_ACCESS_TEAM_DOMAIN", text: accessTeamDomain });
+  bindings.push({ type: "plain_text", name: "CF_ACCESS_AUD", text: accessAud });
+}
+for (const optPlain of ["R2_ENDPOINT", "R2_BUCKET", "R2_REGION", "KATA_EXPECTED_RELEASE"]) {
+  if (env[optPlain]) {
+    bindings.push({ type: "plain_text", name: optPlain, text: env[optPlain].trim() });
+  }
+}
 for (const optSecret of [
   "KATA_EFFECTS_PEER_PUBKEYS_HEX",
   "KATA_GATEWAY_PEER_PUBKEYS_HEX",
-  "KATA_EXPECTED_RELEASE",
   "KATA_EXPECTED_EXECUTOR_TERM_HEX",
+  "R2_ACCESS_KEY_ID",
+  "R2_SECRET_ACCESS_KEY",
 ]) {
   if (env[optSecret]) {
     bindings.push({ type: "secret_text", name: optSecret, text: env[optSecret].trim() });
@@ -300,5 +597,59 @@ const subdomainResult = await cfApi(`${apiBase}/workers/scripts/${opts.name}/sub
   }),
 });
 console.log(
-  `Deployed '${opts.name}' with control_wasm.wasm (${wasmBytes.length} bytes): workers_dev=${subdomainResult.enabled}, previews_enabled=${subdomainResult.previews_enabled}`,
+  `Subdomain policy set for '${opts.name}': enabled=${subdomainResult.enabled}, previews_enabled=${subdomainResult.previews_enabled}`,
+);
+
+let workerUrl = "";
+if (opts.hostname) {
+  const zone = await findZoneForHostname(opts.hostname, cfHeaders);
+  if (opts.routeMode === "custom-domain") {
+    await ensureCustomDomain(apiBase, zone, opts.hostname, opts.name, cfHeaders);
+    console.log(
+      `Attached Workers Custom Domain '${opts.hostname}' in zone '${zone.name}' -> '${opts.name}'`,
+    );
+  } else {
+    await ensureWildcardProxiedRoute(zone, opts.hostname, opts.name, cfHeaders, opts.skipDns);
+    console.log(
+      `Bound wildcard-proxied route '${opts.hostname}/*' in zone '${zone.name}' -> '${opts.name}'` +
+        (opts.skipDns ? " (--skip-dns)" : ""),
+    );
+  }
+  if (opts.configureAccess && mintedAccessToken) {
+    await ensureAccessAppWithServicePolicy(apiBase, cfHeaders, {
+      appName: `${opts.name} (control plane)`,
+      domain: opts.hostname,
+      policyName: "kata-control-service-auth",
+      allowedTokenIds: [mintedAccessToken.id],
+    });
+    console.log(`Configured Cloudflare Access Service Auth app on '${opts.hostname}'`);
+  }
+  workerUrl = `https://${opts.hostname}`;
+} else if (opts.allowWorkersDev) {
+  const sub = await cfApi(`${apiBase}/workers/subdomain`, cfHeaders);
+  workerUrl = `https://${opts.name}.${sub.subdomain}.workers.dev`;
+}
+
+if (!workerUrl) {
+  console.log(
+    `Deployed '${opts.name}' with control_wasm.wasm (${wasmBytes.length} bytes) and ZERO public routes (workers.dev disabled, preview_urls disabled).`,
+  );
+  process.exit(0);
+}
+
+const healthHeaders = hasServiceToken
+  ? { "CF-Access-Client-Id": serviceClientId, "CF-Access-Client-Secret": serviceClientSecret }
+  : {};
+const healthResp = await waitForStatus(
+  `${workerUrl}/api/v1/health`,
+  { headers: healthHeaders },
+  (s) => s === 200,
+  "ControlDO /api/v1/health check",
+);
+const healthJson = await healthResp.json();
+if (!healthJson || healthJson.ok !== true) {
+  throw new Error(`/api/v1/health returned unexpected payload: ${JSON.stringify(healthJson)}`);
+}
+console.log(
+  `Deployed '${opts.name}' -> ${workerUrl} (control_wasm.wasm=${wasmBytes.length} bytes, schema_version=${healthJson.schema_version})`,
 );

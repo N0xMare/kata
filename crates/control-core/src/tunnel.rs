@@ -22,8 +22,53 @@ pub const EFFECTS_TUNNEL_DOMAIN: &[u8] = b"kata.effects.tunnel.v1\0";
 /// Domain prefix for `/internal/gateway-ws` Ed25519 tunnel handshakes.
 pub const GATEWAY_TUNNEL_DOMAIN: &[u8] = b"kata.gateway.tunnel.v1\0";
 
-/// Maximum clock skew accepted on `TunnelHello` timestamps (5 minutes).
+/// Maximum clock skew accepted on `TunnelHello` / `TunnelWelcome` timestamps (5 minutes).
 pub const MAX_TUNNEL_TIMESTAMP_SKEW_MS: u64 = 5 * 60 * 1_000;
+
+/// Maximum byte length accepted for `gateway_id` and `peer_id` (ADR 0009 §2.2).
+pub const MAX_TUNNEL_ID_LEN: usize = 128;
+
+/// Validate canonical `gateway_id` matching ADR 0009 §2.2 (`[a-z0-9._-]`,
+/// `1..=128`, no leading/trailing `.` or `-`, no `..`, lowercase).
+pub fn validate_gateway_id(gateway_id: &str) -> Result<(), String> {
+    if gateway_id.is_empty() || gateway_id.len() > MAX_TUNNEL_ID_LEN {
+        return Err(format!(
+            "gateway_id length must be 1..={MAX_TUNNEL_ID_LEN}, got {}",
+            gateway_id.len()
+        ));
+    }
+    if gateway_id.starts_with('.')
+        || gateway_id.ends_with('.')
+        || gateway_id.starts_with('-')
+        || gateway_id.ends_with('-')
+    {
+        return Err("gateway_id must not start or end with '.' or '-'".to_owned());
+    }
+    if gateway_id.contains("..") {
+        return Err("gateway_id must not contain '..'".to_owned());
+    }
+    if !gateway_id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("gateway_id must contain only lowercase [a-z0-9._-]".to_owned());
+    }
+    Ok(())
+}
+
+/// Validate canonical `peer_id` (`1..=128` bytes, no whitespace or control characters).
+pub fn validate_peer_id(peer_id: &str) -> Result<(), String> {
+    if peer_id.is_empty() || peer_id.len() > MAX_TUNNEL_ID_LEN {
+        return Err(format!(
+            "peer_id length must be 1..={MAX_TUNNEL_ID_LEN}, got {}",
+            peer_id.len()
+        ));
+    }
+    if peer_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("peer_id must not contain control characters or whitespace".to_owned());
+    }
+    Ok(())
+}
 
 /// Authenticated tunnel peer role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,12 +252,14 @@ pub fn sign_tunnel_hello(
     })
 }
 
-/// Verify a [`TunnelWelcome`] against a pinned control verifying key and peer nonce.
+/// Verify a [`TunnelWelcome`] against a pinned control verifying key, peer nonce,
+/// and 5-minute clock skew window around `now_ms`.
 pub fn verify_tunnel_welcome(
     welcome: &TunnelWelcome,
     expected_role: TunnelRole,
     expected_control_key: &VerifyingKey,
     expected_peer_nonce_hex: &str,
+    now_ms: u64,
 ) -> Result<(), String> {
     if welcome.kind != "tunnel_welcome" {
         return Err(format!("unexpected welcome kind {:?}", welcome.kind));
@@ -230,8 +277,17 @@ pub fn verify_tunnel_welcome(
             expected_role.as_str()
         ));
     }
+    if !is_valid_32_byte_hex(&welcome.payload.control_nonce_hex) {
+        return Err("tunnel welcome control_nonce_hex must be 64 hex chars (32 bytes)".to_owned());
+    }
     if welcome.payload.peer_nonce_hex != expected_peer_nonce_hex {
         return Err("tunnel welcome peer_nonce_hex mismatch".to_owned());
+    }
+    if now_ms.abs_diff(welcome.payload.timestamp_unix_ms) > MAX_TUNNEL_TIMESTAMP_SKEW_MS {
+        return Err(format!(
+            "tunnel welcome timestamp {} outside +/-{MAX_TUNNEL_TIMESTAMP_SKEW_MS}ms window around {now_ms}",
+            welcome.payload.timestamp_unix_ms
+        ));
     }
     let claimed_key = decode_verifying_key(&welcome.payload.control_public_key_hex)?;
     if claimed_key != *expected_control_key {
@@ -282,8 +338,8 @@ pub fn verify_tunnel_hello(req: &TunnelHelloRequest) -> TunnelHandshakeOutcome {
             ),
         );
     }
-    if p.peer_id.trim().is_empty() {
-        return refuse("invalid_payload", "peer_id must not be empty".to_owned());
+    if let Err(reason) = validate_peer_id(&p.peer_id) {
+        return refuse("invalid_payload", reason);
     }
     if !is_valid_32_byte_hex(&p.nonce_hex) {
         return refuse(
@@ -293,12 +349,16 @@ pub fn verify_tunnel_hello(req: &TunnelHelloRequest) -> TunnelHandshakeOutcome {
     }
     match req.expected_role {
         TunnelRole::Gateway => match p.gateway_id.as_deref() {
-            Some(gw) if !gw.trim().is_empty() => {}
-            _ => {
+            None | Some("") => {
                 return refuse(
                     "missing_gateway_id",
                     "gateway tunnel requires a non-empty gateway_id".to_owned(),
                 );
+            }
+            Some(gw) => {
+                if let Err(reason) = validate_gateway_id(gw) {
+                    return refuse("invalid_gateway_id", reason);
+                }
             }
         },
         TunnelRole::Effects => {
@@ -463,8 +523,33 @@ mod tests {
                     TunnelRole::Gateway,
                     &control_sk.verifying_key(),
                     &"aa".repeat(32),
+                    now_ms,
                 )
                 .expect("welcome signature must verify");
+                assert!(
+                    verify_tunnel_welcome(
+                        &welcome,
+                        TunnelRole::Gateway,
+                        &control_sk.verifying_key(),
+                        &"aa".repeat(32),
+                        now_ms + MAX_TUNNEL_TIMESTAMP_SKEW_MS + 1,
+                    )
+                    .is_err(),
+                    "skewed welcome timestamp must be refused"
+                );
+                let mut bad_nonce_welcome = welcome;
+                bad_nonce_welcome.payload.control_nonce_hex = "short".to_owned();
+                assert!(
+                    verify_tunnel_welcome(
+                        &bad_nonce_welcome,
+                        TunnelRole::Gateway,
+                        &control_sk.verifying_key(),
+                        &"aa".repeat(32),
+                        now_ms,
+                    )
+                    .is_err(),
+                    "short control_nonce_hex must be refused"
+                );
             }
             TunnelHandshakeOutcome::Refuse { refuse } => panic!("unexpected refuse: {refuse:?}"),
         }
@@ -496,5 +581,69 @@ mod tests {
             unpinned,
             TunnelHandshakeOutcome::Refuse { ref refuse } if refuse.code == "unknown_peer"
         ));
+
+        // Canonical gateway_id and peer_id rules fail closed.
+        for bad_gw in [
+            "GW-UPPER",
+            ".leading",
+            "trailing-",
+            "a..b",
+            "bad/slash",
+            "bad space",
+        ] {
+            let hello = sign_tunnel_hello(
+                TunnelHelloPayload {
+                    gateway_id: Some(bad_gw.to_owned()),
+                    nonce_hex: "aa".repeat(32),
+                    peer_id: "peer-gw-1".to_owned(),
+                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    public_key_hex: hex::encode(peer_sk.verifying_key().to_bytes()),
+                    role: TunnelRole::Gateway,
+                    timestamp_unix_ms: now_ms,
+                },
+                &peer_sk,
+            )
+            .unwrap();
+            let res = verify_tunnel_hello(&TunnelHelloRequest {
+                expected_role: TunnelRole::Gateway,
+                hello,
+                pinned_peer_public_keys_hex: vec![hex::encode(peer_sk.verifying_key().to_bytes())],
+                control_signing_key_hex: hex::encode(control_sk.to_bytes()),
+                rng_hex: "bb".repeat(32),
+                now_ms,
+            });
+            assert!(
+                matches!(res, TunnelHandshakeOutcome::Refuse { ref refuse } if refuse.code == "invalid_gateway_id"),
+                "expected invalid_gateway_id for {bad_gw:?}, got {res:?}"
+            );
+        }
+
+        for bad_peer in [" padded ", "has\nctrl", &"p".repeat(MAX_TUNNEL_ID_LEN + 1)] {
+            let hello = sign_tunnel_hello(
+                TunnelHelloPayload {
+                    gateway_id: None,
+                    nonce_hex: "aa".repeat(32),
+                    peer_id: bad_peer.to_owned(),
+                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    public_key_hex: hex::encode(peer_sk.verifying_key().to_bytes()),
+                    role: TunnelRole::Effects,
+                    timestamp_unix_ms: now_ms,
+                },
+                &peer_sk,
+            )
+            .unwrap();
+            let res = verify_tunnel_hello(&TunnelHelloRequest {
+                expected_role: TunnelRole::Effects,
+                hello,
+                pinned_peer_public_keys_hex: vec![hex::encode(peer_sk.verifying_key().to_bytes())],
+                control_signing_key_hex: hex::encode(control_sk.to_bytes()),
+                rng_hex: "bb".repeat(32),
+                now_ms,
+            });
+            assert!(
+                matches!(res, TunnelHandshakeOutcome::Refuse { ref refuse } if refuse.code == "invalid_payload"),
+                "expected invalid_payload for peer_id {bad_peer:?}, got {res:?}"
+            );
+        }
     }
 }

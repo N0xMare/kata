@@ -28,11 +28,17 @@ import {
   type WebSocketLike,
 } from "./control-do.ts";
 import {
+  MAX_WASM_STDIN_BYTES,
   assertSansIoWasmImports,
   dispatchControlCoreRaw,
   loadControlWasmModuleFromBytes,
+  runSansIoWasmBytes,
 } from "./wasm-bridge.ts";
-import workerDefault, { ControlDO, type ControlWorkerEnv } from "./worker.ts";
+import workerDefault, {
+  ControlDO,
+  createControlWorkerFetchHandler,
+  type ControlWorkerEnv,
+} from "./worker.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const WASM_PATH =
@@ -1102,9 +1108,19 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   const steerBody = (await steerResp.json()) as { seq: number; delivered: boolean };
   assert.equal(steerBody.seq, 2);
   assert.equal(steerBody.delivered, true);
-  assert.ok(
-    nodeWs.sent.some((m) => m.includes('"kind":"steer"') && m.includes('"seq":2')),
-    "live steering must forward steer control frame to connected worker WS",
+  const steerFrame = JSON.parse(nodeWs.sent[nodeWs.sent.length - 1]) as Record<string, unknown>;
+  assert.deepEqual(
+    steerFrame,
+    {
+      frame: "control",
+      kind: "steer",
+      data: {
+        attempt_id: "att-live-1",
+        seq: 2,
+        guidance: "focus on error handling",
+      },
+    },
+    "live steering must emit exact ControlToNodeFrame::Control(WorkerControl::Steer) wire JSON",
   );
 
   // Audit log is Admin-only and NEVER leaks raw guidance text.
@@ -1177,6 +1193,20 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   assert.equal(
     (await workerDefault.fetch(new Request("https://ctrl.example.test/api/v1/version"), workerEnv))
       .status,
+    401,
+  );
+  assert.equal(
+    (
+      await workerDefault.fetch(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: {
+            "cf-access-client-id": "svc-id-1",
+            "cf-access-client-secret": "wrong-secret",
+          },
+        }),
+        workerEnv,
+      )
+    ).status,
     403,
   );
   const liveViewerTok = mintApiTokenV2({
@@ -1216,4 +1246,761 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   assert.ok(presigned.startsWith("https://acct123.r2.cloudflarestorage.com/kata-cas/blobs/sha256/abcdef?"));
   assert.ok(presigned.includes("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
   assert.ok(presigned.includes("X-Amz-Signature="));
+});
+
+test("wasm-bridge enforces 8 MiB stdin pre-check, EFAULT guest pointer bounds, and EFBIG stdout cap", () => {
+  const wasmMod = loadSharedWasm();
+  // 1. > 8 MiB stdin rejected BEFORE instantiating WASM.
+  const huge = new Uint8Array(MAX_WASM_STDIN_BYTES + 1);
+  assert.throws(() => runSansIoWasmBytes(wasmMod, huge), /exceeds hard cap/);
+
+  // 2. Crafted minimal WASM calling fd_write(1, iovPtr=0, 1, nwrittenPtr=16) with iov={ptr,len}
+  //    at memory[0..8], then exiting with proc_exit(errno).
+  function buildFdWriteProbeWasm(bufPtr: number, bufLen: number): WebAssembly.Module {
+    const uleb = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n >>> 0;
+      do {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (v !== 0) b |= 0x80;
+        out.push(b);
+      } while (v !== 0);
+      return out;
+    };
+    const sleb = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n | 0;
+      let more = true;
+      while (more) {
+        let b = v & 0x7f;
+        v >>= 7;
+        if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+          more = false;
+        } else {
+          b |= 0x80;
+        }
+        out.push(b);
+      }
+      return out;
+    };
+    const sec = (id: number, payload: number[]) => [id, ...uleb(payload.length), ...payload];
+    const str = (s: string) => {
+      const b = Array.from(new TextEncoder().encode(s));
+      return [...uleb(b.length), ...b];
+    };
+    const types = [
+      3,
+      0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // type 0: fd_write
+      0x60, 1, 0x7f, 0, // type 1: proc_exit
+      0x60, 0, 0, // type 2: _start
+    ];
+    const imports = [
+      2,
+      ...str("wasi_snapshot_preview1"), ...str("fd_write"), 0x00, 0,
+      ...str("wasi_snapshot_preview1"), ...str("proc_exit"), 0x00, 1,
+    ];
+    const funcs = [1, 2]; // 1 defined func (idx 2) of type 2
+    const mem = [1, 0x00, 1]; // 1 page = 65536 bytes
+    const exportsSec = [
+      2,
+      ...str("memory"), 0x02, 0,
+      ...str("_start"), 0x00, 2,
+    ];
+    const body = [
+      0, // 0 locals
+      // memory[0..4] = bufPtr
+      0x41, 0x00, 0x41, ...sleb(bufPtr), 0x36, 0x02, 0x00,
+      // memory[4..8] = bufLen
+      0x41, 0x04, 0x41, ...sleb(bufLen), 0x36, 0x02, 0x00,
+      // call fd_write(1, 0, 1, 16) -> errno on stack -> call proc_exit(errno)
+      0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0x41, 0x10, 0x10, 0x00,
+      0x10, 0x01,
+      0x0b,
+    ];
+    const code = [1, ...uleb(body.length), ...body];
+    const bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, types),
+      ...sec(2, imports),
+      ...sec(3, funcs),
+      ...sec(5, mem),
+      ...sec(7, exportsSec),
+      ...sec(10, code),
+    ]);
+    return new WebAssembly.Module(bytes);
+  }
+
+  // Out-of-bounds buffer pointer past 64 KiB linear memory returns WASI EFAULT (21).
+  const oobMod = buildFdWriteProbeWasm(65_500, 100);
+  const oobRes = runSansIoWasmBytes(oobMod, new Uint8Array());
+  assert.equal(oobRes.exitCode, 21, "out-of-bounds fd_write must return WASI EFAULT (21)");
+
+  // Valid buffer exceeding maxStdoutBytes returns WASI EFBIG (27).
+  const capMod = buildFdWriteProbeWasm(32, 128);
+  const capRes = runSansIoWasmBytes(capMod, new Uint8Array(), { maxStdoutBytes: 64 });
+  assert.equal(capRes.exitCode, 27, "stdout exceeding cap must return WASI EFBIG (27)");
+});
+
+test("Worker edge authentication fails closed on missing/dummy Access config and cryptographically verifies RS256 CF Access JWTs", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x61);
+  const apiKp = ed25519KeypairFromSeedByte(0x62);
+  const { adapter } = makeNodeSqliteAdapter();
+
+  // Startup key validation fails closed on missing/malformed signing or verifying keys.
+  assert.throws(
+    () =>
+      new ControlDOEngine(adapter, wasmMod, {
+        controlSigningKeyHex: "bad-key",
+        apiVerifyingKeyHex: apiKp.publicKeyHex,
+        expectedRelease: "0.0.2+edge-test",
+      }),
+    /Invalid KATA_CONTROL_SIGNING_KEY_HEX/,
+  );
+  assert.throws(
+    () =>
+      new ControlDOEngine(adapter, wasmMod, {
+        controlSigningKeyHex: controlKp.seedHex,
+        apiVerifyingKeyHex: "",
+        expectedRelease: "0.0.2+edge-test",
+      }),
+    /Invalid KATA_API_VERIFYING_KEY_HEX/,
+  );
+
+  // Generate an ephemeral RS256 RSA keypair for CF Access JWT verification testing.
+  const rsaPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const pubJwk = (await crypto.subtle.exportKey("jwk", rsaPair.publicKey)) as Record<string, unknown>;
+  pubJwk.kid = "cf-test-kid-1";
+  const jwksJson = JSON.stringify({ keys: [pubJwk] });
+
+  const b64url = (v: Uint8Array | string) =>
+    Buffer.from(typeof v === "string" ? v : v).toString("base64url");
+  const signJwt = async (payload: Record<string, unknown>, kid = "cf-test-kid-1") => {
+    const header = b64url(JSON.stringify({ alg: "RS256", typ: "JWT", kid }));
+    const body = b64url(JSON.stringify(payload));
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      rsaPair.privateKey,
+      new TextEncoder().encode(`${header}.${body}`),
+    );
+    return `${header}.${body}.${b64url(new Uint8Array(sig))}`;
+  };
+
+  let nowSec = 1_700_000_100;
+  const handler = createControlWorkerFetchHandler(
+    () => ({ fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) }),
+    { nowSecFn: () => nowSec },
+  );
+
+  // 1. Missing Access config fails closed with 503 even when REQUIRE_CF_ACCESS is omitted.
+  const baseEnv: ControlWorkerEnv = {
+    KATA_CONTROL_SIGNING_KEY_HEX: controlKp.seedHex,
+    KATA_API_VERIFYING_KEY_HEX: apiKp.publicKeyHex,
+  };
+  assert.equal(
+    (await handler(new Request("https://ctrl.example.test/api/v1/version"), baseEnv)).status,
+    503,
+  );
+  // Dummy JWT with no verifier configured MUST NOT pass.
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/internal/node-ws", {
+          headers: { upgrade: "websocket", "cf-access-jwt-assertion": "dummy" },
+        }),
+        { ...baseEnv, REQUIRE_CF_ACCESS: "true" },
+      )
+    ).status,
+    503,
+  );
+
+  // 2. Configured JWT verifier rejects dummy, wrong aud, expired, future nbf, tampered sig; accepts valid RS256 JWT.
+  const jwtEnv: ControlWorkerEnv = {
+    ...baseEnv,
+    CF_ACCESS_TEAM_DOMAIN: "kata-team.cloudflareaccess.com",
+    CF_ACCESS_AUD: "aud-tag-123",
+    CF_ACCESS_JWKS_JSON: jwksJson,
+  };
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": "dummy" },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    401,
+  );
+
+  const validJwt = await signJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["aud-tag-123"],
+    sub: "ops@kata.test",
+    nbf: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": validJwt },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    200,
+  );
+
+  // Tampered signature rejected 401.
+  const tamperedJwt = `${validJwt.slice(0, -4)}AAAA`;
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": tamperedJwt },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    401,
+  );
+
+  // Wrong aud rejected 401.
+  const badAudJwt = await signJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["other-aud"],
+    exp: nowSec + 300,
+  });
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": badAudJwt },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    401,
+  );
+
+  // Expired exp rejected 401.
+  const expiredJwt = await signJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["aud-tag-123"],
+    exp: nowSec - 1,
+  });
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": expiredJwt },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    401,
+  );
+
+  // Future nbf rejected 401.
+  const futureNbfJwt = await signJwt({
+    iss: "https://kata-team.cloudflareaccess.com",
+    aud: ["aud-tag-123"],
+    nbf: nowSec + 120,
+    exp: nowSec + 300,
+  });
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": futureNbfJwt },
+        }),
+        jwtEnv,
+      )
+    ).status,
+    401,
+  );
+
+  // GET /api/v1/health remains public, while POST /api/v1/health does NOT bypass Access.
+  assert.equal(
+    (await handler(new Request("https://ctrl.example.test/api/v1/health"), baseEnv)).status,
+    200,
+  );
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/health", { method: "POST" }),
+        baseEnv,
+      )
+    ).status,
+    503,
+  );
+});
+
+test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, input validation, and R2 traversal refusal", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0x71);
+  const apiKp = ed25519KeypairFromSeedByte(0x72);
+  const node1Kp = ed25519KeypairFromSeedByte(0x73);
+  const node2Kp = ed25519KeypairFromSeedByte(0x74);
+  const effectsKp = ed25519KeypairFromSeedByte(0x75);
+  const gatewayKp = ed25519KeypairFromSeedByte(0x76);
+
+  let clockMs = 1_700_100_000_000;
+  let rngSeq = 1;
+  const nextRng = () => {
+    const hex = (rngSeq++).toString(16).padStart(64, "a");
+    return hex.slice(-64);
+  };
+  const { db, adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const alarms: number[] = [];
+
+  const mkConfig = () => ({
+    controlSigningKeyHex: controlKp.seedHex,
+    apiVerifyingKeyHex: apiKp.publicKeyHex,
+    expectedRelease: "0.0.2+hib",
+    leaseTtlMs: 20_000,
+    renewIntervalMs: 5_000,
+    pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
+    pinnedGatewayPeerPubkeysHex: [gatewayKp.publicKeyHex],
+    nowFn: () => clockMs,
+    rngHexFn: nextRng,
+  });
+
+  const engineBefore = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    mkConfig(),
+    { setAlarm: (ts) => void alarms.push(ts) },
+    wsHarness.host,
+  );
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "admin",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const opTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "operator",
+    issuedFor: "op",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+  const viewerTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "viewer",
+    issuedFor: "viewer",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 3_600_000,
+  });
+
+  const call = (eng: ControlDOEngine, method: string, path: string, token: string, rawBody?: string) =>
+    eng.handleHttpRequest(
+      new Request(`https://ctrl.example.test${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(rawBody !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(rawBody !== undefined ? { body: rawBody } : {}),
+      }),
+    );
+
+  // Strict /nodes/admit validation: bad JSON -> 400, slots < 1 -> 400, invalid pubkey -> 400, dup pubkey -> 409.
+  assert.equal((await call(engineBefore, "POST", "/api/v1/nodes/admit", adminTok, "{bad")).status, 400);
+  assert.equal(
+    (
+      await call(
+        engineBefore,
+        "POST",
+        "/api/v1/nodes/admit",
+        adminTok,
+        JSON.stringify({
+          node_id: "node-1",
+          node_name: "box-1",
+          public_key_hex: node1Kp.publicKeyHex,
+          slots: 0,
+        }),
+      )
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await call(
+        engineBefore,
+        "POST",
+        "/api/v1/nodes/admit",
+        adminTok,
+        JSON.stringify({
+          node_id: "node-1",
+          node_name: "box-1",
+          public_key_hex: "not-hex",
+          slots: 2,
+        }),
+      )
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await call(
+        engineBefore,
+        "POST",
+        "/api/v1/nodes/admit",
+        adminTok,
+        JSON.stringify({
+          node_id: "node-1",
+          node_name: "box-1",
+          public_key_hex: node1Kp.publicKeyHex,
+          slots: 2,
+        }),
+      )
+    ).status,
+    201,
+  );
+  assert.equal(
+    (
+      await call(
+        engineBefore,
+        "POST",
+        "/api/v1/nodes/admit",
+        adminTok,
+        JSON.stringify({
+          node_id: "node-dup",
+          node_name: "dup",
+          public_key_hex: node1Kp.publicKeyHex,
+          slots: 2,
+        }),
+      )
+    ).status,
+    409,
+  );
+  engineBefore.admitNodeRecord({
+    node_id: "node-2",
+    node_name: "box-2",
+    public_key_hex: node2Kp.publicKeyHex,
+    slots: 2,
+  });
+
+  // Authenticate node-1, node-2, effects, and gateway on engineBefore.
+  const node1Ws = wsHarness.createSocket();
+  engineBefore.acceptInternalWebSocket("node", node1Ws);
+  await engineBefore.handleWebSocketMessage(
+    node1Ws,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: node1Kp.publicKeyHex,
+          node_nonce_hex: "11".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2+hib",
+          executor_term_hex: "ee".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: true,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        node1Kp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(node1Ws.sent[0]).type, "welcome");
+
+  const node2Ws = wsHarness.createSocket();
+  engineBefore.acceptInternalWebSocket("node", node2Ws);
+  await engineBefore.handleWebSocketMessage(
+    node2Ws,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: node2Kp.publicKeyHex,
+          node_nonce_hex: "12".repeat(32),
+          generation: 1,
+          incarnation: 1,
+          release: "0.0.2+hib",
+          executor_term_hex: "ee".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        node2Kp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(node2Ws.sent[0]).type, "welcome");
+
+  const effectsWs = wsHarness.createSocket();
+  engineBefore.acceptInternalWebSocket("effects", effectsWs);
+  await engineBefore.handleWebSocketMessage(
+    effectsWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          nonce_hex: "21".repeat(32),
+          peer_id: "effects-hib",
+          protocol_version: 1,
+          public_key_hex: effectsKp.publicKeyHex,
+          role: "effects",
+          timestamp_unix_ms: clockMs,
+        },
+        "effects",
+        effectsKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(effectsWs.sent[0]).kind, "tunnel_welcome");
+
+  const gwWs = wsHarness.createSocket();
+  engineBefore.acceptInternalWebSocket("gateway", gwWs);
+  await engineBefore.handleWebSocketMessage(
+    gwWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          gateway_id: "gw-hib-1",
+          nonce_hex: "22".repeat(32),
+          peer_id: "gw-hib-peer",
+          protocol_version: 1,
+          public_key_hex: gatewayKp.publicKeyHex,
+          role: "gateway",
+          timestamp_unix_ms: clockMs,
+        },
+        "gateway",
+        gatewayKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(gwWs.sent[0]).kind, "tunnel_welcome");
+
+  // Admit execution and dispatch stage via engineBefore (populates node_leases.open_attempts_json!).
+  assert.equal(
+    (
+      await call(
+        engineBefore,
+        "POST",
+        "/api/v1/executions",
+        adminTok,
+        JSON.stringify({ execution_id: "ex-hib", workflow_name: "wf", stage_ids: ["s1"] }),
+      )
+    ).status,
+    201,
+  );
+  const dispRes = engineBefore.dispatchStage({
+    execution_id: "ex-hib",
+    stage_id: "s1",
+    work_kind: "agent",
+    required_isolation: "oci",
+    requires_build_cache: true,
+    attempt_id: "att-hib-1",
+  });
+  assert.equal(dispRes.outcome, "dispatched");
+  assert.equal(dispRes.node_id, "node-1");
+  const openRow = db
+    .prepare("SELECT open_attempts_json FROM node_leases WHERE node_id = 'node-1'")
+    .get() as { open_attempts_json: string };
+  assert.equal(JSON.parse(openRow.open_attempts_json).length, 1);
+
+  // === SIMULATE DO HIBERNATION: instantiate brand-new ControlDOEngine over same SQLite + WS host ===
+  const engineAfter = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    mkConfig(),
+    { setAlarm: (ts) => void alarms.push(ts) },
+    wsHarness.host,
+  );
+
+  // 1. Post-hibernation cluster status & nodes list reconstruct all live sockets from attachments.
+  const statusResp = await call(engineAfter, "GET", "/api/v1/cluster/status", viewerTok);
+  assert.equal(statusResp.status, 200);
+  const statusJson = (await statusResp.json()) as {
+    connected_nodes: string[];
+    connected_effects_tunnels: string[];
+    connected_gateway_tunnels: string[];
+  };
+  assert.deepEqual(statusJson.connected_nodes, ["node-1", "node-2"]);
+  assert.deepEqual(statusJson.connected_effects_tunnels, ["effects-hib"]);
+  assert.deepEqual(statusJson.connected_gateway_tunnels, ["gw-hib-1"]);
+
+  // 2. Post-hibernation live steering delivers exact WorkerControl::Steer JSON over hibernated node1Ws.
+  const steerResp = await call(
+    engineAfter,
+    "POST",
+    "/api/v1/executions/ex-hib/steer",
+    opTok,
+    JSON.stringify({ guidance: "post-hibernation steer" }),
+  );
+  assert.equal(steerResp.status, 200);
+  const steerJson = (await steerResp.json()) as { delivered: boolean; seq: number };
+  assert.equal(steerJson.delivered, true);
+  assert.deepEqual(JSON.parse(node1Ws.sent[node1Ws.sent.length - 1]), {
+    frame: "control",
+    kind: "steer",
+    data: { attempt_id: "att-hib-1", seq: 1, guidance: "post-hibernation steer" },
+  });
+
+  // 3. Post-hibernation RPC over hibernated effects & gateway tunnels + immediate rejection on close.
+  const effPromise = engineAfter.invokeEffectsRpc({ op: "ping_rpc" });
+  const effReq = JSON.parse(effectsWs.sent[effectsWs.sent.length - 1]) as { stream_id: string };
+  await engineAfter.handleWebSocketMessage(
+    effectsWs,
+    JSON.stringify({ kind: "effects_rpc_response", stream_id: effReq.stream_id, envelope: { ok: 1 } }),
+  );
+  assert.deepEqual(await effPromise, { ok: 1 });
+
+  const gwPending = engineAfter.invokeGatewayHttp("gw-hib-1", "GET", "/control/v1/marks");
+  engineAfter.handleWebSocketClose(gwWs);
+  await assert.rejects(gwPending, /websocket closed before response/);
+
+  // 4. bundle_compiled refuses spoofed node (node-2 answering node-1's compile) & mismatched digest!
+  const compilePending = engineAfter.offloadCompileBundle(
+    "node-1",
+    { "main.star": "x = 1\n" },
+    "main.star",
+  );
+  const cmpFrame = JSON.parse(node1Ws.sent[node1Ws.sent.length - 1]) as {
+    request_id: string;
+    bundle_digest_hex: string;
+  };
+  // Node-2 tries to spoof reply for node-1's request -> ignored!
+  await engineAfter.handleWebSocketMessage(
+    node2Ws,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: cmpFrame.request_id,
+      bundle_digest_hex: cmpFrame.bundle_digest_hex,
+      program_digest_hex: "ff".repeat(32),
+    }),
+  );
+  // Node-1 sends wrong bundle_digest_hex -> ignored!
+  await engineAfter.handleWebSocketMessage(
+    node1Ws,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: cmpFrame.request_id,
+      bundle_digest_hex: "00".repeat(32),
+      program_digest_hex: "ff".repeat(32),
+    }),
+  );
+  const stillPending = db
+    .prepare("SELECT status FROM compile_requests WHERE request_id = ?")
+    .get(cmpFrame.request_id) as { status: string };
+  assert.equal(stillPending.status, "pending");
+  // Closing node1Ws rejects the pending compile promise cleanly.
+  // First verify valid response works on a fresh request, or close node1Ws later after lease_renew test:
+  await engineAfter.handleWebSocketMessage(
+    node1Ws,
+    JSON.stringify({
+      frame: "bundle_compiled",
+      request_id: cmpFrame.request_id,
+      bundle_digest_hex: cmpFrame.bundle_digest_hex,
+      program_digest_hex: "aa".repeat(32),
+    }),
+  );
+  assert.equal((await compilePending).program_digest_hex, "aa".repeat(32));
+
+  // 5. Revoked node cannot renew lease (`lease_renew` refused even if lease row is not yet lapsed).
+  db.prepare("UPDATE nodes SET state = 'revoked' WHERE node_id = 'node-2'").run();
+  await engineAfter.handleWebSocketMessage(
+    node2Ws,
+    JSON.stringify({ frame: "lease_renew", seq: 9, node_boottime_ns: clockMs * 1_000_000 }),
+  );
+  assert.equal(JSON.parse(node2Ws.sent[node2Ws.sent.length - 1]).frame, "revoked");
+  assert.equal(node2Ws.closed?.code, 1008);
+
+  // 6. Malformed JSON on /approve and /steer returns 400 (never silently swallowed).
+  engineAfter.parkApprovalGate({
+    execution_id: "ex-hib",
+    gate_id: "gate-hib",
+    assignment_id: "att-hib-1",
+    stage_name: "s1",
+    reason: "check",
+  });
+  assert.equal(
+    (await call(engineAfter, "POST", "/api/v1/approvals/gate-hib/approve", opTok, "{bad")).status,
+    400,
+  );
+  assert.equal(
+    (await call(engineAfter, "POST", "/api/v1/executions/ex-hib/steer", opTok, "{bad")).status,
+    400,
+  );
+  // Compare pre-validates count/uniqueness before SQLite lookup (nonexistent duplicate returns 400 not 404).
+  assert.equal(
+    (await call(engineAfter, "GET", "/api/v1/executions/compare?ids=missing,missing", viewerTok))
+      .status,
+    400,
+  );
+  assert.equal(
+    (await call(engineAfter, "GET", "/api/v1/executions/compare?ids=only-one", viewerTok)).status,
+    400,
+  );
+
+  // 7. Post-hibernation DO `alarm()` sweep settles open attempts and closes hibernated node1Ws.
+  clockMs += 30_000;
+  const hibSweep = await engineAfter.sweepExpiredLeases(clockMs);
+  assert.equal(hibSweep.expired.some((e) => e.node_id === "node-1"), true);
+  assert.equal(
+    (hibSweep.expired.find((e) => e.node_id === "node-1")?.settled_actions ?? []).length,
+    1,
+    "alarm sweep must settle open_attempts_json tracked for node-1",
+  );
+  assert.equal(node1Ws.closed?.code, 1001);
+
+  // 8. R2 presigner refuses path traversal, leading slashes, NUL, backslashes, and bad bucket names.
+  for (const badKey of ["", "/leading", "../escape", "a/../b", "a/./b", "a\\b", "a\0b", "a/%2e%2e/b"]) {
+    await assert.rejects(
+      presignR2ObjectUrl({
+        endpoint: "https://acct.r2.cloudflarestorage.com",
+        bucket: "kata-cas",
+        objectKey: badKey,
+        method: "GET",
+        accessKeyId: "AKIA",
+        secretAccessKey: "SECRET",
+        expiresSeconds: 60,
+      }),
+      /Invalid R2 objectKey/,
+    );
+  }
+  await assert.rejects(
+    presignR2ObjectUrl({
+      endpoint: "https://acct.r2.cloudflarestorage.com",
+      bucket: "../bad",
+      objectKey: "ok/blob",
+      method: "GET",
+      accessKeyId: "AKIA",
+      secretAccessKey: "SECRET",
+      expiresSeconds: 60,
+    }),
+    /Invalid R2 bucket name/,
+  );
 });

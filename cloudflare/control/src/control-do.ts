@@ -5,9 +5,10 @@
  * - Runs `control-core`'s canonical DDL (`CONTROL_DO_SCHEMA_VERSION = 1`) on DO SQLite.
  * - Routes EVERY auth, node handshake, lease expiry, tunnel handshake, placement,
  *   escrow, approval, steering, and comparison decision through Rust WASM.
- * - Uses Durable Object WebSocket Hibernation (`ctx.acceptWebSocket(ws, [tag])`)
- *   for `/internal/node-ws`, `/internal/effects-ws`, and `/internal/gateway-ws`
- *   so idle tunnels incur zero wall-clock DO duration charges.
+ * - Uses Durable Object WebSocket Hibernation (`ctx.acceptWebSocket(ws, ["kind:..."])`
+ *   + `ws.serializeAttachment` / `ws.deserializeAttachment`) so live node/effects/gateway
+ *   sessions survive hibernation across DO restarts with zero reliance on ephemeral Maps.
+ * - Wraps multi-statement SQLite mutations in `transactionSync` (or `BEGIN IMMEDIATE`).
  * - Uses DO `alarm()` for deterministic lease-expiry sweeps via Rust WASM.
  */
 
@@ -16,12 +17,15 @@ import { dispatchControlCore } from "./wasm-bridge.ts";
 export const CONTROL_DO_SCHEMA_VERSION = 1;
 export const CONTROL_DO_SINGLETON_NAME = `control-v${CONTROL_DO_SCHEMA_VERSION}`;
 export const CONTROL_VERSION = "0.0.2-edge";
+const MIN_COMPARE_EXECUTIONS = 2;
+const MAX_COMPARE_EXECUTIONS = 8;
 
 export type SqlValue = string | number | null | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;
 
 export interface SqlStorageAdapter {
   exec(sql: string, ...bindings: SqlValue[]): SqlRow[];
+  transactionSync?<T>(fn: () => T): T;
 }
 
 export interface AlarmScheduler {
@@ -46,6 +50,7 @@ export interface DurableObjectStateLike {
       exec(query: string, ...bindings: SqlValue[]): { toArray(): SqlRow[] };
     };
     setAlarm(scheduledTimeMs: number): Promise<void> | void;
+    transactionSync?<T>(fn: () => T): T;
   };
   acceptWebSocket?(ws: WebSocketLike, tags?: string[]): void;
   getWebSockets?(tag?: string): WebSocketLike[];
@@ -88,8 +93,17 @@ export interface R2PresignInput {
   nowMs?: number;
 }
 
+export interface OpenAttemptRecord {
+  attempt_id: string;
+  uses_gateway_marks: boolean;
+  has_external_effects: boolean;
+  frame_written: boolean;
+}
+
+type WsKind = "node" | "effects" | "gateway";
+
 interface WsSessionMeta {
-  kind: "node" | "effects" | "gateway";
+  kind: WsKind;
   authenticated: boolean;
   peerId?: string;
   nodeId?: string;
@@ -100,8 +114,26 @@ interface WsSessionMeta {
 }
 
 interface PendingRpc {
+  ws: WebSocketLike;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+}
+
+class GateAlreadyResolvedError extends Error {
+  constructor(gateId: string) {
+    super(`approval gate ${gateId} already resolved`);
+  }
+}
+
+export function isHex64(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value.trim());
+}
+
+function assertHex64(label: string, value: unknown): string {
+  if (!isHex64(value)) {
+    throw new Error(`Invalid ${label}: expected 64 hex chars (32 bytes)`);
+  }
+  return value.trim().toLowerCase();
 }
 
 function defaultRngHex32(): string {
@@ -138,11 +170,63 @@ async function hmacSha256(key: Uint8Array | string, data: string): Promise<Uint8
   return new Uint8Array(sig);
 }
 
+/** Validate an R2/S3 bucket name strictly (DNS-safe, no path separators or traversal). */
+export function validateR2BucketName(bucket: string): void {
+  if (
+    typeof bucket !== "string" ||
+    bucket.length < 3 ||
+    bucket.length > 63 ||
+    bucket.includes("..") ||
+    !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)
+  ) {
+    throw new Error(`Invalid R2 bucket name: ${JSON.stringify(bucket)}`);
+  }
+}
+
+/** Validate an R2 object key fail-closed against traversal, leading slashes, NUL, and control chars. */
+export function validateR2ObjectKey(objectKey: string): void {
+  if (typeof objectKey !== "string" || objectKey.length === 0 || objectKey.length > 1024) {
+    throw new Error("Invalid R2 objectKey: must be 1..=1024 chars");
+  }
+  if (objectKey.startsWith("/") || objectKey.endsWith("/")) {
+    throw new Error("Invalid R2 objectKey: leading or trailing '/' is forbidden");
+  }
+  if (objectKey.includes("\\") || /[\x00-\x1f\x7f]/.test(objectKey)) {
+    throw new Error("Invalid R2 objectKey: backslashes and control characters are forbidden");
+  }
+  const lower = objectKey.toLowerCase();
+  if (
+    lower.includes("%2e") ||
+    lower.includes("%2f") ||
+    lower.includes("%5c") ||
+    lower.includes("%00")
+  ) {
+    throw new Error("Invalid R2 objectKey: encoded traversal or separator sequences are forbidden");
+  }
+  for (const seg of objectKey.split("/")) {
+    if (seg === "" || seg === "." || seg === "..") {
+      throw new Error(`Invalid R2 objectKey segment '${seg}'`);
+    }
+  }
+}
+
 /**
  * Zero-dependency AWS S3 SigV4 query-string presigner for Cloudflare R2 content
  * plane object transfers (`GET`/`PUT`), runnable identically in Node 26 and `workerd`.
  */
 export async function presignR2ObjectUrl(input: R2PresignInput): Promise<string> {
+  if (input.method !== "GET" && input.method !== "PUT") {
+    throw new Error(`Invalid R2 presign method: ${String(input.method)}`);
+  }
+  validateR2BucketName(input.bucket);
+  validateR2ObjectKey(input.objectKey);
+  if (!input.accessKeyId?.trim() || !input.secretAccessKey?.trim()) {
+    throw new Error("R2 presign requires non-empty accessKeyId and secretAccessKey");
+  }
+  if (!Number.isFinite(input.expiresSeconds) || input.expiresSeconds < 1) {
+    throw new Error("R2 presign expiresSeconds must be a finite positive number");
+  }
+
   const region = (input.region ?? "auto").trim() || "auto";
   const expires = Math.max(1, Math.min(604_800, Math.trunc(input.expiresSeconds)));
   const now = new Date(input.nowMs ?? Date.now());
@@ -151,11 +235,10 @@ export async function presignR2ObjectUrl(input: R2PresignInput): Promise<string>
   const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
 
   const base = new URL(input.endpoint);
-  const keyPath = input.objectKey
-    .replace(/^\/+/, "")
-    .split("/")
-    .map(encodeRfc3986)
-    .join("/");
+  if (base.protocol !== "https:" && base.protocol !== "http:") {
+    throw new Error(`Invalid R2 endpoint protocol: ${base.protocol}`);
+  }
+  const keyPath = input.objectKey.split("/").map(encodeRfc3986).join("/");
   const canonicalUri = `/${encodeRfc3986(input.bucket)}/${keyPath}`;
 
   const queryParams: Array<[string, string]> = [
@@ -215,6 +298,46 @@ function makeId(prefix: string, nowMs: number, rngHex: string): string {
   return `${prefix}-${nowMs.toString(36)}-${rngHex.slice(0, 12)}`;
 }
 
+async function parseJsonObject(
+  request: Request,
+  allowEmpty = false,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return {
+      ok: false,
+      response: jsonResponse({ code: "invalid_json", message: "failed to read request body" }, 400),
+    };
+  }
+  if (rawText.trim().length === 0) {
+    if (allowEmpty) {
+      return { ok: true, body: {} };
+    }
+    return {
+      ok: false,
+      response: jsonResponse({ code: "invalid_json", message: "request body must be JSON object" }, 400),
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      response: jsonResponse({ code: "invalid_json", message: "request body must be valid JSON" }, 400),
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      response: jsonResponse({ code: "invalid_json", message: "request body must be a JSON object" }, 400),
+    };
+  }
+  return { ok: true, body: parsed as Record<string, unknown> };
+}
+
 export class ControlDOEngine {
   readonly sql: SqlStorageAdapter;
   readonly wasmModule: WebAssembly.Module;
@@ -225,12 +348,12 @@ export class ControlDOEngine {
   private readonly nowFn: () => number;
   private readonly rngHexFn: () => string;
   private readonly socketMeta = new WeakMap<WebSocketLike, WsSessionMeta>();
-  private readonly nodeSockets = new Map<string, WebSocketLike>();
-  private readonly effectsSockets = new Map<string, WebSocketLike>();
-  private readonly gatewaySockets = new Map<string, WebSocketLike>();
+  // Used ONLY when `wsHost === null` (non-hibernating test mode without DO WebSocket host).
+  private readonly fallbackSockets = new Set<WebSocketLike>();
   private readonly pendingCompiles = new Map<string, PendingRpc>();
   private readonly pendingEffectsRpc = new Map<string, PendingRpc>();
   private readonly pendingGatewayHttp = new Map<string, PendingRpc>();
+  private txDepth = 0;
 
   constructor(
     sql: SqlStorageAdapter,
@@ -239,9 +362,39 @@ export class ControlDOEngine {
     alarmScheduler: AlarmScheduler | null = null,
     wsHost: WebSocketHostAdapter | null = null,
   ) {
+    const validatedSigningKey = assertHex64(
+      "KATA_CONTROL_SIGNING_KEY_HEX",
+      config.controlSigningKeyHex,
+    );
+    const validatedApiKey = assertHex64("KATA_API_VERIFYING_KEY_HEX", config.apiVerifyingKeyHex);
+    const pinnedEffects = (config.pinnedEffectsPeerPubkeysHex ?? []).map((k) =>
+      assertHex64("KATA_EFFECTS_PEER_PUBKEYS_HEX", k),
+    );
+    const pinnedGateways = (config.pinnedGatewayPeerPubkeysHex ?? []).map((k) =>
+      assertHex64("KATA_GATEWAY_PEER_PUBKEYS_HEX", k),
+    );
+    if (
+      config.leaseTtlMs !== undefined &&
+      (!Number.isFinite(config.leaseTtlMs) || config.leaseTtlMs < 1)
+    ) {
+      throw new Error(`Invalid KATA_LEASE_TTL_MS: ${String(config.leaseTtlMs)}`);
+    }
+    if (
+      config.renewIntervalMs !== undefined &&
+      (!Number.isFinite(config.renewIntervalMs) || config.renewIntervalMs < 1)
+    ) {
+      throw new Error(`Invalid KATA_RENEW_INTERVAL_MS: ${String(config.renewIntervalMs)}`);
+    }
+
     this.sql = sql;
     this.wasmModule = wasmModule;
-    this.config = config;
+    this.config = {
+      ...config,
+      controlSigningKeyHex: validatedSigningKey,
+      apiVerifyingKeyHex: validatedApiKey,
+      pinnedEffectsPeerPubkeysHex: pinnedEffects,
+      pinnedGatewayPeerPubkeysHex: pinnedGateways,
+    };
     this.alarmScheduler = alarmScheduler;
     this.wsHost = wsHost;
     this.nowFn = config.nowFn ?? (() => Date.now());
@@ -251,6 +404,31 @@ export class ControlDOEngine {
 
   private wasm<T = Record<string, unknown>>(cmd: Record<string, unknown>): T {
     return dispatchControlCore<T>(this.wasmModule, cmd);
+  }
+
+  private inTransaction<T>(fn: () => T): T {
+    if (typeof this.sql.transactionSync === "function") {
+      return this.sql.transactionSync(fn);
+    }
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.txDepth += 1;
+    this.sql.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.sql.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.sql.exec("ROLLBACK");
+      } catch {
+        // preserve original error
+      }
+      throw err;
+    } finally {
+      this.txDepth -= 1;
+    }
   }
 
   private initSchema(): void {
@@ -285,16 +463,18 @@ export class ControlDOEngine {
       );
     }
 
-    for (const stmt of schemaResp.statements) {
-      this.sql.exec(stmt);
-    }
-    this.sql.exec(
-      "INSERT OR IGNORE INTO control_schema (id, schema_version) VALUES (1, ?)",
-      schemaResp.schema_version,
-    );
-    this.sql.exec(
-      "INSERT OR IGNORE INTO control_meta (id, control_generation, control_incarnation, admission_seq) VALUES (1, 1, 1, 0)",
-    );
+    this.inTransaction(() => {
+      for (const stmt of schemaResp.statements) {
+        this.sql.exec(stmt);
+      }
+      this.sql.exec(
+        "INSERT OR IGNORE INTO control_schema (id, schema_version) VALUES (1, ?)",
+        schemaResp.schema_version,
+      );
+      this.sql.exec(
+        "INSERT OR IGNORE INTO control_meta (id, control_generation, control_incarnation, admission_seq) VALUES (1, 1, 1, 0)",
+      );
+    });
   }
 
   private getControlMeta(): { generation: number; incarnation: number; admissionSeq: number } {
@@ -420,44 +600,74 @@ export class ControlDOEngine {
     }
   }
 
-  /** Register a newly upgraded Hibernatable WebSocket for `/internal/{node,effects,gateway}-ws`. */
-  acceptInternalWebSocket(kind: "node" | "effects" | "gateway", ws: WebSocketLike): void {
-    const meta: WsSessionMeta = { kind, authenticated: false };
-    this.setMeta(ws, meta);
+  private listSocketsByKind(kind: WsKind): WebSocketLike[] {
     if (this.wsHost) {
-      this.wsHost.acceptWebSocket(ws, [`pending:${kind}`]);
+      return this.wsHost.getWebSockets(`kind:${kind}`);
     }
+    const out: WebSocketLike[] = [];
+    for (const ws of this.fallbackSockets) {
+      if (this.getMeta(ws)?.kind === kind) out.push(ws);
+    }
+    return out;
   }
 
-  private findSocketByPrefix(
-    localMap: Map<string, WebSocketLike>,
-    tagPrefix: string,
-    id?: string,
-  ): { id: string; ws: WebSocketLike } | null {
-    if (id) {
-      const hit = localMap.get(id);
-      if (hit) return { id, ws: hit };
-    } else {
-      const first = localMap.entries().next();
-      if (!first.done) return { id: first.value[0], ws: first.value[1] };
+  private sessionIdForMeta(kind: WsKind, meta: WsSessionMeta): string | null {
+    if (kind === "node") return meta.nodeId ?? null;
+    if (kind === "effects") return meta.peerId ?? null;
+    return meta.gatewayId ?? null;
+  }
+
+  /**
+   * Reconstruct all live authenticated sockets of `kind` directly from the DO's
+   * hibernatable WebSocket registry (`ctx.getWebSockets("kind:...")`) + attachments.
+   */
+  private listAuthenticatedSessions(
+    kind: WsKind,
+  ): Array<{ id: string; ws: WebSocketLike; meta: WsSessionMeta }> {
+    const out: Array<{ id: string; ws: WebSocketLike; meta: WsSessionMeta }> = [];
+    for (const ws of this.listSocketsByKind(kind)) {
+      const meta = this.getMeta(ws);
+      if (!meta || meta.kind !== kind || !meta.authenticated) continue;
+      const id = this.sessionIdForMeta(kind, meta);
+      if (id) out.push({ id, ws, meta });
     }
-    if (this.wsHost) {
-      const sockets = id
-        ? this.wsHost.getWebSockets(`${tagPrefix}:${id}`)
-        : this.wsHost.getWebSockets();
-      for (const ws of sockets) {
-        const meta = this.getMeta(ws);
-        if (!meta?.authenticated) continue;
-        if (tagPrefix === "node" && meta.kind === "node" && meta.nodeId) {
-          if (!id || meta.nodeId === id) return { id: meta.nodeId, ws };
-        } else if (tagPrefix === "effects" && meta.kind === "effects" && meta.peerId) {
-          if (!id || meta.peerId === id) return { id: meta.peerId, ws };
-        } else if (tagPrefix === "gateway" && meta.kind === "gateway" && meta.gatewayId) {
-          if (!id || meta.gatewayId === id) return { id: meta.gatewayId, ws };
+    return out;
+  }
+
+  private findAuthenticatedSocket(
+    kind: WsKind,
+    id?: string,
+  ): { id: string; ws: WebSocketLike; meta: WsSessionMeta } | null {
+    const sessions = this.listAuthenticatedSessions(kind);
+    if (!id) {
+      return sessions.length > 0 ? sessions[0] : null;
+    }
+    for (const s of sessions) {
+      if (s.id === id) return s;
+    }
+    return null;
+  }
+
+  private rejectPendingForSocket(ws: WebSocketLike, reason: string): void {
+    for (const map of [this.pendingCompiles, this.pendingEffectsRpc, this.pendingGatewayHttp]) {
+      for (const [key, entry] of Array.from(map.entries())) {
+        if (entry.ws === ws) {
+          map.delete(key);
+          entry.reject(new Error(reason));
         }
       }
     }
-    return null;
+  }
+
+  /** Register a newly upgraded Hibernatable WebSocket for `/internal/{node,effects,gateway}-ws`. */
+  acceptInternalWebSocket(kind: WsKind, ws: WebSocketLike): void {
+    const meta: WsSessionMeta = { kind, authenticated: false };
+    this.setMeta(ws, meta);
+    if (this.wsHost) {
+      this.wsHost.acceptWebSocket(ws, [`kind:${kind}`]);
+    } else {
+      this.fallbackSockets.add(ws);
+    }
   }
 
   /** Handle one incoming WebSocket message (called from DO `webSocketMessage` after hibernation wake). */
@@ -474,7 +684,12 @@ export class ControlDOEngine {
 
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(text) as Record<string, unknown>;
+      const decoded = JSON.parse(text);
+      if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+        ws.close(1008, "invalid JSON frame");
+        return;
+      }
+      parsed = decoded as Record<string, unknown>;
     } catch {
       ws.close(1008, "invalid JSON frame");
       return;
@@ -489,23 +704,134 @@ export class ControlDOEngine {
   }
 
   handleWebSocketClose(ws: WebSocketLike): void {
-    const meta = this.getMeta(ws);
-    if (!meta) return;
-    if (meta.kind === "node" && meta.nodeId && this.nodeSockets.get(meta.nodeId) === ws) {
-      this.nodeSockets.delete(meta.nodeId);
-    } else if (
-      meta.kind === "effects" &&
-      meta.peerId &&
-      this.effectsSockets.get(meta.peerId) === ws
-    ) {
-      this.effectsSockets.delete(meta.peerId);
-    } else if (
-      meta.kind === "gateway" &&
-      meta.gatewayId &&
-      this.gatewaySockets.get(meta.gatewayId) === ws
-    ) {
-      this.gatewaySockets.delete(meta.gatewayId);
+    this.fallbackSockets.delete(ws);
+    this.rejectPendingForSocket(ws, "websocket closed before response");
+  }
+
+  private loadOpenAttempts(nodeId: string): OpenAttemptRecord[] {
+    const rows = this.sql.exec(
+      "SELECT open_attempts_json FROM node_leases WHERE node_id = ?",
+      nodeId,
+    );
+    if (rows.length === 0 || !rows[0].open_attempts_json) return [];
+    try {
+      const parsed = JSON.parse(String(rows[0].open_attempts_json));
+      return Array.isArray(parsed) ? (parsed as OpenAttemptRecord[]) : [];
+    } catch {
+      return [];
     }
+  }
+
+  private saveOpenAttempts(nodeId: string, attempts: OpenAttemptRecord[]): void {
+    this.sql.exec(
+      "UPDATE node_leases SET open_attempts_json = ? WHERE node_id = ?",
+      JSON.stringify(attempts),
+      nodeId,
+    );
+  }
+
+  /** Track a newly dispatched attempt in `node_leases.open_attempts_json` for lease/Hello settlement. */
+  recordAttemptDispatched(nodeId: string, attempt: OpenAttemptRecord): void {
+    this.inTransaction(() => {
+      const current = this.loadOpenAttempts(nodeId).filter(
+        (a) => a.attempt_id !== attempt.attempt_id,
+      );
+      current.push(attempt);
+      this.saveOpenAttempts(nodeId, current);
+    });
+  }
+
+  /** Remove a settled attempt from `node_leases.open_attempts_json`. */
+  recordAttemptSettled(nodeId: string, attemptId: string): void {
+    this.inTransaction(() => {
+      const current = this.loadOpenAttempts(nodeId).filter((a) => a.attempt_id !== attemptId);
+      this.saveOpenAttempts(nodeId, current);
+    });
+  }
+
+  /** Place and dispatch a stage via Rust WASM, updating execution state and `node_leases.open_attempts_json`. */
+  dispatchStage(input: {
+    execution_id: string;
+    stage_id: string;
+    work_kind: "offline_shell" | "egress_shell" | "agent";
+    required_isolation: "oci" | "micro_vm";
+    requires_build_cache?: boolean;
+    required_capabilities?: string[];
+    attempt_id?: string;
+  }): Record<string, unknown> {
+    const nowMs = this.nowFn();
+    const exec = this.loadExecutionState(input.execution_id);
+    if (!exec) {
+      throw new Error(`execution ${input.execution_id} not found`);
+    }
+    const connectedIds = new Set(this.listAuthenticatedSessions("node").map((s) => s.id));
+    const nodeRows = this.sql.exec(
+      `SELECT n.node_id, n.node_name, n.slots, n.state, n.isolation_class,
+              n.build_cache_available, n.availability, l.lapsed, l.open_attempts_json
+       FROM nodes n LEFT JOIN node_leases l ON l.node_id = n.node_id
+       ORDER BY n.node_id ASC`,
+    );
+    const placementNodes = nodeRows.map((r) => {
+      let activeAttempts = 0;
+      try {
+        const parsed = JSON.parse(String(r.open_attempts_json || "[]"));
+        if (Array.isArray(parsed)) activeAttempts = parsed.length;
+      } catch {
+        activeAttempts = 0;
+      }
+      const nodeId = String(r.node_id);
+      return {
+        node_id: nodeId,
+        node_name: String(r.node_name),
+        online: connectedIds.has(nodeId),
+        revoked: String(r.state) === "revoked",
+        lease_lapsed: r.lapsed === null ? true : Number(r.lapsed) !== 0,
+        containment_certified: true,
+        isolation_class: String(r.isolation_class || "oci"),
+        build_cache_available: Number(r.build_cache_available) !== 0,
+        availability: String(r.availability || "always_on"),
+        slots: Number(r.slots),
+        active_attempts: activeAttempts,
+        capabilities: [],
+      };
+    });
+
+    const attemptId = input.attempt_id ?? makeId("att", nowMs, this.rngHexFn());
+    const resp = this.wasm<Record<string, unknown>>({
+      op: "dispatch_stage",
+      execution: exec,
+      placement: {
+        stage_id: input.stage_id,
+        work_kind: input.work_kind,
+        required_isolation: input.required_isolation,
+        requires_build_cache: Boolean(input.requires_build_cache),
+        required_capabilities: input.required_capabilities ?? [],
+      },
+      nodes: placementNodes,
+      attempt_id: attemptId,
+      now_ms: nowMs,
+    });
+
+    if (resp.outcome === "dispatched") {
+      const chosenNodeId = String(resp.node_id);
+      this.inTransaction(() => {
+        this.saveExecutionState(
+          resp.execution as Record<string, unknown>,
+          resp.transition as Record<string, unknown> | undefined,
+        );
+        const current = this.loadOpenAttempts(chosenNodeId).filter(
+          (a) => a.attempt_id !== attemptId,
+        );
+        current.push({
+          attempt_id: attemptId,
+          uses_gateway_marks: input.work_kind === "agent",
+          has_external_effects: input.work_kind !== "offline_shell",
+          frame_written: true,
+        });
+        this.saveOpenAttempts(chosenNodeId, current);
+      });
+    }
+    return resp;
   }
 
   private async handleNodeMessage(
@@ -584,6 +910,7 @@ export class ControlDOEngine {
         const nodeName = String(wp.node_name);
         const gen = Number(wp.generation);
         const inc = Number(wp.incarnation);
+        const isResume = Boolean(resp.is_resume);
         const effTtl = Number(resp.effective_lease_ttl_ms);
         const expiresAt = Number(resp.lease_expires_at_ms);
         const avail = String(payload?.availability ?? "always_on");
@@ -592,43 +919,81 @@ export class ControlDOEngine {
         const buildCache = payload?.build_cache_available ? 1 : 0;
         const execTerm = String(payload?.executor_term_hex ?? "");
 
-        this.sql.exec(
-          `UPDATE nodes
-           SET generation = ?, incarnation = ?, isolation_class = ?, build_cache_available = ?,
-               availability = ?, suspend_window_ms = ?, executor_term_hex = ?
-           WHERE node_id = ?`,
-          gen,
-          inc,
-          iso,
-          buildCache,
-          avail,
-          suspendWin,
-          execTerm,
-          nodeId,
-        );
-        this.sql.exec(
-          `INSERT INTO node_leases (
-             node_id, generation, incarnation, availability, suspend_window_ms,
-             lease_ttl_ms, last_grant_ms, expires_at_ms, lapsed, open_attempts_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]')
-           ON CONFLICT(node_id) DO UPDATE SET
-             generation = excluded.generation,
-             incarnation = excluded.incarnation,
-             availability = excluded.availability,
-             suspend_window_ms = excluded.suspend_window_ms,
-             lease_ttl_ms = excluded.lease_ttl_ms,
-             last_grant_ms = excluded.last_grant_ms,
-             expires_at_ms = excluded.expires_at_ms,
-             lapsed = 0`,
-          nodeId,
-          gen,
-          inc,
-          avail,
-          suspendWin,
-          effTtl,
-          nowMs,
-          expiresAt,
-        );
+        this.inTransaction(() => {
+          this.sql.exec(
+            `UPDATE nodes
+             SET generation = ?, incarnation = ?, isolation_class = ?, build_cache_available = ?,
+                 availability = ?, suspend_window_ms = ?, executor_term_hex = ?
+             WHERE node_id = ?`,
+            gen,
+            inc,
+            iso,
+            buildCache,
+            avail,
+            suspendWin,
+            execTerm,
+            nodeId,
+          );
+          if (isResume) {
+            this.sql.exec(
+              `INSERT INTO node_leases (
+                 node_id, generation, incarnation, availability, suspend_window_ms,
+                 lease_ttl_ms, last_grant_ms, expires_at_ms, lapsed, open_attempts_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]')
+               ON CONFLICT(node_id) DO UPDATE SET
+                 generation = excluded.generation,
+                 incarnation = excluded.incarnation,
+                 availability = excluded.availability,
+                 suspend_window_ms = excluded.suspend_window_ms,
+                 lease_ttl_ms = excluded.lease_ttl_ms,
+                 last_grant_ms = excluded.last_grant_ms,
+                 expires_at_ms = excluded.expires_at_ms,
+                 lapsed = 0`,
+              nodeId,
+              gen,
+              inc,
+              avail,
+              suspendWin,
+              effTtl,
+              nowMs,
+              expiresAt,
+            );
+          } else {
+            // Fresh Hello settled all prior open attempts; clear open_attempts_json.
+            this.sql.exec(
+              `INSERT INTO node_leases (
+                 node_id, generation, incarnation, availability, suspend_window_ms,
+                 lease_ttl_ms, last_grant_ms, expires_at_ms, lapsed, open_attempts_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]')
+               ON CONFLICT(node_id) DO UPDATE SET
+                 generation = excluded.generation,
+                 incarnation = excluded.incarnation,
+                 availability = excluded.availability,
+                 suspend_window_ms = excluded.suspend_window_ms,
+                 lease_ttl_ms = excluded.lease_ttl_ms,
+                 last_grant_ms = excluded.last_grant_ms,
+                 expires_at_ms = excluded.expires_at_ms,
+                 lapsed = 0,
+                 open_attempts_json = '[]'`,
+              nodeId,
+              gen,
+              inc,
+              avail,
+              suspendWin,
+              effTtl,
+              nowMs,
+              expiresAt,
+            );
+          }
+        });
+
+        // Close any superseded older socket for the same node_id.
+        for (const existing of this.listAuthenticatedSessions("node")) {
+          if (existing.id === nodeId && existing.ws !== ws) {
+            this.rejectPendingForSocket(existing.ws, "node reconnected on newer socket");
+            existing.ws.close(1001, "superseded");
+          }
+        }
 
         const nextMeta: WsSessionMeta = {
           kind: "node",
@@ -639,7 +1004,6 @@ export class ControlDOEngine {
           incarnation: inc,
         };
         this.setMeta(ws, nextMeta);
-        this.nodeSockets.set(nodeId, ws);
         if (this.alarmScheduler) {
           await this.alarmScheduler.setAlarm(expiresAt);
         }
@@ -660,16 +1024,25 @@ export class ControlDOEngine {
     const frameKind = String(frame.frame ?? "");
     if (frameKind === "lease_renew" && meta.nodeId) {
       const seq = Number(frame.seq ?? 0);
-      const leaseRows = this.sql.exec(
-        "SELECT lease_ttl_ms, lapsed FROM node_leases WHERE node_id = ?",
+      const rows = this.sql.exec(
+        `SELECT n.state, l.lease_ttl_ms, l.lapsed
+         FROM nodes n LEFT JOIN node_leases l ON l.node_id = n.node_id
+         WHERE n.node_id = ?`,
         meta.nodeId,
       );
-      if (leaseRows.length === 0 || Number(leaseRows[0].lapsed) !== 0) {
-        ws.send(JSON.stringify({ frame: "revoked", reason: "lease_lapsed" }));
-        ws.close(1008, "lease_lapsed");
+      if (rows.length === 0 || String(rows[0].state) === "revoked") {
+        ws.send(JSON.stringify({ frame: "revoked", reason: "node_revoked" }));
+        ws.close(1008, "node_revoked");
+        this.handleWebSocketClose(ws);
         return;
       }
-      const ttl = Number(leaseRows[0].lease_ttl_ms);
+      if (rows[0].lapsed === null || Number(rows[0].lapsed) !== 0) {
+        ws.send(JSON.stringify({ frame: "revoked", reason: "lease_lapsed" }));
+        ws.close(1008, "lease_lapsed");
+        this.handleWebSocketClose(ws);
+        return;
+      }
+      const ttl = Number(rows[0].lease_ttl_ms);
       const expiresAt = nowMs + ttl;
       this.sql.exec(
         "UPDATE node_leases SET last_grant_ms = ?, expires_at_ms = ? WHERE node_id = ?",
@@ -691,24 +1064,51 @@ export class ControlDOEngine {
       return;
     }
 
-    if (frameKind === "bundle_compiled") {
-      const reqId = String(frame.request_id ?? "");
+    if (frameKind === "attempt_settled" && meta.nodeId && typeof frame.attempt_id === "string") {
+      this.recordAttemptSettled(meta.nodeId, frame.attempt_id);
+      return;
+    }
+
+    if (frameKind === "bundle_compiled" && meta.nodeId) {
+      const reqId = typeof frame.request_id === "string" ? frame.request_id : "";
+      const gotDigest =
+        typeof frame.bundle_digest_hex === "string" ? frame.bundle_digest_hex.toLowerCase() : "";
+      if (!reqId || !gotDigest) return;
+
+      const reqRows = this.sql.exec(
+        "SELECT node_id, bundle_digest_hex, status FROM compile_requests WHERE request_id = ?",
+        reqId,
+      );
+      if (reqRows.length === 0) return;
+      const row = reqRows[0];
+      // Strictly bind response to both the assigned node AND the original BLAKE3 bundle digest.
+      if (
+        String(row.status) !== "pending" ||
+        String(row.node_id) !== meta.nodeId ||
+        String(row.bundle_digest_hex).toLowerCase() !== gotDigest
+      ) {
+        return;
+      }
+
       const error = frame.error ? String(frame.error) : null;
       const progDigest = frame.program_digest_hex ? String(frame.program_digest_hex) : null;
       const progJson = frame.program_json ? String(frame.program_json) : null;
-      this.sql.exec(
-        `UPDATE compile_requests
-         SET status = ?, program_digest_hex = ?, program_json = ?, error = ?, completed_at_ms = ?
-         WHERE request_id = ?`,
-        error ? "failed" : "compiled",
-        progDigest,
-        progJson,
-        error,
-        nowMs,
-        reqId,
-      );
+      this.inTransaction(() => {
+        this.sql.exec(
+          `UPDATE compile_requests
+           SET status = ?, program_digest_hex = ?, program_json = ?, error = ?, completed_at_ms = ?
+           WHERE request_id = ? AND node_id = ? AND status = 'pending'`,
+          error ? "failed" : "compiled",
+          progDigest,
+          progJson,
+          error,
+          nowMs,
+          reqId,
+          meta.nodeId!,
+        );
+      });
       const waiter = this.pendingCompiles.get(reqId);
-      if (waiter) {
+      if (waiter && waiter.ws === ws) {
         this.pendingCompiles.delete(reqId);
         waiter.resolve(frame);
       }
@@ -739,6 +1139,15 @@ export class ControlDOEngine {
       if (resp.status === "welcome") {
         const peerId = String(resp.peer_id);
         const gatewayId = resp.gateway_id ? String(resp.gateway_id) : undefined;
+        const targetId = meta.kind === "effects" ? peerId : gatewayId;
+        if (targetId) {
+          for (const existing of this.listAuthenticatedSessions(meta.kind)) {
+            if (existing.id === targetId && existing.ws !== ws) {
+              this.rejectPendingForSocket(existing.ws, "tunnel reconnected on newer socket");
+              existing.ws.close(1001, "superseded");
+            }
+          }
+        }
         const nextMeta: WsSessionMeta = {
           kind: meta.kind,
           authenticated: true,
@@ -746,11 +1155,6 @@ export class ControlDOEngine {
           gatewayId,
         };
         this.setMeta(ws, nextMeta);
-        if (meta.kind === "effects") {
-          this.effectsSockets.set(peerId, ws);
-        } else if (gatewayId) {
-          this.gatewaySockets.set(gatewayId, ws);
-        }
         ws.send(JSON.stringify(resp.welcome));
       } else {
         const refuseFrame =
@@ -770,33 +1174,33 @@ export class ControlDOEngine {
       ws.send(JSON.stringify({ kind: "pong", ts_ms: Number(frame.ts_ms ?? nowMs) }));
       return;
     }
-    if (kind === "effects_rpc_response") {
+    if (kind === "effects_rpc_response" && meta.kind === "effects") {
       const streamId = String(frame.stream_id ?? "");
       const pending = this.pendingEffectsRpc.get(streamId);
-      if (pending) {
+      if (pending && pending.ws === ws) {
         this.pendingEffectsRpc.delete(streamId);
         pending.resolve(frame.envelope);
       }
       return;
     }
-    if (kind === "gateway_http_response") {
+    if (kind === "gateway_http_response" && meta.kind === "gateway") {
       const requestId = String(frame.request_id ?? "");
       const pending = this.pendingGatewayHttp.get(requestId);
-      if (pending) {
+      if (pending && pending.ws === ws) {
         this.pendingGatewayHttp.delete(requestId);
         pending.resolve(frame);
       }
     }
   }
 
-  /** Offload Starlark compilation over an authenticated `node:<id>` WebSocket. */
+  /** Offload Starlark compilation over an authenticated `node` WebSocket (hibernation-safe). */
   async offloadCompileBundle(
     nodeId: string,
     sourceFiles: Record<string, string>,
     entryFile: string,
     inputsJson: unknown = {},
   ): Promise<Record<string, unknown>> {
-    const found = this.findSocketByPrefix(this.nodeSockets, "node", nodeId);
+    const found = this.findAuthenticatedSocket("node", nodeId);
     if (!found) {
       throw new Error(`node ${nodeId} is not connected for CompileBundle offload`);
     }
@@ -821,45 +1225,56 @@ export class ControlDOEngine {
 
     const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       this.pendingCompiles.set(requestId, {
+        ws: found.ws,
         resolve: (v) => resolve(v as Record<string, unknown>),
         reject,
       });
     });
 
-    found.ws.send(
-      JSON.stringify({
-        frame: "compile_bundle",
-        request_id: requestId,
-        bundle_digest_hex: digestHex,
-        source_files: sourceFiles,
-        entry_file: entryFile,
-        inputs_json: inputsJson,
-      }),
-    );
+    try {
+      found.ws.send(
+        JSON.stringify({
+          frame: "compile_bundle",
+          request_id: requestId,
+          bundle_digest_hex: digestHex,
+          source_files: sourceFiles,
+          entry_file: entryFile,
+          inputs_json: inputsJson,
+        }),
+      );
+    } catch (err) {
+      this.pendingCompiles.delete(requestId);
+      throw err;
+    }
     return promise;
   }
 
-  /** Send one multiplexed `effects_rpc_request` over `/internal/effects-ws`. */
+  /** Send one multiplexed `effects_rpc_request` over `/internal/effects-ws` (hibernation-safe). */
   async invokeEffectsRpc(envelope: unknown, peerId?: string): Promise<unknown> {
-    const found = this.findSocketByPrefix(this.effectsSockets, "effects", peerId);
+    const found = this.findAuthenticatedSocket("effects", peerId);
     if (!found) {
       throw new Error("no authenticated effects tunnel connected");
     }
     const streamId = makeId("efx", this.nowFn(), this.rngHexFn());
     const promise = new Promise<unknown>((resolve, reject) => {
-      this.pendingEffectsRpc.set(streamId, { resolve, reject });
+      this.pendingEffectsRpc.set(streamId, { ws: found.ws, resolve, reject });
     });
-    found.ws.send(
-      JSON.stringify({
-        kind: "effects_rpc_request",
-        stream_id: streamId,
-        envelope,
-      }),
-    );
+    try {
+      found.ws.send(
+        JSON.stringify({
+          kind: "effects_rpc_request",
+          stream_id: streamId,
+          envelope,
+        }),
+      );
+    } catch (err) {
+      this.pendingEffectsRpc.delete(streamId);
+      throw err;
+    }
     return promise;
   }
 
-  /** Send one multiplexed `gateway_http_request` over `/internal/gateway-ws`. */
+  /** Send one multiplexed `gateway_http_request` over `/internal/gateway-ws` (hibernation-safe). */
   async invokeGatewayHttp(
     gatewayId: string,
     method: "GET" | "POST" | "DELETE",
@@ -872,7 +1287,7 @@ export class ControlDOEngine {
     headers: Array<[string, string]>;
     body_b64: string;
   }> {
-    const found = this.findSocketByPrefix(this.gatewaySockets, "gateway", gatewayId);
+    const found = this.findAuthenticatedSocket("gateway", gatewayId);
     if (!found) {
       throw new Error(`gateway tunnel ${gatewayId} is not connected`);
     }
@@ -884,6 +1299,7 @@ export class ControlDOEngine {
       body_b64: string;
     }>((resolve, reject) => {
       this.pendingGatewayHttp.set(requestId, {
+        ws: found.ws,
         resolve: (v) =>
           resolve(
             v as {
@@ -896,20 +1312,25 @@ export class ControlDOEngine {
         reject,
       });
     });
-    found.ws.send(
-      JSON.stringify({
-        kind: "gateway_http_request",
-        request_id: requestId,
-        method,
-        path_and_query: pathAndQuery,
-        headers,
-        body_b64: bodyB64,
-      }),
-    );
+    try {
+      found.ws.send(
+        JSON.stringify({
+          kind: "gateway_http_request",
+          request_id: requestId,
+          method,
+          path_and_query: pathAndQuery,
+          headers,
+          body_b64: bodyB64,
+        }),
+      );
+    } catch (err) {
+      this.pendingGatewayHttp.delete(requestId);
+      throw err;
+    }
     return promise;
   }
 
-  /** Run DO `alarm()` lease-expiry sweep via Rust WASM `EvaluateLeaseExpiry`. */
+  /** Run DO `alarm()` lease-expiry sweep via Rust WASM `EvaluateLeaseExpiry` (hibernation-safe). */
   async sweepExpiredLeases(nowMs = this.nowFn()): Promise<{
     expired: Array<{ node_id: string; settled_actions: unknown[] }>;
     next_alarm_at_ms: number | null;
@@ -936,12 +1357,23 @@ export class ControlDOEngine {
       leases,
     });
 
-    for (const exp of resp.expired) {
-      this.sql.exec("UPDATE node_leases SET lapsed = 1 WHERE node_id = ?", exp.node_id);
-      const ws = this.nodeSockets.get(exp.node_id);
-      if (ws) {
-        this.nodeSockets.delete(exp.node_id);
-        ws.close(1001, "lease_lapsed");
+    if (resp.expired.length > 0) {
+      this.inTransaction(() => {
+        for (const exp of resp.expired) {
+          this.sql.exec(
+            "UPDATE node_leases SET lapsed = 1, open_attempts_json = '[]' WHERE node_id = ?",
+            exp.node_id,
+          );
+        }
+      });
+      for (const exp of resp.expired) {
+        for (const sess of this.listAuthenticatedSessions("node")) {
+          if (sess.id === exp.node_id) {
+            this.rejectPendingForSocket(sess.ws, "node lease lapsed");
+            sess.ws.close(1001, "lease_lapsed");
+            this.fallbackSockets.delete(sess.ws);
+          }
+        }
       }
     }
     const nextAlarm = resp.next_alarm_at_ms ?? null;
@@ -1019,6 +1451,15 @@ export class ControlDOEngine {
     public_key_hex: string;
     slots: number;
   }): void {
+    const nodeId = input.node_id.trim();
+    const nodeName = input.node_name.trim();
+    if (!nodeId || !nodeName) {
+      throw new Error("node_id and node_name must be non-empty");
+    }
+    const pubkey = assertHex64("public_key_hex", input.public_key_hex);
+    if (!Number.isInteger(input.slots) || input.slots < 1) {
+      throw new Error(`slots must be an integer >= 1, got ${String(input.slots)}`);
+    }
     const nowMs = this.nowFn();
     this.sql.exec(
       `INSERT INTO nodes (node_id, node_name, public_key_hex, slots, state, admitted_at_ms)
@@ -1029,10 +1470,10 @@ export class ControlDOEngine {
          slots = excluded.slots,
          state = 'admitted',
          revoked_at_ms = NULL`,
-      input.node_id,
-      input.node_name,
-      input.public_key_hex.toLowerCase(),
-      Math.max(1, Math.trunc(input.slots)),
+      nodeId,
+      nodeName,
+      pubkey,
+      input.slots,
       nowMs,
     );
   }
@@ -1048,6 +1489,24 @@ export class ControlDOEngine {
     const exec = this.loadExecutionState(input.execution_id);
     if (!exec) throw new Error(`execution ${input.execution_id} not found`);
     const nowMs = this.nowFn();
+    const existingRows = this.sql.exec(
+      "SELECT * FROM execution_approvals WHERE gate_id = ?",
+      input.gate_id,
+    );
+    const existingGate =
+      existingRows.length > 0
+        ? {
+            gate_id: String(existingRows[0].gate_id),
+            execution_id: String(existingRows[0].execution_id),
+            assignment_id: String(existingRows[0].assignment_id),
+            stage_name: String(existingRows[0].stage_name),
+            reason: String(existingRows[0].reason),
+            status: String(existingRows[0].status),
+            ...(existingRows[0].awaiting_since_ms !== null
+              ? { awaiting_since_ms: Number(existingRows[0].awaiting_since_ms) }
+              : {}),
+          }
+        : undefined;
     const resp = this.wasm<Record<string, unknown>>({
       op: "park_approval_gate",
       execution: exec,
@@ -1055,31 +1514,34 @@ export class ControlDOEngine {
       assignment_id: input.assignment_id,
       stage_name: input.stage_name,
       reason: input.reason,
+      ...(existingGate ? { existing_gate: existingGate } : {}),
       now_ms: nowMs,
     });
     if (resp.outcome !== "parked") {
       throw new Error(`park_approval_gate refused: ${JSON.stringify(resp)}`);
     }
     const gate = resp.gate as Record<string, unknown>;
-    this.saveExecutionState(
-      resp.execution as Record<string, unknown>,
-      resp.transition as Record<string, unknown> | undefined,
-    );
-    this.sql.exec(
-      `INSERT INTO execution_approvals (
-         gate_id, execution_id, assignment_id, stage_name, reason, status, awaiting_since_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(gate_id) DO UPDATE SET
-         status = excluded.status,
-         awaiting_since_ms = COALESCE(execution_approvals.awaiting_since_ms, excluded.awaiting_since_ms)`,
-      String(gate.gate_id),
-      String(gate.execution_id),
-      String(gate.assignment_id),
-      String(gate.stage_name),
-      String(gate.reason),
-      String(gate.status),
-      gate.awaiting_since_ms !== undefined ? Number(gate.awaiting_since_ms) : nowMs,
-    );
+    this.inTransaction(() => {
+      this.saveExecutionState(
+        resp.execution as Record<string, unknown>,
+        resp.transition as Record<string, unknown> | undefined,
+      );
+      this.sql.exec(
+        `INSERT INTO execution_approvals (
+           gate_id, execution_id, assignment_id, stage_name, reason, status, awaiting_since_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(gate_id) DO UPDATE SET
+           status = excluded.status,
+           awaiting_since_ms = COALESCE(execution_approvals.awaiting_since_ms, excluded.awaiting_since_ms)`,
+        String(gate.gate_id),
+        String(gate.execution_id),
+        String(gate.assignment_id),
+        String(gate.stage_name),
+        String(gate.reason),
+        String(gate.status),
+        gate.awaiting_since_ms !== undefined ? Number(gate.awaiting_since_ms) : nowMs,
+      );
+    });
     return gate;
   }
 
@@ -1097,15 +1559,16 @@ export class ControlDOEngine {
       });
     }
 
-    // Read submission body ahead of authz for POST /api/v1/executions so repo/workflow
-    // allowlists are checked in one atomic WASM `AuthorizeRequest` call.
+    // Read submission body ahead of authz for POST /api/v1/executions and POST /api/v1/agents/run
+    // so repo/workflow allowlists are checked in one atomic WASM `AuthorizeRequest` call.
     let parsedBody: Record<string, unknown> | null = null;
-    if (request.method === "POST" && path === "/api/v1/executions") {
-      try {
-        parsedBody = (await request.json()) as Record<string, unknown>;
-      } catch {
-        return jsonResponse({ code: "invalid_json", message: "request body must be JSON" }, 400);
-      }
+    if (
+      request.method === "POST" &&
+      (path === "/api/v1/executions" || path === "/api/v1/agents/run")
+    ) {
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      parsedBody = parsed.body;
     }
 
     const auth = this.authorize(
@@ -1133,12 +1596,21 @@ export class ControlDOEngine {
       const pendingApprovals = this.sql.exec(
         "SELECT COUNT(*) AS c FROM execution_approvals WHERE status = 'pending'",
       )[0];
+      const connectedNodes = Array.from(
+        new Set(this.listAuthenticatedSessions("node").map((s) => s.id)),
+      ).sort();
+      const connectedEffects = Array.from(
+        new Set(this.listAuthenticatedSessions("effects").map((s) => s.id)),
+      ).sort();
+      const connectedGateways = Array.from(
+        new Set(this.listAuthenticatedSessions("gateway").map((s) => s.id)),
+      ).sort();
       return jsonResponse({
         schema_version: CONTROL_DO_SCHEMA_VERSION,
         admitted_nodes: Number(nodeCount?.c ?? 0),
-        connected_nodes: Array.from(this.nodeSockets.keys()).sort(),
-        connected_effects_tunnels: Array.from(this.effectsSockets.keys()).sort(),
-        connected_gateway_tunnels: Array.from(this.gatewaySockets.keys()).sort(),
+        connected_nodes: connectedNodes,
+        connected_effects_tunnels: connectedEffects,
+        connected_gateway_tunnels: connectedGateways,
         total_executions: Number(execCount?.c ?? 0),
         pending_approvals: Number(pendingApprovals?.c ?? 0),
       });
@@ -1146,6 +1618,7 @@ export class ControlDOEngine {
 
     // ── GET /api/v1/nodes ──
     if (request.method === "GET" && path === "/api/v1/nodes") {
+      const connectedIds = new Set(this.listAuthenticatedSessions("node").map((s) => s.id));
       const rows = this.sql.exec(
         `SELECT n.node_id, n.node_name, n.public_key_hex, n.slots, n.state, n.generation,
                 n.incarnation, n.isolation_class, n.build_cache_available, n.availability,
@@ -1157,69 +1630,113 @@ export class ControlDOEngine {
         nodes: rows.map((r) => ({
           ...r,
           build_cache_available: Number(r.build_cache_available) !== 0,
-          online: this.nodeSockets.has(String(r.node_id)) && Number(r.lapsed ?? 0) === 0,
+          online: connectedIds.has(String(r.node_id)) && Number(r.lapsed ?? 0) === 0,
         })),
       });
     }
 
     // ── POST /api/v1/nodes/admit (Admin) ──
     if (request.method === "POST" && path === "/api/v1/nodes/admit") {
-      const body = (await request.json()) as {
-        node_id?: string;
-        node_name?: string;
-        public_key_hex?: string;
-        slots?: number;
-      };
-      if (!body.node_id || !body.node_name || !body.public_key_hex) {
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
+      const nodeId = typeof body.node_id === "string" ? body.node_id.trim() : "";
+      const nodeName = typeof body.node_name === "string" ? body.node_name.trim() : "";
+      const pubkeyRaw = typeof body.public_key_hex === "string" ? body.public_key_hex.trim() : "";
+      if (!nodeId || !nodeName || !pubkeyRaw) {
         return jsonResponse(
           { code: "invalid_request", message: "node_id, node_name, and public_key_hex required" },
           400,
         );
       }
-      this.admitNodeRecord({
-        node_id: body.node_id,
-        node_name: body.node_name,
-        public_key_hex: body.public_key_hex,
-        slots: body.slots ?? 2,
+      if (!isHex64(pubkeyRaw)) {
+        return jsonResponse(
+          { code: "invalid_public_key", message: "public_key_hex must be 64 hex chars (32 bytes)" },
+          400,
+        );
+      }
+      const slotsVal = body.slots === undefined ? 2 : body.slots;
+      if (typeof slotsVal !== "number" || !Number.isInteger(slotsVal) || slotsVal < 1) {
+        return jsonResponse(
+          { code: "invalid_slots", message: "slots must be an integer >= 1" },
+          400,
+        );
+      }
+
+      const normalizedPubkey = pubkeyRaw.toLowerCase();
+      let duplicateOwner: string | null = null;
+      this.inTransaction(() => {
+        const dupRows = this.sql.exec(
+          "SELECT node_id FROM nodes WHERE LOWER(public_key_hex) = ? AND node_id != ?",
+          normalizedPubkey,
+          nodeId,
+        );
+        if (dupRows.length > 0) {
+          duplicateOwner = String(dupRows[0].node_id);
+          return;
+        }
+        this.admitNodeRecord({
+          node_id: nodeId,
+          node_name: nodeName,
+          public_key_hex: normalizedPubkey,
+          slots: slotsVal,
+        });
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          "/api/v1/nodes/admit",
+          "allow",
+          nodeId,
+          `admitted node ${nodeName}`,
+        );
       });
-      this.recordAudit(
-        nowMs,
-        auth.principal,
-        auth.scope,
-        "POST",
-        "/api/v1/nodes/admit",
-        "allow",
-        body.node_id,
-        `admitted node ${body.node_name}`,
-      );
-      return jsonResponse({ admitted: true, node_id: body.node_id }, 201);
+      if (duplicateOwner !== null) {
+        return jsonResponse(
+          {
+            code: "duplicate_public_key",
+            message: `public_key_hex is already assigned to node ${duplicateOwner}`,
+          },
+          409,
+        );
+      }
+      return jsonResponse({ admitted: true, node_id: nodeId }, 201);
     }
 
     // ── POST /api/v1/nodes/:id/revoke (Admin) ──
     const revokeNodeMatch = /^\/api\/v1\/nodes\/([^/]+)\/revoke$/.exec(path);
     if (request.method === "POST" && revokeNodeMatch) {
       const nodeId = decodeURIComponent(revokeNodeMatch[1]);
-      this.sql.exec(
-        "UPDATE nodes SET state = 'revoked', revoked_at_ms = ? WHERE node_id = ?",
-        nowMs,
-        nodeId,
-      );
-      const ws = this.nodeSockets.get(nodeId);
-      if (ws) {
-        ws.send(JSON.stringify({ frame: "revoked", reason: "node_revoked" }));
-        ws.close(1008, "node_revoked");
-        this.nodeSockets.delete(nodeId);
+      this.inTransaction(() => {
+        this.sql.exec(
+          "UPDATE nodes SET state = 'revoked', revoked_at_ms = ? WHERE node_id = ?",
+          nowMs,
+          nodeId,
+        );
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          "/api/v1/nodes/:id/revoke",
+          "allow",
+          nodeId,
+          "revoked node",
+        );
+      });
+      for (const sess of this.listAuthenticatedSessions("node")) {
+        if (sess.id === nodeId) {
+          try {
+            sess.ws.send(JSON.stringify({ frame: "revoked", reason: "node_revoked" }));
+          } catch {
+            // socket may already be closing
+          }
+          this.rejectPendingForSocket(sess.ws, "node revoked");
+          sess.ws.close(1008, "node_revoked");
+          this.fallbackSockets.delete(sess.ws);
+        }
       }
-      this.recordAudit(
-        nowMs,
-        auth.principal,
-        auth.scope,
-        "POST",
-        "/api/v1/nodes/:id/revoke",
-        "allow",
-        nodeId,
-        "revoked node",
-      );
       return jsonResponse({ revoked: true, node_id: nodeId });
     }
 
@@ -1252,57 +1769,59 @@ export class ControlDOEngine {
       }
       const exec = resp.execution as Record<string, unknown>;
       const tr = resp.transition as Record<string, unknown>;
-      this.sql.exec(
-        `INSERT INTO executions (
-           execution_id, workflow_name, status, submitted_by, repo, program_digest_hex,
-           inputs_json, submitted_at_ms, stages_json, next_transition_seq
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        execId,
-        String(exec.workflow_name),
-        String(exec.status),
-        auth.principal,
-        repo,
-        exec.program_digest_hex ? String(exec.program_digest_hex) : null,
-        JSON.stringify(body.inputs ?? {}),
-        nowMs,
-        JSON.stringify(exec.stages ?? []),
-        Number(exec.next_transition_seq ?? 2),
-      );
-      this.sql.exec(
-        `INSERT INTO execution_transitions (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        String(tr.execution_id),
-        Number(tr.seq),
-        String(tr.from_status),
-        String(tr.to_status),
-        tr.reason ? String(tr.reason) : null,
-        tr.actor ? String(tr.actor) : null,
-        Number(tr.recorded_at_ms),
-      );
-      if (auth.spendCapMicros !== null) {
+      this.inTransaction(() => {
         this.sql.exec(
-          `INSERT INTO gateway_budget_scopes (scope_id, execution_id, cost_limit_micros, created_at_ms)
-           VALUES (?, NULL, ?, ?)
-           ON CONFLICT(scope_id) DO UPDATE SET
-             cost_limit_micros = CASE
-               WHEN gateway_budget_scopes.cost_limit_micros IS NULL THEN excluded.cost_limit_micros
-               ELSE MIN(gateway_budget_scopes.cost_limit_micros, excluded.cost_limit_micros)
-             END`,
-          `principal:${auth.principal}`,
-          auth.spendCapMicros,
+          `INSERT INTO executions (
+             execution_id, workflow_name, status, submitted_by, repo, program_digest_hex,
+             inputs_json, submitted_at_ms, stages_json, next_transition_seq
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          execId,
+          String(exec.workflow_name),
+          String(exec.status),
+          auth.principal,
+          repo,
+          exec.program_digest_hex ? String(exec.program_digest_hex) : null,
+          JSON.stringify(body.inputs ?? {}),
           nowMs,
+          JSON.stringify(exec.stages ?? []),
+          Number(exec.next_transition_seq ?? 2),
         );
-      }
-      this.recordAudit(
-        nowMs,
-        auth.principal,
-        auth.scope,
-        "POST",
-        "/api/v1/executions",
-        "allow",
-        execId,
-        `admitted workflow=${wfName}`,
-      );
+        this.sql.exec(
+          `INSERT INTO execution_transitions (execution_id, seq, from_status, to_status, reason, actor, recorded_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          String(tr.execution_id),
+          Number(tr.seq),
+          String(tr.from_status),
+          String(tr.to_status),
+          tr.reason ? String(tr.reason) : null,
+          tr.actor ? String(tr.actor) : null,
+          Number(tr.recorded_at_ms),
+        );
+        if (auth.spendCapMicros !== null) {
+          this.sql.exec(
+            `INSERT INTO gateway_budget_scopes (scope_id, execution_id, cost_limit_micros, created_at_ms)
+             VALUES (?, NULL, ?, ?)
+             ON CONFLICT(scope_id) DO UPDATE SET
+               cost_limit_micros = CASE
+                 WHEN gateway_budget_scopes.cost_limit_micros IS NULL THEN excluded.cost_limit_micros
+                 ELSE MIN(gateway_budget_scopes.cost_limit_micros, excluded.cost_limit_micros)
+               END`,
+            `principal:${auth.principal}`,
+            auth.spendCapMicros,
+            nowMs,
+          );
+        }
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          "/api/v1/executions",
+          "allow",
+          execId,
+          `admitted workflow=${wfName}`,
+        );
+      });
       return jsonResponse({ execution: exec }, 201);
     }
 
@@ -1313,6 +1832,36 @@ export class ControlDOEngine {
         .split(",")
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
+      // Enforce count & uniqueness BEFORE issuing any SQLite query.
+      if (ids.length < MIN_COMPARE_EXECUTIONS) {
+        return jsonResponse(
+          {
+            code: "too_few_executions",
+            message: `compare requires at least ${MIN_COMPARE_EXECUTIONS} unique executions, got ${ids.length}`,
+          },
+          400,
+        );
+      }
+      if (ids.length > MAX_COMPARE_EXECUTIONS) {
+        return jsonResponse(
+          {
+            code: "too_many_executions",
+            message: `compare accepts at most ${MAX_COMPARE_EXECUTIONS} unique executions, got ${ids.length}`,
+          },
+          400,
+        );
+      }
+      const seenIds = new Set<string>();
+      for (const id of ids) {
+        if (seenIds.has(id)) {
+          return jsonResponse(
+            { code: "duplicate_execution_id", message: `duplicate execution_id "${id}" in compare` },
+            400,
+          );
+        }
+        seenIds.add(id);
+      }
+
       const inputs: unknown[] = [];
       for (const id of ids) {
         const rows = this.sql.exec("SELECT * FROM executions WHERE execution_id = ?", id);
@@ -1381,22 +1930,27 @@ export class ControlDOEngine {
     const execApproveMatch = /^\/api\/v1\/executions\/([^/]+)\/approve$/.exec(path);
     if (request.method === "POST" && execApproveMatch) {
       const execId = decodeURIComponent(execApproveMatch[1]);
-      const body = (await request.json().catch(() => ({}))) as {
-        assignment_id?: string;
-        gate_id?: string;
-        approved?: boolean;
-        guidance?: string;
-      };
-      const gateRows = body.gate_id
+      const parsed = await parseJsonObject(request, true);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
+      if (body.approved !== undefined && typeof body.approved !== "boolean") {
+        return jsonResponse({ code: "invalid_request", message: "approved must be a boolean" }, 400);
+      }
+      if (body.guidance !== undefined && body.guidance !== null && typeof body.guidance !== "string") {
+        return jsonResponse({ code: "invalid_request", message: "guidance must be a string" }, 400);
+      }
+      const gateId = typeof body.gate_id === "string" ? body.gate_id : "";
+      const assignmentId = typeof body.assignment_id === "string" ? body.assignment_id : "";
+      const gateRows = gateId
         ? this.sql.exec(
             "SELECT * FROM execution_approvals WHERE gate_id = ? AND execution_id = ?",
-            body.gate_id,
+            gateId,
             execId,
           )
         : this.sql.exec(
             "SELECT * FROM execution_approvals WHERE execution_id = ? AND assignment_id = ?",
             execId,
-            body.assignment_id ?? "",
+            assignmentId,
           );
       if (gateRows.length === 0) {
         return jsonResponse({ code: "not_found", message: "approval gate not found" }, 404);
@@ -1416,10 +1970,15 @@ export class ControlDOEngine {
     const gateApproveMatch = /^\/api\/v1\/approvals\/([^/]+)\/approve$/.exec(path);
     if (request.method === "POST" && gateApproveMatch) {
       const gateId = decodeURIComponent(gateApproveMatch[1]);
-      const body = (await request.json().catch(() => ({}))) as {
-        approved?: boolean;
-        guidance?: string;
-      };
+      const parsed = await parseJsonObject(request, true);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
+      if (body.approved !== undefined && typeof body.approved !== "boolean") {
+        return jsonResponse({ code: "invalid_request", message: "approved must be a boolean" }, 400);
+      }
+      if (body.guidance !== undefined && body.guidance !== null && typeof body.guidance !== "string") {
+        return jsonResponse({ code: "invalid_request", message: "guidance must be a string" }, 400);
+      }
       const gateRows = this.sql.exec("SELECT * FROM execution_approvals WHERE gate_id = ?", gateId);
       if (gateRows.length === 0) {
         return jsonResponse({ code: "not_found", message: `approval gate ${gateId} not found` }, 404);
@@ -1443,10 +2002,9 @@ export class ControlDOEngine {
       if (!exec) {
         return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
       }
-      const body = (await request.json().catch(() => ({}))) as {
-        guidance?: string;
-        attempt_id?: string;
-      };
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      const body = parsed.body;
       const stages = (exec.stages as Array<Record<string, unknown>>) ?? [];
       const activeStage = stages.find((s) => s.status === "running");
       const activeAttemptId =
@@ -1455,7 +2013,9 @@ export class ControlDOEngine {
           : activeStage?.attempt_id
             ? String(activeStage.attempt_id)
             : null;
-      const activeWorkerId = activeStage?.node_id ? String(activeStage.node_id) : null;
+      const stageNodeId = activeStage?.node_id ? String(activeStage.node_id) : null;
+      // Hibernation-safe lookup of the live worker WebSocket.
+      const liveNode = stageNodeId ? this.findAuthenticatedSocket("node", stageNodeId) : null;
       const maxSeqRow = this.sql.exec(
         "SELECT COALESCE(MAX(seq), 0) AS m FROM execution_steering WHERE execution_id = ?",
         execId,
@@ -1465,7 +2025,7 @@ export class ControlDOEngine {
         op: "record_live_steering",
         execution: exec,
         ...(activeAttemptId ? { active_attempt_id: activeAttemptId } : {}),
-        ...(activeWorkerId ? { active_worker_id: activeWorkerId } : {}),
+        ...(liveNode ? { active_worker_id: liveNode.id } : {}),
         guidance: typeof body.guidance === "string" ? body.guidance : "",
         principal: auth.principal,
         current_max_steering_seq: Number(maxSeqRow?.m ?? 0),
@@ -1478,30 +2038,43 @@ export class ControlDOEngine {
       }
 
       const rec = resp.record as Record<string, unknown>;
-      this.sql.exec(
-        `INSERT INTO execution_steering (
-           execution_id, seq, kind, assignment_id, guidance, guidance_bytes,
-           guidance_digest, principal, delivered_to_worker, recorded_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        String(rec.execution_id),
-        Number(rec.seq),
-        String(rec.kind),
-        rec.assignment_id ? String(rec.assignment_id) : null,
-        String(rec.guidance),
-        Number(rec.guidance_bytes),
-        String(rec.guidance_digest),
-        rec.principal ? String(rec.principal) : null,
-        rec.delivered_to_worker ? String(rec.delivered_to_worker) : null,
-        Number(rec.recorded_at_ms),
-      );
-      // Forward steering control frame to connected worker WebSocket when live.
-      if (activeWorkerId && this.nodeSockets.has(activeWorkerId)) {
-        this.nodeSockets.get(activeWorkerId)?.send(
+      this.inTransaction(() => {
+        this.sql.exec(
+          `INSERT INTO execution_steering (
+             execution_id, seq, kind, assignment_id, guidance, guidance_bytes,
+             guidance_digest, principal, delivered_to_worker, recorded_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          String(rec.execution_id),
+          Number(rec.seq),
+          String(rec.kind),
+          rec.assignment_id ? String(rec.assignment_id) : null,
+          String(rec.guidance),
+          Number(rec.guidance_bytes),
+          String(rec.guidance_digest),
+          rec.principal ? String(rec.principal) : null,
+          rec.delivered_to_worker ? String(rec.delivered_to_worker) : null,
+          Number(rec.recorded_at_ms),
+        );
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          "/api/v1/executions/:id/steer",
+          "allow",
+          execId,
+          String(resp.audit_detail ?? "live_turn"),
+        );
+      });
+
+      // Emit exact Serde JSON for `ControlToNodeFrame::Control(WorkerControl::Steer { .. })`:
+      // `{"frame":"control","kind":"steer","data":{"attempt_id":"...","seq":N,"guidance":"..."}}`.
+      if (liveNode && activeAttemptId) {
+        liveNode.ws.send(
           JSON.stringify({
             frame: "control",
-            control: {
-              kind: "steer",
-              execution_id: execId,
+            kind: "steer",
+            data: {
               attempt_id: activeAttemptId,
               seq: Number(rec.seq),
               guidance: String(rec.guidance),
@@ -1509,16 +2082,6 @@ export class ControlDOEngine {
           }),
         );
       }
-      this.recordAudit(
-        nowMs,
-        auth.principal,
-        auth.scope,
-        "POST",
-        "/api/v1/executions/:id/steer",
-        "allow",
-        execId,
-        String(resp.audit_detail ?? "live_turn"),
-      );
       return jsonResponse(resp.response);
     }
 
@@ -1544,20 +2107,22 @@ export class ControlDOEngine {
       if (resp.outcome !== "updated") {
         return jsonResponse({ code: resp.code, message: resp.reason }, 409);
       }
-      this.saveExecutionState(
-        resp.execution as Record<string, unknown>,
-        resp.transition as Record<string, unknown> | undefined,
-      );
-      this.recordAudit(
-        nowMs,
-        auth.principal,
-        auth.scope,
-        "POST",
-        `/api/v1/executions/:id/${opName}`,
-        "allow",
-        execId,
-        `latch=${opName}`,
-      );
+      this.inTransaction(() => {
+        this.saveExecutionState(
+          resp.execution as Record<string, unknown>,
+          resp.transition as Record<string, unknown> | undefined,
+        );
+        this.recordAudit(
+          nowMs,
+          auth.principal,
+          auth.scope,
+          "POST",
+          `/api/v1/executions/:id/${opName}`,
+          "allow",
+          execId,
+          `latch=${opName}`,
+        );
+      });
       return jsonResponse({ execution: resp.execution });
     }
 
@@ -1607,6 +2172,7 @@ export class ControlDOEngine {
     nowMs: number,
   ): Response {
     const execId = String(gateRow.execution_id);
+    const gateId = String(gateRow.gate_id);
     const exec = this.loadExecutionState(execId);
     if (!exec) {
       return jsonResponse({ code: "not_found", message: `execution ${execId} not found` }, 404);
@@ -1616,7 +2182,7 @@ export class ControlDOEngine {
       execId,
     )[0];
     const gate = {
-      gate_id: String(gateRow.gate_id),
+      gate_id: gateId,
       execution_id: execId,
       assignment_id: String(gateRow.assignment_id),
       stage_name: String(gateRow.stage_name),
@@ -1643,50 +2209,64 @@ export class ControlDOEngine {
     }
 
     const updatedGate = resp.gate as Record<string, unknown>;
-    this.saveExecutionState(
-      resp.execution as Record<string, unknown>,
-      resp.transition as Record<string, unknown> | undefined,
-    );
-    this.sql.exec(
-      `UPDATE execution_approvals
-       SET status = ?, decided_at_ms = ?, decided_by = ?, guidance = ?, guidance_bytes = ?, guidance_digest = ?
-       WHERE gate_id = ?`,
-      String(updatedGate.status),
-      nowMs,
-      principal,
-      updatedGate.guidance ? String(updatedGate.guidance) : null,
-      updatedGate.guidance_bytes !== undefined ? Number(updatedGate.guidance_bytes) : null,
-      updatedGate.guidance_digest ? String(updatedGate.guidance_digest) : null,
-      String(updatedGate.gate_id),
-    );
-    if (resp.steering) {
-      const st = resp.steering as Record<string, unknown>;
-      this.sql.exec(
-        `INSERT INTO execution_steering (
-           execution_id, seq, kind, assignment_id, guidance, guidance_bytes,
-           guidance_digest, principal, delivered_to_worker, recorded_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-        String(st.execution_id),
-        Number(st.seq),
-        String(st.kind),
-        st.assignment_id ? String(st.assignment_id) : null,
-        String(st.guidance),
-        Number(st.guidance_bytes),
-        String(st.guidance_digest),
-        st.principal ? String(st.principal) : null,
-        Number(st.recorded_at_ms),
-      );
+    try {
+      this.inTransaction(() => {
+        this.sql.exec(
+          `UPDATE execution_approvals
+           SET status = ?, decided_at_ms = ?, decided_by = ?, guidance = ?, guidance_bytes = ?, guidance_digest = ?
+           WHERE gate_id = ? AND status = 'pending'`,
+          String(updatedGate.status),
+          nowMs,
+          principal,
+          updatedGate.guidance ? String(updatedGate.guidance) : null,
+          updatedGate.guidance_bytes !== undefined ? Number(updatedGate.guidance_bytes) : null,
+          updatedGate.guidance_digest ? String(updatedGate.guidance_digest) : null,
+          gateId,
+        );
+        const changed = Number(this.sql.exec("SELECT changes() AS c")[0]?.c ?? 0);
+        if (changed !== 1) {
+          throw new GateAlreadyResolvedError(gateId);
+        }
+        this.saveExecutionState(
+          resp.execution as Record<string, unknown>,
+          resp.transition as Record<string, unknown> | undefined,
+        );
+        if (resp.steering) {
+          const st = resp.steering as Record<string, unknown>;
+          this.sql.exec(
+            `INSERT INTO execution_steering (
+               execution_id, seq, kind, assignment_id, guidance, guidance_bytes,
+               guidance_digest, principal, delivered_to_worker, recorded_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+            String(st.execution_id),
+            Number(st.seq),
+            String(st.kind),
+            st.assignment_id ? String(st.assignment_id) : null,
+            String(st.guidance),
+            Number(st.guidance_bytes),
+            String(st.guidance_digest),
+            st.principal ? String(st.principal) : null,
+            Number(st.recorded_at_ms),
+          );
+        }
+        this.recordAudit(
+          nowMs,
+          principal,
+          scope,
+          "POST",
+          route,
+          "allow",
+          gateId,
+          String(resp.audit_detail ?? "resolved"),
+        );
+      });
+    } catch (err) {
+      if (err instanceof GateAlreadyResolvedError) {
+        return jsonResponse({ code: "gate_already_resolved", message: err.message }, 409);
+      }
+      throw err;
     }
-    this.recordAudit(
-      nowMs,
-      principal,
-      scope,
-      "POST",
-      route,
-      "allow",
-      String(updatedGate.gate_id),
-      String(resp.audit_detail ?? "resolved"),
-    );
+
     return jsonResponse({
       gate: updatedGate,
       execution: resp.execution,
@@ -1717,6 +2297,11 @@ export class ControlDO {
       exec(query: string, ...bindings: SqlValue[]): SqlRow[] {
         return state.storage.sql.exec(query, ...bindings).toArray();
       },
+      ...(typeof state.storage.transactionSync === "function"
+        ? {
+            transactionSync: <T>(fn: () => T): T => state.storage.transactionSync!(fn),
+          }
+        : {}),
     };
     const wsHost: WebSocketHostAdapter | null =
       typeof state.acceptWebSocket === "function" && typeof state.getWebSockets === "function"

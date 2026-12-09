@@ -507,6 +507,21 @@ pub fn verify_node_hello(req: &NodeHelloRequest) -> NodeHandshakeOutcome {
             ),
         );
     }
+    if p.intake_schema_version != INTAKE_JOURNAL_SCHEMA_VERSION {
+        return refuse(
+            ControlRefusalCode::UnsupportedProtocol,
+            format!(
+                "unsupported intake journal schema version {}, expected {INTAKE_JOURNAL_SCHEMA_VERSION}",
+                p.intake_schema_version
+            ),
+        );
+    }
+    if !is_valid_32_byte_hex(&p.node_nonce_hex) {
+        return refuse(
+            ControlRefusalCode::InvalidSignature,
+            "node_nonce_hex must be 64 hex chars (32 bytes)".to_owned(),
+        );
+    }
     if req.policy.restore_adoption_pending {
         return refuse(
             ControlRefusalCode::RestoreAdoptionPending,
@@ -942,7 +957,7 @@ mod tests {
 
         let ok = verify_node_hello(&NodeHelloRequest {
             hello: fresh_hello,
-            admitted_node: Some(admitted),
+            admitted_node: Some(admitted.clone()),
             prior_open_attempts: vec![
                 PriorOpenAttempt {
                     attempt_id: "att-offline".to_owned(),
@@ -963,7 +978,7 @@ mod tests {
                     frame_written: true,
                 },
             ],
-            policy,
+            policy: policy.clone(),
             rng_hex: "44".repeat(32),
             now_ms: 1_700_000_000_000,
         });
@@ -995,5 +1010,83 @@ mod tests {
                 panic!("unexpected refuse {code:?}: {reason}")
             }
         }
+
+        // 3. Wrong intake_schema_version refused UnsupportedProtocol.
+        let bad_intake = sign_node_hello(
+            NodeHelloPayload {
+                protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+                node_public_key_hex: hex::encode(node_sk.verifying_key().to_bytes()),
+                node_nonce_hex: "55".repeat(32),
+                generation: 2,
+                incarnation: 1,
+                release: "0.0.2+test".to_owned(),
+                executor_term_hex: "ee".repeat(32),
+                isolation_class: NodeIsolationClass::Oci,
+                build_cache_available: false,
+                availability: NodeAvailability::AlwaysOn,
+                suspend_window_ms: 0,
+                containment_certified: true,
+                subtree_clean: true,
+                slots: 2,
+                intake_schema_version: INTAKE_JOURNAL_SCHEMA_VERSION + 1,
+                prior_intake: Vec::new(),
+                mode: HelloMode::Hello,
+            },
+            &node_sk,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_node_hello(&NodeHelloRequest {
+                hello: bad_intake,
+                admitted_node: Some(admitted.clone()),
+                prior_open_attempts: Vec::new(),
+                policy: policy.clone(),
+                rng_hex: "66".repeat(32),
+                now_ms: 1_700_000_000_000,
+            }),
+            NodeHandshakeOutcome::Refuse {
+                code: ControlRefusalCode::UnsupportedProtocol,
+                ..
+            }
+        ));
+
+        // 4. Malformed node_nonce_hex refused InvalidSignature.
+        let bad_nonce = sign_node_hello(
+            NodeHelloPayload {
+                protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+                node_public_key_hex: hex::encode(node_sk.verifying_key().to_bytes()),
+                node_nonce_hex: "not-32-bytes".to_owned(),
+                generation: 2,
+                incarnation: 1,
+                release: "0.0.2+test".to_owned(),
+                executor_term_hex: "ee".repeat(32),
+                isolation_class: NodeIsolationClass::Oci,
+                build_cache_available: false,
+                availability: NodeAvailability::AlwaysOn,
+                suspend_window_ms: 0,
+                containment_certified: true,
+                subtree_clean: true,
+                slots: 2,
+                intake_schema_version: INTAKE_JOURNAL_SCHEMA_VERSION,
+                prior_intake: Vec::new(),
+                mode: HelloMode::Hello,
+            },
+            &node_sk,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_node_hello(&NodeHelloRequest {
+                hello: bad_nonce,
+                admitted_node: Some(admitted),
+                prior_open_attempts: Vec::new(),
+                policy,
+                rng_hex: "77".repeat(32),
+                now_ms: 1_700_000_000_000,
+            }),
+            NodeHandshakeOutcome::Refuse {
+                code: ControlRefusalCode::InvalidSignature,
+                ..
+            }
+        ));
     }
 }

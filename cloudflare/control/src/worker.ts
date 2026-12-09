@@ -2,6 +2,16 @@
  * Cloudflare Worker edge entrypoint forwarding authenticated HTTP, SSE, and
  * outbound WSS upgrades (`/internal/{node,effects,gateway}-ws`) to the singleton
  * SQLite + Rust WASM [`ControlDO`] (ADR 0009 Part 2).
+ *
+ * Security posture (fail-closed by default):
+ * - Every route except `GET /api/v1/health` requires edge authentication unless
+ *   `REQUIRE_CF_ACCESS` is explicitly set to `"false"` (local unit tests only).
+ * - Verifies `CF-Access-Client-Id` + `CF-Access-Client-Secret` in constant time
+ *   when configured, AND/OR verifies `cf-access-jwt-assertion` cryptographically
+ *   against `CF_ACCESS_TEAM_DOMAIN` JWKS (`RS256` via Web Crypto `crypto.subtle.verify`,
+ *   checking `iss`, `aud === CF_ACCESS_AUD`, `exp`, and `nbf`).
+ * - Refuses fail-closed (`503`) if neither a complete service-token pair nor a
+ *   complete JWT verifier (`CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`) is configured.
  */
 
 import {
@@ -30,12 +40,33 @@ export interface DurableObjectNamespaceLike {
   get(id: unknown): DurableObjectStubLike;
 }
 
+export interface CfAccessJwk extends JsonWebKey {
+  kid?: string;
+  kty?: string;
+  alg?: string;
+}
+
 export interface ControlWorkerEnv extends ControlDOEnv {
   CONTROL_DO?: DurableObjectNamespaceLike;
+  /** Defaults to `"true"` (fail-closed). Set `"false"` ONLY in offline unit tests. */
   REQUIRE_CF_ACCESS?: string;
   CF_ACCESS_SERVICE_CLIENT_ID?: string;
   CF_ACCESS_SERVICE_CLIENT_SECRET?: string;
+  /** Cloudflare Access team domain, e.g. `myteam.cloudflareaccess.com`. */
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  /** Expected Cloudflare Access Application Audience (AUD) tag. */
+  CF_ACCESS_AUD?: string;
+  /** Optional static JWKS JSON override (offline unit tests). */
+  CF_ACCESS_JWKS_JSON?: string;
 }
+
+export interface EdgeAccessVerifierOptions {
+  nowSecFn?: () => number;
+  fetchJwksFn?: (certsUrl: string) => Promise<{ keys: CfAccessJwk[] }>;
+}
+
+const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const jwksCache = new Map<string, { fetchedAtMs: number; keys: CfAccessJwk[] }>();
 
 function constantTimeEqual(a: string, b: string): boolean {
   const ab = new TextEncoder().encode(a);
@@ -48,45 +79,254 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function verifyEdgeAccess(request: Request, env: ControlWorkerEnv, path: string): Response | null {
-  if (path === "/api/v1/health") return null;
+function normalizeTeamDomain(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+  if (!trimmed || trimmed.includes("/") || !/^[a-z0-9.-]+$/.test(trimmed) || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+}
 
-  const requireAccess = (env.REQUIRE_CF_ACCESS ?? "").trim().toLowerCase() === "true";
-  const expectedId = (env.CF_ACCESS_SERVICE_CLIENT_ID ?? "").trim();
-  const expectedSecret = (env.CF_ACCESS_SERVICE_CLIENT_SECRET ?? "").trim();
-
-  if (expectedId && expectedSecret) {
-    const gotId = request.headers.get("cf-access-client-id") ?? "";
-    const gotSecret = request.headers.get("cf-access-client-secret") ?? "";
-    if (!constantTimeEqual(gotId, expectedId) || !constantTimeEqual(gotSecret, expectedSecret)) {
-      return new Response(
-        JSON.stringify({
-          code: "cf_access_denied",
-          message: "missing or invalid Cloudflare Access service token",
-        }),
-        { status: 403, headers: { "content-type": "application/json" } },
-      );
+function decodeBase64Url(segment: string): Uint8Array | null {
+  if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) return null;
+  const padded = segment + "=".repeat((4 - (segment.length % 4)) % 4);
+  const b64 = padded.replace(/-/g, "+").replace(/_/g, "/");
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
     }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultFetchJwks(certsUrl: string): Promise<{ keys: CfAccessJwk[] }> {
+  const resp = await fetch(certsUrl, { headers: { accept: "application/json" } });
+  if (!resp.ok) {
+    throw new Error(`JWKS fetch ${certsUrl} failed: HTTP ${resp.status}`);
+  }
+  const body = (await resp.json()) as { keys?: unknown };
+  if (!body || !Array.isArray(body.keys)) {
+    throw new Error("JWKS payload missing keys array");
+  }
+  return { keys: body.keys as CfAccessJwk[] };
+}
+
+async function resolveJwksKeys(
+  teamDomain: string,
+  env: ControlWorkerEnv,
+  forceRefresh: boolean,
+  options: EdgeAccessVerifierOptions,
+): Promise<CfAccessJwk[]> {
+  if (env.CF_ACCESS_JWKS_JSON && env.CF_ACCESS_JWKS_JSON.trim().length > 0) {
+    const parsed = JSON.parse(env.CF_ACCESS_JWKS_JSON) as { keys?: CfAccessJwk[] };
+    if (!parsed || !Array.isArray(parsed.keys)) {
+      throw new Error("CF_ACCESS_JWKS_JSON missing keys array");
+    }
+    return parsed.keys;
+  }
+  const certsUrl = `https://${teamDomain}/cdn-cgi/access/certs`;
+  const nowMs = (options.nowSecFn ? options.nowSecFn() * 1000 : Date.now());
+  const cached = jwksCache.get(certsUrl);
+  if (!forceRefresh && cached && nowMs - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
+    return cached.keys;
+  }
+  const fetcher = options.fetchJwksFn ?? defaultFetchJwks;
+  const res = await fetcher(certsUrl);
+  jwksCache.set(certsUrl, { fetchedAtMs: nowMs, keys: res.keys });
+  return res.keys;
+}
+
+/**
+ * Cryptographically verify a Cloudflare Access `cf-access-jwt-assertion` RS256 JWT
+ * against `https://<teamDomain>/cdn-cgi/access/certs` JWKS, enforcing `iss`, `aud`,
+ * `exp`, and `nbf`.
+ */
+export async function verifyCfAccessJwt(
+  token: string,
+  teamDomain: string,
+  expectedAud: string,
+  env: ControlWorkerEnv,
+  options: EdgeAccessVerifierOptions = {},
+): Promise<{ ok: true; sub?: string } | { ok: false; reason: string }> {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) {
+    return { ok: false, reason: "malformed JWT structure" };
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const headerBytes = decodeBase64Url(headerB64);
+  const payloadBytes = decodeBase64Url(payloadB64);
+  const sigBytes = decodeBase64Url(sigB64);
+  if (!headerBytes || !payloadBytes || !sigBytes || sigBytes.byteLength === 0) {
+    return { ok: false, reason: "invalid JWT base64url encoding" };
+  }
+
+  let header: { alg?: unknown; kid?: unknown };
+  let payload: { iss?: unknown; aud?: unknown; exp?: unknown; nbf?: unknown; sub?: unknown };
+  try {
+    header = JSON.parse(new TextDecoder().decode(headerBytes)) as typeof header;
+    payload = JSON.parse(new TextDecoder().decode(payloadBytes)) as typeof payload;
+  } catch {
+    return { ok: false, reason: "invalid JWT JSON" };
+  }
+
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid.trim()) {
+    return { ok: false, reason: "unsupported JWT alg or missing kid" };
+  }
+
+  const expectedIss = `https://${teamDomain}`;
+  if (typeof payload.iss !== "string" || payload.iss.replace(/\/+$/, "") !== expectedIss) {
+    return { ok: false, reason: "JWT iss mismatch" };
+  }
+
+  const audMatches = Array.isArray(payload.aud)
+    ? payload.aud.some((entry) => typeof entry === "string" && entry === expectedAud)
+    : typeof payload.aud === "string" && payload.aud === expectedAud;
+  if (!audMatches) {
+    return { ok: false, reason: "JWT aud mismatch" };
+  }
+
+  const nowSec = options.nowSecFn ? options.nowSecFn() : Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || nowSec >= payload.exp) {
+    return { ok: false, reason: "JWT expired or missing exp" };
+  }
+  if (payload.nbf !== undefined) {
+    if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || nowSec < payload.nbf) {
+      return { ok: false, reason: "JWT not yet valid (nbf)" };
+    }
+  }
+
+  let keys: CfAccessJwk[];
+  try {
+    keys = await resolveJwksKeys(teamDomain, env, false, options);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `unable to load Access JWKS: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  let jwk = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+  if (!jwk && !env.CF_ACCESS_JWKS_JSON) {
+    try {
+      keys = await resolveJwksKeys(teamDomain, env, true, options);
+      jwk = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+    } catch {
+      // fall through to missing key refusal
+    }
+  }
+  if (!jwk) {
+    return { ok: false, reason: `no matching RSA JWK for kid ${header.kid}` };
+  }
+
+  try {
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const valid = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      key,
+      sigBytes as BufferSource,
+      signingInput,
+    );
+    if (!valid) {
+      return { ok: false, reason: "JWT RS256 signature verification failed" };
+    }
+  } catch {
+    return { ok: false, reason: "JWT cryptographic verification error" };
+  }
+
+  return { ok: true, sub: typeof payload.sub === "string" ? payload.sub : undefined };
+}
+
+export async function verifyEdgeAccess(
+  request: Request,
+  env: ControlWorkerEnv,
+  path: string,
+  options: EdgeAccessVerifierOptions = {},
+): Promise<Response | null> {
+  if (request.method === "GET" && path === "/api/v1/health") return null;
+
+  // Fail closed by default: only explicit REQUIRE_CF_ACCESS="false" opts out (tests only).
+  if ((env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() === "false") {
     return null;
   }
 
-  if (requireAccess) {
-    const jwt = request.headers.get("cf-access-jwt-assertion") ?? "";
-    if (!jwt.trim()) {
-      return new Response(
-        JSON.stringify({
-          code: "cf_access_required",
-          message: "Cloudflare Access JWT assertion required",
-        }),
-        { status: 403, headers: { "content-type": "application/json" } },
-      );
-    }
+  const expectedId = (env.CF_ACCESS_SERVICE_CLIENT_ID ?? "").trim();
+  const expectedSecret = (env.CF_ACCESS_SERVICE_CLIENT_SECRET ?? "").trim();
+  const partialServiceToken = Boolean(expectedId) !== Boolean(expectedSecret);
+  const hasServiceToken = Boolean(expectedId && expectedSecret);
+
+  const rawDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
+  const expectedAud = (env.CF_ACCESS_AUD ?? "").trim();
+  const teamDomain = rawDomain ? normalizeTeamDomain(rawDomain) : null;
+  const partialJwtConfig = Boolean(rawDomain) !== Boolean(expectedAud) || (Boolean(rawDomain) && !teamDomain);
+  const hasJwtConfig = Boolean(teamDomain && expectedAud);
+
+  if (partialServiceToken || partialJwtConfig || (!hasServiceToken && !hasJwtConfig)) {
+    return new Response(
+      JSON.stringify({
+        code: "cf_access_misconfigured",
+        message:
+          "Cloudflare Access edge verification is required but neither a complete service token pair " +
+          "(CF_ACCESS_SERVICE_CLIENT_ID + CF_ACCESS_SERVICE_CLIENT_SECRET) nor a complete JWT verifier " +
+          "(CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD) is configured",
+      }),
+      { status: 503, headers: { "content-type": "application/json" } },
+    );
   }
-  return null;
+
+  // 1. Check Service Token headers when configured and supplied.
+  const gotId = request.headers.get("cf-access-client-id") ?? "";
+  const gotSecret = request.headers.get("cf-access-client-secret") ?? "";
+  if (hasServiceToken && (gotId || gotSecret)) {
+    if (constantTimeEqual(gotId, expectedId) && constantTimeEqual(gotSecret, expectedSecret)) {
+      return null;
+    }
+    return new Response(
+      JSON.stringify({
+        code: "cf_access_denied",
+        message: "invalid Cloudflare Access service token",
+      }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  // 2. Check cryptographic RS256 Cloudflare Access JWT when configured.
+  const jwt = request.headers.get("cf-access-jwt-assertion") ?? "";
+  if (hasJwtConfig && jwt.trim()) {
+    const verdict = await verifyCfAccessJwt(jwt, teamDomain!, expectedAud, env, options);
+    if (verdict.ok) {
+      return null;
+    }
+    return new Response(
+      JSON.stringify({
+        code: "cf_access_jwt_invalid",
+        message: `Cloudflare Access JWT rejected: ${verdict.reason}`,
+      }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  return new Response(
+    JSON.stringify({
+      code: "cf_access_required",
+      message: "missing Cloudflare Access credentials",
+    }),
+    { status: 401, headers: { "content-type": "application/json" } },
+  );
 }
 
 export function createControlWorkerFetchHandler(
   resolveStub: (env: ControlWorkerEnv) => DurableObjectStubLike,
+  options: EdgeAccessVerifierOptions = {},
 ): (request: Request, env: ControlWorkerEnv) => Promise<Response> {
   return async (request: Request, env: ControlWorkerEnv): Promise<Response> => {
     const url = new URL(request.url);
@@ -105,7 +345,7 @@ export function createControlWorkerFetchHandler(
       );
     }
 
-    const accessDenied = verifyEdgeAccess(request, env, path);
+    const accessDenied = await verifyEdgeAccess(request, env, path, options);
     if (accessDenied) return accessDenied;
 
     if (isInternalWs && request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

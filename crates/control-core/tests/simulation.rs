@@ -1159,6 +1159,7 @@ impl SimCluster {
                     TunnelRole::Gateway,
                     &self.control_sk.verifying_key(),
                     &nonce,
+                    self.now_ms,
                 )
                 .expect("verified tunnel welcome");
             } else {

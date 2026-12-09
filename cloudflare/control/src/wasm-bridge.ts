@@ -3,7 +3,8 @@
  *
  * Executes a compiled `WebAssembly.Module` (`control_wasm.wasm`) identically in
  * Node 26 and Cloudflare Workers (`workerd`), enforcing a fail-closed import
- * allowlist that refuses any ambient clock, RNG, filesystem, or socket import.
+ * allowlist (zero ambient clock, RNG, filesystem, or socket imports), bounded
+ * stdin/stdout/stderr caps, and strict guest pointer bounds validation (`EFAULT`).
  */
 
 export const ALLOWED_WASI_IMPORTS: ReadonlySet<string> = new Set([
@@ -20,7 +21,18 @@ export const ALLOWED_WASI_IMPORTS: ReadonlySet<string> = new Set([
   "proc_exit",
 ]);
 
+/** Hard maximum accepted command payload on `stdin` (8 MiB, matching `kata-control-wasm`). */
+export const MAX_WASM_STDIN_BYTES = 8 * 1024 * 1024;
+
+/** Hard maximum captured `stdout` bytes per invocation (16 MiB). */
+export const MAX_WASM_STDOUT_BYTES = 16 * 1024 * 1024;
+
+/** Hard maximum captured `stderr` bytes per invocation (1 MiB). */
+export const MAX_WASM_STDERR_BYTES = 1 * 1024 * 1024;
+
 const EBADF = 8;
+const EFAULT = 21;
+const EFBIG = 27;
 
 class WasiExit extends Error {
   readonly code: number;
@@ -64,22 +76,44 @@ function concatChunks(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+function inGuestBounds(memLen: number, ptr: number, len: number): boolean {
+  const uPtr = ptr >>> 0;
+  const uLen = len >>> 0;
+  return uPtr <= memLen && uLen <= memLen - uPtr;
+}
+
+export interface WasiIoLimits {
+  maxStdinBytes?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+}
+
 /**
- * Execute one sans-IO `ControlCoreCommand` JSON object through `control_wasm.wasm`
- * and return the parsed `ControlCoreResponse` JSON object plus raw compact stdout text.
+ * Execute one sans-IO `WebAssembly.Module` with bounded WASI Preview 1 stdio
+ * and strict guest pointer bounds checking (`EFAULT` / `EFBIG`).
  */
-export function dispatchControlCoreRaw(
+export function runSansIoWasmBytes(
   module: WebAssembly.Module,
-  commandJson: string,
-): { rawJson: string; parsed: Record<string, unknown> } {
+  stdinBytes: Uint8Array,
+  limits: WasiIoLimits = {},
+): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array } {
   assertSansIoWasmImports(module);
 
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const stdinBytes = encoder.encode(commandJson);
+  const maxStdin = limits.maxStdinBytes ?? MAX_WASM_STDIN_BYTES;
+  const maxStdout = limits.maxStdoutBytes ?? MAX_WASM_STDOUT_BYTES;
+  const maxStderr = limits.maxStderrBytes ?? MAX_WASM_STDERR_BYTES;
+
+  if (stdinBytes.byteLength > maxStdin) {
+    throw new Error(
+      `control_wasm stdin payload (${stdinBytes.byteLength} bytes) exceeds hard cap of ${maxStdin} bytes`,
+    );
+  }
+
   let stdinOffset = 0;
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
+  let stdoutTotalBytes = 0;
+  let stderrTotalBytes = 0;
   let memory!: WebAssembly.Memory;
 
   const view = () => new DataView(memory.buffer);
@@ -88,37 +122,67 @@ export function dispatchControlCoreRaw(
   const wasi: Record<string, (...args: number[]) => number | void> = {
     fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
       if (fd !== 0) return EBADF;
-      const dv = view();
       const mem = bytes();
+      const memLen = mem.byteLength;
+      const count = iovsLen >>> 0;
+      if (count > 0x1000_0000 || !inGuestBounds(memLen, iovsPtr, count * 8)) return EFAULT;
+      if (!inGuestBounds(memLen, nreadPtr, 4)) return EFAULT;
+
+      const dv = view();
+      const baseIov = iovsPtr >>> 0;
       let totalRead = 0;
-      for (let i = 0; i < iovsLen; i += 1) {
-        const ptr = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+      for (let i = 0; i < count; i += 1) {
+        const ptr = dv.getUint32(baseIov + i * 8, true);
+        const len = dv.getUint32(baseIov + i * 8 + 4, true);
+        if (!inGuestBounds(memLen, ptr, len)) return EFAULT;
         const remaining = stdinBytes.byteLength - stdinOffset;
         if (remaining <= 0) break;
         const n = Math.min(len, remaining);
-        mem.set(stdinBytes.subarray(stdinOffset, stdinOffset + n), ptr);
-        stdinOffset += n;
-        totalRead += n;
+        if (n > 0) {
+          mem.set(stdinBytes.subarray(stdinOffset, stdinOffset + n), ptr);
+          stdinOffset += n;
+          totalRead += n;
+        }
       }
-      dv.setUint32(nreadPtr, totalRead, true);
+      dv.setUint32(nreadPtr >>> 0, totalRead, true);
       return 0;
     },
     fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
       if (fd !== 1 && fd !== 2) return EBADF;
-      const target = fd === 1 ? stdoutChunks : stderrChunks;
-      const dv = view();
       const mem = bytes();
+      const memLen = mem.byteLength;
+      const count = iovsLen >>> 0;
+      if (count > 0x1000_0000 || !inGuestBounds(memLen, iovsPtr, count * 8)) return EFAULT;
+      if (!inGuestBounds(memLen, nwrittenPtr, 4)) return EFAULT;
+
+      const dv = view();
+      const baseIov = iovsPtr >>> 0;
+      const target = fd === 1 ? stdoutChunks : stderrChunks;
+      const cap = fd === 1 ? maxStdout : maxStderr;
+      let runningTotal = fd === 1 ? stdoutTotalBytes : stderrTotalBytes;
+
+      // Validate every iovec pointer/length and output byte ceiling before committing chunks.
+      const pendingSlices: Array<[number, number]> = [];
       let totalWritten = 0;
-      for (let i = 0; i < iovsLen; i += 1) {
-        const ptr = dv.getUint32(iovsPtr + i * 8, true);
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
-        if (len > 0) {
-          target.push(mem.slice(ptr, ptr + len));
-          totalWritten += len;
-        }
+      for (let i = 0; i < count; i += 1) {
+        const ptr = dv.getUint32(baseIov + i * 8, true);
+        const len = dv.getUint32(baseIov + i * 8 + 4, true);
+        if (!inGuestBounds(memLen, ptr, len)) return EFAULT;
+        if (len > cap - runningTotal) return EFBIG;
+        runningTotal += len;
+        totalWritten += len;
+        if (len > 0) pendingSlices.push([ptr, len]);
       }
-      dv.setUint32(nwrittenPtr, totalWritten, true);
+
+      for (const [ptr, len] of pendingSlices) {
+        target.push(mem.slice(ptr, ptr + len));
+      }
+      if (fd === 1) {
+        stdoutTotalBytes = runningTotal;
+      } else {
+        stderrTotalBytes = runningTotal;
+      }
+      dv.setUint32(nwrittenPtr >>> 0, totalWritten, true);
       return 0;
     },
     fd_close(fd) {
@@ -127,8 +191,10 @@ export function dispatchControlCoreRaw(
     fd_fdstat_get(fd, statPtr) {
       if (fd < 0 || fd > 2) return EBADF;
       const mem = bytes();
-      mem.fill(0, statPtr, statPtr + 24);
-      mem[statPtr] = 2; // FILETYPE_CHARACTER_DEVICE
+      if (!inGuestBounds(mem.byteLength, statPtr, 24)) return EFAULT;
+      const base = statPtr >>> 0;
+      mem.fill(0, base, base + 24);
+      mem[base] = 2; // FILETYPE_CHARACTER_DEVICE
       return 0;
     },
     fd_prestat_get() {
@@ -138,18 +204,26 @@ export function dispatchControlCoreRaw(
       return EBADF;
     },
     args_sizes_get(argcPtr, argvBufSizePtr) {
+      const memLen = bytes().byteLength;
+      if (!inGuestBounds(memLen, argcPtr, 4) || !inGuestBounds(memLen, argvBufSizePtr, 4)) {
+        return EFAULT;
+      }
       const dv = view();
-      dv.setUint32(argcPtr, 0, true);
-      dv.setUint32(argvBufSizePtr, 0, true);
+      dv.setUint32(argcPtr >>> 0, 0, true);
+      dv.setUint32(argvBufSizePtr >>> 0, 0, true);
       return 0;
     },
     args_get() {
       return 0;
     },
     environ_sizes_get(countPtr, bufSizePtr) {
+      const memLen = bytes().byteLength;
+      if (!inGuestBounds(memLen, countPtr, 4) || !inGuestBounds(memLen, bufSizePtr, 4)) {
+        return EFAULT;
+      }
       const dv = view();
-      dv.setUint32(countPtr, 0, true);
-      dv.setUint32(bufSizePtr, 0, true);
+      dv.setUint32(countPtr >>> 0, 0, true);
+      dv.setUint32(bufSizePtr >>> 0, 0, true);
       return 0;
     },
     environ_get() {
@@ -164,7 +238,13 @@ export function dispatchControlCoreRaw(
     wasi_snapshot_preview1: wasi,
   });
   memory = instance.exports.memory as WebAssembly.Memory;
+  if (!(memory instanceof WebAssembly.Memory)) {
+    throw new Error("control_wasm module missing exported linear memory");
+  }
   const start = instance.exports._start as () => void;
+  if (typeof start !== "function") {
+    throw new Error("control_wasm module missing exported _start function");
+  }
 
   let exitCode = 0;
   try {
@@ -177,12 +257,32 @@ export function dispatchControlCoreRaw(
     }
   }
 
+  return {
+    exitCode,
+    stdout: concatChunks(stdoutChunks),
+    stderr: concatChunks(stderrChunks),
+  };
+}
+
+/**
+ * Execute one sans-IO `ControlCoreCommand` JSON object through `control_wasm.wasm`
+ * and return the parsed `ControlCoreResponse` JSON object plus raw compact stdout text.
+ */
+export function dispatchControlCoreRaw(
+  module: WebAssembly.Module,
+  commandJson: string,
+): { rawJson: string; parsed: Record<string, unknown> } {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const stdinBytes = encoder.encode(commandJson);
+
+  const { exitCode, stdout, stderr } = runSansIoWasmBytes(module, stdinBytes);
   if (exitCode !== 0) {
-    const stderrText = decoder.decode(concatChunks(stderrChunks));
+    const stderrText = decoder.decode(stderr);
     throw new Error(`control_wasm exited with code ${exitCode}${stderrText ? `: ${stderrText}` : ""}`);
   }
 
-  const rawJson = decoder.decode(concatChunks(stdoutChunks));
+  const rawJson = decoder.decode(stdout);
   const parsed = JSON.parse(rawJson) as Record<string, unknown>;
   return { rawJson, parsed };
 }
