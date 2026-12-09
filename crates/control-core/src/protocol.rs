@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthDecision, AuthRequest, authorize_request};
+use crate::capsule::{
+    AssembleCapsuleDispatchCommand, AssembleCapsuleDispatchDecision, assemble_capsule_dispatch,
+};
 use crate::dag::{
     AdmitExecutionCommand, AdmitExecutionDecision, CompareExecutionsCommand,
     CompareExecutionsDecision, DispatchStageCommand, DispatchStageDecision,
@@ -86,6 +89,7 @@ pub enum ControlCoreCommand {
     ReplayDag(Box<ReplayDagCommand>),
     VerifyCompiledProgram(Box<VerifyCompiledProgramCommand>),
     NextCronFire(NextCronFireCommand),
+    AssembleCapsuleDispatch(Box<AssembleCapsuleDispatchCommand>),
 }
 
 /// Complete tagged response surface emitted by [`dispatch`].
@@ -115,6 +119,7 @@ pub enum ControlCoreResponse {
     ReplayDag(ReplayDagDecision),
     VerifyCompiledProgram(VerifyCompiledProgramDecision),
     NextCronFire(NextCronFireDecision),
+    AssembleCapsuleDispatch(AssembleCapsuleDispatchDecision),
     Error { code: String, message: String },
 }
 
@@ -207,6 +212,9 @@ pub fn dispatch(cmd: ControlCoreCommand) -> ControlCoreResponse {
         }
         ControlCoreCommand::NextCronFire(cmd) => {
             ControlCoreResponse::NextCronFire(next_cron_fire(&cmd))
+        }
+        ControlCoreCommand::AssembleCapsuleDispatch(cmd) => {
+            ControlCoreResponse::AssembleCapsuleDispatch(assemble_capsule_dispatch(&cmd))
         }
     }
 }

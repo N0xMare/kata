@@ -29,6 +29,8 @@ import {
   buildSignedR2HeadRequest,
   bytesToHex,
   casObjectKey,
+  encodeUlid,
+  isValidUlid,
   parsePinnedGatewayPubkeys,
   presignR2ObjectUrl,
   presignR2Request,
@@ -3030,14 +3032,24 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   assert.equal(submitJson.id, "exec-dag-1");
   assert.equal(submitJson.program_hash, programHash);
 
-  // Two parallel ControlToNodeFrame::Dispatch frames (build_a + build_b) must be sent over /internal/node-ws!
+  // Two parallel canonical Rust ControlToNodeFrame::Dispatch(DispatchFrame::Capsule(CapsuleAssignment)) frames!
   const dispatchedFrames = nodeWs.sent
     .slice(sentCountBefore + 1)
     .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
     .filter((f) => f.frame === "dispatch" && Boolean(f.capsule));
   assert.equal(dispatchedFrames.length, 2, "parallel root stages build_a and build_b must both dispatch");
-  const dispatchedStages = dispatchedFrames.map((f) => String(f.capsule!.runtime_stage)).sort();
-  assert.deepEqual(dispatchedStages, ["build_a", "build_b"]);
+  for (const df of dispatchedFrames) {
+    const cap = df.capsule!;
+    assert.ok(isValidUlid(String(cap.attempt_id)), "attempt_id must be valid 26-char ULID");
+    assert.ok(isValidUlid(String(cap.execution_id)), "execution_id must be valid 26-char ULID");
+    assert.ok(isValidUlid(String(cap.command_id)), "command_id must be valid 26-char ULID");
+    assert.equal(cap.placed_on, "node-w3");
+    assert.equal("runtime_stage" in cap, false, "CapsuleAssignment must not carry unknown runtime_stage field");
+    const capRef = cap.capsule as { id: string; object: string; size_bytes: number };
+    assert.match(capRef.id, /^[0-9a-f]{64}$/);
+    assert.match(capRef.object, /^[0-9a-f]{64}$/);
+    assert.ok(capRef.size_bytes > 0);
+  }
 
   // 5. Second submission of identical SourceBundle hits compile_requests cache (ZERO new compile_bundle frame)!
   const beforeCachedSubmit = nodeWs.sent.length;
@@ -3055,7 +3067,7 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
     "cached SourceBundle must not re-offload CompileBundle",
   );
 
-  // 6. Worker completes build_a and build_b via canonical Rust NodeToControlFrame::WorkerMessage -> deploy parks on ApprovalGate!
+  // 6. Worker completes build_a and build_b via canonical NodeToControlFrame::WorkerMessage (attempt_id only!) -> deploy parks on ApprovalGate!
   for (const df of dispatchedFrames) {
     clockMs += 100;
     const cap = df.capsule!;
@@ -3066,9 +3078,9 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
         kind: "completed_capsule",
         data: {
           attempt_id: cap.attempt_id,
-          execution_id: "exec-dag-1",
-          runtime_stage: cap.runtime_stage,
-          envelope: { ok: true, content: `done ${String(cap.runtime_stage)}` },
+          exit_code: 0,
+          capture_exceeded: false,
+          envelope: { ok: true, content: `done ${String(cap.attempt_id)}` },
         },
       }),
     );
@@ -3096,7 +3108,7 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
   const deployFrame = nodeWs.sent
     .slice(beforeApproveLen)
     .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
-    .find((f) => f.frame === "dispatch" && f.capsule?.runtime_stage === "deploy");
+    .find((f) => f.frame === "dispatch" && Boolean(f.capsule));
   assert.ok(deployFrame?.capsule, "approving deploy gate must dispatch deploy ControlToNodeFrame::Dispatch");
 
   clockMs += 100;
@@ -3107,8 +3119,8 @@ test("ControlDO Wave 3 full DAG runner: SourceBundle offload + Ed25519 verify + 
       kind: "completed_capsule",
       data: {
         attempt_id: deployFrame.capsule.attempt_id,
-        execution_id: "exec-dag-1",
-        runtime_stage: "deploy",
+        exit_code: 0,
+        capture_exceeded: false,
         envelope: { ok: true, deployed: true, version: "v3" },
       },
     }),
@@ -4226,8 +4238,10 @@ test("Unplaced stages persist durable dispatch_retry timers and wake automatical
   );
   const firstDispatch = nodeWs.sent
     .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
-    .find((f) => f.frame === "dispatch" && f.capsule?.execution_id === "exec-offline");
+    .find((f) => f.frame === "dispatch" && Boolean(f.capsule));
   assert.ok(firstDispatch?.capsule, "worker welcome must immediately wake queued dispatch_retry stage");
+  assert.ok(isValidUlid(String(firstDispatch.capsule.attempt_id)));
+  assert.ok(isValidUlid(String(firstDispatch.capsule.execution_id)));
 
   // 3. Submit exec-queued while the 1-slot worker is saturated -> queues durable dispatch_retry!
   const beforeQueued = nodeWs.sent.length;
@@ -4246,7 +4260,7 @@ test("Unplaced stages persist durable dispatch_retry timers and wake automatical
   assert.equal(pendingRetry2.kind, "dispatch_retry");
   assert.equal(pendingRetry2.fired_at_ms, null);
 
-  // 4. Worker completes exec-offline via canonical WorkerMessage -> frees slot -> immediately wakes exec-queued!
+  // 4. Worker completes exec-offline via canonical WorkerMessage (attempt_id only) -> frees slot -> immediately wakes exec-queued!
   clockMs += 500;
   await engine.handleWebSocketMessage(
     nodeWs,
@@ -4255,8 +4269,8 @@ test("Unplaced stages persist durable dispatch_retry timers and wake automatical
       kind: "completed_capsule",
       data: {
         attempt_id: firstDispatch.capsule.attempt_id,
-        execution_id: "exec-offline",
-        runtime_stage: "work",
+        exit_code: 0,
+        capture_exceeded: false,
         envelope: { ok: true, output: "done-1" },
       },
     }),
@@ -4264,8 +4278,9 @@ test("Unplaced stages persist durable dispatch_retry timers and wake automatical
   const secondDispatch = nodeWs.sent
     .slice(beforeQueued)
     .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
-    .find((f) => f.frame === "dispatch" && f.capsule?.execution_id === "exec-queued");
+    .find((f) => f.frame === "dispatch" && Boolean(f.capsule));
   assert.ok(secondDispatch?.capsule, "freeing worker slot must immediately wake queued dispatch_retry stage");
+  assert.notEqual(secondDispatch.capsule.attempt_id, firstDispatch.capsule.attempt_id);
   const clearedRetry2 = db
     .prepare("SELECT fired_at_ms FROM execution_timers WHERE execution_id = 'exec-queued'")
     .get() as { fired_at_ms: number | null };
@@ -4521,4 +4536,293 @@ test("GitHub 503 releases delivery_id for retry, global /api/v1/events/ws replay
   );
   assert.equal(rJs304.status, 304);
   assert.equal(doCalls, 0);
+});
+
+// ── Test 20: Full Live Rust Wire Interop — ULIDs, R2 Capsule Upload, WorkerMessage & EffectsRpcRequest ──
+test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before Dispatch, handles CapsuleProgress/CompletedCapsule, and emits exact Rust EffectsRpcRequest", async () => {
+  const wasmMod = loadSharedWasm();
+  const controlKp = ed25519KeypairFromSeedByte(0xf1);
+  const apiKp = ed25519KeypairFromSeedByte(0xf2);
+  const nodeKp = ed25519KeypairFromSeedByte(0xf3);
+  const effectsKp = ed25519KeypairFromSeedByte(0xf4);
+  const { adapter } = makeNodeSqliteAdapter();
+  const wsHarness = makeMockWsHost();
+  const r2Objects = new Map<string, Uint8Array>();
+  let clockMs = 1_730_000_000_000;
+  let rngSeq = 0;
+
+  const engine = new ControlDOEngine(
+    adapter,
+    wasmMod,
+    {
+      controlSigningKeyHex: controlKp.seedHex,
+      apiVerifyingKeyHex: apiKp.publicKeyHex,
+      expectedRelease: "0.0.2",
+      pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
+      defaultEnvironmentIdHex: "11".repeat(32),
+      defaultPlatformIdHex: "22".repeat(32),
+      r2Endpoint: "https://acct.r2.cloudflarestorage.com",
+      r2Bucket: "kata-cas-interop",
+      r2Region: "auto",
+      r2AccessKeyId: "AKIA-INTEROP",
+      r2SecretAccessKey: "SECRET-INTEROP",
+      r2FetchFn: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const m = /\/kata-cas-interop\/([^?]+)/.exec(url);
+        const key = m?.[1] ?? url;
+        if (init?.method === "PUT") {
+          const bytes = init.body instanceof Uint8Array ? init.body : new Uint8Array();
+          r2Objects.set(key, bytes);
+          return new Response(null, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+      nowFn: () => clockMs,
+      rngHexFn: () => (++rngSeq).toString(16).padStart(12, "0").padEnd(64, "f"),
+    },
+    null,
+    wsHarness.host,
+  );
+
+  // Verify encodeUlid produces valid 26-char Crockford Base32 ULIDs.
+  const sampleUlid = encodeUlid(clockMs, "0123456789abcdef0123");
+  assert.equal(sampleUlid.length, 26);
+  assert.ok(isValidUlid(sampleUlid));
+
+  // Admit & connect worker + effects tunnel + events WS subscriber.
+  engine.admitNodeRecord({
+    node_id: "node-interop",
+    node_name: "interop-worker",
+    public_key_hex: nodeKp.publicKeyHex,
+    slots: 2,
+  });
+  const nodeWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("node", nodeWs);
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify(
+      signNodeHelloV3(
+        {
+          protocol_version: 3,
+          node_public_key_hex: nodeKp.publicKeyHex,
+          node_nonce_hex: "f5".repeat(32),
+          generation: 1,
+          incarnation: 4,
+          release: "0.0.2",
+          executor_term_hex: "ff".repeat(32),
+          isolation_class: "oci",
+          build_cache_available: false,
+          availability: "always_on",
+          suspend_window_ms: 0,
+          containment_certified: true,
+          subtree_clean: true,
+          slots: 2,
+          intake_schema_version: 1,
+          prior_intake: [],
+          mode: { kind: "hello" },
+        },
+        nodeKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(nodeWs.sent[0]).type, "welcome");
+
+  const effWs = wsHarness.createSocket();
+  engine.acceptInternalWebSocket("effects", effWs);
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          nonce_hex: "f6".repeat(32),
+          peer_id: "effects-interop",
+          protocol_version: 1,
+          public_key_hex: effectsKp.publicKeyHex,
+          role: "effects",
+          timestamp_unix_ms: clockMs,
+        },
+        "effects",
+        effectsKp.privateKey,
+      ),
+    ),
+  );
+  assert.equal(JSON.parse(effWs.sent[0]).kind, "tunnel_welcome");
+
+  const adminTok = mintApiTokenV2({
+    privateKey: apiKp.privateKey,
+    scope: "admin",
+    issuedFor: "interop-admin",
+    issuedAtMs: clockMs - 1000,
+    expiresAtMs: clockMs + 600_000,
+  });
+
+  // 1. Submit execution WITHOUT explicit execution_id -> mints real ULID + uploads Capsule + empty tree to R2!
+  const { programJson } = buildCheckedExecutionProgramJson(wasmMod, {
+    workflowName: "interop-wf",
+    stages: [{ id: "run_cmd", prompt: "echo interop-ok" }],
+  });
+  const subResp = await engine.handleHttpRequest(
+    new Request("https://ctrl.example.test/api/v1/executions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ program_json: programJson }),
+    }),
+  );
+  assert.equal(subResp.status, 201);
+  const subJson = (await subResp.json()) as { id: string };
+  assert.ok(isValidUlid(subJson.id), `default execution_id must be valid 26-char ULID, got ${subJson.id}`);
+
+  const dispatchMsg = nodeWs.sent
+    .map((s) => JSON.parse(s) as { frame?: string; capsule?: Record<string, unknown> })
+    .find((f) => f.frame === "dispatch");
+  assert.ok(dispatchMsg?.capsule, "must send ControlToNodeFrame::Dispatch");
+  const assign = dispatchMsg.capsule;
+  assert.equal(assign.execution_id, subJson.id);
+  assert.ok(isValidUlid(String(assign.attempt_id)));
+  assert.ok(isValidUlid(String(assign.command_id)));
+  assert.equal(assign.placed_on, "node-interop");
+  assert.equal(assign.worker_incarnation, 4);
+  const capRef = assign.capsule as { id: string; object: string; size_bytes: number };
+
+  // Both Capsule bytes and empty TreeManifest bytes MUST have been uploaded to R2 BEFORE Dispatch!
+  const uploadedCapBytes = r2Objects.get(casObjectKey(capRef.object));
+  assert.ok(uploadedCapBytes, "canonical Capsule JSON blob must be uploaded to R2 before Dispatch");
+  assert.equal(uploadedCapBytes.byteLength, capRef.size_bytes);
+  const parsedCapJson = JSON.parse(new TextDecoder().decode(uploadedCapBytes)) as {
+    id: string;
+    environment: string;
+    platform: string;
+  };
+  assert.equal(parsedCapJson.id, capRef.id);
+  assert.equal(parsedCapJson.environment, "11".repeat(32));
+  assert.equal(parsedCapJson.platform, "22".repeat(32));
+
+  // Worker can immediately fetch a presigned GET URL for `assignment.capsule.object`!
+  const presignGetResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/presign/get/${capRef.object}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminTok}` },
+    }),
+  );
+  assert.equal(presignGetResp.status, 200);
+
+  // 2. Canonical WorkerMessage::CapsuleProgress broadcasts live progress to /api/v1/events/ws!
+  const evWs = wsHarness.createSocket();
+  engine.acceptEventsWebSocket(evWs);
+  await engine.handleWebSocketMessage(
+    evWs,
+    JSON.stringify({ type: "auth", token: adminTok, execution_id: subJson.id }),
+  );
+  const evBefore = evWs.sent.length;
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "worker_message",
+      kind: "capsule_progress",
+      data: {
+        attempt_id: assign.attempt_id,
+        byte_offset: 128,
+        preview: "interop-ok\n",
+        dropped: 0,
+      },
+    }),
+  );
+  assert.equal(evWs.sent.length, evBefore + 1);
+  const progEv = JSON.parse(evWs.sent[evWs.sent.length - 1]) as {
+    event: string;
+    data: { preview: string; byte_offset: number };
+  };
+  assert.equal(progEv.event, "progress");
+  assert.equal(progEv.data.preview, "interop-ok\n");
+  assert.equal(progEv.data.byte_offset, 128);
+
+  // 3. Exact Rust EffectsRpcRequest wire format on /workspace, /park, and classify_liveness / classify_target_pin callbacks!
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "cb-live",
+      callback: { cb: "classify_liveness", execution_id: subJson.id },
+    }),
+  );
+  assert.deepEqual(
+    JSON.parse(effWs.sent[effWs.sent.length - 1]).reply,
+    { cb_reply: "liveness", liveness: "Live" },
+  );
+
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_callback",
+      stream_id: "cb-pin",
+      callback: { cb: "classify_target_pin", execution_id: subJson.id },
+    }),
+  );
+  assert.deepEqual(
+    JSON.parse(effWs.sent[effWs.sent.length - 1]).reply,
+    { cb_reply: "target_pin", claim: { Owned: null } },
+  );
+
+  const beforeWsReq = effWs.sent.length;
+  const wsStatusPromise = engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/api/v1/executions/${subJson.id}/workspace`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${adminTok}` },
+    }),
+  );
+  await waitForSent(effWs, beforeWsReq);
+  const wsReqFrame = JSON.parse(effWs.sent[effWs.sent.length - 1]) as {
+    stream_id: string;
+    envelope: { request_json: string };
+  };
+  assert.deepEqual(JSON.parse(wsReqFrame.envelope.request_json), {
+    method: "recorded_workspace_status",
+    key: { execution_id: subJson.id, invocation_id: null, stage_name: null },
+  });
+  await engine.handleWebSocketMessage(
+    effWs,
+    JSON.stringify({
+      kind: "effects_rpc_response",
+      stream_id: wsReqFrame.stream_id,
+      envelope: signEffectsRpcResponseEnvelope(
+        {
+          frame: "final_ok",
+          result_type: "optional_recorded_workspace_status",
+          status: { workspace_root: "/ws/run", head: "deadbeef", tree_id: "cafebabe" },
+        },
+        effectsKp.privateKey,
+        effectsKp.publicKeyHex,
+        clockMs,
+      ),
+    }),
+  );
+  const wsStatusResp = await wsStatusPromise;
+  assert.equal(wsStatusResp.status, 200);
+  const wsStatusJson = (await wsStatusResp.json()) as { available: boolean; head: string; tree_id: string };
+  assert.equal(wsStatusJson.available, true);
+  assert.equal(wsStatusJson.head, "deadbeef");
+  assert.equal(wsStatusJson.tree_id, "cafebabe");
+
+  // Complete attempt via attempt_id-only CompletedCapsule -> execution reaches completed!
+  await engine.handleWebSocketMessage(
+    nodeWs,
+    JSON.stringify({
+      frame: "worker_message",
+      kind: "completed_capsule",
+      data: {
+        attempt_id: assign.attempt_id,
+        exit_code: 0,
+        capture_exceeded: false,
+        envelope: { ok: true, output: "interop-ok" },
+      },
+    }),
+  );
+  const doneExec = (await (
+    await engine.handleHttpRequest(
+      new Request(`https://ctrl.example.test/api/v1/executions/${subJson.id}`, {
+        headers: { authorization: `Bearer ${adminTok}` },
+      }),
+    )
+  ).json()) as { status: string };
+  assert.equal(doneExec.status, "completed");
 });

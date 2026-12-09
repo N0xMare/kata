@@ -3771,18 +3771,24 @@ dependencies = [
 name = "kata-control-core"
 version = "0.0.2"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "hex",
  "indexmap 2.14.0",
  "kata-crypto",
+ "kata-effects-contract",
+ "kata-effects-rpc",
+ "kata-node-session",
  "kata-program-ir",
+ "kata-transport",
  "kata-types",
  "minijinja",
  "serde",
  "serde_json",
  "smol_str",
  "thiserror 2.0.18",
+ "ulid",
 ]
 
 [[package]]

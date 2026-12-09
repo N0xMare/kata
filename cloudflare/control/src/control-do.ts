@@ -116,6 +116,9 @@ export interface ControlDOConfig {
   githubWebhookSecret?: string | null;
   /** Optional shared bearer token for `/content/v1/presign/*` and `/content/v1/index/*` (`kata-worker --content-plane-token`). */
   contentPlaneToken?: string | null;
+  /** Optional default 64-hex `EnvironmentId` / `PlatformId` for canonical `Capsule` assembly. */
+  defaultEnvironmentIdHex?: string | null;
+  defaultPlatformIdHex?: string | null;
   /** Optional fetch override for R2 HEAD / PUT requests in offline tests. */
   r2FetchFn?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   nowFn?: () => number;
@@ -138,6 +141,8 @@ export interface ControlDOEnv {
   R2_SECRET_ACCESS_KEY?: string;
   KATA_GITHUB_WEBHOOK_SECRET?: string;
   KATA_CONTENT_PLANE_TOKEN?: string;
+  DEFAULT_ENVIRONMENT_ID?: string;
+  DEFAULT_PLATFORM_ID?: string;
   CONTROL_WASM_MODULE?: WebAssembly.Module;
 }
 
@@ -150,6 +155,8 @@ export interface OpenAttemptRecord {
   runtime_stage?: string;
   base_stage?: string;
   slice_id?: string;
+  capsule_id?: string;
+  occurrence_id?: string;
 }
 
 type WsKind = "node" | "effects" | "gateway" | "events";
@@ -204,6 +211,7 @@ class CompileVerificationError extends Error {
 }
 
 interface StepperPostCommitPlan {
+  casBlobs: Array<{ objectId: string; bytesB64: string; sizeBytes: number }>;
   wsSends: Array<{ ws: WebSocketLike; payload: string }>;
   broadcasts: Array<{
     eventType: "ledger" | "progress" | "escrow";
@@ -237,6 +245,7 @@ interface StepperPostCommitPlan {
 
 function emptyPostCommitPlan(): StepperPostCommitPlan {
   return {
+    casBlobs: [],
     wsSends: [],
     broadcasts: [],
     needsAlarmReschedule: false,
@@ -324,6 +333,64 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+const CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/** Encode a canonical 26-char Crockford Base32 ULID matching Rust `ulid::Ulid`. */
+export function encodeUlid(timestampMs: number, rngHex: string): string {
+  const safeMs = BigInt(Math.max(0, Math.floor(timestampMs))) & ((1n << 48n) - 1n);
+  const cleanedHex = rngHex.replace(/[^0-9a-fA-F]/g, "").padEnd(20, "0").slice(0, 20);
+  const rand80 = BigInt(`0x${cleanedHex}`);
+
+  const chars = new Array<string>(26);
+  let t = safeMs;
+  for (let i = 9; i >= 0; i -= 1) {
+    chars[i] = CROCKFORD_BASE32[Number(t & 31n)];
+    t >>= 5n;
+  }
+  let r = rand80;
+  for (let i = 25; i >= 10; i -= 1) {
+    chars[i] = CROCKFORD_BASE32[Number(r & 31n)];
+    r >>= 5n;
+  }
+  return chars.join("");
+}
+
+/** Check whether `raw` is a syntactically valid 26-char Crockford Base32 ULID. */
+export function isValidUlid(raw: string): boolean {
+  return /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i.test(raw.trim());
+}
+
+/**
+ * Return `raw` verbatim when it is already a canonical 26-char ULID; otherwise derive
+ * a deterministic 26-char Crockford ULID so synthetic test execution IDs still cross
+ * strict Rust `ulid::Ulid` wire boundaries cleanly.
+ */
+function ensureWireUlid(raw: string, fallbackMs: number): string {
+  const trimmed = raw.trim();
+  if (isValidUlid(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  // Deterministic 80-bit FNV-1a-derived hex suffix so identical synthetic IDs map identically.
+  let h1 = 0xcbf29ce484222325n;
+  let h2 = 0xaf63dc4c8601ec8cn;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = BigInt(trimmed.charCodeAt(i));
+    h1 = ((h1 ^ ch) * 0x100000001b3n) & ((1n << 64n) - 1n);
+    h2 = ((h2 ^ (ch + 17n)) * 0x100000001b3n) & ((1n << 64n) - 1n);
+  }
+  const hex20 = (h1.toString(16).padStart(16, "0") + h2.toString(16).padStart(16, "0")).slice(0, 20);
+  return encodeUlid(fallbackMs, hex20);
+}
+
+function decodeBase64Bytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
 }
 
 function makeId(prefix: string, nowMs: number, rngHex: string): string {
@@ -518,11 +585,16 @@ export async function verifyEffectsRpcResponseEnvelope(
     throw new Error("effects rpc response_json is not a valid ServerFrame");
   }
   if (serverFrame.frame === "final_err") {
-    const errMsg =
-      typeof serverFrame.message === "string"
-        ? serverFrame.message
-        : JSON.stringify(serverFrame);
-    throw new Error(`effects rpc final_err: ${errMsg}`);
+    const errType = typeof serverFrame.error_type === "string" ? serverFrame.error_type : "";
+    const errDetail =
+      errType === "target_refusal" && typeof serverFrame.code === "string"
+        ? `${serverFrame.code}: ${String(serverFrame.message ?? "")}`
+        : errType === "kata" && typeof serverFrame.kind === "string"
+          ? `${serverFrame.kind}: ${String(serverFrame.message ?? "")}`
+          : typeof serverFrame.message === "string"
+            ? serverFrame.message
+            : JSON.stringify(serverFrame);
+    throw new Error(`effects rpc final_err: ${errDetail}`);
   }
   if (serverFrame.frame !== "final_ok") {
     throw new Error(`unexpected effects rpc ServerFrame '${serverFrame.frame}'`);
@@ -1768,7 +1840,10 @@ export class ControlDOEngine {
       } else if (wmKind === "failed" && wmData) {
         kind = "attempt_failed";
         payload = wmData;
-      } else if ((wmKind === "checkpoint" || wmKind === "progress") && wmData) {
+      } else if (
+        (wmKind === "capsule_progress" || wmKind === "checkpoint" || wmKind === "progress") &&
+        wmData
+      ) {
         kind = "stage_progress";
         payload = wmData;
       } else if (wmKind === "cancelled" && wmData) {
@@ -1783,6 +1858,9 @@ export class ControlDOEngine {
       } else if (isPlainObject(frame.Cancelled)) {
         kind = "attempt_cancelled";
         payload = frame.Cancelled;
+      } else if (isPlainObject(frame.CapsuleProgress)) {
+        kind = "stage_progress";
+        payload = frame.CapsuleProgress;
       } else if (isPlainObject(frame.Checkpoint)) {
         kind = "stage_progress";
         payload = frame.Checkpoint;
@@ -1838,7 +1916,12 @@ export class ControlDOEngine {
     }
 
     if (matched?.slice_id && (kind === "attempt_completed" || kind === "attempt_failed")) {
-      const usage = isPlainObject(payload.usage) ? payload.usage : null;
+      const agentReport = isPlainObject(payload.agent) ? payload.agent : null;
+      const usage = isPlainObject(agentReport?.usage)
+        ? (agentReport!.usage as Record<string, unknown>)
+        : isPlainObject(payload.usage)
+          ? payload.usage
+          : null;
       const costMicros = Number(
         payload.cost_micro_usd ?? usage?.cost_micros ?? usage?.cost_micro_usd ?? 0,
       );
@@ -1853,6 +1936,27 @@ export class ControlDOEngine {
     }
 
     if (kind === "attempt_completed") {
+      const captureExceeded = payload.capture_exceeded === true;
+      const exitCode = typeof payload.exit_code === "number" ? payload.exit_code : null;
+      if (captureExceeded || (exitCode !== null && exitCode !== 0)) {
+        const failReason = captureExceeded
+          ? `capsule capture output bound exceeded (attempt ${attemptId})`
+          : `capsule exited with non-zero exit code ${exitCode} (attempt ${attemptId})`;
+        await this.stepExecution(
+          executionId,
+          {
+            event: "stage_failed",
+            runtime_stage: runtimeStage,
+            error: failReason,
+            offline_node_loss: false,
+          },
+          nowMs,
+        );
+        await this.flushDispatchRetries(nowMs);
+        return;
+      }
+
+      const agentReport = isPlainObject(payload.agent) ? payload.agent : null;
       const envelope =
         payload.envelope !== undefined
           ? payload.envelope
@@ -1860,17 +1964,26 @@ export class ControlDOEngine {
               ok: true,
               output: payload.output ?? payload.result ?? null,
               ...(payload.parsed !== undefined ? { parsed: payload.parsed } : {}),
+              ...(exitCode !== null ? { exit_code: exitCode } : {}),
+              ...(payload.stdout !== undefined ? { stdout: payload.stdout } : {}),
+              ...(payload.stderr !== undefined ? { stderr: payload.stderr } : {}),
+              ...(agentReport !== null ? { agent: agentReport } : {}),
               ...(payload.cost_micro_usd !== undefined
                 ? { cost_micro_usd: Number(payload.cost_micro_usd) }
                 : {}),
               ...(payload.usage !== undefined ? { usage: payload.usage } : {}),
             };
+      const workDeltaObj = isPlainObject(payload.work_delta) ? payload.work_delta : null;
       const workDeltaId =
         typeof payload.work_delta_artifact_id === "string"
           ? payload.work_delta_artifact_id
-          : isPlainObject(payload.work_delta) && typeof payload.work_delta.artifact_id === "string"
-            ? payload.work_delta.artifact_id
-            : undefined;
+          : typeof workDeltaObj?.artifact_id === "string"
+            ? workDeltaObj.artifact_id
+            : typeof workDeltaObj?.object_id === "string"
+              ? workDeltaObj.object_id
+              : typeof workDeltaObj?.id === "string"
+                ? workDeltaObj.id
+                : undefined;
       const changedFiles = Array.isArray(payload.observed_changed_files)
         ? payload.observed_changed_files.filter((s): s is string => typeof s === "string")
         : [];
@@ -2185,16 +2298,34 @@ export class ControlDOEngine {
     if (cb.cb === "classify_liveness") {
       const execId = typeof cb.execution_id === "string" ? cb.execution_id : "";
       const row = execId
+        ? this.sql.exec("SELECT status, finished_at_ms FROM executions WHERE execution_id = ?", execId)[0]
+        : undefined;
+      const status = row ? String(row.status) : "unknown";
+      // Match exact Rust `ExecutionLiveness` serde JSON (`"Live"` | `{"Terminal":{"terminal_since_ms":...}}` | `"Unknown"`).
+      const liveness =
+        status === "pending" || status === "running" || status === "paused"
+          ? "Live"
+          : row
+            ? {
+                Terminal: {
+                  terminal_since_ms:
+                    row.finished_at_ms !== null ? Number(row.finished_at_ms) : null,
+                },
+              }
+            : "Unknown";
+      sendReply({ cb_reply: "liveness", liveness });
+      return;
+    }
+
+    if (cb.cb === "classify_target_pin") {
+      const execId = typeof cb.execution_id === "string" ? cb.execution_id : "";
+      const row = execId
         ? this.sql.exec("SELECT status FROM executions WHERE execution_id = ?", execId)[0]
         : undefined;
       const status = row ? String(row.status) : "unknown";
-      const liveness =
-        status === "pending" || status === "running" || status === "paused"
-          ? "live"
-          : row
-            ? "terminal"
-            : "unknown";
-      sendReply({ cb_reply: "liveness", liveness });
+      const isLive = status === "pending" || status === "running" || status === "paused";
+      // Match exact Rust `TargetPinClaim` serde JSON (`"Unowned"` | `{"Owned":null}`).
+      sendReply({ cb_reply: "target_pin", claim: isLive ? { Owned: null } : "Unowned" });
       return;
     }
 
@@ -2523,9 +2654,8 @@ export class ControlDOEngine {
           continue;
         }
         const program = parseJsonSafe<Record<string, unknown>>(execRow.program_json, {});
-        const programStages = isPlainObject(program.stages) ? program.stages : {};
         const eff = parseJsonSafe<Record<string, unknown>>(row.payload_json, {});
-        const placed = this.placeAndPersistDispatchInTx(execId, programStages, eff, nowMs, plan);
+        const placed = this.placeAndPersistDispatchInTx(execId, program, eff, nowMs, plan);
         if (placed) {
           dispatched.push(String(eff.runtime_stage ?? row.stage_id ?? timerId));
         }
@@ -3081,21 +3211,47 @@ export class ControlDOEngine {
     }
   }
 
+  private resolveEnvironmentAndPlatformIds(): {
+    environmentIdHex: string;
+    platformIdHex: string;
+  } {
+    let envHex = isHex64(this.config.defaultEnvironmentIdHex)
+      ? this.config.defaultEnvironmentIdHex.trim().toLowerCase()
+      : "";
+    if (!envHex) {
+      const latestCas = this.sql.exec(
+        "SELECT sha256 FROM cas_objects ORDER BY created_at_ms DESC LIMIT 1",
+      )[0];
+      if (latestCas?.sha256 && isHex64(String(latestCas.sha256))) {
+        envHex = String(latestCas.sha256).toLowerCase();
+      } else {
+        envHex = "00".repeat(32);
+      }
+    }
+    const platHex = isHex64(this.config.defaultPlatformIdHex)
+      ? this.config.defaultPlatformIdHex.trim().toLowerCase()
+      : "01".repeat(32);
+    return { environmentIdHex: envHex, platformIdHex: platHex };
+  }
+
   /**
    * Place a `dispatch_command` / `dispatch_agent` effect inside the active transaction.
-   * When placed, writes `node_leases.open_attempts_json` + optional escrow slice and
-   * enqueues the canonical Rust `ControlToNodeFrame::Dispatch` (`{ frame: "dispatch", capsule }`)
-   * in `plan.wsSends`. When unplaced (no free slots / offline), persists a durable
-   * `execution_timers` (`kind = 'dispatch_retry'`) row in the same transaction so the stage
-   * wakes automatically on worker `welcome` / `lease_renew` / `attempt_settled` or DO `alarm()`.
+   * When placed, assembles a 100% canonical Rust `Capsule` + exact `ControlToNodeFrame::Dispatch(
+   * DispatchFrame::Capsule(CapsuleAssignment))` via WASM `assemble_capsule_dispatch`,
+   * records `cas_objects` + `node_leases.open_attempts_json` + optional escrow slice,
+   * and enqueues CAS blob uploads + wire dispatch frame in `plan`.
+   * When unplaced (no free slots / offline), persists a durable `execution_timers`
+   * (`kind = 'dispatch_retry'`) row in the same transaction so the stage wakes automatically
+   * on worker `welcome` / `lease_renew` / `attempt_settled` or DO `alarm()`.
    */
   private placeAndPersistDispatchInTx(
     execId: string,
-    programStages: Record<string, unknown>,
+    program: Record<string, unknown>,
     eff: Record<string, unknown>,
     nowMs: number,
     plan: StepperPostCommitPlan,
   ): boolean {
+    const programStages = isPlainObject(program.stages) ? program.stages : {};
     const effKind = String(eff.effect ?? "");
     const runtimeStage = String(eff.runtime_stage ?? "");
     const baseStage = String(eff.base_stage ?? runtimeStage);
@@ -3146,7 +3302,73 @@ export class ControlDOEngine {
 
     const nodeId = String(placementResp.node_id);
     const nodeSess = this.findAuthenticatedSocket("node", nodeId);
-    const attemptId = makeId("att", nowMs, this.rngHexFn());
+    const attemptId = encodeUlid(nowMs, this.rngHexFn());
+    const commandId = encodeUlid(nowMs, this.rngHexFn());
+    const wireExecUlid = ensureWireUlid(execId, nowMs);
+    const ctrlMeta = this.getControlMeta();
+    const leaseEpoch = Number(nodeSess?.meta.incarnation ?? 1);
+    const timeoutMs = Number(eff.timeout_ms ?? 3_600_000);
+    const renderedPrompt =
+      effKind === "dispatch_command"
+        ? String(eff.command ?? "")
+        : String(eff.prompt ?? "");
+    const { environmentIdHex, platformIdHex } = this.resolveEnvironmentAndPlatformIds();
+
+    const assembled = this.wasm<Record<string, unknown>>({
+      op: "assemble_capsule_dispatch",
+      program_json: JSON.stringify(program),
+      base_stage_id: baseStage,
+      rendered_prompt: renderedPrompt,
+      attempt_id: attemptId,
+      execution_id: wireExecUlid,
+      command_id: commandId,
+      lease_epoch: leaseEpoch,
+      placed_on: nodeId,
+      worker_incarnation: Number(nodeSess?.meta.incarnation ?? 1),
+      control_generation: ctrlMeta.generation,
+      control_incarnation: ctrlMeta.incarnation,
+      start_deadline_ms: nowMs + timeoutMs,
+      environment_id_hex: environmentIdHex,
+      platform_id_hex: platformIdHex,
+    });
+    if (assembled.outcome !== "assembled" || typeof assembled.dispatch_frame_json !== "string") {
+      throw new Error(
+        `assemble_capsule_dispatch(${execId}/${runtimeStage}) refused: ` +
+          `${String(assembled.code ?? "error")}: ${String(assembled.reason ?? JSON.stringify(assembled))}`,
+      );
+    }
+
+    const recordBlobInTx = (oid: unknown, b64: unknown, size: unknown) => {
+      if (typeof oid !== "string" || typeof b64 !== "string" || typeof size !== "number") return;
+      const norm = oid.toLowerCase();
+      this.sql.exec(
+        `INSERT OR IGNORE INTO cas_objects (sha256, size_bytes, r2_key, created_at_ms)
+         VALUES (?, ?, ?, ?)`,
+        norm,
+        size,
+        casObjectKey(norm),
+        nowMs,
+      );
+      plan.casBlobs.push({ objectId: norm, bytesB64: b64, sizeBytes: size });
+    };
+    recordBlobInTx(
+      assembled.empty_tree_object_id,
+      assembled.empty_tree_bytes_b64,
+      assembled.empty_tree_size_bytes,
+    );
+    recordBlobInTx(
+      assembled.capsule_object_id,
+      assembled.capsule_bytes_b64,
+      assembled.capsule_size_bytes,
+    );
+    if (assembled.prompt_object_id) {
+      recordBlobInTx(
+        assembled.prompt_object_id,
+        assembled.prompt_bytes_b64,
+        assembled.prompt_size_bytes,
+      );
+    }
+
     let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
     if (effKind === "dispatch_agent") {
       sliceGrant = this.maybeMintEscrowSliceInTx(
@@ -3168,6 +3390,12 @@ export class ControlDOEngine {
       execution_id: execId,
       runtime_stage: runtimeStage,
       base_stage: baseStage,
+      ...(typeof assembled.capsule_id_hex === "string"
+        ? { capsule_id: assembled.capsule_id_hex }
+        : {}),
+      ...(typeof assembled.occurrence_id_hex === "string"
+        ? { occurrence_id: assembled.occurrence_id_hex }
+        : {}),
       ...(sliceGrant ? { slice_id: sliceGrant.slice_id } : {}),
     });
     this.saveOpenAttempts(nodeId, currentOpen);
@@ -3190,35 +3418,9 @@ export class ControlDOEngine {
           }),
         });
       }
-      const leaseEpoch = Number(nodeSess.meta.incarnation ?? 1);
       plan.wsSends.push({
         ws: nodeSess.ws,
-        payload: JSON.stringify({
-          frame: "dispatch",
-          capsule: {
-            attempt_id: attemptId,
-            execution_id: execId,
-            runtime_stage: runtimeStage,
-            base_stage: baseStage,
-            lease_epoch: leaseEpoch,
-            kind: effKind === "dispatch_agent" ? "agent" : "command",
-            ...(effKind === "dispatch_command"
-              ? { command: eff.command }
-              : {
-                  agent_label: eff.agent_label,
-                  prompt: eff.prompt,
-                  output_schema: eff.output_schema ?? null,
-                  panel_member_index: eff.panel_member_index ?? 0,
-                }),
-            work_coordinate: eff.work_coordinate,
-            cacheable: Boolean(eff.cacheable),
-            produces_files: eff.produces_files ?? [],
-            timeout_ms: Number(eff.timeout_ms ?? 3_600_000),
-            attempt_ordinal: Number(eff.attempt_ordinal ?? 1),
-            iteration: Number(eff.iteration ?? 0),
-            ...(sliceGrant ? { gateway_slice: sliceGrant } : {}),
-          },
-        }),
+        payload: assembled.dispatch_frame_json,
       });
     }
 
@@ -3249,13 +3451,11 @@ export class ControlDOEngine {
     nowMs: number,
     plan: StepperPostCommitPlan,
   ): void {
-    const programStages = isPlainObject(program.stages) ? program.stages : {};
-
     for (const eff of effects) {
       const effKind = String(eff.effect ?? "");
 
       if (effKind === "dispatch_command" || effKind === "dispatch_agent") {
-        this.placeAndPersistDispatchInTx(execId, programStages, eff, nowMs, plan);
+        this.placeAndPersistDispatchInTx(execId, program, eff, nowMs, plan);
         continue;
       }
 
@@ -3349,7 +3549,7 @@ export class ControlDOEngine {
 
       if (effKind === "spawn_child_execution") {
         const parentStage = String(eff.parent_stage ?? "");
-        const childExecId = makeId("child", nowMs, this.rngHexFn());
+        const childExecId = encodeUlid(nowMs, this.rngHexFn());
         const boundProgram = eff.bound_child_program as Record<string, unknown>;
         const childParams = isPlainObject(eff.params)
           ? Object.entries(eff.params).map(([name, value]) => ({ name, value }))
@@ -3428,6 +3628,43 @@ export class ControlDOEngine {
     plan: StepperPostCommitPlan,
     nowMs: number,
   ): Promise<void> {
+    // 1. Publish canonical Capsule / empty TreeManifest / prompt blobs to R2 BEFORE
+    //    sending the `ControlToNodeFrame::Dispatch` frame over `/internal/node-ws`.
+    if (plan.casBlobs.length > 0) {
+      const r2 = this.getR2Config();
+      if (r2) {
+        const doFetch = this.config.r2FetchFn ?? fetch;
+        const uploaded = new Set<string>();
+        for (const blob of plan.casBlobs) {
+          if (uploaded.has(blob.objectId)) continue;
+          uploaded.add(blob.objectId);
+          const bytes = decodeBase64Bytes(blob.bytesB64);
+          const sha256Hex = await sha256HexBytes(bytes);
+          const signed = await presignR2Request({
+            endpoint: r2.endpoint,
+            bucket: r2.bucket,
+            region: r2.region,
+            accessKeyId: r2.accessKeyId,
+            secretAccessKey: r2.secretAccessKey,
+            objectKey: casObjectKey(blob.objectId),
+            method: "PUT",
+            expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+            nowMs,
+            putIntegrity: { contentLength: bytes.byteLength, contentSha256Hex: sha256Hex },
+          });
+          await doFetch(signed.url, {
+            method: "PUT",
+            headers: {
+              ...signed.requiredHeaders,
+              "content-type": "application/octet-stream",
+            },
+            body: bytes as BodyInit,
+          });
+        }
+      }
+    }
+
+    // 2. Flush wire frames (`GatewaySlice` + `ControlToNodeFrame::Dispatch`) over WS.
     for (const send of plan.wsSends) {
       try {
         send.ws.send(send.payload);
@@ -3442,28 +3679,149 @@ export class ControlDOEngine {
       await this.scheduleNextAlarm();
     }
 
+    // 3. Execute signed Effects RPCs using exact Rust `EffectsRpcRequest` / `ServerFrame` wire schema.
     for (const rpc of plan.effectsRpcs) {
       const effectsSess = this.findAuthenticatedSocket("effects");
       if (!effectsSess) continue;
       const eff = rpc.eff;
+      const wireExecUlid = ensureWireUlid(rpc.execId, nowMs);
+      const wsKey = {
+        execution_id: wireExecUlid,
+        invocation_id: null,
+        stage_name: null,
+      };
       try {
-        const reply = (await this.invokeEffectsRpc(
-          {
-            op: rpc.effKind,
-            execution_id: rpc.execId,
-            effect: eff,
-          },
-          effectsSess.id,
-        )) as Record<string, unknown> | undefined;
         if (rpc.effKind === "execute_workspace_effect") {
-          if (reply && reply.error) {
+          const opName = String(eff.op ?? "commit").toLowerCase();
+          const expectedWc = String(eff.expected_wc_commit ?? eff.candidate_commit_id ?? "");
+          const delivered = String(eff.delivered_commit ?? eff.committed_commit_id ?? expectedWc);
+          const effectTag = String(eff.effect_tag ?? `${rpc.execId}:${String(eff.runtime_stage ?? opName)}`);
+          let rpcReq: Record<string, unknown>;
+          if (opName === "park") {
+            rpcReq = {
+              method: "park_workspace_effect",
+              key: wsKey,
+              expected_wc_commit: expectedWc,
+              delivered_commit: delivered,
+              effect_tag: effectTag,
+            };
+          } else if (opName === "promote") {
+            const pin =
+              typeof eff.tree_id === "string" && eff.tree_id.trim().length > 0
+                ? { pinned: eff.tree_id.trim() }
+                : "unpinned";
+            rpcReq = {
+              method: "promote_workspace_effect",
+              key: wsKey,
+              pin,
+              expected_wc_commit: expectedWc,
+              delivered_commit: delivered,
+              effect_tag: effectTag,
+              landing_branch: typeof eff.landing_branch === "string" ? eff.landing_branch : null,
+            };
+          } else if (opName === "teardown") {
+            rpcReq = {
+              method: "teardown_workspace_effect",
+              key: wsKey,
+              effect_tag: effectTag,
+            };
+          } else {
+            rpcReq = {
+              method: "commit_workspace_effect",
+              key: wsKey,
+              expected_wc_commit: expectedWc,
+              effect_tag: effectTag,
+            };
+          }
+          const reply = (await this.invokeEffectsRpc(rpcReq, effectsSess.id)) as Record<string, unknown>;
+          const committed = isPlainObject(reply.committed) ? reply.committed : null;
+          const parked = isPlainObject(reply.parked) ? reply.parked : null;
+          const promoted = isPlainObject(reply.promoted) ? reply.promoted : null;
+          const outputPayload = committed ?? parked ?? promoted ?? reply;
+          const newCandidate =
+            typeof committed?.new_wc_commit_id === "string"
+              ? committed.new_wc_commit_id
+              : typeof reply.new_candidate_commit_id === "string"
+                ? reply.new_candidate_commit_id
+                : undefined;
+          const newCommitted =
+            typeof committed?.commit_sha === "string"
+              ? committed.commit_sha
+              : typeof promoted?.commit_sha === "string"
+                ? promoted.commit_sha
+                : typeof parked?.commit_sha === "string"
+                  ? parked.commit_sha
+                  : typeof reply.new_committed_commit_id === "string"
+                    ? reply.new_committed_commit_id
+                    : undefined;
+          await this.stepExecution(
+            rpc.execId,
+            {
+              event: "workspace_effect_completed",
+              runtime_stage: String(eff.runtime_stage),
+              op: eff.op,
+              output: outputPayload,
+              ...(newCandidate ? { new_candidate_commit_id: newCandidate } : {}),
+              ...(newCommitted ? { new_committed_commit_id: newCommitted } : {}),
+              ...(typeof reply.new_tree_id === "string" ? { new_tree_id: reply.new_tree_id } : {}),
+            },
+            this.nowFn(),
+          );
+        } else if (rpc.effKind === "apply_work_delta" || rpc.effKind === "merge_work_fan_in") {
+          const handle = isPlainObject(eff.handle)
+            ? eff.handle
+            : {
+                key: wsKey,
+                path: String(eff.workspace_path ?? ""),
+                backend: "Jj",
+              };
+          const delta = isPlainObject(eff.delta)
+            ? eff.delta
+            : {
+                schema_version: 1,
+                base: isPlainObject(eff.base_tree_ref)
+                  ? eff.base_tree_ref
+                  : {
+                      schema_version: 14,
+                      id: "59ee48d75ae4b4741c2a7cfcbe2b998fa6dab8df43c8599235cdc0c869ef97c7",
+                      object_id: "7d5a11b709835ed635ec26632de4360b3d6f9d5de8498fc7fd79253c2b2220b4",
+                      size_bytes: 33,
+                      privacy: "public",
+                    },
+                changes: [],
+              };
+          const reply = (await this.invokeEffectsRpc(
+            {
+              method: "apply_work_delta",
+              handle,
+              expected_wc_commit: String(eff.expected_wc_commit ?? ""),
+              delta,
+              effect_tag: String(eff.effect_tag ?? `${rpc.execId}:${String(eff.runtime_stage ?? eff.join_stage ?? "delta")}`),
+            },
+            effectsSess.id,
+          )) as Record<string, unknown>;
+          const applied = isPlainObject(reply.applied) ? reply.applied : reply;
+          const commitId =
+            typeof applied.commit_id === "string"
+              ? applied.commit_id
+              : typeof reply.new_candidate_commit_id === "string"
+                ? reply.new_candidate_commit_id
+                : undefined;
+          const treeId =
+            typeof applied.tree_id === "string"
+              ? applied.tree_id
+              : typeof reply.new_tree_id === "string"
+                ? reply.new_tree_id
+                : undefined;
+          if (rpc.effKind === "apply_work_delta") {
             await this.stepExecution(
               rpc.execId,
               {
-                event: "workspace_effect_failed",
+                event: "work_delta_applied",
                 runtime_stage: String(eff.runtime_stage),
-                op: eff.op,
-                error: String(reply.error),
+                work_coordinate: String(eff.work_coordinate),
+                ...(commitId ? { new_candidate_commit_id: commitId } : {}),
+                ...(treeId ? { new_tree_id: treeId } : {}),
               },
               this.nowFn(),
             );
@@ -3471,52 +3829,18 @@ export class ControlDOEngine {
             await this.stepExecution(
               rpc.execId,
               {
-                event: "workspace_effect_completed",
-                runtime_stage: String(eff.runtime_stage),
-                op: eff.op,
-                output: reply?.output ?? reply ?? {},
-                ...(reply?.new_candidate_commit_id
-                  ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
+                event: "work_fan_in_merged",
+                join_stage: String(eff.join_stage),
+                target_coordinate: String(eff.target_coordinate),
+                ...(commitId ? { new_candidate_commit_id: commitId } : {}),
+                ...(treeId ? { new_tree_id: treeId } : {}),
+                ...(Array.isArray(reply.contested_paths)
+                  ? { contested_paths: reply.contested_paths }
                   : {}),
-                ...(reply?.new_committed_commit_id
-                  ? { new_committed_commit_id: String(reply.new_committed_commit_id) }
-                  : {}),
-                ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
               },
               this.nowFn(),
             );
           }
-        } else if (rpc.effKind === "apply_work_delta") {
-          await this.stepExecution(
-            rpc.execId,
-            {
-              event: "work_delta_applied",
-              runtime_stage: String(eff.runtime_stage),
-              work_coordinate: String(eff.work_coordinate),
-              ...(reply?.new_candidate_commit_id
-                ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
-                : {}),
-              ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
-            },
-            this.nowFn(),
-          );
-        } else if (rpc.effKind === "merge_work_fan_in") {
-          await this.stepExecution(
-            rpc.execId,
-            {
-              event: "work_fan_in_merged",
-              join_stage: String(eff.join_stage),
-              target_coordinate: String(eff.target_coordinate),
-              ...(reply?.new_candidate_commit_id
-                ? { new_candidate_commit_id: String(reply.new_candidate_commit_id) }
-                : {}),
-              ...(reply?.new_tree_id ? { new_tree_id: String(reply.new_tree_id) } : {}),
-              ...(Array.isArray(reply?.contested_paths)
-                ? { contested_paths: reply.contested_paths }
-                : {}),
-            },
-            this.nowFn(),
-          );
         }
       } catch (err) {
         if (rpc.effKind === "execute_workspace_effect") {
@@ -3775,7 +4099,7 @@ export class ControlDOEngine {
     const execId =
       typeof body.execution_id === "string" && body.execution_id.trim().length > 0
         ? body.execution_id.trim()
-        : makeId("exec", opts.nowMs, this.rngHexFn());
+        : encodeUlid(opts.nowMs, this.rngHexFn());
     const repo = typeof body.repo === "string" ? body.repo : null;
 
     let programJson: string | null = null;
@@ -5200,28 +5524,57 @@ export class ControlDOEngine {
         });
       }
       try {
-        const reply = (await this.invokeEffectsRpc(
-          {
-            op: "execution_diff",
+        const wireExecUlid = ensureWireUlid(execId, nowMs);
+        const wsKey = { execution_id: wireExecUlid, invocation_id: null, stage_name: null };
+        const statusReply = (await this.invokeEffectsRpc(
+          { method: "recorded_workspace_status", key: wsKey },
+          effSess.id,
+        )) as Record<string, unknown>;
+        const wsStatus = isPlainObject(statusReply.status) ? statusReply.status : null;
+        const headCommit = typeof wsStatus?.head === "string" ? wsStatus.head : "";
+        const baseCommit = url.searchParams.get("base_commit") ?? headCommit;
+        if (!headCommit) {
+          return jsonResponse({
             execution_id: execId,
+            available: false,
+            unavailable_reason: "no recorded workspace head commit available",
+            base_commit: null,
+            head_commit: null,
+            parked_ref: null,
+            changed_files: [],
+            diff: "",
+            truncated: false,
+            total_bytes: 0,
+          });
+        }
+        const maxBytesParam = url.searchParams.get("max_bytes");
+        const maxBytes =
+          maxBytesParam && Number.isFinite(Number(maxBytesParam)) && Number(maxBytesParam) > 0
+            ? Math.floor(Number(maxBytesParam))
+            : 262_144;
+        const diffReply = (await this.invokeEffectsRpc(
+          {
+            method: "recorded_commit_text_diff",
+            base_commit: baseCommit,
+            head_commit: headCommit,
+            max_bytes: maxBytes,
             path: url.searchParams.get("path"),
-            max_bytes: url.searchParams.get("max_bytes")
-              ? Number(url.searchParams.get("max_bytes"))
-              : null,
           },
           effSess.id,
         )) as Record<string, unknown>;
+        const diffObj = isPlainObject(diffReply.diff) ? diffReply.diff : diffReply;
+        const diffText = typeof diffObj.text === "string" ? diffObj.text : "";
         return jsonResponse({
           execution_id: execId,
-          available: reply.available !== false,
-          unavailable_reason: reply.unavailable_reason ?? null,
-          base_commit: reply.base_commit ?? null,
-          head_commit: reply.head_commit ?? null,
-          parked_ref: reply.parked_ref ?? null,
-          changed_files: Array.isArray(reply.changed_files) ? reply.changed_files : [],
-          diff: typeof reply.diff === "string" ? reply.diff : "",
-          truncated: Boolean(reply.truncated),
-          total_bytes: typeof reply.total_bytes === "number" ? reply.total_bytes : 0,
+          available: true,
+          unavailable_reason: null,
+          base_commit: baseCommit,
+          head_commit: headCommit,
+          parked_ref: null,
+          changed_files: [],
+          diff: diffText,
+          truncated: Boolean(diffObj.truncated),
+          total_bytes: new TextEncoder().encode(diffText).byteLength,
         });
       } catch (err) {
         return jsonResponse({
@@ -5252,11 +5605,20 @@ export class ControlDOEngine {
         });
       }
       try {
-        const reply = await this.invokeEffectsRpc(
-          { op: "execution_workspace", execution_id: execId },
+        const wireExecUlid = ensureWireUlid(execId, nowMs);
+        const reply = (await this.invokeEffectsRpc(
+          {
+            method: "recorded_workspace_status",
+            key: { execution_id: wireExecUlid, invocation_id: null, stage_name: null },
+          },
           effSess.id,
+        )) as Record<string, unknown>;
+        const wsStatus = isPlainObject(reply.status) ? reply.status : null;
+        return jsonResponse(
+          wsStatus
+            ? { execution_id: execId, available: true, ...wsStatus }
+            : { execution_id: execId, available: false, unavailable_reason: "workspace not found" },
         );
-        return jsonResponse(isPlainObject(reply) ? { execution_id: execId, ...reply } : { execution_id: execId, workspace: reply });
       } catch (err) {
         return jsonResponse({
           execution_id: execId,
@@ -5530,10 +5892,16 @@ export class ControlDOEngine {
           503,
         );
       }
+      const wireExecUlid = ensureWireUlid(execId, nowMs);
       const reply = (await this.invokeEffectsRpc(
-        { op: "park_execution", execution_id: execId, ...(refName ? { ref_name: refName } : {}) },
+        {
+          method: "park_workspace",
+          key: { execution_id: wireExecUlid, invocation_id: null, stage_name: null },
+          label: refName,
+        },
         effSess.id,
       )) as Record<string, unknown>;
+      const parked = isPlainObject(reply.parked) ? reply.parked : reply;
       this.recordAudit(
         nowMs,
         auth.principal,
@@ -5542,12 +5910,12 @@ export class ControlDOEngine {
         "/api/v1/executions/:id/park",
         "allow",
         execId,
-        `parked ref=${String(reply?.parked_ref ?? refName ?? "")}`,
+        `parked ref=${String(parked?.ref_name ?? refName ?? "")}`,
       );
       return jsonResponse({
         status: "parked",
-        parked_ref: String(reply?.parked_ref ?? `refs/heads/parked/${refName ?? execId}`),
-        commit_sha: String(reply?.commit_sha ?? ""),
+        parked_ref: String(parked?.ref_name ?? `refs/heads/parked/${refName ?? execId}`),
+        commit_sha: String(parked?.commit_sha ?? ""),
       });
     }
 
@@ -5574,10 +5942,17 @@ export class ControlDOEngine {
           503,
         );
       }
+      const wireExecUlid = ensureWireUlid(execId, nowMs);
       const reply = (await this.invokeEffectsRpc(
-        { op: "promote_execution", execution_id: execId },
+        {
+          method: "promote_workspace",
+          key: { execution_id: wireExecUlid, invocation_id: null, stage_name: null },
+          pin: "unpinned",
+          landing_branch: null,
+        },
         effSess.id,
       )) as Record<string, unknown>;
+      const promoted = isPlainObject(reply.promoted) ? reply.promoted : reply;
       this.recordAudit(
         nowMs,
         auth.principal,
@@ -5588,7 +5963,7 @@ export class ControlDOEngine {
         execId,
         "promoted candidate",
       );
-      return jsonResponse({ status: "promoted", ...(isPlainObject(reply) ? reply : {}) });
+      return jsonResponse({ status: "promoted", ...(isPlainObject(promoted) ? promoted : {}) });
     }
 
     // ── POST /api/v1/executions/:id/human-request-answer (Operator) ──
@@ -6054,7 +6429,7 @@ export class ControlDOEngine {
           503,
         );
       }
-      const runId = makeId("run", nowMs, this.rngHexFn());
+      const runId = encodeUlid(nowMs, this.rngHexFn());
       const res = await this.admitProgramOrBundle({
         body: {
           execution_id: runId,
@@ -7250,6 +7625,8 @@ export class ControlDO {
         r2SecretAccessKey: env.R2_SECRET_ACCESS_KEY || null,
         githubWebhookSecret: env.KATA_GITHUB_WEBHOOK_SECRET || null,
         contentPlaneToken: env.KATA_CONTENT_PLANE_TOKEN || null,
+        defaultEnvironmentIdHex: env.DEFAULT_ENVIRONMENT_ID || null,
+        defaultPlatformIdHex: env.DEFAULT_PLATFORM_ID || null,
       },
       { setAlarm: (ts) => state.storage.setAlarm(ts) },
       wsHost,

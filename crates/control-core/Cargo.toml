@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Shared sans-IO control-plane core for native Linux and Cloudflare ControlDO WASM (ADR 0009)"
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 hex.workspace = true
@@ -20,6 +21,13 @@ serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+kata-effects-contract.workspace = true
+kata-effects-rpc.workspace = true
+kata-node-session.workspace = true
+kata-transport.workspace = true
 
 [lints]
 workspace = true

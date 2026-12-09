@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod capsule;
 pub mod cron;
 pub mod dag;
 pub mod escrow;

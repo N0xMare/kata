@@ -622,7 +622,14 @@ if (hasJwtConfig) {
   bindings.push({ type: "plain_text", name: "CF_ACCESS_TEAM_DOMAIN", text: accessTeamDomain });
   bindings.push({ type: "plain_text", name: "CF_ACCESS_AUD", text: accessAud });
 }
-for (const optPlain of ["R2_ENDPOINT", "R2_BUCKET", "R2_REGION", "KATA_EXPECTED_RELEASE"]) {
+for (const optPlain of [
+  "R2_ENDPOINT",
+  "R2_BUCKET",
+  "R2_REGION",
+  "KATA_EXPECTED_RELEASE",
+  "DEFAULT_ENVIRONMENT_ID",
+  "DEFAULT_PLATFORM_ID",
+]) {
   if (env[optPlain]) {
     bindings.push({ type: "plain_text", name: optPlain, text: env[optPlain].trim() });
   }
