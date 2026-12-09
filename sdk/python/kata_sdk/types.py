@@ -543,16 +543,20 @@ class ApproveExecutionRequest:
     """Request body for `POST /api/v1/executions/{id}/approve`."""
 
     assignment_id: str
+    guidance: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ApproveExecutionRequest:
         return cls(
             assignment_id=data['assignment_id'],
+            guidance=None if 'guidance' not in data or data['guidance'] is None else data['guidance'],
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         out['assignment_id'] = self.assignment_id
+        if self.guidance is not None:
+            out['guidance'] = self.guidance
         return out
 
 
@@ -561,16 +565,83 @@ class ApproveExecutionResponse:
     """Response body of `POST /api/v1/executions/{id}/approve`."""
 
     status: str
+    guidance_bytes: int | None = None
+    guidance_digest: str | None = None
+    steering_seq: int | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ApproveExecutionResponse:
         return cls(
             status=data['status'],
+            guidance_bytes=None if 'guidance_bytes' not in data or data['guidance_bytes'] is None else data['guidance_bytes'],
+            guidance_digest=None if 'guidance_digest' not in data or data['guidance_digest'] is None else data['guidance_digest'],
+            steering_seq=None if 'steering_seq' not in data or data['steering_seq'] is None else data['steering_seq'],
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         out['status'] = self.status
+        if self.guidance_bytes is not None:
+            out['guidance_bytes'] = self.guidance_bytes
+        if self.guidance_digest is not None:
+            out['guidance_digest'] = self.guidance_digest
+        if self.steering_seq is not None:
+            out['steering_seq'] = self.steering_seq
+        return out
+
+
+@dataclass(frozen=True)
+class ApproveGateRequest:
+    """Request body for `POST /api/v1/approvals/{gate_id}/approve`."""
+
+    guidance: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApproveGateRequest:
+        return cls(
+            guidance=None if 'guidance' not in data or data['guidance'] is None else data['guidance'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.guidance is not None:
+            out['guidance'] = self.guidance
+        return out
+
+
+@dataclass(frozen=True)
+class ApproveGateResponse:
+    """Response body of `POST /api/v1/approvals/{gate_id}/approve`."""
+
+    assignment_id: str
+    execution_id: str
+    status: str
+    guidance_bytes: int | None = None
+    guidance_digest: str | None = None
+    steering_seq: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApproveGateResponse:
+        return cls(
+            assignment_id=data['assignment_id'],
+            execution_id=data['execution_id'],
+            status=data['status'],
+            guidance_bytes=None if 'guidance_bytes' not in data or data['guidance_bytes'] is None else data['guidance_bytes'],
+            guidance_digest=None if 'guidance_digest' not in data or data['guidance_digest'] is None else data['guidance_digest'],
+            steering_seq=None if 'steering_seq' not in data or data['steering_seq'] is None else data['steering_seq'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['assignment_id'] = self.assignment_id
+        out['execution_id'] = self.execution_id
+        out['status'] = self.status
+        if self.guidance_bytes is not None:
+            out['guidance_bytes'] = self.guidance_bytes
+        if self.guidance_digest is not None:
+            out['guidance_digest'] = self.guidance_digest
+        if self.steering_seq is not None:
+            out['steering_seq'] = self.steering_seq
         return out
 
 
@@ -1084,6 +1155,221 @@ class EscrowSliceSnapshot:
         out['refill_count'] = self.refill_count
         out['spent_cost_microdollars'] = self.spent_cost_microdollars
         out['spent_tokens'] = self.spent_tokens
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionComparisonDelta:
+    """Aggregate delta summary across compared executions."""
+
+    all_same_status: bool
+    baseline_execution_id: str
+    cost_spread_micro_usd: int
+    token_spread: int
+    differing_output_stages: list[str] = field(default_factory=list)
+    duration_spread_ms: int | None = None
+    fastest_execution_id: str | None = None
+    highest_cost_execution_id: str | None = None
+    lowest_cost_execution_id: str | None = None
+    output_diffs: list[ExecutionComparisonOutputDiff] = field(default_factory=list)
+    slowest_execution_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionComparisonDelta:
+        return cls(
+            all_same_status=data['all_same_status'],
+            baseline_execution_id=data['baseline_execution_id'],
+            cost_spread_micro_usd=data['cost_spread_micro_usd'],
+            token_spread=data['token_spread'],
+            differing_output_stages=[] if 'differing_output_stages' not in data or data['differing_output_stages'] is None else list(data['differing_output_stages']),
+            duration_spread_ms=None if 'duration_spread_ms' not in data or data['duration_spread_ms'] is None else data['duration_spread_ms'],
+            fastest_execution_id=None if 'fastest_execution_id' not in data or data['fastest_execution_id'] is None else data['fastest_execution_id'],
+            highest_cost_execution_id=None if 'highest_cost_execution_id' not in data or data['highest_cost_execution_id'] is None else data['highest_cost_execution_id'],
+            lowest_cost_execution_id=None if 'lowest_cost_execution_id' not in data or data['lowest_cost_execution_id'] is None else data['lowest_cost_execution_id'],
+            output_diffs=[] if 'output_diffs' not in data or data['output_diffs'] is None else [ExecutionComparisonOutputDiff.from_dict(_item) for _item in data['output_diffs']],
+            slowest_execution_id=None if 'slowest_execution_id' not in data or data['slowest_execution_id'] is None else data['slowest_execution_id'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['all_same_status'] = self.all_same_status
+        out['baseline_execution_id'] = self.baseline_execution_id
+        out['cost_spread_micro_usd'] = self.cost_spread_micro_usd
+        out['token_spread'] = self.token_spread
+        out['differing_output_stages'] = list(self.differing_output_stages)
+        if self.duration_spread_ms is not None:
+            out['duration_spread_ms'] = self.duration_spread_ms
+        if self.fastest_execution_id is not None:
+            out['fastest_execution_id'] = self.fastest_execution_id
+        if self.highest_cost_execution_id is not None:
+            out['highest_cost_execution_id'] = self.highest_cost_execution_id
+        if self.lowest_cost_execution_id is not None:
+            out['lowest_cost_execution_id'] = self.lowest_cost_execution_id
+        out['output_diffs'] = [_item.to_dict() for _item in self.output_diffs]
+        if self.slowest_execution_id is not None:
+            out['slowest_execution_id'] = self.slowest_execution_id
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionComparisonItem:
+    """One execution's comparison entry in `GET /api/v1/executions/compare`."""
+
+    completed_stages: int
+    cost_micro_usd: int
+    execution_id: str
+    failed_stages: int
+    gateway_settled_micro_usd: int
+    stage_count: int
+    status: ExecutionStatus
+    steering_count: int
+    submitted_at_ms: int
+    total_cache_read_tokens: int
+    total_cache_write_tokens: int
+    total_input_tokens: int
+    total_output_tokens: int
+    total_tokens: int
+    workflow_name: str
+    duration_ms: int | None = None
+    error: str | None = None
+    finished_at_ms: int | None = None
+    outputs: dict[str, Any] | None = None
+    stages: list[ExecutionComparisonStageSummary] = field(default_factory=list)
+    started_at_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionComparisonItem:
+        return cls(
+            completed_stages=data['completed_stages'],
+            cost_micro_usd=data['cost_micro_usd'],
+            execution_id=data['execution_id'],
+            failed_stages=data['failed_stages'],
+            gateway_settled_micro_usd=data['gateway_settled_micro_usd'],
+            stage_count=data['stage_count'],
+            status=data['status'],
+            steering_count=data['steering_count'],
+            submitted_at_ms=data['submitted_at_ms'],
+            total_cache_read_tokens=data['total_cache_read_tokens'],
+            total_cache_write_tokens=data['total_cache_write_tokens'],
+            total_input_tokens=data['total_input_tokens'],
+            total_output_tokens=data['total_output_tokens'],
+            total_tokens=data['total_tokens'],
+            workflow_name=data['workflow_name'],
+            duration_ms=None if 'duration_ms' not in data or data['duration_ms'] is None else data['duration_ms'],
+            error=None if 'error' not in data or data['error'] is None else data['error'],
+            finished_at_ms=None if 'finished_at_ms' not in data or data['finished_at_ms'] is None else data['finished_at_ms'],
+            outputs=None if 'outputs' not in data or data['outputs'] is None else (None if data['outputs'] is None else dict(data['outputs'])),
+            stages=[] if 'stages' not in data or data['stages'] is None else [ExecutionComparisonStageSummary.from_dict(_item) for _item in data['stages']],
+            started_at_ms=None if 'started_at_ms' not in data or data['started_at_ms'] is None else data['started_at_ms'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['completed_stages'] = self.completed_stages
+        out['cost_micro_usd'] = self.cost_micro_usd
+        out['execution_id'] = self.execution_id
+        out['failed_stages'] = self.failed_stages
+        out['gateway_settled_micro_usd'] = self.gateway_settled_micro_usd
+        out['stage_count'] = self.stage_count
+        out['status'] = self.status
+        out['steering_count'] = self.steering_count
+        out['submitted_at_ms'] = self.submitted_at_ms
+        out['total_cache_read_tokens'] = self.total_cache_read_tokens
+        out['total_cache_write_tokens'] = self.total_cache_write_tokens
+        out['total_input_tokens'] = self.total_input_tokens
+        out['total_output_tokens'] = self.total_output_tokens
+        out['total_tokens'] = self.total_tokens
+        out['workflow_name'] = self.workflow_name
+        if self.duration_ms is not None:
+            out['duration_ms'] = self.duration_ms
+        if self.error is not None:
+            out['error'] = self.error
+        if self.finished_at_ms is not None:
+            out['finished_at_ms'] = self.finished_at_ms
+        if self.outputs is not None:
+            out['outputs'] = (None if self.outputs is None else dict(self.outputs))
+        out['stages'] = [_item.to_dict() for _item in self.stages]
+        if self.started_at_ms is not None:
+            out['started_at_ms'] = self.started_at_ms
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionComparisonOutputDiff:
+    """Per-stage output diff across compared executions."""
+
+    identical: bool
+    stage: str
+    values: dict[str, Any]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionComparisonOutputDiff:
+        return cls(
+            identical=data['identical'],
+            stage=data['stage'],
+            values=dict(data['values']),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['identical'] = self.identical
+        out['stage'] = self.stage
+        out['values'] = dict(self.values)
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionComparisonResponse:
+    """Response body of `GET /api/v1/executions/compare`."""
+
+    delta: ExecutionComparisonDelta
+    executions: list[ExecutionComparisonItem]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionComparisonResponse:
+        return cls(
+            delta=ExecutionComparisonDelta.from_dict(data['delta']),
+            executions=[ExecutionComparisonItem.from_dict(_item) for _item in data['executions']],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['delta'] = self.delta.to_dict()
+        out['executions'] = [_item.to_dict() for _item in self.executions]
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionComparisonStageSummary:
+    """Per-stage comparison summary inside `ExecutionComparisonItem`."""
+
+    cost_micro_usd: int
+    input_tokens: int
+    output_tokens: int
+    stage: str
+    status: str
+    model_reported: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionComparisonStageSummary:
+        return cls(
+            cost_micro_usd=data['cost_micro_usd'],
+            input_tokens=data['input_tokens'],
+            output_tokens=data['output_tokens'],
+            stage=data['stage'],
+            status=data['status'],
+            model_reported=None if 'model_reported' not in data or data['model_reported'] is None else data['model_reported'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['cost_micro_usd'] = self.cost_micro_usd
+        out['input_tokens'] = self.input_tokens
+        out['output_tokens'] = self.output_tokens
+        out['stage'] = self.stage
+        out['status'] = self.status
+        if self.model_reported is not None:
+            out['model_reported'] = self.model_reported
         return out
 
 
@@ -2423,6 +2709,60 @@ class StageLogTail:
         if self.stop_reason is not None:
             out['stop_reason'] = self.stop_reason
         out['tool_calls'] = self.tool_calls
+        return out
+
+
+@dataclass(frozen=True)
+class SteerExecutionRequest:
+    """Request body for `POST /api/v1/executions/{id}/steer`."""
+
+    guidance: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SteerExecutionRequest:
+        return cls(
+            guidance=data['guidance'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['guidance'] = self.guidance
+        return out
+
+
+@dataclass(frozen=True)
+class SteerExecutionResponse:
+    """Response body of `POST /api/v1/executions/{id}/steer`."""
+
+    attempt_id: str
+    delivered: bool
+    execution_id: str
+    guidance_bytes: int
+    guidance_digest: str
+    seq: int
+    status: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SteerExecutionResponse:
+        return cls(
+            attempt_id=data['attempt_id'],
+            delivered=data['delivered'],
+            execution_id=data['execution_id'],
+            guidance_bytes=data['guidance_bytes'],
+            guidance_digest=data['guidance_digest'],
+            seq=data['seq'],
+            status=data['status'],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        out['attempt_id'] = self.attempt_id
+        out['delivered'] = self.delivered
+        out['execution_id'] = self.execution_id
+        out['guidance_bytes'] = self.guidance_bytes
+        out['guidance_digest'] = self.guidance_digest
+        out['seq'] = self.seq
+        out['status'] = self.status
         return out
 
 

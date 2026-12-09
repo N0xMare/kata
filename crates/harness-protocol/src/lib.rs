@@ -38,7 +38,11 @@ pub mod stream;
 pub use stream::{HarnessFrameDecoder, encode_harness_frame_chunks};
 
 /// The harness wire protocol number: frame shapes and their meaning.
-pub const HARNESS_PROTOCOL_VERSION: u32 = 1;
+///
+/// Protocol v2 adds live turn-boundary steering (`WorkerToHarness::SteerTurn`
+/// and `WireObservationKind::SteeringApplied`). Zero v1 fallback: stale v1
+/// harnesses are refused at `HarnessHello::check()`.
+pub const HARNESS_PROTOCOL_VERSION: u32 = 2;
 
 /// The blake3 hex digest of the in-tree harness source and pinned nanocode
 /// revision as this build compiled it (`build.rs` names the roots and encoding).
@@ -270,11 +274,12 @@ pub enum WireObservationKind {
     CodeModeInterpreterEnded,
     RunError,
     RequestRefused,
+    SteeringApplied,
 }
 
 impl WireObservationKind {
     /// Every admitted observation tag, in a stable order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::AgentMessageChunk,
         Self::ModelCallStarted,
         Self::ModelCallCompleted,
@@ -285,6 +290,7 @@ impl WireObservationKind {
         Self::CodeModeInterpreterEnded,
         Self::RunError,
         Self::RequestRefused,
+        Self::SteeringApplied,
     ];
 
     /// Stable snake_case kata tag (`&'static str`), matching the serde
@@ -302,6 +308,7 @@ impl WireObservationKind {
             Self::CodeModeInterpreterEnded => "code_mode_interpreter_ended",
             Self::RunError => "run_error",
             Self::RequestRefused => "request_refused",
+            Self::SteeringApplied => "steering_applied",
         }
     }
 
@@ -320,6 +327,7 @@ impl WireObservationKind {
             "code_mode_interpreter_ended" => Some(Self::CodeModeInterpreterEnded),
             "run_error" => Some(Self::RunError),
             "request_refused" => Some(Self::RequestRefused),
+            "steering_applied" => Some(Self::SteeringApplied),
             _ => None,
         }
     }
@@ -430,6 +438,13 @@ pub enum WorkerToHarness {
     },
     /// Request cooperative cancellation of the in-flight turn.
     Cancel,
+    /// Queue bounded operator steering guidance (`<= 16_384` bytes, non-empty,
+    /// no NUL) to be applied cleanly at the next model turn boundary.
+    SteerTurn {
+        seq: u64,
+        #[serde(deserialize_with = "deserialize_steering_guidance")]
+        guidance: String,
+    },
     /// Upstream HTTP response head for a relayed `stream_id`.
     HttpResponseHead {
         stream_id: u64,
@@ -530,6 +545,18 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer)
+}
+
+/// Deserialize a `SteerTurn` guidance payload, enforcing the exact 16 KiB,
+/// non-empty, no-NUL contract fail-closed on the wire.
+fn deserialize_steering_guidance<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let guidance = String::deserialize(deserializer)?;
+    kata_types::steering::validate_steering_guidance(&guidance)
+        .map_err(serde::de::Error::custom)?;
+    Ok(guidance)
 }
 
 #[cfg(test)]

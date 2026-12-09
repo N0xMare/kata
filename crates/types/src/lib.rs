@@ -123,6 +123,7 @@ pub mod approval;
 pub mod execution;
 pub mod health;
 pub mod ledger;
+pub mod steering;
 
 // BYO agent-run wire types.
 pub mod agent_run;
@@ -151,7 +152,7 @@ pub mod test_support;
 // is reached as `kata_types::<module>::Foo`. This is by design, not oversight:
 //
 //   - `time`           — clock/duration helpers that read best when qualified.
-//   - `agent_run`, `approval`, `execution`, `health`, `ledger`
+//   - `agent_run`, `approval`, `execution`, `health`, `ledger`, `steering`
 //                      — REST/SSE wire mirrors kept path-qualified so the flat
 //                        crate root stays unambiguous (e.g. the wire
 //                        `execution::ExecutionStatus` reads as

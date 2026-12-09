@@ -85,6 +85,11 @@ pub(crate) struct AuditTargetId(pub String);
 #[derive(Clone, Debug)]
 pub(crate) struct AuditDenialDetail(pub String);
 
+/// Optional structured audit detail attached by handlers (e.g. steering/guidance
+/// length and BLAKE3 digest — never raw guidance text) for the audit middleware.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditDetail(pub String);
+
 /// Enforce token-signed `allowed_workflows` and `allowed_repos` constraints at
 /// execution admission (fail-closed).
 pub(crate) fn enforce_admission_constraints(
@@ -151,12 +156,15 @@ pub async fn loopback_principal(mut req: Request, next: Next) -> Response {
         .extensions()
         .get::<AuditDenialDetail>()
         .map(|d| d.0.clone());
+    let custom_detail = resp.extensions().get::<AuditDetail>().map(|d| d.0.clone());
     let decision = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         "deny"
     } else {
         "allow"
     };
-    let detail = denial.unwrap_or_else(|| format!("status {}", status.as_u16()));
+    let detail = denial
+        .or(custom_detail)
+        .unwrap_or_else(|| format!("status {}", status.as_u16()));
     resp.extensions_mut().insert(AuditMetadata {
         principal: "loopback".to_owned(),
         scope: "loopback".to_owned(),
@@ -297,12 +305,15 @@ pub async fn auth_middleware(
         .extensions()
         .get::<AuditDenialDetail>()
         .map(|d| d.0.clone());
+    let custom_detail = resp.extensions().get::<AuditDetail>().map(|d| d.0.clone());
     let decision = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         "deny"
     } else {
         "allow"
     };
-    let detail = denial.unwrap_or_else(|| format!("status {}", status.as_u16()));
+    let detail = denial
+        .or(custom_detail)
+        .unwrap_or_else(|| format!("status {}", status.as_u16()));
     resp.extensions_mut().insert(AuditMetadata {
         principal: principal_name,
         scope: scope_name,
@@ -334,6 +345,7 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
         (
             &Method::GET,
             "/api/v1/executions"
+            | "/api/v1/executions/compare"
             | "/api/v1/executions/{id}"
             | "/api/v1/executions/{id}/graph"
             | "/api/v1/executions/{id}/timeline"
@@ -370,11 +382,13 @@ fn required_scope(method: &Method, matched: Option<&str>, uri_path: &str) -> Api
             &Method::POST,
             "/api/v1/executions/{id}/approve"
             | "/api/v1/executions/{id}/reject"
+            | "/api/v1/executions/{id}/steer"
             | "/api/v1/executions/{id}/promote"
             | "/api/v1/executions/{id}/park"
             | "/api/v1/executions/{id}/human-request-answer"
             | "/api/v1/executions/{id}/factory/apply"
-            | "/api/v1/executions/{id}/factory/finalize",
+            | "/api/v1/executions/{id}/factory/finalize"
+            | "/api/v1/approvals/{gate_id}/approve",
         ) => ApiScope::Operator,
 
         // --- ADMIN: trigger mutations and durable audit log reads ---------
@@ -520,6 +534,7 @@ mod tests {
             ApiScope::Viewer
         );
         for tmpl in [
+            "/api/v1/executions/compare",
             "/api/v1/executions/{id}/graph",
             "/api/v1/executions/{id}/timeline",
             "/api/v1/executions/{id}/diff",
@@ -575,11 +590,13 @@ mod tests {
         for tmpl in [
             "/api/v1/executions/{id}/approve",
             "/api/v1/executions/{id}/reject",
+            "/api/v1/executions/{id}/steer",
             "/api/v1/executions/{id}/promote",
             "/api/v1/executions/{id}/park",
             "/api/v1/executions/{id}/human-request-answer",
             "/api/v1/executions/{id}/factory/apply",
             "/api/v1/executions/{id}/factory/finalize",
+            "/api/v1/approvals/{gate_id}/approve",
         ] {
             assert_eq!(
                 required_scope(&Method::POST, Some(tmpl), "/api/v1/executions/01H/x"),

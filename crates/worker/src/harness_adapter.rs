@@ -1,5 +1,5 @@
 //! [`AgentAdapter`] and [`AgentSession`] driving in-capsule `kata-harness`
-//! over Toolhost Protocol v3 + Harness Protocol v1 + host-side
+//! over Toolhost Protocol v3 + Harness Protocol v2 + host-side
 //! [`HarnessModelRelay`] (ADR 0003 Stage S4).
 //!
 //! `kata-worker` links ZERO `nanocode-*`, `djs-*`, or `kata-code-mode-host`
@@ -42,8 +42,8 @@
 //!      `CLOSE_GRACE`, waits on `process.wait()`, and escalates to `Signal::Kill`
 //!      if needed before `InteractiveTeardown::teardown` sweeps the cgroup / VM.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -106,6 +106,122 @@ const STOP_GRACE_MARGIN: Duration = Duration::from_secs(1);
 
 /// Maximum time to wait for the outbound writer task to drain and return stdin.
 const WRITER_JOIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum number of live steering frames buffered per active attempt before
+/// the harness session attaches its outbound writer.
+const MAX_PENDING_ATTEMPT_STEERS: usize = 64;
+
+struct AttemptSteerEntry {
+    tx: Option<mpsc::Sender<WorkerToHarness>>,
+    queued: VecDeque<(u64, String)>,
+    slot_owned: bool,
+}
+
+static ATTEMPT_STEERS: LazyLock<Mutex<HashMap<ulid::Ulid, AttemptSteerEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// RAII guard registering an admitted worker slot in the process-local live
+/// steering table so `WorkerControl::Steer` frames arriving before the harness
+/// completes startup are buffered and delivered in FIFO order.
+pub(crate) struct AttemptSteerSlotGuard {
+    attempt_id: ulid::Ulid,
+}
+
+impl Drop for AttemptSteerSlotGuard {
+    fn drop(&mut self) {
+        ATTEMPT_STEERS.lock().remove(&self.attempt_id);
+    }
+}
+
+/// Register `attempt_id` as an active worker slot capable of receiving live
+/// steering frames.
+pub(crate) fn register_attempt_steer_slot(attempt_id: ulid::Ulid) -> AttemptSteerSlotGuard {
+    let mut table = ATTEMPT_STEERS.lock();
+    table
+        .entry(attempt_id)
+        .and_modify(|entry| entry.slot_owned = true)
+        .or_insert_with(|| AttemptSteerEntry {
+            tx: None,
+            queued: VecDeque::new(),
+            slot_owned: true,
+        });
+    AttemptSteerSlotGuard { attempt_id }
+}
+
+struct AttemptSteerSenderGuard {
+    attempt_id: ulid::Ulid,
+}
+
+impl Drop for AttemptSteerSenderGuard {
+    fn drop(&mut self) {
+        let mut table = ATTEMPT_STEERS.lock();
+        let remove = match table.get_mut(&self.attempt_id) {
+            Some(entry) => {
+                entry.tx = None;
+                !entry.slot_owned
+            }
+            None => false,
+        };
+        if remove {
+            table.remove(&self.attempt_id);
+        }
+    }
+}
+
+fn attach_attempt_steer_sender(
+    attempt_id: ulid::Ulid,
+    tx: mpsc::Sender<WorkerToHarness>,
+) -> AttemptSteerSenderGuard {
+    let buffered: Vec<(u64, String)> = {
+        let mut table = ATTEMPT_STEERS.lock();
+        let entry = table
+            .entry(attempt_id)
+            .or_insert_with(|| AttemptSteerEntry {
+                tx: None,
+                queued: VecDeque::new(),
+                slot_owned: false,
+            });
+        entry.tx = Some(tx.clone());
+        entry.queued.drain(..).collect()
+    };
+    for (seq, guidance) in buffered {
+        let _ = tx.try_send(WorkerToHarness::SteerTurn { seq, guidance });
+    }
+    AttemptSteerSenderGuard { attempt_id }
+}
+
+/// Deliver one validated live steering instruction to an active in-capsule
+/// harness session (`WorkerToHarness::SteerTurn`).
+///
+/// Returns `true` when the steer was queued onto the live harness outbound pipe
+/// or buffered for an admitted slot still completing startup, and `false` when
+/// no active attempt matches `attempt_id`, the guidance fails validation, or
+/// the outbound queue is closed/full.
+pub fn deliver_attempt_steer(attempt_id: ulid::Ulid, seq: u64, guidance: String) -> bool {
+    if kata_types::steering::validate_steering_guidance(&guidance).is_err() {
+        return false;
+    }
+    let sender = {
+        let mut table = ATTEMPT_STEERS.lock();
+        let Some(entry) = table.get_mut(&attempt_id) else {
+            return false;
+        };
+        if let Some(tx) = entry.tx.clone() {
+            Some(tx)
+        } else {
+            if entry.queued.len() >= MAX_PENDING_ATTEMPT_STEERS {
+                return false;
+            }
+            entry.queued.push_back((seq, guidance));
+            return true;
+        }
+    };
+    let Some(tx) = sender else {
+        return false;
+    };
+    tx.try_send(WorkerToHarness::SteerTurn { seq, guidance })
+        .is_ok()
+}
 
 type ToolhostWriter = Box<dyn AsyncWrite + Send + Unpin>;
 type ToolhostReader = Box<dyn AsyncRead + Send + Unpin>;
@@ -380,6 +496,9 @@ impl CapsuleHarnessSession {
             SessionEvidenceEvent::CodeModeWorkersLive { live } => {
                 SessionEvidenceEvent::CodeModeWorkersLive { live }
             }
+            SessionEvidenceEvent::SteeringApplied { seq, bytes } => {
+                SessionEvidenceEvent::SteeringApplied { seq, bytes }
+            }
         }
     }
 
@@ -641,8 +760,10 @@ impl CapsuleHarnessSession {
             ));
         }
 
-        // 5. Spawn outbound relay writer + start `HarnessModelRelay`.
+        // 5. Spawn outbound relay writer + attach live steering channel + start `HarnessModelRelay`.
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WorkerToHarness>(256);
+        let steer_sender_guard =
+            attach_attempt_steer_sender(self.scope.attempt_id(), outbound_tx.clone());
         let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut failed = false;
             while let Some(frame) = outbound_rx.recv().await {
@@ -870,7 +991,8 @@ impl CapsuleHarnessSession {
             }
         };
 
-        // Tear down relay + recover `stdin` cleanly so `close()` can send `Shutdown`.
+        // Tear down relay + detach steering sender + recover `stdin` cleanly so `close()` can send `Shutdown`.
+        drop(steer_sender_guard);
         relay.close_gate();
         drop(relay);
         drop(outbound_tx);

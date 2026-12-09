@@ -114,7 +114,7 @@ fn extract_path_target_id(route_template: &str, uri_path: &str) -> Option<String
     let mut tmpl_parts = route_template.split('/');
     let mut path_parts = uri_path.split('/');
     while let (Some(t), Some(p)) = (tmpl_parts.next(), path_parts.next()) {
-        if t == "{id}" && !p.is_empty() {
+        if (t == "{id}" || t == "{gate_id}") && !p.is_empty() {
             return Some(p.to_owned());
         }
     }

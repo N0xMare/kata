@@ -15,12 +15,14 @@ from urllib.parse import quote, urlencode, urlparse
 from .bundle import build_source_bundle
 from .types import (
     ApproveExecutionResponse,
+    ApproveGateResponse,
     AuditEntry,
     CancelExecutionResponse,
     CheckOpEnvelope,
     CheckResponse,
     CreateExecutionResponse,
     DeploymentFactsDocument,
+    ExecutionComparisonResponse,
     ExecutionDiffResponse,
     ExecutionEscrowSummary,
     ExecutionGraph,
@@ -44,6 +46,7 @@ from .types import (
     SseEventFrameLedger,
     SseEventFrameProgress,
     SseEventFrameProgressLagged,
+    SteerExecutionResponse,
     SystemStatus,
     VersionInfo,
     WorkerSnapshot,
@@ -413,6 +416,14 @@ class KataClient:
             )
         )
 
+    def compare_executions(self, ids: Sequence[str]) -> ExecutionComparisonResponse:
+        """`GET /api/v1/executions/compare?ids=...`."""
+        if not (2 <= len(ids) <= 16):
+            raise KataError("compare_executions requires between 2 and 16 execution IDs")
+        return ExecutionComparisonResponse.from_dict(
+            self._request_json("GET", "/executions/compare", query={"ids": ",".join(ids)})
+        )
+
     def list_approvals(self) -> list[PendingApproval]:
         """`GET /api/v1/approvals`."""
         items = self._request_json("GET", "/approvals")
@@ -442,13 +453,48 @@ class KataClient:
         items = self._request_json("GET", "/audit", query=query or None)
         return [AuditEntry.from_dict(item) for item in items]
 
-    def approve(self, execution_id: str, assignment_id: str) -> ApproveExecutionResponse:
+    def approve(
+        self,
+        execution_id: str,
+        assignment_id: str,
+        *,
+        guidance: str | None = None,
+    ) -> ApproveExecutionResponse:
         """`POST /api/v1/executions/{id}/approve`."""
+        body: dict[str, Any] = {"assignment_id": assignment_id}
+        if guidance is not None:
+            body["guidance"] = guidance
         return ApproveExecutionResponse.from_dict(
             self._request_json(
                 "POST",
                 f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/approve",
-                body={"assignment_id": assignment_id},
+                body=body,
+            )
+        )
+
+    def approve_gate(
+        self,
+        gate_id: str,
+        *,
+        guidance: str | None = None,
+    ) -> ApproveGateResponse:
+        """`POST /api/v1/approvals/{gate_id}/approve`."""
+        body: dict[str, Any] = {"guidance": guidance} if guidance is not None else {}
+        return ApproveGateResponse.from_dict(
+            self._request_json(
+                "POST",
+                f"/approvals/{_encode_path_segment(gate_id, 'gate_id')}/approve",
+                body=body,
+            )
+        )
+
+    def steer_execution(self, execution_id: str, guidance: str) -> SteerExecutionResponse:
+        """`POST /api/v1/executions/{id}/steer`."""
+        return SteerExecutionResponse.from_dict(
+            self._request_json(
+                "POST",
+                f"/executions/{_encode_path_segment(execution_id, 'execution_id')}/steer",
+                body={"guidance": guidance},
             )
         )
 

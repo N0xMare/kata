@@ -35,7 +35,7 @@ pub use kata_types::agent_run::{
     AgentRunAgentCapability, AgentRunCapabilities, AgentRunFeatureFlags, AgentRunId,
     AgentRunLocalCapacity, AgentRunOutput, AgentRunRequest, AgentRunResult, AgentRunStatus,
 };
-pub use kata_types::approval::PendingApproval;
+pub use kata_types::approval::{ApproveExecutionRequest, ApproveGateRequest, PendingApproval};
 pub use kata_types::execution::{
     CHECK_ARTIFACT_EVIDENCE_SCHEMA_VERSION, CHECKED_RUNTIME_AUTHORITY_EVIDENCE_SCHEMA_VERSION,
     CONTROLLER_APPLICATION_EVIDENCE_SCHEMA_VERSION, CONTROLLER_DECISION_EVIDENCE_SCHEMA_VERSION,
@@ -62,6 +62,12 @@ pub use kata_types::ledger::{LedgerEvent, ProgressEvent};
 pub use kata_types::memory::{
     MemoryObject, MemoryObjectKind, MemoryObjectStatus, MemoryProposal, MemoryProposalResponse,
     MemorySnapshot,
+};
+pub use kata_types::steering::{
+    ExecutionComparisonDelta, ExecutionComparisonItem, ExecutionComparisonOutputDiff,
+    ExecutionComparisonResponse, ExecutionComparisonStageSummary, ExecutionSteeringEvidence,
+    MAX_COMPARE_EXECUTIONS, MAX_STEERING_GUIDANCE_BYTES, MIN_COMPARE_EXECUTIONS,
+    SteerExecutionRequest, SteerExecutionResponse, SteeringKind, SteeringRecorded,
 };
 pub use kata_types::worker::WorkerInventory;
 pub use kata_types::workspace_awareness::{

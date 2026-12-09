@@ -253,3 +253,106 @@ def agent_stage(
     if produces_files != None:
         kwargs["produces_files"] = produces_files
     return stage(**kwargs)
+
+def _is_variant_label_char(ch):
+    return (
+        ("a" <= ch and ch <= "z") or
+        ("A" <= ch and ch <= "Z") or
+        ("0" <= ch and ch <= "9") or
+        ch == "_" or
+        ch == "-"
+    )
+
+def _normalize_ab_variants(variants):
+    entries = []
+    if type(variants) == "dict":
+        for key in sorted(variants.keys()):
+            cfg = variants[key]
+            if type(cfg) != "dict":
+                fail("ab_eval variant " + repr(key) + " must be a dict")
+            item = dict(cfg)
+            item["name"] = key
+            entries.append((key, item))
+    elif type(variants) == "list":
+        for raw in variants:
+            if type(raw) != "dict":
+                fail("ab_eval variants list entries must be dicts with a 'name' key")
+            label = raw.get("name")
+            if type(label) != "string" or not label.strip():
+                fail("ab_eval variant dict requires a non-empty string 'name'")
+            item = dict(raw)
+            entries.append((label, item))
+    else:
+        fail("ab_eval variants must be a list of dicts or a dict mapping variant name to config")
+    if len(entries) < 2 or len(entries) > 16:
+        fail("ab_eval requires between 2 and 16 variants (got " + str(len(entries)) + ")")
+    seen = {}
+    for pair in entries:
+        label = pair[0]
+        if label in seen:
+            fail("ab_eval duplicate variant name: " + repr(label))
+        for i in range(len(label)):
+            if not _is_variant_label_char(label[i]):
+                fail("ab_eval variant name must use only [a-zA-Z0-9_-]: " + repr(label))
+        seen[label] = True
+    return entries
+
+def ab_eval(
+    name,
+    variants,
+    stage_fn,
+    depends_on = None,
+    summary_reads = "whole-tree",
+    timeout_ms = 0,
+):
+    if type(name) != "string" or not name.strip():
+        fail("ab_eval requires a non-empty string name")
+    normalized = _normalize_ab_variants(variants)
+    upstream = _stage_deps(depends_on)
+    branch_refs = []
+    variant_meta = []
+    for pair in normalized:
+        label = pair[0]
+        cfg = pair[1]
+        branch_id = name + "__" + label
+        meta = dict(cfg)
+        meta["name"] = label
+        meta["stage_id"] = branch_id
+        meta["depends_on"] = list(upstream)
+        ref = stage_fn(branch_id, meta)
+        branch_refs.append(ref)
+        variant_meta.append({
+            "name": label,
+            "stage_id": branch_id,
+            "stage": ref,
+        })
+    join_ref = parallel(*branch_refs)
+    names_json = _json_string_array([m["name"] for m in variant_meta])
+    stage_ids_json = _json_string_array([m["stage_id"] for m in variant_meta])
+    summary_ref = shell_json_stage(
+        id = name + "__summary",
+        run = (
+            "printf '{\"eval\":%s,\"variant_count\":%d,\"variants\":%s,\"stage_ids\":%s}\\n'" % (
+                _json_string(name),
+                len(variant_meta),
+                names_json,
+                stage_ids_json,
+            )
+        ),
+        outputs = {
+            "eval": "string",
+            "variant_count": "int",
+            "variants": "list[string]",
+            "stage_ids": "list[string]",
+        },
+        reads = summary_reads,
+        depends_on = [join_ref],
+        timeout_ms = timeout_ms,
+    )
+    return {
+        "name": name,
+        "roots": branch_refs,
+        "join": join_ref,
+        "summary": summary_ref,
+        "variants": variant_meta,
+    }

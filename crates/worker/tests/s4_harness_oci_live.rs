@@ -53,7 +53,7 @@ use kata_login_store::WorkerAuth;
 use kata_types::agent::{AdapterKind, HarnessCredential, Prompt, SessionEvidenceEvent};
 use kata_types::primitives::ContentHash;
 use kata_types::redaction::LiftedSecrets;
-use kata_worker::harness_adapter::CapsuleHarnessAdapter;
+use kata_worker::harness_adapter::{CapsuleHarnessAdapter, deliver_attempt_steer};
 use kata_worker::harness_relay::TestEndpoint;
 use kata_worker::interactive_capsule::InteractiveTeardown;
 use mock_provider::{MockProvider, Reply, code_reply, exec_command_reply, message_reply, usage};
@@ -88,6 +88,7 @@ fn final_reply(text: &str) -> Reply {
 }
 
 struct Live {
+    attempt_id: ulid::Ulid,
     session: Box<dyn AgentSession>,
     placement: Box<dyn InteractiveTeardown>,
     container: String,
@@ -98,8 +99,9 @@ struct Live {
 impl Live {
     async fn open(rig: &Rig, mock: &MockProvider, tag: &str) -> Self {
         let capsule = rig.capsule();
+        let attempt_id = ulid::Ulid::new();
         let scope = AttemptScope::new(
-            ulid::Ulid::new(),
+            attempt_id,
             SessionSeed::new(ContentHash::new([0x44; 32])),
             capsule.inputs().to_vec(),
             capsule.budgets(),
@@ -118,6 +120,7 @@ impl Live {
             .open(scope, process)
             .unwrap_or_else(|refusal| panic!("CapsuleHarnessAdapter refused to open: {refusal}"));
         Self {
+            attempt_id,
             session,
             placement,
             container,
@@ -664,6 +667,132 @@ fn scoped_kill_all_vs_shutdown_inside_rootless_youki_live() {
             );
 
             // 3. Shutdown (session.close) + teardown leaves ZERO tasks in cgroup.procs.
+            live.finish().await;
+            assert!(
+                cgroup_tasks(&cgroup).is_empty(),
+                "cgroup.procs must be empty after Shutdown + teardown"
+            );
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live multi-turn in-capsule steering (Harness Protocol v2) inside rootless youki
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "HOST-DEPENDENT (pinned youki, its INSTALLED AppArmor profile, a delegated user \
+            scope, the fixture closure realised) AND instrument-dependent (static musl \
+            kata-toolhost + kata-harness). Rides oci-live-smoke."]
+fn s4_in_capsule_live_steering_applies_at_turn_boundary_and_records_evidence_live() {
+    delegated(
+        "s4_in_capsule_live_steering_applies_at_turn_boundary_and_records_evidence_live",
+        async {
+            const STEER_GUIDANCE: &str =
+                "OPERATOR_LIVE_STEER_V2: switch to read-only verification and report exact hash";
+
+            // Turn 1 invokes a tool shell inside the real rootless youki capsule
+            // that signals readiness on `/work/steer_ready.txt` and waits for the
+            // host to enqueue a real `WorkerToHarness::SteerTurn` before exiting.
+            let sync_tool_script = r#"set -eu
+echo READY > /work/steer_ready.txt
+i=0
+while [ ! -f /work/steer_go.txt ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+if [ ! -f /work/steer_go.txt ]; then
+    echo "TIMED_OUT_WAITING_FOR_STEER_GO" >&2
+    exit 1
+fi
+echo TOOL_SYNC_COMPLETE
+"#;
+
+            let mock = MockProvider::start(vec![
+                exec_command_reply(
+                    "r1",
+                    &json!({ "cmd": sync_tool_script, "yield_time_ms": 15_000 }),
+                    usage(10, 0, 5),
+                ),
+                final_reply("steered_turn_verified"),
+            ])
+            .await;
+
+            let rig = Rig::of_kind(AdapterKind::NanocodeOpenai, &toolhost_bin());
+            let mut live = Live::open(&rig, &mock, "s4-oci-live-steer").await;
+            let _init = live.init_pid().await;
+            let cgroup = live.cgroup();
+            let attempt_id = live.attempt_id;
+            let ready_path = live.attempt_root.join("work/steer_ready.txt");
+            let go_path = live.attempt_root.join("work/steer_go.txt");
+            let turn_prompt = prompt("run initial workspace check and await further direction");
+
+            let steer_task = async {
+                eventually(
+                    Duration::from_secs(30),
+                    "in-capsule tool writes /work/steer_ready.txt",
+                    || ready_path.exists(),
+                    |exists| *exists,
+                )
+                .await;
+
+                // Deliver a real Harness Protocol v2 `WorkerToHarness::SteerTurn`
+                // over the host->toolhost->kata-harness stdin pipe mid-run!
+                assert!(
+                    deliver_attempt_steer(attempt_id, 1, STEER_GUIDANCE.to_owned()),
+                    "deliver_attempt_steer must enqueue SteerTurn for active attempt {attempt_id}"
+                );
+                // Allow the in-capsule harness reader to pull the frame into nanocode's
+                // TurnControl before the tool shell exits and triggers the turn boundary.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::fs::write(&go_path, b"go\n").expect("write /work/steer_go.txt");
+            };
+
+            let (outcome, ()) = tokio::join!(live.turn(&turn_prompt), steer_task);
+            let TurnOutcome::Completed { response, .. } = &outcome else {
+                panic!("expected Completed after live in-capsule steer, got {outcome:?}");
+            };
+            assert_eq!(response, "steered_turn_verified");
+
+            // Independent assertion #1: inspect the loopback MockProvider's recorded
+            // HTTP requests — turn 1 MUST NOT contain the steer, and turn 2 MUST
+            // carry the exact operator steering guidance injected at the turn boundary.
+            let requests = mock.requests();
+            assert_eq!(
+                requests.len(),
+                2,
+                "expected exactly 2 model requests (initial tool call + steered follow-up)"
+            );
+            let req1 = requests[0].to_string();
+            let req2 = requests[1].to_string();
+            assert!(
+                !req1.contains(STEER_GUIDANCE),
+                "turn 1 request must not already contain mid-run steering guidance: {req1}"
+            );
+            assert!(
+                req2.contains(STEER_GUIDANCE),
+                "turn 2 model request inside real youki capsule must receive exact operator \
+                 steering guidance: {req2}"
+            );
+
+            // Independent assertion #2: durable session evidence emitted back over
+            // stdout MUST record `SessionEvidenceEvent::SteeringApplied { seq: 1, bytes }`.
+            let evidence = live.session.take_evidence();
+            let expected_bytes = u64::try_from(STEER_GUIDANCE.len()).expect("len fits u64");
+            let saw_applied = evidence.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    SessionEvidenceEvent::SteeringApplied { seq: 1, bytes }
+                        if *bytes == expected_bytes
+                )
+            });
+            assert!(
+                saw_applied,
+                "session evidence must record SteeringApplied {{ seq: 1, bytes: {expected_bytes} }}, \
+                 got: {:?}",
+                evidence.events
+            );
+
             live.finish().await;
             assert!(
                 cgroup_tasks(&cgroup).is_empty(),

@@ -190,8 +190,15 @@ pub(crate) fn run_run_cmd(api_url: &str, cmd: RunCmd, format: OutputFormat) -> R
             RunCmd::Approve {
                 execution_id,
                 assignment_id,
+                guidance,
             } => {
-                client.approve(&execution_id, &assignment_id).await?;
+                if let Some(text) = guidance.as_deref() {
+                    kata_types::steering::validate_steering_guidance(text)
+                        .map_err(OpError::usage)?;
+                }
+                client
+                    .approve_with_guidance(&execution_id, &assignment_id, guidance.as_deref())
+                    .await?;
                 emit(&ActionAck {
                     ok: true,
                     action: "approve",

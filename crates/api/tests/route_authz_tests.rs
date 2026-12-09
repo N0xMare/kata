@@ -149,6 +149,8 @@ const FAIL_CLOSED_ROUTE: &str = "/api/v1/ops/not-an-operation";
 fn human_gate_routes() -> Vec<(Method, String)> {
     vec![
         (Method::POST, format!("/api/v1/executions/{EID}/approve")),
+        (Method::POST, format!("/api/v1/approvals/{EID}/approve")),
+        (Method::POST, format!("/api/v1/executions/{EID}/steer")),
         (Method::POST, format!("/api/v1/executions/{EID}/reject")),
         (Method::POST, format!("/api/v1/executions/{EID}/promote")),
         (Method::POST, format!("/api/v1/executions/{EID}/park")),

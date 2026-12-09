@@ -244,6 +244,7 @@ pub(crate) async fn drain_worker_loop(mut loop_handle: tokio::task::JoinHandle<(
 struct ActiveAttempt {
     fence: AttemptFence,
     cancel_tx: Option<oneshot::Sender<String>>,
+    _steer_slot: crate::harness_adapter::AttemptSteerSlotGuard,
 }
 
 /// What a finished attempt task hands back: which slot it held, and the error of a
@@ -447,6 +448,13 @@ async fn coordinate(
                             &mut pending_stops,
                         );
                     }
+                    Ok(WorkerControl::Steer {
+                        attempt_id,
+                        seq,
+                        guidance,
+                    }) => {
+                        route_steer(&attempt_id, seq, guidance, &slots.in_flight);
+                    }
                     Ok(WorkerControl::Enrollment(_)) => {
                         slots
                             .cancel_all_and_drain("enrollment frame after admission")
@@ -607,11 +615,13 @@ async fn admit(
         return Err(error);
     }
     let (cancel_tx, cancel_rx) = oneshot::channel::<String>();
+    let steer_slot = crate::harness_adapter::register_attempt_steer_slot(attempt_id);
     slots.in_flight.insert(
         attempt_id,
         ActiveAttempt {
             fence: fence.clone(),
             cancel_tx: Some(cancel_tx),
+            _steer_slot: steer_slot,
         },
     );
     let handle = slots.tasks.spawn(run_attempt(
@@ -769,6 +779,28 @@ fn route_stop(
                 "refusing a control frame: {refusal}"
             );
         }
+    }
+}
+
+/// Route one live operator steering frame to the active in-capsule harness
+/// holding `attempt_id`.
+fn route_steer(
+    attempt_id_str: &str,
+    seq: u64,
+    guidance: String,
+    in_flight: &HashMap<Ulid, ActiveAttempt>,
+) {
+    let Ok(attempt_id) = Ulid::from_string(attempt_id_str) else {
+        warn!(attempt_id = %attempt_id_str, seq, "dropping steer control frame with malformed attempt id");
+        return;
+    };
+    if !in_flight.contains_key(&attempt_id) {
+        debug!(%attempt_id, seq, "ignoring steer control frame for attempt not in flight on this worker");
+        return;
+    }
+    let delivered = crate::harness_adapter::deliver_attempt_steer(attempt_id, seq, guidance);
+    if !delivered {
+        warn!(%attempt_id, seq, "live steer control frame could not be delivered to in-capsule harness");
     }
 }
 

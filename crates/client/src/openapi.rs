@@ -363,6 +363,8 @@ pub struct PendingApprovalSchema {
 #[schemars(rename = "ApproveExecutionRequest")]
 pub struct ApproveExecutionRequestSchema {
     pub assignment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 /// Response body of `POST /api/v1/executions/{id}/approve`.
@@ -370,6 +372,142 @@ pub struct ApproveExecutionRequestSchema {
 #[schemars(rename = "ApproveExecutionResponse")]
 pub struct ApproveExecutionResponseSchema {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_digest: Option<String>,
+}
+
+/// Request body for `POST /api/v1/approvals/{gate_id}/approve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ApproveGateRequest")]
+pub struct ApproveGateRequestSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+/// Response body of `POST /api/v1/approvals/{gate_id}/approve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ApproveGateResponse")]
+pub struct ApproveGateResponseSchema {
+    pub status: String,
+    pub execution_id: String,
+    pub assignment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_digest: Option<String>,
+}
+
+/// Request body for `POST /api/v1/executions/{id}/steer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "SteerExecutionRequest")]
+pub struct SteerExecutionRequestSchema {
+    pub guidance: String,
+}
+
+/// Response body of `POST /api/v1/executions/{id}/steer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "SteerExecutionResponse")]
+pub struct SteerExecutionResponseSchema {
+    pub status: String,
+    pub execution_id: String,
+    pub attempt_id: String,
+    pub seq: u64,
+    pub guidance_bytes: u64,
+    pub guidance_digest: String,
+    pub delivered: bool,
+}
+
+/// Per-stage comparison summary inside `ExecutionComparisonItem`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ExecutionComparisonStageSummary")]
+pub struct ExecutionComparisonStageSummarySchema {
+    pub stage: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reported: Option<String>,
+    pub cost_micro_usd: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// One execution's comparison entry in `GET /api/v1/executions/compare`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ExecutionComparisonItem")]
+pub struct ExecutionComparisonItemSchema {
+    pub execution_id: String,
+    pub workflow_name: String,
+    pub status: ExecutionStatusSchema,
+    pub submitted_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub stage_count: usize,
+    pub completed_stages: usize,
+    pub failed_stages: usize,
+    pub cost_micro_usd: u64,
+    pub gateway_settled_micro_usd: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub steering_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub stages: Vec<ExecutionComparisonStageSummarySchema>,
+}
+
+/// Per-stage output diff across compared executions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ExecutionComparisonOutputDiff")]
+pub struct ExecutionComparisonOutputDiffSchema {
+    pub stage: String,
+    pub identical: bool,
+    pub values: BTreeMap<String, Value>,
+}
+
+/// Aggregate delta summary across compared executions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ExecutionComparisonDelta")]
+pub struct ExecutionComparisonDeltaSchema {
+    pub baseline_execution_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastest_execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slowest_execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_spread_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowest_cost_execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_cost_execution_id: Option<String>,
+    pub cost_spread_micro_usd: u64,
+    pub token_spread: u64,
+    pub all_same_status: bool,
+    #[serde(default)]
+    pub differing_output_stages: Vec<String>,
+    #[serde(default)]
+    pub output_diffs: Vec<ExecutionComparisonOutputDiffSchema>,
+}
+
+/// Response body of `GET /api/v1/executions/compare`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ExecutionComparisonResponse")]
+pub struct ExecutionComparisonResponseSchema {
+    pub executions: Vec<ExecutionComparisonItemSchema>,
+    pub delta: ExecutionComparisonDeltaSchema,
 }
 
 /// Request body for `POST /api/v1/executions/{id}/reject`.
@@ -743,14 +881,32 @@ fn collect_component_schemas() -> BTreeMap<String, Value> {
     register_schema::<StageLogTail>(&mut schemas, "StageLogTail");
     register_schema::<ExecutionTimelineResponse>(&mut schemas, "ExecutionTimelineResponse");
     register_schema::<ExecutionDiffResponse>(&mut schemas, "ExecutionDiffResponse");
+    register_schema::<ExecutionComparisonStageSummarySchema>(
+        &mut schemas,
+        "ExecutionComparisonStageSummary",
+    );
+    register_schema::<ExecutionComparisonItemSchema>(&mut schemas, "ExecutionComparisonItem");
+    register_schema::<ExecutionComparisonOutputDiffSchema>(
+        &mut schemas,
+        "ExecutionComparisonOutputDiff",
+    );
+    register_schema::<ExecutionComparisonDeltaSchema>(&mut schemas, "ExecutionComparisonDelta");
+    register_schema::<ExecutionComparisonResponseSchema>(
+        &mut schemas,
+        "ExecutionComparisonResponse",
+    );
 
-    // Approvals & workspace landing actions
+    // Approvals, steering & workspace landing actions
     register_schema::<PendingCapsuleGateSchema>(&mut schemas, "PendingCapsuleGate");
     register_schema::<PendingWorkspaceEffectGateSchema>(&mut schemas, "PendingWorkspaceEffectGate");
     register_schema::<PendingExpansionGateSchema>(&mut schemas, "PendingExpansionGate");
     register_schema::<PendingApprovalSchema>(&mut schemas, "PendingApproval");
     register_schema::<ApproveExecutionRequestSchema>(&mut schemas, "ApproveExecutionRequest");
     register_schema::<ApproveExecutionResponseSchema>(&mut schemas, "ApproveExecutionResponse");
+    register_schema::<ApproveGateRequestSchema>(&mut schemas, "ApproveGateRequest");
+    register_schema::<ApproveGateResponseSchema>(&mut schemas, "ApproveGateResponse");
+    register_schema::<SteerExecutionRequestSchema>(&mut schemas, "SteerExecutionRequest");
+    register_schema::<SteerExecutionResponseSchema>(&mut schemas, "SteerExecutionResponse");
     register_schema::<RejectExecutionRequestSchema>(&mut schemas, "RejectExecutionRequest");
     register_schema::<RejectExecutionResponseSchema>(&mut schemas, "RejectExecutionResponse");
     register_schema::<PromoteExecutionResponseSchema>(&mut schemas, "PromoteExecutionResponse");
@@ -912,6 +1068,34 @@ fn add_execution_paths(paths: &mut Map<String, Value>) {
     );
 
     paths.insert(
+        "/api/v1/executions/compare".to_owned(),
+        json!({
+            "get": {
+                "operationId": "compareExecutions",
+                "summary": "Compare 2..=16 unique executions side-by-side (status, duration, cost, tokens, stage outputs).",
+                "parameters": [
+                    {
+                        "name": "ids",
+                        "in": "query",
+                        "required": true,
+                        "description": "Comma-separated list of 2..=16 unique execution ULIDs.",
+                        "schema": { "type": "string" },
+                    },
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Side-by-side execution comparison.",
+                        "content": json_content(ref_schema("ExecutionComparisonResponse")),
+                    },
+                    "400": error_response("Invalid, duplicate, or out-of-range execution ids."),
+                    "401": error_response("Unauthorized."),
+                    "404": error_response("One or more executions not found."),
+                },
+            }
+        }),
+    );
+
+    paths.insert(
         "/api/v1/executions/{id}".to_owned(),
         json!({
             "get": {
@@ -1050,6 +1234,32 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
     );
 
     paths.insert(
+        "/api/v1/executions/{id}/steer".to_owned(),
+        json!({
+            "post": {
+                "operationId": "steerExecution",
+                "summary": "Durably record bounded live steering guidance (<= 16 KiB) and route it to the active interactive agent attempt (requires Operator scope).",
+                "parameters": [path_id_param()],
+                "requestBody": {
+                    "required": true,
+                    "content": json_content(ref_schema("SteerExecutionRequest")),
+                },
+                "responses": {
+                    "200": {
+                        "description": "Steering recorded and routed.",
+                        "content": json_content(ref_schema("SteerExecutionResponse")),
+                    },
+                    "400": error_response("Invalid execution id or guidance exceeds 16 KiB / NUL / empty."),
+                    "401": error_response("Unauthorized."),
+                    "403": error_response("Insufficient token scope."),
+                    "404": error_response("Execution not found."),
+                    "409": error_response("Execution has no active interactive agent attempt."),
+                },
+            }
+        }),
+    );
+
+    paths.insert(
         "/api/v1/executions/{id}/cancel".to_owned(),
         json!({
             "post": {
@@ -1177,6 +1387,40 @@ fn add_control_and_stream_paths(paths: &mut Map<String, Value>) {
                         })),
                     },
                     "401": error_response("Unauthorized."),
+                },
+            }
+        }),
+    );
+
+    paths.insert(
+        "/api/v1/approvals/{gate_id}/approve".to_owned(),
+        json!({
+            "post": {
+                "operationId": "approveGate",
+                "summary": "Approve a parked approval gate by gate ULID with optional bounded operator guidance (requires Operator scope).",
+                "parameters": [
+                    {
+                        "name": "gate_id",
+                        "in": "path",
+                        "required": true,
+                        "description": "Approval gate / assignment ULID.",
+                        "schema": { "type": "string" },
+                    },
+                ],
+                "requestBody": {
+                    "required": false,
+                    "content": json_content(ref_schema("ApproveGateRequest")),
+                },
+                "responses": {
+                    "200": {
+                        "description": "Gate approved.",
+                        "content": json_content(ref_schema("ApproveGateResponse")),
+                    },
+                    "400": error_response("Invalid gate id or guidance exceeds 16 KiB / NUL / empty."),
+                    "401": error_response("Unauthorized."),
+                    "403": error_response("Insufficient token scope."),
+                    "404": error_response("Approval gate not found."),
+                    "409": error_response("Gate conflict."),
                 },
             }
         }),

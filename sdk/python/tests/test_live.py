@@ -89,6 +89,12 @@ class KataSdkUnitTests(unittest.TestCase):
                 client.execution_graph(bad_id)
             with self.assertRaisesRegex(KataError, "execution_id"):
                 client.cancel(bad_id)
+            with self.assertRaisesRegex(KataError, "execution_id"):
+                client.steer_execution(bad_id, "guide")
+            with self.assertRaisesRegex(KataError, "gate_id"):
+                client.approve_gate(bad_id, guidance="guide")
+        with self.assertRaisesRegex(KataError, "between 2 and 16"):
+            client.compare_executions(["only-one"])
 
     def test_validates_source_bundle_paths_subworkflows_and_hex(self) -> None:
         src = 's = stage(id = "s", prompt = "ok")\nworkflow("w", root = [s])\n'
@@ -363,6 +369,20 @@ class KataSdkLiveE2ETests(unittest.TestCase):
                 bad_stream.close()
         self.assertEqual(ctx_bad_status.exception.status, 400)
         self.assertEqual(ctx_bad_status.exception.code, "bad_request")
+
+    def test_compare_executions_and_steer_conflict(self) -> None:
+        assert COMPLETED_EXEC_ID is not None
+        assert DIFF_EXEC_ID is not None
+        cmp = self.client.compare_executions([COMPLETED_EXEC_ID, DIFF_EXEC_ID])
+        self.assertEqual(len(cmp.executions), 2)
+        self.assertEqual(cmp.executions[0].execution_id, COMPLETED_EXEC_ID)
+        self.assertEqual(cmp.executions[1].execution_id, DIFF_EXEC_ID)
+        self.assertEqual(cmp.delta.baseline_execution_id, COMPLETED_EXEC_ID)
+
+        with self.assertRaises(KataApiError) as ctx_steer:
+            self.client.steer_execution(COMPLETED_EXEC_ID, "terminal steer check")
+        self.assertEqual(ctx_steer.exception.status, 409)
+        self.assertEqual(ctx_steer.exception.code, "conflict")
 
 
 if __name__ == "__main__":

@@ -155,6 +155,74 @@ export interface ExecutionDiffResponse {
   total_bytes?: number | null;
 }
 
+export interface SteerExecutionResponse {
+  status: string;
+  execution_id: string;
+  attempt_id: string;
+  seq: number;
+  guidance_bytes: number;
+  guidance_digest: string;
+  delivered: boolean;
+}
+
+export interface ExecutionComparisonStageSummary {
+  stage: string;
+  status: string;
+  model_reported?: string | null;
+  cost_micro_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export interface ExecutionComparisonItem {
+  execution_id: string;
+  workflow_name: string;
+  status: ExecutionStatus;
+  submitted_at_ms: number;
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+  duration_ms?: number | null;
+  stage_count: number;
+  completed_stages: number;
+  failed_stages: number;
+  cost_micro_usd: number;
+  gateway_settled_micro_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_cache_write_tokens: number;
+  total_tokens: number;
+  steering_count: number;
+  error?: string | null;
+  outputs?: Record<string, unknown> | null;
+  stages: ExecutionComparisonStageSummary[];
+}
+
+export interface ExecutionComparisonOutputDiff {
+  stage: string;
+  identical: boolean;
+  values: Record<string, unknown>;
+}
+
+export interface ExecutionComparisonDelta {
+  baseline_execution_id: string;
+  fastest_execution_id?: string | null;
+  slowest_execution_id?: string | null;
+  duration_spread_ms?: number | null;
+  lowest_cost_execution_id?: string | null;
+  highest_cost_execution_id?: string | null;
+  cost_spread_micro_usd: number;
+  token_spread: number;
+  all_same_status: boolean;
+  differing_output_stages: string[];
+  output_diffs: ExecutionComparisonOutputDiff[];
+}
+
+export interface ExecutionComparisonResponse {
+  executions: ExecutionComparisonItem[];
+  delta: ExecutionComparisonDelta;
+}
+
 export interface ParkedExecution {
   status: string;
   parked_ref: string;
@@ -412,11 +480,38 @@ export class KataApiClient {
     });
   }
 
-  approve(executionId: string, assignmentId: string): Promise<unknown> {
+  approve(executionId: string, assignmentId: string, guidance?: string): Promise<unknown> {
+    const body: { assignment_id: string; guidance?: string } = { assignment_id: assignmentId };
+    if (guidance !== undefined && guidance.trim() !== "") {
+      body.guidance = guidance;
+    }
     return this.request(`/executions/${encodeURIComponent(executionId)}/approve`, {
       method: "POST",
-      body: JSON.stringify({ assignment_id: assignmentId }),
+      body: JSON.stringify(body),
     });
+  }
+
+  approveGate(gateId: string, guidance?: string): Promise<unknown> {
+    const body: { guidance?: string } = {};
+    if (guidance !== undefined && guidance.trim() !== "") {
+      body.guidance = guidance;
+    }
+    return this.request(`/approvals/${encodeURIComponent(gateId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  steer(executionId: string, guidance: string): Promise<SteerExecutionResponse> {
+    return this.request(`/executions/${encodeURIComponent(executionId)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ guidance }),
+    });
+  }
+
+  compareExecutions(ids: string[]): Promise<ExecutionComparisonResponse> {
+    const params = new URLSearchParams({ ids: ids.join(",") });
+    return this.request(`/executions/compare?${params.toString()}`);
   }
 
   reject(executionId: string, assignmentId: string, reason: string): Promise<unknown> {

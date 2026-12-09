@@ -11,7 +11,7 @@ use kata_types::agent::{SESSION_EVIDENCE_EVENTS, SessionEvidence, SessionEvidenc
 use kata_types::redaction::{LiftedSecrets, RollingScrub, elide};
 use nanocode_backend_codex::events::{
     AgentEvent, AgentEventKind, AssistantDelta, ModelCallCompleted, ModelCallFailed, RunError,
-    ToolCall, ToolNotification,
+    RunSteered, ToolCall, ToolNotification,
 };
 use smol_str::SmolStr;
 
@@ -218,6 +218,18 @@ impl Observed {
                     );
                 }
             }
+            AgentEventKind::RunSteered => {
+                let Ok(steered) = event.decode_payload::<RunSteered>() else {
+                    return;
+                };
+                let (seq, bytes) = parse_steer_message_id(
+                    steered.message_id.as_deref(),
+                    u64::from(steered.steer_index),
+                    u64::try_from(steered.instruction_bytes).unwrap_or(u64::MAX),
+                );
+                self.record(SessionEvidenceEvent::SteeringApplied { seq, bytes });
+                observe("steering_applied", Some(format!("seq={seq} bytes={bytes}")));
+            }
             AgentEventKind::RunError | AgentEventKind::RunFailed => {
                 self.record(SessionEvidenceEvent::Notice {
                     method: SmolStr::new_static("run.error"),
@@ -231,6 +243,28 @@ impl Observed {
             _ => {}
         }
     }
+}
+
+/// Decode `harness_runner`'s `<seq>:<raw_bytes>` steering correlation id,
+/// falling back cleanly to nanocode's `(steer_index, instruction_bytes)` if
+/// another producer supplied a different id format.
+fn parse_steer_message_id(
+    message_id: Option<&str>,
+    fallback_seq: u64,
+    fallback_bytes: u64,
+) -> (u64, u64) {
+    let Some(id) = message_id else {
+        return (fallback_seq, fallback_bytes);
+    };
+    if let Some((seq_str, bytes_str)) = id.split_once(':')
+        && let (Ok(seq), Ok(bytes)) = (seq_str.parse::<u64>(), bytes_str.parse::<u64>())
+    {
+        return (seq, bytes);
+    }
+    if let Ok(seq) = id.parse::<u64>() {
+        return (seq, fallback_bytes);
+    }
+    (fallback_seq, fallback_bytes)
 }
 
 /// The fields of a `tool.result` kata records, in either kind's payload: the
@@ -944,5 +978,34 @@ mod tests {
                 "{cuts:?}: the chunks read back redacted, in order"
             );
         }
+    }
+
+    #[test]
+    fn run_steered_records_steering_applied_and_milestone_observation() {
+        use kata_types::agent::SessionEvidenceEvent;
+
+        let classes = Arc::new(Classes::default());
+        let sink: Arc<dyn SessionProgressSink> = classes.clone();
+        let mut observed = Observed::default();
+        observed.fold(
+            &event(
+                "run.steered",
+                json!({
+                    "steer_index": 1,
+                    "instruction_bytes": 64,
+                    "message_id": "7:38",
+                }),
+            ),
+            &LiftedSecrets::none(),
+            Some(&sink),
+        );
+        assert_eq!(
+            observed.take_evidence().events,
+            [SessionEvidenceEvent::SteeringApplied { seq: 7, bytes: 38 }]
+        );
+        assert_eq!(
+            *classes.0.lock().expect("classes lock"),
+            [("steering_applied", ObservationClass::Milestone)]
+        );
     }
 }

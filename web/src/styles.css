@@ -678,6 +678,53 @@ pre.log-box.stderr {
   gap: 8px;
 }
 
+.steer-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-card { border-color: rgba(245, 158, 11, 0.45); }
+
+.steer-row {
+  display: flex;
+  gap: 6px;
+}
+
+.steer-input, .steer-textarea {
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.steer-textarea { resize: vertical; }
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-family: ui-monospace, monospace;
+}
+
+.compare-table th, .compare-table td {
+  text-align: left;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.compare-table th { color: var(--muted); font-weight: 600; }
+.tl-row.kind-steering_recorded, .tl-row.kind-steering_applied { border-left-color: var(--amber); }
+.tl-kind.kind-steering_recorded, .tl-kind.kind-steering_applied { color: #fcd34d; }
+
 @media (max-width: 1120px) {
   .workspace {
     grid-template-columns: 240px 1fr;

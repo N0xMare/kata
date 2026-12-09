@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ulid::Ulid;
 
+pub use crate::steering::SteeringRecorded;
+
 /// Role kind for an observed agent invocation under a workflow stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

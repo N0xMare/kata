@@ -5,6 +5,7 @@
 mod api_token;
 mod cockpit;
 mod context;
+mod eval;
 mod evidence;
 mod init;
 mod lsp;
@@ -247,10 +248,30 @@ pub enum Command {
         #[arg(long, default_value = "7d")]
         since: String,
     },
-    /// Steering/evidence commands backed by the running Kata API node.
+    /// Run an A/B evaluation matrix across named variant input sets and compare results.
+    Eval {
+        /// Workflow name, `.star` file path, or pre-packed `.json` SourceBundle.
+        workflow: String,
+        /// Path to a JSON array of 2..=16 named variant input objects
+        /// (`[{"name": "sonnet", "inputs": {...}}, ...]`).
+        #[arg(long)]
+        matrix: PathBuf,
+        /// Wait until every submitted variant execution reaches a terminal status.
+        #[arg(long)]
+        wait: bool,
+        /// Emit machine-readable JSON comparison output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Steer an active execution live (`kata steer <exec-id> <guidance>`), or run
+    /// steering/evidence subcommands.
     Steer {
         #[command(subcommand)]
-        cmd: SteerCmd,
+        cmd: Option<SteerCmd>,
+        /// Execution ULID to steer live (when no subcommand is given).
+        execution_id: Option<String>,
+        /// Bounded operator steering guidance (`<= 16 KiB`, non-empty).
+        guidance: Option<String>,
     },
     /// Native memory/context commands backed by the running Kata API node.
     Memory {
@@ -313,12 +334,17 @@ pub enum Command {
     },
     /// Resume a paused execution immediately.
     Resume { execution_id: String },
-    /// Approve a parked execution gate.
+    /// Approve a parked execution gate (with optional bounded operator guidance).
     Approve {
+        /// Execution ULID or approval gate (assignment) ULID.
         execution_id: String,
         /// Optional assignment ID (auto-resolved when the execution has exactly
-        /// one pending approval gate).
+        /// one pending approval gate, or omitted when passing a gate ID directly).
         assignment_id: Option<String>,
+        /// Optional bounded operator guidance (`<= 16 KiB`) attached durably to
+        /// the approval decision.
+        #[arg(long)]
+        guidance: Option<String>,
     },
     /// Reject a parked execution gate.
     Reject {
@@ -621,9 +647,61 @@ fn dispatch(cli: Cli) -> Result<()> {
             let api_url = resolve_api_url(api_url_opt, context_opt)?;
             operator::run_usage_cmd(&api_url, &since, format)
         }
-        Command::Steer { cmd } => {
+        Command::Eval {
+            workflow,
+            matrix,
+            wait,
+            json,
+        } => block_on(async {
+            let client = build_client(api_url_opt, context_opt)?;
+            eval::run_eval_cmd(&client, workflow, &matrix, wait, json, format).await
+        }),
+        Command::Steer {
+            cmd: Some(sub),
+            execution_id: None,
+            guidance: None,
+        } => {
             let api_url = resolve_api_url(api_url_opt, context_opt)?;
-            operator::run_steer_cmd(&api_url, cmd)
+            operator::run_steer_cmd(&api_url, sub)
+        }
+        Command::Steer {
+            cmd: Some(_), ..
+        } => Err(OpError::usage(
+            "cannot combine a `steer` subcommand with positional `<execution_id> <guidance>` arguments",
+        )
+        .into()),
+        Command::Steer {
+            cmd: None,
+            execution_id,
+            guidance,
+        } => {
+            let execution_id = execution_id.ok_or_else(|| {
+                OpError::usage(
+                    "specify `<execution_id> <guidance>` or a `steer` subcommand \
+                     (e.g. `kata steer <exec-id> \"focus on tests\"`)",
+                )
+            })?;
+            let guidance = guidance.ok_or_else(|| {
+                OpError::usage("`kata steer <execution_id> <guidance>` requires guidance text")
+            })?;
+            kata_types::steering::validate_steering_guidance(&guidance)
+                .map_err(OpError::usage)?;
+            block_on(async {
+                let client = build_client(api_url_opt, context_opt)?;
+                let resp = client.steer_execution(&execution_id, &guidance).await?;
+                match format {
+                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
+                    OutputFormat::Human => println!(
+                        "steered {} (attempt={}, seq={}, bytes={}, delivered={})",
+                        resp.execution_id,
+                        resp.attempt_id,
+                        resp.seq,
+                        resp.guidance_bytes,
+                        resp.delivered
+                    ),
+                }
+                Ok(())
+            })
         }
         Command::Memory { cmd } => {
             let api_url = resolve_api_url(api_url_opt, context_opt)?;
@@ -849,23 +927,75 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Approve {
             execution_id,
             assignment_id,
-        } => block_on(async {
-            let client = build_client(api_url_opt, context_opt)?;
-            let assignment_id =
-                resolve_gate_assignment_id(&client, &execution_id, assignment_id).await?;
-            client.approve(&execution_id, &assignment_id).await?;
-            match format {
-                OutputFormat::Json => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "approved": execution_id,
-                        "assignment_id": assignment_id,
-                    }))?
-                ),
-                OutputFormat::Human => println!("approved {execution_id} ({assignment_id})"),
+            guidance,
+        } => {
+            if let Some(text) = guidance.as_deref() {
+                kata_types::steering::validate_steering_guidance(text)
+                    .map_err(OpError::usage)?;
             }
-            Ok(())
-        }),
+            block_on(async {
+                let client = build_client(api_url_opt, context_opt)?;
+                if let Some(explicit_assignment) = assignment_id {
+                    client
+                        .approve_with_guidance(
+                            &execution_id,
+                            &explicit_assignment,
+                            guidance.as_deref(),
+                        )
+                        .await?;
+                    match format {
+                        OutputFormat::Json => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "approved": execution_id,
+                                "assignment_id": explicit_assignment,
+                                "guidance_attached": guidance.is_some(),
+                            }))?
+                        ),
+                        OutputFormat::Human => {
+                            println!("approved {execution_id} ({explicit_assignment})");
+                        }
+                    }
+                    return Ok(());
+                }
+                let approvals = client.list_approvals().await?;
+                if let Some(gate) = approvals
+                    .iter()
+                    .find(|gate| gate.assignment_id == execution_id)
+                {
+                    let resp = client
+                        .approve_gate_with_guidance(&gate.assignment_id, guidance.as_deref())
+                        .await?;
+                    match format {
+                        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
+                        OutputFormat::Human => println!(
+                            "approved {} ({})",
+                            gate.execution_id, gate.assignment_id
+                        ),
+                    }
+                    return Ok(());
+                }
+                let resolved_assignment =
+                    resolve_gate_assignment_id(&client, &execution_id, None).await?;
+                client
+                    .approve_with_guidance(&execution_id, &resolved_assignment, guidance.as_deref())
+                    .await?;
+                match format {
+                    OutputFormat::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "approved": execution_id,
+                            "assignment_id": resolved_assignment,
+                            "guidance_attached": guidance.is_some(),
+                        }))?
+                    ),
+                    OutputFormat::Human => {
+                        println!("approved {execution_id} ({resolved_assignment})");
+                    }
+                }
+                Ok(())
+            })
+        }
         Command::Reject {
             execution_id,
             assignment_id,

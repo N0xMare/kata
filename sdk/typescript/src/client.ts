@@ -7,6 +7,7 @@
 import { buildSourceBundle, type BuildSourceBundleOptions } from "./bundle.ts";
 import type {
   ApproveExecutionResponse,
+  ApproveGateResponse,
   AuditEntry,
   CancelExecutionResponse,
   CheckOpEnvelope,
@@ -14,6 +15,7 @@ import type {
   CreateExecutionRequest,
   CreateExecutionResponse,
   DeploymentFactsDocument,
+  ExecutionComparisonResponse,
   ExecutionDiffResponse,
   ExecutionEscrowSummary,
   ExecutionGraph,
@@ -33,6 +35,7 @@ import type {
   ResumeExecutionResponse,
   SourceBundle,
   SseEventFrame,
+  SteerExecutionResponse,
   SystemStatus,
   VersionInfo,
   WorkerSnapshot,
@@ -471,6 +474,15 @@ export class KataClient {
     );
   }
 
+  /** `GET /api/v1/executions/compare?ids=...`. */
+  async compareExecutions(ids: readonly string[]): Promise<ExecutionComparisonResponse> {
+    if (ids.length < 2 || ids.length > 16) {
+      throw new KataError("compareExecutions requires between 2 and 16 execution IDs");
+    }
+    const query = new URLSearchParams({ ids: ids.join(",") });
+    return this.requestJson<ExecutionComparisonResponse>("GET", "/executions/compare", { query });
+  }
+
   /** `GET /api/v1/approvals`. */
   async listApprovals(): Promise<PendingApproval[]> {
     return this.requestJson<PendingApproval[]>("GET", "/approvals");
@@ -498,11 +510,38 @@ export class KataClient {
   }
 
   /** `POST /api/v1/executions/{id}/approve`. */
-  async approve(executionId: string, assignmentId: string): Promise<ApproveExecutionResponse> {
+  async approve(
+    executionId: string,
+    assignmentId: string,
+    guidance?: string,
+  ): Promise<ApproveExecutionResponse> {
+    const body: { assignment_id: string; guidance?: string } = { assignment_id: assignmentId };
+    if (guidance !== undefined) {
+      body.guidance = guidance;
+    }
     return this.requestJson<ApproveExecutionResponse>(
       "POST",
       `/executions/${encodePathSegment(executionId, "executionId")}/approve`,
-      { body: { assignment_id: assignmentId } },
+      { body },
+    );
+  }
+
+  /** `POST /api/v1/approvals/{gate_id}/approve`. */
+  async approveGate(gateId: string, guidance?: string): Promise<ApproveGateResponse> {
+    const body: { guidance?: string } = guidance !== undefined ? { guidance } : {};
+    return this.requestJson<ApproveGateResponse>(
+      "POST",
+      `/approvals/${encodePathSegment(gateId, "gateId")}/approve`,
+      { body },
+    );
+  }
+
+  /** `POST /api/v1/executions/{id}/steer`. */
+  async steerExecution(executionId: string, guidance: string): Promise<SteerExecutionResponse> {
+    return this.requestJson<SteerExecutionResponse>(
+      "POST",
+      `/executions/${encodePathSegment(executionId, "executionId")}/steer`,
+      { body: { guidance } },
     );
   }
 

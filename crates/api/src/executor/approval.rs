@@ -241,22 +241,133 @@ impl WorkflowExecutor {
     /// [`Self::require_running_lifecycle_for_dispatch`] (`PolicyDenied`, a 412). A capsule gate with NO proved principal is refused
     /// `approval_principal_unproven`; an assignment no deciding plane holds as a
     /// gate is refused `approval_gate_not_parked`.
+    /// Resolve the owning execution id of a gate (`assignment_id`) across every
+    /// deciding plane, for `POST /api/v1/approvals/{gate_id}/approve`.
+    pub fn gate_execution_id(&self, gate_id: Ulid) -> Result<Ulid, ExecutorError> {
+        let unreadable = |error: kata_types::error::KataError| {
+            let error = ExecutorError::DurabilityFailed(format!(
+                "read authoritative assignment before resolving gate {gate_id}: {error}"
+            ));
+            self.report_fatal(format!(
+                "dispatch assignment authority read failed: {error}"
+            ));
+            error
+        };
+        if let Some(owner) = self
+            .dispatcher
+            .capsule_attempt_execution(gate_id)
+            .map_err(unreadable)?
+        {
+            return Ok(owner);
+        }
+        if let Some(owner) = self
+            .execution_lifecycle
+            .db()
+            .workspace_effect_attempt(gate_id)
+            .map_err(unreadable)?
+        {
+            return Ok(owner);
+        }
+        if let Some(owner) = self
+            .execution_lifecycle
+            .db()
+            .expansion_attempt(gate_id)
+            .map_err(unreadable)?
+        {
+            return Ok(owner);
+        }
+        if let Some(held) =
+            deciding_plane_assignment(&self.dispatcher, gate_id).map_err(unreadable)?
+        {
+            return Ok(held.execution_id);
+        }
+        Err(ExecutorError::approval(
+            ApprovalFailure::UnknownAssignment,
+            format!("dispatcher: approve on unknown approval gate {gate_id}"),
+        ))
+    }
+
+    /// Build checked external-input evidence rows for any approval-guidance
+    /// channels declared by the execution's checked program so downstream stages
+    /// consume operator approval guidance deterministically on run and replay.
+    fn approval_guidance_external_inputs(
+        &self,
+        execution_id: Ulid,
+        assignment_id: Ulid,
+        guidance: &str,
+    ) -> Vec<ExecutionExternalInputEvidence> {
+        let Ok(Some(program)) = self.load_durable_execution_program(execution_id) else {
+            return Vec::new();
+        };
+        let digest = kata_types::steering::steering_guidance_digest(guidance);
+        let at_ms = now_ms();
+        program
+            .external_input_channels
+            .channels
+            .iter()
+            .filter(|channel| {
+                kata_types::steering::APPROVAL_GUIDANCE_CHANNELS.contains(&channel.id.as_str())
+            })
+            .map(|channel| ExecutionExternalInputEvidence {
+                schema_version: EXTERNAL_INPUT_EVIDENCE_SCHEMA_VERSION,
+                id: format!("approval:{assignment_id}"),
+                channel: channel.id.to_string(),
+                source: Some("approval_gate".to_owned()),
+                target_stage: channel.stage.as_ref().map(|s| s.0.to_string()),
+                text: guidance.to_owned(),
+                payload: Some(serde_json::json!({
+                    "assignment_id": assignment_id.to_string(),
+                    "guidance_bytes": guidance.len(),
+                    "guidance_digest": digest,
+                })),
+                projection: external_input_projection(channel.id.as_str(), guidance),
+                appended_at_ms: at_ms,
+            })
+            .collect()
+    }
+
     pub async fn approve(
         &self,
         execution_id: Ulid,
         assignment_id: Ulid,
         principal: Option<&kata_types::approval::ApprovalPrincipal>,
     ) -> Result<(), ExecutorError> {
+        self.approve_with_guidance(execution_id, assignment_id, principal, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Operator-driven approval of a parked assignment with optional bounded
+    /// operator guidance (`<= 16 KiB`, non-empty, no NUL).
+    pub async fn approve_with_guidance(
+        &self,
+        execution_id: Ulid,
+        assignment_id: Ulid,
+        principal: Option<&kata_types::approval::ApprovalPrincipal>,
+        guidance: Option<&str>,
+    ) -> Result<Option<kata_types::steering::ExecutionSteeringEvidence>, ExecutorError> {
+        if let Some(text) = guidance {
+            kata_types::steering::validate_steering_guidance(text)
+                .map_err(ExecutorError::InvalidDefinition)?;
+        }
         let _admission = self.enter_admission()?;
         let route = self.gate_route("approve", execution_id, assignment_id)?;
         self.require_running_lifecycle_for_dispatch(execution_id, "approving assignment")?;
+        let extra_external_inputs = guidance
+            .map(|text| self.approval_guidance_external_inputs(execution_id, assignment_id, text))
+            .unwrap_or_default();
         match route {
             GateRoute::Capsule => match capsule_principal(principal) {
                 Ok(principal) => self
                     .dispatcher
-                    .approve_capsule_gate(assignment_id, principal)
+                    .approve_capsule_gate_with_guidance(
+                        assignment_id,
+                        principal,
+                        guidance,
+                        extra_external_inputs,
+                    )
                     .await
-                    .map(|_| ()),
+                    .map(|(_, steering)| steering),
                 Err(refusal) => Err(refusal),
             },
             GateRoute::WorkspaceEffect => {
@@ -277,7 +388,22 @@ impl WorkflowExecutor {
                         kata_core::operational::WorkspaceEffectVerdict::Approve,
                         provider,
                         self.forge.as_ref(),
-                    )
+                    )?;
+                    match guidance {
+                        Some(text) => self
+                            .dispatcher
+                            .record_steering_evidence(
+                                execution_id,
+                                kata_types::steering::SteeringKind::ApprovalGuidance,
+                                Some(assignment_id),
+                                text,
+                                Some(principal),
+                                None,
+                                extra_external_inputs,
+                            )
+                            .map(Some),
+                        None => Ok(None),
+                    }
                 })
             }
             GateRoute::Expansion => capsule_principal(principal).and_then(|principal| {
@@ -285,7 +411,22 @@ impl WorkflowExecutor {
                     assignment_id,
                     principal,
                     kata_core::operational::ExpansionVerdict::Approve,
-                )
+                )?;
+                match guidance {
+                    Some(text) => self
+                        .dispatcher
+                        .record_steering_evidence(
+                            execution_id,
+                            kata_types::steering::SteeringKind::ApprovalGuidance,
+                            Some(assignment_id),
+                            text,
+                            Some(principal),
+                            None,
+                            extra_external_inputs,
+                        )
+                        .map(Some),
+                    None => Ok(None),
+                }
             }),
             GateRoute::Residual => {
                 return Err(ExecutorError::approval(
@@ -300,6 +441,46 @@ impl WorkflowExecutor {
             }
         }
         .map_err(approval_door_error)
+    }
+
+    /// Durably persist live steering guidance (`<= 16 KiB`, non-empty, no NUL)
+    /// and transmit `WorkerControl::Steer` to the worker holding the active
+    /// interactive agent attempt for `execution_id`.
+    pub async fn steer_execution(
+        &self,
+        execution_id: Ulid,
+        guidance: &str,
+        principal: Option<&kata_types::approval::ApprovalPrincipal>,
+    ) -> Result<kata_types::steering::SteerExecutionResponse, ExecutorError> {
+        kata_types::steering::validate_steering_guidance(guidance)
+            .map_err(ExecutorError::InvalidDefinition)?;
+        let _admission = self.enter_admission()?;
+        let record = self
+            .try_get_execution_by_ulid(execution_id)?
+            .ok_or_else(|| ExecutorError::ExecutionNotFound(execution_id.to_string()))?;
+        if record.is_terminal() {
+            return Err(ExecutorError::approval(
+                ApprovalFailure::Conflict,
+                format!(
+                    "{}: execution {execution_id} is already terminal ({})",
+                    kata_types::steering::STEER_NO_ACTIVE_ATTEMPT,
+                    record.status.as_tag()
+                ),
+            ));
+        }
+        self.dispatcher
+            .steer_execution(execution_id, guidance, principal)
+            .await
+            .map_err(|error| {
+                let message = error.to_string();
+                if message.contains(kata_types::steering::STEER_NO_ACTIVE_ATTEMPT) {
+                    ExecutorError::approval(ApprovalFailure::Conflict, message)
+                } else if matches!(error, kata_types::error::KataError::Validation(_)) {
+                    ExecutorError::InvalidDefinition(message)
+                } else {
+                    ExecutorError::DurabilityFailed(message)
+                }
+            })
     }
 
     /// Operator-driven rejection of a parked assignment. Validates the

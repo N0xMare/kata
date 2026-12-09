@@ -59,6 +59,25 @@ const TOOL_OUTBOUND_FRAMES: usize = 16;
 /// socketpair.
 const TOOL_INBOUND_FRAMES: usize = 64;
 
+/// Bounded FIFO queue depth for live `WorkerToHarness::SteerTurn` instructions
+/// waiting for the next turn boundary.
+const MAX_QUEUED_STEERS: usize = 64;
+
+/// One validated operator steering instruction received over Harness Protocol v2.
+struct QueuedSteer {
+    seq: u64,
+    guidance: String,
+}
+
+/// Format an operator steering instruction for nanocode's turn-boundary steer
+/// queue, encoding `<seq>:<raw_bytes>` into `message_id` so `Observed::fold`
+/// records exact `SessionEvidenceEvent::SteeringApplied { seq, bytes }`.
+fn format_operator_steering(seq: u64, guidance: &str) -> (String, String) {
+    let id = format!("{seq}:{}", guidance.len());
+    let prompt = format!("[Operator Steering #{seq}]\n{guidance}");
+    (id, prompt)
+}
+
 /// Decoded arguments of a single [`WorkerToHarness::RunTurn`].
 struct TurnSpec {
     kind: AdapterKind,
@@ -91,6 +110,7 @@ where
     let (relay_out_tx, relay_out_rx) = mpsc::channel::<HarnessToWorker>(RELAY_OUTBOUND_FRAMES);
     let (tool_out_tx, tool_out_rx) = mpsc::channel::<LocalToToolhost>(TOOL_OUTBOUND_FRAMES);
     let (tool_in_tx, tool_in_rx) = mpsc::channel::<ToolhostFrame>(TOOL_INBOUND_FRAMES);
+    let (steer_tx, steer_rx) = mpsc::channel::<QueuedSteer>(MAX_QUEUED_STEERS);
     let (run_turn_tx, run_turn_rx) = oneshot::channel::<TurnSpec>();
 
     let writer_handle = tokio::spawn(write_socketpair(writer, relay_out_rx, tool_out_rx));
@@ -111,6 +131,7 @@ where
         reader,
         Arc::clone(&relay),
         tool_in_tx,
+        steer_tx,
         run_turn_tx,
         cancel.clone(),
         Arc::clone(&cancel_notify),
@@ -150,6 +171,7 @@ where
         output_bytes: spec.output_bytes,
         cancel,
         cancel_notify,
+        steer_rx,
     };
 
     let outcome = runner.execute(spec).await;
@@ -262,6 +284,7 @@ async fn read_socketpair<R>(
     mut reader: R,
     relay: Arc<RelayClient>,
     tool_in_tx: mpsc::Sender<ToolhostFrame>,
+    steer_tx: mpsc::Sender<QueuedSteer>,
     run_turn_tx: oneshot::Sender<TurnSpec>,
     cancel: CancelToken,
     cancel_notify: Arc<Notify>,
@@ -336,6 +359,11 @@ async fn read_socketpair<R>(
                         WorkerToHarness::Cancel => {
                             cancel.cancel();
                             cancel_notify.notify_waiters();
+                        }
+                        WorkerToHarness::SteerTurn { seq, guidance } => {
+                            if kata_types::steering::validate_steering_guidance(&guidance).is_ok() {
+                                let _ = steer_tx.try_send(QueuedSteer { seq, guidance });
+                            }
                         }
                         other => relay.handle_inbound(other),
                     }
@@ -422,6 +450,7 @@ struct TurnRunner {
     output_bytes: u64,
     cancel: CancelToken,
     cancel_notify: Arc<Notify>,
+    steer_rx: mpsc::Receiver<QueuedSteer>,
 }
 
 impl TurnRunner {
@@ -807,13 +836,19 @@ impl TurnRunner {
             self.gate.close();
             return TurnOutcome::Cancelled { usage: None };
         }
-        let turn = match agent.prompt(text).await {
+        let mut req = nanocode_backend_codex::PromptRequest::new(text);
+        while let Ok(steer) = self.steer_rx.try_recv() {
+            let (id, prompt) = format_operator_steering(steer.seq, &steer.guidance);
+            req = req.carry_steer(id, prompt);
+        }
+        let turn = match agent.prompt(req).await {
             Ok(turn) => turn,
             Err(error) => return self.outcome(None, Err(error)),
         };
         let control = turn.control();
         let mut result = std::pin::pin!(turn.result());
         let mut asked: Option<Stop> = None;
+        let mut steer_open = true;
         let grace = tokio::time::sleep(Duration::from_hours(365 * 24));
         let mut grace = std::pin::pin!(grace);
         let progress = Some(Arc::clone(&self.progress));
@@ -835,6 +870,15 @@ impl TurnRunner {
                 finished = &mut result => break Some(finished),
                 Some(event) = events.recv() => {
                     self.observed.fold(&event, &secrets, progress.as_ref());
+                }
+                steer = self.steer_rx.recv(), if steer_open && asked.is_none() => {
+                    match steer {
+                        Some(steer) => {
+                            let (id, prompt) = format_operator_steering(steer.seq, &steer.guidance);
+                            let _ = control.steer_with_id(id, prompt).await;
+                        }
+                        None => steer_open = false,
+                    }
                 }
                 () = self.latch.wait(), if asked.is_none() => {
                     asked = Some(Stop::Latch);

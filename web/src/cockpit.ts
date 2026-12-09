@@ -1,11 +1,13 @@
 import type {
   CockpitTimelineEvent,
+  ExecutionComparisonResponse,
   ExecutionEscrowSummary,
   SseLedgerPayload,
   SseProgressPayload,
 } from "./api";
 
 export const MAX_LIVE_EVENTS = 250;
+export const MAX_STEERING_GUIDANCE_BYTES = 16_384;
 
 export type DiffLineKind = "file_header" | "hunk" | "add" | "del" | "context";
 
@@ -408,7 +410,9 @@ export function matchesTimelineFilter(
       ev.kind === "model_call" ||
       ev.kind === "code_mode_limit" ||
       ev.kind === "code_mode_interpreter_ended" ||
-      ev.kind === "turn_end"
+      ev.kind === "turn_end" ||
+      ev.kind === "steering_recorded" ||
+      ev.kind === "steering_applied"
     );
   }
   if (kindFilter === "logs") {
@@ -578,4 +582,67 @@ export function parseApiTokenClaims(rawToken: string | null | undefined): TokenP
   } catch {
     return { principal: "token", scope: null, label: "token", spendCapUsd: null };
   }
+}
+
+/**
+ * Validate operator guidance client-side against the exact server-side 16 KiB,
+ * non-empty, no-NUL contract. Returns an error message or `null` when valid.
+ */
+export function validateSteeringGuidance(raw: string): string | null {
+  if (raw.includes("\0")) {
+    return "Guidance must not contain NUL bytes.";
+  }
+  if (raw.trim().length === 0) {
+    return "Guidance must not be empty or whitespace-only.";
+  }
+  const bytes = new TextEncoder().encode(raw).length;
+  if (bytes > MAX_STEERING_GUIDANCE_BYTES) {
+    return `Guidance exceeds 16 KiB limit (${bytes} / ${MAX_STEERING_GUIDANCE_BYTES} bytes).`;
+  }
+  return null;
+}
+
+/**
+ * Render an `ExecutionComparisonResponse` table strictly via `createElement` +
+ * `textContent` — zero `innerHTML`, zero XSS surface.
+ */
+export function renderComparisonTableSafe<E extends SafeDomElement<E>>(
+  doc: SafeDomDocument<E>,
+  container: E,
+  data: ExecutionComparisonResponse,
+  formatDur: (ms: number | null | undefined) => string,
+): void {
+  const table = doc.createElement("table");
+  table.className = "compare-table";
+  const thead = doc.createElement("thead");
+  const headRow = doc.createElement("tr");
+  for (const col of ["Execution", "Status", "Duration", "Stages", "Cost", "Tokens"]) {
+    const th = doc.createElement("th");
+    th.textContent = col;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = doc.createElement("tbody");
+  for (const item of data.executions) {
+    const tr = doc.createElement("tr");
+    const cost = Math.max(item.cost_micro_usd || 0, item.gateway_settled_micro_usd || 0);
+    const cells = [
+      `${item.workflow_name} (${item.execution_id.slice(0, 10)}…)`,
+      item.status,
+      formatDur(item.duration_ms),
+      `${item.completed_stages}/${item.stage_count}`,
+      formatUsd(cost),
+      formatTokens(item.total_tokens),
+    ];
+    for (const val of cells) {
+      const td = doc.createElement("td");
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  container.appendChild(table);
 }

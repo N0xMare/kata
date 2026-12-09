@@ -178,3 +178,23 @@ pub enum ApprovalPrincipal {
     /// A request on a LOOPBACK listener with API auth disabled: no identity was proved.
     UnauthenticatedLoopback,
 }
+
+/// Request body of `POST /api/v1/approvals/{gate_id}/approve`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveGateRequest {
+    /// Optional bounded operator guidance (`<= 16_384` bytes, non-empty, no NUL)
+    /// persisted durably with the approval decision and surfaced to downstream
+    /// stages and audit telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+/// Request body of `POST /api/v1/executions/{id}/approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveExecutionRequest {
+    pub assignment_id: String,
+    /// Optional bounded operator guidance (`<= 16_384` bytes, non-empty, no NUL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}

@@ -186,6 +186,16 @@ pub enum WorkerControl {
         #[serde(default)]
         reason: String,
     },
+    /// Deliver an operator live-steering instruction to an active in-capsule
+    /// interactive agent attempt (Harness Protocol v2).
+    Steer {
+        /// Active attempt ULID string being steered.
+        attempt_id: String,
+        /// Monotonic execution-local steering sequence number.
+        seq: u64,
+        /// Bounded operator steering guidance (`<= 16_384` bytes).
+        guidance: String,
+    },
 }
 
 impl WorkerControl {
@@ -199,7 +209,7 @@ impl WorkerControl {
                 fence,
                 ..
             } => Some((*assignment_id, fence)),
-            Self::Recovery(_) | Self::Enrollment(_) => None,
+            Self::Steer { .. } | Self::Recovery(_) | Self::Enrollment(_) => None,
         }
     }
 }
@@ -1052,7 +1062,7 @@ mod conformance {
     impl<'a> Arbitrary<'a> for WorkerControl {
         fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
             use kata_types::recovery::RecoveryCommand;
-            Ok(match u.int_in_range(0..=6u8)? {
+            Ok(match u.int_in_range(0..=7u8)? {
                 0 => Self::Stop {
                     assignment_id: ulid(u)?,
                     fence: attempt_fence(u)?,
@@ -1088,10 +1098,15 @@ mod conformance {
                     generation_id: ulid(u)?,
                     hold_ms: u64::arbitrary(u)?,
                 }),
-                _ => Self::Recovery(RecoveryCommand::Release {
+                6 => Self::Recovery(RecoveryCommand::Release {
                     request: recovery_request(u)?,
                     generation_id: ulid(u)?,
                 }),
+                _ => Self::Steer {
+                    attempt_id: ulid(u)?.to_string(),
+                    seq: u64::arbitrary(u)?,
+                    guidance: bounded_string(u)?,
+                },
             })
         }
     }
@@ -1335,6 +1350,7 @@ mod conformance {
         let controls: std::collections::BTreeSet<_> = (0..CASES as u64)
             .map(|seed| match generate_value::<WorkerControl>(seed) {
                 WorkerControl::Stop { .. } => "stop",
+                WorkerControl::Steer { .. } => "steer",
                 WorkerControl::Enrollment(crate::enrollment::EnrollmentControl::Challenge(_)) => {
                     "challenge"
                 }
@@ -1351,6 +1367,7 @@ mod conformance {
             controls,
             [
                 "stop",
+                "steer",
                 "challenge",
                 "bound",
                 "begin",

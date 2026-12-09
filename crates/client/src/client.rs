@@ -134,6 +134,21 @@ struct SubmitResponse {
 #[derive(Debug, Serialize)]
 struct ApproveBody<'a> {
     assignment_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance: Option<&'a str>,
+}
+
+/// Body of `POST /api/v1/approvals/{gate_id}/approve`.
+#[derive(Debug, Serialize)]
+struct ApproveGateBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance: Option<&'a str>,
+}
+
+/// Body of `POST /api/v1/executions/{id}/steer`.
+#[derive(Debug, Serialize)]
+struct SteerBody<'a> {
+    guidance: &'a str,
 }
 
 /// Body of `POST /api/v1/executions/{id}/reject`.
@@ -629,6 +644,29 @@ impl KataClient {
         decode_json(resp).await
     }
 
+    /// `GET /api/v1/executions/compare?ids=id1,id2,...` — side-by-side status,
+    /// duration, stage summary, cost, tokens, and output diff comparison across
+    /// 2..=16 unique execution IDs.
+    pub async fn compare_executions<S: AsRef<str>>(
+        &self,
+        ids: &[S],
+    ) -> Result<crate::types::ExecutionComparisonResponse, KataClientError> {
+        let joined = ids
+            .iter()
+            .map(|id| id.as_ref().trim())
+            .collect::<Vec<_>>()
+            .join(",");
+        let resp = self
+            .inner
+            .http
+            .get(self.url("/executions/compare"))
+            .query(&[("ids", joined)])
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
     /// `GET /api/v1/executions/{id}/stages/{stage}/output`.
     ///
     /// Returns the output of a completed stage as a raw
@@ -888,7 +926,22 @@ impl KataClient {
         execution_id: &str,
         assignment_id: &str,
     ) -> Result<(), KataClientError> {
-        let body = ApproveBody { assignment_id };
+        self.approve_with_guidance(execution_id, assignment_id, None)
+            .await
+    }
+
+    /// `POST /api/v1/executions/{id}/approve` with optional bounded operator
+    /// guidance (`<= 16 KiB`).
+    pub async fn approve_with_guidance(
+        &self,
+        execution_id: &str,
+        assignment_id: &str,
+        guidance: Option<&str>,
+    ) -> Result<(), KataClientError> {
+        let body = ApproveBody {
+            assignment_id,
+            guidance,
+        };
         let resp = self
             .inner
             .http
@@ -898,6 +951,45 @@ impl KataClient {
             .await?;
         ok_or_status(resp).await?;
         Ok(())
+    }
+
+    /// `POST /api/v1/approvals/{gate_id}/approve` with optional bounded operator
+    /// guidance (`<= 16 KiB`).
+    pub async fn approve_gate_with_guidance(
+        &self,
+        gate_id: &str,
+        guidance: Option<&str>,
+    ) -> Result<serde_json::Value, KataClientError> {
+        let body = ApproveGateBody { guidance };
+        let resp = self
+            .inner
+            .http
+            .post(self.url(&format!("/approvals/{gate_id}/approve")))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
+    }
+
+    /// `POST /api/v1/executions/{id}/steer` — durably record bounded live
+    /// steering guidance (`<= 16 KiB`) and route it to the active in-capsule
+    /// interactive agent attempt.
+    pub async fn steer_execution(
+        &self,
+        execution_id: &str,
+        guidance: &str,
+    ) -> Result<crate::types::SteerExecutionResponse, KataClientError> {
+        let body = SteerBody { guidance };
+        let resp = self
+            .inner
+            .http
+            .post(self.url(&format!("/executions/{execution_id}/steer")))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = ok_or_status(resp).await?;
+        decode_json(resp).await
     }
 
     /// `POST /api/v1/executions/{id}/reject`.

@@ -376,6 +376,9 @@ pub enum RunCmd {
     Approve {
         execution_id: String,
         assignment_id: String,
+        /// Optional bounded operator guidance (`<= 16 KiB`).
+        #[arg(long)]
+        guidance: Option<String>,
     },
     /// Reject a parked human gate.
     Reject {

@@ -16,7 +16,7 @@
 //! in-memory live progress ring, and the attached workspace provider — zero
 //! synthetic or placeholder data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::Router;
@@ -33,6 +33,11 @@ use kata_types::agent::{SESSION_EVIDENCE_BYTES, SessionEvidence, SessionEvidence
 use kata_types::bound::Bound;
 use kata_types::execution::ExecutionRecord;
 use kata_types::primitives::ObjectId;
+use kata_types::steering::{
+    ExecutionComparisonDelta, ExecutionComparisonItem, ExecutionComparisonOutputDiff,
+    ExecutionComparisonResponse, ExecutionComparisonStageSummary, MAX_COMPARE_EXECUTIONS,
+    MIN_COMPARE_EXECUTIONS,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use ulid::Ulid;
@@ -57,6 +62,7 @@ const MAX_CAS_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// Build the cockpit sub-router (merged under `/api/v1`).
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/executions/compare", get(compare_executions))
         .route("/executions/{id}/timeline", get(get_execution_timeline))
         .route("/executions/{id}/diff", get(get_execution_diff))
 }
@@ -207,6 +213,12 @@ struct TimelineParams {
 struct DiffParams {
     path: Option<String>,
     max_bytes: Option<u32>,
+}
+
+/// Query parameters for `GET /api/v1/executions/compare`.
+#[derive(Debug, Default, Deserialize)]
+struct CompareParams {
+    ids: Option<String>,
 }
 
 /// Compute burn rate in micro-USD per minute from settled spend and elapsed
@@ -606,6 +618,13 @@ fn session_event_to_timeline(
         SessionEvidenceEvent::Notice { method } => {
             ("notice", None, None, None, format!("notice: {method}"))
         }
+        SessionEvidenceEvent::SteeringApplied { seq, bytes } => (
+            "steering_applied",
+            None,
+            None,
+            Some("applied".to_owned()),
+            format!("operator steering #{seq} applied ({bytes} bytes)"),
+        ),
     };
     CockpitTimelineEvent {
         seq: None,
@@ -968,6 +987,35 @@ async fn get_execution_timeline(
         }
     }
 
+    if stage_filter.is_none() {
+        for steer in &record.evidence.steering {
+            let idx = staged_events.len();
+            let digest_prefix = &steer.guidance_digest[..steer.guidance_digest.len().min(12)];
+            staged_events.push((
+                steer.recorded_at_ms,
+                i64::MAX - 2,
+                idx,
+                CockpitTimelineEvent {
+                    seq: i64::try_from(steer.seq).ok(),
+                    at_ms: steer.recorded_at_ms,
+                    kind: "steering_recorded".to_owned(),
+                    stage: None,
+                    attempt_id: steer.assignment_id.clone(),
+                    state: None,
+                    tool_call_id: None,
+                    model: None,
+                    status: Some(steer.kind.as_str().to_owned()),
+                    detail: Some(format!(
+                        "steering #{} ({}, {} bytes, blake3={digest_prefix})",
+                        steer.seq,
+                        steer.kind.as_str(),
+                        steer.guidance_bytes
+                    )),
+                },
+            ));
+        }
+    }
+
     staged_events.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
@@ -1178,6 +1226,337 @@ async fn get_execution_diff(
         total_bytes,
     })
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /executions/compare?ids=id1,id2,...
+// ---------------------------------------------------------------------------
+
+fn parse_compare_ids(raw: Option<&str>) -> Result<Vec<Ulid>, String> {
+    let raw = raw.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return Err(format!(
+            "query parameter `ids` is required ({MIN_COMPARE_EXECUTIONS}..={MAX_COMPARE_EXECUTIONS} comma-separated execution ULIDs)"
+        ));
+    }
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for token in raw.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err("empty execution id in `ids` query parameter".to_owned());
+        }
+        let ulid = Ulid::from_string(trimmed)
+            .map_err(|_| format!("invalid execution id {trimmed:?} in `ids`"))?;
+        if !seen.insert(ulid) {
+            return Err(format!("duplicate execution id {trimmed:?} in `ids`"));
+        }
+        ids.push(ulid);
+    }
+    if ids.len() < MIN_COMPARE_EXECUTIONS || ids.len() > MAX_COMPARE_EXECUTIONS {
+        return Err(format!(
+            "compare requires between {MIN_COMPARE_EXECUTIONS} and {MAX_COMPARE_EXECUTIONS} unique execution ids (got {})",
+            ids.len()
+        ));
+    }
+    Ok(ids)
+}
+
+fn extract_token_usage(output: &serde_json::Value) -> (u64, u64, u64, u64, u64) {
+    let Some(tu) = output
+        .get("token_usage")
+        .or_else(|| output.get("agent").and_then(|a| a.get("token_usage")))
+    else {
+        return (0, 0, 0, 0, 0);
+    };
+    let input = tu
+        .get("input_tokens")
+        .or_else(|| tu.get("input"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output_toks = tu
+        .get("output_tokens")
+        .or_else(|| tu.get("output"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = tu
+        .get("cache_read_tokens")
+        .or_else(|| tu.get("cache_read"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = tu
+        .get("cache_write_tokens")
+        .or_else(|| tu.get("cache_write"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cost = tu
+        .get("cost_micro_usd")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    (input, output_toks, cache_read, cache_write, cost)
+}
+
+async fn compare_executions(
+    State(state): State<AppState>,
+    Query(params): Query<CompareParams>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow execution not available on this node") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let ids = match parse_compare_ids(params.ids.as_deref()) {
+        Ok(ids) => ids,
+        Err(reason) => return err_json(StatusCode::BAD_REQUEST, reason),
+    };
+
+    let db = executor.execution_lifecycle().db();
+    let now_ms = kata_types::time::now_ms();
+    let mut items = Vec::with_capacity(ids.len());
+
+    for exec_id in &ids {
+        let exec_id_str = exec_id.to_string();
+        let record = match executor.try_get_execution(&exec_id_str) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                return err_json(
+                    StatusCode::NOT_FOUND,
+                    format!("execution {exec_id} not found"),
+                );
+            }
+            Err(error) => return error.into_response(),
+        };
+        let attempts = match db.attempts_for_execution(*exec_id) {
+            Ok(rows) => rows,
+            Err(error) => {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read attempts for {exec_id}: {error}"),
+                );
+            }
+        };
+        let program = executor.execution_program_for_execution(*exec_id).ok();
+        let escrow = match build_execution_escrow_summary(
+            executor,
+            *exec_id,
+            &record,
+            program.as_ref(),
+            &attempts,
+            now_ms,
+        ) {
+            Ok(escrow) => escrow,
+            Err(error) => return error.into_response(),
+        };
+
+        let mut stages_by_name: BTreeMap<String, ExecutionComparisonStageSummary> = BTreeMap::new();
+        let mut total_input = 0u64;
+        let mut total_output = 0u64;
+        let mut total_cache_read = 0u64;
+        let mut total_cache_write = 0u64;
+
+        for attempt in &attempts {
+            let stage_name = attempt.row.stage_id.clone();
+            let state_str = attempt
+                .state
+                .clone()
+                .unwrap_or_else(|| "pending".to_owned());
+            let accepted_val = db
+                .accepted_attempt_output(*exec_id, attempt.row.attempt_id)
+                .ok()
+                .flatten();
+            let (in_tok, out_tok, cache_read, cache_write, stage_cost) = accepted_val
+                .as_ref()
+                .map_or((0, 0, 0, 0, 0), extract_token_usage);
+            let model_reported = accepted_val.as_ref().and_then(|val| {
+                val.get("agent")
+                    .and_then(|agent| agent.get("model_reported"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            total_input = total_input.saturating_add(in_tok);
+            total_output = total_output.saturating_add(out_tok);
+            total_cache_read = total_cache_read.saturating_add(cache_read);
+            total_cache_write = total_cache_write.saturating_add(cache_write);
+
+            let replace = match stages_by_name.get(&stage_name) {
+                None => true,
+                Some(prev) => prev.status != "completed" || accepted_val.is_some(),
+            };
+            if replace {
+                stages_by_name.insert(
+                    stage_name.clone(),
+                    ExecutionComparisonStageSummary {
+                        stage: stage_name,
+                        status: state_str,
+                        model_reported,
+                        cost_micro_usd: stage_cost,
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                    },
+                );
+            }
+        }
+
+        if let Some(outputs) = record.outputs.as_ref() {
+            for (stage_name, out_val) in outputs {
+                if stages_by_name.contains_key(stage_name) {
+                    continue;
+                }
+                let (in_tok, out_tok, cache_read, cache_write, stage_cost) =
+                    extract_token_usage(out_val);
+                total_input = total_input.saturating_add(in_tok);
+                total_output = total_output.saturating_add(out_tok);
+                total_cache_read = total_cache_read.saturating_add(cache_read);
+                total_cache_write = total_cache_write.saturating_add(cache_write);
+                stages_by_name.insert(
+                    stage_name.clone(),
+                    ExecutionComparisonStageSummary {
+                        stage: stage_name.clone(),
+                        status: "completed".to_owned(),
+                        model_reported: None,
+                        cost_micro_usd: stage_cost,
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                    },
+                );
+            }
+        }
+
+        let stages: Vec<ExecutionComparisonStageSummary> = stages_by_name.into_values().collect();
+        let stage_count = stages.len();
+        let completed_stages = stages.iter().filter(|s| s.status == "completed").count();
+        let failed_stages = stages
+            .iter()
+            .filter(|s| matches!(s.status.as_str(), "failed" | "cancelled" | "orphaned"))
+            .count();
+
+        let duration_ms = record
+            .finished_at_ms
+            .map(|end| end.saturating_sub(record.started_at_ms.unwrap_or(record.submitted_at_ms)));
+        let summed_tokens = total_input
+            .saturating_add(total_output)
+            .saturating_add(total_cache_read)
+            .saturating_add(total_cache_write);
+        let total_tokens = summed_tokens.max(escrow.tokens_settled);
+        let summed_stage_cost = stages
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.cost_micro_usd));
+        let cost_micro_usd = record
+            .running_cost_micro_usd
+            .max(summed_stage_cost)
+            .max(escrow.settled_microdollars);
+
+        items.push(ExecutionComparisonItem {
+            execution_id: record.id,
+            workflow_name: record.workflow_name,
+            status: record.status,
+            submitted_at_ms: record.submitted_at_ms,
+            started_at_ms: record.started_at_ms,
+            finished_at_ms: record.finished_at_ms,
+            duration_ms,
+            stage_count,
+            completed_stages,
+            failed_stages,
+            cost_micro_usd,
+            gateway_settled_micro_usd: escrow.settled_microdollars,
+            total_input_tokens: total_input,
+            total_output_tokens: total_output,
+            total_cache_read_tokens: total_cache_read,
+            total_cache_write_tokens: total_cache_write,
+            total_tokens,
+            steering_count: record.evidence.steering.len(),
+            error: record.error,
+            outputs: record.outputs,
+            stages,
+        });
+    }
+
+    let delta = build_comparison_delta(&items);
+    Json(ExecutionComparisonResponse {
+        executions: items,
+        delta,
+    })
+    .into_response()
+}
+
+fn build_comparison_delta(items: &[ExecutionComparisonItem]) -> ExecutionComparisonDelta {
+    let baseline_execution_id = items
+        .first()
+        .map_or_else(String::new, |item| item.execution_id.clone());
+
+    let fastest = items
+        .iter()
+        .filter_map(|item| item.duration_ms.map(|ms| (ms, &item.execution_id)))
+        .min_by_key(|(ms, _)| *ms);
+    let slowest = items
+        .iter()
+        .filter_map(|item| item.duration_ms.map(|ms| (ms, &item.execution_id)))
+        .max_by_key(|(ms, _)| *ms);
+    let duration_spread_ms = match (fastest, slowest) {
+        (Some((min_ms, _)), Some((max_ms, _))) => Some(max_ms.saturating_sub(min_ms)),
+        _ => None,
+    };
+
+    let effective_cost =
+        |item: &ExecutionComparisonItem| item.cost_micro_usd.max(item.gateway_settled_micro_usd);
+    let lowest_cost = items.iter().min_by_key(|item| effective_cost(item));
+    let highest_cost = items.iter().max_by_key(|item| effective_cost(item));
+    let cost_spread_micro_usd = match (lowest_cost, highest_cost) {
+        (Some(lo), Some(hi)) => effective_cost(hi).saturating_sub(effective_cost(lo)),
+        _ => 0,
+    };
+
+    let min_tokens = items.iter().map(|i| i.total_tokens).min().unwrap_or(0);
+    let max_tokens = items.iter().map(|i| i.total_tokens).max().unwrap_or(0);
+    let token_spread = max_tokens.saturating_sub(min_tokens);
+
+    let all_same_status = items
+        .first()
+        .is_none_or(|first| items.iter().all(|item| item.status == first.status));
+
+    let mut all_stage_keys = BTreeSet::new();
+    for item in items {
+        if let Some(outputs) = item.outputs.as_ref() {
+            for key in outputs.keys() {
+                all_stage_keys.insert(key.clone());
+            }
+        }
+    }
+
+    let mut output_diffs = Vec::with_capacity(all_stage_keys.len());
+    let mut differing_output_stages = Vec::new();
+    for stage in all_stage_keys {
+        let mut values = BTreeMap::new();
+        for item in items {
+            if let Some(val) = item.outputs.as_ref().and_then(|m| m.get(&stage)) {
+                values.insert(item.execution_id.clone(), val.clone());
+            }
+        }
+        let first_val = values.values().next();
+        let identical = values.len() == items.len()
+            && first_val.is_some_and(|first| values.values().all(|v| v == first));
+        if !identical {
+            differing_output_stages.push(stage.clone());
+        }
+        output_diffs.push(ExecutionComparisonOutputDiff {
+            stage,
+            identical,
+            values,
+        });
+    }
+
+    ExecutionComparisonDelta {
+        baseline_execution_id,
+        fastest_execution_id: fastest.map(|(_, id)| id.clone()),
+        slowest_execution_id: slowest.map(|(_, id)| id.clone()),
+        duration_spread_ms,
+        lowest_cost_execution_id: lowest_cost.map(|i| i.execution_id.clone()),
+        highest_cost_execution_id: highest_cost.map(|i| i.execution_id.clone()),
+        cost_spread_micro_usd,
+        token_spread,
+        all_same_status,
+        differing_output_stages,
+        output_diffs,
+    }
 }
 
 #[cfg(test)]

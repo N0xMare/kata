@@ -277,7 +277,9 @@ const fn coalescing_key(frame: &WorkerControl) -> Option<StopKey> {
             fence,
             ..
         } => Some((*assignment_id, fence.lease_epoch)),
-        WorkerControl::Recovery(_) | WorkerControl::Enrollment(_) => None,
+        WorkerControl::Steer { .. } | WorkerControl::Recovery(_) | WorkerControl::Enrollment(_) => {
+            None
+        }
     }
 }
 

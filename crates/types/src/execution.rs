@@ -678,6 +678,11 @@ pub struct ExecutionEvidence {
     /// field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_turns: Vec<ExecutionAgentTurnEvidence>,
+    /// Durable operator steering records attached to this execution — both
+    /// approval-gate guidance and live multi-turn agent steering instructions,
+    /// ordered by monotonic execution-local `seq`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering: Vec<crate::steering::ExecutionSteeringEvidence>,
 }
 
 impl ExecutionEvidence {
@@ -703,6 +708,7 @@ impl ExecutionEvidence {
             && self.worker_stops.is_empty()
             && self.egress_refusals.is_empty()
             && self.agent_turns.is_empty()
+            && self.steering.is_empty()
     }
 }
 

@@ -246,7 +246,9 @@ impl RelayClient {
                     }
                 }
             }
-            WorkerToHarness::RunTurn { .. } | WorkerToHarness::Cancel => {}
+            WorkerToHarness::RunTurn { .. }
+            | WorkerToHarness::Cancel
+            | WorkerToHarness::SteerTurn { .. } => {}
         }
     }
 

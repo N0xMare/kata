@@ -921,6 +921,11 @@ pub enum SessionEvidenceEvent {
     /// so a nonzero count includes any whose host the shutdown did not
     /// terminate within its grace.
     CodeModeWorkersLive { live: u64 },
+    /// The embedded harness: an operator steering instruction (`WorkerToHarness::SteerTurn`)
+    /// was drained and applied at a turn boundary inside the capsule. Carries only
+    /// the monotonic steering sequence number and UTF-8 byte length (never raw
+    /// payload text).
+    SteeringApplied { seq: u64, bytes: u64 },
 }
 
 /// True if `label` names a deterministic, non-LLM command-executor backend.

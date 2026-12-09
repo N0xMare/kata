@@ -23,11 +23,30 @@ export interface ApiErrorBody {
 /** Request body for `POST /api/v1/executions/{id}/approve`. */
 export interface ApproveExecutionRequest {
   assignment_id: string;
+  guidance?: string | null;
 }
 
 /** Response body of `POST /api/v1/executions/{id}/approve`. */
 export interface ApproveExecutionResponse {
+  guidance_bytes?: number | null;
+  guidance_digest?: string | null;
   status: string;
+  steering_seq?: number | null;
+}
+
+/** Request body for `POST /api/v1/approvals/{gate_id}/approve`. */
+export interface ApproveGateRequest {
+  guidance?: string | null;
+}
+
+/** Response body of `POST /api/v1/approvals/{gate_id}/approve`. */
+export interface ApproveGateResponse {
+  assignment_id: string;
+  execution_id: string;
+  guidance_bytes?: number | null;
+  guidance_digest?: string | null;
+  status: string;
+  steering_seq?: number | null;
 }
 
 /** Tagged assignment lifecycle status carried inside SSE `LedgerEvent` frames. */
@@ -262,6 +281,69 @@ export interface EscrowSliceSnapshot {
   spent_cost_microdollars?: number;
   spent_tokens?: number;
   stage_id: string;
+  status: string;
+}
+
+/** Aggregate delta summary across compared executions. */
+export interface ExecutionComparisonDelta {
+  all_same_status: boolean;
+  baseline_execution_id: string;
+  cost_spread_micro_usd: number;
+  differing_output_stages?: string[];
+  duration_spread_ms?: number | null;
+  fastest_execution_id?: string | null;
+  highest_cost_execution_id?: string | null;
+  lowest_cost_execution_id?: string | null;
+  output_diffs?: ExecutionComparisonOutputDiff[];
+  slowest_execution_id?: string | null;
+  token_spread: number;
+}
+
+/** One execution's comparison entry in `GET /api/v1/executions/compare`. */
+export interface ExecutionComparisonItem {
+  completed_stages: number;
+  cost_micro_usd: number;
+  duration_ms?: number | null;
+  error?: string | null;
+  execution_id: string;
+  failed_stages: number;
+  finished_at_ms?: number | null;
+  gateway_settled_micro_usd: number;
+  outputs?: Record<string, unknown> | null;
+  stage_count: number;
+  stages?: ExecutionComparisonStageSummary[];
+  started_at_ms?: number | null;
+  status: ExecutionStatus;
+  steering_count: number;
+  submitted_at_ms: number;
+  total_cache_read_tokens: number;
+  total_cache_write_tokens: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  workflow_name: string;
+}
+
+/** Per-stage output diff across compared executions. */
+export interface ExecutionComparisonOutputDiff {
+  identical: boolean;
+  stage: string;
+  values: Record<string, unknown>;
+}
+
+/** Response body of `GET /api/v1/executions/compare`. */
+export interface ExecutionComparisonResponse {
+  delta: ExecutionComparisonDelta;
+  executions: ExecutionComparisonItem[];
+}
+
+/** Per-stage comparison summary inside `ExecutionComparisonItem`. */
+export interface ExecutionComparisonStageSummary {
+  cost_micro_usd: number;
+  input_tokens: number;
+  model_reported?: string | null;
+  output_tokens: number;
+  stage: string;
   status: string;
 }
 
@@ -709,6 +791,22 @@ export interface StageLogTail {
   stop_reason?: string | null;
   tool_calls?: number;
   truncated: boolean;
+}
+
+/** Request body for `POST /api/v1/executions/{id}/steer`. */
+export interface SteerExecutionRequest {
+  guidance: string;
+}
+
+/** Response body of `POST /api/v1/executions/{id}/steer`. */
+export interface SteerExecutionResponse {
+  attempt_id: string;
+  delivered: boolean;
+  execution_id: string;
+  guidance_bytes: number;
+  guidance_digest: string;
+  seq: number;
+  status: string;
 }
 
 /** Operational health of a single subsystem in `GET /api/v1/health`. */

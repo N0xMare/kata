@@ -1,6 +1,6 @@
 ["kata_transport::types::conformance::SerdeConformance<WorkerControl>"]
 n_cases = 512
-hash = "5924e97a6a9ab74d3f87022166d5dff0523d9df3b9ac7bfe88e6a5bf71d49dfc"
+hash = "9b464195b980e724aec929bae0f8aba221a00c60bf95a284a65e7b66d3e77c49"
 
 ["kata_transport::types::conformance::SerdeConformance<WorkerMessage>"]
 n_cases = 512

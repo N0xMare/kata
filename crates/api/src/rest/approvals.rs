@@ -43,14 +43,19 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use kata_types::approval::{ApproveExecutionRequest, ApproveGateRequest};
 use kata_types::execution::{
     ExecutionControllerApplyFinalizeRequest, ExecutionControllerApplyRequest,
+};
+use kata_types::steering::{
+    SteerExecutionRequest, SteeringKind, steering_audit_summary, validate_steering_guidance,
 };
 use serde::Deserialize;
 use serde_json::json;
 use ulid::Ulid;
 
 use super::{err_json, parse_execution_id, require_executor};
+use crate::auth::{AuditDetail, AuditTargetId};
 use crate::executor::ExecutorError;
 use crate::state::AppState;
 
@@ -59,6 +64,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/executions/{id}/approve", post(approve_execution))
         .route("/executions/{id}/reject", post(reject_execution))
+        .route("/executions/{id}/steer", post(steer_execution))
         .route("/executions/{id}/cancel", post(cancel_execution))
         .route("/executions/{id}/pause", post(pause_execution))
         .route("/executions/{id}/resume", post(resume_execution))
@@ -73,12 +79,7 @@ pub fn router() -> Router<AppState> {
             post(finalize_factory_controller_application_claim),
         )
         .route("/approvals", get(list_approvals))
-}
-
-/// Body of `POST /executions/{id}/approve`.
-#[derive(Debug, Deserialize)]
-struct ApproveBody {
-    assignment_id: String,
+        .route("/approvals/{gate_id}/approve", post(approve_gate))
 }
 
 /// Body of `POST /executions/{id}/reject`.
@@ -119,7 +120,7 @@ async fn approve_execution(
     State(state): State<AppState>,
     principal: Option<Extension<crate::auth::ApiPrincipal>>,
     Path(id): Path<String>,
-    Json(body): Json<ApproveBody>,
+    Json(body): Json<ApproveExecutionRequest>,
 ) -> impl IntoResponse {
     let executor = match require_executor(&state, "workflow executor unavailable") {
         Ok(executor) => executor,
@@ -135,14 +136,145 @@ async fn approve_execution(
             format!("invalid assignment id {:?}", body.assignment_id),
         );
     };
+    if let Some(guidance) = body.guidance.as_deref()
+        && let Err(reason) = validate_steering_guidance(guidance)
+    {
+        return err_json(StatusCode::BAD_REQUEST, reason);
+    }
     let principal = proved_principal(principal);
-    // `ExecutorError::ApprovalFailed` and every other executor error carry their
-    // own canonical status via `impl IntoResponse for ExecutorError`.
     match executor
-        .approve(execution_id, assignment_id, principal.as_ref())
+        .approve_with_guidance(
+            execution_id,
+            assignment_id,
+            principal.as_ref(),
+            body.guidance.as_deref(),
+        )
         .await
     {
-        Ok(()) => (StatusCode::OK, Json(json!({ "status": "approved" }))).into_response(),
+        Ok(steering) => {
+            let mut payload = json!({ "status": "approved" });
+            if let Some(record) = steering.as_ref() {
+                payload["steering_seq"] = json!(record.seq);
+                payload["guidance_bytes"] = json!(record.guidance_bytes);
+                payload["guidance_digest"] = json!(record.guidance_digest);
+            }
+            let mut resp = (StatusCode::OK, Json(payload)).into_response();
+            if let Some(guidance) = body.guidance.as_deref() {
+                resp.extensions_mut()
+                    .insert(AuditDetail(steering_audit_summary(
+                        SteeringKind::ApprovalGuidance,
+                        steering.as_ref().map(|s| s.seq),
+                        guidance,
+                    )));
+            }
+            resp
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /api/v1/approvals/{gate_id}/approve` — approve a parked gate directly
+/// by gate/assignment ULID with optional bounded operator guidance (`<= 16 KiB`).
+async fn approve_gate(
+    State(state): State<AppState>,
+    principal: Option<Extension<crate::auth::ApiPrincipal>>,
+    Path(gate_id): Path<String>,
+    body: Option<Json<ApproveGateRequest>>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow executor unavailable") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let Ok(assignment_id) = Ulid::from_string(&gate_id) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            format!("invalid approval gate id {gate_id:?}"),
+        );
+    };
+    let guidance = body.and_then(|Json(req)| req.guidance);
+    if let Some(text) = guidance.as_deref()
+        && let Err(reason) = validate_steering_guidance(text)
+    {
+        return err_json(StatusCode::BAD_REQUEST, reason);
+    }
+    let execution_id = match executor.gate_execution_id(assignment_id) {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let principal = proved_principal(principal);
+    match executor
+        .approve_with_guidance(
+            execution_id,
+            assignment_id,
+            principal.as_ref(),
+            guidance.as_deref(),
+        )
+        .await
+    {
+        Ok(steering) => {
+            let mut payload = json!({
+                "status": "approved",
+                "execution_id": execution_id.to_string(),
+                "assignment_id": assignment_id.to_string(),
+            });
+            if let Some(record) = steering.as_ref() {
+                payload["steering_seq"] = json!(record.seq);
+                payload["guidance_bytes"] = json!(record.guidance_bytes);
+                payload["guidance_digest"] = json!(record.guidance_digest);
+            }
+            let mut resp = (StatusCode::OK, Json(payload)).into_response();
+            resp.extensions_mut()
+                .insert(AuditTargetId(execution_id.to_string()));
+            if let Some(text) = guidance.as_deref() {
+                resp.extensions_mut()
+                    .insert(AuditDetail(steering_audit_summary(
+                        SteeringKind::ApprovalGuidance,
+                        steering.as_ref().map(|s| s.seq),
+                        text,
+                    )));
+            }
+            resp
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /api/v1/executions/{id}/steer` — durably record bounded live steering
+/// guidance (`<= 16 KiB`, non-empty, no NUL) and route it to the worker holding
+/// the active interactive agent attempt (`ApiScope::Operator` required).
+async fn steer_execution(
+    State(state): State<AppState>,
+    principal: Option<Extension<crate::auth::ApiPrincipal>>,
+    Path(id): Path<String>,
+    Json(body): Json<SteerExecutionRequest>,
+) -> impl IntoResponse {
+    let executor = match require_executor(&state, "workflow executor unavailable") {
+        Ok(executor) => executor,
+        Err(response) => return response,
+    };
+    let execution_id = match parse_execution_id(&id) {
+        Ok(execution_id) => execution_id,
+        Err(response) => return response,
+    };
+    if let Err(reason) = validate_steering_guidance(&body.guidance) {
+        return err_json(StatusCode::BAD_REQUEST, reason);
+    }
+    let principal = proved_principal(principal);
+    match executor
+        .steer_execution(execution_id, &body.guidance, principal.as_ref())
+        .await
+    {
+        Ok(outcome) => {
+            let seq = outcome.seq;
+            let mut resp = (StatusCode::OK, Json(outcome)).into_response();
+            resp.extensions_mut()
+                .insert(AuditDetail(steering_audit_summary(
+                    SteeringKind::LiveTurn,
+                    Some(seq),
+                    &body.guidance,
+                )));
+            resp
+        }
         Err(e) => e.into_response(),
     }
 }

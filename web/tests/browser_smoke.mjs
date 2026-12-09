@@ -604,6 +604,15 @@ workflow(
     "escrow slice rendered",
   );
 
+  // Switch to Compare tab and verify side-by-side comparison table renders cleanly.
+  await cdp.evalJs(`(() => {
+    Array.from(document.querySelectorAll('.tab-btn')).find((b) => b.textContent === 'Compare').click();
+  })()`);
+  await cdp.waitFor(
+    `document.querySelectorAll('.compare-table tbody tr').length === 2`,
+    "compare table rendered with 2 executions",
+  );
+
   // Trigger Park mutation and verify both UI update and independent git ref creation.
   nextPromptText = "cockpit-e2e-parked";
   await cdp.evalJs(`(() => {

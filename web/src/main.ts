@@ -2,6 +2,7 @@ import {
   KataApiClient,
   type AuditEntry,
   type CockpitTimelineEvent,
+  type ExecutionComparisonResponse,
   type ExecutionDiffResponse,
   type ExecutionEscrowSummary,
   type ExecutionGraph,
@@ -21,9 +22,11 @@ import {
   mergeTimelineEvents,
   parseApiTokenClaims,
   parseUnifiedDiff,
+  renderComparisonTableSafe,
   renderDiffLinesSafe,
   resolveInitialConnection,
   validateHttpApiUrl,
+  validateSteeringGuidance,
   type CockpitStreamState,
   type TimelineKindFilter,
 } from "./cockpit";
@@ -32,7 +35,7 @@ import { buildGraphSvgElement, fmtDuration } from "./graph";
 const STORAGE_URL_KEY = "kata.web.apiUrl";
 const STORAGE_TOKEN_KEY = "kata.web.token";
 
-type InspectorTab = "timeline" | "diff" | "stage" | "escrow" | "audit";
+type InspectorTab = "timeline" | "diff" | "stage" | "escrow" | "compare" | "audit";
 
 interface AppModel {
   apiUrl: string;
@@ -54,6 +57,12 @@ interface AppModel {
   diff: ExecutionDiffResponse | null;
   diffLoading: boolean;
   stageOutput: string | null;
+  approvalGuidance: string;
+  steerInput: string;
+  compareIds: string[];
+  comparison: ExecutionComparisonResponse | null;
+  compareError: string | null;
+  compareLoading: boolean;
   auditEntries: AuditEntry[];
   auditError: string | null;
   auditLoading: boolean;
@@ -90,6 +99,12 @@ const model: AppModel = {
   diff: null,
   diffLoading: false,
   stageOutput: null,
+  approvalGuidance: "",
+  steerInput: "",
+  compareIds: [],
+  comparison: null,
+  compareError: null,
+  compareLoading: false,
   auditEntries: [],
   auditError: null,
   auditLoading: false,
@@ -338,6 +353,8 @@ function selectExecution(executionId: string): void {
   model.timelineStageFilter = null;
   model.diffPathFilter = null;
   model.stageOutput = null;
+  model.approvalGuidance = "";
+  model.steerInput = "";
   model.graph = null;
   model.timeline = null;
   model.diff = null;
@@ -769,12 +786,26 @@ function renderControlBar(): void {
           type: "button",
           text: `Approve ${pendingApproval.stage_name}`,
           disabled: model.busyAction,
-          onClick: () =>
+          onClick: () => {
+            const guidance = model.approvalGuidance.trim();
+            if (guidance) {
+              const err = validateSteeringGuidance(guidance);
+              if (err) {
+                showToast("error", err);
+                return;
+              }
+            }
             void runAction(
               "Approve",
-              () => client.approve(g.execution_id, pendingApproval.assignment_id),
-              () => `Approved stage ${pendingApproval.stage_name}.`,
-            ),
+              () => client.approve(g.execution_id, pendingApproval.assignment_id, guidance || undefined),
+              () => {
+                model.approvalGuidance = "";
+                return guidance
+                  ? `Approved stage ${pendingApproval.stage_name} with guidance.`
+                  : `Approved stage ${pendingApproval.stage_name}.`;
+              },
+            );
+          },
         }),
         el("button", {
           className: "btn danger",
@@ -978,6 +1009,7 @@ function renderInspectorTabs(): void {
     { id: "diff", label: diffCount > 0 ? `Diff (${diffCount})` : "Diff" },
     { id: "stage", label: model.selectedStage ? `Stage · ${model.selectedStage}` : "Overview" },
     { id: "escrow", label: "Escrow" },
+    { id: "compare", label: "Compare" },
     { id: "audit", label: "Audit" },
   ];
 
@@ -993,6 +1025,11 @@ function renderInspectorTabs(): void {
           renderInspectorBody();
           if (t.id === "audit" && hasConnected) {
             void loadAuditEntries();
+          } else if (t.id === "compare" && hasConnected) {
+            ensureDefaultCompareSelection();
+            if (model.compareIds.length >= 2) {
+              void loadComparison();
+            }
           }
         },
       }),
@@ -1070,10 +1107,229 @@ function renderStageLogCard(tail: StageLogTail): HTMLElement {
   return card;
 }
 
+function renderApprovalGuidanceCard(g: ExecutionGraph): HTMLElement | null {
+  const pending = g.pending_approvals[0];
+  if (!pending) return null;
+  const textarea = document.createElement("textarea");
+  textarea.className = "steer-textarea";
+  textarea.rows = 2;
+  textarea.placeholder = "Optional operator guidance (<= 16 KiB)…";
+  textarea.value = model.approvalGuidance;
+  textarea.addEventListener("input", () => {
+    model.approvalGuidance = textarea.value;
+  });
+  const approveBtn = el("button", {
+    className: "btn approve",
+    type: "button",
+    text: `Approve ${pending.stage_name}`,
+    disabled: model.busyAction,
+    onClick: () => {
+      const text = model.approvalGuidance.trim();
+      if (text) {
+        const err = validateSteeringGuidance(text);
+        if (err) {
+          showToast("error", err);
+          return;
+        }
+      }
+      void runAction(
+        "Approve",
+        () => client.approve(g.execution_id, pending.assignment_id, text || undefined),
+        () => {
+          model.approvalGuidance = "";
+          return text
+            ? `Approved ${pending.stage_name} with guidance.`
+            : `Approved ${pending.stage_name}.`;
+        },
+      );
+    },
+  });
+  return el(
+    "div",
+    { className: "steer-card approval-card" },
+    el(
+      "div",
+      { className: "run-row" },
+      el("strong", { text: `Pending Approval · ${pending.stage_name}` }),
+      el("span", { className: "badge paused", text: "awaiting" }),
+    ),
+    pending.reason ? el("div", { className: "run-meta", text: pending.reason }) : null,
+    textarea,
+    el("div", { className: "run-row" }, approveBtn),
+  );
+}
+
+function renderLiveSteerBox(g: ExecutionGraph): HTMLElement | null {
+  if (g.status !== "running") return null;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "steer-input";
+  input.placeholder = "Live steer active agent turn (<= 16 KiB)…";
+  input.value = model.steerInput;
+  input.addEventListener("input", () => {
+    model.steerInput = input.value;
+  });
+  const submit = () => {
+    const err = validateSteeringGuidance(model.steerInput);
+    if (err) {
+      showToast("error", err);
+      return;
+    }
+    const text = model.steerInput;
+    void runAction(
+      "Steer",
+      () => client.steer(g.execution_id, text),
+      (res) => {
+        const out = res as { seq?: number; guidance_bytes?: number };
+        model.steerInput = "";
+        return `Sent live steer #${out?.seq ?? "?"} (${out?.guidance_bytes ?? text.length}B).`;
+      },
+    );
+  };
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      submit();
+    }
+  });
+  return el(
+    "div",
+    { className: "steer-card" },
+    el("div", { className: "section-head", text: "Live Agent Steering" }),
+    el(
+      "div",
+      { className: "steer-row" },
+      input,
+      el("button", {
+        className: "btn primary",
+        type: "button",
+        text: "Steer",
+        disabled: model.busyAction,
+        onClick: submit,
+      }),
+    ),
+  );
+}
+
+function ensureDefaultCompareSelection(): void {
+  const valid = new Set(model.executions.map((e) => e.id));
+  model.compareIds = model.compareIds.filter((id) => valid.has(id));
+  if (model.compareIds.length < 2 && model.executions.length >= 2) {
+    const sorted = [...model.executions].sort((a, b) => b.submitted_at_ms - a.submitted_at_ms);
+    model.compareIds = [sorted[0].id, sorted[1].id];
+  }
+}
+
+async function loadComparison(): Promise<void> {
+  if (model.compareIds.length < 2) {
+    model.comparison = null;
+    model.compareError = "Select at least 2 executions to compare.";
+    renderInspectorBody();
+    return;
+  }
+  model.compareLoading = true;
+  model.compareError = null;
+  renderInspectorBody();
+  try {
+    model.comparison = await client.compareExecutions(model.compareIds);
+  } catch (err) {
+    model.comparison = null;
+    model.compareError = err instanceof Error ? err.message : String(err);
+  } finally {
+    model.compareLoading = false;
+    renderInspectorBody();
+  }
+}
+
+function renderCompareTab(container: HTMLElement): void {
+  ensureDefaultCompareSelection();
+  container.append(
+    el(
+      "div",
+      { className: "run-row" },
+      el("span", { className: "section-head", text: `Compare Executions (${model.compareIds.length}/16)` }),
+      el("button", {
+        className: "btn primary",
+        type: "button",
+        text: model.compareLoading ? "Comparing…" : "Compare",
+        disabled: model.compareLoading || model.compareIds.length < 2,
+        onClick: () => void loadComparison(),
+      }),
+    ),
+  );
+
+  if (model.executions.length < 2) {
+    container.append(
+      el("div", {
+        className: "empty-state",
+        text: "At least 2 executions are needed for side-by-side comparison.",
+      }),
+    );
+    return;
+  }
+
+  const picker = el("div", { className: "inline-chips" });
+  const sorted = [...model.executions]
+    .sort((a, b) => b.submitted_at_ms - a.submitted_at_ms)
+    .slice(0, 16);
+  for (const run of sorted) {
+    const selected = model.compareIds.includes(run.id);
+    picker.append(
+      el("button", {
+        className: `chip ${selected ? "active" : ""}`,
+        type: "button",
+        text: `${selected ? "✓ " : ""}${run.workflow_name} · ${run.id.slice(0, 8)}`,
+        onClick: () => {
+          if (selected) {
+            model.compareIds = model.compareIds.filter((id) => id !== run.id);
+          } else if (model.compareIds.length < 16) {
+            model.compareIds = [...model.compareIds, run.id];
+          }
+          renderInspectorBody();
+        },
+      }),
+    );
+  }
+  container.append(picker);
+
+  if (model.compareError) {
+    container.append(el("div", { className: "warn-banner", text: model.compareError }));
+    return;
+  }
+  if (!model.comparison) {
+    container.append(
+      el("div", { className: "empty-state", text: "Click Compare to load side-by-side metrics." }),
+    );
+    return;
+  }
+
+  renderComparisonTableSafe(document, container, model.comparison, fmtDuration);
+  const d = model.comparison.delta;
+  const deltaEntries: Array<[string, string]> = [
+    ["Status Match", d.all_same_status ? "identical" : "diverged"],
+    ["Fastest", d.fastest_execution_id ? d.fastest_execution_id.slice(0, 12) : "—"],
+    ["Duration Spread", d.duration_spread_ms != null ? fmtDuration(d.duration_spread_ms) : "—"],
+    ["Lowest Cost", d.lowest_cost_execution_id ? d.lowest_cost_execution_id.slice(0, 12) : "—"],
+    ["Cost Spread", formatUsd(d.cost_spread_micro_usd)],
+    ["Token Spread", formatTokens(d.token_spread)],
+  ];
+  if (d.differing_output_stages.length > 0) {
+    deltaEntries.push(["Diff Stages", d.differing_output_stages.join(", ")]);
+  }
+  container.append(kvList(deltaEntries));
+}
+
 function renderTimelineTab(container: HTMLElement): void {
   if (!model.selectedExecId) {
     container.replaceChildren(el("div", { className: "empty-state", text: "No execution selected." }));
     return;
+  }
+
+  if (model.graph) {
+    const approvalCard = renderApprovalGuidanceCard(model.graph);
+    if (approvalCard) container.append(approvalCard);
+    const steerBox = renderLiveSteerBox(model.graph);
+    if (steerBox) container.append(steerBox);
   }
 
   const kindFilters: Array<{ id: TimelineKindFilter; label: string }> = [
@@ -1381,13 +1637,11 @@ function renderStageOrOverviewTab(container: HTMLElement): void {
     container.append(el("div", { className: "error-banner", text: g.error }));
   }
   if (g.pending_approvals.length > 0) {
-    container.append(
-      el("div", {
-        className: "warn-banner",
-        text: `Pending approval on stage "${g.pending_approvals[0].stage_name}"${g.pending_approvals[0].reason ? `: ${g.pending_approvals[0].reason}` : ""}`,
-      }),
-    );
+    const approvalCard = renderApprovalGuidanceCard(g);
+    if (approvalCard) container.append(approvalCard);
   }
+  const steerBox = renderLiveSteerBox(g);
+  if (steerBox) container.append(steerBox);
   container.append(
     el("div", {
       className: "empty-state",
@@ -1553,6 +1807,8 @@ function renderInspectorBody(): void {
     renderDiffTab(wrapper);
   } else if (model.activeTab === "stage") {
     renderStageOrOverviewTab(wrapper);
+  } else if (model.activeTab === "compare") {
+    renderCompareTab(wrapper);
   } else if (model.activeTab === "audit") {
     renderAuditTab(wrapper);
   } else {

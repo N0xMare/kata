@@ -59,6 +59,12 @@
         "properties": {
           "assignment_id": {
             "type": "string"
+          },
+          "guidance": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -70,14 +76,92 @@
       "ApproveExecutionResponse": {
         "description": "Response body of `POST /api/v1/executions/{id}/approve`.",
         "properties": {
+          "guidance_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "guidance_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
+          },
+          "steering_seq": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "status"
         ],
         "title": "ApproveExecutionResponse",
+        "type": "object"
+      },
+      "ApproveGateRequest": {
+        "description": "Request body for `POST /api/v1/approvals/{gate_id}/approve`.",
+        "properties": {
+          "guidance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ApproveGateRequest",
+        "type": "object"
+      },
+      "ApproveGateResponse": {
+        "description": "Response body of `POST /api/v1/approvals/{gate_id}/approve`.",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "guidance_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "guidance_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "steering_seq": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "assignment_id",
+          "execution_id",
+          "status"
+        ],
+        "title": "ApproveGateResponse",
         "type": "object"
       },
       "AssignmentStatus": {
@@ -996,6 +1080,301 @@
           "status"
         ],
         "title": "EscrowSliceSnapshot",
+        "type": "object"
+      },
+      "ExecutionComparisonDelta": {
+        "description": "Aggregate delta summary across compared executions.",
+        "properties": {
+          "all_same_status": {
+            "type": "boolean"
+          },
+          "baseline_execution_id": {
+            "type": "string"
+          },
+          "cost_spread_micro_usd": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "differing_output_stages": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "duration_spread_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fastest_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "highest_cost_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lowest_cost_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_diffs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ExecutionComparisonOutputDiff"
+            },
+            "type": "array"
+          },
+          "slowest_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_spread": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "all_same_status",
+          "baseline_execution_id",
+          "cost_spread_micro_usd",
+          "token_spread"
+        ],
+        "title": "ExecutionComparisonDelta",
+        "type": "object"
+      },
+      "ExecutionComparisonItem": {
+        "description": "One execution's comparison entry in `GET /api/v1/executions/compare`.",
+        "properties": {
+          "completed_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "cost_micro_usd": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "failed_stages": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "finished_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gateway_settled_micro_usd": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "outputs": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "stage_count": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "stages": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ExecutionComparisonStageSummary"
+            },
+            "type": "array"
+          },
+          "started_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExecutionStatus"
+          },
+          "steering_count": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "submitted_at_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_cache_read_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_cache_write_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_input_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_output_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "total_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "workflow_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "completed_stages",
+          "cost_micro_usd",
+          "execution_id",
+          "failed_stages",
+          "gateway_settled_micro_usd",
+          "stage_count",
+          "status",
+          "steering_count",
+          "submitted_at_ms",
+          "total_cache_read_tokens",
+          "total_cache_write_tokens",
+          "total_input_tokens",
+          "total_output_tokens",
+          "total_tokens",
+          "workflow_name"
+        ],
+        "title": "ExecutionComparisonItem",
+        "type": "object"
+      },
+      "ExecutionComparisonOutputDiff": {
+        "description": "Per-stage output diff across compared executions.",
+        "properties": {
+          "identical": {
+            "type": "boolean"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "values": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "required": [
+          "identical",
+          "stage",
+          "values"
+        ],
+        "title": "ExecutionComparisonOutputDiff",
+        "type": "object"
+      },
+      "ExecutionComparisonResponse": {
+        "description": "Response body of `GET /api/v1/executions/compare`.",
+        "properties": {
+          "delta": {
+            "$ref": "#/components/schemas/ExecutionComparisonDelta"
+          },
+          "executions": {
+            "items": {
+              "$ref": "#/components/schemas/ExecutionComparisonItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "delta",
+          "executions"
+        ],
+        "title": "ExecutionComparisonResponse",
+        "type": "object"
+      },
+      "ExecutionComparisonStageSummary": {
+        "description": "Per-stage comparison summary inside `ExecutionComparisonItem`.",
+        "properties": {
+          "cost_micro_usd": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "model_reported": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cost_micro_usd",
+          "input_tokens",
+          "output_tokens",
+          "stage",
+          "status"
+        ],
+        "title": "ExecutionComparisonStageSummary",
         "type": "object"
       },
       "ExecutionDiffResponse": {
@@ -2817,6 +3196,60 @@
         "title": "StageLogTail",
         "type": "object"
       },
+      "SteerExecutionRequest": {
+        "description": "Request body for `POST /api/v1/executions/{id}/steer`.",
+        "properties": {
+          "guidance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "guidance"
+        ],
+        "title": "SteerExecutionRequest",
+        "type": "object"
+      },
+      "SteerExecutionResponse": {
+        "description": "Response body of `POST /api/v1/executions/{id}/steer`.",
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "delivered": {
+            "type": "boolean"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "guidance_bytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "guidance_digest": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "delivered",
+          "execution_id",
+          "guidance_bytes",
+          "guidance_digest",
+          "seq",
+          "status"
+        ],
+        "title": "SteerExecutionResponse",
+        "type": "object"
+      },
       "SubsystemHealth": {
         "description": "Operational health of a single subsystem in `GET /api/v1/health`.",
         "oneOf": [
@@ -3159,6 +3592,95 @@
         "summary": "List all parked assignments currently awaiting operator approval."
       }
     },
+    "/api/v1/approvals/{gate_id}/approve": {
+      "post": {
+        "operationId": "approveGate",
+        "parameters": [
+          {
+            "description": "Approval gate / assignment ULID.",
+            "in": "path",
+            "name": "gate_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveGateRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApproveGateResponse"
+                }
+              }
+            },
+            "description": "Gate approved."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid gate id or guidance exceeds 16 KiB / NUL / empty."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Approval gate not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Gate conflict."
+          }
+        },
+        "summary": "Approve a parked approval gate by gate ULID with optional bounded operator guidance (requires Operator scope)."
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "operationId": "listAudit",
@@ -3495,6 +4017,65 @@
           }
         },
         "summary": "Submit a canonical self-verifying SourceBundle for execution."
+      }
+    },
+    "/api/v1/executions/compare": {
+      "get": {
+        "operationId": "compareExecutions",
+        "parameters": [
+          {
+            "description": "Comma-separated list of 2..=16 unique execution ULIDs.",
+            "in": "query",
+            "name": "ids",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionComparisonResponse"
+                }
+              }
+            },
+            "description": "Side-by-side execution comparison."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid, duplicate, or out-of-range execution ids."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "One or more executions not found."
+          }
+        },
+        "summary": "Compare 2..=16 unique executions side-by-side (status, duration, cost, tokens, stage outputs)."
       }
     },
     "/api/v1/executions/{id}": {
@@ -4153,6 +4734,95 @@
           }
         },
         "summary": "Clear a durable pause latch on an execution."
+      }
+    },
+    "/api/v1/executions/{id}/steer": {
+      "post": {
+        "operationId": "steerExecution",
+        "parameters": [
+          {
+            "description": "Execution ULID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerExecutionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SteerExecutionResponse"
+                }
+              }
+            },
+            "description": "Steering recorded and routed."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Invalid execution id or guidance exceeds 16 KiB / NUL / empty."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Unauthorized."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Insufficient token scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "Execution has no active interactive agent attempt."
+          }
+        },
+        "summary": "Durably record bounded live steering guidance (<= 16 KiB) and route it to the active interactive agent attempt (requires Operator scope)."
       }
     },
     "/api/v1/executions/{id}/timeline": {

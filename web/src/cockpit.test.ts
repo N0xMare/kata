@@ -14,12 +14,15 @@ import {
   formatTokens,
   formatUsd,
   MAX_LIVE_EVENTS,
+  MAX_STEERING_GUIDANCE_BYTES,
   mergeTimelineEvents,
   parseApiTokenClaims,
   parseUnifiedDiff,
+  renderComparisonTableSafe,
   renderDiffLinesSafe,
   resolveInitialConnection,
   validateHttpApiUrl,
+  validateSteeringGuidance,
   type SafeDomDocument,
   type SafeDomElement,
 } from "./cockpit.ts";
@@ -590,5 +593,100 @@ describe("first-load browser hygiene and ?api= connection security", () => {
       label: "token",
       spendCapUsd: null,
     });
+  });
+});
+
+describe("durable steering guidance validation and safe A/B comparison rendering", () => {
+  it("enforces exact 16 KiB, non-empty, no-NUL guidance bounds", () => {
+    assert.equal(validateSteeringGuidance("prioritize unit tests"), null);
+    assert.equal(validateSteeringGuidance("a".repeat(MAX_STEERING_GUIDANCE_BYTES)), null);
+    assert.match(validateSteeringGuidance("") ?? "", /empty/i);
+    assert.match(validateSteeringGuidance("   \n\t ") ?? "", /empty/i);
+    assert.match(validateSteeringGuidance("bad\0nul") ?? "", /NUL/i);
+    assert.match(
+      validateSteeringGuidance("a".repeat(MAX_STEERING_GUIDANCE_BYTES + 1)) ?? "",
+      /16 KiB/i,
+    );
+  });
+
+  it("renders comparison tables strictly via textContent with zero innerHTML", () => {
+    const doc = makeMockDoc();
+    const container = new MockElement("div");
+    renderComparisonTableSafe(
+      doc,
+      container,
+      {
+        executions: [
+          {
+            execution_id: "01TESTEXEC0000000000000001",
+            workflow_name: '<img src=x onerror="alert(1)">',
+            status: "completed",
+            submitted_at_ms: 1000,
+            started_at_ms: 1000,
+            finished_at_ms: 2500,
+            duration_ms: 1500,
+            stage_count: 2,
+            completed_stages: 2,
+            failed_stages: 0,
+            cost_micro_usd: 1500,
+            gateway_settled_micro_usd: 1500,
+            total_input_tokens: 200,
+            total_output_tokens: 100,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            total_tokens: 300,
+            steering_count: 1,
+            stages: [],
+          },
+          {
+            execution_id: "01TESTEXEC0000000000000002",
+            workflow_name: "variant-b",
+            status: "completed",
+            submitted_at_ms: 1000,
+            started_at_ms: 1000,
+            finished_at_ms: 4000,
+            duration_ms: 3000,
+            stage_count: 2,
+            completed_stages: 2,
+            failed_stages: 0,
+            cost_micro_usd: 5000,
+            gateway_settled_micro_usd: 5000,
+            total_input_tokens: 400,
+            total_output_tokens: 200,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            total_tokens: 600,
+            steering_count: 0,
+            stages: [],
+          },
+        ],
+        delta: {
+          baseline_execution_id: "01TESTEXEC0000000000000001",
+          fastest_execution_id: "01TESTEXEC0000000000000001",
+          slowest_execution_id: "01TESTEXEC0000000000000002",
+          duration_spread_ms: 1500,
+          lowest_cost_execution_id: "01TESTEXEC0000000000000001",
+          highest_cost_execution_id: "01TESTEXEC0000000000000002",
+          cost_spread_micro_usd: 3500,
+          token_spread: 300,
+          all_same_status: true,
+          differing_output_stages: [],
+          output_diffs: [],
+        },
+      },
+      (ms) => (ms != null ? `${ms}ms` : "—"),
+    );
+
+    assert.equal(container.children.length, 1);
+    const table = container.children[0];
+    assert.equal(table.className, "compare-table");
+    const tbody = table.children[1];
+    assert.equal(tbody.children.length, 2);
+    assert.equal(
+      tbody.children[0].children[0].textContent,
+      '<img src=x onerror="alert(1)"> (01TESTEXEC…)',
+    );
+    assert.equal(tbody.children[0].children[4].textContent, "$0.0015");
+    assert.equal(tbody.children[1].children[5].textContent, "600");
   });
 });

@@ -94,6 +94,10 @@ fn every_worker_to_harness_frame() -> Vec<WorkerToHarness> {
             transport_mode: ModelTransportMode::AnthropicMessagesSubscription,
         },
         WorkerToHarness::Cancel,
+        WorkerToHarness::SteerTurn {
+            seq: 1,
+            guidance: "focus on error handling and add a regression test".into(),
+        },
         WorkerToHarness::HttpResponseHead {
             stream_id: 1,
             status: 200,
@@ -171,6 +175,11 @@ fn every_harness_to_worker_frame() -> Vec<HarnessToWorker> {
             text: None,
             class: WireObservationClass::Milestone,
         },
+        HarnessToWorker::Observation {
+            kind: WireObservationKind::SteeringApplied,
+            text: Some("seq=1 bytes=47".into()),
+            class: WireObservationClass::Milestone,
+        },
         HarnessToWorker::TurnFinished {
             outcome: WireTurnOutcome::Completed {
                 response: "done".into(),
@@ -193,6 +202,7 @@ fn every_harness_to_worker_frame() -> Vec<HarnessToWorker> {
                     status: SmolStr::new_static("completed"),
                 },
                 SessionEvidenceEvent::CodeModeWorkersLive { live: 0 },
+                SessionEvidenceEvent::SteeringApplied { seq: 1, bytes: 47 },
             ],
             evidence_dropped: 0,
         },
@@ -319,13 +329,26 @@ fn every_frame_and_enum_round_trips() {
 
 #[test]
 fn harness_hello_check_and_term_value() {
-    assert_eq!(HARNESS_PROTOCOL_VERSION, 1);
+    assert_eq!(HARNESS_PROTOCOL_VERSION, 2);
     assert_eq!(HARNESS_SOURCE_DIGEST.len(), 64);
     assert_eq!(
         harness_term_value(),
         format!("kata-harness/{HARNESS_PROTOCOL_VERSION}/{HARNESS_SOURCE_DIGEST}")
     );
     assert_eq!(HarnessHello::current().check(), Ok(()));
+
+    // Zero v1 fallback: a stale v1 harness is refused fail-closed.
+    let v1_hello = HarnessHello {
+        protocol: 1,
+        source_digest: HARNESS_SOURCE_DIGEST.to_owned(),
+    };
+    assert_eq!(
+        v1_hello.check(),
+        Err(HarnessMismatch::Protocol {
+            stated: 1,
+            expected: 2,
+        })
+    );
 
     let wrong_protocol = HarnessHello {
         protocol: HARNESS_PROTOCOL_VERSION + 1,
@@ -346,6 +369,46 @@ fn harness_hello_check_and_term_value() {
     let err = wrong_digest.check().unwrap_err();
     assert!(matches!(err, HarnessMismatch::SourceDigest { .. }));
     assert!(err.to_string().starts_with("harness_mismatch: "));
+}
+
+#[test]
+fn steer_turn_wire_decode_enforces_16kib_non_empty_no_nul_bounds() {
+    let exact_max = WorkerToHarness::SteerTurn {
+        seq: 7,
+        guidance: "x".repeat(kata_types::steering::MAX_STEERING_GUIDANCE_BYTES),
+    };
+    let encoded = encode_frame(&exact_max).unwrap();
+    assert_eq!(read_worker_to_harness(&encoded).unwrap(), exact_max);
+
+    let oversized = serde_json::json!({
+        "kind": "steer_turn",
+        "frame": {
+            "seq": 8,
+            "guidance": "x".repeat(kata_types::steering::MAX_STEERING_GUIDANCE_BYTES + 1),
+        }
+    });
+    malformed(
+        read_worker_to_harness(&framed(&serde_json::to_vec(&oversized).unwrap())),
+        "16384",
+    );
+
+    let whitespace_only = serde_json::json!({
+        "kind": "steer_turn",
+        "frame": { "seq": 9, "guidance": "   \t\n " }
+    });
+    malformed(
+        read_worker_to_harness(&framed(&serde_json::to_vec(&whitespace_only).unwrap())),
+        "whitespace-only",
+    );
+
+    let with_nul = serde_json::json!({
+        "kind": "steer_turn",
+        "frame": { "seq": 10, "guidance": "stop\u{0000}now" }
+    });
+    malformed(
+        read_worker_to_harness(&framed(&serde_json::to_vec(&with_nul).unwrap())),
+        "NUL",
+    );
 }
 
 #[test]

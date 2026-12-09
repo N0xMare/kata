@@ -123,7 +123,19 @@ describe("KataClient unit invariants", () => {
         () => client.cancel(badId),
         (err) => err instanceof KataError && err.message.includes("executionId"),
       );
+      await assert.rejects(
+        () => client.steerExecution(badId, "guide"),
+        (err) => err instanceof KataError && err.message.includes("executionId"),
+      );
+      await assert.rejects(
+        () => client.approveGate(badId, "guide"),
+        (err) => err instanceof KataError && err.message.includes("gateId"),
+      );
     }
+    await assert.rejects(
+      () => client.compareExecutions(["only-one"]),
+      (err) => err instanceof KataError && err.message.includes("between 2 and 16"),
+    );
     assert.equal(fetchCalled, false);
   });
 
@@ -455,5 +467,19 @@ workflow("ts-gated-wf", root = [gated])
         break;
       }
     }, (err) => err instanceof KataApiError && err.status === 400 && err.code === "bad_request");
+  });
+
+  it("compares executions side-by-side and enforces steer conflict on terminal execution", async () => {
+    assert.ok(COMPLETED_EXEC_ID && DIFF_EXEC_ID, "execution IDs must be set");
+    const cmp = await client.compareExecutions([COMPLETED_EXEC_ID, DIFF_EXEC_ID]);
+    assert.equal(cmp.executions.length, 2);
+    assert.equal(cmp.executions[0].execution_id, COMPLETED_EXEC_ID);
+    assert.equal(cmp.executions[1].execution_id, DIFF_EXEC_ID);
+    assert.equal(cmp.delta.baseline_execution_id, COMPLETED_EXEC_ID);
+
+    await assert.rejects(
+      () => client.steerExecution(COMPLETED_EXEC_ID, "terminal steer check"),
+      (err) => err instanceof KataApiError && err.status === 409 && err.code === "conflict",
+    );
   });
 });

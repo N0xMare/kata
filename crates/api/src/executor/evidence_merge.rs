@@ -150,6 +150,16 @@ pub(super) fn merge_execution_evidence(target: &mut ExecutionEvidence, next: Exe
             target.agent_turns.push(turn);
         }
     }
+    for steer in next.steering {
+        if !target
+            .steering
+            .iter()
+            .any(|existing| existing.seq == steer.seq)
+        {
+            target.steering.push(steer);
+        }
+    }
+    target.steering.sort_by_key(|entry| entry.seq);
 }
 
 pub(super) fn human_request_evidence_rank(request: &ExecutionHumanRequestEvidence) -> u8 {
