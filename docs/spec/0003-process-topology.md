@@ -1,9 +1,9 @@
 # ADR 0003: Process topology — control plane, gateway, effects worker, nodes
 
-- Status: Accepted (in progress) — refined by ADR 0005 (two-topology protocol seams,
+- Status: Accepted — refined by ADR 0005 (two-topology protocol seams,
   SHA-256 content plane, NixOS modules, Cloudflare Gateway) and ADR 0006 (microVM
-  execution nodes). Stages M0, V0, E1, A1–A4, S1–S4, C1 and X1 have landed; R has
-  partially landed with named residuals ("Stages").
+  execution nodes). Stages M0, V0, E1, A1–A4, S1–S4, C1, X1 and R have all landed
+  ("Stages").
 - Date: 2026-11-03 (status audited at `5ad37eab3`)
 - Scope: the processes kata runs, what each holds and refuses, the links between them,
   how they are built and installed, and where kata records the intent of an effect it
@@ -611,21 +611,23 @@ nodes. Identity directories carry keys, admission and kata's login across it.
 **Build.** The Nix flake builds every binary and the static capsule members (shipping the five split-plane binaries `kata`, `kata-control`, `kata-gateway`,
 `kata-effects`, `kata-worker`, static-musl `kata-toolhost`, `kata-vm-init`, and
 `kata-harness`, plus
-`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}`), as per-role
+`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` and
+`systemManagerModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}`), as per-role
 packages: the CLI; the server (`kata-control`, `kata-gateway`, `kata-effects`); the node
 (`kata-node`, the provider and capsule members). No Terraform: the machines exist, and
 installing kata on them is configuration, not provisioning.
 
 **Install.** Two paths install one unit text. The product path is self-installing
-binaries: `kata-control install` creates its directories and installs and starts the
-server's units under host users the operator created (kata refuses with the user named,
-never creating one); `kata-node join <token>` enrolls and installs the node's unit; each
-copies its declared environment into its owner-only environment file, as the removed `kata service install` did (on non-NixOS Linux hosts today,
-`deploy/install-linux.sh` installs the units and owner-only env files; NixOS hosts use
-the exported flake modules). The owner's fleet uses numtide system-manager (declarative
-units on non-NixOS hosts such as Ubuntu with Nix): the flake exports a module whose unit
-files the binaries render at build time, a flake check refusing any difference; no secret
-enters the store.
+binaries: `kata-control install` atomically stages binaries (including
+`provider-src/toolhost/{kata-toolhost,kata-harness,kata-vm-init}`), creates or verifies
+owner-only (`0700`) config/data/state/identity directories and (`0600`) env files while
+refusing symlinks and loose permissions fail-closed, preserves existing identity/config/secrets
+idempotently, and installs and starts the server's hardened systemd units under host users the
+operator created (kata refuses with the user named, never creating one; `deploy/install-linux.sh`
+remains available as the shell bootstrap alternative); `kata-worker join <token>` enrolls nodes;
+each service loads its secrets from its owner-only environment file, never from `/nix/store`.
+For declarative management on non-NixOS Linux hosts (Ubuntu, Debian, Arch, Omarchy) using
+numtide `system-manager`, the flake exports `systemManagerModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` projecting the exact options and hardening of `nix/modules/` onto `systemd.services` and `environment.etc` with zero secret bytes in the store.
 
 Units: `kata-control` and `kata-gateway`, always on; `kata-effects.socket` (`Accept=no`)
 and its one service, on demand; `kata-node`, with `KillMode=control-group`, `Delegate=yes`
@@ -818,7 +820,7 @@ not judge. Current stage status (at `v0.0.2`, including ADR 0005's protocol refi
 | C1 | **Landed (ADR 0005)** | `kata-content-contract` + `kata-content-plane` (SHA-256 `CAS_SCHEMA_VERSION = 1`, Topology A HTTP local CAS + Topology B 100%-Rust Cloudflare R2 SigV4 presigning + bounded `NodeContentCache` with live pins), zero-shared-FS remote node execution (`kata-worker connect --content-plane-url`), and dedicated `kata-node` UID in `nix/modules/kata-node.nix` and `deploy/install-linux.sh --mode system`. |
 | X1 | **Landed** | `kata-effects-contract` (X1a), `kata-effects-rpc` (Ed25519-authenticated Unix/TCP RPC, protocol v2 multi-repo, per-RPC socket timeout), standalone `bin/kata-effects` daemon and `nix/modules/kata-effects.nix` (`User=kata-effects`, optional idle exit); `kata-control` links zero `kata-vcs`/`jj-lib`/`gix`/`gix-pack`. (`kata-eval-child` runs from `kata-control`, not `kata-effects`, and the unit is service-managed rather than `kata-effects.socket`.) |
 | A1–A4 | **Landed** | `kata-program` (A1); `DeploymentFacts`, `GET /api/v1/deployment/facts`, `kata check --against` (A2); `SourceBundle`-only server admission + seccomp-confined `kata-eval-child` for both Starlark compilation and runtime prompt/validate-feedback template rendering with `TEMPLATE_DEFAULT_FUEL` and legacy server-side `WorkflowLibrary::default_roots()` / `workflow_ref` / `workflow_starlark` removed (A3); thin client-only `bin/kata` guarded by `cargo tree` (A4). |
-| R | **Mostly landed** | **Landed:** NixOS flake modules (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server}` with optional Firecracker `jailer` hardening), non-NixOS Linux installer (`deploy/install-linux.sh`), single-command Ed25519 `kata-control node join-token` / `kata-worker join <token>` onboarding, zero-shared-FS remote node execution, offline `kata-control backup`/`restore` with generation bump + gateway revocation mirror adoption (`--no-gateway-mirror`) + post-restore dispatch hold `W`, §10 continuous 5-minute snapshot spool (`kata-control serve --backup-spool-dir`, advisory `.spool.lock`, draining shutdown) + off-host R2 SigV4 shipping/restore (`kata-control backup ship-r2`, `kata-control restore --from-r2`), typed two-machine `NightlyCell` contract in `bin/kata-eval/tests/gate_exclusion.rs` (`MULTI_HOST_NIGHTLY_CELLS`) + reproducible 3-host qualification harness (`scripts/qualify-multihost.sh`), and live split-plane OCI + fault-injection + 3-host/R2/Cloudflare-GatewayDO/live-model proofs. **Open:** self-installing `kata-control install` and `system-manager` module. |
+| R | **Landed** | NixOS flake modules (`nixosModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` with optional Firecracker `jailer` hardening), declarative non-NixOS `numtide/system-manager` flake modules (`systemManagerModules.{kata-control,kata-gateway,kata-effects,kata-node,kata-server,default}` in `nix/system-manager/`), pure-Rust self-installing `kata-control install` (`bin/kata-control/src/install.rs`: atomic `0755` binary + `provider-src/toolhost/{kata-toolhost,kata-harness,kata-vm-init}` staging, fail-closed symlink & `0700`/`0600` permission checks, idempotent identity/config/env/slots preservation, `--dry-run`/`--json`/`--no-systemctl`, and hardened systemd units), shell bootstrap (`deploy/install-linux.sh`), single-command Ed25519 `kata-control node join-token` / `kata-worker join <token>` onboarding, zero-shared-FS remote node execution, offline `kata-control backup`/`restore` with generation bump + gateway revocation mirror adoption (`--no-gateway-mirror`) + post-restore dispatch hold `W`, §10 continuous 5-minute snapshot spool (`kata-control serve --backup-spool-dir`, advisory `.spool.lock`, draining shutdown) + off-host R2 SigV4 shipping/restore (`kata-control backup ship-r2`, `kata-control restore --from-r2`), typed two-machine `NightlyCell` contract in `bin/kata-eval/tests/gate_exclusion.rs` (`MULTI_HOST_NIGHTLY_CELLS`) + reproducible 3-host qualification harness (`scripts/qualify-multihost.sh`), and live split-plane OCI + fault-injection + 3-host/R2/Cloudflare-GatewayDO/live-model proofs. |
 | S4 | **Landed** | In-capsule static-musl `bin/kata-harness` (running `kata-agent-nanocode` + `kata-code-mode-host` CM1/CM2 confined interpreter children inside the capsule with zero credentials and zero upstream URLs), `kata-toolhost` protocol 3 (`StartHarness` / `HarnessStarted` / `HarnessSpawnFailed` / `Harness` / `HarnessExited` over a `CLOEXEC` non-dumpable socketpair), `kata-harness-protocol` v1, pure-Rust `kata-login-store` + host-side `HarnessModelRelay` (fail-closed header stripping, canonical host upstream resolution, Gateway Ed25519 HTTP/WS signing + 429/low-water refill, local OAuth 401 refresh + secret scrubbing, host-side `IssuanceWatermark` override, immediate cancel gate) and `CapsuleHarnessAdapter` in `kata-worker`, zero-nanocode `kata-worker` enforced by `bin/kata-worker/tests/dependency_closure_guard.rs`, executor term `harness`, 2-file OCI `toolhost/` (`["kata-harness", "kata-toolhost"]`), and Firecracker `erofs-runtime-rootfs-v4` staging optional `/.kata/kata-harness`. |
 
 ## Future ADR: intermittent nodes

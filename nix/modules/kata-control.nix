@@ -167,7 +167,7 @@ in
       githubApiBase = lib.mkOption {
         type = lib.types.str;
         default = "https://api.github.com";
-        description = "GitHub REST API base URL for PR comment and Check Run reporting (used when `githubTokenFile` is set).";
+        description = "GitHub REST API base URL for PR comment and Check Run reporting (requires `githubTokenFile` when overridden).";
       };
 
       sweepIntervalSecs = lib.mkOption {
@@ -195,6 +195,13 @@ in
       {
         assertion = !cfg.webhooks.enable || cfg.webhooks.secretFile != null;
         message = "services.kata.control.webhooks.secretFile must be set when services.kata.control.webhooks.enable = true.";
+      }
+      {
+        assertion =
+          !cfg.webhooks.enable
+          || cfg.webhooks.githubApiBase == "https://api.github.com"
+          || cfg.webhooks.githubTokenFile != null;
+        message = "services.kata.control.webhooks.githubTokenFile must be set when services.kata.control.webhooks.githubApiBase is overridden.";
       }
     ];
 
@@ -267,15 +274,15 @@ in
         ++ lib.optionals cfg.webhooks.enable (
           [
             "KATA_WEBHOOK_SECRET_FILE=${cfg.webhooks.secretFile}"
+            "KATA_GITHUB_API_BASE=${cfg.webhooks.githubApiBase}"
             "KATA_WEBHOOK_SWEEP_INTERVAL_SECS=${toString cfg.webhooks.sweepIntervalSecs}"
           ]
           ++ lib.optional (
             cfg.webhooks.stateDir != null
           ) "KATA_WEBHOOK_STATE_DIR=${cfg.webhooks.stateDir}"
-          ++ lib.optionals (cfg.webhooks.githubTokenFile != null) [
-            "KATA_GITHUB_TOKEN_FILE=${cfg.webhooks.githubTokenFile}"
-            "KATA_GITHUB_API_BASE=${cfg.webhooks.githubApiBase}"
-          ]
+          ++ lib.optional (
+            cfg.webhooks.githubTokenFile != null
+          ) "KATA_GITHUB_TOKEN_FILE=${cfg.webhooks.githubTokenFile}"
         );
 
         ExecStart = "${cfg.package}/bin/kata-control serve --config ${lib.escapeShellArg cfg.configFile} ${lib.escapeShellArgs cfg.extraArgs}";

@@ -195,4 +195,142 @@ fn kata_control_nixos_module_wires_webhooks_without_inlining_secrets() {
             "nix/modules/kata-control.nix must pass secret file paths, never inline `{forbidden}` into /nix/store"
         );
     }
+
+    // KATA_GITHUB_API_BASE must be exported unconditionally when webhooks.enable = true
+    // (never silently dropped when githubTokenFile is null), and overriding githubApiBase
+    // without githubTokenFile must fail closed via module assertion.
+    assert!(
+        control_nix.contains("cfg.webhooks.githubApiBase == \"https://api.github.com\""),
+        "nix/modules/kata-control.nix must assert githubTokenFile is set when githubApiBase is overridden"
+    );
+    let webhook_block_start = control_nix
+        .find("++ lib.optionals cfg.webhooks.enable (")
+        .expect("webhooks env block");
+    let token_gate_offset = control_nix[webhook_block_start..]
+        .find("cfg.webhooks.githubTokenFile != null")
+        .expect("githubTokenFile gate");
+    let api_base_offset = control_nix[webhook_block_start..]
+        .find("KATA_GITHUB_API_BASE=${cfg.webhooks.githubApiBase}")
+        .expect("KATA_GITHUB_API_BASE assignment");
+    assert!(
+        api_base_offset < token_gate_offset,
+        "KATA_GITHUB_API_BASE must be emitted unconditionally under webhooks.enable, before the githubTokenFile gate"
+    );
+}
+
+#[test]
+fn system_manager_modules_wrap_nixos_modules_and_expose_all_flake_outputs() {
+    let root = workspace_root();
+    let flake_nix = std::fs::read_to_string(root.join("flake.nix")).expect("read flake.nix");
+
+    let sm_block_start = flake_nix
+        .find("systemManagerModules =")
+        .expect("flake.nix must export systemManagerModules");
+    let sm_block = &flake_nix[sm_block_start..];
+    for attr in [
+        "kata-node = kataNodeModule;",
+        "kata-control = kataControlModule;",
+        "kata-gateway = kataGatewayModule;",
+        "kata-effects = kataEffectsModule;",
+        "kata-server = kataServerModule;",
+        "default = kataServerModule;",
+    ] {
+        assert!(
+            sm_block.contains(attr),
+            "flake.nix systemManagerModules missing `{attr}`"
+        );
+    }
+
+    let sm_lib = std::fs::read_to_string(root.join("nix/system-manager/lib.nix"))
+        .expect("read nix/system-manager/lib.nix");
+    for required in [
+        "adaptNixosModule =",
+        "DynamicUser = true;",
+        "systemd.services = adaptedServices;",
+        "environment.etc =",
+        "environment.systemPackages = systemPackages;",
+        "systemd/system/${name}.slice",
+        "tmpfiles.d/kata-${roleName}.conf",
+        "sysctl.d/99-kata-${roleName}.conf",
+        "nix/kata-${roleName}-substituters.conf",
+        "lib.assertMsg",
+    ] {
+        assert!(
+            sm_lib.contains(required),
+            "nix/system-manager/lib.nix missing `{required}`"
+        );
+    }
+    for forbidden_top_level in [
+        "users.users =",
+        "users.groups =",
+        "boot.kernel.sysctl =",
+        "nix.settings =",
+        "systemd.slices =",
+        "systemd.tmpfiles.rules =",
+    ] {
+        assert!(
+            !sm_lib.contains(forbidden_top_level),
+            "nix/system-manager/lib.nix must not assign NixOS-only `{forbidden_top_level}`"
+        );
+    }
+
+    let expected_wrappers: &[(&str, &str)] = &[
+        (
+            "nix/system-manager/kata-control.nix",
+            "../modules/kata-control.nix",
+        ),
+        (
+            "nix/system-manager/kata-gateway.nix",
+            "../modules/kata-gateway.nix",
+        ),
+        (
+            "nix/system-manager/kata-effects.nix",
+            "../modules/kata-effects.nix",
+        ),
+        (
+            "nix/system-manager/kata-node.nix",
+            "../modules/kata-node.nix",
+        ),
+        (
+            "nix/system-manager/kata-server.nix",
+            "../modules/kata-server.nix",
+        ),
+    ];
+    for &(sm_rel, nixos_ref) in expected_wrappers {
+        let src = std::fs::read_to_string(root.join(sm_rel))
+            .unwrap_or_else(|e| panic!("read {sm_rel}: {e}"));
+        assert!(
+            src.contains(nixos_ref),
+            "{sm_rel} must reuse {nixos_ref} instead of duplicating module options"
+        );
+    }
+
+    // Parse-check all Nix files when `nix-instantiate` is present on PATH.
+    if std::process::Command::new("nix-instantiate")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        for rel in [
+            "flake.nix",
+            "nix/modules/kata-control.nix",
+            "nix/system-manager/lib.nix",
+            "nix/system-manager/kata-control.nix",
+            "nix/system-manager/kata-gateway.nix",
+            "nix/system-manager/kata-effects.nix",
+            "nix/system-manager/kata-node.nix",
+            "nix/system-manager/kata-server.nix",
+        ] {
+            let out = std::process::Command::new("nix-instantiate")
+                .arg("--parse")
+                .arg(root.join(rel))
+                .output()
+                .expect("run nix-instantiate --parse");
+            assert!(
+                out.status.success(),
+                "nix-instantiate --parse {rel} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

@@ -817,3 +817,122 @@ async fn kata_control_serve_default_webhook_subdir_survives_restart_cleanly() {
         drain.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kata_control_serve_refuses_nonexistent_traversal_and_symlink_webhook_state_dirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let control_bin = PathBuf::from(env!("CARGO_BIN_EXE_kata-control"));
+    let data_dir = dir.path().join("control-data");
+    let identity_dir = kata_types::identity_dir::default_sibling_identity_dir(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config_path = dir.path().join("kata.toml");
+    write_control_config(&config_path, &data_dir);
+
+    let secret_file = dir.path().join("webhook.secret");
+    write_secret_file(&secret_file, "valid-secret\n", 0o600);
+
+    let real_target = dir.path().join("real-target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let symlink_dir = dir.path().join("symlink-dir");
+    std::os::unix::fs::symlink(&real_target, &symlink_dir).unwrap();
+
+    let cases: &[(&str, PathBuf, &str)] = &[
+        (
+            "nonexistent intermediate segment collapsing to data_dir",
+            data_dir.join("nonexistent").join(".."),
+            "never equal [node].data_dir",
+        ),
+        (
+            "nonexistent intermediate segment collapsing to identity_dir",
+            identity_dir.join("nonexistent").join(".."),
+            "identity directory",
+        ),
+        (
+            "symlinked ancestor directory",
+            symlink_dir.join("webhooks"),
+            "symlink",
+        ),
+        (
+            "direct symlink target directory",
+            symlink_dir.clone(),
+            "symlink",
+        ),
+        (
+            "nonexistent segment traversing back to symlinked ancestor",
+            dir.path()
+                .join("ghost")
+                .join("..")
+                .join("symlink-dir")
+                .join("webhooks"),
+            "symlink",
+        ),
+    ];
+
+    for (label, state_dir, expected_needle) in cases {
+        let mut child = Command::new(&control_bin)
+            .args([
+                "serve",
+                "--config",
+                config_path.to_str().unwrap(),
+                "--webhook-secret-file",
+                secret_file.to_str().unwrap(),
+                "--webhook-state-dir",
+                state_dir.to_str().unwrap(),
+            ])
+            .env_remove("KATA_WEBHOOK_SECRET_FILE")
+            .env_remove("KATA_WEBHOOK_STATE_DIR")
+            .env_remove("KATA_GITHUB_TOKEN_FILE")
+            .env_remove("KATA_GITHUB_API_BASE")
+            .env_remove("KATA_WEBHOOK_SWEEP_INTERVAL_SECS")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kata-control serve");
+        let stderr_pipe = child.stderr.take().expect("stderr pipe");
+        let mut guard = ChildGuard::new(child);
+
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr_pipe).lines();
+            let mut buf = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push(line);
+            }
+            buf.join("\n")
+        });
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(5), async {
+            guard.0.as_mut().unwrap().wait().await
+        })
+        .await;
+
+        let Ok(Ok(status)) = wait_res else {
+            // Daemon stayed alive instead of failing closed!
+            drop(guard);
+            let stderr = stderr_task.await.unwrap_or_default();
+            panic!(
+                "{label}: expected fail-closed immediate exit, but kata-control kept running!\nstderr:\n{stderr}"
+            );
+        };
+        let _ = guard.take();
+        let stderr = stderr_task.await.unwrap_or_default();
+        assert!(
+            !status.success(),
+            "{label}: expected non-zero exit, got {status}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_needle),
+            "{label}: expected `{expected_needle}` in stderr, got:\n{stderr}"
+        );
+    }
+
+    assert!(
+        !data_dir.join("webhooks.db").exists(),
+        "webhooks.db must never be created inside data_dir root"
+    );
+    assert!(
+        !real_target.join("webhooks").exists(),
+        "must never create subdirectories through a symlinked ancestor"
+    );
+}

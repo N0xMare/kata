@@ -18,6 +18,8 @@
 
 #![forbid(unsafe_code)]
 
+mod install;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -362,6 +364,8 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Self-install kata binaries, hardened systemd units, and owner-only config/identity dirs.
+    Install(Box<install::InstallArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -890,6 +894,7 @@ async fn run(cli: Cli) -> Result<()> {
             config,
             apply,
         } => kata_control::admin::repair_nucleus::run_repair_nucleus_cmd(data_dir, config, apply),
+        Command::Install(args) => install::run_install(*args),
     }
 }
 
@@ -2925,11 +2930,142 @@ fn prepare_webhook_boot(
     }))
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+fn absolutize_and_normalize(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current working directory")?
+            .join(path)
+    };
+    Ok(lexical_normalize_path(&abs))
+}
+
+fn split_longest_existing_ancestor(path: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+    let mut cur = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+    }
+    tail.reverse();
+    (cur, tail)
+}
+
+fn reject_symlink_ancestors(path: &Path, original: &Path) -> Result<()> {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current working directory")?
+            .join(path)
+    };
+
+    // Walk every existing prefix of the raw path BEFORE collapsing `..` so
+    // `/dir/symlink/..` and `/dir/symlink/webhooks` both fail closed.
+    let check_prefixes = |target: &Path| -> Result<()> {
+        let mut cur = PathBuf::new();
+        for component in target.components() {
+            match component {
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::RootDir => cur.push(component.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    cur.pop();
+                }
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            bail!(
+                                "--webhook-state-dir ({}) must not target or traverse symlink {}",
+                                original.display(),
+                                cur.display()
+                            );
+                        }
+                        Ok(meta) if !meta.is_dir() => {
+                            bail!(
+                                "--webhook-state-dir ({}) has non-directory path component {}",
+                                original.display(),
+                                cur.display()
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "--webhook-state-dir ({}): inspect {}",
+                                    original.display(),
+                                    cur.display()
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    check_prefixes(&abs)?;
+    let normalized = lexical_normalize_path(&abs);
+    if normalized != abs {
+        check_prefixes(&normalized)?;
+    }
+    Ok(())
+}
+
 fn same_directory(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+    let na = absolutize_and_normalize(a).unwrap_or_else(|_| lexical_normalize_path(a));
+    let nb = absolutize_and_normalize(b).unwrap_or_else(|_| lexical_normalize_path(b));
+    if na == nb {
+        return true;
+    }
+    let (anc_a, tail_a) = split_longest_existing_ancestor(&na);
+    let (anc_b, tail_b) = split_longest_existing_ancestor(&nb);
+    if tail_a != tail_b {
+        return false;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(&anc_a), std::fs::canonicalize(&anc_b))
         && ca == cb
     {
         return true;
@@ -2937,7 +3073,7 @@ fn same_directory(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&anc_a), std::fs::metadata(&anc_b))
             && ma.dev() == mb.dev()
             && ma.ino() == mb.ino()
         {
@@ -2952,7 +3088,7 @@ fn resolve_webhook_state_dir(
     identity_dir: &Path,
     override_dir: Option<PathBuf>,
 ) -> Result<PathBuf> {
-    let candidate = match override_dir {
+    let raw_candidate = match override_dir {
         Some(dir) => {
             if dir.as_os_str().is_empty() {
                 bail!("--webhook-state-dir (KATA_WEBHOOK_STATE_DIR) must not be empty");
@@ -2961,11 +3097,13 @@ fn resolve_webhook_state_dir(
         }
         None => data_dir.join("webhooks"),
     };
+    reject_symlink_ancestors(&raw_candidate, &raw_candidate)?;
+    let candidate = absolutize_and_normalize(&raw_candidate)?;
     if same_directory(&candidate, data_dir) {
         bail!(
             "--webhook-state-dir ({}) must be a dedicated subdirectory (e.g. {}) and never \
              equal [node].data_dir ({}), because boot refuses undeclared databases in data_dir",
-            candidate.display(),
+            raw_candidate.display(),
             data_dir.join("webhooks").display(),
             data_dir.display(),
         );
@@ -2973,7 +3111,7 @@ fn resolve_webhook_state_dir(
     if same_directory(&candidate, identity_dir) {
         bail!(
             "--webhook-state-dir ({}) must not equal control identity directory ({})",
-            candidate.display(),
+            raw_candidate.display(),
             identity_dir.display(),
         );
     }
@@ -4344,5 +4482,50 @@ mod tests {
         let default_dir =
             resolve_webhook_state_dir(&data_dir, &identity_dir, None).expect("default subdir");
         assert_eq!(default_dir, data_dir.join("webhooks"));
+
+        // Non-existent intermediate path segments collapsing to data_dir / identity_dir.
+        let ghost_data = resolve_webhook_state_dir(
+            &data_dir,
+            &identity_dir,
+            Some(data_dir.join("nonexistent").join("..")),
+        )
+        .expect_err("nonexistent segment collapsing to data_dir refused");
+        assert!(
+            ghost_data
+                .to_string()
+                .contains("never equal [node].data_dir"),
+            "{ghost_data}"
+        );
+        let ghost_ident = resolve_webhook_state_dir(
+            &data_dir,
+            &identity_dir,
+            Some(identity_dir.join("nonexistent").join("..")),
+        )
+        .expect_err("nonexistent segment collapsing to identity_dir refused");
+        assert!(
+            ghost_ident.to_string().contains("identity directory"),
+            "{ghost_ident}"
+        );
+
+        // Symlinked ancestor directory refused fail-closed.
+        let symlink_ancestor = tmp.path().join("symlink-ancestor");
+        std::os::unix::fs::symlink(&data_dir, &symlink_ancestor).unwrap();
+        let sym_err = resolve_webhook_state_dir(
+            &data_dir,
+            &identity_dir,
+            Some(symlink_ancestor.join("webhooks")),
+        )
+        .expect_err("symlinked ancestor refused");
+        assert!(sym_err.to_string().contains("symlink"), "{sym_err}");
+
+        // Non-existent ancestor with same canonical parent + identical tail matches in same_directory.
+        assert!(same_directory(
+            &tmp.path().join("future").join("ghost").join(".."),
+            &tmp.path().join("future")
+        ));
+        assert!(same_directory(
+            &symlink_ancestor.join("future-sub"),
+            &data_dir.join("future-sub")
+        ));
     }
 }

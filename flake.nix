@@ -412,6 +412,44 @@
           default = kataServerModule;
         };
 
+      # Declarative numtide system-manager modules for non-NixOS Linux hosts
+      # (Ubuntu, Debian, Arch, Omarchy — ADR 0003 §10 Stage R).
+      systemManagerModules =
+        let
+          kataNodeModule = import ./nix/system-manager/kata-node.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+            youkiDefaultPackage = self.packages.${system}.youki;
+            firecrackerDefaultPackage = self.packages.${system}.firecracker;
+            firecrackerKernelDefaultPackage = self.packages.${system}.firecracker-kernel;
+            nodeEnvDefaultPackage = self.packages.${system}.node-env;
+          };
+          kataControlModule = import ./nix/system-manager/kata-control.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+          };
+          kataGatewayModule = import ./nix/system-manager/kata-gateway.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+          };
+          kataEffectsModule = import ./nix/system-manager/kata-effects.nix {
+            kataDefaultPackage = self.packages.${system}.kata;
+          };
+          kataServerModule = import ./nix/system-manager/kata-server.nix {
+            inherit
+              kataControlModule
+              kataGatewayModule
+              kataEffectsModule
+              kataNodeModule
+              ;
+          };
+        in
+        {
+          kata-node = kataNodeModule;
+          kata-control = kataControlModule;
+          kata-gateway = kataGatewayModule;
+          kata-effects = kataEffectsModule;
+          kata-server = kataServerModule;
+          default = kataServerModule;
+        };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           toolchain
