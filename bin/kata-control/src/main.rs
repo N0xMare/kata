@@ -4111,11 +4111,16 @@ async fn serve(opts: ServeOpts) -> Result<()> {
                     let initial_slots = *slots_rx.borrow_and_update();
                     let lease_handle = connected.transport.lease_tracker_handle();
                     let transport: Arc<dyn WorkerTransport> = connected.transport;
+                    let mut capabilities = vec!["agent:shell".to_owned(), isolation_cap.to_owned()];
+                    if connected.build_cache_available {
+                        capabilities
+                            .push(kata_workflow::dispatcher::BUILD_CACHE_CAPABILITY.to_owned());
+                    }
                     let recovery_peer = conn_supervisor
                         .register_worker_with_effect_domain_and_incarnation(
                             worker_id.clone(),
                             Arc::clone(&transport),
-                            vec!["agent:shell".to_owned(), isolation_cap.to_owned()],
+                            capabilities,
                             containment,
                             initial_slots,
                             executor_term,

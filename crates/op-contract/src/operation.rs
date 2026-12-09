@@ -152,17 +152,17 @@ impl Operation {
             Operation::ClusterStatus => {
                 "Compact snapshot of live workers/slots, active/paused run counts, pending approvals, and available workflows."
             }
-            Operation::Approve => "Approve a parked human gate (Approve scope).",
-            Operation::Reject => "Reject a parked human gate (Approve scope).",
+            Operation::Approve => "Approve a parked human gate (Operator scope).",
+            Operation::Reject => "Reject a parked human gate (Operator scope).",
             Operation::Cancel => {
                 "Durably latch cancel on a running or paused execution and ask live workers to stop."
             }
-            Operation::Promote => "Promote a parked candidate branch onto trunk (Approve scope).",
+            Operation::Promote => "Promote a parked candidate branch onto trunk (Operator scope).",
             Operation::DischargeStop => {
-                "Discharge an unacknowledged worker stop on attributed operator assertion (Approve scope)."
+                "Discharge an unacknowledged worker stop on attributed operator assertion (Operator scope)."
             }
             Operation::ForgeReconcile => {
-                "Reconcile pending forge_export intents now (Approve scope)."
+                "Reconcile pending forge_export intents now (Operator scope)."
             }
         }
     }
