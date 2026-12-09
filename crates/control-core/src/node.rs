@@ -59,6 +59,14 @@ pub const INTAKE_JOURNAL_SCHEMA_VERSION: i64 = 1;
 /// Domain prefix for digest-verified `CompileBundle` offload frames (ADR 0009).
 pub const COMPILE_BUNDLE_DIGEST_DOMAIN: &[u8] = b"kata.compile_bundle.v1\0";
 
+/// Domain prefix for Ed25519 signatures over `CompileBundleResult` /
+/// `BundleCompiled` responses (ADR 0009).
+pub const COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN: &[u8] = b"kata-compile-bundle-result-v1\0";
+
+/// Maximum serialized WebSocket frame size for `BundleCompiled` (900 KiB),
+/// leaving safe margin under Cloudflare's 1 MiB WebSocket message cap.
+pub const MAX_WS_COMPILE_BUNDLE_RESULT_BYTES: usize = 900 * 1024;
+
 const fn default_intake_schema_version() -> i64 {
     INTAKE_JOURNAL_SCHEMA_VERSION
 }
@@ -515,31 +523,196 @@ pub const fn settle_expired_attempt(open: &PriorOpenAttempt) -> SettlementVerdic
     settle_open_attempt(None, open, true)
 }
 
-/// Compute canonical sorted BLAKE3 bundle digest for `CompileBundle` offload frames.
+/// Wire payload of a `CompileBundle` offload request.
+/// Matches `crates/node-session/src/protocol.rs::CompileBundleRequest` field-for-field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileBundleRequest {
+    pub request_id: String,
+    pub bundle_digest_hex: String,
+    pub source_files: BTreeMap<String, String>,
+    pub entry_file: String,
+    #[serde(default)]
+    pub inputs_json: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subworkflows: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_program_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_facts_json: Option<String>,
+}
+
+/// Wire payload of a `BundleCompiled` offload response.
+/// Matches `crates/node-session/src/protocol.rs::CompileBundleResult` field-for-field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileBundleResult {
+    pub request_id: String,
+    pub bundle_digest_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_digest_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
+impl CompileBundleResult {
+    /// Whether this result represents a successful compilation.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.error.is_none() && self.program_digest_hex.is_some()
+    }
+
+    /// Verify `signature_hex` against `pubkey_hex` fail-closed.
+    pub fn verify_signature(&self, pubkey_hex: &str) -> Result<(), String> {
+        if self.error.is_none() != self.program_digest_hex.is_some() {
+            return Err(
+                "inconsistent_compile_bundle_result: error and program_digest_hex must be mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        let sig_hex = self.signature_hex.as_deref().ok_or_else(|| {
+            "missing_compile_bundle_signature: signature_hex is absent".to_owned()
+        })?;
+        verify_compile_bundle_signature(
+            pubkey_hex,
+            &self.request_id,
+            &self.bundle_digest_hex,
+            self.is_ok(),
+            self.program_digest_hex.as_deref(),
+            self.error.as_deref(),
+            sig_hex,
+        )
+    }
+}
+
+fn write_len_prefixed_blake3(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn write_opt_str_blake3(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update(&[1u8]);
+            write_len_prefixed_blake3(hasher, s.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+}
+
+/// Compute canonical sorted BLAKE3 bundle digest for `CompileBundle` offload frames
+/// covering `entry_file`, sorted `source_files`, sorted `subworkflows`,
+/// `expected_program_hash`, and `deployment_facts_json`.
 ///
-/// Matches `crates/node-session/src/protocol.rs::compute_bundle_digest` byte-for-byte.
+/// Matches `crates/node-session/src/protocol.rs::compute_bundle_digest_full` byte-for-byte.
+#[must_use]
+pub fn compute_compile_bundle_digest_full(
+    source_files: &BTreeMap<String, String>,
+    entry_file: &str,
+    subworkflows: &BTreeMap<String, String>,
+    expected_program_hash: Option<&str>,
+    deployment_facts_json: Option<&str>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(COMPILE_BUNDLE_DIGEST_DOMAIN);
+    write_len_prefixed_blake3(&mut hasher, entry_file.as_bytes());
+    let count = u64::try_from(source_files.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for (path, content) in source_files {
+        write_len_prefixed_blake3(&mut hasher, path.as_bytes());
+        write_len_prefixed_blake3(&mut hasher, content.as_bytes());
+    }
+    let sub_count = u64::try_from(subworkflows.len()).unwrap_or(u64::MAX);
+    hasher.update(&sub_count.to_le_bytes());
+    for (pack, target_path) in subworkflows {
+        write_len_prefixed_blake3(&mut hasher, pack.as_bytes());
+        write_len_prefixed_blake3(&mut hasher, target_path.as_bytes());
+    }
+    write_opt_str_blake3(&mut hasher, expected_program_hash);
+    write_opt_str_blake3(&mut hasher, deployment_facts_json);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Compute canonical sorted BLAKE3 bundle digest for `CompileBundle` offload frames
+/// with empty `subworkflows`, `expected_program_hash = None`, and `deployment_facts_json = None`.
+///
+/// Delegates to [`compute_compile_bundle_digest_full`] and matches
+/// `crates/node-session/src/protocol.rs::compute_bundle_digest` byte-for-byte.
 #[must_use]
 pub fn compute_compile_bundle_digest(
     source_files: &BTreeMap<String, String>,
     entry_file: &str,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(COMPILE_BUNDLE_DIGEST_DOMAIN);
-    let entry_bytes = entry_file.as_bytes();
-    let entry_len = u64::try_from(entry_bytes.len()).unwrap_or(u64::MAX);
-    hasher.update(&entry_len.to_le_bytes());
-    hasher.update(entry_bytes);
-    let count = u64::try_from(source_files.len()).unwrap_or(u64::MAX);
-    hasher.update(&count.to_le_bytes());
-    for (path, content) in source_files {
-        let pb = path.as_bytes();
-        let cb = content.as_bytes();
-        hasher.update(&u64::try_from(pb.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(pb);
-        hasher.update(&u64::try_from(cb.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(cb);
+    compute_compile_bundle_digest_full(source_files, entry_file, &BTreeMap::new(), None, None)
+}
+
+/// Build the canonical domain-separated byte transcript signed by a worker's Ed25519 key
+/// for a `CompileBundleResult` / `BundleCompiled` response (ADR 0009).
+///
+/// Matches `crates/node-session/src/protocol.rs::compile_bundle_result_signing_bytes`
+/// byte-for-byte.
+#[must_use]
+pub fn compile_bundle_result_signing_bytes(
+    request_id: &str,
+    bundle_digest_hex: &str,
+    ok: bool,
+    program_digest_hex: Option<&str>,
+    error: Option<&str>,
+) -> Vec<u8> {
+    fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(bytes);
     }
-    hasher.finalize().to_hex().to_string()
+    fn push_opt_str(out: &mut Vec<u8>, value: Option<&str>) {
+        match value {
+            Some(s) => {
+                out.push(1);
+                push_len_prefixed(out, s.as_bytes());
+            }
+            None => {
+                out.push(0);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN);
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    push_len_prefixed(&mut out, bundle_digest_hex.as_bytes());
+    out.push(u8::from(ok));
+    push_opt_str(&mut out, program_digest_hex);
+    push_opt_str(&mut out, error);
+    out
+}
+
+/// Verify an Ed25519 signature over [`compile_bundle_result_signing_bytes`] against
+/// the admitted node's 64-hex-char public key (`pubkey_hex`) fail-closed.
+pub fn verify_compile_bundle_signature(
+    pubkey_hex: &str,
+    request_id: &str,
+    bundle_digest_hex: &str,
+    ok: bool,
+    program_digest_hex: Option<&str>,
+    error: Option<&str>,
+    signature_hex: &str,
+) -> Result<(), String> {
+    let key = decode_verifying_key(pubkey_hex)?;
+    let sig = decode_signature(signature_hex)?;
+    let msg = compile_bundle_result_signing_bytes(
+        request_id,
+        bundle_digest_hex,
+        ok,
+        program_digest_hex,
+        error,
+    );
+    key.verify(&msg, &sig)
+        .map_err(|err| format!("invalid_compile_bundle_signature: {err}"))
 }
 
 /// Verify `NodeHello` v3 fail-closed, compute settlements, and sign `ControlWelcome`.
@@ -1233,5 +1406,230 @@ mod tests {
                 panic!("63-bit generation hello unexpectedly refused {code:?}: {reason}")
             }
         }
+    }
+
+    #[test]
+    fn compile_bundle_digest_and_signature_match_node_session_golden_vectors() {
+        // Golden vector 1: basic bundle (identical inputs to kata-node-session protocol test).
+        let mut basic_files = BTreeMap::new();
+        basic_files.insert("b.star".to_owned(), "b = 2\n".to_owned());
+        basic_files.insert("a.star".to_owned(), "a = 1\n".to_owned());
+        let basic_digest = compute_compile_bundle_digest(&basic_files, "a.star");
+        assert_eq!(
+            basic_digest,
+            compute_compile_bundle_digest_full(
+                &basic_files,
+                "a.star",
+                &BTreeMap::new(),
+                None,
+                None
+            )
+        );
+        assert_eq!(
+            basic_digest,
+            "ae3ee83253361395934b722effabdf6a150ad2e9de4268f251046eff4970b94c"
+        );
+
+        // Golden vector 2: full bundle with subworkflows, expected_program_hash, deployment_facts_json.
+        let mut full_files = BTreeMap::new();
+        full_files.insert("sub/c.star".to_owned(), "c = 3\n".to_owned());
+        full_files.insert("a.star".to_owned(), "a = 1\n".to_owned());
+        full_files.insert("sub/b.star".to_owned(), "b = 2\n".to_owned());
+        let mut subworkflows = BTreeMap::new();
+        subworkflows.insert("zeta".to_owned(), "sub/c.star".to_owned());
+        subworkflows.insert("alpha".to_owned(), "sub/b.star".to_owned());
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let facts_json = "{\"schema_version\":1,\"egress_allow\":[]}";
+        let full_digest = compute_compile_bundle_digest_full(
+            &full_files,
+            "a.star",
+            &subworkflows,
+            Some(expected_hash),
+            Some(facts_json),
+        );
+        assert_eq!(
+            full_digest,
+            "026a10fc860c6cc18278d11fdec696910d2adc8458e306cc5df809c023f538d5"
+        );
+
+        // Mutating any single field changes the digest.
+        assert_ne!(
+            full_digest,
+            compute_compile_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &BTreeMap::new(),
+                Some(expected_hash),
+                Some(facts_json),
+            )
+        );
+        assert_ne!(
+            full_digest,
+            compute_compile_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &subworkflows,
+                None,
+                Some(facts_json),
+            )
+        );
+        assert_ne!(
+            full_digest,
+            compute_compile_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &subworkflows,
+                Some(expected_hash),
+                None,
+            )
+        );
+
+        // Golden vector 3: CompileBundleResult Ed25519 signature verification (ok + err + tamper refusals).
+        let node_sk = SigningKey::from_seed([0x42; 32]);
+        let node_vk_hex = hex::encode(node_sk.verifying_key().to_bytes());
+        let wrong_vk_hex =
+            hex::encode(SigningKey::from_seed([0x99; 32]).verifying_key().to_bytes());
+
+        let ok_msg = compile_bundle_result_signing_bytes(
+            "req-golden-1",
+            &"11".repeat(32),
+            true,
+            Some(&"22".repeat(32)),
+            None,
+        );
+        let ok_sig_hex = hex::encode(node_sk.sign(&ok_msg).to_bytes());
+        assert_eq!(
+            ok_sig_hex,
+            "e8ead0d789ed940fcf22f4071f8525032f715f547e08a950cfbe33d7a7506990b206a57cd391c02414c3270cc1b9d8f75b72d0584ca0f34effebf0162d175b0a"
+        );
+
+        verify_compile_bundle_signature(
+            &node_vk_hex,
+            "req-golden-1",
+            &"11".repeat(32),
+            true,
+            Some(&"22".repeat(32)),
+            None,
+            &ok_sig_hex,
+        )
+        .expect("valid ok signature verifies");
+
+        // Tampered program_digest_hex, error, ok flag, request_id, bundle_digest, or wrong pubkey must fail.
+        assert!(
+            verify_compile_bundle_signature(
+                &node_vk_hex,
+                "req-golden-1",
+                &"11".repeat(32),
+                true,
+                Some(&"ff".repeat(32)),
+                None,
+                &ok_sig_hex,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_compile_bundle_signature(
+                &node_vk_hex,
+                "req-golden-1",
+                &"11".repeat(32),
+                true,
+                Some(&"22".repeat(32)),
+                Some("injected"),
+                &ok_sig_hex,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_compile_bundle_signature(
+                &node_vk_hex,
+                "req-golden-1",
+                &"11".repeat(32),
+                false,
+                Some(&"22".repeat(32)),
+                None,
+                &ok_sig_hex,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_compile_bundle_signature(
+                &wrong_vk_hex,
+                "req-golden-1",
+                &"11".repeat(32),
+                true,
+                Some(&"22".repeat(32)),
+                None,
+                &ok_sig_hex,
+            )
+            .is_err()
+        );
+
+        let ok_struct = CompileBundleResult {
+            request_id: "req-golden-1".to_owned(),
+            bundle_digest_hex: "11".repeat(32),
+            program_digest_hex: Some("22".repeat(32)),
+            program_json: Some("{\"workflow_name\":\"demo\"}".to_owned()),
+            error: None,
+            signature_hex: Some(ok_sig_hex),
+        };
+        ok_struct
+            .verify_signature(&node_vk_hex)
+            .expect("struct verify_signature passes");
+        let mut unsigned = ok_struct;
+        unsigned.signature_hex = None;
+        assert!(unsigned.verify_signature(&node_vk_hex).is_err());
+
+        let err_msg = compile_bundle_result_signing_bytes(
+            "req-golden-err",
+            &"33".repeat(32),
+            false,
+            None,
+            Some("compile_bundle_result_too_large"),
+        );
+        let err_sig_hex = hex::encode(node_sk.sign(&err_msg).to_bytes());
+        assert_eq!(
+            err_sig_hex,
+            "c2aa0f8cfeba7c7d88d30f5d10ac020609c5ba813aa66b91204b5e93131e5d6e497a117fed07cd50ede06067bbb8663cf66923fa29b8e902e1208913788ec104"
+        );
+        verify_compile_bundle_signature(
+            &node_vk_hex,
+            "req-golden-err",
+            &"33".repeat(32),
+            false,
+            None,
+            Some("compile_bundle_result_too_large"),
+            &err_sig_hex,
+        )
+        .expect("valid err signature verifies");
+        assert!(
+            verify_compile_bundle_signature(
+                &node_vk_hex,
+                "req-golden-err",
+                &"33".repeat(32),
+                false,
+                None,
+                Some("tampered_error"),
+                &err_sig_hex,
+            )
+            .is_err()
+        );
+
+        // Wire JSON omits empty subworkflows and None optional fields.
+        let minimal_req = CompileBundleRequest {
+            request_id: "r1".to_owned(),
+            bundle_digest_hex: basic_digest,
+            source_files: basic_files,
+            entry_file: "a.star".to_owned(),
+            inputs_json: serde_json::json!({}),
+            subworkflows: BTreeMap::new(),
+            expected_program_hash: None,
+            deployment_facts_json: None,
+        };
+        let encoded = serde_json::to_string(&minimal_req).unwrap();
+        assert!(!encoded.contains("subworkflows"));
+        assert!(!encoded.contains("expected_program_hash"));
+        assert!(!encoded.contains("deployment_facts_json"));
+        let decoded: CompileBundleRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, minimal_req);
     }
 }

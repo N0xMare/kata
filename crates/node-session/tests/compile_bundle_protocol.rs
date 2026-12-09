@@ -11,7 +11,8 @@ use kata_node_session::{
     CompileBundleRequest, CompileBundleResult, ControlSessionConfig, ControlToNodeFrame, HelloMode,
     JOIN_TOKEN_TTL_SECS, MAX_COMPILE_BUNDLE_TOTAL_BYTES, NodeAvailability, NodeIsolationClass,
     NodeRegistry, NodeSessionClientConfig, NodeToControlFrame, RemoteNodeClient,
-    RemoteNodeSessionServer, compute_bundle_digest, validate_compile_bundle,
+    RemoteNodeSessionServer, compute_bundle_digest, compute_bundle_digest_full,
+    validate_compile_bundle,
 };
 
 #[test]
@@ -81,9 +82,15 @@ fn compile_bundle_frames_roundtrip_json_wire_tags() {
         source_files: files,
         entry_file: "main.star".to_owned(),
         inputs_json: serde_json::json!({"env": "ci"}),
+        subworkflows: BTreeMap::new(),
+        expected_program_hash: None,
+        deployment_facts_json: None,
     };
     let encoded = serde_json::to_string(&req_frame).unwrap();
     assert!(encoded.contains("\"frame\":\"compile_bundle\""));
+    assert!(!encoded.contains("subworkflows"));
+    assert!(!encoded.contains("expected_program_hash"));
+    assert!(!encoded.contains("deployment_facts_json"));
     let decoded: ControlToNodeFrame = serde_json::from_str(&encoded).unwrap();
     assert!(matches!(
         decoded,
@@ -96,13 +103,20 @@ fn compile_bundle_frames_roundtrip_json_wire_tags() {
         program_digest_hex: Some("aa".repeat(32)),
         program_json: Some("{}".to_owned()),
         error: None,
+        signature_hex: Some("bb".repeat(64)),
     };
     let encoded_resp = serde_json::to_string(&resp_frame).unwrap();
     assert!(encoded_resp.contains("\"frame\":\"bundle_compiled\""));
+    assert!(encoded_resp.contains("\"signature_hex\":"));
     let decoded_resp: NodeToControlFrame = serde_json::from_str(&encoded_resp).unwrap();
     assert!(matches!(
         decoded_resp,
-        NodeToControlFrame::BundleCompiled { ref request_id, error: None, .. } if request_id == "req-1"
+        NodeToControlFrame::BundleCompiled {
+            ref request_id,
+            error: None,
+            signature_hex: Some(_),
+            ..
+        } if request_id == "req-1"
     ));
 }
 
@@ -158,6 +172,9 @@ async fn compile_bundle_roundtrips_over_live_node_session_websocket() {
         async move { s.accept_one().await.unwrap() }
     });
 
+    let verifying_key = node_sk.verifying_key();
+    let responder_sk = node_sk.clone();
+
     let client = Arc::new(
         RemoteNodeClient::connect(NodeSessionClientConfig {
             control_ws_url: server.ws_url(),
@@ -184,23 +201,48 @@ async fn compile_bundle_roundtrips_over_live_node_session_websocket() {
 
     let mut files = BTreeMap::new();
     files.insert("demo.star".to_owned(), "x = 1\n".to_owned());
-    let digest = compute_bundle_digest(&files, "demo.star");
+    files.insert("sub/child.star".to_owned(), "y = 2\n".to_owned());
+    let mut subworkflows = BTreeMap::new();
+    subworkflows.insert("child".to_owned(), "sub/child.star".to_owned());
+    let expected_hash = "ab".repeat(32);
+    let facts_json = "{\"schema_version\":1}".to_owned();
+    let digest = compute_bundle_digest_full(
+        &files,
+        "demo.star",
+        &subworkflows,
+        Some(&expected_hash),
+        Some(&facts_json),
+    );
 
     let responder_client = Arc::clone(&client);
+    let expected_hash_for_responder = expected_hash.clone();
+    let facts_for_responder = facts_json.clone();
     let responder = tokio::spawn(async move {
         let req = responder_client.recv_compile_request().await.unwrap();
         assert_eq!(req.request_id, "compile-42");
         assert_eq!(req.entry_file, "demo.star");
-        responder_client
-            .send_bundle_compiled(CompileBundleResult {
-                request_id: req.request_id,
-                bundle_digest_hex: req.bundle_digest_hex,
-                program_digest_hex: Some("ee".repeat(32)),
-                program_json: Some("{\"ok\":true}".to_owned()),
-                error: None,
-            })
-            .await
-            .unwrap();
+        assert_eq!(
+            req.subworkflows.get("child").map(String::as_str),
+            Some("sub/child.star")
+        );
+        assert_eq!(
+            req.expected_program_hash.as_deref(),
+            Some(expected_hash_for_responder.as_str())
+        );
+        assert_eq!(
+            req.deployment_facts_json.as_deref(),
+            Some(facts_for_responder.as_str())
+        );
+        let mut reply = CompileBundleResult {
+            request_id: req.request_id,
+            bundle_digest_hex: req.bundle_digest_hex,
+            program_digest_hex: Some("ee".repeat(32)),
+            program_json: Some("{\"ok\":true}".to_owned()),
+            error: None,
+            signature_hex: None,
+        };
+        reply.sign(&responder_sk);
+        responder_client.send_bundle_compiled(reply).await.unwrap();
     });
 
     let result = session
@@ -211,6 +253,9 @@ async fn compile_bundle_roundtrips_over_live_node_session_websocket() {
             source_files: files,
             entry_file: "demo.star".to_owned(),
             inputs_json: serde_json::json!({}),
+            subworkflows,
+            expected_program_hash: Some(expected_hash),
+            deployment_facts_json: Some(facts_json),
         })
         .await
         .unwrap();
@@ -226,6 +271,9 @@ async fn compile_bundle_roundtrips_over_live_node_session_websocket() {
         Some(&*"ee".repeat(32))
     );
     assert_eq!(result.error, None);
+    result
+        .verify_signature(&verifying_key)
+        .expect("signed BundleCompiled must verify against node key");
 }
 
 #[test]

@@ -35,47 +35,115 @@ pub const NODE_JOIN_FRAME_TAG: &str = "node_join";
 /// Domain prefix for digest-verified Starlark `CompileBundle` offload frames (ADR 0009).
 pub const COMPILE_BUNDLE_DIGEST_DOMAIN: &[u8] = b"kata.compile_bundle.v1\0";
 
+/// Domain prefix for Ed25519 signatures over `CompileBundleResult` /
+/// `NodeToControlFrame::BundleCompiled` responses (ADR 0009).
+pub const COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN: &[u8] = b"kata-compile-bundle-result-v1\0";
+
 /// Maximum aggregate UTF-8 byte length of all source files in a `CompileBundle` frame (4 MiB).
 pub const MAX_COMPILE_BUNDLE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of source files permitted in one `CompileBundle` frame.
 pub const MAX_COMPILE_BUNDLE_FILES: usize = 256;
 
-/// Compute the canonical sorted BLAKE3 digest of a `CompileBundle` source map and entry file.
+/// Maximum UTF-8 byte length of `deployment_facts_json` in a `CompileBundle` frame (1 MiB).
+pub const MAX_COMPILE_BUNDLE_DEPLOYMENT_FACTS_BYTES: usize = 1024 * 1024;
+
+/// Maximum serialized WebSocket frame size for `NodeToControlFrame::BundleCompiled` (900 KiB),
+/// leaving safe margin under Cloudflare's 1 MiB WebSocket message cap.
+pub const MAX_WS_COMPILE_BUNDLE_RESULT_BYTES: usize = 900 * 1024;
+
+fn write_len_prefixed_blake3(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn write_opt_str_blake3(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update(&[1u8]);
+            write_len_prefixed_blake3(hasher, s.as_bytes());
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+}
+
+/// Compute the canonical sorted BLAKE3 digest of a full `CompileBundle` request
+/// covering `entry_file`, sorted `source_files`, sorted `subworkflows`,
+/// `expected_program_hash`, and `deployment_facts_json`.
 ///
-/// Matches `kata_control_core::node::compute_compile_bundle_digest` byte-for-byte.
+/// Matches `kata_control_core::node::compute_compile_bundle_digest_full` byte-for-byte.
 #[must_use]
-pub fn compute_bundle_digest(source_files: &BTreeMap<String, String>, entry_file: &str) -> String {
+pub fn compute_bundle_digest_full(
+    source_files: &BTreeMap<String, String>,
+    entry_file: &str,
+    subworkflows: &BTreeMap<String, String>,
+    expected_program_hash: Option<&str>,
+    deployment_facts_json: Option<&str>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(COMPILE_BUNDLE_DIGEST_DOMAIN);
-    let entry_bytes = entry_file.as_bytes();
-    hasher.update(
-        &u64::try_from(entry_bytes.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    hasher.update(entry_bytes);
+    write_len_prefixed_blake3(&mut hasher, entry_file.as_bytes());
     hasher.update(
         &u64::try_from(source_files.len())
             .unwrap_or(u64::MAX)
             .to_le_bytes(),
     );
     for (path, content) in source_files {
-        let pb = path.as_bytes();
-        let cb = content.as_bytes();
-        hasher.update(&u64::try_from(pb.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(pb);
-        hasher.update(&u64::try_from(cb.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(cb);
+        write_len_prefixed_blake3(&mut hasher, path.as_bytes());
+        write_len_prefixed_blake3(&mut hasher, content.as_bytes());
     }
+    hasher.update(
+        &u64::try_from(subworkflows.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for (pack, target_path) in subworkflows {
+        write_len_prefixed_blake3(&mut hasher, pack.as_bytes());
+        write_len_prefixed_blake3(&mut hasher, target_path.as_bytes());
+    }
+    write_opt_str_blake3(&mut hasher, expected_program_hash);
+    write_opt_str_blake3(&mut hasher, deployment_facts_json);
     hasher.finalize().to_hex().to_string()
 }
 
-/// Validate `CompileBundle` paths, aggregate source size (`<= 4 MiB`), entry presence,
-/// and BLAKE3 digest match fail-closed BEFORE any evaluation child is spawned.
-pub fn validate_compile_bundle(
+/// Compute the canonical sorted BLAKE3 digest of a `CompileBundle` source map and entry file
+/// with empty `subworkflows`, `expected_program_hash = None`, and `deployment_facts_json = None`.
+///
+/// Delegates to [`compute_bundle_digest_full`] and matches
+/// `kata_control_core::node::compute_compile_bundle_digest` byte-for-byte.
+#[must_use]
+pub fn compute_bundle_digest(source_files: &BTreeMap<String, String>, entry_file: &str) -> String {
+    compute_bundle_digest_full(source_files, entry_file, &BTreeMap::new(), None, None)
+}
+
+fn validate_subworkflow_pack_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !valid {
+        return Err(format!(
+            "bundle_subworkflow_invalid_name: {name:?} is not a valid subworkflow pack name"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a full `CompileBundle` payload — paths, aggregate source size (`<= 4 MiB`),
+/// entry presence, subworkflow targets, `expected_program_hash` syntax,
+/// `deployment_facts_json` bounds, and BLAKE3 digest match — fail-closed BEFORE any
+/// evaluation child is spawned.
+pub fn validate_compile_bundle_full(
     source_files: &BTreeMap<String, String>,
     entry_file: &str,
+    subworkflows: &BTreeMap<String, String>,
+    expected_program_hash: Option<&str>,
+    deployment_facts_json: Option<&str>,
     bundle_digest_hex: &str,
 ) -> Result<(), String> {
     kata_types::bundle::validate_bundle_path(entry_file).map_err(|err| err.to_string())?;
@@ -108,7 +176,43 @@ pub fn validate_compile_bundle(
             "bundle_entry_missing: entry_file {entry_file:?} not present in source_files"
         ));
     }
-    let expected = compute_bundle_digest(source_files, entry_file);
+    for (pack_name, target_path) in subworkflows {
+        validate_subworkflow_pack_name(pack_name)?;
+        kata_types::bundle::validate_bundle_path(target_path).map_err(|err| err.to_string())?;
+        if !source_files.contains_key(target_path) {
+            return Err(format!(
+                "bundle_subworkflow_target_missing: subworkflow {pack_name:?} points to {target_path:?}, which is not in source_files"
+            ));
+        }
+    }
+    if let Some(hash) = expected_program_hash
+        && (hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(format!(
+            "bundle_invalid_expected_program_hash: expected 64 hex chars, got {hash:?}"
+        ));
+    }
+    if let Some(facts) = deployment_facts_json {
+        if facts.as_bytes().contains(&0) {
+            return Err(
+                "bundle_invalid_deployment_facts: deployment_facts_json contains embedded NUL byte"
+                    .to_owned(),
+            );
+        }
+        if facts.len() > MAX_COMPILE_BUNDLE_DEPLOYMENT_FACTS_BYTES {
+            return Err(format!(
+                "bundle_deployment_facts_too_large: deployment_facts_json ({} bytes) exceeds cap {MAX_COMPILE_BUNDLE_DEPLOYMENT_FACTS_BYTES}",
+                facts.len()
+            ));
+        }
+    }
+    let expected = compute_bundle_digest_full(
+        source_files,
+        entry_file,
+        subworkflows,
+        expected_program_hash,
+        deployment_facts_json,
+    );
     if bundle_digest_hex.len() != 64 || !bundle_digest_hex.eq_ignore_ascii_case(&expected) {
         return Err(format!(
             "bundle_digest_mismatch: declared {bundle_digest_hex:?} != computed {expected:?}"
@@ -117,12 +221,82 @@ pub fn validate_compile_bundle(
     Ok(())
 }
 
+/// Validate `CompileBundle` paths, aggregate source size (`<= 4 MiB`), entry presence,
+/// and BLAKE3 digest match (with empty `subworkflows`, `expected_program_hash = None`,
+/// and `deployment_facts_json = None`) fail-closed BEFORE any evaluation child is spawned.
+pub fn validate_compile_bundle(
+    source_files: &BTreeMap<String, String>,
+    entry_file: &str,
+    bundle_digest_hex: &str,
+) -> Result<(), String> {
+    validate_compile_bundle_full(
+        source_files,
+        entry_file,
+        &BTreeMap::new(),
+        None,
+        None,
+        bundle_digest_hex,
+    )
+}
+
+/// Validate a [`CompileBundleRequest`] fail-closed BEFORE any evaluation child is spawned.
+pub fn validate_compile_bundle_request(req: &CompileBundleRequest) -> Result<(), String> {
+    validate_compile_bundle_full(
+        &req.source_files,
+        &req.entry_file,
+        &req.subworkflows,
+        req.expected_program_hash.as_deref(),
+        req.deployment_facts_json.as_deref(),
+        &req.bundle_digest_hex,
+    )
+}
+
+/// Build the canonical domain-separated byte transcript signed by a worker's Ed25519 key
+/// for a [`CompileBundleResult`] / [`NodeToControlFrame::BundleCompiled`] response (ADR 0009).
+///
+/// Matches `kata_control_core::node::compile_bundle_result_signing_bytes` byte-for-byte.
+#[must_use]
+pub fn compile_bundle_result_signing_bytes(
+    request_id: &str,
+    bundle_digest_hex: &str,
+    ok: bool,
+    program_digest_hex: Option<&str>,
+    error: Option<&str>,
+) -> Vec<u8> {
+    fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    fn push_opt_str(out: &mut Vec<u8>, value: Option<&str>) {
+        match value {
+            Some(s) => {
+                out.push(1);
+                push_len_prefixed(out, s.as_bytes());
+            }
+            None => {
+                out.push(0);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN);
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    push_len_prefixed(&mut out, bundle_digest_hex.as_bytes());
+    out.push(u8::from(ok));
+    push_opt_str(&mut out, program_digest_hex);
+    push_opt_str(&mut out, error);
+    out
+}
+
 /// Typed payload of a [`ControlToNodeFrame::CompileBundle`] request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CompileBundleRequest {
     /// Correlation identifier echoed in [`CompileBundleResult`].
     pub request_id: String,
-    /// Expected canonical sorted BLAKE3 hex digest of `(source_files, entry_file)`.
+    /// Expected canonical sorted BLAKE3 hex digest of `(entry_file, source_files,
+    /// subworkflows, expected_program_hash, deployment_facts_json)`.
     pub bundle_digest_hex: String,
     /// Clean relative-path Starlark source files.
     pub source_files: BTreeMap<String, String>,
@@ -131,6 +305,16 @@ pub struct CompileBundleRequest {
     /// Optional inputs JSON attached to the compilation request.
     #[serde(default)]
     pub inputs_json: serde_json::Value,
+    /// Mapping from `subworkflow(pack = "<name>")` pack name to its canonical
+    /// relative path inside `source_files`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subworkflows: BTreeMap<String, String>,
+    /// Optional expected `ExecutionProgram::program_hash` (64 hex chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_program_hash: Option<String>,
+    /// Optional serialized self-verifying `DeploymentFactsDocument` JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_facts_json: Option<String>,
 }
 
 /// Typed payload of a [`NodeToControlFrame::BundleCompiled`] response.
@@ -149,6 +333,54 @@ pub struct CompileBundleResult {
     /// Structured error string on refusal or compilation failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Ed25519 signature (128 lowercase hex chars) by the worker's node signing key over
+    /// [`compile_bundle_result_signing_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
+impl CompileBundleResult {
+    /// Whether this result represents a successful compilation.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.error.is_none() && self.program_digest_hex.is_some()
+    }
+
+    /// Sign this result in place using `node_key` over [`compile_bundle_result_signing_bytes`].
+    pub fn sign(&mut self, node_key: &SigningKey) {
+        let msg = compile_bundle_result_signing_bytes(
+            &self.request_id,
+            &self.bundle_digest_hex,
+            self.is_ok(),
+            self.program_digest_hex.as_deref(),
+            self.error.as_deref(),
+        );
+        let sig = node_key.sign(&msg);
+        self.signature_hex = Some(hex::encode(sig.to_bytes()));
+    }
+
+    /// Verify `signature_hex` against `node_key` fail-closed.
+    pub fn verify_signature(&self, node_key: &VerifyingKey) -> Result<(), SessionError> {
+        if self.error.is_none() != self.program_digest_hex.is_some() {
+            return Err(SessionError::Crypto(
+                "inconsistent CompileBundleResult state (error vs program_digest_hex)".to_owned(),
+            ));
+        }
+        let sig_hex = self.signature_hex.as_deref().ok_or_else(|| {
+            SessionError::Crypto("missing CompileBundleResult signature_hex".to_owned())
+        })?;
+        let sig = decode_signature(sig_hex)?;
+        let msg = compile_bundle_result_signing_bytes(
+            &self.request_id,
+            &self.bundle_digest_hex,
+            self.is_ok(),
+            self.program_digest_hex.as_deref(),
+            self.error.as_deref(),
+        );
+        node_key.verify(&msg, &sig).map_err(|err| {
+            SessionError::Crypto(format!("invalid CompileBundleResult signature: {err}"))
+        })
+    }
 }
 
 const fn default_intake_schema_version() -> i64 {
@@ -684,6 +916,10 @@ pub enum NodeToControlFrame {
         /// Refusal or compilation error message on failure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Ed25519 signature (128 lowercase hex chars) by the worker's node signing key over
+        /// [`compile_bundle_result_signing_bytes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature_hex: Option<String>,
     },
 }
 
@@ -768,6 +1004,15 @@ pub enum ControlToNodeFrame {
         /// Optional inputs JSON bound to the compile request.
         #[serde(default)]
         inputs_json: serde_json::Value,
+        /// Mapping from `subworkflow(pack = "<name>")` pack name to its relative path in `source_files`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        subworkflows: BTreeMap<String, String>,
+        /// Optional expected `ExecutionProgram::program_hash` (64 hex chars).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_program_hash: Option<String>,
+        /// Optional serialized self-verifying `DeploymentFactsDocument` JSON.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deployment_facts_json: Option<String>,
     },
     /// Server-initiated immediate teardown (e.g. live revocation).
     Revoked {
@@ -1083,5 +1328,194 @@ mod tests {
             empty_pre.contains("uncomparable release identifiers"),
             "{empty_pre}"
         );
+    }
+
+    #[test]
+    fn compile_bundle_digest_and_result_signature_golden_vectors_and_refusals() {
+        // Golden vector 1: basic bundle (empty subworkflows, None expected_program_hash, None facts).
+        let mut basic_files = BTreeMap::new();
+        basic_files.insert("b.star".to_owned(), "b = 2\n".to_owned());
+        basic_files.insert("a.star".to_owned(), "a = 1\n".to_owned());
+        let basic_digest = compute_bundle_digest(&basic_files, "a.star");
+        assert_eq!(
+            basic_digest,
+            compute_bundle_digest_full(&basic_files, "a.star", &BTreeMap::new(), None, None)
+        );
+        assert_eq!(
+            basic_digest,
+            "ae3ee83253361395934b722effabdf6a150ad2e9de4268f251046eff4970b94c"
+        );
+
+        // Golden vector 2: full bundle with subworkflows, expected_program_hash, deployment_facts_json.
+        let mut full_files = BTreeMap::new();
+        full_files.insert("sub/c.star".to_owned(), "c = 3\n".to_owned());
+        full_files.insert("a.star".to_owned(), "a = 1\n".to_owned());
+        full_files.insert("sub/b.star".to_owned(), "b = 2\n".to_owned());
+        let mut subworkflows = BTreeMap::new();
+        subworkflows.insert("zeta".to_owned(), "sub/c.star".to_owned());
+        subworkflows.insert("alpha".to_owned(), "sub/b.star".to_owned());
+        let expected_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let facts_json = "{\"schema_version\":1,\"egress_allow\":[]}";
+        let full_digest = compute_bundle_digest_full(
+            &full_files,
+            "a.star",
+            &subworkflows,
+            Some(expected_hash),
+            Some(facts_json),
+        );
+        assert_eq!(
+            full_digest,
+            "026a10fc860c6cc18278d11fdec696910d2adc8458e306cc5df809c023f538d5"
+        );
+
+        // Mutating any single field must change the digest.
+        assert_ne!(
+            full_digest,
+            compute_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &BTreeMap::new(),
+                Some(expected_hash),
+                Some(facts_json),
+            )
+        );
+        assert_ne!(
+            full_digest,
+            compute_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &subworkflows,
+                None,
+                Some(facts_json),
+            )
+        );
+        assert_ne!(
+            full_digest,
+            compute_bundle_digest_full(
+                &full_files,
+                "a.star",
+                &subworkflows,
+                Some(expected_hash),
+                None,
+            )
+        );
+        // None vs Some("") must produce distinct digests.
+        assert_ne!(
+            compute_bundle_digest_full(&basic_files, "a.star", &BTreeMap::new(), None, None),
+            compute_bundle_digest_full(&basic_files, "a.star", &BTreeMap::new(), Some(""), None),
+        );
+        assert_ne!(
+            compute_bundle_digest_full(&basic_files, "a.star", &BTreeMap::new(), None, None),
+            compute_bundle_digest_full(&basic_files, "a.star", &BTreeMap::new(), None, Some("")),
+        );
+
+        // Validation accepts valid full request and refuses tampered fields or invalid subworkflows.
+        let valid_req = CompileBundleRequest {
+            request_id: "req-1".to_owned(),
+            bundle_digest_hex: full_digest.clone(),
+            source_files: full_files.clone(),
+            entry_file: "a.star".to_owned(),
+            inputs_json: serde_json::json!({}),
+            subworkflows: subworkflows.clone(),
+            expected_program_hash: Some(expected_hash.to_owned()),
+            deployment_facts_json: Some(facts_json.to_owned()),
+        };
+        validate_compile_bundle_request(&valid_req).expect("valid full request passes");
+
+        let mut bad_sub_req = valid_req.clone();
+        bad_sub_req
+            .subworkflows
+            .insert("missing".to_owned(), "sub/missing.star".to_owned());
+        bad_sub_req.bundle_digest_hex = compute_bundle_digest_full(
+            &bad_sub_req.source_files,
+            &bad_sub_req.entry_file,
+            &bad_sub_req.subworkflows,
+            bad_sub_req.expected_program_hash.as_deref(),
+            bad_sub_req.deployment_facts_json.as_deref(),
+        );
+        assert!(
+            validate_compile_bundle_request(&bad_sub_req)
+                .unwrap_err()
+                .contains("bundle_subworkflow_target_missing")
+        );
+
+        let mut bad_hash_req = valid_req.clone();
+        bad_hash_req.expected_program_hash = Some("not-hex".to_owned());
+        bad_hash_req.bundle_digest_hex = compute_bundle_digest_full(
+            &bad_hash_req.source_files,
+            &bad_hash_req.entry_file,
+            &bad_hash_req.subworkflows,
+            bad_hash_req.expected_program_hash.as_deref(),
+            bad_hash_req.deployment_facts_json.as_deref(),
+        );
+        assert!(
+            validate_compile_bundle_request(&bad_hash_req)
+                .unwrap_err()
+                .contains("bundle_invalid_expected_program_hash")
+        );
+
+        let mut tampered_facts_req = valid_req;
+        tampered_facts_req.deployment_facts_json = Some("{\"tampered\":true}".to_owned());
+        assert!(
+            validate_compile_bundle_request(&tampered_facts_req)
+                .unwrap_err()
+                .contains("bundle_digest_mismatch")
+        );
+
+        // Golden vector 3: CompileBundleResult signing transcript + Ed25519 signature (ok + err).
+        let signing_key = SigningKey::from_seed([0x42; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let wrong_key = SigningKey::from_seed([0x99; 32]).verifying_key();
+
+        let mut ok_res = CompileBundleResult {
+            request_id: "req-golden-1".to_owned(),
+            bundle_digest_hex: "11".repeat(32),
+            program_digest_hex: Some("22".repeat(32)),
+            program_json: Some("{\"workflow_name\":\"demo\"}".to_owned()),
+            error: None,
+            signature_hex: None,
+        };
+        ok_res.sign(&signing_key);
+        assert_eq!(
+            ok_res.signature_hex.as_deref().unwrap(),
+            "e8ead0d789ed940fcf22f4071f8525032f715f547e08a950cfbe33d7a7506990b206a57cd391c02414c3270cc1b9d8f75b72d0584ca0f34effebf0162d175b0a"
+        );
+        ok_res
+            .verify_signature(&verifying_key)
+            .expect("valid ok sig");
+        assert!(ok_res.verify_signature(&wrong_key).is_err());
+
+        let mut tampered_prog = ok_res.clone();
+        tampered_prog.program_digest_hex = Some("ff".repeat(32));
+        assert!(tampered_prog.verify_signature(&verifying_key).is_err());
+
+        let mut tampered_err = ok_res.clone();
+        tampered_err.program_digest_hex = None;
+        tampered_err.error = Some("forged".to_owned());
+        assert!(tampered_err.verify_signature(&verifying_key).is_err());
+
+        let mut inconsistent = ok_res;
+        inconsistent.error = Some("both set".to_owned());
+        assert!(inconsistent.verify_signature(&verifying_key).is_err());
+
+        let mut err_res = CompileBundleResult {
+            request_id: "req-golden-err".to_owned(),
+            bundle_digest_hex: "33".repeat(32),
+            program_digest_hex: None,
+            program_json: None,
+            error: Some("compile_bundle_result_too_large".to_owned()),
+            signature_hex: None,
+        };
+        err_res.sign(&signing_key);
+        assert_eq!(
+            err_res.signature_hex.as_deref().unwrap(),
+            "c2aa0f8cfeba7c7d88d30f5d10ac020609c5ba813aa66b91204b5e93131e5d6e497a117fed07cd50ede06067bbb8663cf66923fa29b8e902e1208913788ec104"
+        );
+        err_res
+            .verify_signature(&verifying_key)
+            .expect("valid err sig");
+        let mut tampered_err_msg = err_res;
+        tampered_err_msg.error = Some("different_error".to_owned());
+        assert!(tampered_err_msg.verify_signature(&verifying_key).is_err());
     }
 }

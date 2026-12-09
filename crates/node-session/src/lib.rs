@@ -48,14 +48,17 @@ pub use join_token::{
 };
 pub use kata_types::identity_dir;
 pub use protocol::{
-    COMPILE_BUNDLE_DIGEST_DOMAIN, CompileBundleRequest, CompileBundleResult, ControlJoinAccepted,
-    ControlJoinAcceptedPayload, ControlJoinResponse, ControlRefusalCode, ControlToNodeFrame,
-    ControlWelcome, DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS, GatewaySliceGrant, HelloMode,
-    MAX_COMPILE_BUNDLE_FILES, MAX_COMPILE_BUNDLE_TOTAL_BYTES, MAX_SUSPEND_WINDOW_MS,
+    COMPILE_BUNDLE_DIGEST_DOMAIN, COMPILE_BUNDLE_RESULT_SIGNING_DOMAIN, CompileBundleRequest,
+    CompileBundleResult, ControlJoinAccepted, ControlJoinAcceptedPayload, ControlJoinResponse,
+    ControlRefusalCode, ControlToNodeFrame, ControlWelcome,
+    DEFAULT_INTERMITTENT_SUSPEND_WINDOW_SECS, GatewaySliceGrant, HelloMode,
+    MAX_COMPILE_BUNDLE_DEPLOYMENT_FACTS_BYTES, MAX_COMPILE_BUNDLE_FILES,
+    MAX_COMPILE_BUNDLE_TOTAL_BYTES, MAX_SUSPEND_WINDOW_MS, MAX_WS_COMPILE_BUNDLE_RESULT_BYTES,
     NODE_JOIN_FRAME_TAG, NODE_SESSION_DOMAIN, NODE_SESSION_PROTOCOL_VERSION, NodeAvailability,
     NodeHello, NodeIsolationClass, NodeJoinPayload, NodeJoinRequest, NodeToControlFrame,
-    SettledAttempt, SliceRefillOutcome, compute_bundle_digest, validate_compile_bundle,
-    validate_node_availability,
+    SettledAttempt, SliceRefillOutcome, compile_bundle_result_signing_bytes, compute_bundle_digest,
+    compute_bundle_digest_full, validate_compile_bundle, validate_compile_bundle_full,
+    validate_compile_bundle_request, validate_node_availability,
 };
 pub use ws_transport::{
     ConnectedNodeSession, ControlSessionConfig, GatewaySliceMinter, GatewaySliceRefiller,

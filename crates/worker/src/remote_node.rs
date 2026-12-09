@@ -22,7 +22,7 @@ use kata_crypto::{SigningKey, VerifyingKey};
 use kata_node_session::{
     CompileBundleRequest, CompileBundleResult, GatewaySliceGrant, HelloMode, NodeAvailability,
     NodeIntakeJournal, NodeSessionClientConfig, NodeToControlFrame, RemoteNodeClient, SessionError,
-    boottime_ns, validate_compile_bundle, validate_node_availability,
+    boottime_ns, validate_compile_bundle_request, validate_node_availability,
 };
 use kata_transport::WorkerSideTransport;
 use kata_transport::types::{DispatchFrame, WorkerControl, WorkerMessage};
@@ -53,6 +53,7 @@ pub enum RemoteNodePlanesMode {
 }
 
 pub use kata_gateway_contract::CfAccessAuth;
+pub use kata_node_session::MAX_WS_COMPILE_BUNDLE_RESULT_BYTES;
 
 /// Configuration for `kata-worker connect` dialing `kata-control` outbound.
 #[derive(Clone)]
@@ -579,75 +580,114 @@ pub fn compute_intermittent_suspend_deadline_ns(
 /// (ADR 0009 Part 2).
 ///
 /// Validates every path (clean relative POSIX, zero `..` / absolute / NUL),
-/// aggregate source size (`<= 4 MiB`), entry presence, and canonical sorted
-/// `BLAKE3` bundle digest BEFORE spawning `kata-eval-child`.
+/// aggregate source size (`<= 4 MiB`), entry presence, subworkflow targets,
+/// `expected_program_hash`, `deployment_facts_json`, and canonical sorted
+/// `BLAKE3` bundle digest BEFORE spawning `kata-eval-child`. Enforces
+/// [`MAX_WS_COMPILE_BUNDLE_RESULT_BYTES`] (900 KiB safe margin under Cloudflare's
+/// 1 MiB WebSocket message cap) and signs every response (both success and error)
+/// with `node_signing_key`.
 #[must_use]
 pub fn handle_compile_bundle_request(
     req: &CompileBundleRequest,
     eval_child_program: &kata_eval_child::EvalChildProgram,
+    node_signing_key: &SigningKey,
 ) -> CompileBundleResult {
-    if let Err(err) =
-        validate_compile_bundle(&req.source_files, &req.entry_file, &req.bundle_digest_hex)
-    {
-        return CompileBundleResult {
+    let sign_err = |err: String| {
+        let mut res = CompileBundleResult {
             request_id: req.request_id.clone(),
             bundle_digest_hex: req.bundle_digest_hex.clone(),
             program_digest_hex: None,
             program_json: None,
             error: Some(err),
+            signature_hex: None,
         };
+        res.sign(node_signing_key);
+        res
+    };
+
+    if let Err(err) = validate_compile_bundle_request(req) {
+        return sign_err(err);
     }
+
+    let expected_program_hash = match req.expected_program_hash.as_deref() {
+        Some(raw) => match raw.parse::<kata_types::primitives::ContentHash>() {
+            Ok(hash) => Some(hash),
+            Err(err) => {
+                return sign_err(format!(
+                    "bundle_invalid_expected_program_hash: {raw:?}: {err}"
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let deployment_facts = match req.deployment_facts_json.as_deref() {
+        Some(raw) => {
+            match kata_types::deployment_facts::DeploymentFacts::from_json_bytes(raw.as_bytes()) {
+                Ok(facts) => Some(facts),
+                Err(err) => {
+                    return sign_err(format!("bundle_invalid_deployment_facts: {err}"));
+                }
+            }
+        }
+        None => None,
+    };
 
     let bundle = match kata_types::bundle::SourceBundle::new(
         req.entry_file.clone(),
         req.source_files.clone(),
-        std::collections::BTreeMap::new(),
-        None,
+        req.subworkflows.clone(),
+        expected_program_hash,
     ) {
         Ok(bundle) => bundle,
-        Err(err) => {
-            return CompileBundleResult {
-                request_id: req.request_id.clone(),
-                bundle_digest_hex: req.bundle_digest_hex.clone(),
-                program_digest_hex: None,
-                program_json: None,
-                error: Some(err.to_string()),
-            };
-        }
+        Err(err) => return sign_err(err.to_string()),
     };
 
-    match kata_eval_child::compile_source_bundle_confined(
+    let program = match kata_eval_child::compile_source_bundle_confined(
         eval_child_program,
         kata_eval_child::EvalChildLimits::default(),
         &bundle,
-        None,
+        deployment_facts.as_ref(),
     ) {
-        Ok(program) => {
-            let program_digest_hex = hex::encode(program.program_hash.as_bytes());
-            match serde_json::to_string(&program) {
-                Ok(program_json) => CompileBundleResult {
-                    request_id: req.request_id.clone(),
-                    bundle_digest_hex: req.bundle_digest_hex.clone(),
-                    program_digest_hex: Some(program_digest_hex),
-                    program_json: Some(program_json),
-                    error: None,
-                },
-                Err(err) => CompileBundleResult {
-                    request_id: req.request_id.clone(),
-                    bundle_digest_hex: req.bundle_digest_hex.clone(),
-                    program_digest_hex: None,
-                    program_json: None,
-                    error: Some(format!("serialize_compiled_program: {err}")),
-                },
-            }
-        }
-        Err(err) => CompileBundleResult {
-            request_id: req.request_id.clone(),
-            bundle_digest_hex: req.bundle_digest_hex.clone(),
-            program_digest_hex: None,
-            program_json: None,
-            error: Some(err.to_string()),
-        },
+        Ok(program) => program,
+        Err(err) => return sign_err(err.to_string()),
+    };
+
+    let program_digest_hex = hex::encode(program.program_hash.as_bytes());
+    let program_json = match serde_json::to_string(&program) {
+        Ok(json) => json,
+        Err(err) => return sign_err(format!("serialize_compiled_program: {err}")),
+    };
+
+    let mut result = CompileBundleResult {
+        request_id: req.request_id.clone(),
+        bundle_digest_hex: req.bundle_digest_hex.clone(),
+        program_digest_hex: Some(program_digest_hex),
+        program_json: Some(program_json),
+        error: None,
+        signature_hex: None,
+    };
+    result.sign(node_signing_key);
+
+    // Measure the exact serialized WebSocket wire frame size (including JSON string
+    // escaping of `program_json` and the 128-hex-char Ed25519 signature) so we never
+    // exceed Cloudflare's 1 MiB WebSocket message cap.
+    let wire_frame = NodeToControlFrame::BundleCompiled {
+        request_id: result.request_id.clone(),
+        bundle_digest_hex: result.bundle_digest_hex.clone(),
+        program_digest_hex: result.program_digest_hex.clone(),
+        program_json: result.program_json.clone(),
+        error: None,
+        signature_hex: result.signature_hex.clone(),
+    };
+    match serde_json::to_vec(&wire_frame) {
+        Ok(encoded) if encoded.len() > MAX_WS_COMPILE_BUNDLE_RESULT_BYTES => sign_err(format!(
+            "compile_bundle_result_too_large: serialized BundleCompiled frame ({} bytes) \
+             exceeds cap {MAX_WS_COMPILE_BUNDLE_RESULT_BYTES} bytes",
+            encoded.len()
+        )),
+        Ok(_) => result,
+        Err(err) => sign_err(format!("serialize_bundle_compiled_frame: {err}")),
     }
 }
 
@@ -954,20 +994,30 @@ impl ResumableNodeTransport {
                                         let tx = active_client.bundle_compiled_sender();
                                         let req_id = req.request_id.clone();
                                         let digest = req.bundle_digest_hex.clone();
+                                        let signing_key = base_client_cfg.node_signing_key.clone();
+                                        let fallback_signing_key = signing_key.clone();
                                         tokio::spawn(async move {
                                             let result = tokio::task::spawn_blocking(move || {
                                                 handle_compile_bundle_request(
                                                     &req,
                                                     &kata_eval_child::EvalChildProgram::this_executable(),
+                                                    &signing_key,
                                                 )
                                             })
                                             .await
-                                            .unwrap_or_else(|err| CompileBundleResult {
-                                                request_id: req_id,
-                                                bundle_digest_hex: digest,
-                                                program_digest_hex: None,
-                                                program_json: None,
-                                                error: Some(format!("compile_bundle_join_error: {err}")),
+                                            .unwrap_or_else(|err| {
+                                                let mut res = CompileBundleResult {
+                                                    request_id: req_id,
+                                                    bundle_digest_hex: digest,
+                                                    program_digest_hex: None,
+                                                    program_json: None,
+                                                    error: Some(format!(
+                                                        "compile_bundle_join_error: {err}"
+                                                    )),
+                                                    signature_hex: None,
+                                                };
+                                                res.sign(&fallback_signing_key);
+                                                res
                                             });
                                             let _ = tx
                                                 .send(NodeToControlFrame::BundleCompiled {
@@ -976,6 +1026,7 @@ impl ResumableNodeTransport {
                                                     program_digest_hex: result.program_digest_hex,
                                                     program_json: result.program_json,
                                                     error: result.error,
+                                                    signature_hex: result.signature_hex,
                                                 })
                                                 .await;
                                         });

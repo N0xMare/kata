@@ -361,6 +361,9 @@ impl RemoteNodeTransport {
                 source_files: req.source_files,
                 entry_file: req.entry_file,
                 inputs_json: req.inputs_json,
+                subworkflows: req.subworkflows,
+                expected_program_hash: req.expected_program_hash,
+                deployment_facts_json: req.deployment_facts_json,
             })
             .await
             .is_err()
@@ -940,6 +943,7 @@ impl RemoteNodeSessionServer {
                                                 program_digest_hex,
                                                 program_json,
                                                 error,
+                                                signature_hex,
                                             } => {
                                                 if let Some(tx) =
                                                     task_compiles.lock().remove(&request_id)
@@ -950,6 +954,7 @@ impl RemoteNodeSessionServer {
                                                         program_digest_hex,
                                                         program_json,
                                                         error,
+                                                        signature_hex,
                                                     });
                                                 }
                                             }
@@ -1794,6 +1799,9 @@ impl RemoteNodeClient {
                                         source_files,
                                         entry_file,
                                         inputs_json,
+                                        subworkflows,
+                                        expected_program_hash,
+                                        deployment_facts_json,
                                     } => {
                                         let req = CompileBundleRequest {
                                             request_id,
@@ -1801,6 +1809,9 @@ impl RemoteNodeClient {
                                             source_files,
                                             entry_file,
                                             inputs_json,
+                                            subworkflows,
+                                            expected_program_hash,
+                                            deployment_facts_json,
                                         };
                                         if compile_tx.send(req).await.is_err() {
                                             break;
@@ -1996,6 +2007,7 @@ impl RemoteNodeClient {
                 program_digest_hex: result.program_digest_hex,
                 program_json: result.program_json,
                 error: result.error,
+                signature_hex: result.signature_hex,
             })
             .await
             .map_err(|_| SessionError::Transport("remote node outbound channel closed".to_owned()))
