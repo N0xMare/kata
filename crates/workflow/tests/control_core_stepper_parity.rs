@@ -10,6 +10,7 @@ use kata_control_core::capsule::{
     AssembleCapsuleDispatchCommand, AssembleCapsuleDispatchDecision, assemble_capsule_dispatch,
 };
 use kata_control_core::dag::ExecutionLifecycleStatus;
+use kata_control_core::protocol::{ControlCoreCommand, ControlCoreResponse, dispatch};
 use kata_control_core::stepper::state::{
     InitDagCommand, ReplayDagCommand, StageRunStatus, StepDagCommand, StepEffect, StepEvent,
     TimestampedStepEvent,
@@ -184,6 +185,32 @@ workflow("parity_dag", root = br)
         s2.snapshot.stages["gate"].status,
         StageRunStatus::AwaitingApproval
     );
+    assert!(
+        !s2.snapshot.select_records.is_empty(),
+        "branch() must populate select_records"
+    );
+    // Regression: ControlCoreCommand is `#[serde(tag = "op")]` (internal tagging buffers
+    // through serde ContentDeserializer); populated `select_records: BTreeMap<usize, _>`
+    // must round-trip across the WASM JSON boundary without `invalid type: string "0", expected usize`.
+    let approval_wire =
+        serde_json::to_string(&ControlCoreCommand::StepDag(Box::new(StepDagCommand {
+            program: program.clone(),
+            snapshot: (*s2.snapshot).clone(),
+            event: StepEvent::ApprovalDecided {
+                gate_id: s2.snapshot.approval_gates.keys().next().unwrap().clone(),
+                approved: true,
+                principal: "parity-wire-check".to_owned(),
+                guidance: Some("wire round-trip ok".to_owned()),
+            },
+            now_ms: 1_700_000_002_500,
+        })))
+        .expect("serialize tagged ControlCoreCommand::StepDag with populated select_records");
+    let decoded_cmd: ControlCoreCommand = serde_json::from_str(&approval_wire)
+        .expect("deserialize tagged ControlCoreCommand::StepDag with populated select_records");
+    assert!(matches!(
+        dispatch(decoded_cmd),
+        ControlCoreResponse::StepDag(_)
+    ));
     let gate_id = s2
         .effects
         .iter()
@@ -219,9 +246,14 @@ workflow("parity_dag", root = br)
             _ => None,
         })
         .expect("gate must dispatch after approval");
+    // Regression: shell stages (`agent = "shell"`) run `sh -c <command>`, so operator
+    // prose guidance must NEVER be appended into the shell command string (prevents
+    // both exit-127 breakage on `---` and shell command injection), while still being
+    // durably recorded on the stage state.
+    assert_eq!(gate_cmd, "echo approved v1");
     assert_eq!(
-        gate_cmd,
-        "echo approved v1\n\n---\n\nOperator approval guidance:\nship it"
+        s3.snapshot.stages["gate"].approval_guidance.as_deref(),
+        Some("ship it")
     );
 
     let ev4 = completed_event("gate", serde_json::json!({"done": true}));
@@ -341,6 +373,25 @@ workflow("parity_loop", root = fix)
         })
         .expect("loop must re-dispatch worker for iteration 1");
     assert_eq!(iter1_cmd, "echo iter=1");
+    assert!(
+        !s2.snapshot.loops.is_empty(),
+        "loop() must populate snapshot.loops"
+    );
+    // Regression: populated `loops: BTreeMap<usize, _>` must round-trip through
+    // internally-tagged `ControlCoreCommand::StepDag` JSON without integer-key failure.
+    let loop_wire = serde_json::to_string(&ControlCoreCommand::StepDag(Box::new(StepDagCommand {
+        program: program.clone(),
+        snapshot: (*s2.snapshot).clone(),
+        event: completed_event("worker", serde_json::json!({"ok": true})),
+        now_ms: 1_700_000_013_000,
+    })))
+    .expect("serialize tagged ControlCoreCommand::StepDag with populated loops");
+    let decoded_loop_cmd: ControlCoreCommand = serde_json::from_str(&loop_wire)
+        .expect("deserialize tagged ControlCoreCommand::StepDag with populated loops");
+    assert!(matches!(
+        dispatch(decoded_loop_cmd),
+        ControlCoreResponse::StepDag(_)
+    ));
 
     // Iteration 1: worker -> checker returns `passed` -> execution completes!
     let s3 = step_dag(&StepDagCommand {

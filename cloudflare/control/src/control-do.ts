@@ -1407,19 +1407,68 @@ export class ControlDOEngine {
               ...(payload.usage !== undefined ? { usage: payload.usage } : {}),
             };
       const workDeltaObj = isPlainObject(payload.work_delta) ? payload.work_delta : null;
-      const workDeltaId =
+      let workDeltaId: string | undefined =
         typeof payload.work_delta_artifact_id === "string"
           ? payload.work_delta_artifact_id
-          : typeof workDeltaObj?.artifact_id === "string"
-            ? workDeltaObj.artifact_id
-            : typeof workDeltaObj?.object_id === "string"
-              ? workDeltaObj.object_id
-              : typeof workDeltaObj?.id === "string"
-                ? workDeltaObj.id
-                : undefined;
+          : undefined;
       const changedFiles = Array.isArray(payload.observed_changed_files)
         ? payload.observed_changed_files.filter((s): s is string => typeof s === "string")
         : [];
+      if (!workDeltaId && workDeltaObj) {
+        const candidateId =
+          typeof workDeltaObj.artifact_id === "string"
+            ? workDeltaObj.artifact_id
+            : typeof workDeltaObj.id === "string"
+              ? workDeltaObj.id
+              : typeof workDeltaObj.object_id === "string"
+                ? workDeltaObj.object_id
+                : undefined;
+        const deltaOidRaw =
+          typeof workDeltaObj.object_id === "string" ? workDeltaObj.object_id : null;
+        const deltaOid = deltaOidRaw ? normalizeSha256ObjectId(deltaOidRaw) : null;
+        const deltaSize =
+          typeof workDeltaObj.size_bytes === "number" ? workDeltaObj.size_bytes : 0;
+        const r2 = this.getR2Config();
+        let isEmptyDelta = false;
+        if (r2 && deltaOid && deltaSize > 0 && deltaSize <= 1024 * 1024) {
+          try {
+            const doFetch = this.config.r2FetchFn ?? fetch;
+            const signed = await presignR2Request({
+              endpoint: r2.endpoint,
+              bucket: r2.bucket,
+              region: r2.region,
+              accessKeyId: r2.accessKeyId,
+              secretAccessKey: r2.secretAccessKey,
+              objectKey: casObjectKey(deltaOid),
+              method: "GET",
+              expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+              nowMs,
+            });
+            const resp = await doFetch(signed.url, { method: "GET" });
+            if (resp.ok) {
+              const deltaJson = parseJsonSafe<Record<string, unknown>>(await resp.text(), {});
+              if (Array.isArray(deltaJson.changes)) {
+                if (deltaJson.changes.length === 0) {
+                  // A `/work`-mapped capsule that touched zero files still emits an empty
+                  // TreeDelta (`changes: []`); skip `ApplyWorkDelta` just like native control.
+                  isEmptyDelta = true;
+                } else if (changedFiles.length === 0) {
+                  for (const entry of deltaJson.changes) {
+                    if (isPlainObject(entry) && typeof entry.path === "string" && entry.path) {
+                      changedFiles.push(entry.path);
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // Fall through to treat candidateId conservatively when R2 is unreachable.
+          }
+        }
+        if (!isEmptyDelta) {
+          workDeltaId = candidateId;
+        }
+      }
       await this.stepExecution(
         executionId,
         {
@@ -3309,6 +3358,7 @@ export class ControlDOEngine {
           }
         }
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         if (rpc.effKind === "execute_workspace_effect") {
           await this.stepExecution(
             rpc.execId,
@@ -3316,10 +3366,24 @@ export class ControlDOEngine {
               event: "workspace_effect_failed",
               runtime_stage: String(eff.runtime_stage),
               op: eff.op,
-              error: err instanceof Error ? err.message : String(err),
+              error: errMsg,
             },
             this.nowFn(),
           );
+        } else if (rpc.effKind === "apply_work_delta" || rpc.effKind === "merge_work_fan_in") {
+          const targetStage = String(eff.runtime_stage ?? eff.join_stage ?? "");
+          if (targetStage) {
+            await this.stepExecution(
+              rpc.execId,
+              {
+                event: "stage_failed",
+                runtime_stage: targetStage,
+                reason: `${rpc.effKind} failed: ${errMsg}`,
+                retryable: false,
+              },
+              this.nowFn(),
+            );
+          }
         }
       }
     }
@@ -6238,7 +6302,7 @@ export class ControlDOEngine {
         return jsonResponse({
           object_id_hex: objSha,
           size_bytes: sizeBytes,
-          released: true,
+          released: false,
           root_promoted: true,
         });
       }

@@ -4588,6 +4588,10 @@ test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before
           r2Objects.set(key, bytes);
           return new Response(null, { status: 200 });
         }
+        if ((init?.method ?? "GET") === "GET") {
+          const found = r2Objects.get(key);
+          if (found) return new Response(found, { status: 200 });
+        }
         return new Response(null, { status: 404 });
       },
       nowFn: () => clockMs,
@@ -4816,7 +4820,23 @@ test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before
   assert.equal(wsStatusJson.head, "deadbeef");
   assert.equal(wsStatusJson.tree_id, "cafebabe");
 
-  // Complete attempt via attempt_id-only CompletedCapsule -> execution reaches completed!
+  // Complete attempt via attempt_id-only CompletedCapsule with a real Rust empty TreeDelta work_delta
+  // stored in R2: an empty `/work` delta (changes: []) must NOT trap the stage in awaiting_work_apply!
+  const emptyDeltaBytes = new TextEncoder().encode(
+    JSON.stringify({
+      schema_version: 14,
+      base: {
+        schema_version: 14,
+        id: "59ee48d75ae4b4741c2a7cfcbe2b998fa6dab8df43c8599235cdc0c869ef97c7",
+        object_id: "7d5a11b709835ed635ec26632de4360b3d6f9d5de8498fc7fd79253c2b2220b4",
+        size_bytes: 33,
+        privacy: "public",
+      },
+      changes: [],
+    }),
+  );
+  const emptyDeltaSha = createHash("sha256").update(emptyDeltaBytes).digest("hex");
+  r2Objects.set(`cas/${emptyDeltaSha.slice(0, 2)}/${emptyDeltaSha}.sha256`, emptyDeltaBytes);
   await engine.handleWebSocketMessage(
     nodeWs,
     JSON.stringify({
@@ -4826,6 +4846,13 @@ test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before
         attempt_id: assign.attempt_id,
         exit_code: 0,
         capture_exceeded: false,
+        work_delta: {
+          schema_version: 14,
+          id: "96".repeat(32),
+          object_id: emptyDeltaSha,
+          size_bytes: emptyDeltaBytes.byteLength,
+          privacy: "private",
+        },
         envelope: { ok: true, output: "interop-ok" },
       },
     }),
@@ -4838,4 +4865,36 @@ test("ControlDO mints canonical ULIDs, uploads Capsule + empty tree to R2 before
     )
   ).json()) as { status: string };
   assert.equal(doneExec.status, "completed");
+
+  // Regression: /content/v1/index/environments/:id must return released:false + root_promoted:true
+  // (in kata-worker plane_index::resolve_environment, `released: true` refuses the env as GC-released).
+  const envIdHex = "66".repeat(32);
+  const manifestSha = "aa".repeat(32);
+  const putIdxResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/index/environments/${envIdHex}`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${adminTok}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ object_id_hex: manifestSha, size_bytes: 163145 }),
+    }),
+  );
+  assert.equal(putIdxResp.status, 200);
+  const getIdxResp = await engine.handleHttpRequest(
+    new Request(`https://ctrl.example.test/content/v1/index/environments/${envIdHex}`, {
+      headers: { authorization: `Bearer ${adminTok}` },
+    }),
+  );
+  assert.equal(getIdxResp.status, 200);
+  const idxJson = (await getIdxResp.json()) as {
+    object_id_hex: string;
+    size_bytes: number;
+    released: boolean;
+    root_promoted: boolean;
+  };
+  assert.equal(idxJson.object_id_hex, manifestSha);
+  assert.equal(idxJson.size_bytes, 163145);
+  assert.equal(idxJson.released, false, "active environment must NOT be marked GC-released");
+  assert.equal(idxJson.root_promoted, true);
 });

@@ -81,9 +81,11 @@ pub struct AssembleCapsuleDispatchCommand {
     pub node_egress_allow: Vec<kata_types::execution_contract::EgressAuthority>,
 }
 
-/// Output of [`assemble_capsule_dispatch`].
+/// Output of [`assemble_capsule_dispatch`] (single transient return value per
+/// WASM dispatch call, never stored in collections).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AssembleCapsuleDispatchDecision {
     Assembled {
         capsule_id_hex: String,

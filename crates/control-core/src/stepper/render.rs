@@ -207,11 +207,14 @@ pub fn render_stage_payload(
         }
     };
 
-    // Append operator approval guidance when present on an approved stage.
-    let rendered = if let Some(guidance) = snapshot
-        .stages
-        .get(&stage.stage_id.0)
-        .and_then(|st| st.approval_guidance.as_ref())
+    // Append operator approval guidance to agent prompts ONLY — NEVER concatenate
+    // free-form prose into `sh -c` shell commands (prevents both exit-127 breakage
+    // on Markdown separators and shell command injection).
+    let rendered = if !is_shell
+        && let Some(guidance) = snapshot
+            .stages
+            .get(&stage.stage_id.0)
+            .and_then(|st| st.approval_guidance.as_ref())
     {
         format!("{rendered}\n\n---\n\nOperator approval guidance:\n{guidance}")
     } else {

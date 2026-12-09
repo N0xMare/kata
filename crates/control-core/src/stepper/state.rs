@@ -337,6 +337,102 @@ pub struct CloseoutState {
 }
 
 /// Complete deterministic DAG execution snapshot persisted across `step_dag` calls.
+/// Serde helper for `BTreeMap<usize, V>` that survives internally-tagged enum
+/// buffering (`#[serde(tag = "op")]` on `ControlCoreCommand`). Serde's
+/// `ContentDeserializer` passes JSON object keys as `Content::String("0")` rather
+/// than delegating string-to-integer parsing like `serde_json` does directly.
+mod serde_usize_map {
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+    use serde::ser::{SerializeMap, Serializer};
+    use serde::{Deserialize, Serialize};
+
+    struct UsizeKey(usize);
+
+    impl<'de> Deserialize<'de> for UsizeKey {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct KeyVisitor;
+
+            impl Visitor<'_> for KeyVisitor {
+                type Value = UsizeKey;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a non-negative integer or base-10 stringified usize key")
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    usize::try_from(v).map(UsizeKey).map_err(E::custom)
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    usize::try_from(v).map(UsizeKey).map_err(E::custom)
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    v.parse::<usize>().map(UsizeKey).map_err(E::custom)
+                }
+            }
+
+            deserializer.deserialize_any(KeyVisitor)
+        }
+    }
+
+    pub fn serialize<S, V>(map: &BTreeMap<usize, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let mut ser = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            ser.serialize_entry(&k.to_string(), v)?;
+        }
+        ser.end()
+    }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<usize, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        struct MapVisitor<V>(std::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
+            type Value = BTreeMap<usize, V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map keyed by usize or stringified usize")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((UsizeKey(k), v)) = access.next_entry::<UsizeKey, V>()? {
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor(std::marker::PhantomData))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DagSnapshot {
     pub execution_id: String,
@@ -365,9 +461,17 @@ pub struct DagSnapshot {
     pub outputs: BTreeMap<SmolStr, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub work_heads: BTreeMap<String, WorkHeadState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_usize_map"
+    )]
     pub select_records: BTreeMap<usize, SelectRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_usize_map"
+    )]
     pub loops: BTreeMap<usize, LoopRuntimeState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub topologies: BTreeMap<SmolStr, TopologyRuntimeState>,
