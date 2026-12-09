@@ -176,17 +176,17 @@ parse_args() {
                 shift 2
                 ;;
             --gateway-host)
-                [[ $# -ge 2 ]] || die "--gateway-host requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--gateway-host requires a non-empty value"
                 KATA_QUAL_GATEWAY_HOST="$2"
                 shift 2
                 ;;
             --gateway-ip)
-                [[ $# -ge 2 ]] || die "--gateway-ip requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--gateway-ip requires a non-empty value"
                 KATA_QUAL_GATEWAY_IP="$2"
                 shift 2
                 ;;
             --oauth-providers)
-                [[ $# -ge 2 ]] || die "--oauth-providers requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--oauth-providers requires a non-empty value"
                 KATA_QUAL_OAUTH_PROVIDERS="$2"
                 shift 2
                 ;;
@@ -213,10 +213,22 @@ parse_args() {
     if [[ -n "$KATA_QUAL_GATEWAY_HOST" ]] && [[ ! "$KATA_QUAL_GATEWAY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; then
         die "invalid --gateway-host '${KATA_QUAL_GATEWAY_HOST}'"
     fi
-    if [[ -n "$KATA_QUAL_GATEWAY_IP" ]] && [[ ! "$KATA_QUAL_GATEWAY_IP" =~ ^[A-Za-z0-9.:-]+$ ]]; then
-        die "invalid --gateway-ip '${KATA_QUAL_GATEWAY_IP}'"
+    if [[ -n "$KATA_QUAL_GATEWAY_IP" ]]; then
+        [[ -n "$KATA_QUAL_GATEWAY_HOST" ]] || die "--gateway-ip requires --gateway-host"
+        validate_gateway_ipv4 "$KATA_QUAL_GATEWAY_IP"
     fi
     resolve_oauth_providers >/dev/null
+}
+
+validate_gateway_ipv4() {
+    local ip="$1"
+    local oct='([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+    if [[ ! "$ip" =~ ^${oct}\.${oct}\.${oct}\.${oct}$ ]]; then
+        die "invalid --gateway-ip '${ip}': expected strict dotted IPv4 address"
+    fi
+    if [[ "$ip" == 127.* || "$ip" == "0.0.0.0" ]]; then
+        die "invalid --gateway-ip '${ip}': loopback and unspecified addresses are refused"
+    fi
 }
 
 resolve_oauth_providers() {
@@ -227,6 +239,9 @@ resolve_oauth_providers() {
         else
             raw="claude,chatgpt"
         fi
+    fi
+    if [[ "$raw" == ,* || "$raw" == *, || "$raw" == *,,* ]]; then
+        die "invalid --oauth-providers '${raw}': empty comma-separated entries are refused"
     fi
     local normalized=()
     local item
@@ -722,6 +737,7 @@ start_remote_gateway() {
         gw_ip="$(ssh_run "$host" "tailscale ip -4 | head -n1")"
     fi
     [[ -n "$gw_ip" ]] || die "could not determine Tailscale IPv4 on gateway host ${host}"
+    validate_gateway_ipv4 "$gw_ip"
 
     ssh_run "$host" "mkdir -p '${REMOTE_ROOT}/bin' && mkdir -m 0700 -p '${REMOTE_ROOT}/gateway' '${REMOTE_ROOT}/gateway/data' '${REMOTE_ROOT}/gateway/identity' '${REMOTE_ROOT}/gateway/logins'"
     scp -q "${SSH_OPTS[@]}" "${BIN_DIR}/kata-gateway" "${host}:${REMOTE_ROOT}/bin/kata-gateway"
@@ -895,8 +911,49 @@ EOF
     [[ "$hosts_out" == "tars3,tars0,tars2," ]] \
         || { rm -rf "$tmp"; die "self-test: unexpected remote_hosts: ${hosts_out}"; }
 
+    # 10. Verify --gateway-ip refuses orphan flag, non-IPv4, leading '-', loopback, and unspecified,
+    #     while accepting a valid non-loopback IPv4 paired with --gateway-host.
+    if bash "$0" --dry-run --gateway-ip "100.95.154.4" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: --gateway-ip without --gateway-host must be refused"
+    fi
+    local bad_ip
+    for bad_ip in "not-an-ip" "-x" "127.0.0.1" "127.1.2.3" "0.0.0.0" "256.1.2.3" "100.95.154"; do
+        if bash "$0" --dry-run --gateway-host tars2 --gateway-ip "$bad_ip" >/dev/null 2>&1; then
+            rm -rf "$tmp"
+            die "self-test: invalid --gateway-ip '${bad_ip}' must be refused"
+        fi
+    done
+    local gw_ip_out
+    gw_ip_out="$(bash "$0" --dry-run --gateway-host tars2 --gateway-ip "100.95.154.4")"
+    [[ "$gw_ip_out" == *"dry_run=OK"* ]] \
+        || { rm -rf "$tmp"; die "self-test: valid --gateway-host + --gateway-ip must succeed"; }
+
+    # 11. Verify explicit empty CLI values are refused fail-closed.
+    if bash "$0" --dry-run --gateway-host "" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: empty --gateway-host must be refused"
+    fi
+    if bash "$0" --dry-run --gateway-host tars2 --gateway-ip "" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: empty --gateway-ip must be refused"
+    fi
+    if bash "$0" --dry-run --oauth-providers "" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        die "self-test: empty --oauth-providers must be refused"
+    fi
+
+    # 12. Verify malformed CSV --oauth-providers (leading/trailing/empty commas) are refused.
+    local bad_csv
+    for bad_csv in "chatgpt," ",chatgpt" "chatgpt,,claude"; do
+        if bash "$0" --dry-run --oauth-providers "$bad_csv" >/dev/null 2>&1; then
+            rm -rf "$tmp"
+            die "self-test: malformed --oauth-providers '${bad_csv}' must be refused"
+        fi
+    done
+
     rm -rf "$tmp"
-    printf 'qualify-multihost self-test: PASS (9/9 checks)\n'
+    printf 'qualify-multihost self-test: PASS (12/12 checks)\n'
 }
 
 write_control_config() {
