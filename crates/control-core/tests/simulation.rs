@@ -1141,7 +1141,11 @@ impl SimCluster {
         let resp = dispatch(ControlCoreCommand::VerifyTunnelHello(TunnelHelloRequest {
             expected_role: TunnelRole::Gateway,
             hello,
-            pinned_peer_public_keys_hex: vec![self.gw_vk_hex.clone()],
+            pinned_peer_public_keys_hex: Vec::new(),
+            pinned_gateway_public_keys_hex: BTreeMap::from([(
+                "gw-a".to_owned(),
+                self.gw_vk_hex.clone(),
+            )]),
             control_signing_key_hex: self.control_sk_hex.clone(),
             rng_hex: ctrl_rng,
             now_ms: self.now_ms,

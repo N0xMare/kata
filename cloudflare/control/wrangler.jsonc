@@ -32,7 +32,9 @@
   // - Edge Access (at least one pair required when REQUIRE_CF_ACCESS=true):
   //     * CF_ACCESS_SERVICE_CLIENT_ID + CF_ACCESS_SERVICE_CLIENT_SECRET
   //     * CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD
-  // - Tunnel peers: KATA_EFFECTS_PEER_PUBKEYS_HEX, KATA_GATEWAY_PEER_PUBKEYS_HEX
+  // - Tunnel peers:
+  //     * KATA_EFFECTS_PEER_PUBKEYS_HEX (<64-hex-pubkey>,...)
+  //     * KATA_GATEWAY_PEER_PUBKEYS_HEX (<gateway_id>=<64-hex-pubkey>,...)
   // - Optional node pinning: KATA_EXPECTED_RELEASE, KATA_EXPECTED_EXECUTOR_TERM_HEX
   // - Optional R2 presign config: R2_ENDPOINT, R2_BUCKET, R2_REGION, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
 }

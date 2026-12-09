@@ -48,6 +48,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { assertSansIoWasmImports } from "./src/wasm-bridge.ts";
+import { parsePinnedGatewayPubkeys } from "./src/control-do.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const DEFAULT_WASM_PATH = join(
@@ -428,6 +429,19 @@ if (!isHex64(env.KATA_CONTROL_SIGNING_KEY_HEX)) {
 }
 if (!isHex64(env.KATA_API_VERIFYING_KEY_HEX)) {
   throw new Error("Missing or invalid KATA_API_VERIFYING_KEY_HEX (expected 64 hex chars)");
+}
+if (env.KATA_EFFECTS_PEER_PUBKEYS_HEX) {
+  for (const key of env.KATA_EFFECTS_PEER_PUBKEYS_HEX.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    if (!isHex64(key)) {
+      throw new Error("Invalid KATA_EFFECTS_PEER_PUBKEYS_HEX entry (expected 64 hex chars)");
+    }
+  }
+}
+if (env.KATA_GATEWAY_PEER_PUBKEYS_HEX) {
+  // Validates '<gateway_id>=<64-hex-pubkey>' entries and refuses unbound bare keys or duplicates.
+  parsePinnedGatewayPubkeys(env.KATA_GATEWAY_PEER_PUBKEYS_HEX);
 }
 
 const requireCfAccess = (env.REQUIRE_CF_ACCESS ?? "true").trim().toLowerCase() !== "false";

@@ -20,6 +20,7 @@ import {
   CONTROL_DO_SINGLETON_NAME,
   ControlDOEngine,
   bytesToHex,
+  parsePinnedGatewayPubkeys,
   presignR2ObjectUrl,
   type SqlRow,
   type SqlStorageAdapter,
@@ -501,7 +502,21 @@ test("Native kata-control-wasm binary and WASM bridge produce byte-for-byte iden
         op: "verify_tunnel_hello",
         expected_role: "gateway",
         hello: gatewayHello,
+        pinned_peer_public_keys_hex: [],
+        pinned_gateway_public_keys_hex: { "gw-res-1": peerKp.publicKeyHex },
+        control_signing_key_hex: controlKp.seedHex,
+        rng_hex: "99".repeat(32),
+        now_ms: nowMs,
+      },
+    },
+    {
+      name: "verify_tunnel_hello_gateway_spoof_refused",
+      cmd: {
+        op: "verify_tunnel_hello",
+        expected_role: "gateway",
+        hello: gatewayHello,
         pinned_peer_public_keys_hex: [peerKp.publicKeyHex],
+        pinned_gateway_public_keys_hex: { "gw-other": peerKp.publicKeyHex },
         control_signing_key_hex: controlKp.seedHex,
         rng_hex: "99".repeat(32),
         now_ms: nowMs,
@@ -513,7 +528,8 @@ test("Native kata-control-wasm binary and WASM bridge produce byte-for-byte iden
         op: "verify_tunnel_hello",
         expected_role: "gateway",
         hello: gatewayHello,
-        pinned_peer_public_keys_hex: [peerKp.publicKeyHex],
+        pinned_peer_public_keys_hex: [],
+        pinned_gateway_public_keys_hex: { "gw-res-1": peerKp.publicKeyHex },
         control_signing_key_hex: controlKp.seedHex,
         rng_hex: "99".repeat(32),
         now_ms: nowMs + 301_000,
@@ -742,7 +758,7 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
       leaseTtlMs: 20_000,
       renewIntervalMs: 5_000,
       pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
-      pinnedGatewayPeerPubkeysHex: [gatewayKp.publicKeyHex],
+      pinnedGatewayPeerPubkeysHex: { "gw-res-1": gatewayKp.publicKeyHex },
       nowFn: () => clockMs,
       rngHexFn: () => (rngSeq++).toString(16).padStart(64, "0"),
     },
@@ -1555,6 +1571,25 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
   const node2Kp = ed25519KeypairFromSeedByte(0x74);
   const effectsKp = ed25519KeypairFromSeedByte(0x75);
   const gatewayKp = ed25519KeypairFromSeedByte(0x76);
+  const gateway2Kp = ed25519KeypairFromSeedByte(0x77);
+
+  // Per-gateway_id env parser refuses bare unbound keys, invalid gateway_ids, and duplicates.
+  assert.throws(
+    () => parsePinnedGatewayPubkeys(gatewayKp.publicKeyHex),
+    /expected '<gateway_id>=<64-hex-pubkey>'/,
+  );
+  assert.throws(
+    () => parsePinnedGatewayPubkeys(`BAD_UPPER=${gatewayKp.publicKeyHex}`),
+    /Invalid KATA_GATEWAY_PEER_PUBKEYS_HEX gateway_id/,
+  );
+  assert.throws(
+    () => parsePinnedGatewayPubkeys(`gw-a=${gatewayKp.publicKeyHex},gw-a=${gateway2Kp.publicKeyHex}`),
+    /Duplicate gateway_id/,
+  );
+  assert.deepEqual(
+    parsePinnedGatewayPubkeys(`gw-hib-1=${gatewayKp.publicKeyHex},gw-hib-2=${gateway2Kp.publicKeyHex}`),
+    { "gw-hib-1": gatewayKp.publicKeyHex, "gw-hib-2": gateway2Kp.publicKeyHex },
+  );
 
   let clockMs = 1_700_100_000_000;
   let rngSeq = 1;
@@ -1573,7 +1608,10 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
     leaseTtlMs: 20_000,
     renewIntervalMs: 5_000,
     pinnedEffectsPeerPubkeysHex: [effectsKp.publicKeyHex],
-    pinnedGatewayPeerPubkeysHex: [gatewayKp.publicKeyHex],
+    pinnedGatewayPeerPubkeysHex: {
+      "gw-hib-1": gatewayKp.publicKeyHex,
+      "gw-hib-2": gateway2Kp.publicKeyHex,
+    },
     nowFn: () => clockMs,
     rngHexFn: nextRng,
   });
@@ -1802,6 +1840,34 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
     ),
   );
   assert.equal(JSON.parse(gwWs.sent[0]).kind, "tunnel_welcome");
+
+  // Multi-gateway spoofing check: gateway2Kp (authorized ONLY for gw-hib-2) claiming gw-hib-1
+  // MUST be refused fail-closed without superseding real gw-hib-1!
+  const spoofGwWs = wsHarness.createSocket();
+  engineBefore.acceptInternalWebSocket("gateway", spoofGwWs);
+  await engineBefore.handleWebSocketMessage(
+    spoofGwWs,
+    JSON.stringify(
+      signTunnelHelloFrame(
+        {
+          gateway_id: "gw-hib-1",
+          nonce_hex: "23".repeat(32),
+          peer_id: "gw-hib-2-spoof",
+          protocol_version: 1,
+          public_key_hex: gateway2Kp.publicKeyHex,
+          role: "gateway",
+          timestamp_unix_ms: clockMs,
+        },
+        "gateway",
+        gateway2Kp.privateKey,
+      ),
+    ),
+  );
+  const spoofRefuse = JSON.parse(spoofGwWs.sent[0]) as { kind: string; code: string };
+  assert.equal(spoofRefuse.kind, "tunnel_refuse");
+  assert.equal(spoofRefuse.code, "unknown_peer");
+  assert.equal(spoofGwWs.closed?.code, 1008);
+  assert.equal(gwWs.closed, null, "real gw-hib-1 session MUST remain untouched on spoof attempt");
 
   // Admit execution and dispatch stage via engineBefore (populates node_leases.open_attempts_json!).
   assert.equal(

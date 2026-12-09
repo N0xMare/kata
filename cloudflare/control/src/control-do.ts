@@ -64,7 +64,8 @@ export interface ControlDOConfig {
   leaseTtlMs?: number;
   renewIntervalMs?: number;
   pinnedEffectsPeerPubkeysHex?: string[];
-  pinnedGatewayPeerPubkeysHex?: string[];
+  /** Per-`gateway_id` Ed25519 pubkey bindings (`gateway_id -> 64 hex chars`). */
+  pinnedGatewayPeerPubkeysHex?: Record<string, string>;
   nowFn?: () => number;
   rngHexFn?: () => string;
 }
@@ -134,6 +135,53 @@ function assertHex64(label: string, value: unknown): string {
     throw new Error(`Invalid ${label}: expected 64 hex chars (32 bytes)`);
   }
   return value.trim().toLowerCase();
+}
+
+/** Validate canonical `gateway_id` matching ADR 0009 §2.2 (`[a-z0-9._-]`, 1..=128). */
+export function validateGatewayId(gatewayId: string): string {
+  if (
+    typeof gatewayId !== "string" ||
+    gatewayId.length === 0 ||
+    gatewayId.length > 128 ||
+    gatewayId.startsWith(".") ||
+    gatewayId.endsWith(".") ||
+    gatewayId.startsWith("-") ||
+    gatewayId.endsWith("-") ||
+    gatewayId.includes("..") ||
+    !/^[a-z0-9._-]+$/.test(gatewayId)
+  ) {
+    throw new Error(
+      `Invalid KATA_GATEWAY_PEER_PUBKEYS_HEX gateway_id ${JSON.stringify(gatewayId)}: ` +
+        "expected canonical [a-z0-9._-] (1..=128, no leading/trailing '.' or '-', no '..')",
+    );
+  }
+  return gatewayId;
+}
+
+/**
+ * Parse comma-separated `<gateway_id>=<64-hex-pubkey>` entries from
+ * `KATA_GATEWAY_PEER_PUBKEYS_HEX` fail-closed (refuses unbound bare keys and duplicates).
+ */
+export function parsePinnedGatewayPubkeys(raw: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || raw.trim().length === 0) return out;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    if (eq <= 0 || eq !== entry.lastIndexOf("=")) {
+      throw new Error(
+        `Invalid KATA_GATEWAY_PEER_PUBKEYS_HEX entry ${JSON.stringify(entry)}: expected '<gateway_id>=<64-hex-pubkey>'`,
+      );
+    }
+    const gwId = validateGatewayId(entry.slice(0, eq).trim());
+    const pubkey = assertHex64(`KATA_GATEWAY_PEER_PUBKEYS_HEX[${gwId}]`, entry.slice(eq + 1));
+    if (Object.prototype.hasOwnProperty.call(out, gwId)) {
+      throw new Error(`Duplicate gateway_id '${gwId}' in KATA_GATEWAY_PEER_PUBKEYS_HEX`);
+    }
+    out[gwId] = pubkey;
+  }
+  return out;
 }
 
 function defaultRngHex32(): string {
@@ -370,9 +418,11 @@ export class ControlDOEngine {
     const pinnedEffects = (config.pinnedEffectsPeerPubkeysHex ?? []).map((k) =>
       assertHex64("KATA_EFFECTS_PEER_PUBKEYS_HEX", k),
     );
-    const pinnedGateways = (config.pinnedGatewayPeerPubkeysHex ?? []).map((k) =>
-      assertHex64("KATA_GATEWAY_PEER_PUBKEYS_HEX", k),
-    );
+    const pinnedGateways: Record<string, string> = {};
+    for (const [rawGwId, rawPub] of Object.entries(config.pinnedGatewayPeerPubkeysHex ?? {})) {
+      const gwId = validateGatewayId(rawGwId);
+      pinnedGateways[gwId] = assertHex64(`KATA_GATEWAY_PEER_PUBKEYS_HEX[${gwId}]`, rawPub);
+    }
     if (
       config.leaseTtlMs !== undefined &&
       (!Number.isFinite(config.leaseTtlMs) || config.leaseTtlMs < 1)
@@ -1122,15 +1172,14 @@ export class ControlDOEngine {
     nowMs: number,
   ): void {
     if (!meta.authenticated) {
-      const pinned =
-        meta.kind === "effects"
-          ? (this.config.pinnedEffectsPeerPubkeysHex ?? [])
-          : (this.config.pinnedGatewayPeerPubkeysHex ?? []);
       const resp = this.wasm<Record<string, unknown>>({
         op: "verify_tunnel_hello",
         expected_role: meta.kind,
         hello: frame,
-        pinned_peer_public_keys_hex: pinned,
+        pinned_peer_public_keys_hex:
+          meta.kind === "effects" ? (this.config.pinnedEffectsPeerPubkeysHex ?? []) : [],
+        pinned_gateway_public_keys_hex:
+          meta.kind === "gateway" ? (this.config.pinnedGatewayPeerPubkeysHex ?? {}) : {},
         control_signing_key_hex: this.config.controlSigningKeyHex,
         rng_hex: this.rngHexFn(),
         now_ms: nowMs,
@@ -2321,7 +2370,7 @@ export class ControlDO {
         leaseTtlMs: env.KATA_LEASE_TTL_MS ? Number(env.KATA_LEASE_TTL_MS) : 20_000,
         renewIntervalMs: env.KATA_RENEW_INTERVAL_MS ? Number(env.KATA_RENEW_INTERVAL_MS) : 5_000,
         pinnedEffectsPeerPubkeysHex: parseCsvList(env.KATA_EFFECTS_PEER_PUBKEYS_HEX),
-        pinnedGatewayPeerPubkeysHex: parseCsvList(env.KATA_GATEWAY_PEER_PUBKEYS_HEX),
+        pinnedGatewayPeerPubkeysHex: parsePinnedGatewayPubkeys(env.KATA_GATEWAY_PEER_PUBKEYS_HEX),
       },
       { setAlarm: (ts) => state.storage.setAlarm(ts) },
       wsHost,
