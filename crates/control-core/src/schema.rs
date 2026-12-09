@@ -101,7 +101,7 @@ pub const CONTROL_DO_DDL: &[&str] = &[
         public_key_hex TEXT NOT NULL UNIQUE,
         slots INTEGER NOT NULL,
         state TEXT NOT NULL,
-        generation INTEGER NOT NULL DEFAULT 0,
+        generation TEXT NOT NULL DEFAULT '0',
         incarnation INTEGER NOT NULL DEFAULT 0,
         isolation_class TEXT NOT NULL DEFAULT 'oci',
         build_cache_available INTEGER NOT NULL DEFAULT 0,
@@ -113,7 +113,7 @@ pub const CONTROL_DO_DDL: &[&str] = &[
     )",
     "CREATE TABLE IF NOT EXISTS node_leases (
         node_id TEXT PRIMARY KEY,
-        generation INTEGER NOT NULL,
+        generation TEXT NOT NULL,
         incarnation INTEGER NOT NULL,
         availability TEXT NOT NULL,
         suspend_window_ms INTEGER NOT NULL,

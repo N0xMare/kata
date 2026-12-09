@@ -177,8 +177,13 @@ export async function verifyCfAccessJwt(
     return { ok: false, reason: "unsupported JWT alg or missing kid" };
   }
 
+  const normalizedIss = typeof payload.iss === "string" ? payload.iss.replace(/\/+$/, "") : "";
   const expectedIss = `https://${teamDomain}`;
-  if (typeof payload.iss !== "string" || payload.iss.replace(/\/+$/, "") !== expectedIss) {
+  const issMatches = teamDomain.endsWith(".cloudflareaccess.com")
+    ? normalizedIss === expectedIss
+    : normalizedIss === expectedIss ||
+      /^https:\/\/[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com$/.test(normalizedIss);
+  if (!issMatches) {
     return { ok: false, reason: "JWT iss mismatch" };
   }
 
@@ -283,23 +288,11 @@ export async function verifyEdgeAccess(
     );
   }
 
-  // 1. Check Service Token headers when configured and supplied.
-  const gotId = request.headers.get("cf-access-client-id") ?? "";
-  const gotSecret = request.headers.get("cf-access-client-secret") ?? "";
-  if (hasServiceToken && (gotId || gotSecret)) {
-    if (constantTimeEqual(gotId, expectedId) && constantTimeEqual(gotSecret, expectedSecret)) {
-      return null;
-    }
-    return new Response(
-      JSON.stringify({
-        code: "cf_access_denied",
-        message: "invalid Cloudflare Access service token",
-      }),
-      { status: 403, headers: { "content-type": "application/json" } },
-    );
-  }
-
-  // 2. Check cryptographic RS256 Cloudflare Access JWT when configured.
+  // 1. Check cryptographic RS256 Cloudflare Access JWT first when configured.
+  //    Cloudflare Zero Trust strips `cf-access-client-secret` at the edge after
+  //    validating a service token and injects `cf-access-jwt-assertion` (often
+  //    leaving `cf-access-client-id` present), so the edge-signed JWT must take
+  //    precedence over raw service-token header comparison.
   const jwt = request.headers.get("cf-access-jwt-assertion") ?? "";
   if (hasJwtConfig && jwt.trim()) {
     const verdict = await verifyCfAccessJwt(jwt, teamDomain!, expectedAud, env, options);
@@ -312,6 +305,22 @@ export async function verifyEdgeAccess(
         message: `Cloudflare Access JWT rejected: ${verdict.reason}`,
       }),
       { status: 401, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  // 2. Check Service Token headers when configured and supplied directly.
+  const gotId = request.headers.get("cf-access-client-id") ?? "";
+  const gotSecret = request.headers.get("cf-access-client-secret") ?? "";
+  if (hasServiceToken && (gotId || gotSecret)) {
+    if (constantTimeEqual(gotId, expectedId) && constantTimeEqual(gotSecret, expectedSecret)) {
+      return null;
+    }
+    return new Response(
+      JSON.stringify({
+        code: "cf_access_denied",
+        message: "invalid Cloudflare Access service token",
+      }),
+      { status: 403, headers: { "content-type": "application/json" } },
     );
   }
 

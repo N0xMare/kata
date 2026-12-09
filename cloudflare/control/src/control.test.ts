@@ -1547,6 +1547,81 @@ test("Worker edge authentication fails closed on missing/dummy Access config and
     401,
   );
 
+  // 3. When BOTH service-token and JWT verification are configured (real Cloudflare
+  //    Access Service Auth edge behavior), CF Access strips `cf-access-client-secret`,
+  //    leaves `cf-access-client-id`, and injects RS256 `cf-access-jwt-assertion`.
+  //    Valid edge-signed JWT must succeed (200); forged JWT must fail closed (401).
+  const dualAccessEnv: ControlWorkerEnv = {
+    ...jwtEnv,
+    CF_ACCESS_SERVICE_CLIENT_ID: "svc-id-1",
+    CF_ACCESS_SERVICE_CLIENT_SECRET: "svc-secret-1",
+  };
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: {
+            "cf-access-client-id": "svc-id-1",
+            "cf-access-jwt-assertion": validJwt,
+          },
+        }),
+        dualAccessEnv,
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: {
+            "cf-access-client-id": "svc-id-1",
+            "cf-access-jwt-assertion": tamperedJwt,
+          },
+        }),
+        dualAccessEnv,
+      )
+    ).status,
+    401,
+  );
+
+  // 4. App-hostname JWKS mode (`CF_ACCESS_TEAM_DOMAIN = "<app-host>"`) accepts
+  //    `https://<team>.cloudflareaccess.com` issuer signed by the app's JWKS, and
+  //    still rejects arbitrary non-Cloudflare-Access issuers.
+  const appHostJwtEnv: ControlWorkerEnv = {
+    ...baseEnv,
+    CF_ACCESS_TEAM_DOMAIN: "ctrl.example.test",
+    CF_ACCESS_AUD: "aud-tag-123",
+    CF_ACCESS_JWKS_JSON: jwksJson,
+  };
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": validJwt },
+        }),
+        appHostJwtEnv,
+      )
+    ).status,
+    200,
+  );
+  const badIssJwt = await signJwt({
+    iss: "https://evil.example.invalid",
+    aud: ["aud-tag-123"],
+    exp: nowSec + 300,
+  });
+  assert.equal(
+    (
+      await handler(
+        new Request("https://ctrl.example.test/api/v1/version", {
+          headers: { "cf-access-jwt-assertion": badIssJwt },
+        }),
+        appHostJwtEnv,
+      )
+    ).status,
+    401,
+  );
+
   // GET /api/v1/health remains public, while POST /api/v1/health does NOT bypass Access.
   assert.equal(
     (await handler(new Request("https://ctrl.example.test/api/v1/health"), baseEnv)).status,
@@ -2068,5 +2143,88 @@ test("ControlDO hibernation recovery, disconnect RPC rejection, authz guards, in
       expiresSeconds: 60,
     }),
     /Invalid R2 bucket name/,
+  );
+
+  // 9. 63-bit node storage generation (> JS Number.MAX_SAFE_INTEGER = 2^53 - 1,
+  //    as minted by real `kata-worker` ULID entropy) MUST authenticate losslessly
+  //    across Hello, SQLite persistence, ControlWelcome signature, Resume, and alarm sweep!
+  const largeGenStr = "117756266673860218";
+  assert.notEqual(String(Number(largeGenStr)), largeGenStr, "fixture must exceed JS safe integer");
+  const node3Kp = ed25519KeypairFromSeedByte(0x79);
+  assert.equal(
+    (
+      await call(
+        engineAfter,
+        "POST",
+        "/api/v1/nodes/admit",
+        adminTok,
+        JSON.stringify({
+          node_id: "node-u63",
+          node_name: "box-u63",
+          public_key_hex: node3Kp.publicKeyHex,
+          slots: 2,
+        }),
+      )
+    ).status,
+    201,
+  );
+  const buildSignedRawHello = (modeJson: string, nonceHex: string, subtreeClean: boolean) => {
+    const payloadJson =
+      `{"protocol_version":3,"node_public_key_hex":"${node3Kp.publicKeyHex}",` +
+      `"node_nonce_hex":"${nonceHex}","generation":${largeGenStr},"incarnation":1,` +
+      `"release":"0.0.2+hib","executor_term_hex":"${"ee".repeat(32)}",` +
+      `"isolation_class":"oci","build_cache_available":false,"availability":"always_on",` +
+      `"suspend_window_ms":0,"containment_certified":true,"subtree_clean":${subtreeClean},` +
+      `"slots":2,"intake_schema_version":1,"prior_intake":[],"mode":${modeJson}}`;
+    const msg = Buffer.concat([
+      Buffer.from("kata.node.session.v3\0node-hello\0", "utf8"),
+      Buffer.from(payloadJson, "utf8"),
+    ]);
+    const sigHex = edSign(null, msg, node3Kp.privateKey).toString("hex");
+    return `{"payload":${payloadJson},"signature_hex":"${sigHex}"}`;
+  };
+  const node3Ws = wsHarness.createSocket();
+  engineAfter.acceptInternalWebSocket("node", node3Ws);
+  await engineAfter.handleWebSocketMessage(
+    node3Ws,
+    buildSignedRawHello('{"kind":"hello"}', "77".repeat(32), true),
+  );
+  assert.equal(node3Ws.sent.length, 1);
+  const rawWelcome = node3Ws.sent[0];
+  assert.ok(
+    rawWelcome.includes(`"generation":${largeGenStr}`),
+    `ControlWelcome must preserve exact 63-bit generation, got: ${rawWelcome}`,
+  );
+  // Extract exact verbatim `"payload":{...}` bytes and verify Ed25519 signature independently!
+  const payloadMatch = rawWelcome.match(/"payload":(\{.*\}),"signature_hex":"([0-9a-f]{128})"/);
+  assert.ok(payloadMatch, `unexpected welcome wire JSON: ${rawWelcome}`);
+  assert.equal(
+    verifyEd25519Hex(
+      controlKp.publicKeyHex,
+      Buffer.concat([
+        Buffer.from("kata.node.session.v3\0control-welcome\0", "utf8"),
+        Buffer.from(payloadMatch[1], "utf8"),
+      ]),
+      payloadMatch[2],
+    ),
+    true,
+    "ControlWelcome wire signature MUST verify byte-for-byte with 63-bit generation",
+  );
+  // Reconnect with Resume carrying exact same 63-bit generation -> must succeed (not stale/rounded)!
+  const node3ResumeWs = wsHarness.createSocket();
+  engineAfter.acceptInternalWebSocket("node", node3ResumeWs);
+  await engineAfter.handleWebSocketMessage(
+    node3ResumeWs,
+    buildSignedRawHello(
+      '{"kind":"resume","held_attempts":[],"expected_control_incarnation":1,"expected_control_generation":1}',
+      "88".repeat(32),
+      false,
+    ),
+  );
+  assert.equal(node3ResumeWs.sent.length, 1);
+  assert.ok(
+    node3ResumeWs.sent[0].includes('"type":"welcome"') &&
+      node3ResumeWs.sent[0].includes(`"generation":${largeGenStr}`),
+    `Resume with 63-bit generation must welcome cleanly, got: ${node3ResumeWs.sent[0]}`,
   );
 });

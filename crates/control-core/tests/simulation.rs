@@ -345,7 +345,7 @@ impl SimCluster {
 
         let resp = dispatch(ControlCoreCommand::VerifyNodeHello(Box::new(
             NodeHelloRequest {
-                hello: hello.clone(),
+                hello: hello.clone().into(),
                 admitted_node: Some(admitted_snapshot),
                 prior_open_attempts: open_attempts.clone(),
                 policy,
@@ -450,7 +450,7 @@ impl SimCluster {
                 n.record.revoked,
                 n.record.incarnation_lapsed,
                 NodeHelloRequest {
-                    hello,
+                    hello: hello.into(),
                     admitted_node: Some(n.record.clone()),
                     prior_open_attempts: n.open_attempts.clone(),
                     policy,

@@ -16,8 +16,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,10 +30,17 @@ use kata_transport::types::{CheckedDispatchFrame, DispatchFrame, WorkerControl, 
 use kata_types::error::{KataError, KataResult};
 use parking_lot::Mutex;
 use rand::RngCore as _;
+use rustls::pki_types::ServerName;
+use rustls_platform_verifier::BuilderVerifierExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::clock::{
     ControlLeaseTracker, LEASE_RENEW_INTERVAL_MS, LEASE_TTL_MS, NodeLeaseWindow, boottime_ns,
@@ -1467,13 +1476,7 @@ impl RemoteNodeClient {
         secret_hex: &str,
         release: &str,
     ) -> Result<ControlJoinAccepted, SessionError> {
-        let addr = parse_ws_authority(control_ws_url)?;
-        let tcp = TcpStream::connect(&addr)
-            .await
-            .map_err(|err| SessionError::Transport(format!("connect to control {addr}: {err}")))?;
-        let (mut ws, _resp) = tokio_tungstenite::client_async(control_ws_url, tcp)
-            .await
-            .map_err(|err| SessionError::Transport(format!("ws client handshake: {err}")))?;
+        let mut ws = dial_control_ws(control_ws_url, None).await?;
 
         let mut node_nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut node_nonce);
@@ -1550,12 +1553,29 @@ impl RemoteNodeClient {
         gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
         build_cache_available: bool,
     ) -> Result<Self, SessionError> {
-        /// Per-attempt timeout bounding TCP dial, WebSocket upgrade, `NodeHello`
+        Self::connect_with_shared_slices_and_cf_access(
+            config,
+            gateway_slices,
+            build_cache_available,
+            None,
+        )
+        .await
+    }
+
+    /// Dial `kata-control` or Cloudflare Edge `ControlDO` outbound (`ws://` or
+    /// TLS `wss://`) with optional Cloudflare Access Service Auth headers
+    /// `(CF-Access-Client-Id, CF-Access-Client-Secret)`.
+    pub async fn connect_with_shared_slices_and_cf_access(
+        config: NodeSessionClientConfig,
+        gateway_slices: Arc<Mutex<HashMap<String, GatewaySliceGrant>>>,
+        build_cache_available: bool,
+        cf_access: Option<&(String, String)>,
+    ) -> Result<Self, SessionError> {
+        /// Per-attempt timeout bounding TCP/TLS dial, WebSocket upgrade, `NodeHello`
         /// send, and `ControlWelcome` receive so a half-open socket across S3
         /// sleep cannot wedge the reconnect loop (ADR 0008).
-        const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+        const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-        let addr = parse_ws_authority(&config.control_ws_url)?;
         let mut node_nonce = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut node_nonce);
         let node_nonce_hex = hex::encode(node_nonce);
@@ -1585,14 +1605,7 @@ impl RemoteNodeClient {
 
         let (ws, t_send_hello_ns, resp_msg) =
             tokio::time::timeout(CONNECT_HANDSHAKE_TIMEOUT, async {
-                let tcp = TcpStream::connect(&addr).await.map_err(|err| {
-                    SessionError::Transport(format!("connect to control {addr}: {err}"))
-                })?;
-                let (mut ws, _resp) = tokio_tungstenite::client_async(&config.control_ws_url, tcp)
-                    .await
-                    .map_err(|err| {
-                        SessionError::Transport(format!("ws client handshake: {err}"))
-                    })?;
+                let mut ws = dial_control_ws(&config.control_ws_url, cf_access).await?;
 
                 let t_send_hello_ns = boottime_ns();
                 ws.send(Message::Text(hello_json.into()))
@@ -1611,7 +1624,8 @@ impl RemoteNodeClient {
             .await
             .map_err(|_| {
                 SessionError::Transport(format!(
-                    "connect/handshake to control {addr} timed out after {}s",
+                    "connect/handshake to control {} timed out after {}s",
+                    config.control_ws_url,
                     CONNECT_HANDSHAKE_TIMEOUT.as_secs()
                 ))
             })??;
@@ -2108,6 +2122,124 @@ impl WorkerSideTransport for RemoteNodeClient {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+}
+
+enum NodeDialStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for NodeDialStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for NodeDialStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn dial_control_ws(
+    ws_url: &str,
+    cf_access: Option<&(String, String)>,
+) -> Result<WebSocketStream<NodeDialStream>, SessionError> {
+    let is_tls = if ws_url.starts_with("wss://") {
+        true
+    } else if ws_url.starts_with("ws://") {
+        false
+    } else {
+        return Err(SessionError::Transport(format!(
+            "control URL must start with ws:// or wss://: {ws_url:?}"
+        )));
+    };
+    let addr = parse_ws_authority(ws_url)?;
+    let tcp = TcpStream::connect(&addr)
+        .await
+        .map_err(|err| SessionError::Transport(format!("connect to control {addr}: {err}")))?;
+
+    let stream = if is_tls {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_cfg = rustls::ClientConfig::builder()
+            .with_platform_verifier()
+            .map_err(|err| {
+                SessionError::Transport(format!("init rustls platform verifier: {err}"))
+            })?
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let host_for_sni = parse_ws_sni_host(&addr);
+        let server_name = ServerName::try_from(host_for_sni).map_err(|err| {
+            SessionError::Transport(format!("invalid TLS SNI host in {ws_url:?}: {err}"))
+        })?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|err| SessionError::Transport(format!("TLS handshake to {addr}: {err}")))?;
+        NodeDialStream::Tls(Box::new(tls))
+    } else {
+        NodeDialStream::Plain(tcp)
+    };
+
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|err| SessionError::Transport(format!("build WS client request: {err}")))?;
+    if let Some((client_id, client_secret)) = cf_access {
+        let id_val = HeaderValue::from_str(client_id).map_err(|err| {
+            SessionError::Transport(format!("invalid CF-Access-Client-Id header: {err}"))
+        })?;
+        let secret_val = HeaderValue::from_str(client_secret).map_err(|err| {
+            SessionError::Transport(format!("invalid CF-Access-Client-Secret header: {err}"))
+        })?;
+        req.headers_mut().insert("cf-access-client-id", id_val);
+        req.headers_mut()
+            .insert("cf-access-client-secret", secret_val);
+    }
+
+    let (ws, _resp) = tokio_tungstenite::client_async(req, stream)
+        .await
+        .map_err(|err| SessionError::Transport(format!("ws client handshake: {err}")))?;
+    Ok(ws)
+}
+
+fn parse_ws_sni_host(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host.to_owned();
+    }
+    authority
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h)
+        .to_owned()
 }
 
 fn parse_ws_authority(ws_url: &str) -> Result<String, SessionError> {

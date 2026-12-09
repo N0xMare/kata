@@ -9,7 +9,30 @@
 use std::collections::BTreeMap;
 
 use kata_crypto::SigningKey;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Deserialize a `u64` from either a JSON integer or an exact decimal string so
+/// JavaScript / `workerd` callers can pass 63-bit storage generations (> `2^53 - 1`)
+/// without IEEE-754 floating-point rounding.
+fn deserialize_u64_or_str<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum U64OrStr {
+        Num(u64),
+        Str(String),
+    }
+
+    match U64OrStr::deserialize(deserializer)? {
+        U64OrStr::Num(v) => Ok(v),
+        U64OrStr::Str(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| serde::de::Error::custom(format!("invalid u64 string {s:?}: {e}"))),
+    }
+}
 
 use crate::tunnel::{
     decode_signature, decode_signing_key, decode_verifying_key, is_valid_32_byte_hex,
@@ -213,6 +236,25 @@ pub struct NodeHello {
     pub signature_hex: String,
 }
 
+/// Wire form of `NodeHello` accepted by [`NodeHelloRequest`].
+///
+/// Rust callers pass a typed [`NodeHello`]; JavaScript/WASM callers MUST pass
+/// [`NodeHelloInput::RawJson`] (the verbatim WebSocket text frame) so 63-bit
+/// `u64` storage generations (> `Number.MAX_SAFE_INTEGER`) are never rounded
+/// by IEEE-754 `JSON.parse` before Ed25519 signature verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodeHelloInput {
+    RawJson(String),
+    Parsed(Box<NodeHello>),
+}
+
+impl From<NodeHello> for NodeHelloInput {
+    fn from(value: NodeHello) -> Self {
+        Self::Parsed(Box::new(value))
+    }
+}
+
 /// Machine-readable refusal codes returned on `NodeHello` rejection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -264,6 +306,7 @@ pub struct AdmittedNodeRecord {
     pub public_key_hex: String,
     pub slots: u32,
     pub revoked: bool,
+    #[serde(deserialize_with = "deserialize_u64_or_str")]
     pub current_generation: u64,
     pub current_incarnation: u64,
     #[serde(default)]
@@ -301,7 +344,7 @@ pub struct ControlNodePolicy {
 /// Input command for verifying a `NodeHello` v3 frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeHelloRequest {
-    pub hello: NodeHello,
+    pub hello: NodeHelloInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_node: Option<AdmittedNodeRecord>,
     #[serde(default)]
@@ -319,6 +362,13 @@ pub struct NodeHelloRequest {
 pub enum NodeHandshakeOutcome {
     Welcome {
         welcome: Box<ControlWelcome>,
+        /// Exact decimal string of `welcome.payload.generation` for lossless
+        /// storage in JavaScript / Cloudflare DO SQLite (> `2^53 - 1` safe).
+        generation_str: String,
+        /// Verbatim `ControlHandshakeResponse::Welcome` wire JSON serialized by
+        /// Rust `serde_json` so JS hosts send exact 64-bit integers without
+        /// IEEE-754 rounding.
+        welcome_wire_json: String,
         is_resume: bool,
         effective_slots: u32,
         effective_lease_ttl_ms: u64,
@@ -336,6 +386,7 @@ pub enum NodeHandshakeOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveNodeLease {
     pub node_id: String,
+    #[serde(deserialize_with = "deserialize_u64_or_str")]
     pub generation: u64,
     pub incarnation: u64,
     pub availability: NodeAvailability,
@@ -497,7 +548,20 @@ pub fn verify_node_hello(req: &NodeHelloRequest) -> NodeHandshakeOutcome {
     let refuse =
         |code: ControlRefusalCode, reason: String| NodeHandshakeOutcome::Refuse { code, reason };
 
-    let p = &req.hello.payload;
+    let parsed_hello: NodeHello = match &req.hello {
+        NodeHelloInput::Parsed(h) => (**h).clone(),
+        NodeHelloInput::RawJson(raw) => match serde_json::from_str::<NodeHello>(raw) {
+            Ok(h) => h,
+            Err(err) => {
+                return refuse(
+                    ControlRefusalCode::InvalidSignature,
+                    format!("decode raw NodeHello JSON: {err}"),
+                );
+            }
+        },
+    };
+
+    let p = &parsed_hello.payload;
     if p.protocol_version != NODE_SESSION_PROTOCOL_VERSION {
         return refuse(
             ControlRefusalCode::UnsupportedProtocol,
@@ -533,7 +597,7 @@ pub fn verify_node_hello(req: &NodeHelloRequest) -> NodeHandshakeOutcome {
         Ok(k) => k,
         Err(reason) => return refuse(ControlRefusalCode::InvalidSignature, reason),
     };
-    let sig = match decode_signature(&req.hello.signature_hex) {
+    let sig = match decode_signature(&parsed_hello.signature_hex) {
         Ok(s) => s,
         Err(reason) => return refuse(ControlRefusalCode::InvalidSignature, reason),
     };
@@ -793,12 +857,36 @@ pub fn verify_node_hello(req: &NodeHelloRequest) -> NodeHandshakeOutcome {
         Err(reason) => return refuse(ControlRefusalCode::InvalidSignature, reason),
     };
     let welcome_sig = control_sk.sign(&welcome_msg);
+    let generation_str = welcome_payload.generation.to_string();
+    let welcome = ControlWelcome {
+        payload: welcome_payload,
+        signature_hex: hex::encode(welcome_sig.to_bytes()),
+    };
+    #[derive(Serialize)]
+    struct WelcomeWireFrame<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        payload: &'a ControlWelcomePayload,
+        signature_hex: &'a str,
+    }
+    let welcome_wire_json = match serde_json::to_string(&WelcomeWireFrame {
+        kind: "welcome",
+        payload: &welcome.payload,
+        signature_hex: &welcome.signature_hex,
+    }) {
+        Ok(json) => json,
+        Err(err) => {
+            return refuse(
+                ControlRefusalCode::InvalidSignature,
+                format!("serialize ControlWelcome wire JSON: {err}"),
+            );
+        }
+    };
 
     NodeHandshakeOutcome::Welcome {
-        welcome: Box::new(ControlWelcome {
-            payload: welcome_payload,
-            signature_hex: hex::encode(welcome_sig.to_bytes()),
-        }),
+        welcome: Box::new(welcome),
+        generation_str,
+        welcome_wire_json,
         is_resume,
         effective_slots,
         effective_lease_ttl_ms,
@@ -914,7 +1002,7 @@ mod tests {
         .unwrap();
 
         let res = verify_node_hello(&NodeHelloRequest {
-            hello: bad_resume,
+            hello: bad_resume.into(),
             admitted_node: Some(admitted.clone()),
             prior_open_attempts: Vec::new(),
             policy: policy.clone(),
@@ -956,7 +1044,7 @@ mod tests {
         .unwrap();
 
         let ok = verify_node_hello(&NodeHelloRequest {
-            hello: fresh_hello,
+            hello: fresh_hello.into(),
             admitted_node: Some(admitted.clone()),
             prior_open_attempts: vec![
                 PriorOpenAttempt {
@@ -1037,7 +1125,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify_node_hello(&NodeHelloRequest {
-                hello: bad_intake,
+                hello: bad_intake.into(),
                 admitted_node: Some(admitted.clone()),
                 prior_open_attempts: Vec::new(),
                 policy: policy.clone(),
@@ -1076,10 +1164,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify_node_hello(&NodeHelloRequest {
-                hello: bad_nonce,
-                admitted_node: Some(admitted),
+                hello: bad_nonce.into(),
+                admitted_node: Some(admitted.clone()),
                 prior_open_attempts: Vec::new(),
-                policy,
+                policy: policy.clone(),
                 rng_hex: "77".repeat(32),
                 now_ms: 1_700_000_000_000,
             }),
@@ -1088,5 +1176,62 @@ mod tests {
                 ..
             }
         ));
+
+        // 5. 63-bit storage generation (> JS Number.MAX_SAFE_INTEGER = 2^53 - 1)
+        //    must verify losslessly via RawJson and round-trip exact decimal
+        //    string + verbatim wire JSON.
+        let large_gen: u64 = 117_756_266_673_860_218;
+        assert!(large_gen > (1u64 << 53));
+        let large_hello = sign_node_hello(
+            NodeHelloPayload {
+                protocol_version: NODE_SESSION_PROTOCOL_VERSION,
+                node_public_key_hex: hex::encode(node_sk.verifying_key().to_bytes()),
+                node_nonce_hex: "88".repeat(32),
+                generation: large_gen,
+                incarnation: 1,
+                release: "0.0.2+test".to_owned(),
+                executor_term_hex: "ee".repeat(32),
+                isolation_class: NodeIsolationClass::Oci,
+                build_cache_available: false,
+                availability: NodeAvailability::AlwaysOn,
+                suspend_window_ms: 0,
+                containment_certified: true,
+                subtree_clean: true,
+                slots: 2,
+                intake_schema_version: INTAKE_JOURNAL_SCHEMA_VERSION,
+                prior_intake: Vec::new(),
+                mode: HelloMode::Hello,
+            },
+            &node_sk,
+        )
+        .unwrap();
+        let raw_json = serde_json::to_string(&large_hello).unwrap();
+        let outcome = verify_node_hello(&NodeHelloRequest {
+            hello: NodeHelloInput::RawJson(raw_json),
+            admitted_node: Some(AdmittedNodeRecord {
+                current_generation: 0,
+                current_incarnation: 0,
+                ..admitted
+            }),
+            prior_open_attempts: Vec::new(),
+            policy,
+            rng_hex: "99".repeat(32),
+            now_ms: 1_700_000_000_000,
+        });
+        match outcome {
+            NodeHandshakeOutcome::Welcome {
+                welcome,
+                generation_str,
+                welcome_wire_json,
+                ..
+            } => {
+                assert_eq!(welcome.payload.generation, large_gen);
+                assert_eq!(generation_str, "117756266673860218");
+                assert!(welcome_wire_json.contains("\"generation\":117756266673860218"));
+            }
+            NodeHandshakeOutcome::Refuse { code, reason } => {
+                panic!("63-bit generation hello unexpectedly refused {code:?}: {reason}")
+            }
+        }
     }
 }

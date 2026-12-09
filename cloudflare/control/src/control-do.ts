@@ -110,7 +110,7 @@ interface WsSessionMeta {
   nodeId?: string;
   nodeName?: string;
   gatewayId?: string;
-  generation?: number;
+  generation?: string;
   incarnation?: number;
 }
 
@@ -747,7 +747,7 @@ export class ControlDOEngine {
 
     const nowMs = this.nowFn();
     if (meta.kind === "node") {
-      await this.handleNodeMessage(ws, meta, parsed, nowMs);
+      await this.handleNodeMessage(ws, meta, parsed, text, nowMs);
     } else {
       this.handleTunnelMessage(ws, meta, parsed, nowMs);
     }
@@ -888,6 +888,7 @@ export class ControlDOEngine {
     ws: WebSocketLike,
     meta: WsSessionMeta,
     frame: Record<string, unknown>,
+    rawText: string,
     nowMs: number,
   ): Promise<void> {
     if (!meta.authenticated) {
@@ -913,16 +914,17 @@ export class ControlDOEngine {
             priorOpenAttempts = [];
           }
         }
+        const curGenStr = String(n.generation ?? "0");
         admittedNode = {
           node_id: String(n.node_id),
           node_name: String(n.node_name),
           public_key_hex: String(n.public_key_hex),
           slots: Number(n.slots),
           revoked: String(n.state) === "revoked",
-          current_generation: Number(n.generation),
+          current_generation: curGenStr,
           current_incarnation: Number(n.incarnation),
           incarnation_lapsed: lease ? Number(lease.lapsed) !== 0 : false,
-          ...(lease && Number(n.generation) > 0
+          ...(lease && curGenStr !== "0"
             ? {
                 pinned_availability: String(lease.availability),
                 pinned_suspend_window_ms: Number(lease.suspend_window_ms),
@@ -934,7 +936,7 @@ export class ControlDOEngine {
       const ctrlMeta = this.getControlMeta();
       const resp = this.wasm<Record<string, unknown>>({
         op: "verify_node_hello",
-        hello: frame,
+        hello: rawText,
         ...(admittedNode ? { admitted_node: admittedNode } : {}),
         prior_open_attempts: priorOpenAttempts,
         policy: {
@@ -958,7 +960,7 @@ export class ControlDOEngine {
         const wp = welcome.payload;
         const nodeId = String(wp.node_id);
         const nodeName = String(wp.node_name);
-        const gen = Number(wp.generation);
+        const gen = String(resp.generation_str ?? wp.generation);
         const inc = Number(wp.incarnation);
         const isResume = Boolean(resp.is_resume);
         const effTtl = Number(resp.effective_lease_ttl_ms);
@@ -1057,7 +1059,11 @@ export class ControlDOEngine {
         if (this.alarmScheduler) {
           await this.alarmScheduler.setAlarm(expiresAt);
         }
-        ws.send(JSON.stringify({ type: "welcome", ...welcome }));
+        ws.send(
+          typeof resp.welcome_wire_json === "string"
+            ? resp.welcome_wire_json
+            : JSON.stringify({ type: "welcome", ...welcome }),
+        );
       } else {
         ws.send(
           JSON.stringify({
@@ -1387,7 +1393,7 @@ export class ControlDOEngine {
     const leaseRows = this.sql.exec("SELECT * FROM node_leases WHERE lapsed = 0");
     const leases = leaseRows.map((r) => ({
       node_id: String(r.node_id),
-      generation: Number(r.generation),
+      generation: String(r.generation ?? "0"),
       incarnation: Number(r.incarnation),
       availability: String(r.availability),
       suspend_window_ms: Number(r.suspend_window_ms),

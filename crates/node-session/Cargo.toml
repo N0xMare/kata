@@ -21,11 +21,14 @@ parking_lot.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["time"] }
+rustls.workspace = true
+rustls-platform-verifier = "0.7"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 ulid.workspace = true

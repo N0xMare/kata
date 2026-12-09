@@ -344,6 +344,18 @@ struct ConnectArgs {
     #[arg(long, env = "KATA_NODE_CACHE_BYTES", default_value_t = 8 * 1024 * 1024 * 1024)]
     node_cache_bytes: u64,
     /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
+    /// attached when dialing `ControlDO` behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_CONTROL_CF_ACCESS_CLIENT_ID")]
+    control_cf_access_client_id: Option<String>,
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Id` for dialing
+    /// `ControlDO` behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_CONTROL_CF_ACCESS_CLIENT_ID_FILE")]
+    control_cf_access_client_id_file: Option<PathBuf>,
+    /// Optional owner-only (`0600`) file holding `CF-Access-Client-Secret` for dialing
+    /// `ControlDO` behind Cloudflare Access Service Auth.
+    #[arg(long, env = "KATA_CONTROL_CF_ACCESS_CLIENT_SECRET_FILE")]
+    control_cf_access_client_secret_file: Option<PathBuf>,
+    /// Optional Cloudflare Access Service Token client ID (`CF-Access-Client-Id`)
     /// attached when calling a Model Gateway behind Cloudflare Access Service Auth.
     #[arg(long, env = "KATA_GATEWAY_CF_ACCESS_CLIENT_ID")]
     gateway_cf_access_client_id: Option<String>,
@@ -570,6 +582,9 @@ fn main() -> Result<()> {
                 r2_bucket,
                 r2_region,
                 node_cache_bytes,
+                control_cf_access_client_id,
+                control_cf_access_client_id_file,
+                control_cf_access_client_secret_file,
                 gateway_cf_access_client_id,
                 gateway_cf_access_client_secret_file,
                 gateway_url,
@@ -586,6 +601,32 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(kata_worker::remote_node::validate_gateway_url)
                 .transpose()?;
+            let resolved_control_cf_id = match (
+                control_cf_access_client_id,
+                control_cf_access_client_id_file,
+            ) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!(
+                        "specify either --control-cf-access-client-id or --control-cf-access-client-id-file, not both"
+                    );
+                }
+                (Some(id), None) => Some(id),
+                (None, Some(path)) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| {
+                            format!("read control CF Access client id file `{}`", path.display())
+                        })?
+                        .trim()
+                        .to_owned(),
+                ),
+                (None, None) => None,
+            };
+            let control_cf_access = kata_worker::remote_node::CfAccessAuth::resolve_optional(
+                resolved_control_cf_id.as_deref(),
+                control_cf_access_client_secret_file.as_deref(),
+                None,
+            )
+            .context("resolve Cloudflare Access credentials for control plane")?;
             let gateway_cf_access = kata_worker::remote_node::CfAccessAuth::resolve_optional(
                 gateway_cf_access_client_id.as_deref(),
                 gateway_cf_access_client_secret_file.as_deref(),
@@ -710,6 +751,7 @@ fn main() -> Result<()> {
                 firecracker_r2_snapshot_sync,
                 firecracker_r2_erofs_index,
                 build_cache_store,
+                control_cf_access,
                 gateway_url,
                 gateway_cf_access,
                 availability,

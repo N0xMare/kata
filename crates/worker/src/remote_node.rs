@@ -99,6 +99,9 @@ pub struct RemoteNodeConnectConfig {
     /// wired into `OciStageDriver::with_build_cache_store` and
     /// `FirecrackerStageDriver::with_build_cache_store` (ADR 0007).
     pub build_cache_store: Option<Arc<dyn kata_content_plane::build_cache::BuildCacheStore>>,
+    /// Optional Cloudflare Access Service Token headers attached when dialing
+    /// `ControlDO` behind Cloudflare Access Service Auth (`--control-url wss://...`).
+    pub control_cf_access: Option<kata_gateway_contract::CfAccessAuth>,
     /// Optional strict Model Gateway URL (`--gateway-url` / `KATA_GATEWAY_URL`).
     /// Enforces zero-credential gateway mode on this node's [`AgentCredentialSource`].
     pub gateway_url: Option<String>,
@@ -714,6 +717,7 @@ impl Drop for FrozenCgroupGuard {
 struct ResumableSupervisorArgs {
     initial_client: RemoteNodeClient,
     base_client_cfg: NodeSessionClientConfig,
+    control_cf_access: Option<(String, String)>,
     build_cache_available: bool,
     availability: NodeAvailability,
     suspend_window: Duration,
@@ -779,6 +783,7 @@ impl ResumableNodeTransport {
         let ResumableSupervisorArgs {
             initial_client,
             base_client_cfg,
+            control_cf_access,
             build_cache_available,
             availability,
             suspend_window,
@@ -1187,10 +1192,11 @@ impl ResumableNodeTransport {
                         .min(BOOTTIME_POLL_CAP);
                 let dial_tick = tokio::time::sleep(first_tick);
                 tokio::pin!(dial_tick);
-                let connect_fut = RemoteNodeClient::connect_with_shared_slices(
+                let connect_fut = RemoteNodeClient::connect_with_shared_slices_and_cf_access(
                     resume_cfg,
                     Arc::clone(&gateway_slices),
                     build_cache_available,
+                    control_cf_access.as_ref(),
                 );
                 tokio::pin!(connect_fut);
                 let connect_outcome = loop {
@@ -1616,11 +1622,16 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
         };
 
         let build_cache_available = cfg.build_cache_store.is_some();
+        let control_cf_access = cfg
+            .control_cf_access
+            .as_ref()
+            .map(|c| (c.client_id.clone(), c.client_secret.clone()));
         let client = loop {
-            match RemoteNodeClient::connect_with_shared_slices(
+            match RemoteNodeClient::connect_with_shared_slices_and_cf_access(
                 base_client_cfg.clone(),
                 Arc::clone(&gateway_slices),
                 build_cache_available,
+                control_cf_access.as_ref(),
             )
             .await
             {
@@ -1708,6 +1719,7 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             ResumableNodeTransport::spawn(ResumableSupervisorArgs {
                 initial_client: client,
                 base_client_cfg,
+                control_cf_access,
                 build_cache_available,
                 availability: cfg.availability,
                 suspend_window: cfg.suspend_window,
@@ -1953,6 +1965,7 @@ mod intermittent_suspend_tests {
         let (_transport, sup_handle) = ResumableNodeTransport::spawn(ResumableSupervisorArgs {
             initial_client,
             base_client_cfg: base_cfg,
+            control_cf_access: None,
             build_cache_available: false,
             availability: NodeAvailability::Intermittent,
             suspend_window: Duration::from_millis(450),

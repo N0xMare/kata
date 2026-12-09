@@ -78,7 +78,7 @@ struct Cli {
     openai_base_url: String,
 
     /// Gateway-held OpenAI API key (never exposed to execution nodes).
-    #[arg(long, env = "OPENAI_API_KEY")]
+    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
     openai_api_key: Option<String>,
 
     /// Optional owner-only file containing the OpenAI API key (e.g., systemd LoadCredential
@@ -103,7 +103,7 @@ struct Cli {
     anthropic_base_url: String,
 
     /// Gateway-held Anthropic API key (never exposed to execution nodes).
-    #[arg(long, env = "ANTHROPIC_API_KEY")]
+    #[arg(long, env = "ANTHROPIC_API_KEY", hide_env_values = true)]
     anthropic_api_key: Option<String>,
 
     /// Optional owner-only file containing the Anthropic API key (e.g., systemd LoadCredential
@@ -120,7 +120,7 @@ struct Cli {
     google_base_url: String,
 
     /// Gateway-held Google Gemini API key (never exposed to execution nodes).
-    #[arg(long, env = "GEMINI_API_KEY")]
+    #[arg(long, env = "GEMINI_API_KEY", hide_env_values = true)]
     google_api_key: Option<String>,
 
     /// Optional owner-only file containing the Google Gemini API key.

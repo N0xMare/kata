@@ -344,19 +344,25 @@ async function ensureAccessAppWithServicePolicy(
 
 async function waitForStatus(url, init, expectStatus, label) {
   let lastStatus = 0;
-  for (let i = 0; i < 15; i += 1) {
+  let lastErr = "";
+  // Brand-new Workers Custom Domains can take ~10-60s for edge DNS + TLS cert
+  // issuance; poll up to 90s before failing.
+  for (let i = 0; i < 45; i += 1) {
     try {
       const r = await fetch(url, { redirect: "manual", ...init });
       lastStatus = r.status;
+      lastErr = "";
       if (expectStatus(r.status)) {
         return r;
       }
-    } catch {
-      // edge propagation
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
     }
-    await new Promise((res) => setTimeout(res, 1500));
+    await new Promise((res) => setTimeout(res, 2000));
   }
-  throw new Error(`${label} failed at ${url}: last HTTP status ${lastStatus}`);
+  throw new Error(
+    `${label} failed at ${url}: last HTTP status ${lastStatus}${lastErr ? ` (${lastErr})` : ""}`,
+  );
 }
 
 const opts = parseArgs(process.argv.slice(2));
@@ -454,8 +460,8 @@ const apiBase = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
 
 let serviceClientId = (env.CF_ACCESS_SERVICE_CLIENT_ID ?? "").trim();
 let serviceClientSecret = (env.CF_ACCESS_SERVICE_CLIENT_SECRET ?? "").trim();
-const accessTeamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
-const accessAud = (env.CF_ACCESS_AUD ?? "").trim();
+let accessTeamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
+let accessAud = (env.CF_ACCESS_AUD ?? "").trim();
 let mintedAccessToken = null;
 
 if (opts.configureAccess) {
@@ -473,6 +479,32 @@ if (opts.configureAccess) {
   console.log(
     `Ensured Cloudflare Access service token '${opts.name}-service' (files: ${idFile}, ${secretFile})`,
   );
+  if (opts.hostname) {
+    const app = await ensureAccessAppWithServicePolicy(apiBase, cfHeaders, {
+      appName: `${opts.name} (control plane)`,
+      domain: opts.hostname,
+      policyName: "kata-control-service-auth",
+      allowedTokenIds: [mintedAccessToken.id],
+    });
+    if (!accessAud && typeof app?.aud === "string" && app.aud.trim()) {
+      accessAud = app.aud.trim();
+    }
+    if (!accessTeamDomain) {
+      try {
+        const org = await cfApi(`${apiBase}/access/organizations`, cfHeaders);
+        if (typeof org?.auth_domain === "string" && org.auth_domain.trim()) {
+          accessTeamDomain = org.auth_domain.trim();
+        }
+      } catch {
+        // Token lacks `Access: Organizations` scope; Cloudflare Access serves
+        // the exact account RSA JWKS directly at `https://<hostname>/cdn-cgi/access/certs`.
+      }
+      if (!accessTeamDomain) {
+        accessTeamDomain = opts.hostname;
+      }
+    }
+    console.log(`Configured Cloudflare Access Service Auth app on '${opts.hostname}'`);
+  }
 }
 
 const hasServiceToken = Boolean(serviceClientId && serviceClientSecret);
@@ -622,21 +654,15 @@ if (opts.hostname) {
     console.log(
       `Attached Workers Custom Domain '${opts.hostname}' in zone '${zone.name}' -> '${opts.name}'`,
     );
+    // Allow Cloudflare's authoritative DNS record to publish before first lookup
+    // so local stub resolvers (systemd-resolved) do not cache a premature NXDOMAIN.
+    await new Promise((res) => setTimeout(res, 6000));
   } else {
     await ensureWildcardProxiedRoute(zone, opts.hostname, opts.name, cfHeaders, opts.skipDns);
     console.log(
       `Bound wildcard-proxied route '${opts.hostname}/*' in zone '${zone.name}' -> '${opts.name}'` +
         (opts.skipDns ? " (--skip-dns)" : ""),
     );
-  }
-  if (opts.configureAccess && mintedAccessToken) {
-    await ensureAccessAppWithServicePolicy(apiBase, cfHeaders, {
-      appName: `${opts.name} (control plane)`,
-      domain: opts.hostname,
-      policyName: "kata-control-service-auth",
-      allowedTokenIds: [mintedAccessToken.id],
-    });
-    console.log(`Configured Cloudflare Access Service Auth app on '${opts.hostname}'`);
   }
   workerUrl = `https://${opts.hostname}`;
 } else if (opts.allowWorkersDev) {
