@@ -330,7 +330,7 @@ impl GatewayControlClient {
                 let mut req = match method {
                     "GET" => client.get(&url),
                     "POST" => client.post(&url),
-                    "DELETE" => client.delete(&url),
+                    "DELETE" => client.request(reqwest::Method::DELETE, &url),
                     other => {
                         return Err(GatewayContractError::Unavailable(format!(
                             "unsupported control HTTP method {other:?}"

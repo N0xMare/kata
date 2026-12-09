@@ -1031,6 +1031,14 @@ const COMPILE_SITE_ALLOWLIST: &[(&str, &str, CompileSiteClass)] = &[
         "execute_request",
         CompileSiteClass::SubmitFace,
     ),
+    // ADR 0009 digest-verified Starlark eval offload: an admitted Linux node
+    // verifies `bundle_digest_hex` fail-closed and invokes confined
+    // `kata-eval-child` on behalf of `ControlDO` submission admission.
+    (
+        "crates/worker/src/remote_node.rs",
+        "handle_compile_bundle_request",
+        CompileSiteClass::SubmitFace,
+    ),
     // -- preflight / inspect: reported, never dispatched ---------------------
     (
         "crates/program/src/preflight.rs",
