@@ -17,6 +17,7 @@
 //! synthetic or placeholder data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
@@ -328,20 +329,28 @@ pub(crate) fn build_execution_escrow_summary(
             ))
         })?;
 
-    let mut slice_rows: Vec<(GatewaySliceRow, String)> = Vec::new();
-    for attempt in attempts {
-        if let Some(slice) = db
-            .gateway_slice_for_attempt(attempt.row.attempt_id)
-            .map_err(|error| {
-                ExecutorError::DurabilityFailed(format!(
-                    "read gateway slice for attempt {}: {error}",
-                    attempt.row.attempt_id
-                ))
-            })?
-        {
-            slice_rows.push((slice, attempt.row.stage_id.clone()));
-        }
-    }
+    let stage_by_attempt: BTreeMap<Ulid, &str> = attempts
+        .iter()
+        .map(|a| (a.row.attempt_id, a.row.stage_id.as_str()))
+        .collect();
+    let raw_slices = db
+        .gateway_slices_for_execution(execution_id)
+        .map_err(|error| {
+            ExecutorError::DurabilityFailed(format!(
+                "read gateway_slices for execution {execution_id}: {error}"
+            ))
+        })?;
+    let slice_rows: Vec<(GatewaySliceRow, String)> = raw_slices
+        .into_iter()
+        .map(|slice| {
+            let stage_id = stage_by_attempt
+                .get(&slice.attempt_id)
+                .copied()
+                .unwrap_or("unknown")
+                .to_owned();
+            (slice, stage_id)
+        })
+        .collect();
 
     let start_ms = record.started_at_ms.unwrap_or(record.submitted_at_ms);
     let end_ms = record.finished_at_ms.unwrap_or(now_ms);
@@ -1242,6 +1251,11 @@ fn parse_compare_ids(raw: Option<&str>) -> Result<Vec<Ulid>, String> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
     for token in raw.split(',') {
+        if ids.len() >= MAX_COMPARE_EXECUTIONS {
+            return Err(format!(
+                "compare requires between {MIN_COMPARE_EXECUTIONS} and {MAX_COMPARE_EXECUTIONS} unique execution ids"
+            ));
+        }
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Err("empty execution id in `ids` query parameter".to_owned());
@@ -1253,7 +1267,7 @@ fn parse_compare_ids(raw: Option<&str>) -> Result<Vec<Ulid>, String> {
         }
         ids.push(ulid);
     }
-    if ids.len() < MIN_COMPARE_EXECUTIONS || ids.len() > MAX_COMPARE_EXECUTIONS {
+    if ids.len() < MIN_COMPARE_EXECUTIONS {
         return Err(format!(
             "compare requires between {MIN_COMPARE_EXECUTIONS} and {MAX_COMPARE_EXECUTIONS} unique execution ids (got {})",
             ids.len()
@@ -1300,58 +1314,70 @@ async fn compare_executions(
     State(state): State<AppState>,
     Query(params): Query<CompareParams>,
 ) -> impl IntoResponse {
-    let executor = match require_executor(&state, "workflow execution not available on this node") {
-        Ok(executor) => executor,
-        Err(response) => return response,
+    let Some(executor) = state.workflow_executor.as_ref().map(Arc::clone) else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "workflow execution not available on this node",
+        );
     };
     let ids = match parse_compare_ids(params.ids.as_deref()) {
         Ok(ids) => ids,
         Err(reason) => return err_json(StatusCode::BAD_REQUEST, reason),
     };
 
+    match tokio::task::spawn_blocking(move || build_comparison_response(&executor, &ids)).await {
+        Ok(Ok(response)) => Json(response).into_response(),
+        Ok(Err((status, message))) => err_json(status, message),
+        Err(join_err) => err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("compare task failed: {join_err}"),
+        ),
+    }
+}
+
+fn build_comparison_response(
+    executor: &WorkflowExecutor,
+    ids: &[Ulid],
+) -> Result<ExecutionComparisonResponse, (StatusCode, String)> {
     let db = executor.execution_lifecycle().db();
     let now_ms = kata_types::time::now_ms();
     let mut items = Vec::with_capacity(ids.len());
 
-    for exec_id in &ids {
+    for exec_id in ids {
         let exec_id_str = exec_id.to_string();
         let record = match executor.try_get_execution(&exec_id_str) {
             Ok(Some(rec)) => rec,
             Ok(None) => {
-                return err_json(
+                return Err((
                     StatusCode::NOT_FOUND,
                     format!("execution {exec_id} not found"),
-                );
+                ));
             }
-            Err(error) => return error.into_response(),
-        };
-        let attempts = match db.attempts_for_execution(*exec_id) {
-            Ok(rows) => rows,
             Err(error) => {
-                return err_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("read attempts for {exec_id}: {error}"),
-                );
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
             }
         };
+        let attempts = db.attempts_for_execution(*exec_id).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read attempts for {exec_id}: {error}"),
+            )
+        })?;
         let program = executor.execution_program_for_execution(*exec_id).ok();
-        let escrow = match build_execution_escrow_summary(
+        let escrow = build_execution_escrow_summary(
             executor,
             *exec_id,
             &record,
             program.as_ref(),
             &attempts,
             now_ms,
-        ) {
-            Ok(escrow) => escrow,
-            Err(error) => return error.into_response(),
-        };
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
-        let mut stages_by_name: BTreeMap<String, ExecutionComparisonStageSummary> = BTreeMap::new();
-        let mut total_input = 0u64;
-        let mut total_output = 0u64;
-        let mut total_cache_read = 0u64;
-        let mut total_cache_write = 0u64;
+        let mut stages_by_name: BTreeMap<
+            String,
+            (ExecutionComparisonStageSummary, u64, u64, bool),
+        > = BTreeMap::new();
 
         for attempt in &attempts {
             let stage_name = attempt.row.stage_id.clone();
@@ -1359,10 +1385,14 @@ async fn compare_executions(
                 .state
                 .clone()
                 .unwrap_or_else(|| "pending".to_owned());
-            let accepted_val = db
-                .accepted_attempt_output(*exec_id, attempt.row.attempt_id)
-                .ok()
-                .flatten();
+            let accepted_val = if state_str == "completed" {
+                db.accepted_attempt_output(*exec_id, attempt.row.attempt_id)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let has_output = accepted_val.is_some();
             let (in_tok, out_tok, cache_read, cache_write, stage_cost) = accepted_val
                 .as_ref()
                 .map_or((0, 0, 0, 0, 0), extract_token_usage);
@@ -1372,56 +1402,88 @@ async fn compare_executions(
                     .and_then(serde_json::Value::as_str)
                     .map(ToOwned::to_owned)
             });
-            total_input = total_input.saturating_add(in_tok);
-            total_output = total_output.saturating_add(out_tok);
-            total_cache_read = total_cache_read.saturating_add(cache_read);
-            total_cache_write = total_cache_write.saturating_add(cache_write);
 
             let replace = match stages_by_name.get(&stage_name) {
                 None => true,
-                Some(prev) => prev.status != "completed" || accepted_val.is_some(),
+                Some((prev, _, _, prev_has_out)) => {
+                    (prev.status != "completed" && state_str == "completed")
+                        || (!prev_has_out && has_output)
+                }
             };
             if replace {
                 stages_by_name.insert(
                     stage_name.clone(),
-                    ExecutionComparisonStageSummary {
-                        stage: stage_name,
-                        status: state_str,
-                        model_reported,
-                        cost_micro_usd: stage_cost,
-                        input_tokens: in_tok,
-                        output_tokens: out_tok,
-                    },
+                    (
+                        ExecutionComparisonStageSummary {
+                            stage: stage_name,
+                            status: state_str,
+                            model_reported,
+                            cost_micro_usd: stage_cost,
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                        },
+                        cache_read,
+                        cache_write,
+                        has_output,
+                    ),
                 );
             }
         }
 
+        // Fill metrics from `record.outputs` for stages that either have no
+        // attempt row OR had a main-resolved attempt with `accepted_attempt_output == None`.
         if let Some(outputs) = record.outputs.as_ref() {
             for (stage_name, out_val) in outputs {
-                if stages_by_name.contains_key(stage_name) {
+                let needs_fill = match stages_by_name.get(stage_name) {
+                    None => true,
+                    Some((_, _, _, has_out)) => !*has_out,
+                };
+                if !needs_fill {
                     continue;
                 }
                 let (in_tok, out_tok, cache_read, cache_write, stage_cost) =
                     extract_token_usage(out_val);
-                total_input = total_input.saturating_add(in_tok);
-                total_output = total_output.saturating_add(out_tok);
-                total_cache_read = total_cache_read.saturating_add(cache_read);
-                total_cache_write = total_cache_write.saturating_add(cache_write);
+                let model_reported = out_val.get("agent").and_then(|agent| {
+                    agent
+                        .get("model_reported")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+                let status = stages_by_name
+                    .get(stage_name)
+                    .map_or_else(|| "completed".to_owned(), |(s, _, _, _)| s.status.clone());
                 stages_by_name.insert(
                     stage_name.clone(),
-                    ExecutionComparisonStageSummary {
-                        stage: stage_name.clone(),
-                        status: "completed".to_owned(),
-                        model_reported: None,
-                        cost_micro_usd: stage_cost,
-                        input_tokens: in_tok,
-                        output_tokens: out_tok,
-                    },
+                    (
+                        ExecutionComparisonStageSummary {
+                            stage: stage_name.clone(),
+                            status,
+                            model_reported,
+                            cost_micro_usd: stage_cost,
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                        },
+                        cache_read,
+                        cache_write,
+                        true,
+                    ),
                 );
             }
         }
 
-        let stages: Vec<ExecutionComparisonStageSummary> = stages_by_name.into_values().collect();
+        let mut total_input = 0u64;
+        let mut total_output = 0u64;
+        let mut total_cache_read = 0u64;
+        let mut total_cache_write = 0u64;
+        let mut stages = Vec::with_capacity(stages_by_name.len());
+        for (summary, cache_read, cache_write, _) in stages_by_name.into_values() {
+            total_input = total_input.saturating_add(summary.input_tokens);
+            total_output = total_output.saturating_add(summary.output_tokens);
+            total_cache_read = total_cache_read.saturating_add(cache_read);
+            total_cache_write = total_cache_write.saturating_add(cache_write);
+            stages.push(summary);
+        }
+
         let stage_count = stages.len();
         let completed_stages = stages.iter().filter(|s| s.status == "completed").count();
         let failed_stages = stages
@@ -1471,11 +1533,10 @@ async fn compare_executions(
     }
 
     let delta = build_comparison_delta(&items);
-    Json(ExecutionComparisonResponse {
+    Ok(ExecutionComparisonResponse {
         executions: items,
         delta,
     })
-    .into_response()
 }
 
 fn build_comparison_delta(items: &[ExecutionComparisonItem]) -> ExecutionComparisonDelta {

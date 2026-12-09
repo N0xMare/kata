@@ -5,7 +5,7 @@
 //! All three agent kinds (`nanocode_openai`, `nanocode_anthropic`,
 //! `nanocode_antigravity`) are served through [`CapsuleHarnessAdapter`], which
 //! drives the in-capsule `kata-harness` child over Toolhost Protocol v3 +
-//! Harness Protocol v1 and relays model calls from the worker host through
+//! Harness Protocol v2 and relays model calls from the worker host through
 //! [`crate::harness_relay::HarnessModelRelay`] (ADR 0003 Stage S4).
 //!
 //! `kata-worker` links ZERO `nanocode-*`, `djs-*`, or `kata-code-mode-host`

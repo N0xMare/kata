@@ -389,7 +389,7 @@ back to apply/merge in `jj`, and performs `commit`, `park`, `promote`, `git push
      + `/kv` over Local CAS and R2 SigV4 with per-stage permits and OCI `SCM_RIGHTS` handoff;
      see [`docs/spec/0007-capsule-build-cache-proxy.md`](0007-capsule-build-cache-proxy.md))
      and in-capsule `kata-harness` (ADR 0003 S4: `bin/kata-harness`, `kata-toolhost` v3,
-     `kata-harness-protocol` v1, host-side `HarnessModelRelay` + `CapsuleHarnessAdapter`,
+     `kata-harness-protocol` v2, host-side `HarnessModelRelay` + `CapsuleHarnessAdapter`,
      and zero-nanocode `kata-worker`) have landed. Remaining future work: optional
      Durable Object `ControlDO`.
 

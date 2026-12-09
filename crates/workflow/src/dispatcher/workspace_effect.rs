@@ -1365,6 +1365,35 @@ impl Dispatcher {
         provider: &Arc<dyn ExecutionWorkspaceProvider>,
         forge: Option<&Arc<dyn Forge>>,
     ) -> KataResult<()> {
+        self.decide_workspace_effect_gate_with_guidance(
+            attempt_id,
+            principal,
+            verdict,
+            provider,
+            forge,
+            None,
+            Vec::new(),
+        )
+        .map(|_| ())
+    }
+
+    /// Operator decision on a parked `workspace_effect` gate, atomically
+    /// persisting optional bounded approval guidance inside the SAME writer
+    /// transaction as the approval decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_workspace_effect_gate_with_guidance(
+        &self,
+        attempt_id: Ulid,
+        principal: &kata_types::approval::ApprovalPrincipal,
+        verdict: kata_core::operational::WorkspaceEffectVerdict<'_>,
+        provider: &Arc<dyn ExecutionWorkspaceProvider>,
+        forge: Option<&Arc<dyn Forge>>,
+        guidance: Option<&str>,
+        extra_external_inputs: Vec<kata_types::execution::ExecutionExternalInputEvidence>,
+    ) -> KataResult<(
+        kata_core::operational::CapsuleApprovalOutcome,
+        Option<kata_types::steering::ExecutionSteeringEvidence>,
+    )> {
         let lifecycle = self.execution_lifecycle();
         let db = lifecycle.db();
         let execution_id = db.workspace_effect_attempt(attempt_id)?.ok_or_else(|| {
@@ -1381,22 +1410,35 @@ impl Dispatcher {
                 target: gate.scope.target.clone(),
                 candidate_commit: gate.scope.candidate_commit.clone(),
                 candidate_tree_id: gate.scope.candidate_tree_id.clone(),
-            })
-            .ok_or_else(|| {
-                KataError::Validation(format!(
-                    "approval_gate_not_parked: attempt {attempt_id} is not parked \
-                     awaiting_approval"
-                ))
-            })?;
+            });
         let decision =
             kata_core::operational::WorkspaceEffectApprovalDecision { principal, verdict };
-        match db.decide_workspace_effect_approval(attempt_id, &decision, &scope)? {
+        let guidance_write = guidance.map(|text| kata_core::operational::ApprovalGuidanceWrite {
+            guidance: text,
+            extra_external_inputs: &extra_external_inputs,
+        });
+        let (outcome, evidence_record) = db.decide_workspace_effect_approval_with_guidance(
+            attempt_id,
+            &decision,
+            scope.as_ref(),
+            guidance_write.as_ref(),
+        )?;
+        let steering = self.publish_recorded_steering_evidence(
+            execution_id,
+            Some(attempt_id),
+            evidence_record,
+            matches!(
+                outcome,
+                kata_core::operational::CapsuleApprovalOutcome::Approved { .. }
+            ),
+        );
+        match outcome {
             kata_core::operational::CapsuleApprovalOutcome::Approved { .. }
             | kata_core::operational::CapsuleApprovalOutcome::AlreadyApproved => {
                 self.drive_pending_workspace_effects(execution_id, Some(provider), forge)?;
             }
             _ => {}
         }
-        Ok(())
+        Ok((outcome, steering))
     }
 }

@@ -154,6 +154,15 @@ impl AttemptFence {
     }
 }
 
+fn deserialize_steering_guidance<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    kata_types::steering::validate_steering_guidance(&raw).map_err(serde::de::Error::custom)?;
+    Ok(raw)
+}
+
 /// Control frames flowing from the main side TO a worker.
 ///
 /// # Why this is a separate sum from the dispatch frame
@@ -193,7 +202,8 @@ pub enum WorkerControl {
         attempt_id: String,
         /// Monotonic execution-local steering sequence number.
         seq: u64,
-        /// Bounded operator steering guidance (`<= 16_384` bytes).
+        /// Bounded operator steering guidance (`<= 16_384` bytes, non-empty, no NUL).
+        #[serde(deserialize_with = "deserialize_steering_guidance")]
         guidance: String,
     },
 }
@@ -1102,11 +1112,17 @@ mod conformance {
                     request: recovery_request(u)?,
                     generation_id: ulid(u)?,
                 }),
-                _ => Self::Steer {
-                    attempt_id: ulid(u)?.to_string(),
-                    seq: u64::arbitrary(u)?,
-                    guidance: bounded_string(u)?,
-                },
+                _ => {
+                    let mut guidance = bounded_string(u)?;
+                    if kata_types::steering::validate_steering_guidance(&guidance).is_err() {
+                        guidance = "steer".to_owned();
+                    }
+                    Self::Steer {
+                        attempt_id: ulid(u)?.to_string(),
+                        seq: u64::arbitrary(u)?,
+                        guidance,
+                    }
+                }
             })
         }
     }
@@ -1342,6 +1358,36 @@ mod conformance {
             });
         assert!(mapped > 0, "the corpus must draw `Some` work deltas");
         assert!(unmapped > 0, "the corpus must draw `None` work deltas");
+    }
+
+    #[test]
+    fn worker_control_steer_deserialization_enforces_guidance_bounds() {
+        let valid = serde_json::json!({
+            "kind": "steer",
+            "data": {
+                "attempt_id": Ulid::new().to_string(),
+                "seq": 1,
+                "guidance": "focus on parser tests"
+            }
+        });
+        let decoded: WorkerControl = serde_json::from_value(valid).expect("valid steer decodes");
+        assert!(matches!(decoded, WorkerControl::Steer { seq: 1, .. }));
+
+        let oversize = "x".repeat(kata_types::steering::MAX_STEERING_GUIDANCE_BYTES + 1);
+        for bad in [oversize, "has\0nul".to_owned(), "   \t\n ".to_owned()] {
+            let wire = serde_json::json!({
+                "kind": "steer",
+                "data": {
+                    "attempt_id": Ulid::new().to_string(),
+                    "seq": 2,
+                    "guidance": bad
+                }
+            });
+            assert!(
+                serde_json::from_value::<WorkerControl>(wire).is_err(),
+                "invalid WorkerControl::Steer guidance must fail closed at transport decode"
+            );
+        }
     }
 
     #[test]

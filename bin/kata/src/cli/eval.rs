@@ -234,6 +234,9 @@ fn effective_cost(item: &ExecutionComparisonItem) -> u64 {
     item.cost_micro_usd.max(item.gateway_settled_micro_usd)
 }
 
+/// Maximum `--matrix` JSON file size read by `kata eval` (1 MiB).
+const MAX_EVAL_MATRIX_BYTES: u64 = 1_048_576;
+
 /// Entrypoint for `kata eval <workflow.star> --matrix <variants.json> [--wait] [--json]`.
 pub(crate) async fn run_eval_cmd(
     client: &KataClient,
@@ -243,6 +246,16 @@ pub(crate) async fn run_eval_cmd(
     json_flag: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    let meta = std::fs::metadata(matrix_path)
+        .with_context(|| format!("stat eval matrix {}", matrix_path.display()))?;
+    if meta.len() > MAX_EVAL_MATRIX_BYTES {
+        bail!(
+            "eval matrix {} is {} bytes, exceeding maximum of {} bytes",
+            matrix_path.display(),
+            meta.len(),
+            MAX_EVAL_MATRIX_BYTES
+        );
+    }
     let raw = std::fs::read_to_string(matrix_path)
         .with_context(|| format!("read eval matrix {}", matrix_path.display()))?;
     let variants = parse_matrix_json(&raw)?;

@@ -340,6 +340,29 @@ impl OperationalDb {
         attempt_id: Ulid,
         decision: &CapsuleApprovalDecision<'_>,
     ) -> KataResult<CapsuleApprovalOutcome> {
+        self.decide_capsule_approval_with_guidance(attempt_id, decision, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// RECORD an operator's decision on one parked capsule attempt, optionally
+    /// persisting bounded operator approval guidance (`ApprovalGuidanceWrite`)
+    /// atomically inside the SAME writer transaction.
+    ///
+    /// On an idempotent `AlreadyApproved` retry, writes nothing and returns any
+    /// previously recorded guidance for `attempt_id`.
+    pub fn decide_capsule_approval_with_guidance(
+        &self,
+        attempt_id: Ulid,
+        decision: &CapsuleApprovalDecision<'_>,
+        guidance: Option<&super::evidence::ApprovalGuidanceWrite<'_>>,
+    ) -> KataResult<(
+        CapsuleApprovalOutcome,
+        Option<super::evidence::ExecutionEvidenceRecord>,
+    )> {
+        if let Some(g) = guidance {
+            kata_types::steering::validate_steering_guidance(g.guidance)
+                .map_err(KataError::Validation)?;
+        }
         let not_parked = |why: String| {
             KataError::Validation(format!(
                 "{APPROVAL_GATE_NOT_PARKED}: attempt {attempt_id} cannot be decided: {why}"
@@ -373,10 +396,15 @@ impl OperationalDb {
             if let Some(prior) = recorded_approval_verdict(tx, attempt_id)? {
                 return match (prior, decision.verdict.kind()) {
                     (ApprovalVerdictKind::Approve, ApprovalVerdictKind::Approve) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyApproved)
+                        let existing = super::evidence::find_approval_guidance_in_tx(
+                            tx,
+                            execution_id,
+                            attempt_id,
+                        )?;
+                        Ok((CapsuleApprovalOutcome::AlreadyApproved, existing))
                     }
                     (ApprovalVerdictKind::Reject, ApprovalVerdictKind::Reject) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyRejected)
+                        Ok((CapsuleApprovalOutcome::AlreadyRejected, None))
                     }
                     (prior, _) => Err(KataError::Validation(format!(
                         "{APPROVAL_ALREADY_DECIDED}: attempt {attempt_id}'s approval gate was \
@@ -482,10 +510,28 @@ impl OperationalDb {
                     )?;
                     match dispatched {
                         ClaimedDispatchDecision::Recorded(ClaimOutcome::Recorded { seq }) => {
-                            Ok(CapsuleApprovalOutcome::Approved {
-                                decision_seq,
-                                dispatch_seq: seq,
-                            })
+                            let recorded_guidance = match guidance {
+                                Some(g) => Some(super::evidence::append_steering_evidence_in_tx(
+                                    tx,
+                                    execution_id,
+                                    &super::evidence::SteeringWrite {
+                                        kind: kata_types::steering::SteeringKind::ApprovalGuidance,
+                                        assignment_id: Some(attempt_id),
+                                        guidance: g.guidance,
+                                        principal: Some(decision.principal),
+                                        delivered_to_worker: None,
+                                        extra_external_inputs: g.extra_external_inputs,
+                                    },
+                                )?),
+                                None => None,
+                            };
+                            Ok((
+                                CapsuleApprovalOutcome::Approved {
+                                    decision_seq,
+                                    dispatch_seq: seq,
+                                },
+                                recorded_guidance,
+                            ))
                         }
                         ClaimedDispatchDecision::RefusedTerminalIntent { .. } => {
                             // The terminal-intent latch: a latched execution is refused above under
@@ -527,10 +573,13 @@ impl OperationalDb {
                         &payload,
                         None,
                     )?;
-                    Ok(CapsuleApprovalOutcome::Rejected {
-                        decision_seq,
-                        failed_seq,
-                    })
+                    Ok((
+                        CapsuleApprovalOutcome::Rejected {
+                            decision_seq,
+                            failed_seq,
+                        },
+                        None,
+                    ))
                 }
             }
         })

@@ -563,6 +563,31 @@ impl OperationalDb {
         decision: &WorkspaceEffectApprovalDecision<'_>,
         scope: &WorkspaceEffectGateScope,
     ) -> KataResult<super::capsule_approval::CapsuleApprovalOutcome> {
+        self.decide_workspace_effect_approval_with_guidance(attempt_id, decision, Some(scope), None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Record an operator's approval decision on one parked `workspace_effect`
+    /// gate, optionally persisting bounded operator guidance atomically inside
+    /// the SAME writer transaction.
+    ///
+    /// When `scope` is `None`, only an already-decided idempotent retry succeeds
+    /// (`AlreadyApproved` / `AlreadyRejected`); a still-parked gate refuses
+    /// `approval_gate_not_parked`.
+    pub fn decide_workspace_effect_approval_with_guidance(
+        &self,
+        attempt_id: Ulid,
+        decision: &WorkspaceEffectApprovalDecision<'_>,
+        scope: Option<&WorkspaceEffectGateScope>,
+        guidance: Option<&super::evidence::ApprovalGuidanceWrite<'_>>,
+    ) -> KataResult<(
+        super::capsule_approval::CapsuleApprovalOutcome,
+        Option<ExecutionEvidenceRecord>,
+    )> {
+        if let Some(g) = guidance {
+            kata_types::steering::validate_steering_guidance(g.guidance)
+                .map_err(KataError::Validation)?;
+        }
         use super::capsule_approval::{
             APPROVAL_DECIDED_KIND, APPROVAL_EXECUTION_NOT_RUNNING, APPROVAL_GATE_NOT_PARKED,
             ApprovalVerdictKind, CapsuleApprovalOutcome,
@@ -617,10 +642,15 @@ impl OperationalDb {
                 };
                 return match (prior, now) {
                     (ApprovalVerdictKind::Approve, ApprovalVerdictKind::Approve) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyApproved)
+                        let existing = super::evidence::find_approval_guidance_in_tx(
+                            tx,
+                            execution_id,
+                            attempt_id,
+                        )?;
+                        Ok((CapsuleApprovalOutcome::AlreadyApproved, existing))
                     }
                     (ApprovalVerdictKind::Reject, ApprovalVerdictKind::Reject) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyRejected)
+                        Ok((CapsuleApprovalOutcome::AlreadyRejected, None))
                     }
                     (prior, _) => Err(KataError::Validation(format!(
                         "approval_already_decided: attempt {attempt_id}'s approval gate was \
@@ -675,6 +705,9 @@ impl OperationalDb {
             let parked = workspace_effect_spec(&blob)?.ok_or_else(|| {
                 not_parked("it is not a workspace_effect main attempt".to_owned())
             })?;
+            let scope = scope.ok_or_else(|| {
+                not_parked("missing workspace_effect gate scope for parked gate".to_owned())
+            })?;
             // Re-bind the decision to the parked scope — an approval naming a
             // different candidate than the one parked decides something the
             // operator was not shown.
@@ -720,10 +753,28 @@ impl OperationalDb {
                         b"{}",
                         None,
                     )?;
-                    Ok(CapsuleApprovalOutcome::Approved {
-                        decision_seq,
-                        dispatch_seq: seq,
-                    })
+                    let recorded_guidance = match guidance {
+                        Some(g) => Some(super::evidence::append_steering_evidence_in_tx(
+                            tx,
+                            execution_id,
+                            &super::evidence::SteeringWrite {
+                                kind: kata_types::steering::SteeringKind::ApprovalGuidance,
+                                assignment_id: Some(attempt_id),
+                                guidance: g.guidance,
+                                principal: Some(decision.principal),
+                                delivered_to_worker: None,
+                                extra_external_inputs: g.extra_external_inputs,
+                            },
+                        )?),
+                        None => None,
+                    };
+                    Ok((
+                        CapsuleApprovalOutcome::Approved {
+                            decision_seq,
+                            dispatch_seq: seq,
+                        },
+                        recorded_guidance,
+                    ))
                 }
                 WorkspaceEffectVerdict::Reject { .. } => {
                     let payload = reject_payload.as_ref().ok_or_else(|| {
@@ -741,10 +792,13 @@ impl OperationalDb {
                              mid-decision"
                         ))
                     })?;
-                    Ok(CapsuleApprovalOutcome::Rejected {
-                        decision_seq,
-                        failed_seq: failed,
-                    })
+                    Ok((
+                        CapsuleApprovalOutcome::Rejected {
+                            decision_seq,
+                            failed_seq: failed,
+                        },
+                        None,
+                    ))
                 }
             }
         })

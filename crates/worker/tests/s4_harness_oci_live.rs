@@ -711,7 +711,7 @@ echo TOOL_SYNC_COMPLETE
             let mock = MockProvider::start(vec![
                 exec_command_reply(
                     "r1",
-                    &json!({ "cmd": sync_tool_script, "yield_time_ms": 15_000 }),
+                    &json!({ "cmd": sync_tool_script, "yield_time_ms": 20_000 }),
                     usage(10, 0, 5),
                 ),
                 final_reply("steered_turn_verified"),
@@ -742,9 +742,10 @@ echo TOOL_SYNC_COMPLETE
                     deliver_attempt_steer(attempt_id, 1, STEER_GUIDANCE.to_owned()),
                     "deliver_attempt_steer must enqueue SteerTurn for active attempt {attempt_id}"
                 );
-                // Allow the in-capsule harness reader to pull the frame into nanocode's
-                // TurnControl before the tool shell exits and triggers the turn boundary.
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Allow the in-capsule harness reader to pull the frame through
+                // the pipe/socketpair into nanocode's TurnControl before the tool
+                // shell exits and triggers the turn boundary (generous under load).
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 std::fs::write(&go_path, b"go\n").expect("write /work/steer_go.txt");
             };
 

@@ -845,7 +845,7 @@ credential-free `GatewayAuthConfig` when a Model Gateway is configured) into a p
 host carrier (`kata_login_store::WorkerAuth`) held exclusively by `HarnessModelRelay` —
 never sent into the capsule — starts the capsule with `kata-toolhost` v3 as its init
 (which spawns `/.kata/kata-harness` over a `CLOEXEC` non-dumpable socketpair), drives the
-turn over `kata-harness-protocol` v1 under the capsule's armed wall-clock deadline,
+turn over `kata-harness-protocol` v2 under the capsule's armed wall-clock deadline,
 confines every tool call to `/work` and `/out`, prompts once and settles the turn.
 `kata-worker` links zero `kata-agent-nanocode`, `kata-code-mode-host`,
 `nanocode-code-mode-engine`, or `djs` crates (`bin/kata-worker/tests/dependency_closure_guard.rs`),

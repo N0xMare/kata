@@ -160,7 +160,8 @@ pub use control_meta::ControlPlaneMeta;
 pub use environments::debug_environment_columns;
 pub use environments::{ENVIRONMENT_BOUND_TO_LIVE_ATTEMPT, EnvironmentDeclaration, EnvironmentRow};
 pub use evidence::{
-    ExecutionEvidenceClaimOutcome, ExecutionEvidenceRecord, TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
+    ApprovalGuidanceWrite, ExecutionEvidenceClaimOutcome, ExecutionEvidenceRecord, SteeringWrite,
+    TERMINAL_PARKED_CANDIDATE_CLAIM_KEY,
 };
 pub use expansion::{
     ExpansionApprovalDecision, ExpansionClaimOutcome, ExpansionGatePark, ExpansionSpec,

@@ -87,15 +87,50 @@ impl Dispatcher {
         principal: &kata_types::approval::ApprovalPrincipal,
         verdict: ExpansionVerdict<'_>,
     ) -> KataResult<()> {
+        self.decide_expansion_gate_with_guidance(attempt_id, principal, verdict, None, Vec::new())
+            .map(|_| ())
+    }
+
+    /// Operator decision on a parked expansion gate, atomically persisting
+    /// optional bounded approval guidance inside the SAME writer transaction as
+    /// the approval decision.
+    pub fn decide_expansion_gate_with_guidance(
+        &self,
+        attempt_id: Ulid,
+        principal: &kata_types::approval::ApprovalPrincipal,
+        verdict: ExpansionVerdict<'_>,
+        guidance: Option<&str>,
+        extra_external_inputs: Vec<kata_types::execution::ExecutionExternalInputEvidence>,
+    ) -> KataResult<(
+        kata_core::operational::CapsuleApprovalOutcome,
+        Option<kata_types::steering::ExecutionSteeringEvidence>,
+    )> {
         let lifecycle = self.execution_lifecycle();
         let db = lifecycle.db();
-        if db.expansion_attempt(attempt_id)?.is_none() {
-            return Err(KataError::Validation(format!(
+        let execution_id = db.expansion_attempt(attempt_id)?.ok_or_else(|| {
+            KataError::Validation(format!(
                 "approval_gate_not_parked: attempt {attempt_id} is no expansion attempt"
-            )));
-        }
+            ))
+        })?;
         let decision = ExpansionApprovalDecision { principal, verdict };
-        db.decide_expansion_approval(attempt_id, &decision)
-            .map(|_| ())
+        let guidance_write = guidance.map(|text| kata_core::operational::ApprovalGuidanceWrite {
+            guidance: text,
+            extra_external_inputs: &extra_external_inputs,
+        });
+        let (outcome, evidence_record) = db.decide_expansion_approval_with_guidance(
+            attempt_id,
+            &decision,
+            guidance_write.as_ref(),
+        )?;
+        let steering = self.publish_recorded_steering_evidence(
+            execution_id,
+            Some(attempt_id),
+            evidence_record,
+            matches!(
+                outcome,
+                kata_core::operational::CapsuleApprovalOutcome::Approved { .. }
+            ),
+        );
+        Ok((outcome, steering))
     }
 }

@@ -975,8 +975,30 @@ fn dispatch(cli: Cli) -> Result<()> {
                     }
                     return Ok(());
                 }
-                let resolved_assignment =
-                    resolve_gate_assignment_id(&client, &execution_id, None).await?;
+                let Ok(resolved_assignment) =
+                    resolve_gate_assignment_id(&client, &execution_id, None).await
+                else {
+                    let resp = client
+                        .approve_gate_with_guidance(&execution_id, guidance.as_deref())
+                        .await?;
+                    match format {
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&resp)?);
+                        }
+                        OutputFormat::Human => {
+                            let resolved_exec = resp
+                                .get("execution_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(&execution_id);
+                            let resolved_gate = resp
+                                .get("assignment_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(&execution_id);
+                            println!("approved {resolved_exec} ({resolved_gate})");
+                        }
+                    }
+                    return Ok(());
+                };
                 client
                     .approve_with_guidance(&execution_id, &resolved_assignment, guidance.as_deref())
                     .await?;

@@ -22,8 +22,13 @@
 //! and a caller that does not gets a typed foreign-key refusal naming the execution
 //! rather than a row nobody can find later.
 
+use kata_types::approval::ApprovalPrincipal;
 use kata_types::error::{KataError, KataResult};
-use kata_types::execution::ExecutionEvidence;
+use kata_types::execution::{ExecutionEvidence, ExecutionExternalInputEvidence};
+use kata_types::steering::{
+    ExecutionSteeringEvidence, STEERING_EVIDENCE_SCHEMA_VERSION, SteeringKind,
+    steering_guidance_digest, validate_steering_guidance,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -61,7 +66,36 @@ pub enum ExecutionEvidenceClaimOutcome {
     AlreadyClaimed,
 }
 
+/// Inputs for one atomic durable steering evidence write under `OperationalDb::in_writer_txn`.
+pub struct SteeringWrite<'a> {
+    pub kind: SteeringKind,
+    pub assignment_id: Option<Ulid>,
+    pub guidance: &'a str,
+    pub principal: Option<&'a ApprovalPrincipal>,
+    pub delivered_to_worker: Option<&'a str>,
+    pub extra_external_inputs: &'a [ExecutionExternalInputEvidence],
+}
+
+/// Optional bounded operator guidance persisted atomically inside an approval-gate
+/// writer transaction (`decide_*_approval_with_guidance`).
+pub struct ApprovalGuidanceWrite<'a> {
+    pub guidance: &'a str,
+    pub extra_external_inputs: &'a [ExecutionExternalInputEvidence],
+}
+
 impl OperationalDb {
+    /// Atomically allocate the next monotonic execution-local steering `seq` and
+    /// monotonic `recorded_at_ms` under the single-writer transaction lock,
+    /// claim `steering:seq:{seq}`, and persist the steering evidence row.
+    pub fn append_steering_evidence_atomic(
+        &self,
+        execution_id: Ulid,
+        write: &SteeringWrite<'_>,
+    ) -> KataResult<ExecutionEvidenceRecord> {
+        validate_steering_guidance(write.guidance).map_err(KataError::Validation)?;
+        self.in_writer_txn(|tx| append_steering_evidence_in_tx(tx, execution_id, write))
+    }
+
     /// Append one execution-level evidence row. Idempotent by `record.id`.
     ///
     /// # Failure
@@ -257,6 +291,140 @@ pub(super) fn claimed_execution_evidence_in_tx(
             ))
         })?;
     bytes.as_deref().map(decode).transpose()
+}
+
+/// Atomically allocate the next execution-local steering `seq` (`max + 1`) and
+/// monotonic `recorded_at_ms` inside the caller's writer transaction, claim
+/// `steering:seq:{seq}`, and insert the `ExecutionEvidenceRecord`.
+pub(super) fn append_steering_evidence_in_tx(
+    tx: &Transaction<'_>,
+    execution_id: Ulid,
+    write: &SteeringWrite<'_>,
+) -> KataResult<ExecutionEvidenceRecord> {
+    validate_steering_guidance(write.guidance).map_err(KataError::Validation)?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT claim_key, created_at_ms
+               FROM execution_evidence_claims
+              WHERE execution_id = ?1 AND claim_key LIKE 'steering:seq:%'",
+        )
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db prepare steering seq scan for {execution_id}: {error}"
+            ))
+        })?;
+    let rows = stmt
+        .query_map(params![execution_id.to_bytes().as_ref()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db steering seq scan for {execution_id}: {error}"
+            ))
+        })?;
+    let mut max_seq: u64 = 0;
+    let mut max_at_ms: u64 = 0;
+    for row in rows {
+        let (key, at_ms) = row.map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db steering seq row for {execution_id}: {error}"
+            ))
+        })?;
+        if let Some(seq) = key
+            .strip_prefix("steering:seq:")
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+        {
+            max_seq = max_seq.max(seq);
+        }
+        if let Ok(ts) = u64::try_from(at_ms) {
+            max_at_ms = max_at_ms.max(ts);
+        }
+    }
+    drop(stmt);
+
+    let seq = max_seq.saturating_add(1);
+    let recorded_at_ms = kata_types::time::now_ms().max(max_at_ms);
+    let guidance_bytes = u64::try_from(write.guidance.len()).unwrap_or(u64::MAX);
+    let guidance_digest = steering_guidance_digest(write.guidance);
+    let entry = ExecutionSteeringEvidence {
+        schema_version: STEERING_EVIDENCE_SCHEMA_VERSION,
+        seq,
+        kind: write.kind,
+        assignment_id: write.assignment_id.map(|id| id.to_string()),
+        guidance: write.guidance.to_owned(),
+        guidance_bytes,
+        guidance_digest,
+        recorded_at_ms,
+        principal: write.principal.cloned(),
+        delivered_to_worker: write.delivered_to_worker.map(ToOwned::to_owned),
+    };
+    let record = ExecutionEvidenceRecord {
+        id: Ulid::new(),
+        execution_id,
+        created_at_ms: recorded_at_ms,
+        evidence: ExecutionEvidence {
+            steering: vec![entry],
+            external_inputs: write.extra_external_inputs.to_vec(),
+            ..ExecutionEvidence::default()
+        },
+    };
+    let claim_key = format!("steering:seq:{seq}");
+    let bytes = encode(&record)?;
+    match claim_and_insert_evidence_in_tx(tx, &claim_key, &record, &bytes)? {
+        ExecutionEvidenceClaimOutcome::Claimed => Ok(record),
+        ExecutionEvidenceClaimOutcome::AlreadyClaimed => Err(KataError::Storage(format!(
+            "operational.db steering claim {claim_key} collided under writer transaction for {execution_id}"
+        ))),
+    }
+}
+
+/// Look up any previously recorded `ApprovalGuidance` evidence row for
+/// `(execution_id, attempt_id)` inside the caller's transaction (used by
+/// idempotent `AlreadyApproved` retries so they return the original guidance
+/// without mutating durable state).
+pub(super) fn find_approval_guidance_in_tx(
+    tx: &Transaction<'_>,
+    execution_id: Ulid,
+    attempt_id: Ulid,
+) -> KataResult<Option<ExecutionEvidenceRecord>> {
+    let gate_str = attempt_id.to_string();
+    let mut stmt = tx
+        .prepare(
+            "SELECT e.evidence_json
+               FROM execution_evidence_claims c
+               JOIN execution_evidence e ON e.evidence_id = c.evidence_id
+              WHERE c.execution_id = ?1 AND c.claim_key LIKE 'steering:seq:%'
+              ORDER BY c.created_at_ms ASC, c.claim_key ASC",
+        )
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db prepare approval guidance lookup for {execution_id}: {error}"
+            ))
+        })?;
+    let rows = stmt
+        .query_map(params![execution_id.to_bytes().as_ref()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db approval guidance lookup for {execution_id}: {error}"
+            ))
+        })?;
+    for row in rows {
+        let bytes = row.map_err(|error| {
+            KataError::Storage(format!(
+                "operational.db approval guidance row read for {execution_id}: {error}"
+            ))
+        })?;
+        let record = decode(&bytes)?;
+        if record.evidence.steering.iter().any(|entry| {
+            entry.kind == SteeringKind::ApprovalGuidance
+                && entry.assignment_id.as_deref() == Some(gate_str.as_str())
+        }) {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
 }
 
 /// The record's instant as the column's `i64`. SATURATING, exactly as `ledger.db`

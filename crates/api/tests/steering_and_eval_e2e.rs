@@ -382,6 +382,227 @@ workflow(
         "timeline must project steering_recorded event: {:?}",
         tl.events
     );
+
+    // Independent assertion #4 (idempotency & zero post-approval mutation):
+    // retrying POST /api/v1/approvals/{gate_id}/approve with DIFFERENT guidance
+    // hits AlreadyApproved, returns the ORIGINAL guidance metadata, and writes
+    // zero duplicate/mutated rows to operational.db.
+    let (status, retry_body) = send_authed(
+        &router,
+        Method::POST,
+        &gate_url,
+        &op_auth,
+        Some(json!({ "guidance": "LATE_RETRY_MUST_NOT_OVERWRITE_ORIGINAL" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retry_body}");
+    assert_eq!(retry_body["steering_seq"], 1);
+    assert_eq!(retry_body["guidance_bytes"], GUIDANCE.len());
+    assert_eq!(retry_body["guidance_digest"], expected_digest);
+    let rows_after_retry = read_steering_evidence_ro(&rig.op_path, execution);
+    assert_eq!(
+        rows_after_retry.len(),
+        1,
+        "idempotent AlreadyApproved retry must never write a second steering row"
+    );
+    assert_eq!(rows_after_retry[0].steering[0].guidance, GUIDANCE);
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Expansion gate: atomic guidance + zero post-approval mutation on retry
+// ---------------------------------------------------------------------------
+
+#[kata_test_utils::kata_timeout(secs = 45)]
+#[tokio::test]
+async fn expansion_gate_approval_cannot_mutate_guidance_after_decision() {
+    use kata_core::operational::{ExpansionSpec, MainAttemptSpec, OccurrenceBinding};
+    use kata_types::execution_contract::{OccurrenceRef, OperationContractId, OperationPath};
+    use kata_types::primitives::ContentHash;
+    use kata_types::workflow::ExecutionId;
+
+    kata_types::node_profile::mark_node_installed();
+    let dir = tempfile::tempdir().unwrap();
+    let rig = OciNodeRig::open(dir.path());
+    rig.declare_bound_environment();
+
+    let starlark = r#"
+work = stage(id = "work", run = "echo ok")
+workflow("exp-gate-guidance-wf", root = [work])
+"#;
+    let program = compile_starlark_execution_program(starlark, "exp-gate.star", &[]).unwrap();
+    let execution = Ulid::new();
+    let _runner = rig.runner(&program, execution);
+    rig.dispatcher
+        .execution_lifecycle()
+        .mark_running_after_admission(execution)
+        .unwrap();
+
+    let path = OperationPath(vec![7]);
+    let spec = MainAttemptSpec {
+        stage_id: path.program_operation_stage_id(),
+        occurrence: OccurrenceBinding::new(
+            OccurrenceRef::new(
+                ExecutionId(execution),
+                program.program_hash,
+                OperationContractId(ContentHash::new([0x5E; 32])),
+                path.clone(),
+            ),
+            None,
+            None,
+        ),
+    };
+    let expansion = ExpansionSpec {
+        operation: hex::encode(spec.occurrence.operation_contract_id()),
+        path,
+        stage: "work".to_owned(),
+        template: vec![OperationPath(vec![8])],
+        maximum: 3,
+        policy: hex::encode([0x9E; 32]),
+    };
+    let gate_id = Ulid::new();
+    rig.db
+        .claim_expansion_attempt(gate_id, &spec, &expansion)
+        .expect("claim expansion attempt");
+    rig.db
+        .park_expansion_attempt(
+            gate_id,
+            "loop bound spent",
+            &json!({
+                "expansion": {
+                    "operation": expansion.operation,
+                    "path": spec.stage_id,
+                    "stage": "work",
+                    "resolution": {"outcome": "exhausted", "iterations": 1, "on_max": "escalate"},
+                    "members": [],
+                    "verdicts": [{"iteration": 0, "verdict": "refine", "feedback": "more"}]
+                }
+            }),
+        )
+        .expect("park expansion gate")
+        .expect("attempt was live to park");
+
+    let executor = Arc::new(
+        WorkflowExecutor::new(Arc::clone(&rig.dispatcher), Arc::clone(&rig.supervisor))
+            .with_execution_lifecycle(rig.dispatcher.execution_lifecycle()),
+    );
+    let health = Arc::new(SystemHealth::new());
+    health.report(SubsystemId::Api, SubsystemHealth::Healthy);
+    let router = ApiServer::build(&signed_config(), AppState::with_executor(health, executor))
+        .unwrap()
+        .into_router();
+    let op_auth = bearer(ApiScope::Operator, "exp-op");
+    let gate_url = format!("/api/v1/approvals/{gate_id}/approve");
+
+    // 1. Approve WITHOUT guidance.
+    let (status, first) =
+        send_authed(&router, Method::POST, &gate_url, &op_auth, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(first.get("steering_seq").is_none() || first["steering_seq"].is_null());
+
+    // 2. Retry approve WITH guidance — must be an idempotent no-op with ZERO mutation!
+    let (status, retry) = send_authed(
+        &router,
+        Method::POST,
+        &gate_url,
+        &op_auth,
+        Some(json!({ "guidance": "POST_APPROVAL_MUTATION_MUST_NOT_LAND" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert!(
+        retry.get("steering_seq").is_none() || retry["steering_seq"].is_null(),
+        "post-approval retry on unguided expansion gate must not invent steering_seq: {retry}"
+    );
+    assert!(
+        read_steering_evidence_ro(&rig.op_path, execution).is_empty(),
+        "operational.db must contain zero steering rows after post-approval retry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Concurrent atomic steering (>64 writers): zero retry cliff & monotonic ts
+// ---------------------------------------------------------------------------
+
+#[kata_test_utils::kata_timeout(secs = 45)]
+#[test]
+fn concurrent_atomic_steering_allocates_monotonic_seq_and_timestamps_above_64() {
+    use kata_core::operational::SteeringWrite;
+
+    kata_types::node_profile::mark_node_installed();
+    let dir = tempfile::tempdir().unwrap();
+    let rig = OciNodeRig::open(dir.path());
+    rig.declare_bound_environment();
+
+    let starlark = r#"
+work = stage(id = "work", run = "echo ok")
+workflow("concurrent-steer-wf", root = [work])
+"#;
+    let program =
+        compile_starlark_execution_program(starlark, "concurrent-steer.star", &[]).unwrap();
+    let execution = Ulid::new();
+    let _runner = rig.runner(&program, execution);
+
+    const TOTAL: usize = 80;
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = TOTAL / THREADS;
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for t in 0..THREADS {
+        let db = Arc::clone(&rig.db);
+        handles.push(std::thread::spawn(move || {
+            let mut seqs = Vec::with_capacity(PER_THREAD);
+            for i in 0..PER_THREAD {
+                let text = format!("concurrent steer worker={t} iter={i}");
+                let rec = db
+                    .append_steering_evidence_atomic(
+                        execution,
+                        &SteeringWrite {
+                            kind: SteeringKind::LiveTurn,
+                            assignment_id: None,
+                            guidance: &text,
+                            principal: None,
+                            delivered_to_worker: Some("w1"),
+                            extra_external_inputs: &[],
+                        },
+                    )
+                    .expect("atomic steering write must never exhaust retries");
+                seqs.push(rec.evidence.steering[0].seq);
+            }
+            seqs
+        }));
+    }
+
+    let mut all_seqs: Vec<u64> = handles
+        .into_iter()
+        .flat_map(|h| h.join().expect("steer thread joins"))
+        .collect();
+    all_seqs.sort_unstable();
+    let expected: Vec<u64> = (1..=(TOTAL as u64)).collect();
+    assert_eq!(
+        all_seqs, expected,
+        "80 concurrent steers must allocate exact 1..=80"
+    );
+
+    // Independently verify via second read-only SQLite handle that timestamps are
+    // monotonically non-decreasing with sequence number.
+    let mut rows: Vec<(u64, u64)> = read_steering_evidence_ro(&rig.op_path, execution)
+        .into_iter()
+        .map(|ev| {
+            let s = &ev.steering[0];
+            (s.seq, s.recorded_at_ms)
+        })
+        .collect();
+    assert_eq!(rows.len(), TOTAL);
+    rows.sort_by_key(|(seq, _)| *seq);
+    for window in rows.windows(2) {
+        assert_eq!(window[0].0 + 1, window[1].0);
+        assert!(
+            window[0].1 <= window[1].1,
+            "recorded_at_ms must be monotonically non-decreasing: {:?} > {:?}",
+            window[0],
+            window[1]
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -888,17 +1109,28 @@ workflow("ab-eval-matrix-test", root = eval_res["roots"])
             .contains_key(&StageId(SmolStr::new("bench__summary")))
     );
 
-    // Fail-closed compile-time refusals: < 2 variants and duplicate variant names.
-    for (label, bad_variants) in [
-        ("single_variant", r#"[{"name": "only"}]"#),
-        ("duplicate_variant", r#"[{"name": "a"}, {"name": "a"}]"#),
+    // Fail-closed compile-time refusals: < 2 variants, duplicate variant names,
+    // empty dict key, and invalid ab_eval name characters.
+    for (label, eval_name, bad_variants) in [
+        ("single_variant", "bad", r#"[{"name": "only"}]"#),
+        (
+            "duplicate_variant",
+            "bad",
+            r#"[{"name": "a"}, {"name": "a"}]"#,
+        ),
+        ("empty_dict_key", "bad", r#"{"": {}, "b": {}}"#),
+        (
+            "invalid_eval_name",
+            "bad name!",
+            r#"[{"name": "a"}, {"name": "b"}]"#,
+        ),
     ] {
         let bad_src = format!(
             r#"
 load("kata/std.star", "ab_eval")
 def mk(stage_id, meta):
     return stage(id = stage_id, run = "echo ok", depends_on = meta["depends_on"])
-res = ab_eval("bad", {bad_variants}, mk)
+res = ab_eval({eval_name:?}, {bad_variants}, mk)
 workflow("bad-ab-eval", root = res["roots"])
 "#
         );

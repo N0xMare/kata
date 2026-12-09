@@ -339,6 +339,7 @@ async fn coordinate(
     let mut slot_free_since_ms = SLOT_NEVER_OCCUPIED;
     let mut recovery = crate::recovery::RecoverySession::new(recovery_binding);
     let mut pending_stops = PendingStops::default();
+    let mut pending_steers = PendingSteers::default();
     let mut slots = Slots::new();
     let current_control_plane = |hooks: &WorkerLoopHooks| -> (u64, u64) {
         hooks
@@ -372,6 +373,7 @@ async fn coordinate(
                     current_control_plane(&hooks),
                     &hooks,
                     &mut pending_stops,
+                    &mut pending_steers,
                     &mut slots,
                 )
                 .await
@@ -441,6 +443,9 @@ async fn coordinate(
                         }
                     }
                     Ok(stop @ WorkerControl::Stop { .. }) => {
+                        if let WorkerControl::Stop { assignment_id, .. } = &stop {
+                            pending_steers.discard(*assignment_id);
+                        }
                         route_stop(
                             stop,
                             current_control_plane(&hooks),
@@ -453,7 +458,13 @@ async fn coordinate(
                         seq,
                         guidance,
                     }) => {
-                        route_steer(&attempt_id, seq, guidance, &slots.in_flight);
+                        route_steer(
+                            &attempt_id,
+                            seq,
+                            guidance,
+                            &slots.in_flight,
+                            &mut pending_steers,
+                        );
                     }
                     Ok(WorkerControl::Enrollment(_)) => {
                         slots
@@ -513,6 +524,7 @@ async fn admit(
     control_plane: (u64, u64),
     hooks: &WorkerLoopHooks,
     pending_stops: &mut PendingStops,
+    pending_steers: &mut PendingSteers,
     slots: &mut Slots,
 ) -> KataResult<()> {
     let attempt_id = capsule.attempt_id;
@@ -524,6 +536,7 @@ async fn admit(
     if let Some(settled) = &hooks.settled_attempts
         && settled.lock().contains(&attempt_id)
     {
+        pending_steers.discard(attempt_id);
         remove_queued();
         warn!(%attempt_id, "dropping queued capsule attempt already reported settled by kata-control");
         return Ok(());
@@ -536,6 +549,7 @@ async fn admit(
         capsule.start_deadline_ms,
         slot_free_since_ms,
     ) {
+        pending_steers.discard(attempt_id);
         warn!(%attempt_id, %reason, "capsule start deadline elapsed");
         let res = send_not_performed(transport, attempt_id, reason, fence)
             .await
@@ -550,6 +564,7 @@ async fn admit(
     // attempt is refused here, before its start is reported or a container is
     // planned, so nothing ran.
     if let Some(reason) = pending_stops.take_for_control(attempt_id, &fence, control_plane) {
+        pending_steers.discard(attempt_id);
         warn!(%attempt_id, %reason, "refusing to launch a capsule stopped while it was queued");
         let res = send_not_performed(
             transport,
@@ -579,6 +594,7 @@ async fn admit(
             .record_accepted(attempt_id, capsule.lease_epoch)
             .await
     {
+        pending_steers.discard(attempt_id);
         drop(stage_guard);
         warn!(%attempt_id, %error, "refusing a capsule the node intake journal could not record");
         let res = send_not_performed(
@@ -607,6 +623,7 @@ async fn admit(
         )))
         .await
     {
+        pending_steers.discard(attempt_id);
         if let Some(active) = &hooks.active_attempts {
             active.lock().remove(&attempt_id);
         }
@@ -616,6 +633,9 @@ async fn admit(
     }
     let (cancel_tx, cancel_rx) = oneshot::channel::<String>();
     let steer_slot = crate::harness_adapter::register_attempt_steer_slot(attempt_id);
+    for (seq, guidance) in pending_steers.take(attempt_id) {
+        let _ = crate::harness_adapter::deliver_attempt_steer(attempt_id, seq, guidance);
+    }
     slots.in_flight.insert(
         attempt_id,
         ActiveAttempt {
@@ -783,24 +803,80 @@ fn route_stop(
 }
 
 /// Route one live operator steering frame to the active in-capsule harness
-/// holding `attempt_id`.
+/// holding `attempt_id`, or buffer it in [`PendingSteers`] if the dispatched
+/// attempt is still queued on the transport ahead of [`admit`].
 fn route_steer(
     attempt_id_str: &str,
     seq: u64,
     guidance: String,
     in_flight: &HashMap<Ulid, ActiveAttempt>,
+    pending_steers: &mut PendingSteers,
 ) {
     let Ok(attempt_id) = Ulid::from_string(attempt_id_str) else {
         warn!(attempt_id = %attempt_id_str, seq, "dropping steer control frame with malformed attempt id");
         return;
     };
     if !in_flight.contains_key(&attempt_id) {
-        debug!(%attempt_id, seq, "ignoring steer control frame for attempt not in flight on this worker");
+        debug!(%attempt_id, seq, "buffering steer control frame for queued/not-yet-admitted attempt");
+        pending_steers.remember(attempt_id, seq, guidance);
         return;
     }
     let delivered = crate::harness_adapter::deliver_attempt_steer(attempt_id, seq, guidance);
     if !delivered {
         warn!(%attempt_id, seq, "live steer control frame could not be delivered to in-capsule harness");
+    }
+}
+
+/// Bounded buffer of live steering instructions that arrived on `recv_control`
+/// while the target `"dispatched"` capsule attempt was still queued ahead of
+/// `admit()`, drained FIFO into `ATTEMPT_STEERS` as soon as the attempt is
+/// admitted and discarded on every refusal/stop path.
+#[derive(Debug, Default)]
+pub(crate) struct PendingSteers {
+    order: std::collections::VecDeque<ulid::Ulid>,
+    steers: std::collections::HashMap<ulid::Ulid, std::collections::VecDeque<(u64, String)>>,
+}
+
+impl PendingSteers {
+    pub(crate) const MAX_ATTEMPTS: usize = 64;
+    pub(crate) const MAX_PER_ATTEMPT: usize = 64;
+
+    pub(crate) fn remember(&mut self, attempt_id: ulid::Ulid, seq: u64, guidance: String) {
+        if kata_types::steering::validate_steering_guidance(&guidance).is_err() {
+            return;
+        }
+        let is_new = !self.steers.contains_key(&attempt_id);
+        let queue = self.steers.entry(attempt_id).or_default();
+        if queue.len() >= Self::MAX_PER_ATTEMPT {
+            warn!(%attempt_id, seq, "dropping steer frame: per-attempt pending steer queue full");
+            return;
+        }
+        queue.push_back((seq, guidance));
+        if is_new {
+            self.order.push_back(attempt_id);
+            while self.order.len() > Self::MAX_ATTEMPTS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.steers.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        attempt_id: ulid::Ulid,
+    ) -> std::collections::VecDeque<(u64, String)> {
+        let Some(queue) = self.steers.remove(&attempt_id) else {
+            return std::collections::VecDeque::new();
+        };
+        if let Some(pos) = self.order.iter().position(|id| *id == attempt_id) {
+            self.order.remove(pos);
+        }
+        queue
+    }
+
+    pub(crate) fn discard(&mut self, attempt_id: ulid::Ulid) {
+        let _ = self.take(attempt_id);
     }
 }
 
@@ -1748,6 +1824,52 @@ mod tests {
         assert!(
             cancelled_b,
             "sibling slot B was not cancelled after slot A panicked"
+        );
+    }
+
+    #[test]
+    fn route_steer_buffers_for_dispatched_attempt_before_admit_and_drains_fifo() {
+        let attempt_id = Ulid::new();
+        let in_flight: HashMap<Ulid, ActiveAttempt> = HashMap::new();
+        let mut pending = PendingSteers::default();
+
+        // Steer arrives while the dispatched attempt is still queued ahead of `admit()`.
+        route_steer(
+            &attempt_id.to_string(),
+            1,
+            "first queued guidance".to_owned(),
+            &in_flight,
+            &mut pending,
+        );
+        route_steer(
+            &attempt_id.to_string(),
+            2,
+            "second queued guidance".to_owned(),
+            &in_flight,
+            &mut pending,
+        );
+
+        // Once admitted, `register_attempt_steer_slot` + drain forwards both FIFO
+        // into `ATTEMPT_STEERS` so attaching the harness sender receives them in order.
+        let _slot = crate::harness_adapter::register_attempt_steer_slot(attempt_id);
+        for (seq, guidance) in pending.take(attempt_id) {
+            assert!(
+                crate::harness_adapter::deliver_attempt_steer(attempt_id, seq, guidance),
+                "drained queued steer #{seq} must deliver to admitted slot"
+            );
+        }
+        assert!(pending.take(attempt_id).is_empty());
+
+        // Eviction bound: exceeding MAX_ATTEMPTS evicts oldest attempt cleanly.
+        let mut bounded = PendingSteers::default();
+        let first = Ulid::new();
+        bounded.remember(first, 1, "oldest".to_owned());
+        for i in 0..PendingSteers::MAX_ATTEMPTS {
+            bounded.remember(Ulid::new(), i as u64 + 2, "entry".to_owned());
+        }
+        assert!(
+            bounded.take(first).is_empty(),
+            "oldest buffered attempt must evict once MAX_ATTEMPTS is exceeded"
         );
     }
 }

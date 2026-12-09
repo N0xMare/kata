@@ -393,6 +393,42 @@ fn reconcile_gateway_generation_in_tx(
 }
 
 impl OperationalDb {
+    /// Look up all durable gateway slices associated with `execution_id` in one
+    /// query (avoids per-attempt N+1 queries on cockpit and compare endpoints).
+    pub fn gateway_slices_for_execution(
+        &self,
+        execution_id: Ulid,
+    ) -> KataResult<Vec<GatewaySliceRow>> {
+        self.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SLICE_SELECT_COLS} FROM gateway_slices WHERE execution_id = ?1 ORDER BY rowid ASC"
+                ))
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "prepare gateway_slices_for_execution {execution_id}: {err}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([execution_id.to_bytes().as_slice()], decode_slice_row)
+                .map_err(|err| {
+                    KataError::Storage(format!(
+                        "query gateway_slices_for_execution {execution_id}: {err}"
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let decoded = row.map_err(|err| {
+                    KataError::Storage(format!(
+                        "read gateway_slices_for_execution {execution_id}: {err}"
+                    ))
+                })??;
+                out.push(decoded);
+            }
+            Ok(out)
+        })
+    }
+
     /// Look up the durable gateway slice associated with `attempt_id`, if any.
     pub fn gateway_slice_for_attempt(
         &self,

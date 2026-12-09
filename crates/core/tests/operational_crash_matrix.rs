@@ -2118,9 +2118,9 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/expansion.rs::OperationalDb::decide_expansion_approval",
+        scope: "operational/expansion.rs::OperationalDb::decide_expansion_approval_with_guidance",
         standing: Standing::NoCell(
-            "The write-once gate decision: `approval_decided` idempotency-keyed on the shared `approval_decision_key`, then `resolve_main_attempt_in_tx` resolves the parked attempt in place — `completed` adopting the park's own record (occurrence acceptance included) or `failed` on reject — the shape `Group::DecideCapsuleApproval` + `Group::ResolveMainAttempt` already crash at. The resolution bytes are prepared BEFORE the transaction (`prepare_main_resolution` may offload output to CAS) so no CAS write nests in the lock. The recorded-verdict convergence, the opposite-verdict refusal, the not-parked/not-running refusals and the adopted-record acceptance are pinned by an_approved_expansion_gate_resolves_completed_with_the_parked_record, a_rejected_expansion_gate_resolves_failed_with_the_operators_reason and decide_expansion_approval_refuses_what_is_not_a_parked_gate",
+            "The write-once gate decision (`decide_expansion_approval` delegates here): `approval_decided` idempotency-keyed on the shared `approval_decision_key`, `resolve_main_attempt_in_tx` resolves the parked attempt in place, and any bounded approval guidance + `approval_guidance` external inputs are appended atomically in the SAME transaction (`append_steering_evidence_in_tx`) so crash rollback leaves neither decision nor guidance and an `AlreadyApproved` retry returns existing guidance without mutation — pinned by `steering_and_eval_e2e::expansion_gate_approval_cannot_mutate_guidance_after_decision` and the expansion gate cells",
         ),
     },
     WriterTxn {
@@ -2166,9 +2166,9 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         ),
     },
     WriterTxn {
-        scope: "operational/workspace_effect.rs::OperationalDb::decide_workspace_effect_approval",
+        scope: "operational/workspace_effect.rs::OperationalDb::decide_workspace_effect_approval_with_guidance",
         standing: Standing::NoCell(
-            "The write-once decision: `approval_decided` idempotency-keyed, `approval_already_decided`/`approval_gate_not_parked` refuse in-transaction, and an approve un-parks to `pending` — pinned by the gate cells in kata_workflow::workspace_effect",
+            "The write-once decision (`decide_workspace_effect_approval` delegates here): `approval_decided` idempotency-keyed, `approval_already_decided`/`approval_gate_not_parked` refuse in-transaction, and an approve un-parks to `pending` while atomically persisting any bounded operator guidance (`append_steering_evidence_in_tx`) inside the same commit — pinned by the gate cells in kata_workflow::workspace_effect",
         ),
     },
     WriterTxn {
@@ -2281,6 +2281,17 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
              independently reopens the plane and proves the committed pair is one fact; the \
              generic K3/K4 chokepoint covers the boundary itself, since this transaction \
              allocates no sequence and folds no projection",
+        ),
+    },
+    WriterTxn {
+        scope: "operational/evidence.rs::OperationalDb::append_steering_evidence_atomic",
+        standing: Standing::NoCell(
+            "Single-writer monotonic sequence (`max(steering:seq:*) + 1`) + monotonic timestamp \
+             allocation paired with `claim_and_insert_evidence_in_tx` in one commit, before any \
+             live `WorkerControl::Steer` frame leaves main. A crash before commit rolls back both \
+             claim and evidence row cleanly with no projection coupling; concurrent monotonicity \
+             above 64 writers is pinned by \
+             `steering_and_eval_e2e::concurrent_atomic_steering_allocates_monotonic_seq_and_timestamps_above_64`",
         ),
     },
     // -- the projection REPAIR -------------------------------------------------
@@ -2482,7 +2493,7 @@ const WRITER_TRANSACTIONS: &[WriterTxn] = &[
         standing: Standing::Cell(Group::AcceptIncomingEvent),
     },
     WriterTxn {
-        scope: "operational/capsule_approval.rs::OperationalDb::decide_capsule_approval",
+        scope: "operational/capsule_approval.rs::OperationalDb::decide_capsule_approval_with_guidance",
         standing: Standing::Cell(Group::DecideCapsuleApproval),
     },
     WriterTxn {

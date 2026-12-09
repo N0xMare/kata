@@ -267,6 +267,8 @@ def _normalize_ab_variants(variants):
     entries = []
     if type(variants) == "dict":
         for key in sorted(variants.keys()):
+            if type(key) != "string" or not key.strip():
+                fail("ab_eval variant key must be a non-empty string: " + repr(key))
             cfg = variants[key]
             if type(cfg) != "dict":
                 fail("ab_eval variant " + repr(key) + " must be a dict")
@@ -307,6 +309,9 @@ def ab_eval(
 ):
     if type(name) != "string" or not name.strip():
         fail("ab_eval requires a non-empty string name")
+    for i in range(len(name)):
+        if not _is_variant_label_char(name[i]):
+            fail("ab_eval name must use only [a-zA-Z0-9_-]: " + repr(name))
     normalized = _normalize_ab_variants(variants)
     upstream = _stage_deps(depends_on)
     branch_refs = []

@@ -635,6 +635,26 @@ impl OperationalDb {
         attempt_id: Ulid,
         decision: &ExpansionApprovalDecision<'_>,
     ) -> KataResult<super::capsule_approval::CapsuleApprovalOutcome> {
+        self.decide_expansion_approval_with_guidance(attempt_id, decision, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Record an operator's approval decision on one parked expansion gate,
+    /// optionally persisting bounded operator guidance atomically inside the
+    /// SAME writer transaction.
+    pub fn decide_expansion_approval_with_guidance(
+        &self,
+        attempt_id: Ulid,
+        decision: &ExpansionApprovalDecision<'_>,
+        guidance: Option<&super::evidence::ApprovalGuidanceWrite<'_>>,
+    ) -> KataResult<(
+        super::capsule_approval::CapsuleApprovalOutcome,
+        Option<super::evidence::ExecutionEvidenceRecord>,
+    )> {
+        if let Some(g) = guidance {
+            kata_types::steering::validate_steering_guidance(g.guidance)
+                .map_err(KataError::Validation)?;
+        }
         use super::capsule_approval::{
             APPROVAL_DECIDED_KIND, APPROVAL_EXECUTION_NOT_RUNNING, APPROVAL_GATE_NOT_PARKED,
             ApprovalVerdictKind, CapsuleApprovalOutcome,
@@ -721,10 +741,15 @@ impl OperationalDb {
                 };
                 return match (prior, now) {
                     (ApprovalVerdictKind::Approve, ApprovalVerdictKind::Approve) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyApproved)
+                        let existing = super::evidence::find_approval_guidance_in_tx(
+                            tx,
+                            execution_id,
+                            attempt_id,
+                        )?;
+                        Ok((CapsuleApprovalOutcome::AlreadyApproved, existing))
                     }
                     (ApprovalVerdictKind::Reject, ApprovalVerdictKind::Reject) => {
-                        Ok(CapsuleApprovalOutcome::AlreadyRejected)
+                        Ok((CapsuleApprovalOutcome::AlreadyRejected, None))
                     }
                     (prior, _) => Err(KataError::Validation(format!(
                         "approval_already_decided: attempt {attempt_id}'s approval gate was \
@@ -809,14 +834,37 @@ impl OperationalDb {
                 ))
             })?;
             match decision.verdict {
-                ExpansionVerdict::Approve => Ok(CapsuleApprovalOutcome::Approved {
-                    decision_seq,
-                    dispatch_seq: resolved,
-                }),
-                ExpansionVerdict::Reject { .. } => Ok(CapsuleApprovalOutcome::Rejected {
-                    decision_seq,
-                    failed_seq: resolved,
-                }),
+                ExpansionVerdict::Approve => {
+                    let recorded_guidance = match guidance {
+                        Some(g) => Some(super::evidence::append_steering_evidence_in_tx(
+                            tx,
+                            execution_id,
+                            &super::evidence::SteeringWrite {
+                                kind: kata_types::steering::SteeringKind::ApprovalGuidance,
+                                assignment_id: Some(attempt_id),
+                                guidance: g.guidance,
+                                principal: Some(decision.principal),
+                                delivered_to_worker: None,
+                                extra_external_inputs: g.extra_external_inputs,
+                            },
+                        )?),
+                        None => None,
+                    };
+                    Ok((
+                        CapsuleApprovalOutcome::Approved {
+                            decision_seq,
+                            dispatch_seq: resolved,
+                        },
+                        recorded_guidance,
+                    ))
+                }
+                ExpansionVerdict::Reject { .. } => Ok((
+                    CapsuleApprovalOutcome::Rejected {
+                        decision_seq,
+                        failed_seq: resolved,
+                    },
+                    None,
+                )),
             }
         })
     }

@@ -21,17 +21,18 @@
 //!   (`environment_bound_to_live_attempt`), so cancel and reject are its recourses.
 
 use kata_core::operational::{
-    ApprovalVerdict, ApprovedDispatch, AttemptArm, CapsuleApprovalDecision, CapsuleApprovalOutcome,
+    ApprovalGuidanceWrite, ApprovalVerdict, ApprovedDispatch, AttemptArm, CapsuleApprovalDecision,
+    CapsuleApprovalOutcome, ExecutionEvidenceRecord, SteeringWrite,
 };
 use kata_transport::types::{DispatchFrame, WorkerControl};
 use kata_types::approval::{ApprovalPrincipal, PendingCapsuleGate};
 use kata_types::error::{KataError, KataResult};
-use kata_types::execution::{ExecutionEvidence, ExecutionExternalInputEvidence};
+use kata_types::execution::ExecutionExternalInputEvidence;
 use kata_types::execution_contract::CapsuleProcess;
 use kata_types::ledger::ProgressEvent;
 use kata_types::steering::{
-    ExecutionSteeringEvidence, STEER_NO_ACTIVE_ATTEMPT, STEERING_EVIDENCE_SCHEMA_VERSION,
-    SteerExecutionResponse, SteeringKind, steering_guidance_digest, validate_steering_guidance,
+    ExecutionSteeringEvidence, STEER_NO_ACTIVE_ATTEMPT, SteerExecutionResponse, SteeringKind,
+    validate_steering_guidance,
 };
 use smol_str::SmolStr;
 use tracing::{info, warn};
@@ -159,39 +160,28 @@ impl Dispatcher {
                 command_id: Ulid::new(),
             })
         };
-        let outcome = self.execution_lifecycle().db().decide_capsule_approval(
-            attempt_id,
-            &CapsuleApprovalDecision {
-                principal,
-                capsule_id: subject.capsule_id,
-                verdict: ApprovalVerdict::Approve(&choose),
-            },
-        )?;
-        let steering = match (&outcome, guidance) {
-            (CapsuleApprovalOutcome::Approved { .. }, Some(text)) => {
-                Some(self.record_steering_evidence(
-                    subject.execution_id,
-                    SteeringKind::ApprovalGuidance,
-                    Some(attempt_id),
-                    text,
-                    Some(principal),
-                    None,
-                    extra_external_inputs,
-                )?)
-            }
-            (CapsuleApprovalOutcome::AlreadyApproved, _) => {
-                let gate_str = attempt_id.to_string();
-                self.ledger()
-                    .execution_evidence_records(subject.execution_id)
-                    .into_iter()
-                    .flat_map(|row| row.evidence.steering)
-                    .find(|entry| {
-                        entry.kind == SteeringKind::ApprovalGuidance
-                            && entry.assignment_id.as_deref() == Some(gate_str.as_str())
-                    })
-            }
-            _ => None,
-        };
+        let guidance_write = guidance.map(|text| ApprovalGuidanceWrite {
+            guidance: text,
+            extra_external_inputs: &extra_external_inputs,
+        });
+        let (outcome, evidence_record) = self
+            .execution_lifecycle()
+            .db()
+            .decide_capsule_approval_with_guidance(
+                attempt_id,
+                &CapsuleApprovalDecision {
+                    principal,
+                    capsule_id: subject.capsule_id,
+                    verdict: ApprovalVerdict::Approve(&choose),
+                },
+                guidance_write.as_ref(),
+            )?;
+        let steering = self.publish_recorded_steering_evidence(
+            subject.execution_id,
+            Some(attempt_id),
+            evidence_record,
+            matches!(outcome, CapsuleApprovalOutcome::Approved { .. }),
+        );
         if let CapsuleApprovalOutcome::Approved { decision_seq, .. } = outcome {
             self.mark_attempt_known_unsent(attempt_id);
             info!(
@@ -205,6 +195,38 @@ impl Dispatcher {
             self.deliver_capsule_frame(attempt_id).await?;
         }
         Ok((outcome, steering))
+    }
+
+    /// Cache a newly committed or recovered steering evidence record into the
+    /// in-flight ledger projection and (when `emit_progress` is true) emit the
+    /// operator progress event.
+    pub(super) fn publish_recorded_steering_evidence(
+        &self,
+        execution_id: Ulid,
+        assignment_id: Option<Ulid>,
+        record: Option<ExecutionEvidenceRecord>,
+        emit_progress: bool,
+    ) -> Option<ExecutionSteeringEvidence> {
+        let record = record?;
+        let entry = record.evidence.steering.first().cloned()?;
+        self.ledger().cache_execution_evidence(record);
+        if emit_progress {
+            self.ledger().emit_progress(ProgressEvent {
+                execution_id,
+                assignment_id: assignment_id.unwrap_or(execution_id),
+                stage_name: SmolStr::new_static("steering"),
+                byte_offset: entry.guidance_bytes,
+                preview: format!(
+                    "steering_recorded: kind={} seq={} bytes={}",
+                    entry.kind.as_str(),
+                    entry.seq,
+                    entry.guidance_bytes
+                ),
+                dropped: 0,
+                at_ms: entry.recorded_at_ms,
+            });
+        }
+        Some(entry)
     }
 
     /// REJECT one parked capsule gate: the decision and a `failed` terminal, PROVEN NOT
@@ -384,13 +406,13 @@ impl Dispatcher {
         )))
     }
 
-    /// Durably record one operator steering entry (approval-gate guidance or
-    /// live agent turn steering) in `operational.db` `execution_evidence` with
-    /// a strictly monotonic execution-local `seq`.
+    /// Durably record one operator steering entry in `operational.db`
+    /// `execution_evidence` with a strictly monotonic execution-local `seq` and
+    /// monotonic `recorded_at_ms` allocated atomically inside ONE writer
+    /// transaction (zero retry cliff under concurrent steers).
     ///
-    /// Persisted atomically via `append_execution_evidence_claimed` BEFORE any
-    /// live control frame leaves the main so crashes and replays preserve the
-    /// exact steering history.
+    /// Persisted BEFORE any live control frame leaves the main so crashes and
+    /// replays preserve the exact steering history.
     ///
     /// # Errors
     /// Returns validation failure if `guidance` violates the 16 KiB / non-empty
@@ -407,84 +429,24 @@ impl Dispatcher {
         extra_external_inputs: Vec<ExecutionExternalInputEvidence>,
     ) -> KataResult<ExecutionSteeringEvidence> {
         validate_steering_guidance(guidance).map_err(KataError::Validation)?;
-        let guidance_bytes = u64::try_from(guidance.len()).unwrap_or(u64::MAX);
-        let guidance_digest = steering_guidance_digest(guidance);
-        let recorded_at_ms = kata_types::time::now_ms();
-
-        // For approval guidance on a specific gate, keep repeated approvals
-        // idempotent: return the already-recorded steering entry for this gate.
-        if kind == SteeringKind::ApprovalGuidance
-            && let Some(gate_id) = assignment_id
-        {
-            let gate_str = gate_id.to_string();
-            if let Some(existing) = self
-                .ledger()
-                .execution_evidence_records(execution_id)
-                .into_iter()
-                .flat_map(|row| row.evidence.steering)
-                .find(|entry| {
-                    entry.kind == SteeringKind::ApprovalGuidance
-                        && entry.assignment_id.as_deref() == Some(gate_str.as_str())
-                })
-            {
-                return Ok(existing);
-            }
-        }
-
-        let mut next_seq = self
-            .ledger()
-            .execution_evidence_records(execution_id)
-            .into_iter()
-            .flat_map(|row| row.evidence.steering)
-            .map(|entry| entry.seq)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-
-        for _ in 0..64 {
-            let entry = ExecutionSteeringEvidence {
-                schema_version: STEERING_EVIDENCE_SCHEMA_VERSION,
-                seq: next_seq,
+        let lifecycle = self.execution_lifecycle();
+        let record = lifecycle.db().append_steering_evidence_atomic(
+            execution_id,
+            &SteeringWrite {
                 kind,
-                assignment_id: assignment_id.map(|id| id.to_string()),
-                guidance: guidance.to_owned(),
-                guidance_bytes,
-                guidance_digest: guidance_digest.clone(),
-                recorded_at_ms,
-                principal: principal.cloned(),
-                delivered_to_worker: delivered_to_worker.clone(),
-            };
-            let claim_key = format!("steering:seq:{next_seq}");
-            let persisted = self.ledger().append_execution_evidence_claimed(
-                execution_id,
-                &claim_key,
-                ExecutionEvidence {
-                    steering: vec![entry.clone()],
-                    external_inputs: extra_external_inputs.clone(),
-                    ..ExecutionEvidence::default()
-                },
-            )?;
-            if persisted.is_some() {
-                self.ledger().emit_progress(ProgressEvent {
-                    execution_id,
-                    assignment_id: assignment_id.unwrap_or(execution_id),
-                    stage_name: SmolStr::new_static("steering"),
-                    byte_offset: guidance_bytes,
-                    preview: format!(
-                        "steering_recorded: kind={} seq={next_seq} bytes={guidance_bytes}",
-                        kind.as_str()
-                    ),
-                    dropped: 0,
-                    at_ms: recorded_at_ms,
-                });
-                return Ok(entry);
-            }
-            next_seq = next_seq.saturating_add(1);
-        }
-
-        Err(KataError::Storage(format!(
-            "execution {execution_id}: exhausted steering sequence claim retries"
-        )))
+                assignment_id,
+                guidance,
+                principal,
+                delivered_to_worker: delivered_to_worker.as_deref(),
+                extra_external_inputs: &extra_external_inputs,
+            },
+        )?;
+        self.publish_recorded_steering_evidence(execution_id, assignment_id, Some(record), true)
+            .ok_or_else(|| {
+                KataError::Internal(format!(
+                    "execution {execution_id}: atomic steering write returned no steering entry"
+                ))
+            })
     }
 
     /// Durably persist live steering guidance for `execution_id` and route

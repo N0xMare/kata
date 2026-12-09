@@ -295,13 +295,13 @@ impl WorkflowExecutor {
         execution_id: Ulid,
         assignment_id: Ulid,
         guidance: &str,
-    ) -> Vec<ExecutionExternalInputEvidence> {
-        let Ok(Some(program)) = self.load_durable_execution_program(execution_id) else {
-            return Vec::new();
+    ) -> Result<Vec<ExecutionExternalInputEvidence>, ExecutorError> {
+        let Some(program) = self.load_durable_execution_program(execution_id)? else {
+            return Ok(Vec::new());
         };
         let digest = kata_types::steering::steering_guidance_digest(guidance);
         let at_ms = now_ms();
-        program
+        Ok(program
             .external_input_channels
             .channels
             .iter()
@@ -323,7 +323,7 @@ impl WorkflowExecutor {
                 projection: external_input_projection(channel.id.as_str(), guidance),
                 appended_at_ms: at_ms,
             })
-            .collect()
+            .collect())
     }
 
     pub async fn approve(
@@ -353,9 +353,12 @@ impl WorkflowExecutor {
         let _admission = self.enter_admission()?;
         let route = self.gate_route("approve", execution_id, assignment_id)?;
         self.require_running_lifecycle_for_dispatch(execution_id, "approving assignment")?;
-        let extra_external_inputs = guidance
-            .map(|text| self.approval_guidance_external_inputs(execution_id, assignment_id, text))
-            .unwrap_or_default();
+        let extra_external_inputs = match guidance {
+            Some(text) => {
+                self.approval_guidance_external_inputs(execution_id, assignment_id, text)?
+            }
+            None => Vec::new(),
+        };
         match route {
             GateRoute::Capsule => match capsule_principal(principal) {
                 Ok(principal) => self
@@ -382,51 +385,29 @@ impl WorkflowExecutor {
                     )
                 })?;
                 capsule_principal(principal).and_then(|principal| {
-                    self.dispatcher.decide_workspace_effect_gate(
-                        assignment_id,
-                        principal,
-                        kata_core::operational::WorkspaceEffectVerdict::Approve,
-                        provider,
-                        self.forge.as_ref(),
-                    )?;
-                    match guidance {
-                        Some(text) => self
-                            .dispatcher
-                            .record_steering_evidence(
-                                execution_id,
-                                kata_types::steering::SteeringKind::ApprovalGuidance,
-                                Some(assignment_id),
-                                text,
-                                Some(principal),
-                                None,
-                                extra_external_inputs,
-                            )
-                            .map(Some),
-                        None => Ok(None),
-                    }
+                    self.dispatcher
+                        .decide_workspace_effect_gate_with_guidance(
+                            assignment_id,
+                            principal,
+                            kata_core::operational::WorkspaceEffectVerdict::Approve,
+                            provider,
+                            self.forge.as_ref(),
+                            guidance,
+                            extra_external_inputs,
+                        )
+                        .map(|(_, steering)| steering)
                 })
             }
             GateRoute::Expansion => capsule_principal(principal).and_then(|principal| {
-                self.dispatcher.decide_expansion_gate(
-                    assignment_id,
-                    principal,
-                    kata_core::operational::ExpansionVerdict::Approve,
-                )?;
-                match guidance {
-                    Some(text) => self
-                        .dispatcher
-                        .record_steering_evidence(
-                            execution_id,
-                            kata_types::steering::SteeringKind::ApprovalGuidance,
-                            Some(assignment_id),
-                            text,
-                            Some(principal),
-                            None,
-                            extra_external_inputs,
-                        )
-                        .map(Some),
-                    None => Ok(None),
-                }
+                self.dispatcher
+                    .decide_expansion_gate_with_guidance(
+                        assignment_id,
+                        principal,
+                        kata_core::operational::ExpansionVerdict::Approve,
+                        guidance,
+                        extra_external_inputs,
+                    )
+                    .map(|(_, steering)| steering)
             }),
             GateRoute::Residual => {
                 return Err(ExecutorError::approval(
