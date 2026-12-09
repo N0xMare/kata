@@ -447,6 +447,36 @@ fn kata_worker_connect_refuses_snapshot_dir_collisions_symlinks_and_loose_perms_
         0o755,
         "loose dir permissions must remain untouched (0755)"
     );
+
+    // 4. Relative "." and "sub/.." inside a loose 0755 CWD MUST fail closed with
+    //    `firecracker_warm_snapshots_invalid` (NOT bypass preflight to later checks).
+    for rel in [".", "sub/.."] {
+        let mut cmd = connect_cmd(
+            &state_dir,
+            &[
+                "--isolation",
+                "microvm",
+                "--firecracker-warm-snapshots",
+                "--firecracker-snapshot-dir",
+                rel,
+            ],
+        );
+        cmd.current_dir(&loose);
+        let out = cmd
+            .output()
+            .expect("spawn kata-worker connect with relative snapshot dir in 0755 CWD");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "relative `{rel}` in 0755 CWD must fail"
+        );
+        assert!(
+            stderr.contains("firecracker_warm_snapshots_invalid")
+                && (stderr.contains("0700") || stderr.contains("owner-only")),
+            "relative `{rel}` in 0755 CWD must fail closed with owner-only refusal, got:\n{stderr}"
+        );
+    }
+    assert!(!loose.join("sub").exists());
 }
 
 #[test]

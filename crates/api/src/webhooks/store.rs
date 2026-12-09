@@ -617,18 +617,20 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
-                ) {
-                    out.push(comp.as_os_str());
-                } else {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(comp.as_os_str());
+                }
+            },
             other => out.push(other.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
@@ -642,7 +644,7 @@ fn reject_symlink_or_nondir_ancestors(state_dir: &Path) -> Result<(), WebhookErr
             cur.push(comp.as_os_str());
             match std::fs::symlink_metadata(&cur) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    if !meta.file_type().is_dir() {
                         return Err(WebhookError::Config(format!(
                             "webhook state path {} component {} is not a real directory (a \
                              symlink or a file)",
@@ -1091,5 +1093,77 @@ mod tests {
         std::fs::set_permissions(&trunc_db, std::fs::Permissions::from_mode(0o600)).unwrap();
         let err = WebhookStore::open(&trunc_state).unwrap_err().to_string();
         assert!(err.contains("not a SQLite database"), "{err}");
+    }
+
+    #[test]
+    fn relative_dot_and_parent_state_dir_enforces_owner_only_fail_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert_eq!(lexical_normalize_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(lexical_normalize_path(Path::new("./")), PathBuf::from("."));
+        assert_eq!(
+            lexical_normalize_path(Path::new("sub/..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/b/../..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(lexical_normalize_path(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(lexical_normalize_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            lexical_normalize_path(Path::new("../x")),
+            PathBuf::from("../x")
+        );
+        assert_eq!(lexical_normalize_path(Path::new("")), PathBuf::new());
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Loose 0755 CWD: "." and "sub/.." MUST fail closed without touching CWD.
+        let loose = dir.path().join("loose-cwd");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_current_dir(&loose).unwrap();
+        let loose_dot = prepare_state_dir(Path::new("."));
+        let loose_sub = prepare_state_dir(Path::new("sub/.."));
+
+        // 2. Valid 0700 CWD: "." and "sub/.." MUST succeed and resolve to ".".
+        let strict = dir.path().join("strict-cwd");
+        std::fs::create_dir(&strict).unwrap();
+        std::fs::set_permissions(&strict, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_current_dir(&strict).unwrap();
+        let strict_dot = prepare_state_dir(Path::new("."));
+        let strict_sub = prepare_state_dir(Path::new("sub/.."));
+        let opened = WebhookStore::open(Path::new("."));
+
+        std::env::set_current_dir(&orig_cwd).unwrap();
+
+        for (case, res) in [("loose .", loose_dot), ("loose sub/..", loose_sub)] {
+            let err = res
+                .expect_err(&format!("{case} must refuse 0755 CWD"))
+                .to_string();
+            assert!(err.contains("0700"), "{case}: {err}");
+        }
+        assert_eq!(
+            std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!loose.join("sub").exists());
+
+        assert_eq!(
+            strict_dot.expect("0700 '.' must succeed"),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            strict_sub.expect("0700 'sub/..' must succeed"),
+            PathBuf::from(".")
+        );
+        assert!(
+            opened.is_ok(),
+            "WebhookStore::open(\".\") in 0700 CWD must succeed"
+        );
+        assert!(strict.join(DB_FILE).exists());
+        assert!(!strict.join("sub").exists());
     }
 }

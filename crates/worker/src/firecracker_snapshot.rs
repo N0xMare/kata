@@ -646,18 +646,20 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
-                ) {
-                    out.push(comp.as_os_str());
-                } else {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(comp.as_os_str());
+                }
+            },
             other => out.push(other.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
@@ -2073,5 +2075,78 @@ mod tests {
             verify_backing_file("vmstate.bin", &dir_backing, 0, &"0".repeat(64)),
             Err(WarmSnapshotRefusal::SymlinkRefused { .. })
         ));
+    }
+
+    #[test]
+    fn relative_dot_and_parent_dir_paths_enforce_owner_only_fail_closed() {
+        assert_eq!(lexical_normalize_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(lexical_normalize_path(Path::new("./")), PathBuf::from("."));
+        assert_eq!(
+            lexical_normalize_path(Path::new("sub/..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            lexical_normalize_path(Path::new("a/b/../..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(lexical_normalize_path(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(lexical_normalize_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            lexical_normalize_path(Path::new("../x")),
+            PathBuf::from("../x")
+        );
+        assert_eq!(lexical_normalize_path(Path::new("")), PathBuf::new());
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Loose 0755 CWD: "." and "sub/.." MUST fail closed (never treated as absent!).
+        let loose = dir.path().join("loose-cwd");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_current_dir(&loose).unwrap();
+        let loose_dot_preflight =
+            verify_owner_only_dir_if_exists("warm snapshot root", Path::new("."));
+        let loose_sub_preflight =
+            verify_owner_only_dir_if_exists("warm snapshot root", Path::new("sub/.."));
+        let loose_dot_ensure = ensure_owner_only_dir("warm snapshot root", Path::new("."));
+        let loose_sub_ensure = ensure_owner_only_dir("warm snapshot root", Path::new("sub/.."));
+
+        // 2. Valid 0700 CWD: "." and "sub/.." MUST pass both preflight and ensure.
+        let strict = dir.path().join("strict-cwd");
+        fs::create_dir(&strict).unwrap();
+        fs::set_permissions(&strict, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_current_dir(&strict).unwrap();
+        let strict_dot_preflight =
+            verify_owner_only_dir_if_exists("warm snapshot root", Path::new("."));
+        let strict_sub_preflight =
+            verify_owner_only_dir_if_exists("warm snapshot root", Path::new("sub/.."));
+        let strict_dot_ensure = ensure_owner_only_dir("warm snapshot root", Path::new("."));
+        let strict_sub_ensure = ensure_owner_only_dir("warm snapshot root", Path::new("sub/.."));
+
+        std::env::set_current_dir(&orig_cwd).unwrap();
+
+        for (case, res) in [
+            ("loose . preflight", loose_dot_preflight),
+            ("loose sub/.. preflight", loose_sub_preflight),
+            ("loose . ensure", loose_dot_ensure),
+            ("loose sub/.. ensure", loose_sub_ensure),
+        ] {
+            let err = res
+                .expect_err(&format!("{case} must refuse 0755 CWD"))
+                .to_string();
+            assert!(err.contains("0700"), "{case}: {err}");
+        }
+        assert_eq!(
+            fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!loose.join("sub").exists());
+
+        strict_dot_preflight.expect("0700 CWD '.' preflight must succeed");
+        strict_sub_preflight.expect("0700 CWD 'sub/..' preflight must succeed");
+        strict_dot_ensure.expect("0700 CWD '.' ensure must succeed");
+        strict_sub_ensure.expect("0700 CWD 'sub/..' ensure must succeed");
+        assert!(!strict.join("sub").exists());
     }
 }
