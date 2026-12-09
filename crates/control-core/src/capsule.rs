@@ -91,9 +91,12 @@ pub enum AssembleCapsuleDispatchDecision {
         capsule_object_id: String,
         capsule_bytes_b64: String,
         capsule_size_bytes: u64,
+        empty_tree_artifact_id_hex: String,
         empty_tree_object_id: String,
         empty_tree_bytes_b64: String,
         empty_tree_size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_artifact_id_hex: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_object_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +337,7 @@ pub fn assemble_capsule_dispatch(
         ArtifactPrivacy::Public,
     );
 
+    let mut prompt_artifact_id_out: Option<String> = None;
     let mut prompt_object_id_out: Option<String> = None;
     let mut prompt_bytes_b64_out: Option<String> = None;
     let mut prompt_size_bytes_out: Option<u64> = None;
@@ -360,6 +364,7 @@ pub fn assemble_capsule_dispatch(
             prompt_bytes.len() as u64,
             ArtifactPrivacy::Private,
         );
+        prompt_artifact_id_out = Some(hex::encode(prompt_ref.id().0.as_bytes()));
         prompt_object_id_out = Some(hex::encode(prompt_oid.as_bytes()));
         prompt_bytes_b64_out = Some(BASE64_STANDARD.encode(prompt_bytes));
         prompt_size_bytes_out = Some(prompt_bytes.len() as u64);
@@ -550,9 +555,11 @@ pub fn assemble_capsule_dispatch(
         capsule_object_id: hex::encode(capsule_object_id.as_bytes()),
         capsule_bytes_b64: BASE64_STANDARD.encode(&capsule_bytes),
         capsule_size_bytes,
+        empty_tree_artifact_id_hex: hex::encode(empty_tree_ref.id().0.as_bytes()),
         empty_tree_object_id: hex::encode(empty_tree_object_id.as_bytes()),
         empty_tree_bytes_b64: BASE64_STANDARD.encode(&empty_tree_bytes),
         empty_tree_size_bytes: empty_tree_bytes.len() as u64,
+        prompt_artifact_id_hex: prompt_artifact_id_out,
         prompt_object_id: prompt_object_id_out,
         prompt_bytes_b64: prompt_bytes_b64_out,
         prompt_size_bytes: prompt_size_bytes_out,

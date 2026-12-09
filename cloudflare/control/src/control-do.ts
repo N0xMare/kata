@@ -1338,13 +1338,65 @@ export class ControlDOEngine {
       }
 
       const agentReport = isPlainObject(payload.agent) ? payload.agent : null;
+      // For real Rust `CompletedCapsule` frames, resolve bounded stdout (or agent response)
+      // from R2 so template expressions (`stages.<id>.parsed.*`), `branch()`, and `loop()`
+      // verdicts read the real container output.
+      let hydratedText: string | null = null;
+      let hydratedParsed: unknown = payload.parsed;
+      if (payload.envelope === undefined && hydratedParsed === undefined) {
+        const r2 = this.getR2Config();
+        const refObj = isPlainObject(agentReport?.response)
+          ? (agentReport!.response as Record<string, unknown>)
+          : isPlainObject(payload.stdout)
+            ? (payload.stdout as Record<string, unknown>)
+            : null;
+        const oidRaw =
+          typeof refObj?.object_id === "string"
+            ? refObj.object_id
+            : typeof refObj?.object === "string"
+              ? refObj.object
+              : null;
+        const oid = oidRaw ? normalizeSha256ObjectId(oidRaw) : null;
+        const sz = typeof refObj?.size_bytes === "number" ? refObj.size_bytes : 0;
+        if (r2 && oid && sz > 0 && sz <= 256 * 1024) {
+          try {
+            const doFetch = this.config.r2FetchFn ?? fetch;
+            const signed = await presignR2Request({
+              endpoint: r2.endpoint,
+              bucket: r2.bucket,
+              region: r2.region,
+              accessKeyId: r2.accessKeyId,
+              secretAccessKey: r2.secretAccessKey,
+              objectKey: casObjectKey(oid),
+              method: "GET",
+              expiresSeconds: PRESIGN_HEAD_EXPIRES_SECONDS,
+              nowMs,
+            });
+            const resp = await doFetch(signed.url, { method: "GET" });
+            if (resp.ok) {
+              hydratedText = await resp.text();
+              const trimmed = hydratedText.trim();
+              if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                try {
+                  hydratedParsed = JSON.parse(trimmed);
+                } catch {
+                  // Non-JSON stdout is still retained as raw_output/content.
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: keep ArtifactRef metadata if R2 read unavailable in mock tests.
+          }
+        }
+      }
       const envelope =
         payload.envelope !== undefined
           ? payload.envelope
           : {
               ok: true,
               output: payload.output ?? payload.result ?? null,
-              ...(payload.parsed !== undefined ? { parsed: payload.parsed } : {}),
+              ...(hydratedText !== null ? { raw_output: hydratedText, content: hydratedText } : {}),
+              ...(hydratedParsed !== undefined ? { parsed: hydratedParsed } : {}),
               ...(exitCode !== null ? { exit_code: exitCode } : {}),
               ...(payload.stdout !== undefined ? { stdout: payload.stdout } : {}),
               ...(payload.stderr !== undefined ? { stderr: payload.stderr } : {}),
@@ -2737,6 +2789,20 @@ export class ControlDOEngine {
       assembled.empty_tree_bytes_b64,
       assembled.empty_tree_size_bytes,
     );
+    if (
+      typeof assembled.empty_tree_artifact_id_hex === "string" &&
+      typeof assembled.empty_tree_object_id === "string" &&
+      typeof assembled.empty_tree_size_bytes === "number"
+    ) {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO content_index (kind, content_id_hex, object_sha256, size_bytes, privacy, created_at_ms)
+         VALUES ('artifacts', ?, ?, ?, 'public', ?)`,
+        assembled.empty_tree_artifact_id_hex.toLowerCase(),
+        assembled.empty_tree_object_id.toLowerCase(),
+        assembled.empty_tree_size_bytes,
+        nowMs,
+      );
+    }
     recordBlobInTx(
       assembled.capsule_object_id,
       assembled.capsule_bytes_b64,
@@ -2748,6 +2814,20 @@ export class ControlDOEngine {
         assembled.prompt_bytes_b64,
         assembled.prompt_size_bytes,
       );
+      if (
+        typeof assembled.prompt_artifact_id_hex === "string" &&
+        typeof assembled.prompt_object_id === "string" &&
+        typeof assembled.prompt_size_bytes === "number"
+      ) {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO content_index (kind, content_id_hex, object_sha256, size_bytes, privacy, created_at_ms)
+           VALUES ('artifacts', ?, ?, ?, 'private', ?)`,
+          assembled.prompt_artifact_id_hex.toLowerCase(),
+          assembled.prompt_object_id.toLowerCase(),
+          assembled.prompt_size_bytes,
+          nowMs,
+        );
+      }
     }
 
     let sliceGrant: { slice_id: string; gateway_id: string } | null = null;
@@ -6096,28 +6176,76 @@ export class ControlDOEngine {
     }
 
     const indexMatch = /^\/content\/v1\/index\/(environments|artifacts)\/([^/]+)$/.exec(path);
+    if (request.method === "PUT" && indexMatch) {
+      const kind = indexMatch[1];
+      const id = normalizeSha256ObjectId(decodeURIComponent(indexMatch[2]));
+      if (!id) {
+        return jsonResponse({ code: "invalid_id", message: "expected 64-hex content id" }, 400);
+      }
+      const parsed = await parseJsonObject(request, false);
+      if (!parsed.ok) return parsed.response;
+      const objSha = normalizeSha256ObjectId(parsed.body.object_id_hex);
+      const sizeBytes = Number(parsed.body.size_bytes);
+      const privacy =
+        parsed.body.privacy === "private" || parsed.body.privacy === "public"
+          ? String(parsed.body.privacy)
+          : "public";
+      if (!objSha || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+        return jsonResponse(
+          { code: "invalid_request", message: "object_id_hex (64-hex) and non-negative size_bytes required" },
+          400,
+        );
+      }
+      this.sql.exec(
+        `INSERT OR REPLACE INTO content_index (kind, content_id_hex, object_sha256, size_bytes, privacy, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        kind,
+        id,
+        objSha,
+        sizeBytes,
+        privacy,
+        nowMs,
+      );
+      return jsonResponse({ indexed: true, kind, id, object_id_hex: objSha, size_bytes: sizeBytes }, 200);
+    }
     if (request.method === "GET" && indexMatch) {
       const kind = indexMatch[1];
       const id = normalizeSha256ObjectId(decodeURIComponent(indexMatch[2]));
       if (!id) {
         return jsonResponse({ code: "invalid_id", message: "expected 64-hex content id" }, 400);
       }
-      const row = this.sql.exec("SELECT sha256, size_bytes FROM cas_objects WHERE sha256 = ?", id)[0];
-      if (!row) {
+      const idxRow = this.sql.exec(
+        "SELECT object_sha256, size_bytes, privacy FROM content_index WHERE kind = ? AND content_id_hex = ?",
+        kind,
+        id,
+      )[0];
+      const objSha = idxRow
+        ? String(idxRow.object_sha256)
+        : (() => {
+            const casRow = this.sql.exec("SELECT sha256 FROM cas_objects WHERE sha256 = ?", id)[0];
+            return casRow ? String(casRow.sha256) : null;
+          })();
+      const sizeBytes = idxRow
+        ? Number(idxRow.size_bytes)
+        : (() => {
+            const casRow = this.sql.exec("SELECT size_bytes FROM cas_objects WHERE sha256 = ?", id)[0];
+            return casRow ? Number(casRow.size_bytes) : 0;
+          })();
+      if (!objSha) {
         return jsonResponse({ code: "not_found", message: `${kind} entry ${id} not found` }, 404);
       }
       if (kind === "environments") {
         return jsonResponse({
-          object_id_hex: String(row.sha256),
-          size_bytes: Number(row.size_bytes),
+          object_id_hex: objSha,
+          size_bytes: sizeBytes,
           released: true,
           root_promoted: true,
         });
       }
       return jsonResponse({
-        object_id_hex: String(row.sha256),
-        size_bytes: Number(row.size_bytes),
-        privacy: "private",
+        object_id_hex: objSha,
+        size_bytes: sizeBytes,
+        privacy: idxRow ? String(idxRow.privacy) : "private",
       });
     }
 

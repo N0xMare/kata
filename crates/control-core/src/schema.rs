@@ -239,6 +239,15 @@ pub const CONTROL_DO_DDL: &[&str] = &[
         r2_key TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS content_index (
+        kind TEXT NOT NULL,
+        content_id_hex TEXT NOT NULL,
+        object_sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        privacy TEXT NOT NULL DEFAULT 'public',
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (kind, content_id_hex)
+    )",
     "CREATE TABLE IF NOT EXISTS triggers (
         trigger_id TEXT PRIMARY KEY,
         kind TEXT NOT NULL,

@@ -166,6 +166,7 @@ export const BACKUP_EXPORT_TABLES = [
   "execution_children",
   "execution_input_waits",
   "cas_objects",
+  "content_index",
   "triggers",
   "webhook_deliveries",
 ] as const;
