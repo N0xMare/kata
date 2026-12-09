@@ -8,19 +8,18 @@
 
 use std::collections::BTreeMap;
 
-use kata_types::bound::Bound;
-use kata_types::budget::BudgetPolicy;
 use kata_types::memory::MemoryScope;
-use kata_types::review_loop::ReviewLoop;
-use kata_types::sandbox::SandboxProfile;
 use kata_types::workflow::{
-    AgentSelector, BranchRoute, StageDefinition, StageEdge, StageId, StageOutput,
-    WorkflowDefinition, WorkflowSourceFormat,
+    AgentSelector, StageDefinition, StageEdge, StageId, StageOutput, WorkflowDefinition,
+    WorkflowSourceFormat,
 };
 use kata_types::{KataError, KataResult};
-use serde::Serialize;
 use smol_str::SmolStr;
 
+use super::hashing::{
+    ExecutionProgramExtensionHashMaterial, ExecutionProgramHashMaterial,
+    ExecutionProgramHashSummaryMaterial,
+};
 use super::{
     BoundChildProgram, EXECUTION_PROGRAM_SCHEMA_VERSION, ExecutionExternalInputChannel,
     ExecutionExternalInputChannels, ExecutionHumanRequest, ExecutionHumanRequestQueue,
@@ -39,10 +38,6 @@ use crate::policy::{
     MemorySelectors, MemoryWriteback, MemoryWritebacks, ValidationCriteria, ValidationCriterion,
     WorkflowExtensions, WorkflowPattern,
 };
-
-fn is_unlimited_budget_policy(value: &BudgetPolicy) -> bool {
-    matches!(value, BudgetPolicy::Unlimited)
-}
 
 pub(super) fn lower_checked_parts_to_execution_program(
     definition: &WorkflowDefinition,
@@ -388,148 +383,6 @@ fn execution_program_source(definition: &WorkflowDefinition) -> ExecutionProgram
             .collect(),
         compiler: provenance.compiler.clone(),
     }
-}
-
-#[derive(Serialize)]
-struct ExecutionProgramHashMaterial {
-    schema_version: u32,
-    workflow_name: SmolStr,
-    source: ExecutionProgramSource,
-    summary: ExecutionProgramHashSummaryMaterial,
-    #[serde(default, skip_serializing_if = "is_unlimited_budget_policy")]
-    workflow_budget: BudgetPolicy,
-    // Workflow-scope bounds fold into the program hash in
-    // canonical order. Skipped when empty so a pack without bounds hashes
-    // identically.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    bounds: Vec<Bound>,
-    // Branch routes fold into the program hash in canonical
-    // order. Skipped when empty so a pack without branches hashes identically.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    branch_routes: Vec<BranchRoute>,
-    // The workflow-level concurrency throttle folds into
-    // the program hash. Skipped when `None` so pre-`parallel` packs hash
-    // identically.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_concurrency: Option<u32>,
-    stages: BTreeMap<StageId, ExecutionProgramStage>,
-    edges: Vec<ExecutionProgramEdge>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    review_loops: Vec<ReviewLoop>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    sandbox_profiles: BTreeMap<String, SandboxProfile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    extensions: Option<ExecutionProgramExtensionHashMaterial>,
-}
-
-#[derive(Serialize)]
-pub(super) struct ExecutionProgramHashSummaryMaterial {
-    pub(super) stage_count: usize,
-    pub(super) edge_count: usize,
-    pub(super) review_loop_count: usize,
-    pub(super) sandbox_profile_count: usize,
-    pub(super) planned_invocation_count: usize,
-    pub(super) worktree_isolated: bool,
-}
-
-/// RE-DERIVE the whole-program hash from an already-lowered [`ExecutionProgram`],
-/// over exactly the material [`lower_checked_parts_to_execution_program`] hashed.
-///
-/// # Invariant
-///
-/// This is the ONLY way to learn whether a checked program's `program_hash` field
-/// describes the program BODY carried beside it. `ExecutionProgram::program_hash` is
-/// a plain `Deserialize` field, so on any program that came back off disk or off the
-/// wire the header is a CLAIM about bytes, never a fact about them; the
-/// admission chokepoint calls this and refuses a body that does not produce the hash it
-/// carries (see `kata_workflow::admission::checked_admission`).
-///
-/// # Enforcement
-///
-/// Every input below is a field of the lowered program, and the material structs are
-/// the SAME types the lowering pass fills — so a new hashed field cannot be added
-/// above without appearing here as a missing-field compile error. The one thing the
-/// compiler cannot pin is the `extensions` GATE, mirrored by
-/// [`program_extensions_affect_identity`] over the lowered types; the corpus test
-/// `every_library_pack_reproduces_its_own_program_hash`
-/// (`crates/workflow/tests/program_body_hash.rs`) re-derives every pack in
-/// `workflows/**` and is what actually holds the mirror honest.
-///
-/// `schema_version` is taken from the program rather than the current constant, so
-/// re-derivation is a pure function of the program and stays correct for an older-schema
-/// program the compatibility membrane is classifying.
-pub fn rederive_program_hash(program: &ExecutionProgram) -> kata_types::primitives::ContentHash {
-    let extensions = program_extensions_affect_identity(program).then(|| {
-        ExecutionProgramExtensionHashMaterial {
-            human_request_queue: program.human_request_queue.clone(),
-            external_input_channels: program.external_input_channels.clone(),
-            memory_selectors: program.memory_selectors.clone(),
-            memory_writebacks: program.memory_writebacks.clone(),
-            validation_criteria: program.validation_criteria.clone(),
-            workflow_pattern: program.workflow_pattern.clone(),
-            params: program.params.clone(),
-        }
-    });
-    hash_program_material(&ExecutionProgramHashMaterial {
-        schema_version: program.schema_version,
-        workflow_name: program.workflow_name.clone(),
-        source: program.source.clone(),
-        summary: ExecutionProgramHashSummaryMaterial {
-            stage_count: program.summary.stage_count,
-            edge_count: program.summary.edge_count,
-            review_loop_count: program.summary.review_loop_count,
-            sandbox_profile_count: program.summary.sandbox_profile_count,
-            planned_invocation_count: program.summary.planned_invocation_count,
-            worktree_isolated: program.summary.worktree_isolated,
-        },
-        stages: program.stages.clone(),
-        edges: program.edges.clone(),
-        workflow_budget: program.workflow_budget,
-        bounds: program.bounds.clone(),
-        branch_routes: program.branch_routes.clone(),
-        max_concurrency: program.max_concurrency,
-        review_loops: program.review_loops.clone(),
-        sandbox_profiles: program.sandbox_profiles.clone(),
-        extensions,
-    })
-}
-
-/// [`WorkflowExtensions::affects_execution_identity`] over the LOWERED types — the
-/// gate that decides whether the extension block is part of the hash material at
-/// all (skipping it keeps pre-extension packs byte-identical).
-///
-/// The authoring predicate cannot be reused here: the lowering pass consumes
-/// `WorkflowExtensions` and the decoded program only carries the lowered mirrors. The
-/// per-field mapping is 1:1 (`execution_human_request_queue` and friends copy
-/// `max_items` and map each item), so this is the same predicate over the same data.
-fn program_extensions_affect_identity(program: &ExecutionProgram) -> bool {
-    program.human_request_queue.max_items != 0
-        || !program.human_request_queue.requests.is_empty()
-        || !program.external_input_channels.channels.is_empty()
-        || !program.memory_selectors.selectors.is_empty()
-        || !program.memory_writebacks.writebacks.is_empty()
-        || !program.validation_criteria.criteria.is_empty()
-        || program.workflow_pattern.is_some()
-        || !program.params.is_empty()
-}
-
-#[derive(Serialize)]
-struct ExecutionProgramExtensionHashMaterial {
-    human_request_queue: ExecutionHumanRequestQueue,
-    #[serde(skip_serializing_if = "ExecutionExternalInputChannels::is_empty")]
-    external_input_channels: ExecutionExternalInputChannels,
-    // The typed invocation-param specs fold into the program hash.
-    // Skipped when empty so a pack without params hashes identically.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    params: Vec<kata_types::params::WorkflowParamSpec>,
-    #[serde(skip_serializing_if = "ExecutionMemorySelectors::is_empty")]
-    memory_selectors: ExecutionMemorySelectors,
-    #[serde(skip_serializing_if = "ExecutionMemoryWritebacks::is_empty")]
-    memory_writebacks: ExecutionMemoryWritebacks,
-    #[serde(skip_serializing_if = "ExecutionValidationCriteria::is_empty")]
-    validation_criteria: ExecutionValidationCriteria,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workflow_pattern: Option<ExecutionWorkflowPattern>,
 }
 
 pub(crate) fn stage_dependency_ids(

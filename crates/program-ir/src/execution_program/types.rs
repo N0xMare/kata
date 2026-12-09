@@ -209,7 +209,7 @@ pub struct ExecutionProgramStage {
     /// checked execution SEMANTICS (computation / determinism / containment /
     /// workspace / network / issuance / recovery) DERIVED from the authored
     /// executor + resolved sandbox at lowering
-    /// ([`derive_execution_class`](super::derive_execution_class)) and folded into
+    /// (`kata_program::execution_program::derive_execution_class`) and folded into
     /// [`Self::contract_hash`] (invariant: the checked contract commits to the
     /// resolved execution semantics, not just the authoring knobs — a semantic-axis
     /// change rotates stage identity). It is the SOURCE OF TRUTH the verdict readers
@@ -223,7 +223,7 @@ pub struct ExecutionProgramStage {
     /// This stage's declared INPUT contract, lowered from
     /// `consumes=contract(..)` (`StageDefinition::input_schema`). Threaded here
     /// purely so the load-time cross-stage reference check
-    /// ([`check_output_references`](super::check_output_references)) can
+    /// (`kata_program::execution_program::check_output_references`) can
     /// TYPE-check a `{{ stages.X.parsed.f }}` reference against the consumer's
     /// expected input type for `f`.
     ///
@@ -569,7 +569,7 @@ pub(super) fn bound_child_mismatch(
 /// `confinement_predicate_is_strictly_wider_than_cacheability_by_one_valid_tuple`
 /// (`crates/types/src/execution_class/tests.rs`).
 #[must_use]
-pub(crate) fn class_needs_no_ambient_host_input(class: CheckedExecutionClass) -> bool {
+pub fn class_needs_no_ambient_host_input(class: CheckedExecutionClass) -> bool {
     class.computation == Computation::ProcessAction
         && class.determinism == Determinism::Deterministic
         && class.containment == Containment::Contained
@@ -1255,10 +1255,7 @@ impl ExecutionProgram {
     /// [`Self::outputs_in_dependency_closure`] narrows the render context to it,
     /// so the two cannot disagree.
     #[must_use]
-    pub(crate) fn dependency_closure(
-        &self,
-        stage: &StageId,
-    ) -> std::collections::BTreeSet<StageId> {
+    pub fn dependency_closure(&self, stage: &StageId) -> std::collections::BTreeSet<StageId> {
         let mut closure = std::collections::BTreeSet::new();
         let mut frontier: Vec<&StageId> = self
             .stages

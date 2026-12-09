@@ -51,13 +51,8 @@ use kata_types::primitives::ContentHash;
 use kata_types::workflow::{StageId, WorkflowDefinition, workflow_source_hash};
 use kata_types::{KataError, KataResult};
 
-use super::{BoundChildProgram, ExecutionProgramCompileOptions};
+use super::{BoundChildProgram, ExecutionProgramCompileOptions, MAX_SUBWORKFLOW_DEPTH};
 use crate::library::WorkflowLibrary;
-
-/// The deepest chain of nested subworkflow invocations below a root program that a
-/// compile admits: the root is depth 0, its children depth 1. A judgement — no
-/// shipped pack nests at all — revisited when a pack needs more.
-pub const MAX_SUBWORKFLOW_DEPTH: usize = 8;
 
 /// One program on the chain from the root to the child being bound.
 struct ChainLink {

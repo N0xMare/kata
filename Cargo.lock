@@ -4137,6 +4137,7 @@ dependencies = [
  "derive_more",
  "glob",
  "indexmap 2.14.0",
+ "kata-program-ir",
  "kata-types",
  "minijinja",
  "regex",
@@ -4150,6 +4151,21 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "ulid",
+]
+
+[[package]]
+name = "kata-program-ir"
+version = "0.0.2"
+dependencies = [
+ "blake3",
+ "glob",
+ "indexmap 2.14.0",
+ "kata-types",
+ "minijinja",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

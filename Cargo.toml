@@ -85,8 +85,13 @@ members = [
     # Confined one-shot evaluation child for submitted Starlark SourceBundles
     # and minijinja templates (ADR 0003 §1 & A3, ADR 0005 Layer 1B).
     "crates/eval-child",
+    # Pure, WASM-clean lowered execution-program IR, hashing, operation lowering,
+    # DAG sort, review-loop helpers, capsule rules, and runtime template
+    # rendering (no Starlark / allocative / regex / anyhow / tracing / build.rs).
+    "crates/program-ir",
     # The authoring toolchain: the Starlark frontend, the checked program and its
-    # lowering, static analysis and the program hash. Depends on kata-types alone.
+    # lowering, static analysis and the program hash. Depends on kata-types and
+    # kata-program-ir.
     "crates/program",
     "crates/workflow",
     "bin/kata-eval",
@@ -452,6 +457,9 @@ base64 = "0.22"
 # SHA-256 (youki provider and worker digests).
 sha2 = "0.10"
 
+# Zstd compression (Firecracker R2 snapshot/rootfs compression).
+zstd = { version = "0.13", default-features = false }
+
 # OCI runtime spec — the `config.json` TYPES, and only the
 # runtime half of them. `kata_worker::oci_bundle` builds an
 # `oci_spec::runtime::Spec` from a `Capsule` + its authorized Nix closure rather
@@ -481,6 +489,7 @@ kata-control-core = { path = "crates/control-core" }
 kata-core = { path = "crates/core" }
 kata-transport = { path = "crates/transport" }
 kata-worker = { path = "crates/worker" }
+kata-program-ir = { path = "crates/program-ir" }
 kata-program = { path = "crates/program" }
 kata-workflow = { path = "crates/workflow" }
 kata-effects-contract = { path = "crates/effects-contract" }

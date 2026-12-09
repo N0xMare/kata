@@ -9,7 +9,7 @@ use kata_types::workflow::{EdgeCondition, StageId};
 use serde::Serialize;
 use smol_str::SmolStr;
 
-use super::lowering::ExecutionProgramHashSummaryMaterial;
+use super::hashing::ExecutionProgramHashSummaryMaterial;
 use super::output_ref::{
     OutputReference, extract_head_references, extract_parsed_output_references,
 };

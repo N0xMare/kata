@@ -9,55 +9,41 @@
 //! stage contract, and checked dependency graph; the orchestrator remains the
 //! live state tracker.
 //!
-//! The module is split by concern into sibling submodules:
-//! * [`types`] — the core serializable/hashable data structures.
+//! Pure lowered IR types and operations live in
+//! [`kata_program_ir::execution_program`] and are re-exported here; authoring,
+//! compilation, lowering, output-reference checking, subworkflow binding, and
+//! verification live in sibling submodules:
 //! * [`compile`] — compilation entry points (Starlark files/source, checked
 //!   parts, and the programmatic API agent-run format).
 //! * [`lowering`] — normalized parts → [`ExecutionProgram`] assembly.
-//! * [`operation_lowering`] — the lowering from the checked program to typed
-//!   [`kata_types::execution_contract`] operations (nine shapes; every other
-//!   construct refused by name), which the `oci` submit path issues.
 //! * [`output_ref`] — load-time structured-output reference resolution.
-//! * [`output_closure`] — the declared-vs-observed OUTPUT closure check.
-//! * [`hashing`] — stable hashing / cache-key derivation.
 //! * [`verify`] — verifier diagnostics.
-//! * [`preflight`] — pre-dispatch authority checks over the retained program.
-//! * [`select`] — the pure route decision of one `branch()` route.
-//! * `bound_children` — the stored form of bound subworkflow children, each once.
-//! * `work_head` — the `parallel()` branch stack a stage's `/work` head lives at.
 //!
 //! `mod.rs` re-exports every publicly reachable item so external consumer paths
 //! (`kata_program::execution_program::*`) resolve unchanged.
 
-mod bound_children;
 mod compile;
 mod execution_class;
-pub mod expansion;
 mod hashing;
-pub mod input_wait;
 mod lowering;
-mod operation_lowering;
-mod output_closure;
 mod output_ref;
-mod preflight;
-pub mod select;
 mod subworkflow_binding;
-mod types;
 mod verify;
-mod work_head;
 
 pub use compile::*;
 pub use execution_class::*;
-pub use operation_lowering::*;
-pub use output_closure::*;
-pub use preflight::*;
-pub use subworkflow_binding::MAX_SUBWORKFLOW_DEPTH;
-pub(crate) use subworkflow_binding::SubworkflowBinder;
-pub use types::*;
-pub use work_head::{
-    WORK_HEAD_COORDINATE_AMBIGUOUS, expansion_member_work_coordinate, expansion_settle_head,
-    expansion_work_head_coordinate, work_head_coordinate,
+pub(crate) use kata_program_ir::execution_program::operation_lowering;
+pub use kata_program_ir::execution_program::operation_lowering::*;
+pub use kata_program_ir::execution_program::output_closure::*;
+pub use kata_program_ir::execution_program::preflight::*;
+pub(crate) use kata_program_ir::execution_program::types;
+pub use kata_program_ir::execution_program::types::*;
+pub use kata_program_ir::execution_program::{
+    MAX_SUBWORKFLOW_DEPTH, WORK_HEAD_COORDINATE_AMBIGUOUS, expansion,
+    expansion_member_work_coordinate, expansion_settle_head, expansion_work_head_coordinate,
+    input_wait, rederive_program_hash, select, work_head_coordinate,
 };
+pub(crate) use subworkflow_binding::SubworkflowBinder;
 
 // Submodule-internal helpers (hashing derivations, lowering assembly, the
 // output-reference checker, the verifier). Named (non-glob) re-exports funnel
@@ -69,11 +55,6 @@ pub(in crate::execution_program) use hashing::{
     hash_program_material, prompt_template_hash, stage_contract_hash, workflow_class_identity,
 };
 pub(in crate::execution_program) use lowering::lower_checked_parts_to_execution_program;
-// The whole-program hash RE-DERIVATION. On the crate surface (not
-// submodule-internal) because the admission chokepoint — the one place a
-// decoded program becomes a durable authority — is its caller, and because it is the
-// only primitive that can answer "does this program's header describe its body".
-pub use lowering::rederive_program_hash;
 pub(in crate::execution_program) use output_ref::check_output_references;
 // The flat-namespace reference extractor is reused by the workflow test
 // harness to guard against prompts referencing runtime-only namespaces it does

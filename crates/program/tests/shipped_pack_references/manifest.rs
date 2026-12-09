@@ -1,17 +1,18 @@
 //! What `kata-program` may link, refused rather than asserted in a comment.
 //!
-//! The authoring toolchain depends on `kata-types` alone (ADR 0003, "Authoring"):
-//! nothing it links may reach a store, a transport, a VCS backend, a worker or an
-//! agent, so a program compiles wherever the CLI runs and the toolchain cannot
-//! grow a path into the runtime it is judged by. Read from cargo's own resolve
-//! (`cargo metadata --locked --offline`), so the lockfile is the input and nothing
-//! is fetched or rewritten.
+//! The authoring toolchain depends on `kata-types` and `kata-program-ir` alone
+//! (ADR 0003, "Authoring"): nothing it links may reach a store, a transport, a
+//! VCS backend, a worker or an agent, so a program compiles wherever the CLI
+//! runs and the toolchain cannot grow a path into the runtime it is judged by.
+//! Read from cargo's own resolve (`cargo metadata --locked --offline`), so the
+//! lockfile is the input and nothing is fetched or rewritten.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
-/// The refused set: a WORKSPACE package other than `kata-types` reachable from
-/// kata-program over NORMAL dependency edges in the resolve `cargo metadata` states —
+/// The refused set: a WORKSPACE package other than `kata-types` and
+/// `kata-program-ir` reachable from kata-program over NORMAL dependency edges
+/// in the resolve `cargo metadata` states —
 /// the WORKSPACE's resolve, with features unified across every member (their
 /// dev-dependency feature requests included) and every target's platform-specific
 /// dependencies included (no `--filter-platform`). That is a superset of what `cargo
@@ -84,9 +85,9 @@ fn the_program_links_no_workspace_crate_but_kata_types() {
         }
     }
     let closure_names: BTreeSet<&str> = closure.iter().map(|id| names[id]).collect();
-    // The walk is not vacuous: it reached the one workspace crate it may link and
+    // The walk is not vacuous: it reached the workspace crates it may link and
     // the frontend it is built on.
-    for expected in ["kata-types", "starlark", "minijinja"] {
+    for expected in ["kata-types", "kata-program-ir", "starlark", "minijinja"] {
         assert!(
             closure_names.contains(expected),
             "the walk reached no {expected}: {closure_names:?}"
@@ -96,7 +97,7 @@ fn the_program_links_no_workspace_crate_but_kata_types() {
         .iter()
         .filter(|id| members.contains(*id) && **id != root)
         .map(|id| names[id])
-        .filter(|name| *name != "kata-types")
+        .filter(|name| !matches!(*name, "kata-types" | "kata-program-ir"))
         .collect();
     assert_eq!(internal, BTreeSet::new());
 }

@@ -1,7 +1,7 @@
 //! The STORED form of a program's bound subworkflow children: each distinct child once.
 //!
 //! A subworkflow stage binds its child program at the parent's check
-//! ([`super::SubworkflowBinder`]), and the child's own subworkflow stages bind theirs, so
+//! (`kata_program::execution_program::SubworkflowBinder`), and the child's own subworkflow stages bind theirs, so
 //! one compile can bind the same child at many invocations. Stored nested — each
 //! invocation carrying its own copy of the child's body — the program grew with the
 //! number of INVOCATIONS: the review measured fan-out 3 at depth 6 as 1092 embedded
@@ -50,6 +50,11 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{BoundChildProgram, ExecutionProgram};
+
+/// The deepest chain of nested subworkflow invocations below a root program that a
+/// compile admits: the root is depth 0, its children depth 1. A judgement — no
+/// shipped pack nests at all — revisited when a pack needs more.
+pub const MAX_SUBWORKFLOW_DEPTH: usize = 8;
 
 /// The stored name of the table.
 const TABLE: &str = "bound_children";

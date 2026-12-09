@@ -10,9 +10,9 @@
 //! requests use the `Api` source format and enter through dedicated checked-IR
 //! compilers rather than a second workflow language.
 //!
-//! It depends on `kata-types` alone: nothing here reaches a store, a transport,
-//! a VCS backend or a worker. `kata-workflow` is the runtime that executes what
-//! this crate checks.
+//! It depends on `kata-types` and `kata-program-ir`: nothing here reaches a
+//! store, a transport, a VCS backend or a worker. `kata-workflow` is the
+//! runtime that executes what this crate checks.
 
 // The crate is `unsafe`-free except for the `dsl` module, where starlark's
 // `#[derive(ProvidesStaticType)]` expands to an `unsafe impl` for the
