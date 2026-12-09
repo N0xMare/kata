@@ -304,8 +304,8 @@ function makeMockWsHost(): {
 }
 
 // ── Test 1: WASM bridge fail-closed import audit ──────────────────────────────
-test("wasm-bridge refuses forged WASM importing clock_time_get or random_get", () => {
-  for (const forbidden of ["clock_time_get", "random_get", "path_open"]) {
+test("wasm-bridge refuses forged WASM importing clock_time_get, poll_oneoff, or path_open", () => {
+  for (const forbidden of ["clock_time_get", "clock_res_get", "poll_oneoff", "path_open", "sock_accept"]) {
     const modName = Buffer.from("wasi_snapshot_preview1");
     const impName = Buffer.from(forbidden);
     const impBody = Buffer.concat([
@@ -1268,9 +1268,9 @@ test("ControlDO end-to-end: schema gate, node handshake/offload/alarm, effects+g
   assert.ok(presigned.includes("X-Amz-Signature="));
 });
 
-test("wasm-bridge enforces 8 MiB stdin pre-check, EFAULT guest pointer bounds, and EFBIG stdout cap", () => {
+test("wasm-bridge enforces 16 MiB stdin pre-check, EFAULT guest pointer bounds, and EFBIG stdout cap", () => {
   const wasmMod = loadSharedWasm();
-  // 1. > 8 MiB stdin rejected BEFORE instantiating WASM.
+  // 1. > 16 MiB stdin rejected BEFORE instantiating WASM.
   const huge = new Uint8Array(MAX_WASM_STDIN_BYTES + 1);
   assert.throws(() => runSansIoWasmBytes(wasmMod, huge), /exceeds hard cap/);
 

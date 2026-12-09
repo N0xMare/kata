@@ -18,11 +18,16 @@ export const ALLOWED_WASI_IMPORTS: ReadonlySet<string> = new Set([
   "args_get",
   "environ_sizes_get",
   "environ_get",
+  // Rust libstd `RandomState` (SipHash key init in `IndexMap`/`minijinja`/`regex`)
+  // imports `random_get` on `wasm32-wasip1`. Stubbed below with deterministic
+  // constant zero-entropy bytes (NEVER `crypto.getRandomValues`) so every WASM
+  // invocation remains 100% bit-for-bit deterministic.
+  "random_get",
   "proc_exit",
 ]);
 
-/** Hard maximum accepted command payload on `stdin` (8 MiB, matching `kata-control-wasm`). */
-export const MAX_WASM_STDIN_BYTES = 8 * 1024 * 1024;
+/** Hard maximum accepted command payload on `stdin` (16 MiB, matching `kata-control-wasm`). */
+export const MAX_WASM_STDIN_BYTES = 16 * 1024 * 1024;
 
 /** Hard maximum captured `stdout` bytes per invocation (16 MiB). */
 export const MAX_WASM_STDOUT_BYTES = 16 * 1024 * 1024;
@@ -45,7 +50,7 @@ class WasiExit extends Error {
 /**
  * Audit a compiled `WebAssembly.Module` fail-closed before instantiation:
  * every import MUST come from `wasi_snapshot_preview1` and belong strictly
- * to `ALLOWED_WASI_IMPORTS` (zero `clock_time_get`, `random_get`, `path_*`, `sock_*`).
+ * to `ALLOWED_WASI_IMPORTS` (zero `clock_time_get`, `clock_res_get`, `path_*`, `poll_oneoff`, `sock_*`).
  */
 export function assertSansIoWasmImports(module: WebAssembly.Module): void {
   for (const imp of WebAssembly.Module.imports(module)) {
@@ -227,6 +232,18 @@ export function runSansIoWasmBytes(
       return 0;
     },
     environ_get() {
+      return 0;
+    },
+    random_get(bufPtr, bufLen) {
+      const mem = bytes();
+      if (!inGuestBounds(mem.byteLength, bufPtr, bufLen)) {
+        return EFAULT;
+      }
+      const base = bufPtr >>> 0;
+      const len = bufLen >>> 0;
+      // Deterministic constant pattern (never OS/ambient entropy) solely for
+      // `libstd` HashMap/IndexMap SipHash seeding.
+      mem.fill(0x5a, base, base + len);
       return 0;
     },
     proc_exit(code) {

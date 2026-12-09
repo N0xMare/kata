@@ -1507,11 +1507,14 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
             }
             RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
                 let cache_dir = cfg.state_dir.join("content-cache");
-                let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
-                    url.clone(),
-                    bearer_token.clone(),
-                    &cache_dir,
-                )?);
+                let remote_planes = Arc::new(
+                    crate::remote_planes::RemotePlaneBackend::open(
+                        url.clone(),
+                        bearer_token.clone(),
+                        &cache_dir,
+                    )?
+                    .with_cf_access(cfg.control_cf_access.clone()),
+                );
                 CapsuleRoute::admit_remote(
                     &cfg.state_dir,
                     remote_planes,
@@ -1549,11 +1552,14 @@ pub async fn remote_node_loop(cfg: RemoteNodeConnectConfig) -> Result<()> {
                 }
                 RemoteNodePlanesMode::RemoteHttp { url, bearer_token } => {
                     let cache_dir = cfg.state_dir.join("content-cache");
-                    let remote_planes = Arc::new(crate::remote_planes::RemotePlaneBackend::open(
-                        url.clone(),
-                        bearer_token.clone(),
-                        &cache_dir,
-                    )?);
+                    let remote_planes = Arc::new(
+                        crate::remote_planes::RemotePlaneBackend::open(
+                            url.clone(),
+                            bearer_token.clone(),
+                            &cache_dir,
+                        )?
+                        .with_cf_access(cfg.control_cf_access.clone()),
+                    );
                     CapsuleRoute::admit_firecracker_remote(
                         &cfg.state_dir,
                         remote_planes,
