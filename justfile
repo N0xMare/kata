@@ -6291,13 +6291,26 @@ dev-loop-check:
     python3 scripts/dev-loop.py check
 
 # Run zero-dependency unit tests for the standalone web dashboard (`web/`)
-# layout engine (DAG + cyclic review_loops), and when `web/node_modules` is
-# installed locally, run `tsc --noEmit` + Vite production build into
-# `target/web-dist` and enforce the `< 25 KiB` gzipped bundle budget.
+# layout + cockpit logic, verify the committed embedded Cockpit bundle under
+# `crates/api/web-dist/` exists and stays within the `<= 25,600` byte gzipped
+# ceiling, and when `web/node_modules` is installed locally, run `tsc --noEmit`
+# + Vite production build into `target/web-dist` and enforce the same ceiling.
 web-check:
     #!/usr/bin/env bash
     set -euo pipefail
-    node --test web/src/layout.test.ts
+    node --test web/src/layout.test.ts web/src/cockpit.test.ts
+    for f in crates/api/web-dist/index.html crates/api/web-dist/assets/app.js crates/api/web-dist/assets/app.css; do
+        if [ ! -s "$f" ]; then
+            echo "web-check: FAIL — missing or empty embedded bundle file: $f (run 'just web-dist-build')" >&2
+            exit 1
+        fi
+    done
+    embed_gz_bytes=$(gzip -c crates/api/web-dist/index.html crates/api/web-dist/assets/app.js crates/api/web-dist/assets/app.css | wc -c)
+    echo "web-check: embedded crates/api/web-dist gzipped = ${embed_gz_bytes} bytes (ceiling 25600 bytes)"
+    if [ "$embed_gz_bytes" -gt 25600 ]; then
+        echo "web-check: FAIL — embedded bundle ${embed_gz_bytes} bytes exceeds 25600-byte ceiling" >&2
+        exit 1
+    fi
     if [ -x web/node_modules/.bin/tsc ] && [ -x web/node_modules/.bin/vite ]; then
         (cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --outDir ../target/web-dist --emptyOutDir)
         gz_bytes=$(find target/web-dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' \) -exec gzip -c {} + | wc -c)
@@ -6306,6 +6319,33 @@ web-check:
             echo "web-check: FAIL — gzipped bundle ${gz_bytes} bytes exceeds 25600-byte ceiling" >&2
             exit 1
         fi
+    fi
+
+# Deterministically build `web/` into the committed embedded Cockpit bundle at
+# `crates/api/web-dist/{index.html,assets/app.js,assets/app.css}` using local
+# Vite (if `web/node_modules` is installed) or esbuild (from PATH or locked Nix
+# nixpkgs#esbuild), and enforce the `<= 25,600` byte gzipped ceiling.
+web-dist-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -rf crates/api/web-dist
+    mkdir -p crates/api/web-dist/assets
+    if [ -x web/node_modules/.bin/tsc ] && [ -x web/node_modules/.bin/vite ]; then
+        (cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --outDir ../crates/api/web-dist --emptyOutDir)
+    else
+        esbuild_cmd=(nix shell --inputs-from . nixpkgs#esbuild -c esbuild)
+        if command -v esbuild >/dev/null 2>&1; then
+            esbuild_cmd=(esbuild)
+        fi
+        "${esbuild_cmd[@]}" web/src/main.ts --bundle --format=esm --target=es2022 --minify --outfile=crates/api/web-dist/assets/app.js
+        "${esbuild_cmd[@]}" web/src/styles.css --bundle --minify --outfile=crates/api/web-dist/assets/app.css
+        sed -e 's|/src/styles.css|/assets/app.css|g' -e 's|/src/main.ts|/assets/app.js|g' web/index.html > crates/api/web-dist/index.html
+    fi
+    embed_gz_bytes=$(gzip -c crates/api/web-dist/index.html crates/api/web-dist/assets/app.js crates/api/web-dist/assets/app.css | wc -c)
+    echo "web-dist-build: crates/api/web-dist gzipped = ${embed_gz_bytes} bytes (ceiling 25600 bytes)"
+    if [ "$embed_gz_bytes" -gt 25600 ]; then
+        echo "web-dist-build: FAIL — embedded bundle ${embed_gz_bytes} bytes exceeds 25600-byte ceiling" >&2
+        exit 1
     fi
 
 # Run the headless Chromium CDP smoke (`web/tests/browser_smoke.mjs`) against

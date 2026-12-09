@@ -29,6 +29,7 @@ use crate::health::health_handler;
 use crate::metrics::track_request_duration;
 use crate::rest;
 use crate::state::{AppState, RuntimeStatus};
+use crate::web_assets;
 
 /// Opt-in CORS configuration parsed from `KATA_CORS_ORIGIN` (comma-separated
 /// exact origins such as `http://localhost:5173,https://kata.tailnet.ts.net`,
@@ -298,9 +299,13 @@ impl ApiServer {
         // `/api/v1/webhooks/github`, whose authentication is the delivery's
         // HMAC-SHA256 signature (a GitHub hook cannot hold a bearer token); it
         // fails closed `503` when no webhook secret is configured.
+        // `/`, `/index.html`, `/assets/app.js`, and `/assets/app.css` serve the
+        // static embedded Cockpit UI bundle while all `/api/v1/*` routes keep
+        // their configured auth middleware.
         let mut public_routes = Router::new()
             .route("/api/v1/health", get(health_handler))
-            .nest("/api/v1", rest::webhooks::ingress_router());
+            .nest("/api/v1", rest::webhooks::ingress_router())
+            .merge(web_assets::router());
 
         // Protected routes: REST. Whether the bearer-token middleware is
         // applied depends on `config.auth`.

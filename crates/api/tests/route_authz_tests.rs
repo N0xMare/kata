@@ -410,7 +410,6 @@ async fn deleted_routes_answer_the_routers_generic_not_found() {
         let never_get = status(&cfg, Method::GET, "/never-registered", token).await;
         assert_eq!(never_get, StatusCode::NOT_FOUND);
         for uri in [
-            "/",
             "/api/v1/agents/demo",
             "/api/v1/workflows",
             "/api/v1/workflows/demo",

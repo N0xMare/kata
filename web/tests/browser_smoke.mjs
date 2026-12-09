@@ -39,7 +39,9 @@ const TARGET_DIR = process.env.KATA_TARGET_DIR || path.join(REPO_ROOT, "target/d
 const CONTROL_BIN = path.join(TARGET_DIR, "kata-control");
 const EFFECTS_BIN = path.join(TARGET_DIR, "kata-effects");
 const CLI_BIN = path.join(TARGET_DIR, "kata");
-const DIST_DIR = path.join(REPO_ROOT, "web/dist");
+const DIST_DIR = fs.existsSync(path.join(REPO_ROOT, "web/dist/index.html"))
+  ? path.join(REPO_ROOT, "web/dist")
+  : path.join(REPO_ROOT, "crates/api/web-dist");
 
 const { buildSourceBundle } = await import(path.join(REPO_ROOT, "sdk/typescript/src/bundle.ts"));
 
@@ -207,7 +209,7 @@ for (const bin of [CONTROL_BIN, EFFECTS_BIN, CLI_BIN]) {
 }
 assert.ok(
   fs.existsSync(path.join(DIST_DIR, "index.html")),
-  `missing built cockpit bundle at ${DIST_DIR} (run \`cd web && npm run build\`)`,
+  `missing built cockpit bundle at ${DIST_DIR} (run \`just web-dist-build\`)`,
 );
 
 const tmpBase =
@@ -316,7 +318,13 @@ verifying_key_file = ${JSON.stringify(controlPubFile)}
 `,
   );
 
-  const spawnControl = async () => {
+  const spawnControl = async (corsOrigin = uiOrigin) => {
+    const env = { ...process.env };
+    if (corsOrigin) {
+      env.KATA_CORS_ORIGIN = corsOrigin;
+    } else {
+      delete env.KATA_CORS_ORIGIN;
+    }
     const p = spawn(
       CONTROL_BIN,
       [
@@ -331,7 +339,7 @@ verifying_key_file = ${JSON.stringify(controlPubFile)}
         effectsSock,
       ],
       {
-        env: { ...process.env, KATA_CORS_ORIGIN: uiOrigin },
+        env,
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -504,6 +512,8 @@ workflow(
   const httpErrors = [];
   const allRequestUrls = [];
   const reqUrls = new Map();
+  let trackSameOriginOrigin = null;
+  const sameOriginCorsHeaders = [];
 
   cdp.on("Runtime.consoleAPICalled", (p) => {
     if (p.type === "error" || p.type === "warning") {
@@ -533,6 +543,14 @@ workflow(
   cdp.on("Network.responseReceived", (p) => {
     if (p.response.status >= 400) {
       httpErrors.push({ url: p.response.url, status: p.response.status });
+    }
+    if (trackSameOriginOrigin && p.response.url.startsWith(trackSameOriginOrigin)) {
+      const headers = p.response.headers || {};
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === "access-control-allow-origin") {
+          sameOriginCorsHeaders.push({ url: p.response.url, value: v });
+        }
+      }
     }
   });
 
@@ -728,6 +746,67 @@ workflow(
   assert.equal(badSchemeState.tokenInput, "", "invalid ?api= must not pre-populate token");
   assert.equal(badSchemeState.sse, "SSE: disconnected", "invalid ?api= must not auto-connect");
 
+  // Same-origin embedded Cockpit proof: restart kata-control with ZERO CORS
+  // configuration (`KATA_CORS_ORIGIN` unset) and load `http://127.0.0.1:<port>/`
+  // directly in headless Chromium to verify embedded assets, strict CSP, ETag
+  // 304, same-origin default `#api-url`, and authenticated API/SSE with zero
+  // CORS headers needed.
+  ctrl.proc.kill("SIGTERM");
+  await new Promise((r) => setTimeout(r, 500));
+  const embeddedCtrl = await spawnControl("");
+
+  const htmlRes = await fetch(`${embeddedCtrl.url}/`);
+  assert.equal(htmlRes.status, 200, "embedded GET / must return 200");
+  assert.equal(htmlRes.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(htmlRes.headers.get("referrer-policy"), "no-referrer");
+  assert.ok(
+    (htmlRes.headers.get("content-security-policy") || "").includes("default-src 'self'"),
+    "embedded GET / must include strict CSP",
+  );
+  assert.equal(
+    htmlRes.headers.get("access-control-allow-origin"),
+    null,
+    "embedded same-origin GET / must emit zero CORS headers",
+  );
+  const htmlEtag = htmlRes.headers.get("etag");
+  assert.ok(htmlEtag && htmlEtag.startsWith('"'), `expected strong ETag, got ${htmlEtag}`);
+  const html304 = await fetch(`${embeddedCtrl.url}/`, {
+    headers: { "If-None-Match": htmlEtag },
+  });
+  assert.equal(html304.status, 304, "embedded GET / matching ETag must return 304");
+
+  trackSameOriginOrigin = embeddedCtrl.url;
+  await cdp.send("Page.navigate", { url: `${embeddedCtrl.url}/` });
+  await cdp.waitFor(
+    `document.querySelector('.modal-backdrop:not(.hidden) #api-url') !== null`,
+    "embedded same-origin connect modal open",
+  );
+  const embeddedDefaultUrl = await cdp.evalJs(`document.querySelector('#api-url')?.value`);
+  assert.equal(
+    embeddedDefaultUrl,
+    embeddedCtrl.url,
+    "same-origin embedded cockpit must default #api-url to window.location.origin",
+  );
+  await cdp.evalJs(`(() => {
+    const t = document.querySelector('#api-token');
+    t.value = ${JSON.stringify(bearerToken)};
+    t.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('form.conn-form button[type="submit"]').click();
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('.modal-backdrop.hidden') !== null`,
+    "embedded same-origin connect modal closed",
+  );
+  await cdp.waitFor(`document.querySelectorAll('.run-item').length >= 2`, "embedded execution list");
+  await cdp.waitFor(`document.querySelector('.graph-stage svg') !== null`, "embedded DAG SVG");
+  await cdp.waitFor(`document.body.innerText.includes('SSE: connected')`, "embedded SSE connected");
+  assert.deepEqual(
+    sameOriginCorsHeaders,
+    [],
+    `same-origin embedded cockpit must require zero CORS headers: ${JSON.stringify(sameOriginCorsHeaders)}`,
+  );
+
   const realFailedRequests = failedRequests.filter(
     (r) => !(r.canceled && r.url && r.url.includes("/api/v1/events")),
   );
@@ -737,7 +816,7 @@ workflow(
   assert.deepEqual(httpErrors, [], `HTTP >= 400 errors: ${JSON.stringify(httpErrors)}`);
 
   console.log(
-    `web browser_smoke: PASS (diffLines=${diffLines}, parkedRef=refs/heads/parked/cockpit-e2e-parked, sse=${finalSse}, apiQueryGuarded=true, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
+    `web browser_smoke: PASS (diffLines=${diffLines}, parkedRef=refs/heads/parked/cockpit-e2e-parked, sse=${finalSse}, apiQueryGuarded=true, embeddedSameOrigin=true, corsHeadersOnSameOrigin=0, consoleErrors=0, pageExceptions=0, failedRequests=0)`,
   );
 } finally {
   if (cdp) cdp.close();
