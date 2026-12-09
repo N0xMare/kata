@@ -1,15 +1,38 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "kata-sdk"
 version = "0.0.2"
 description = "Zero-dependency schema-generated Python SDK for the kata REST and SSE API."
-requires-python = ">=3.10"
-license = { text = "MIT OR Apache-2.0" }
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+authors = [{ name = "kata contributors" }]
+keywords = ["kata", "workflow", "agent", "starlark", "sdk", "api", "sse"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/N0xMare/kata"
+Repository = "https://github.com/N0xMare/kata"
+Documentation = "https://github.com/N0xMare/kata/tree/main/sdk/python"
+Issues = "https://github.com/N0xMare/kata/issues"
+Changelog = "https://github.com/N0xMare/kata/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["kata_sdk*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+kata_sdk = ["py.typed"]

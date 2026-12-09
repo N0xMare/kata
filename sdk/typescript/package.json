@@ -4,17 +4,48 @@
   "description": "Zero-dependency schema-generated TypeScript SDK for the kata REST and SSE API.",
   "type": "module",
   "license": "MIT OR Apache-2.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
+  "sideEffects": false,
   "files": [
-    "src"
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/N0xMare/kata.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/N0xMare/kata/tree/main/sdk/typescript",
+  "bugs": {
+    "url": "https://github.com/N0xMare/kata/issues"
+  },
+  "keywords": [
+    "kata",
+    "workflow",
+    "agent",
+    "starlark",
+    "sdk",
+    "api",
+    "sse",
+    "typescript"
   ],
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test tests/live.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/live.test.mjs"
   }
 }

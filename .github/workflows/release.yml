@@ -2,7 +2,8 @@
 # gates on trusted Linux/KVM hardware before tagging `vX.Y.Z`.
 #
 # On a `v*` tag push (or manual `workflow_dispatch` re-run for an existing tag):
-#   1. `prepare` validates tag format, `Cargo.toml` version parity, and `CHANGELOG.md`.
+#   1. `prepare` validates tag format, `Cargo.toml` + SDK manifest version parity,
+#      and `CHANGELOG.md`.
 #   2. `release` runs the Nix flake checks (`kata-build`, `youki-pin`, `firecracker-pin`,
 #      `packaged-layout`), pushes ONLY the four release outputs (`.#kata`, `.#youki`,
 #      `.#firecracker`, `.#firecracker-kernel`) to `katacode.cachix.org` (verifying
@@ -11,8 +12,12 @@
 #      portable thin `kata` CLI release tarballs.
 #   4. `publish-cli-assets` generates and verifies `SHA256SUMS.txt` and uploads
 #      both CLI tarballs and `SHA256SUMS.txt` to the GitHub Release.
+#   5. After `release`, `publish-sdk-npm` and `publish-sdk-pypi` verify OpenAPI
+#      parity, build and smoke-test `@kata/sdk` and `kata-sdk`, and publish to npm
+#      (`NPM_TOKEN` or OIDC trusted publishing) and PyPI (OIDC Trusted Publishing).
 #
 # Required repository secret: `CACHIX_AUTH_TOKEN` (write token for `katacode`).
+# Optional npm publishing: `NPM_TOKEN` secret or `NPM_TRUSTED_PUBLISHING=true` var.
 
 name: Release
 
@@ -36,7 +41,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Validate release tag, Cargo.toml parity, and CHANGELOG
+    name: Validate release tag, Cargo.toml + SDK version parity, and CHANGELOG
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -80,7 +85,7 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
 
-      - name: Validate Cargo.toml parity and CHANGELOG entry
+      - name: Validate Cargo.toml, SDK version parity, and CHANGELOG entry
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -394,3 +399,118 @@ jobs:
             "dist/kata-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
             "dist/SHA256SUMS.txt" \
             --clobber
+
+  publish-sdk-npm:
+    name: Build, verify, and publish @kata/sdk to npm
+    needs: [prepare, release]
+    if: startsWith(needs.prepare.outputs.tag, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify OpenAPI SDK parity
+        run: |
+          set -euo pipefail
+          python3 -B scripts/generate-sdks.py --check
+
+      - name: Install TypeScript compiler
+        run: |
+          set -euo pipefail
+          npm install -g typescript
+          tsc --version
+
+      - name: Typecheck, build, test, and pack-verify @kata/sdk
+        working-directory: sdk/typescript
+        run: |
+          set -euo pipefail
+          tsc --noEmit -p tsconfig.json
+          tsc -p tsconfig.build.json
+          node --test tests/live.test.mjs
+          npm pack --dry-run
+
+      - name: Publish @kata/sdk to npm
+        working-directory: sdk/typescript
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            tag_args+=(--tag next)
+          fi
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            npm publish --provenance --access public "${tag_args[@]}"
+          elif [ "${NPM_TRUSTED_PUBLISHING:-}" = "true" ]; then
+            # npm OIDC trusted publishing requires npm >= 11.5.1 and no static _authToken.
+            unset NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG
+            npm install -g "npm@>=11.5.1"
+            npm publish --registry https://registry.npmjs.org --provenance --access public "${tag_args[@]}"
+          else
+            echo "publish-sdk-npm: SKIPPED — set secrets.NPM_TOKEN or vars.NPM_TRUSTED_PUBLISHING=true to enable npm publish."
+            echo "OpenAPI parity, typecheck, build, unit tests, and npm pack --dry-run all succeeded."
+          fi
+
+  publish-sdk-pypi:
+    name: Build, verify, and publish kata-sdk to PyPI
+    needs: [prepare, release]
+    if: startsWith(needs.prepare.outputs.tag, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Verify OpenAPI SDK parity
+        run: |
+          set -euo pipefail
+          python3 -B scripts/generate-sdks.py --check
+
+      - name: Build kata-sdk wheel and sdist
+        run: |
+          set -euo pipefail
+          uv build --directory sdk/python
+          ls -la sdk/python/dist/
+
+      - name: Verify wheel contents and run unit smoke
+        run: |
+          set -euo pipefail
+          whl="$(ls sdk/python/dist/*.whl)"
+          python3 -B - "$whl" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = zf.namelist()
+              assert "kata_sdk/py.typed" in names, f"missing kata_sdk/py.typed in {names}"
+              assert not any("test" in n.lower() for n in names), f"stray test file in wheel: {names}"
+          PY
+          uv run --no-project --with "$whl" python -B -m unittest discover -s sdk/python/tests -v
+
+      - name: Publish kata-sdk to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: sdk/python/dist/

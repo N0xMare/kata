@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Validate a release tag against Cargo.toml and render GitHub Release notes from CHANGELOG.md.
+"""Validate a release tag against Cargo.toml + SDK manifests and render GitHub Release notes from CHANGELOG.md.
 
 Used by `.github/workflows/release.yml` (and locally to preview release notes).
 Refuses:
 - Tags not matching `v<major>.<minor>.<patch>` (optional semver prerelease/build).
 - A tag whose version disagrees with `Cargo.toml` `[workspace.package].version`.
+- `sdk/typescript/package.json#version` or `sdk/python/pyproject.toml#project.version`
+  missing, unreadable, malformed, or disagreeing with `Cargo.toml`.
 - A `CHANGELOG.md` missing a `## [<version>]` heading or having an empty section.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -19,6 +22,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+TS_SDK_MANIFEST_REL = Path("sdk/typescript/package.json")
+PY_SDK_MANIFEST_REL = Path("sdk/python/pyproject.toml")
 TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$")
 HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s*-\s*.*)?$")
 
@@ -42,6 +47,55 @@ def read_workspace_version(cargo_toml: Path) -> str:
     if not isinstance(version, str) or not version.strip():
         raise Refusal(f"{cargo_toml} does not define [workspace.package].version")
     return version.strip()
+
+
+def read_ts_sdk_version(package_json: Path) -> str:
+    if not package_json.is_file():
+        raise Refusal(f"TypeScript SDK manifest not found: {package_json}")
+    try:
+        data = json.loads(package_json.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as err:
+        raise Refusal(f"invalid JSON in {package_json}: {err}") from err
+    if not isinstance(data, dict):
+        raise Refusal(f"{package_json} top-level JSON value must be an object")
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise Refusal(f"{package_json} does not define a non-empty string `version`")
+    return version.strip()
+
+
+def read_py_sdk_version(pyproject_toml: Path) -> str:
+    if not pyproject_toml.is_file():
+        raise Refusal(f"Python SDK manifest not found: {pyproject_toml}")
+    try:
+        data = tomllib.loads(pyproject_toml.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as err:
+        raise Refusal(f"invalid TOML in {pyproject_toml}: {err}") from err
+    project = data.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not version.strip():
+        raise Refusal(f"{pyproject_toml} does not define a non-empty string [project].version")
+    return version.strip()
+
+
+def verify_sdk_versions(
+    *,
+    workspace_version: str,
+    ts_package_json: Path,
+    py_pyproject_toml: Path,
+) -> None:
+    ts_version = read_ts_sdk_version(ts_package_json)
+    if ts_version != workspace_version:
+        raise Refusal(
+            f"{ts_package_json} version ({ts_version}) does not match "
+            f"Cargo.toml [workspace.package].version ({workspace_version})"
+        )
+    py_version = read_py_sdk_version(py_pyproject_toml)
+    if py_version != workspace_version:
+        raise Refusal(
+            f"{py_pyproject_toml} [project].version ({py_version}) does not match "
+            f"Cargo.toml [workspace.package].version ({workspace_version})"
+        )
 
 
 def extract_changelog_section(changelog_text: str, version: str) -> str:
@@ -96,6 +150,8 @@ def render_release_notes(
     tag: str,
     cargo_toml: Path,
     changelog: Path,
+    ts_package_json: Path,
+    py_pyproject_toml: Path,
     repo: str,
     prev_tag: str | None,
 ) -> tuple[str, str]:
@@ -106,6 +162,11 @@ def render_release_notes(
             f"tag {tag} (version {version}) does not match "
             f"{cargo_toml.name} [workspace.package].version ({workspace_version})"
         )
+    verify_sdk_versions(
+        workspace_version=workspace_version,
+        ts_package_json=ts_package_json,
+        py_pyproject_toml=py_pyproject_toml,
+    )
     section = extract_changelog_section(changelog.read_text(encoding="utf-8"), version)
     parts = [f"# kata {version}", "", section]
     if prev_tag:
@@ -133,7 +194,14 @@ def run_self_test() -> None:
         tmp = Path(td)
         cargo = tmp / "Cargo.toml"
         changelog = tmp / "CHANGELOG.md"
+        ts_pkg = tmp / TS_SDK_MANIFEST_REL
+        py_proj = tmp / PY_SDK_MANIFEST_REL
+        ts_pkg.parent.mkdir(parents=True, exist_ok=True)
+        py_proj.parent.mkdir(parents=True, exist_ok=True)
+
         cargo.write_text('[workspace.package]\nversion = "0.0.2"\n', encoding="utf-8")
+        ts_pkg.write_text('{"name": "@kata/sdk", "version": "0.0.2"}\n', encoding="utf-8")
+        py_proj.write_text('[project]\nname = "kata-sdk"\nversion = "0.0.2"\n', encoding="utf-8")
         changelog.write_text(
             "# Changelog\n\n## [Unreleased]\n\n"
             "## [0.0.2] - 2026-12-06\n\n### Added\n\n- Split-plane release.\n\n"
@@ -146,6 +214,8 @@ def run_self_test() -> None:
             tag="v0.0.2",
             cargo_toml=cargo,
             changelog=changelog,
+            ts_package_json=ts_pkg,
+            py_pyproject_toml=py_proj,
             repo="N0xMare/kata",
             prev_tag="v0.0.1",
         )
@@ -171,6 +241,8 @@ def run_self_test() -> None:
                 tag="v0.0.3",
                 cargo_toml=cargo,
                 changelog=changelog,
+                ts_package_json=ts_pkg,
+                py_pyproject_toml=py_proj,
                 repo="N0xMare/kata",
                 prev_tag="v0.0.2",
             )
@@ -179,13 +251,84 @@ def run_self_test() -> None:
         else:
             raise AssertionError("expected Refusal on tag/Cargo.toml mismatch")
 
+        # Refuses TypeScript SDK version drift and missing/malformed manifest.
+        ts_pkg.write_text('{"name": "@kata/sdk", "version": "0.0.99"}\n', encoding="utf-8")
+        try:
+            render_release_notes(
+                tag="v0.0.2",
+                cargo_toml=cargo,
+                changelog=changelog,
+                ts_package_json=ts_pkg,
+                py_pyproject_toml=py_proj,
+                repo="N0xMare/kata",
+                prev_tag="v0.0.1",
+            )
+        except Refusal as err:
+            assert "package.json" in str(err) and "0.0.99" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on TypeScript SDK version drift")
+
+        ts_pkg.write_text('{"name": "@kata/sdk"}\n', encoding="utf-8")
+        try:
+            read_ts_sdk_version(ts_pkg)
+        except Refusal as err:
+            assert "version" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on missing TS package.json version")
+
+        ts_pkg.unlink()
+        try:
+            read_ts_sdk_version(ts_pkg)
+        except Refusal as err:
+            assert "not found" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on missing TS package.json")
+        ts_pkg.write_text('{"name": "@kata/sdk", "version": "0.0.2"}\n', encoding="utf-8")
+
+        # Refuses Python SDK version drift and missing/malformed manifest.
+        py_proj.write_text('[project]\nname = "kata-sdk"\nversion = "0.0.99"\n', encoding="utf-8")
+        try:
+            render_release_notes(
+                tag="v0.0.2",
+                cargo_toml=cargo,
+                changelog=changelog,
+                ts_package_json=ts_pkg,
+                py_pyproject_toml=py_proj,
+                repo="N0xMare/kata",
+                prev_tag="v0.0.1",
+            )
+        except Refusal as err:
+            assert "pyproject.toml" in str(err) and "0.0.99" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on Python SDK version drift")
+
+        py_proj.write_text('[project]\nname = "kata-sdk"\n', encoding="utf-8")
+        try:
+            read_py_sdk_version(py_proj)
+        except Refusal as err:
+            assert "[project].version" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on missing Python pyproject.toml version")
+
+        py_proj.unlink()
+        try:
+            read_py_sdk_version(py_proj)
+        except Refusal as err:
+            assert "not found" in str(err), err
+        else:
+            raise AssertionError("expected Refusal on missing Python pyproject.toml")
+
         # Refuses missing changelog section.
         cargo.write_text('[workspace.package]\nversion = "0.0.9"\n', encoding="utf-8")
+        ts_pkg.write_text('{"name": "@kata/sdk", "version": "0.0.9"}\n', encoding="utf-8")
+        py_proj.write_text('[project]\nname = "kata-sdk"\nversion = "0.0.9"\n', encoding="utf-8")
         try:
             render_release_notes(
                 tag="v0.0.9",
                 cargo_toml=cargo,
                 changelog=changelog,
+                ts_package_json=ts_pkg,
+                py_pyproject_toml=py_proj,
                 repo="N0xMare/kata",
                 prev_tag="v0.0.2",
             )
@@ -201,6 +344,8 @@ def run_self_test() -> None:
                 tag="v0.0.9",
                 cargo_toml=cargo,
                 changelog=changelog,
+                ts_package_json=ts_pkg,
+                py_pyproject_toml=py_proj,
                 repo="N0xMare/kata",
                 prev_tag="v0.0.2",
             )
@@ -209,12 +354,14 @@ def run_self_test() -> None:
         else:
             raise AssertionError("expected Refusal on empty CHANGELOG section")
 
-    # Verify the real checkout's Cargo.toml + CHANGELOG.md parse cleanly together.
+    # Verify the real checkout's Cargo.toml, SDK manifests, and CHANGELOG.md agree cleanly.
     real_ver = read_workspace_version(ROOT / "Cargo.toml")
     _, real_notes = render_release_notes(
         tag=f"v{real_ver}",
         cargo_toml=ROOT / "Cargo.toml",
         changelog=ROOT / "CHANGELOG.md",
+        ts_package_json=ROOT / TS_SDK_MANIFEST_REL,
+        py_pyproject_toml=ROOT / PY_SDK_MANIFEST_REL,
         repo="N0xMare/kata",
         prev_tag=None,
     )
@@ -244,6 +391,8 @@ def main(argv: list[str]) -> int:
             tag=args.tag,
             cargo_toml=ROOT / "Cargo.toml",
             changelog=ROOT / "CHANGELOG.md",
+            ts_package_json=ROOT / TS_SDK_MANIFEST_REL,
+            py_pyproject_toml=ROOT / PY_SDK_MANIFEST_REL,
             repo=args.repo,
             prev_tag=prev or None,
         )
